@@ -332,8 +332,9 @@ impl<'t> Admission<'t> {
     }
 
     /// Every route of each group whose live frames a fence holds: the runner
-    /// serves them first. A route owing older history outside any capture
-    /// still holds the group's shared frontier, so the fence waits on it too.
+    /// serves them ahead of unfenced groups in their tier. A route owing older
+    /// history outside any capture still holds the group's shared frontier, so
+    /// the fence waits on it too.
     pub(super) fn fenced_routes(
         &mut self,
     ) -> StorageResult<BTreeMap<TransportReconciliationRoute, u64>> {
