@@ -1058,7 +1058,11 @@ impl SqliteAppStorage {
             // Every route is now settled below the floor: a current route
             // parked what it owed there, and the rest keep nothing below it.
             settle_goals_tx(&conn, floor_seconds)?;
-            crate::app::recovery_units::prune_spans_tx(&conn, floor)?;
+            let live_relays = routes
+                .iter()
+                .flat_map(|(_, relays)| relays.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>();
+            crate::app::recovery_units::prune_spans_tx(&conn, floor, &live_relays)?;
             Ok(deleted)
         })
     }
