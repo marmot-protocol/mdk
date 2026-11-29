@@ -1127,6 +1127,9 @@ fn forget_group_local_erases_all_route_recovery_state_and_exclusive_relays() {
 
     let exclusive = "wss://forgotten-only.example";
     let shared = "wss://shared.example";
+    // Capture a fetch mark before the forgotten route's loss + forget to prove
+    // a stale completion cannot re-create coverage after the uncover row goes.
+    let stale_mark = store.app_storage().recovery_coverage_mark().unwrap();
     seed_route_recovery_state(
         &store,
         forgotten.as_slice(),
@@ -1218,6 +1221,28 @@ fn forget_group_local_erases_all_route_recovery_state_and_exclusive_relays() {
         ),
         1,
         "account-wide uncover row must stay intact"
+    );
+
+    // A stale fetch whose mark predates the forgotten route's loss must be
+    // rejected instead of re-creating coverage for the forgotten route.
+    let stale_slice = crate::RecoveryCoverageSlice {
+        route: &crate::TransportReconciliationRoute::Group(route_forgotten),
+        relay: exclusive,
+        since_seconds: now - 900,
+        until_seconds: now - 800,
+        proof: crate::RecoveryCoverageProof::SweepSlice,
+    };
+    assert!(
+        !store
+            .app_storage()
+            .record_recovery_coverage_since(&[stale_slice], now, stale_mark)
+            .unwrap(),
+        "stale fetch predating deleted route's uncover must be rejected"
+    );
+    assert_eq!(
+        count_for_route(&store, "account_recovery_coverage", &route_forgotten),
+        0,
+        "rejected stale fetch must not recreate deleted route coverage"
     );
 }
 

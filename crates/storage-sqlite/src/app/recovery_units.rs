@@ -1582,7 +1582,10 @@ pub(crate) fn prune_spans_tx(
 
 /// Delete all route-keyed recovery state for group `route_ids` (`route_kind = 1`)
 /// in the caller's transaction, then remove any relay referenced solely by those
-/// deleted routes from `account_recovery_relays`.
+/// deleted routes from `account_recovery_relays`. If any deleted route had rows
+/// in `account_recovery_coverage_uncovers`, advance `pruned_through` to their
+/// highest generation so an in-flight fetch whose mark predates that loss cannot
+/// re-create coverage for the deleted route.
 pub(crate) fn delete_routes_recovery_state_tx(
     conn: &Connection,
     route_ids: &[&[u8]],
@@ -1591,6 +1594,7 @@ pub(crate) fn delete_routes_recovery_state_tx(
         return Ok(());
     }
     let mut relays = BTreeSet::new();
+    let mut max_deleted_uncover_gen: Option<i64> = None;
     for route_id in route_ids {
         let mut stmt = conn
             .prepare_cached(
@@ -1613,6 +1617,15 @@ pub(crate) fn delete_routes_recovery_state_tx(
         {
             relays.insert(relay.storage()?);
         }
+        let uncover_gen: Option<i64> = conn
+            .query_row_cached(
+                "SELECT MAX(generation) FROM account_recovery_coverage_uncovers
+                 WHERE route_kind = 1 AND route_id = ?1",
+                [*route_id],
+                |row| row.get(0),
+            )
+            .storage()?;
+        max_deleted_uncover_gen = max_deleted_uncover_gen.max(uncover_gen);
     }
     for route_id in route_ids {
         for sql in [
@@ -1631,6 +1644,15 @@ pub(crate) fn delete_routes_recovery_state_tx(
         ] {
             conn.execute_cached(sql, [*route_id]).storage()?;
         }
+    }
+    if let Some(generation) = max_deleted_uncover_gen {
+        conn.execute_cached(
+            "UPDATE account_recovery_coverage_uncover_state
+             SET pruned_through = MIN(generation, MAX(pruned_through, ?1))
+             WHERE singleton = 1",
+            [generation],
+        )
+        .storage()?;
     }
     for relay in relays {
         conn.execute_cached(

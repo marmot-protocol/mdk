@@ -2450,6 +2450,7 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
     let dropped_relay = "wss://dropped.example";
     let backing_off_relay = "wss://backing-off.example";
     let cooling_relay = "wss://cooling.example";
+    let live_no_unit_relay = "wss://live-no-unit.example";
 
     // 1. A gone unit retired with spans wholly below the upcoming floor, plus
     //    stale cached caps on its exclusive relay.
@@ -2545,7 +2546,22 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
         )
         .unwrap();
 
-    let live_routes = [(live_route.clone(), vec![RELAY.to_owned()])];
+    // 5. A relay with old cached caps and no recovery rows at all, protected
+    //    only by membership in `live_routes`.
+    app.record_recovery_relay_caps(
+        live_no_unit_relay,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        NOW - 600,
+    )
+    .unwrap();
+
+    let live_routes = [(
+        live_route.clone(),
+        vec![RELAY.to_owned(), live_no_unit_relay.to_owned()],
+    )];
     app.prune_recovery_coverage(NOW - 200, &live_routes)
         .unwrap();
 
@@ -2592,6 +2608,12 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
     );
     assert!(
         app.recovery_relay_health(RELAY).unwrap().is_some(),
-        "live relay named in current routes must stay even after caps age"
+        "live relay with active unit must stay even after caps age"
+    );
+    assert!(
+        app.recovery_relay_health(live_no_unit_relay)
+            .unwrap()
+            .is_some(),
+        "unreferenced relay named in current routes must stay even after caps age"
     );
 }
