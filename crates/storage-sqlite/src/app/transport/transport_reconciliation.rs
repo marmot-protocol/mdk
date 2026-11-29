@@ -54,6 +54,35 @@ fn unix_now_secs() -> StorageResult<u64> {
         .map_err(|error| StorageError::Backend(format!("system clock before Unix epoch: {error}")))
 }
 
+fn read_inventory_since_tx(
+    conn: &rusqlite::Connection,
+    route_kind: i64,
+    route_id: &[u8],
+    configured_floor: u64,
+) -> StorageResult<u64> {
+    let stored: Option<i64> = conn
+        .query_row_cached(
+            "SELECT inventory_since
+             FROM transport_reconciliation_route_state
+             WHERE route_kind = ?1 AND route_id = ?2",
+            params![route_kind, route_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .storage()?;
+    let stored = stored
+        .map(|value| {
+            u64::try_from(value).map_err(|_| {
+                StorageError::Serialization(
+                    "invalid transport reconciliation inventory floor".to_owned(),
+                )
+            })
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Ok(stored.max(configured_floor))
+}
+
 fn route_state_floor_tx(
     tx: &Transaction<'_>,
     route_kind: i64,
@@ -414,6 +443,92 @@ impl SqliteAppStorage {
                 })?,
                 items,
             })
+        })
+    }
+
+    /// Read-only effective inventory floor for `route` at `reconcile_until`,
+    /// without creating route state or pruning expired rows.
+    pub fn transport_reconciliation_inventory_since(
+        &self,
+        route: &TransportReconciliationRoute,
+        reconcile_until: u64,
+    ) -> StorageResult<u64> {
+        let configured_floor =
+            reconcile_until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
+        let (route_kind, route_id) = route.storage_key();
+        let conn = self.lock()?;
+        read_inventory_since_tx(&conn, route_kind, route_id, configured_floor)
+    }
+
+    /// Read-only inventory items for `route` within `[since, until]` at or
+    /// above the effective floor for `reconcile_until`. Unlike
+    /// [`Self::transport_reconciliation_inventory`], this takes no write
+    /// transaction and scans only the requested timestamp window through the
+    /// `(route_kind, route_id, created_at, event_id)` index.
+    pub fn transport_reconciliation_inventory_in_range(
+        &self,
+        route: &TransportReconciliationRoute,
+        reconcile_until: u64,
+        since: u64,
+        until: u64,
+    ) -> StorageResult<TransportReconciliationInventory> {
+        let configured_floor =
+            reconcile_until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
+        let (route_kind, route_id) = route.storage_key();
+        let conn = self.lock()?;
+        let inventory_since =
+            read_inventory_since_tx(&conn, route_kind, route_id, configured_floor)?;
+        let lower = since.max(inventory_since);
+        if lower > until {
+            return Ok(TransportReconciliationInventory {
+                since: inventory_since,
+                items: Vec::new(),
+            });
+        }
+        let Ok(lower_i64) = i64::try_from(lower) else {
+            return Ok(TransportReconciliationInventory {
+                since: inventory_since,
+                items: Vec::new(),
+            });
+        };
+        let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
+        let mut statement = conn
+            .prepare_cached(
+                "SELECT event_id, created_at
+                 FROM transport_reconciliation_items
+                 WHERE route_kind = ?1 AND route_id = ?2
+                   AND created_at >= ?3 AND created_at <= ?4
+                 ORDER BY created_at, event_id",
+            )
+            .storage()?;
+        let items = statement
+            .query_map(params![route_kind, route_id, lower_i64, upper_i64], |row| {
+                let event_id = row.get::<_, Vec<u8>>(0)?;
+                let created_at = row.get::<_, i64>(1)?;
+                Ok((event_id, created_at))
+            })
+            .storage()?
+            .map(|row| {
+                let (event_id, created_at) = row.storage()?;
+                let event_id = event_id.try_into().map_err(|_| {
+                    StorageError::Serialization(
+                        "invalid transport reconciliation event id".to_owned(),
+                    )
+                })?;
+                let created_at = u64::try_from(created_at).map_err(|_| {
+                    StorageError::Serialization(
+                        "invalid transport reconciliation timestamp".to_owned(),
+                    )
+                })?;
+                Ok(TransportReconciliationItem {
+                    event_id,
+                    created_at,
+                })
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        Ok(TransportReconciliationInventory {
+            since: inventory_since,
+            items,
         })
     }
 
@@ -1139,5 +1254,73 @@ mod tests {
             .unwrap();
         assert_eq!(deleted_state, 0, "a deleted route is not recreated");
         assert_eq!(ids(&inbox), [5]);
+    }
+
+    #[test]
+    fn inventory_since_and_range_reads_perform_no_writes_and_respect_floor() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let app = store.app_storage();
+        let route = TransportReconciliationRoute::Group([0x77; 32]);
+        let now = unix_now_secs().unwrap();
+        let configured_floor = now.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
+
+        // Missing route state returns the configured floor without inserting a row.
+        let before = store.lock().unwrap().total_changes();
+        assert_eq!(
+            app.transport_reconciliation_inventory_since(&route, now)
+                .unwrap(),
+            configured_floor
+        );
+        let empty = app
+            .transport_reconciliation_inventory_in_range(&route, now, configured_floor, now)
+            .unwrap();
+        assert_eq!(empty.since, configured_floor);
+        assert!(empty.items.is_empty());
+        assert_eq!(store.lock().unwrap().total_changes(), before);
+
+        // Record items across three timestamps, then query only a narrow window.
+        let items = [
+            TransportReconciliationItem {
+                event_id: [1; 32],
+                created_at: now - 300,
+            },
+            TransportReconciliationItem {
+                event_id: [2; 32],
+                created_at: now - 200,
+            },
+            TransportReconciliationItem {
+                event_id: [3; 32],
+                created_at: now - 100,
+            },
+        ];
+        app.record_reconciliation_items(items.iter().map(|item| (&route, item)))
+            .unwrap();
+
+        let before = store.lock().unwrap().total_changes();
+        let narrow = app
+            .transport_reconciliation_inventory_in_range(&route, now, now - 250, now - 150)
+            .unwrap();
+        assert_eq!(narrow.since, configured_floor);
+        assert_eq!(narrow.items, vec![items[1].clone()]);
+
+        // Advancing reconcile_until clamps out items older than the new retention floor
+        // without taking a write transaction.
+        let future = now + TRANSPORT_RECONCILIATION_RETENTION_SECS - 150;
+        let clamped = app
+            .transport_reconciliation_inventory_in_range(&route, future, 0, now)
+            .unwrap();
+        assert_eq!(clamped.since, now - 150);
+        assert_eq!(clamped.items, vec![items[2].clone()]);
+
+        // Inverted or below-floor ranges return empty cleanly.
+        let inverted = app
+            .transport_reconciliation_inventory_in_range(&route, now, now - 100, now - 200)
+            .unwrap();
+        assert!(inverted.items.is_empty());
+        assert_eq!(
+            store.lock().unwrap().total_changes(),
+            before,
+            "range reads must remain read-only"
+        );
     }
 }

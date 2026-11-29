@@ -2391,3 +2391,47 @@ fn a_returning_relay_owes_its_whole_goal_again() {
         "only the still-gone unit is left to reopen"
     );
 }
+
+#[test]
+fn budget_and_probe_reads_perform_no_writes() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let route = group(9);
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&route),
+        NOW - 600,
+        crate::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    let policy = RecoveryUnitPolicy {
+        probe_base_seconds: 7_200,
+        ..POLICY
+    };
+    app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
+        .unwrap();
+    let broken = app
+        .settle_recovery_unit(&route, RELAY, RecoveryUnitOutcome::Refused, &policy, NOW)
+        .unwrap();
+    // Advance past the rolling budget window (so the budget row is expired)
+    // while remaining before the broken unit's probe time.
+    let probe_at = broken.next_attempt_at_seconds;
+    let check_at = NOW + 3_600 + 120;
+    assert!(check_at < probe_at);
+
+    let before = store.lock().unwrap().total_changes();
+    assert_eq!(app.recovery_account_usage(check_at).unwrap().attempts, 0);
+    assert_eq!(
+        app.recovery_account_paused_until(&policy, check_at)
+            .unwrap(),
+        None
+    );
+    assert_eq!(app.arm_due_recovery_probes(check_at).unwrap(), 0);
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        before,
+        "expired-budget reads and non-due probe checks must not mutate SQLite"
+    );
+
+    // Once the probe time arrives, arm_due_recovery_probes still arms it.
+    assert_eq!(app.arm_due_recovery_probes(probe_at).unwrap(), 1);
+}

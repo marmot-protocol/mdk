@@ -93,7 +93,7 @@ const NO_FRONTIER: u64 = i64::MAX.unsigned_abs();
 /// One live REQ's count on one relay, as the fence reads it. PR 5 maps the
 /// coverage recorder's live count facts into these. Not `Debug`: it carries
 /// routes and the relay.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LiveCount {
     /// The routes its filter carries.
     pub(crate) routes: Vec<TransportReconciliationRoute>,
@@ -357,7 +357,7 @@ impl<'t> Admission<'t> {
         Ok(routes)
     }
 
-    fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
+    pub(super) fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
         let mut fences = Vec::new();
         let keys = self.fence_groups()?;
         self.read_groups(&keys)?;

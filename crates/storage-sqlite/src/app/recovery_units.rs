@@ -1066,16 +1066,12 @@ pub(crate) fn charge_event_bytes_tx(
 
 fn budget_rows_tx(conn: &Connection, now_seconds: u64) -> StorageResult<Vec<(u64, u64, u64)>> {
     let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
-    conn.execute_cached(
-        "DELETE FROM account_recovery_budget WHERE minute < ?1",
-        [first],
-    )
-    .storage()?;
     conn.prepare_cached(
-        "SELECT minute, attempts, event_bytes FROM account_recovery_budget ORDER BY minute",
+        "SELECT minute, attempts, event_bytes FROM account_recovery_budget
+         WHERE minute >= ?1 ORDER BY minute",
     )
     .storage()?
-    .query_map([], |row| {
+    .query_map([first], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, i64>(1)?,
@@ -2022,13 +2018,31 @@ impl SqliteAppStorage {
     /// ([`RecoveryUnitPolicy::probe_base_seconds`]); one that advances, or
     /// finds nothing owed, re-arms the unit. Returns the units armed.
     pub fn arm_due_recovery_probes(&self, now_seconds: u64) -> StorageResult<usize> {
-        self.lock()?
-            .execute_cached(
-                "UPDATE account_recovery_units SET probe = 1
-                 WHERE state = ?1 AND probe = 0 AND next_attempt_at_seconds <= ?2",
-                params![BROKEN, integer(now_seconds)?],
+        let now = integer(now_seconds)?;
+        let conn = self.lock()?;
+        // Literal `state = 1 AND probe = 0` matches the
+        // `account_recovery_units_pending_probes` partial index, and skipping
+        // the UPDATE avoids taking a SQLite write lock on every debt turn when
+        // no probe is due.
+        let due: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM account_recovery_units
+                     WHERE state = 1 AND probe = 0 AND next_attempt_at_seconds <= ?1
+                 )",
+                [now],
+                |row| row.get(0),
             )
-            .storage()
+            .storage()?;
+        if !due {
+            return Ok(0);
+        }
+        conn.execute_cached(
+            "UPDATE account_recovery_units SET probe = 1
+             WHERE state = 1 AND probe = 0 AND next_attempt_at_seconds <= ?1",
+            [now],
+        )
+        .storage()
     }
 
     /// Every broken unit waiting for its next timed probe, which falls due at

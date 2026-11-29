@@ -14,7 +14,7 @@
 use storage_sqlite::{SqliteAppStorage, TransportReconciliationRoute};
 
 use crate::client::AppClient;
-use crate::client::history_recovery::recovery_coverage::LiveTails;
+use crate::client::history_recovery::recovery_coverage::{LiveCountRead, LiveTails};
 
 /// One worker turn's read of the live tails.
 pub(crate) trait LiveTailRead: Send + Sync {
@@ -47,6 +47,21 @@ impl AppClient {
         now: u64,
     ) -> Box<dyn LiveTailRead> {
         let live = self.live_tails(app, now).await;
+        self.wrap_post_join_tails(live)
+    }
+
+    /// Observe live coverage once for a debt turn and return both its live
+    /// tails and its live-count fence snapshot from the same observation.
+    pub(crate) async fn recovery_runner_live_state(
+        &self,
+        app: &SqliteAppStorage,
+        now: u64,
+    ) -> (Box<dyn LiveTailRead>, LiveCountRead) {
+        let (live, counts) = self.live_state(app, now).await;
+        (self.wrap_post_join_tails(live), counts)
+    }
+
+    fn wrap_post_join_tails(&self, live: LiveTails) -> Box<dyn LiveTailRead> {
         Box::new(PostJoinTails {
             live,
             collecting: self

@@ -1205,6 +1205,16 @@ impl SqliteAppStorage {
         routes: impl IntoIterator<Item = &'r TransportReconciliationRoute>,
     ) -> StorageResult<BTreeMap<TransportReconciliationRoute, u64>> {
         let conn = self.lock()?;
+        let any_released: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM account_recovery_coverage_released)",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !any_released {
+            return Ok(BTreeMap::new());
+        }
         let mut read = BTreeSet::new();
         let mut newest = BTreeMap::new();
         for route in routes {

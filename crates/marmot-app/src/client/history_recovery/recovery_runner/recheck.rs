@@ -3,7 +3,8 @@
 //! covered and retired ranges inside the route's complete inventory window,
 //! by NIP-77 comparison with what the account holds there.
 //!
-//! - The window is `transport_reconciliation_inventory`'s: the retention
+//! - The window is `transport_reconciliation_inventory_since` /
+//!   `transport_reconciliation_inventory_in_range`'s: the retention
 //!   window, raised past whatever the inventory compacted away. Automatic
 //!   late-publication repair is guaranteed only inside it, as for the
 //!   comparison job. Below its floor the account's held set is incomplete,
@@ -321,14 +322,53 @@ pub(super) fn begin(
     }
     // Below the inventory's floor the account's held set is incomplete, so a
     // comparison there would fetch what it holds.
-    let inventory = app.transport_reconciliation_inventory(&key.route, now)?;
+    let inventory_since = app.transport_reconciliation_inventory_since(&key.route, now)?;
     let start = now
         .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
-        .max(inventory.since)
+        .max(inventory_since)
         .max(pass.position_seconds.unwrap_or(0));
     let ranges = ranges_to_check(app, key, start, turn.checked_until(route))?;
     let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
         app.record_recovery_recheck(&key.route, &key.relay, pass.revision, start, true, now)?;
+        return Ok(None);
+    };
+    let inventory = app.transport_reconciliation_inventory_in_range(
+        &key.route,
+        now,
+        first.range.since,
+        last.range.until,
+    )?;
+    // Compaction may have raised the inventory floor between the `_since` and
+    // `_in_range` reads. Narrow the planned ranges in memory to `inventory.since`
+    // so we never compare below the complete held set.
+    let ranges = if inventory.since > first.range.since {
+        let raised_start = start.max(inventory.since);
+        let narrowed: Vec<PlannedRange> = ranges
+            .into_iter()
+            .filter_map(|mut planned| {
+                let since = planned.range.since.max(raised_start);
+                (since <= planned.range.until).then(|| {
+                    planned.range.since = since;
+                    planned
+                })
+            })
+            .collect();
+        if narrowed.is_empty() {
+            app.record_recovery_recheck(
+                &key.route,
+                &key.relay,
+                pass.revision,
+                raised_start,
+                true,
+                now,
+            )?;
+            return Ok(None);
+        }
+        narrowed
+    } else {
+        ranges
+    };
+    let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
         return Ok(None);
     };
     let local = local_items(
