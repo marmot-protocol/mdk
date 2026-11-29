@@ -34,11 +34,12 @@ pub use routing::{
 };
 pub use runtime::{
     AccountDeviceEffects, AccountDeviceRuntime, AccountIngestEffects, AccountIngestPhase,
-    CompletedWelcomePublishTask, DeviceRosterEdit, DeviceRosterEditBlocked, DeviceSelfReport,
-    FailedApplicationMessage, ForeignSlotOutcome, ForeignSlotPublication, GroupMaintenanceRows,
-    GroupRejoinStatus, INVITE_DELIVERY_RETENTION_SECS, MaintenanceActivity,
-    MaintenanceAttemptDuration, MaintenanceDue, MaintenanceTiming, OversizedArtifact,
-    OversizedEvent, PendingCommit, PendingCommitState, PendingResolution, PreparedSessionCommit,
+    CompletedOutboundFanoutTail, CompletedWelcomePublishTask, DeviceRosterEdit,
+    DeviceRosterEditBlocked, DeviceSelfReport, FailedApplicationMessage, ForeignSlotOutcome,
+    ForeignSlotPublication, GroupMaintenanceRows, GroupRejoinStatus,
+    INVITE_DELIVERY_RETENTION_SECS, MaintenanceActivity, MaintenanceAttemptDuration,
+    MaintenanceDue, MaintenanceTiming, OversizedArtifact, OversizedEvent, PendingCommit,
+    PendingCommitState, PendingResolution, PreparedOutboundFanoutTail, PreparedSessionCommit,
     PreparedSessionSend, PreparedWelcomePublishTask, PublishFailure, PublishedApplicationMessage,
     UndeliveredCommit, UnresolvedApplicationMessage, UnresolvedPublish, UnresolvedPublishReason,
     WallClockWindow, WelcomeDeliveryFailure, WelcomeDeliveryOutcome, WelcomeRouteLookup,

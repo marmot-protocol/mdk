@@ -620,6 +620,8 @@ tla-liveness: _tla-tools
         formal/liveness/ConvergenceLifecycle.tla
     python3 formal/liveness/verify_device_linking.py --jar "$jar" \
         --out "${CARGO_TARGET_DIR:-target}/device-linking"
+    python3 formal/liveness/verify_outbound_fanout.py --jar "$jar" \
+        --out "${CARGO_TARGET_DIR:-target}/outbound-fanout"
 
 tla-liveness-counterexample: _tla-tools
     #!/usr/bin/env bash

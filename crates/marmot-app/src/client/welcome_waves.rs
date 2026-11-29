@@ -220,6 +220,92 @@ impl AppClient {
     /// ([`Self::take_started_welcome_waves`]) and settles it.
     pub(crate) fn detach_welcome_waves(&mut self) {
         self.runtime.set_detached_welcome_waves(true);
+        self.runtime.set_detached_outbound_fanout_tails(true);
+    }
+
+    /// Reconcile a finished detached secondary outbound-fanout tail onto this
+    /// client's durable fanout state and retire completed application-message
+    /// fanouts via idempotent projection acknowledgement.
+    pub(crate) fn settle_outbound_fanout_tail(
+        &mut self,
+        completed: marmot_session::CompletedOutboundFanoutTail,
+    ) {
+        let group_id = completed.group_id().cloned();
+        match self.runtime.finish_outbound_fanout_tail(completed) {
+            Ok(effects) => {
+                for pending_group in &effects.pending_convergence {
+                    self.pending_convergence_groups
+                        .insert(pending_group.clone());
+                }
+                if !effects.published_app_messages.is_empty()
+                    && let Err(error) =
+                        self.finalize_published_app_message_source_retention_with_status(&effects)
+                {
+                    if let Some(group_id) = group_id {
+                        self.pending_convergence_groups.insert(group_id);
+                    }
+                    tracing::warn!(
+                        target: "marmot_app::client",
+                        method = "settle_outbound_fanout_tail",
+                        error_kind = error.privacy_safe_kind(),
+                        "detached outbound fanout tail projection cleanup deferred"
+                    );
+                }
+            }
+            Err(error) => {
+                if let Some(group_id) = group_id {
+                    self.pending_convergence_groups.insert(group_id);
+                }
+                tracing::warn!(
+                    target: "marmot_app::client",
+                    method = "settle_outbound_fanout_tail",
+                    error_kind = AppError::from(error).privacy_safe_kind(),
+                    "detached outbound fanout tail reconciliation deferred"
+                );
+            }
+        }
+    }
+
+    /// Release an abandoned detached secondary outbound-fanout tail and queue
+    /// its group so durable `Attempting` targets retry on the next pass.
+    pub(crate) fn abandon_outbound_fanout_tail(
+        &mut self,
+        message_id: &cgka_traits::MessageId,
+        target_indexes: &[usize],
+        group_id: Option<&GroupId>,
+    ) {
+        self.runtime
+            .abandon_outbound_fanout_tail(message_id, target_indexes);
+        if let Some(group_id) = group_id {
+            self.pending_convergence_groups.insert(group_id.clone());
+        }
+    }
+
+    /// Count any detached secondary-relay fanout tails prepared during a
+    /// command before that command answers its caller (L3 shutdown window).
+    /// Released once [`FanoutTailRuns::adopt`] spawns the tails with their
+    /// own holds.
+    pub(crate) fn hold_prepared_outbound_fanout_tails(&self) {
+        if !self.runtime.has_prepared_outbound_fanout_tails() {
+            return;
+        }
+        let mut hold = self
+            .pending_fanout_tail_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if hold.is_none() {
+            *hold = Some(self.count_welcome_wave());
+        }
+    }
+
+    /// Release the pre-reply L3 shutdown hold after `FanoutTailRuns::adopt`
+    /// has spawned any prepared tails with their own holds.
+    pub(crate) fn release_pending_fanout_tail_hold(&self) {
+        let mut hold = self
+            .pending_fanout_tail_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *hold = None;
     }
 
     /// Count the wave a create or an invite is about to start, before its

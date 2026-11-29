@@ -3588,3 +3588,536 @@ async fn a_recovery_job_makes_session_maintenance_due() {
         "before {before:?}, after {after:?}"
     );
 }
+
+/// Quorum-met secondary relays detach into a background tail instead of being
+/// cancelled and marked `PossiblyExposed`: MLS confirms immediately, zero
+/// retries are scheduled while the tail runs, and once the secondary relay
+/// acknowledges, the fanout settles in a single attempt and retires.
+#[tokio::test]
+async fn quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellation() {
+    use cgka_traits::FanoutTargetStatus;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("detached quorum secondary key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"detach-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "detached secondary".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let slow = TransportEndpoint("wss://detach-slow.example".into());
+    let fast = TransportEndpoint("wss://detach-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![slow.clone(), fast.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    // Send a commit (UpdateGroupData): fast relay ACKs immediately while slow
+    // relay stays gated; send must return without blocking on slow relay.
+    let effects = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".into()),
+            description: None,
+        }),
+    )
+    .await
+    .expect("quorum met on fast relay must not wait on slow relay")
+    .unwrap();
+    assert!(
+        effects.pending_convergence.is_empty(),
+        "detached secondary relay must not queue immediate convergence retry: {:?}",
+        effects.pending_convergence
+    );
+    let tails = runtime.take_prepared_outbound_fanout_tails();
+    assert_eq!(tails.len(), 1, "slow relay must detach into one tail");
+    let tail = tails.into_iter().next().unwrap();
+    assert_eq!(tail.target_indexes(), &[0]);
+
+    // While the detached tail runs: MLS is already Confirmed, slow relay stays
+    // durably Attempting (not PossiblyExposed), and no retry is scheduled.
+    let stored = runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert!(matches!(stored[0].mls_state(), FanoutMlsState::Confirmed));
+    assert_eq!(stored[0].target_status(0), Some(FanoutTargetStatus::Attempting));
+    assert_eq!(stored[0].target_status(1), Some(FanoutTargetStatus::Accepted));
+    assert_eq!(stored[0].target_attempt_count(0), 1);
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        None,
+        "reserved detached secondary target must not schedule a 0 ms retry"
+    );
+    // An intervening convergence pass must not double-send the reserved target.
+    runtime.advance_convergence(&group).await.unwrap();
+    assert_eq!(
+        adapter.publishes().len(),
+        2,
+        "reserved detached target must not be retried concurrently"
+    );
+
+    // Release slow relay's gate and complete the detached tail in the background.
+    gate.add_permits(1);
+    let completed = tokio::time::timeout(Duration::from_secs(5), tail.run())
+        .await
+        .expect("detached tail finishes once slow relay ACKs");
+    let tail_effects = runtime.finish_outbound_fanout_tail(completed).unwrap();
+    assert!(tail_effects.pending_convergence.is_empty());
+    assert!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .is_empty(),
+        "settled commit fanout must retire once detached secondary relay ACKs"
+    );
+    assert_eq!(
+        adapter.publishes().len(),
+        2,
+        "both relays completed in a single attempt with zero retries"
+    );
+}
+
+/// Abandoning a detached secondary tail (cancellation/shutdown) releases its
+/// reservation while leaving the durable `Attempting` status in SQLite so the
+/// next pass retries the exact frozen event with exposure preserved.
+#[tokio::test]
+async fn abandoned_detached_fanout_tail_leaves_attempting_target_retryable() {
+    use cgka_traits::FanoutTargetStatus;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("abandoned detached tail key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"abandon-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "abandoned tail".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let slow = TransportEndpoint("wss://abandon-slow.example".into());
+    let fast = TransportEndpoint("wss://abandon-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![slow.clone(), fast.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let tail = runtime
+        .take_prepared_outbound_fanout_tails()
+        .into_iter()
+        .next()
+        .expect("slow relay detached");
+    let msg_id = tail.message_id().clone();
+    let indexes = tail.target_indexes().to_vec();
+    drop(tail);
+    runtime.abandon_outbound_fanout_tail(&msg_id, &indexes);
+
+    let stored = runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].target_status(0), Some(FanoutTargetStatus::Attempting));
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(0),
+        "abandoned Attempting target must be immediately retryable"
+    );
+
+    // Unblock slow relay and confirm retry delivers the exact frozen event and retires it.
+    gate.add_permits(2);
+    runtime.advance_convergence(&group).await.unwrap();
+    assert!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .is_empty(),
+        "retried abandoned target must settle and retire the fanout"
+    );
+}
+
+/// When a detached secondary relay returns a real retryable failure, finishing
+/// the tail records the failure, schedules backoff, and surfaces the group in
+/// `pending_convergence` for normal retry.
+#[tokio::test]
+async fn detached_fanout_tail_records_real_secondary_failure_for_backoff() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("failed detached tail key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"fail-tail-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "failed tail".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let slow = TransportEndpoint("wss://fail-slow.example".into());
+    let fast = TransportEndpoint("wss://fail-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![slow.clone(), fast.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    adapter.fail_endpoints_as(
+        vec![slow.clone()],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let tail = runtime
+        .take_prepared_outbound_fanout_tails()
+        .into_iter()
+        .next()
+        .expect("slow relay detached");
+    gate.add_permits(1);
+    let completed = tail.run().await;
+    let effects = runtime.finish_outbound_fanout_tail(completed).unwrap();
+    assert_eq!(effects.pending_convergence, vec![group.clone()]);
+    assert!(
+        runtime
+            .outbound_fanout_retry_delay_ms(&group)
+            .unwrap()
+            .is_some_and(|delay| delay > 0),
+        "failed secondary relay must enter normal retry backoff"
+    );
+}
+
+/// Foreground pressure yielding an already-confirmed secondary retry pass
+/// detaches the in-flight relay future into a `PreparedOutboundFanoutTail`
+/// instead of cancelling its socket (`YieldConfirmedForegroundToDetached`).
+#[tokio::test]
+async fn confirmed_secondary_retry_yields_into_detached_tail() {
+    use cgka_traits::FanoutTargetStatus;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("yield detached tail key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"yield-tail-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "yield detached".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let slow = TransportEndpoint("wss://yield-detached-slow.example".into());
+    let fast = TransportEndpoint("wss://yield-detached-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![slow.clone(), fast.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    adapter.fail_endpoints_as(
+        vec![slow.clone()],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    // Pass 1: fast ACKs (MLS confirmed), slow fails retryably and enters backoff.
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        runtime.take_prepared_outbound_fanout_tails().is_empty(),
+        "both relays finished synchronously on pass 1"
+    );
+    assert_eq!(adapter.publishes().len(), 2);
+
+    // Advance past retry backoff, let slow succeed once unblocked, and gate it.
+    let delay_ms = runtime
+        .outbound_fanout_retry_delay_ms(&group)
+        .unwrap()
+        .expect("slow relay backed off");
+    wall.set(200_000 + delay_ms.div_ceil(1_000) + 1);
+    adapter.fail_endpoints_as(vec![], TransportEndpointFailureKind::RetryableUnavailable);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+
+    let (request_yield, requested) = tokio::sync::oneshot::channel();
+    {
+        let retry = runtime.advance_convergence_with_publication_progress_and_yield(
+            &group,
+            Arc::new(|_, _| {}),
+            async {
+                let _ = requested.await;
+            },
+        );
+        tokio::pin!(retry);
+        wait_for_publish_count(retry.as_mut(), &adapter, 3).await;
+        request_yield.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .expect("confirmed secondary retry yields promptly into detached tail")
+            .unwrap();
+    }
+
+    let tails = runtime.take_prepared_outbound_fanout_tails();
+    assert_eq!(tails.len(), 1, "yielded retry must detach instead of cancel");
+    let tail = tails.into_iter().next().unwrap();
+    assert_eq!(tail.target_indexes(), &[0]);
+    let stored = runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].target_status(0), Some(FanoutTargetStatus::Attempting));
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        None,
+        "reserved yielded tail must not schedule a concurrent retry"
+    );
+
+    gate.add_permits(1);
+    let completed = tokio::time::timeout(Duration::from_secs(5), tail.run())
+        .await
+        .expect("yielded detached tail finishes once unblocked");
+    runtime.finish_outbound_fanout_tail(completed).unwrap();
+    assert!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .is_empty(),
+        "settled fanout must retire once yielded detached tail ACKs"
+    );
+    assert_eq!(
+        adapter.publishes().len(),
+        3,
+        "yielded secondary retry finished on its detached future without a third attempt"
+    );
+}
+
+/// When a first-attempt secondary relay returns a definitive `TerminalRejected`
+/// (e.g. `blocked: policy`) on its detached tail, reattaching the attempt's
+/// `HeldAttemptToken` lets `finish_outbound_fanout_tail` end that target
+/// `Failed` without setting the exposure bit and retire the fanout cleanly.
+#[tokio::test]
+async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("terminal rejected detached tail key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"term-rej-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "terminal rejected tail".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let slow = TransportEndpoint("wss://policy-refuse-slow.example".into());
+    let fast = TransportEndpoint("wss://policy-refuse-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![slow.clone(), fast.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow.clone(), gate.clone()));
+    adapter.fail_endpoints_as(
+        vec![slow.clone()],
+        TransportEndpointFailureKind::TerminalRejected,
+    );
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("renamed".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let tail = runtime
+        .take_prepared_outbound_fanout_tails()
+        .into_iter()
+        .next()
+        .expect("slow relay detached");
+    gate.add_permits(1);
+    let completed = tokio::time::timeout(Duration::from_secs(5), tail.run())
+        .await
+        .expect("detached tail returns terminal rejection");
+    let effects = runtime.finish_outbound_fanout_tail(completed).unwrap();
+    assert!(
+        effects.pending_convergence.is_empty(),
+        "terminally refused secondary target must not schedule retry: {:?}",
+        effects.pending_convergence
+    );
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        None,
+        "terminally refused secondary target must not remain retryable"
+    );
+    assert!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .is_empty(),
+        "fanout must retire once secondary target ends Failed via TerminalRejected"
+    );
+    assert_eq!(
+        adapter.publishes().len(),
+        2,
+        "terminally refused secondary target must not be retried"
+    );
+}

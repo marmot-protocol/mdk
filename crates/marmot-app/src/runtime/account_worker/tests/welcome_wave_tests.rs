@@ -1586,3 +1586,152 @@ async fn a_redeliverys_notice_is_announced_before_the_workers_next_turn() {
     assert_eq!(announced, 1, "announced before the next turn");
     close(&runtime).await;
 }
+
+/// End-to-end worker test: when a group has two relays and quorum is met on
+/// the fast relay while the second relay is still in flight, `send_message`
+/// returns immediately and the account worker finishes the secondary relay on
+/// its detached tail without cancelling/retrying it, then retires the fanout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_worker_completes_quorum_secondary_relay_in_background() {
+    use cgka_traits::storage::OutboundFanoutStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays(
+        dir.path(),
+        vec![
+            "wss://relay-fast.example".to_owned(),
+            "wss://relay-slow.example".to_owned(),
+        ],
+    )
+    .with_test_relay_client(relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.start().await.unwrap();
+    let group = runtime
+        .create_group("alice", "two-relay", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("solo group created");
+    timeout(SETTLE, drain(&runtime).await)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let before_attempts = relay.attempted_event_ids().len();
+    // Hold one of the two kind-445 relay publishes while the other ACKs at once.
+    let (entered, release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    runtime
+        .send_message("alice", &group, b"hello both relays".to_vec())
+        .await
+        .expect("send_message returns as soon as fast relay meets quorum");
+    timeout(SETTLE, entered.notified())
+        .await
+        .expect("secondary relay publish reached the relay client and stayed alive");
+
+    // Release the held secondary relay and verify the worker settles and
+    // retires the application-message fanout without any retry publish.
+    release.notify_one();
+    let storage = app.account_storage("alice").unwrap();
+    timeout(SETTLE, async {
+        loop {
+            if storage.list_outbound_fanouts().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached secondary tail completes and retires the fanout");
+    let after_attempts = relay.attempted_event_ids().len();
+    assert_eq!(
+        after_attempts - before_attempts,
+        2,
+        "both relays must complete in exactly one attempt each (no cancellation/retry)"
+    );
+    close(&runtime).await;
+}
+
+/// L3 from the send answer: when a two-relay `send_message` returns after
+/// meeting quorum on the fast relay, its detached secondary-relay tail is
+/// already counted in `welcome_waves_in_flight` before the answer is sent, so
+/// an immediate `runtime.shutdown()` keeps the relay plane open until the
+/// secondary relay completes and settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
+    use cgka_traits::storage::OutboundFanoutStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays(
+        dir.path(),
+        vec![
+            "wss://relay-fast.example".to_owned(),
+            "wss://relay-slow.example".to_owned(),
+        ],
+    )
+    .with_test_relay_client(relay.clone());
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+    runtime.start().await.unwrap();
+    let group = runtime
+        .create_group("alice", "shutdown-tail", &[], None)
+        .await
+        .unwrap()
+        .operation
+        .expect("solo group created");
+    timeout(SETTLE, drain(&runtime).await)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let teardown = runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::RelayPlane);
+    let before_attempts = relay.attempted_event_ids().len();
+    let (entered, release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    runtime
+        .send_message("alice", &group, b"hello before immediate shutdown".to_vec())
+        .await
+        .expect("send_message returns as soon as fast relay meets quorum");
+    let stopping = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.shutdown().await }
+    });
+
+    timeout(SETTLE, entered.notified())
+        .await
+        .expect("secondary relay publish reached the relay client");
+    // Give shutdown a turn to reach the relay-plane L3 gate.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !teardown.was_entered(),
+        "relay plane must stay up while the detached secondary fanout tail is in flight"
+    );
+
+    release.notify_one();
+    timeout(SETTLE, teardown.wait_until_entered())
+        .await
+        .expect("relay plane tears down once the detached secondary tail ends");
+    teardown.release();
+    timeout(SETTLE, stopping).await.unwrap().unwrap();
+
+    let storage = app.account_storage("alice").unwrap();
+    assert!(
+        storage.list_outbound_fanouts().unwrap().is_empty(),
+        "secondary tail must have settled and retired the fanout during shutdown"
+    );
+    assert_eq!(
+        relay.attempted_event_ids().len() - before_attempts,
+        2,
+        "both relays completed in one attempt each during graceful shutdown"
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
