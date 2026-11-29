@@ -1609,7 +1609,10 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
     )
     .with_test_relay_client(relay.clone());
     let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.start().await.unwrap();
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
     let group = runtime
         .create_group("alice", "two-relay", &[], None)
         .await
@@ -1636,6 +1639,9 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
     // Release the held secondary relay and verify the worker settles and
     // retires the application-message fanout without any retry publish.
     release.notify_one();
+    app.welcome_waves_in_flight
+        .ended_by(tokio::time::Instant::now() + SETTLE)
+        .await;
     let storage = app.account_storage("alice").unwrap();
     timeout(SETTLE, async {
         loop {
@@ -1679,7 +1685,10 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
     )
     .with_test_relay_client(relay.clone());
     let runtime = crate::MarmotAppRuntime::new(app.clone());
-    runtime.start().await.unwrap();
+    runtime.reconcile_accounts().await.unwrap();
+    crate::worker_fences::worker_startup_finished(&runtime, "alice")
+        .await
+        .unwrap();
     let group = runtime
         .create_group("alice", "shutdown-tail", &[], None)
         .await
