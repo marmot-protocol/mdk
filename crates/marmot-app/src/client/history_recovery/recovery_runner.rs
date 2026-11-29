@@ -39,7 +39,8 @@
 //! Each step first admits what staging may release ([`admission`]): per MLS
 //! group, and for the inbox, oldest first, up to its admission frontier. The
 //! same reads hold back a relay staging is full for, block every unit of a
-//! group admission cannot drain, and serve fenced groups first.
+//! group admission cannot drain, and prioritize fenced groups within their
+//! tier (behind open conversations and the inbox).
 //!
 //! Live tails are a query, never a stored value ([`tails`]): the select and
 //! begin turns each read them fresh, and nothing keeps an answer across an

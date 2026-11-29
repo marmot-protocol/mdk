@@ -2,15 +2,16 @@
 //!
 //! The survey and the begin turn run on the worker and read debt with that
 //! turn's live tails. The order runs off the worker over the survey's facts
-//! and the runner's memory: the class (held groups, then open conversation
-//! windows and the inbox, then everything else, then best-effort relays),
-//! then units not yet served this round, then the smallest route debt, then
-//! the relay furthest behind on its route, then the least recently served.
-//! A class always goes before the next one. Within a class, every eligible
-//! unit runs once per round, so a large group is served every round and
-//! cannot starve small debts. A held group stays first only until its fence
-//! clears, which bounds its debt. A re-check ([`super::recheck`]) runs only
-//! when no debt unit is eligible, least recently served first.
+//! and the runner's memory: the class (held open conversation windows, then
+//! open conversation windows and the inbox, then background held groups, then
+//! everything else, then best-effort relays), then units not yet served this
+//! round, then the smallest route debt, then the relay furthest behind on its
+//! route, then the least recently served. A class always goes before the next
+//! one. Within a class, every eligible unit runs once per round, so a large
+//! group is served every round and cannot starve small debts. A held group
+//! stays ahead of unfenced peers in its tier only until its fence clears,
+//! which bounds its debt. A re-check ([`super::recheck`]) runs only when no
+//! debt unit is eligible, least recently served first.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -409,17 +410,24 @@ pub(super) fn survey(
     })
 }
 
-/// The class a unit is served in, first to last.
+/// The class a unit is served in, first to last:
+/// 0: an open conversation window whose live frames a fence holds,
+/// 1: open conversation windows and the inbox,
+/// 2: background groups whose live frames a fence holds,
+/// 3: other required relays,
+/// 4: best-effort relays.
 fn class(candidate: &Candidate, hints: &PriorityHints) -> u8 {
     let route = &candidate.key.route;
     if candidate.best_effort {
-        3
-    } else if hints.held.contains(route) {
+        4
+    } else if hints.window.contains(route) && hints.held.contains(route) {
         0
     } else if hints.window.contains(route) || *route == TransportReconciliationRoute::Inbox {
         1
-    } else {
+    } else if hints.held.contains(route) {
         2
+    } else {
+        3
     }
 }
 
