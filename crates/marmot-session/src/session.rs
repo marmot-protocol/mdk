@@ -2110,6 +2110,12 @@ impl AccountDeviceSession {
         Ok(self.engine.has_rejoin_offers()?)
     }
 
+    /// Whether any stored rejoin offer is actionable by automatic maintenance
+    /// (`retry_rejoins_after_trusted_removal`).
+    pub fn has_retryable_rejoin_offers(&self) -> SessionResult<bool> {
+        Ok(self.engine.has_retryable_rejoin_offers()?)
+    }
+
     pub async fn retry_rejoins_after_trusted_removal(&mut self) -> SessionResult<bool> {
         let _selection = self.pause_welcome_publishes().await;
         let result = self.retry_rejoins_unsealed().await;

@@ -336,10 +336,10 @@ impl AppClient {
 
     /// Whether the recovery seam still has work to repeat: a buffered
     /// epoch-gap arm write, an unauthorized replay generation, delivery loss
-    /// that blocks the cursor, or an epoch-backfill intent or recovery demand
-    /// the ledger holds. The account worker repeats the seam on a deadline
-    /// while this holds and lets it rest when it does not (mdk#2923). Memory
-    /// and two reads, no writer; a failed read counts as owed.
+    /// that blocks the cursor, or an active (non-parked) recovery demand the
+    /// ledger holds. The account worker repeats the seam on a deadline while
+    /// this holds and lets it rest when it does not (mdk#2923). Memory and one
+    /// read, no writer; a failed read counts as owed.
     ///
     /// While the adapter is inactive (offline, or no relays) the replay
     /// generation never authorizes, so this stays true, and the worker keeps
@@ -349,26 +349,31 @@ impl AppClient {
         self.recovery_owed_given(None)
     }
 
-    /// [`Self::recovery_owed`], given whether the ledger holds a recovery
-    /// demand when the caller has just read it.
-    pub(crate) fn recovery_owed_given(&self, demands: Option<bool>) -> bool {
+    /// [`Self::recovery_owed`], given whether the ledger holds any active
+    /// (non-parked) recovery demand when the caller has just read it.
+    ///
+    /// Parked (`NeedsDeepRepair`) demands stop automatic visits until fresh
+    /// evidence or an explicit repair arrives, so they must not keep the 15 s
+    /// recovery seam polling forever.
+    pub(crate) fn recovery_owed_given(&self, active_demands: Option<bool>) -> bool {
         if self.history_recovery.has_buffered_epoch_gap_arms()
             || !self.recovery_owner.replay_settled()
             || self.delivery_loss_blocks_cursor()
         {
             return true;
         }
-        self.app
-            .account_storage(&self.state.label)
-            .and_then(|storage| {
-                let app = storage.app_storage();
-                Ok(!app.pending_epoch_backfill_intents()?.is_empty()
-                    || match demands {
-                        Some(demands) => demands,
-                        None => !app.pending_recovery_demands()?.is_empty(),
-                    })
-            })
-            .unwrap_or(true)
+        match active_demands {
+            Some(active) => active,
+            None => self
+                .app
+                .account_storage(&self.state.label)
+                .and_then(|storage| {
+                    Ok(has_active_recovery_demands(
+                        &storage.app_storage().pending_recovery_demands()?,
+                    ))
+                })
+                .unwrap_or(true),
+        }
     }
 
     /// Whether post-join history collection has work: a collection in
@@ -404,6 +409,15 @@ impl AppClient {
         drop(self.transport_receipts()?);
         Ok(())
     }
+}
+
+/// Whether `demands` contains any active (non-parked) recovery obligation.
+pub(in crate::client) fn has_active_recovery_demands(
+    demands: &[storage_sqlite::RecoveryDemand],
+) -> bool {
+    demands
+        .iter()
+        .any(|demand| demand.eligibility != storage_sqlite::RecoveryEligibility::NeedsDeepRepair)
 }
 
 #[cfg(test)]
@@ -697,5 +711,62 @@ mod tests {
         let before = changed();
         client.synchronize_native_replay().await.unwrap();
         assert_eq!(changed(), before + 1, "the second generation's first pass");
+    }
+
+    /// A parked (`NeedsDeepRepair`) epoch-gap demand does not keep the 15 s
+    /// recovery seam owed; active demands and buffered arms still do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parked_epoch_gap_demand_does_not_keep_recovery_owed() {
+        let (_dir, app, relay, mut client) = native_fixture().await;
+        let group = client
+            .create_group("parked-gap", &[])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture members");
+        client.prepare_transport().await.unwrap();
+        relay.answer_held_replies().await;
+        client.synchronize_native_replay().await.unwrap();
+        assert!(!client.recovery_owed(), "settled account starts quiet");
+
+        let storage = app.account_storage("alice").unwrap();
+        let epoch = client.runtime.group_record(&group).unwrap().epoch.0;
+        storage
+            .app_storage()
+            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(group.as_slice()),
+                stalled_epoch: epoch,
+            }])
+            .unwrap();
+        assert!(
+            client.recovery_owed(),
+            "active epoch-gap demand keeps recovery owed"
+        );
+        assert_eq!(
+            client.refresh_pending_recovery().await.unwrap(),
+            crate::client::EpochBackfillRunOutcome::Deferred
+        );
+        assert_eq!(client.recovery_seam_owed, Some(true));
+
+        let gap_id = storage
+            .app_storage()
+            .pending_recovery_demands()
+            .unwrap()
+            .into_iter()
+            .find(|demand| demand.cause == storage_sqlite::RecoveryCause::EpochGap)
+            .expect("armed epoch-gap demand")
+            .ticket
+            .id;
+        crate::client::history_recovery::history_notices::park_recovery_for_test(&storage, gap_id);
+
+        assert!(
+            !client.recovery_owed(),
+            "parked epoch-gap demand must not keep the 15 s recovery seam owed"
+        );
+        assert_eq!(
+            client.refresh_pending_recovery().await.unwrap(),
+            crate::client::EpochBackfillRunOutcome::NotPending
+        );
+        assert_eq!(client.recovery_seam_owed, Some(false));
     }
 }

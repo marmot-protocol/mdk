@@ -841,3 +841,144 @@ async fn an_unrecorded_expiry_in_a_group_that_reads_again_is_recorded_then() {
     restarted.run_due_maintenance().await.unwrap();
     assert_eq!(expired_rows(&audit).len(), 1);
 }
+
+/// A watched Welcome held by a durable fanout backoff or recipient route-retry
+/// pacing schedules maintenance at its stored backoff / deadline instead of
+/// keeping `retry_while_owed` permanently armed every 15 s until expiry.
+#[tokio::test]
+async fn a_watched_welcome_held_by_fanout_or_route_retry_does_not_keep_maintenance_owed() {
+    let dir = relaxed_storage_dir().unwrap();
+    let OwedInviteWelcome {
+        mut runtime,
+        adapter,
+        wall,
+        group_id,
+        welcome,
+    } = owed_invite_welcome(dir.path()).await;
+    // Disable periodic rotation so only the watched Welcome drives maintenance_due.
+    if let Some(mut state) = runtime.session().group_maintenance(&group_id).unwrap() {
+        state.periodic_enrolled = false;
+        state.next_periodic_rotation_at = None;
+        runtime.session().put_group_maintenance(&state).unwrap();
+    }
+    let deadline = runtime
+        .session()
+        .sent_welcome_deliver_until(&welcome.id)
+        .unwrap()
+        .unwrap();
+
+    // Case 1: Held by durable TransportFanout backoff after relay refusal.
+    let now = wall.now().0;
+    adapter.fail_endpoints_as(
+        vec![TransportEndpoint("wss://carol-inbox.example".into())],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    runtime.run_due_maintenance().await.unwrap();
+    let due = runtime.maintenance_due(&[]).unwrap();
+    assert!(
+        !due.retry_while_owed,
+        "fanout-backed watched Welcome must not keep 15 s retry_while_owed armed: {due:?}"
+    );
+    assert!(
+        due.at.is_some_and(|at| at.0 >= now + 30 && at.0 <= deadline.0),
+        "fanout-backed watched Welcome should wake at its backoff: {due:?}"
+    );
+
+    // Case 2: Reopen with NO inbox route for recipient so welcome_route_retries paces it.
+    drop(runtime);
+    let key = SqlCipherKey::new("marmot welcome withdrawal key").unwrap();
+    let no_route_policy =
+        StaticTransportRouting::new(vec![TransportEndpoint("wss://alice-inbox.example".into())])
+            .with_group_route(
+                group_id.clone(),
+                group_id.as_slice().to_vec(),
+                vec![TransportEndpoint("wss://group.example".into())],
+            );
+    let wall2 = Arc::new(TestWallClock::new(now + 100));
+    let mut no_route = AccountDeviceRuntime::new(
+        nostr_welcome_session(dir.path().join("alice.sqlite"), &key, b"alice-withdrawal"),
+        RecordingAdapter::default(),
+        no_route_policy,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall2.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    // Drop the old transport fanout so the watched Welcome falls through to route pacing.
+    no_route
+        .session()
+        .delete_transport_fanout(&welcome.id)
+        .unwrap();
+    no_route.run_due_maintenance().await.unwrap();
+    // Pause general maintenance so the 10-minute component recheck does not
+    // share the exact same 600 s offset as the first route-retry backoff;
+    // watched Welcome scheduling still runs while maintenance is paused.
+    no_route.pause_maintenance();
+    let due = no_route.maintenance_due(&[]).unwrap();
+    assert!(
+        !due.retry_while_owed,
+        "route-paced watched Welcome must not keep 15 s retry_while_owed armed: {due:?}"
+    );
+    assert_eq!(
+        due.at,
+        Some(cgka_traits::Timestamp((now + 100 + 600).min(deadline.0))),
+        "route-paced watched Welcome should wake at its 10-minute route retry or deadline: {due:?}"
+    );
+
+    // Case 3: Once past its delivery deadline, maintenance wakes promptly to expire it.
+    wall2.set(deadline.0);
+    let due = no_route.maintenance_due(&[]).unwrap();
+    assert!(
+        due.retry_while_owed,
+        "watched Welcome past its deadline must wake maintenance to expire: {due:?}"
+    );
+
+    // Case 4: Held by an in-flight detached Welcome wave (persisted fanout with
+    // unattempted targets): neither `retry_while_owed` nor `due.at` may wake
+    // maintenance while the wave runs, and abandoning the wave makes it
+    // actionable again.
+    drop(no_route);
+    let detached_adapter = RecordingAdapter::default();
+    detached_adapter.fail_endpoints_as(
+        vec![TransportEndpoint("wss://carol-inbox.example".into())],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let mut detached = reopened_owed_invite_unaudited(
+        dir.path(),
+        &group_id,
+        &welcome,
+        detached_adapter,
+        now + 200,
+    );
+    // Clear startup founding-welcome scan so only the reserved Welcome can drive due state.
+    detached.run_due_maintenance().await.unwrap();
+    detached
+        .session()
+        .delete_transport_fanout(&welcome.id)
+        .unwrap();
+    detached.pause_maintenance();
+    let (reserved_ids, task) = detached
+        .prepare_owed_welcome_retry_task_with_audit_context(Default::default())
+        .unwrap()
+        .expect("owed Welcome prepares a detached retry wave");
+    assert_eq!(reserved_ids, vec![welcome.id.clone()]);
+    let while_running = detached.maintenance_due(&[]).unwrap();
+    assert!(
+        !while_running.retry_while_owed,
+        "detached Welcome wave must not keep retry_while_owed armed: {while_running:?}"
+    );
+    assert!(
+        while_running.at.is_none_or(|at| at.0 > now + 200),
+        "detached Welcome wave's unattempted targets must not schedule due.at <= now: {while_running:?}"
+    );
+    drop(task);
+    detached.abandon_welcome_publish_task(&reserved_ids);
+    let after_abandon = detached.maintenance_due(&[]).unwrap();
+    assert_eq!(
+        after_abandon.at,
+        Some(cgka_traits::Timestamp(0)),
+        "abandoning the detached Welcome wave must make its unattempted fanout target due immediately: {after_abandon:?}"
+    );
+}

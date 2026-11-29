@@ -1347,3 +1347,82 @@ async fn rejoin_expiry_is_due_before_a_later_retry() {
     let renewed = storage.list_group_recoveries().unwrap().remove(0);
     assert!(renewed.expires_at > expires_at + 1, "{renewed:?}");
 }
+
+/// Newly unrecoverable groups owe immediate preparation, active recipient
+/// recoveries wake at their stored retry/expiry time, and parked recipient
+/// recoveries stay completely quiescent until fresh evidence arrives.
+#[tokio::test]
+async fn parked_recipient_rejoin_quiesces_maintenance_until_fresh_evidence() {
+    let mut peers = recovery_peers(0).await;
+    // Before prepare_group_recovery creates the Recipient row, the newly
+    // unrecoverable group must keep maintenance owed so preparation runs.
+    let before_prepare = peers.recipient.maintenance_due(&[]).unwrap();
+    assert!(
+        before_prepare.retry_while_owed,
+        "newly unrecoverable group without a recovery row must wake maintenance: {before_prepare:?}"
+    );
+
+    peers.recipient.prepare_group_recovery().unwrap();
+    let path = peers._dir.path().join("bob.sqlite");
+    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    {
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let mut row = storage.list_group_recoveries().unwrap().remove(0);
+        assert_eq!(row.role, storage_sqlite::GroupRecoveryRole::Recipient);
+        // Move retry_at into the future and park the recipient recovery.
+        row.retry_at = row.expires_at;
+        row.phase = storage_sqlite::GroupRecoveryPhase::Parked;
+        storage.put_group_recovery(&row).unwrap();
+    }
+    // Disable periodic rotation / component migration recheck by running one
+    // maintenance pass so only the parked recovery could keep maintenance owed.
+    if let Some(mut state) = peers
+        .recipient
+        .session()
+        .group_maintenance(&peers.group)
+        .unwrap()
+    {
+        state.periodic_enrolled = false;
+        state.next_periodic_rotation_at = None;
+        peers
+            .recipient
+            .session()
+            .put_group_maintenance(&state)
+            .unwrap();
+    }
+    peers.recipient.run_due_maintenance().await.unwrap();
+    let parked_due = peers.recipient.maintenance_due(&[]).unwrap();
+    assert!(
+        !parked_due.retry_while_owed,
+        "parked recipient recovery must not keep maintenance owed: {parked_due:?}"
+    );
+
+    // Fresh evidence (changed candidate_set_hash) must wake maintenance again
+    // so prepare_group_recovery unparks the episode.
+    {
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let mut row = storage.list_group_recoveries().unwrap().remove(0);
+        row.candidate_set_hash = Some([0xAB; 32]);
+        storage.put_group_recovery(&row).unwrap();
+    }
+    let fresh_due = peers.recipient.maintenance_due(&[]).unwrap();
+    assert!(
+        fresh_due.retry_while_owed,
+        "fresh evidence on a parked recipient recovery must wake maintenance: {fresh_due:?}"
+    );
+
+    // Deleting the recovery row on a still-unrecoverable group simulates a
+    // newly unrecoverable group with no recovery row yet: maintenance must wake.
+    {
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let row = storage.list_group_recoveries().unwrap().remove(0);
+        storage
+            .delete_group_recovery(&row.group_id, row.role, &row.request_id)
+            .unwrap();
+    }
+    let newly_unrecoverable_due = peers.recipient.maintenance_due(&[]).unwrap();
+    assert!(
+        newly_unrecoverable_due.retry_while_owed,
+        "unrecoverable group with no recovery row yet must wake maintenance: {newly_unrecoverable_due:?}"
+    );
+}
