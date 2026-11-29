@@ -1270,8 +1270,10 @@ impl<S: StorageProvider> Engine<S> {
             if candidate.rejoin.is_none() {
                 continue;
             }
-            let Ok(Some(group)) = self.stored_group_record(&candidate.group_id) else {
-                continue;
+            let group = match self.stored_group_record(&candidate.group_id) {
+                Ok(Some(group)) => group,
+                Ok(None) | Err(EngineError::UnknownGroup(_)) => continue,
+                Err(error) => return Err(error),
             };
             if (!group.removed && !group.unrecoverable) || group.disbanded.is_some() {
                 continue;

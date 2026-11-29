@@ -1036,7 +1036,7 @@ impl AppClient {
         self.recovery_seam_owed = Some(true);
         self.queue_epoch_gap_handoffs();
         self.refresh_account_recovery().await?;
-        let active_demands = crate::client::recovery::has_active_recovery_demands(
+        let active_demands = self.has_actionable_recovery_demands(
             &self
                 .app
                 .account_storage(&self.state.label)?

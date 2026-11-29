@@ -368,12 +368,31 @@ impl AppClient {
                 .app
                 .account_storage(&self.state.label)
                 .and_then(|storage| {
-                    Ok(has_active_recovery_demands(
+                    Ok(self.has_actionable_recovery_demands(
                         &storage.app_storage().pending_recovery_demands()?,
                     ))
                 })
                 .unwrap_or(true),
         }
+    }
+
+    /// Whether `demands` contains any obligation the recovery seam still needs
+    /// to act on: any active (non-parked) demand, or a parked `EpochGap`
+    /// demand for a terminal group whose retirement has not landed yet.
+    pub(in crate::client) fn has_actionable_recovery_demands(
+        &self,
+        demands: &[storage_sqlite::RecoveryDemand],
+    ) -> bool {
+        demands.iter().any(|demand| {
+            demand.eligibility != storage_sqlite::RecoveryEligibility::NeedsDeepRepair
+                || (demand.cause == storage_sqlite::RecoveryCause::EpochGap
+                    && demand.group_id.as_ref().is_some_and(|group| {
+                        crate::client::group_is_terminal(
+                            &self.runtime,
+                            &cgka_traits::GroupId::new(group.clone()),
+                        )
+                    }))
+        })
     }
 
     /// Whether post-join history collection has work: a collection in
@@ -409,15 +428,6 @@ impl AppClient {
         drop(self.transport_receipts()?);
         Ok(())
     }
-}
-
-/// Whether `demands` contains any active (non-parked) recovery obligation.
-pub(in crate::client) fn has_active_recovery_demands(
-    demands: &[storage_sqlite::RecoveryDemand],
-) -> bool {
-    demands
-        .iter()
-        .any(|demand| demand.eligibility != storage_sqlite::RecoveryEligibility::NeedsDeepRepair)
 }
 
 #[cfg(test)]
@@ -768,5 +778,32 @@ mod tests {
             crate::client::EpochBackfillRunOutcome::NotPending
         );
         assert_eq!(client.recovery_seam_owed, Some(false));
+
+        // If the group becomes terminal while the parked demand is still in
+        // storage (for example after a transient retirement failure), the seam
+        // stays owed until retirement clears the row.
+        {
+            use cgka_traits::storage::GroupStorage;
+            let mut record = storage.get_group(&group).unwrap();
+            record.removed = true;
+            storage.put_group(&record).unwrap();
+        }
+        assert!(
+            client.recovery_owed(),
+            "parked epoch-gap demand for a terminal group must keep recovery owed until retired"
+        );
+        client.fail_next_terminal_recovery_retire = true;
+        assert_eq!(
+            client.refresh_pending_recovery().await.unwrap(),
+            crate::client::EpochBackfillRunOutcome::Deferred
+        );
+        assert_eq!(client.recovery_seam_owed, Some(true));
+        // The retry pass retires the terminal row and quiesces the seam.
+        assert_eq!(
+            client.refresh_pending_recovery().await.unwrap(),
+            crate::client::EpochBackfillRunOutcome::NotPending
+        );
+        assert_eq!(client.recovery_seam_owed, Some(false));
+        assert!(!client.recovery_owed());
     }
 }
