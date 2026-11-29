@@ -357,7 +357,7 @@ impl<'t> Admission<'t> {
         Ok(routes)
     }
 
-    pub(super) fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
+    fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
         let mut fences = Vec::new();
         let keys = self.fence_groups()?;
         self.read_groups(&keys)?;

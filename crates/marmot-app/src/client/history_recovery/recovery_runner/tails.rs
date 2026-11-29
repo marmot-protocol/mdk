@@ -50,8 +50,9 @@ impl AppClient {
         self.wrap_post_join_tails(live)
     }
 
-    /// Observe live coverage once for a debt turn and return both its live
-    /// tails and its live-count fence snapshot from the same observation.
+    /// Update live coverage for a debt turn and return its live tails together
+    /// with the live-count fence snapshot from the recorder's last adapter
+    /// observation.
     pub(crate) async fn recovery_runner_live_state(
         &self,
         app: &SqliteAppStorage,

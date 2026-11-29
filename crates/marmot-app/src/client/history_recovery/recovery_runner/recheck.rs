@@ -339,38 +339,11 @@ pub(super) fn begin(
         last.range.until,
     )?;
     // Compaction may have raised the inventory floor between the `_since` and
-    // `_in_range` reads. Narrow the planned ranges in memory to `inventory.since`
-    // so we never compare below the complete held set.
-    let ranges = if inventory.since > first.range.since {
-        let raised_start = start.max(inventory.since);
-        let narrowed: Vec<PlannedRange> = ranges
-            .into_iter()
-            .filter_map(|mut planned| {
-                let since = planned.range.since.max(raised_start);
-                (since <= planned.range.until).then(|| {
-                    planned.range.since = since;
-                    planned
-                })
-            })
-            .collect();
-        if narrowed.is_empty() {
-            app.record_recovery_recheck(
-                &key.route,
-                &key.relay,
-                pass.revision,
-                raised_start,
-                true,
-                now,
-            )?;
-            return Ok(None);
-        }
-        narrowed
-    } else {
-        ranges
-    };
-    let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
+    // `_in_range` reads. Bail out so the next turn re-plans from the new floor
+    // instead of comparing below the complete held set.
+    if inventory.since > first.range.since {
         return Ok(None);
-    };
+    }
     let local = local_items(
         app,
         &key.route,

@@ -1323,9 +1323,10 @@ impl AppClient {
             .clone()
     }
 
-    /// Observe live coverage once and return both the live tails and the
-    /// live-count snapshot from the same observation (avoiding extra adapter
-    /// lock acquisitions in `debt_turn`).
+    /// Update live coverage and return both the live tails and the live-count
+    /// snapshot captured during the recorder's last adapter observation (falling
+    /// back to a fresh read if the recorder returned early before observing),
+    /// avoiding an extra adapter lock acquisition in `debt_turn`.
     pub(crate) async fn live_state(
         &self,
         app: &SqliteAppStorage,

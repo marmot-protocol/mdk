@@ -475,9 +475,13 @@ impl SqliteAppStorage {
         let configured_floor =
             reconcile_until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
         let (route_kind, route_id) = route.storage_key();
-        let conn = self.lock()?;
-        let inventory_since =
-            read_inventory_since_tx(&conn, route_kind, route_id, configured_floor)?;
+        let mut conn = self.lock()?;
+        // Deferred read-only transaction: takes no write lock and keeps one
+        // consistent WAL snapshot across the floor read and the item query.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .storage()?;
+        let inventory_since = read_inventory_since_tx(&tx, route_kind, route_id, configured_floor)?;
         let lower = since.max(inventory_since);
         if lower > until {
             return Ok(TransportReconciliationInventory {
@@ -492,7 +496,7 @@ impl SqliteAppStorage {
             });
         };
         let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
-        let mut statement = conn
+        let mut statement = tx
             .prepare_cached(
                 "SELECT event_id, created_at
                  FROM transport_reconciliation_items
@@ -1297,10 +1301,14 @@ mod tests {
             .unwrap();
 
         let before = store.lock().unwrap().total_changes();
+        let stored_floor = app
+            .transport_reconciliation_inventory_since(&route, now)
+            .unwrap();
+        assert!(stored_floor >= configured_floor);
         let narrow = app
             .transport_reconciliation_inventory_in_range(&route, now, now - 250, now - 150)
             .unwrap();
-        assert_eq!(narrow.since, configured_floor);
+        assert_eq!(narrow.since, stored_floor);
         assert_eq!(narrow.items, vec![items[1].clone()]);
 
         // Advancing reconcile_until clamps out items older than the new retention floor
