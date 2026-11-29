@@ -294,3 +294,30 @@ impl From<BTreeSet<AppComponentId>> for AppComponentSet {
         Self { ids }
     }
 }
+
+/// A member account whose leaves in a group lack components this device
+/// supports (mdk#3869).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberComponentGap {
+    pub member: crate::types::MemberId,
+    /// Union of what the account's outdated leaves lack.
+    pub missing: AppComponentSet,
+    /// Leaves of the account that lack at least one of `missing`.
+    pub outdated_leaves: u32,
+    /// Every current leaf of the account in the group.
+    pub leaves: u32,
+}
+
+/// Which members' apps lack group features this device supports, and which
+/// features this device lacks that the group holds data for or every other
+/// account supports (mdk#3869). An advisory read of the local group state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupComponentCompatibility {
+    /// Accounts with at least one outdated leaf, in first-leaf order. The
+    /// local device's own leaf is never counted: account maintenance
+    /// refreshes it.
+    pub member_gaps: Vec<MemberComponentGap>,
+    /// Components this device does not support that hold a GroupContext
+    /// entry, or that every leaf of every other account advertises.
+    pub unsupported: AppComponentSet,
+}

@@ -1242,6 +1242,7 @@ host_reads!(
     InviteDeliveries,
     GroupMlsState,
     AccountDevicesActivation,
+    GroupComponentCompatibility,
     GroupAppComponent,
     GroupPushDebugInfo,
     CaptureConversation,

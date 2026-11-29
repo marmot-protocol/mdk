@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use marmot_app::{
     AppAccountDevicesActivation, AppBlobEndpoint, AppDisbandFailureReason, AppDisbandRequest,
-    AppGroupAdminPolicyComponent, AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
-    AppGroupHydrationQuarantineReason, AppGroupLifecycleState, AppGroupMemberIds,
-    AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
-    AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppProtocolProfile,
-    AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult, account_id_hex_from_ref,
-    npub_for_account_id,
+    AppGroupAdminPolicyComponent, AppGroupComponentCompatibility, AppGroupConversationSnapshot,
+    AppGroupEncryptedMediaComponent, AppGroupHydrationQuarantineReason, AppGroupLifecycleState,
+    AppGroupMemberIds, AppGroupMemberRecord, AppGroupMlsState, AppGroupNostrRoutingComponent,
+    AppGroupProfileComponent, AppGroupRecord, AppGroupRoster, AppMemberComponentGap,
+    AppProtocolProfile, AppQuarantinedGroup, CreatedGroup, GroupInviteDeclineResult,
+    account_id_hex_from_ref, npub_for_account_id,
 };
 
 use super::account::SendSummaryFfi;
@@ -672,6 +672,57 @@ impl From<AppAccountDevicesActivation> for AccountDevicesActivationFfi {
             AppAccountDevicesActivation::MembersNeedUpdate => Self::MembersNeedUpdate,
             AppAccountDevicesActivation::DevicesNeedReplacement => Self::DevicesNeedReplacement,
             AppAccountDevicesActivation::DeviceLimitExceeded => Self::DeviceLimitExceeded,
+        }
+    }
+}
+
+/// A member whose devices run an app that lacks group features this app
+/// supports. Ids are MLS app component ids (`0x800c` disbanding, `0x800d`
+/// linked devices); hosts name the ones they know and summarize the rest.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MemberComponentGapFfi {
+    pub member_id_hex: String,
+    /// Component ids the member's outdated devices lack, ascending.
+    pub missing_app_components: Vec<u16>,
+    /// The member's devices that lack at least one of them.
+    pub outdated_device_count: u32,
+    /// Every device of the member in the group.
+    pub device_count: u32,
+}
+
+impl From<AppMemberComponentGap> for MemberComponentGapFfi {
+    fn from(value: AppMemberComponentGap) -> Self {
+        Self {
+            member_id_hex: value.member_id_hex,
+            missing_app_components: value.missing_app_components,
+            outdated_device_count: value.outdated_device_count,
+            device_count: value.device_count,
+        }
+    }
+}
+
+/// Which members run an app that lacks group features this app supports, and
+/// which features this app lacks that the group holds data for or that every
+/// other member's app supports.
+/// Read from the local group state; it can change after any commit.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct GroupComponentCompatibilityFfi {
+    /// Members with at least one outdated device, including this account's
+    /// other devices. This device is never counted as outdated: the app
+    /// refreshes it.
+    pub member_gaps: Vec<MemberComponentGapFfi>,
+    /// Component ids this app does not support that the group already holds
+    /// data for, or that every device of every other member supports,
+    /// ascending. They may come from another client, so an update of this
+    /// app does not always add them.
+    pub unsupported_app_components: Vec<u16>,
+}
+
+impl From<AppGroupComponentCompatibility> for GroupComponentCompatibilityFfi {
+    fn from(value: AppGroupComponentCompatibility) -> Self {
+        Self {
+            member_gaps: value.member_gaps.into_iter().map(Into::into).collect(),
+            unsupported_app_components: value.unsupported_app_components,
         }
     }
 }

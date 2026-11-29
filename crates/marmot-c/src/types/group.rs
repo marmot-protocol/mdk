@@ -6,11 +6,11 @@ use marmot_uniffi::conversions::{
     AppGroupMlsStateFfi, AppGroupRecordFfi, AppProtocolProfileFfi, AppQuarantinedGroupFfi,
     CreatedGroupFfi, DisbandFailureReasonFfi, DisbandRequestFfi, EncryptedMediaVersionFfi,
     GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupCommitRefusalCauseFfi,
-    GroupCommitRefusedRelayFfi, GroupConversationSnapshotFfi, GroupDetailsFfi,
-    GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupManagementStateFfi,
+    GroupCommitRefusedRelayFfi, GroupComponentCompatibilityFfi, GroupConversationSnapshotFfi,
+    GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupLifecycleStateFfi, GroupManagementStateFfi,
     GroupMemberActionStateFfi, GroupMemberDetailsFfi, GroupMutationResultFfi,
-    GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, GroupRosterFfi, MemberRefFfi,
-    SelfMembershipFfi,
+    GroupRecoveryStatusFfi, GroupRejoinInvitationFfi, GroupRosterFfi, MemberComponentGapFfi,
+    MemberRefFfi, SelfMembershipFfi,
 };
 // Group-creation option/image records live on the command module rather
 // than `conversions`, because they are inputs, not projections.
@@ -601,6 +601,27 @@ c_mirror! {
         /// Convergence stopped retrying a batch that kept failing; new
         /// input or `marmot_retry_group_convergence` resumes it.
         copy convergence_parked: bool,
+    }
+}
+
+c_mirror! {
+    /// A member whose devices run an app that lacks group features this app
+    /// supports (MLS app component ids, ascending).
+    MarmotMemberComponentGap from MemberComponentGapFfi {
+        str member_id_hex,
+        prim_vec missing_app_components/missing_app_components_len: u16,
+        copy outdated_device_count: u32,
+        copy device_count: u32,
+    }
+}
+
+c_mirror! {
+    /// Members whose app lacks group features this app supports, and the
+    /// group features this app lacks.
+    MarmotGroupComponentCompatibility from GroupComponentCompatibilityFfi,
+    free marmot_group_component_compatibility_free {
+        vec member_gaps/member_gaps_len: MarmotMemberComponentGap,
+        prim_vec unsupported_app_components/unsupported_app_components_len: u16,
     }
 }
 

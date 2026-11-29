@@ -2619,6 +2619,19 @@ impl MarmotAppRuntime {
             .await
     }
 
+    /// Which members run an app that lacks group features this device
+    /// supports, and which features this app lacks that the group holds data
+    /// for or every other member supports (mdk#3869). Advisory.
+    pub async fn group_component_compatibility(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<crate::AppGroupComponentCompatibility, AppError> {
+        self.accounts
+            .group_component_compatibility(account_ref, group_id)
+            .await
+    }
+
     /// Whether this account can turn on account-devices in `group_id` now.
     /// Aggregate only: never which members or devices hold it back.
     pub async fn account_devices_activation(

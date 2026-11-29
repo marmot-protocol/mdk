@@ -1051,6 +1051,12 @@ Edit an own message's content. Returns `MARMOT_STATUS_INVALID_EDIT_TARGET` unles
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotedit_message)
 
+### `marmot_group_component_compatibility`
+
+Which members run an app that lacks group features this device supports, and which group features this device lacks, written to `out`. Read it for a group screen, not per chat-list row. Free with `marmot_group_component_compatibility_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotgroup_component_compatibility)
+
 ### `marmot_account_devices_activation`
 
 Whether the account can turn on account-devices in the group now, written to `out`. Ask before offering `marmot_enable_account_devices`. The answer is about the whole group, never which members or devices hold it back.
@@ -1274,6 +1280,10 @@ Free the subscription handle. Requests callback-pump cancellation without waitin
 Take the initial group-record snapshot. Yields the record exactly once: later calls write NULL with `MARMOT_STATUS_OK`. Free with `marmot_app_group_record_free`.
 
 ### `marmot_group_details_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
+### `marmot_group_component_compatibility_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
 

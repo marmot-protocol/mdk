@@ -12,13 +12,14 @@ use crate::Marmot;
 use crate::conversions::{
     AccountDevicesActivationFfi, AppBlobEndpointFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
     AppGroupMlsStateFfi, AppGroupRecordFfi, AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi,
-    DisbandRequestFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupConversationSnapshotFfi,
-    GroupCreationResultFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupInviteResultFfi,
-    GroupMaintenanceStatusFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
-    GroupMutationResultFfi, GroupRosterFfi, InviteMembersResultFfi, KeyPackageMaintenanceStatusFfi,
-    MaintenanceRunSummaryFfi, MemberRefFfi, PeriodicMaintenancePolicyFfi, SendSummaryFfi,
-    group_conversation_snapshot_ffi, group_details_from_conversation_snapshot_ffi,
-    group_id_from_hex, group_management_state_ffi, group_roster_ffi, normalize_member_ref_ffi,
+    DisbandRequestFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi,
+    GroupComponentCompatibilityFfi, GroupConversationSnapshotFfi, GroupCreationResultFfi,
+    GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
+    GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
+    InviteMembersResultFfi, KeyPackageMaintenanceStatusFfi, MaintenanceRunSummaryFfi, MemberRefFfi,
+    PeriodicMaintenancePolicyFfi, SendSummaryFfi, group_conversation_snapshot_ffi,
+    group_details_from_conversation_snapshot_ffi, group_id_from_hex, group_management_state_ffi,
+    group_roster_ffi, normalize_member_ref_ffi,
 };
 use crate::errors::MarmotKitError;
 
@@ -789,6 +790,24 @@ impl Marmot {
             .await?;
         group_mutation_result_for(self, &account_ref, &group_id, &group_id_hex, summary.into())
             .await
+    }
+
+    /// Which members run an app that lacks group features this app supports,
+    /// and which features this app lacks that the group holds data for or
+    /// every other member supports.
+    /// Any member may read it; hosts decide who sees which part. It walks the
+    /// group's devices, so read it for a group screen, not per chat-list row.
+    pub async fn group_component_compatibility(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<GroupComponentCompatibilityFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .group_component_compatibility(&account_ref, &group_id)
+            .await?
+            .into())
     }
 
     /// Whether this account can turn on account-devices in the group now, so

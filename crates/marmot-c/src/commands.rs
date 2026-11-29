@@ -65,13 +65,14 @@ use crate::types::group::{
     MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
     MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
     MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
-    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot,
-    MarmotGroupCreationResult, MarmotGroupDetails, MarmotGroupInviteDeclineResult,
-    MarmotGroupInviteResult, MarmotGroupManagementState, MarmotGroupMutationResult,
-    MarmotGroupPendingCommit, MarmotGroupRecoveryStatus, MarmotGroupRoster,
-    MarmotInitialGroupImage, MarmotInviteDeliveryList, MarmotInviteMembersResult,
-    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
-    MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
+    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery,
+    MarmotGroupComponentCompatibility, MarmotGroupConversationSnapshot, MarmotGroupCreationResult,
+    MarmotGroupDetails, MarmotGroupInviteDeclineResult, MarmotGroupInviteResult,
+    MarmotGroupManagementState, MarmotGroupMutationResult, MarmotGroupPendingCommit,
+    MarmotGroupRecoveryStatus, MarmotGroupRoster, MarmotInitialGroupImage,
+    MarmotInviteDeliveryList, MarmotInviteMembersResult, MarmotMemberKeyPackagePrewarmSummary,
+    MarmotMemberRef, MarmotPendingWelcomeDeliveryList, MarmotPreparedGroupImageUpload,
+    MarmotPreparedGroupImageUploadList,
 };
 use crate::types::history_import::MarmotChatHistoryImportList;
 use crate::types::history_notice::{MarmotAccountRecoveryStatus, MarmotHistoryNoticeList};
@@ -1403,6 +1404,13 @@ c_cmd! {
     /// is accepted. Requires admin. Free with
     /// `marmot_group_mutation_result_free`.
     async fn marmot_enable_group_disbanding(account_ref: str, group_id_hex: str) -> rec(MarmotGroupMutationResult) = enable_group_disbanding;
+
+    /// Members whose app lacks group features this app supports, and the
+    /// features this app lacks that the group holds data for or every other
+    /// member supports. Read it for
+    /// a group screen, not per chat-list row. Free with
+    /// `marmot_group_component_compatibility_free`.
+    async fn marmot_group_component_compatibility(account_ref: str, group_id_hex: str) -> rec(MarmotGroupComponentCompatibility) = group_component_compatibility;
 
     /// Whether the account can turn on account-devices in the group now.
     /// Ask before offering `marmot_enable_account_devices`. The answer is

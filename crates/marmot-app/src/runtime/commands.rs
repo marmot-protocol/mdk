@@ -1128,6 +1128,22 @@ impl AccountManager {
         Ok(summary)
     }
 
+    pub async fn group_component_compatibility(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<crate::AppGroupComponentCompatibility, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R4).await?;
+        command
+            .send(AccountWorkerCommand::GroupComponentCompatibility {
+                group_id: group_id.clone(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
     pub async fn account_devices_activation(
         &self,
         account_ref: &str,

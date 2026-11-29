@@ -16,6 +16,10 @@
 //!   "Producing tags").
 //! - [`Engine::app_component_support_blockers`]: which members' leaves do not
 //!   advertise a component yet, i.e. what keeps a group from being eligible.
+//! - [`Engine::group_component_compatibility`]: every member account whose
+//!   leaves lack components this device supports, and the components this
+//!   device lacks that the group holds data for or that every other account
+//!   advertises (mdk#3869).
 //!
 //! Activating a component (requiring it in GroupContext) is not here:
 //! account-devices activation is `crate::account_devices_activation`.
@@ -25,12 +29,13 @@ use std::collections::BTreeSet;
 use crate::device_tag::OwnDeviceTag;
 use crate::engine::Engine;
 use cgka_traits::app_components::{
-    APP_COMPONENTS_COMPONENT_ID, AppComponentId, AppComponentSet, DEVICE_TAG_COMPONENT_ID,
-    encode_components_list,
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AppComponentId,
+    AppComponentSet, DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID,
+    GroupComponentCompatibility, MemberComponentGap, encode_components_list,
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::StorageProvider;
-use cgka_traits::types::GroupId;
+use cgka_traits::types::{GroupId, MemberId};
 use openmls::extensions::{AppDataDictionaryExtension, Extension, Extensions};
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::Proposal;
@@ -88,6 +93,96 @@ pub(crate) fn own_leaf_refresh_extensions(
     Extensions::from_vec(extensions)
         .map(Some)
         .map_err(|error| EngineError::Backend(format!("refreshed leaf extensions: {error:?}")))
+}
+
+/// Components a leaf advertises about its own device rather than a feature
+/// the group can turn on: the support list itself, the account identity proof
+/// (leaf-only, and outside the host's supported set), the device roster (only
+/// device groups) and the device tag (no group may require it). A
+/// GroupContext entry under one of them is no feature this device lacks
+/// either: `0x0001` is the built-in requirement list, a proof entry is
+/// rejected, and a roster entry outside a device group or a device-tag entry
+/// is opaque data to every client, so no update reads it.
+const PER_DEVICE_COMPONENTS: [AppComponentId; 4] = [
+    APP_COMPONENTS_COMPONENT_ID,
+    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+    DEVICE_ROSTER_COMPONENT_ID,
+    DEVICE_TAG_COMPONENT_ID,
+];
+
+fn without_per_device(set: &AppComponentSet) -> AppComponentSet {
+    set.missing_from(&AppComponentSet::new(PER_DEVICE_COMPONENTS))
+}
+
+/// One current leaf: its account, what it advertises, and whether it is this
+/// device's own leaf.
+pub(crate) struct LeafAdvertisement {
+    pub(crate) member: MemberId,
+    pub(crate) advertised: AppComponentSet,
+    pub(crate) own_leaf: bool,
+}
+
+/// [`Engine::group_component_compatibility`] on already-read leaves.
+///
+/// A leaf is outdated when it lacks a component this device supports that
+/// the group does not require. A required component is never a gap: a
+/// current-profile group rejects a leaf without it, and a legacy group
+/// skips that check, so a listed id says nothing about the member's app.
+/// The own leaf is skipped because
+/// account maintenance refreshes it, but it still counts toward its
+/// account's leaves. `unsupported` has two sources: GroupContext entries
+/// this device cannot read (an unrequired entry is allowed and is unknown
+/// data to it), and components every leaf of every other account advertises.
+/// A component only some of them advertise is not something this device
+/// alone keeps the group from using.
+pub(crate) fn component_compatibility(
+    leaves: impl IntoIterator<Item = LeafAdvertisement>,
+    self_member: &MemberId,
+    supported: &AppComponentSet,
+    required: &AppComponentSet,
+    group_entries: &AppComponentSet,
+) -> GroupComponentCompatibility {
+    let candidates = without_per_device(&supported.missing_from(required));
+    let mut member_gaps: Vec<MemberComponentGap> = Vec::new();
+    let mut others: Option<AppComponentSet> = None;
+    for leaf in leaves {
+        if &leaf.member != self_member {
+            others = Some(match others {
+                Some(common) => common.intersection(&leaf.advertised),
+                None => leaf.advertised.clone(),
+            });
+        }
+        let index = match member_gaps.iter().position(|gap| gap.member == leaf.member) {
+            Some(index) => index,
+            None => {
+                member_gaps.push(MemberComponentGap {
+                    member: leaf.member.clone(),
+                    missing: AppComponentSet::default(),
+                    outdated_leaves: 0,
+                    leaves: 0,
+                });
+                member_gaps.len() - 1
+            }
+        };
+        let gap = &mut member_gaps[index];
+        gap.leaves += 1;
+        if leaf.own_leaf {
+            continue;
+        }
+        let missing = candidates.missing_from(&leaf.advertised);
+        if !missing.is_empty() {
+            gap.outdated_leaves += 1;
+            gap.missing.ids.extend(missing.ids);
+        }
+    }
+    member_gaps.retain(|gap| gap.outdated_leaves > 0);
+    let mut unsupported = others.unwrap_or_default();
+    unsupported.ids.extend(group_entries.ids.iter().copied());
+    let unsupported = without_per_device(&unsupported.missing_from(supported));
+    GroupComponentCompatibility {
+        member_gaps,
+        unsupported,
+    }
 }
 
 impl<S: StorageProvider> Engine<S> {
@@ -176,6 +271,46 @@ impl<S: StorageProvider> Engine<S> {
             .map(|own| own.seal(&self.crypto, &self.identity.signer))
             .transpose()?;
         own_leaf_refresh_extensions(leaf, &self.supported_app_components, device_tag)
+    }
+
+    /// Which member accounts have leaves that lack components this device
+    /// supports and the group does not require, and which components this
+    /// device lacks that hold a GroupContext entry or that every other account
+    /// advertises. An advisory read of the local group state; see
+    /// [`component_compatibility`].
+    pub fn group_component_compatibility(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<GroupComponentCompatibility, EngineError> {
+        let mls_group = self.load_live_mls_group(group_id)?;
+        let required = crate::app_components::required_app_components_of_group(&mls_group)?;
+        let own = mls_group.own_leaf_index();
+        let leaves = mls_group
+            .public_group()
+            .treesync()
+            .full_leaves()
+            .map(|(index, leaf)| {
+                Ok(LeafAdvertisement {
+                    member: crate::identity::validated_member_id_of_leaf(leaf)?,
+                    advertised: crate::app_components::app_components_of_leaf(leaf)?,
+                    own_leaf: index == own,
+                })
+            })
+            .collect::<Result<Vec<_>, EngineError>>()?;
+        let group_entries = mls_group
+            .extensions()
+            .app_data_dictionary()
+            .map(|dictionary| {
+                AppComponentSet::new(dictionary.dictionary().entries().map(|entry| entry.id()))
+            })
+            .unwrap_or_default();
+        Ok(component_compatibility(
+            leaves,
+            self.identity.self_id(),
+            &self.supported_app_components,
+            &required,
+            &group_entries,
+        ))
     }
 
     /// Account identifiers whose leaves do not advertise `component_id` yet.
@@ -291,5 +426,178 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn member(byte: u8) -> MemberId {
+        MemberId::new(vec![byte; 32])
+    }
+
+    fn leaf(member_byte: u8, advertised: &[AppComponentId], own_leaf: bool) -> LeafAdvertisement {
+        LeafAdvertisement {
+            member: member(member_byte),
+            advertised: AppComponentSet::new(advertised.iter().copied()),
+            own_leaf,
+        }
+    }
+
+    const FEATURE_A: AppComponentId = 0x800c;
+    const FEATURE_B: AppComponentId = 0x800d;
+    const BASE: AppComponentId = 0x8001;
+    const FOREIGN: AppComponentId = 0xf00a;
+
+    #[test]
+    fn an_account_with_one_old_device_is_reported_once_with_its_counts() {
+        let supported = AppComponentSet::new([BASE, FEATURE_A, FEATURE_B]);
+        let report = component_compatibility(
+            [
+                leaf(1, &[BASE, FEATURE_A, FEATURE_B], true),
+                leaf(2, &[BASE, FEATURE_A, FEATURE_B], false),
+                leaf(2, &[BASE, FEATURE_A], false),
+                leaf(3, &[BASE, FEATURE_A, FEATURE_B], false),
+            ],
+            &member(1),
+            &supported,
+            &AppComponentSet::default(),
+            &AppComponentSet::default(),
+        );
+        assert_eq!(
+            report.member_gaps,
+            vec![MemberComponentGap {
+                member: member(2),
+                missing: AppComponentSet::new([FEATURE_B]),
+                outdated_leaves: 1,
+                leaves: 2,
+            }]
+        );
+        assert!(report.unsupported.is_empty());
+    }
+
+    #[test]
+    fn required_and_per_device_components_are_never_gaps() {
+        let supported = AppComponentSet::new([
+            APP_COMPONENTS_COMPONENT_ID,
+            BASE,
+            FEATURE_A,
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+            DEVICE_TAG_COMPONENT_ID,
+        ]);
+        let report = component_compatibility(
+            [
+                leaf(1, &[APP_COMPONENTS_COMPONENT_ID, BASE, FEATURE_A], true),
+                // A legacy group can list FEATURE_A as required without every
+                // leaf advertising it; that is no gap in the member's app.
+                leaf(2, &[BASE], false),
+            ],
+            &member(1),
+            &supported,
+            &AppComponentSet::new([FEATURE_A]),
+            &AppComponentSet::default(),
+        );
+        assert!(report.member_gaps.is_empty(), "{:?}", report.member_gaps);
+    }
+
+    #[test]
+    fn the_own_leaf_is_not_reported_but_a_sibling_device_is() {
+        let supported = AppComponentSet::new([BASE, FEATURE_B]);
+        let report = component_compatibility(
+            [
+                leaf(1, &[BASE], true),
+                leaf(1, &[BASE], false),
+                leaf(2, &[BASE, FEATURE_B], false),
+            ],
+            &member(1),
+            &supported,
+            &AppComponentSet::default(),
+            &AppComponentSet::default(),
+        );
+        assert_eq!(
+            report.member_gaps,
+            vec![MemberComponentGap {
+                member: member(1),
+                missing: AppComponentSet::new([FEATURE_B]),
+                outdated_leaves: 1,
+                leaves: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn unsupported_needs_every_leaf_of_every_other_account() {
+        let supported = AppComponentSet::new([BASE]);
+        let everyone = component_compatibility(
+            [
+                leaf(1, &[BASE], true),
+                leaf(1, &[BASE], false),
+                leaf(
+                    2,
+                    &[
+                        BASE,
+                        FOREIGN,
+                        ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                        DEVICE_TAG_COMPONENT_ID,
+                    ],
+                    false,
+                ),
+                leaf(
+                    3,
+                    &[BASE, FOREIGN, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID],
+                    false,
+                ),
+            ],
+            &member(1),
+            &supported,
+            &AppComponentSet::default(),
+            &AppComponentSet::default(),
+        );
+        assert_eq!(everyone.unsupported, AppComponentSet::new([FOREIGN]));
+        assert!(everyone.member_gaps.is_empty());
+
+        let some = component_compatibility(
+            [
+                leaf(1, &[BASE], true),
+                leaf(2, &[BASE, FOREIGN], false),
+                leaf(3, &[BASE, FOREIGN], false),
+                leaf(3, &[BASE], false),
+            ],
+            &member(1),
+            &supported,
+            &AppComponentSet::default(),
+            &AppComponentSet::default(),
+        );
+        assert!(some.unsupported.is_empty(), "one old device of 3 lacks it");
+
+        let alone = component_compatibility(
+            [leaf(1, &[BASE], true), leaf(1, &[BASE, FOREIGN], false)],
+            &member(1),
+            &supported,
+            &AppComponentSet::default(),
+            &AppComponentSet::default(),
+        );
+        assert!(alone.unsupported.is_empty(), "no other account");
+    }
+
+    #[test]
+    fn group_context_entries_this_device_cannot_read_are_unsupported() {
+        // The host's set never lists the built-in `0x0001`.
+        let supported = AppComponentSet::new([BASE]);
+        let report = component_compatibility(
+            [
+                leaf(1, &[APP_COMPONENTS_COMPONENT_ID, BASE], true),
+                leaf(2, &[APP_COMPONENTS_COMPONENT_ID, BASE, FOREIGN], false),
+                leaf(3, &[APP_COMPONENTS_COMPONENT_ID, BASE], false),
+            ],
+            &member(1),
+            &supported,
+            &AppComponentSet::new([APP_COMPONENTS_COMPONENT_ID, BASE]),
+            &AppComponentSet::new([
+                APP_COMPONENTS_COMPONENT_ID,
+                BASE,
+                FOREIGN,
+                DEVICE_ROSTER_COMPONENT_ID,
+                DEVICE_TAG_COMPONENT_ID,
+            ]),
+        );
+        assert_eq!(report.unsupported, AppComponentSet::new([FOREIGN]));
     }
 }

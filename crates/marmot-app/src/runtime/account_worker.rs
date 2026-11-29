@@ -476,6 +476,10 @@ pub(crate) enum AccountWorkerCommand {
         group_id: GroupId,
         respond: ReadReply<Result<crate::AppAccountDevicesActivation, AppError>>,
     },
+    GroupComponentCompatibility {
+        group_id: GroupId,
+        respond: ReadReply<Result<crate::AppGroupComponentCompatibility, AppError>>,
+    },
     EnableAccountDevices {
         group_id: GroupId,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -5133,6 +5137,18 @@ async fn handle_startup_hydration_command(
             let _ = client.runtime.ensure_group_hydrated(&group_id);
             let _ = reply(respond, client.group_push_debug_info(&group_id), client);
         }
+        AccountWorkerCommand::GroupComponentCompatibility {
+            group_id,
+            mut respond,
+        } => {
+            respond.dispatched();
+            let _ = client.runtime.ensure_group_hydrated(&group_id);
+            let _ = reply(
+                respond,
+                client.group_component_compatibility(&group_id),
+                client,
+            );
+        }
         AccountWorkerCommand::AccountDevicesActivation {
             group_id,
             mut respond,
@@ -6856,6 +6872,14 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
+        AccountWorkerCommand::GroupComponentCompatibility { group_id, respond } => {
+            Box::pin(async move {
+                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let result = client.group_component_compatibility(&group_id);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::AccountDevicesActivation { group_id, respond } => {
             Box::pin(async move {
                 let _ = client.runtime.ensure_group_hydrated(&group_id);

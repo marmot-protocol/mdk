@@ -1112,6 +1112,17 @@ where
         Ok(self.session.disbanding_support_blockers(group_id)?)
     }
 
+    /// Member accounts whose leaves lack components this device supports, and
+    /// the components this device lacks that the group holds data for or every
+    /// other account advertises.
+    /// Advisory; see [`cgka_engine::engine::Engine::group_component_compatibility`].
+    pub fn group_component_compatibility(
+        &self,
+        group_id: &GroupId,
+    ) -> AccountResult<cgka_traits::app_components::GroupComponentCompatibility> {
+        Ok(self.session.group_component_compatibility(group_id)?)
+    }
+
     /// Why this device cannot turn on `marmot.group.account-devices.v1` in
     /// `group_id` now, or `None` when it can. The send intent repeats the
     /// check when its Commit is prepared.

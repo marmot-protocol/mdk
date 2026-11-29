@@ -1113,6 +1113,12 @@ Current caller permissions plus per-member action availability.
 
 Install lifecycle-v1 and require it in one admin Commit.
 
+### `Marmot::group_component_compatibility`
+
+**Current.**
+
+Which members run an app that lacks group features this device supports, and which group features this device lacks. `member_gaps` names each member account with at least one outdated device, the MLS app component ids those devices lack (`0x800c` disbanding, `0x800d` linked devices) and how many of its devices are outdated. It covers the account's other devices but never this device, which account maintenance refreshes. `unsupported_app_components` lists ids this device does not support that the group holds data for or that every device of every other member advertises; they may come from another client, so updating this app does not always add them. Read it for a group screen, not per chat-list row: it walks the group's ratchet tree. It is advisory and changes after any Commit; a device that updated shows as current only after its next Commit.
+
 ### `Marmot::account_devices_activation`
 
 **Current.**

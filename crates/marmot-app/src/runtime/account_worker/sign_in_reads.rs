@@ -249,6 +249,7 @@ impl AccountWorkerCommand {
             | Self::HydrateGroups { .. }
             | Self::EnableGroupDisbanding { .. }
             | Self::AccountDevicesActivation { .. }
+            | Self::GroupComponentCompatibility { .. }
             | Self::EnableAccountDevices { .. }
             | Self::DisbandGroup { .. }
             | Self::AcknowledgeDisbandFailure { .. }

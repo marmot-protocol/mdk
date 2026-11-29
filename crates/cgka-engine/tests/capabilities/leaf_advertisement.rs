@@ -354,3 +354,49 @@ async fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
         "one self-update refreshes a legacy leaf"
     );
 }
+
+#[tokio::test]
+async fn compatibility_names_the_old_member_and_tells_the_old_build_what_it_lacks() {
+    let mut alice = Device::old(b"alice-compat");
+    let mut bob = Device::old(b"bob-compat");
+    let gid = old_group(&mut alice, &mut bob).await;
+    let bob_member = MemberId::new(pad32(b"bob-compat"));
+
+    let before = alice.engine.group_component_compatibility(&gid).unwrap();
+    assert!(before.member_gaps.is_empty(), "same build, nothing missing");
+    assert!(before.unsupported.is_empty(), "{:?}", before.unsupported);
+
+    alice.upgrade();
+    commit_and_deliver(
+        &mut alice.engine,
+        &mut bob.engine,
+        &gid,
+        SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        },
+        &bob.clock,
+    )
+    .await;
+
+    let upgraded = alice.engine.group_component_compatibility(&gid).unwrap();
+    assert_eq!(upgraded.member_gaps.len(), 1);
+    let gap = &upgraded.member_gaps[0];
+    assert_eq!(gap.member, bob_member);
+    assert_eq!(
+        gap.missing.ids.iter().copied().collect::<Vec<_>>(),
+        vec![NEW]
+    );
+    assert_eq!((gap.outdated_leaves, gap.leaves), (1, 1));
+    assert!(upgraded.unsupported.is_empty());
+
+    let old = bob.engine.group_component_compatibility(&gid).unwrap();
+    assert!(
+        old.member_gaps.is_empty(),
+        "alice advertises everything bob has"
+    );
+    assert_eq!(
+        old.unsupported.ids.iter().copied().collect::<Vec<_>>(),
+        vec![NEW],
+        "every other member advertises a component bob's build lacks"
+    );
+}

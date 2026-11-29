@@ -290,6 +290,52 @@ impl From<Option<cgka_traits::error::AccountDevicesActivationRefusal>>
     }
 }
 
+/// A member account whose devices run an app that lacks group features this
+/// device supports (mdk#3869).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppMemberComponentGap {
+    pub member_id_hex: String,
+    /// Component ids the account's outdated devices lack, ascending.
+    pub missing_app_components: Vec<u16>,
+    /// Devices of the account that lack at least one of them.
+    pub outdated_device_count: u32,
+    /// Every device of the account in the group.
+    pub device_count: u32,
+}
+
+/// Which members run an app that lacks group features this device supports,
+/// and which group features this device's app lacks (mdk#3869). Read from
+/// the local group state; advisory.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppGroupComponentCompatibility {
+    /// Member accounts with at least one outdated device. This device's own
+    /// leaf is never counted; maintenance refreshes it.
+    pub member_gaps: Vec<AppMemberComponentGap>,
+    /// Component ids this app does not support that the group holds data for,
+    /// or that every device of every other member advertises, ascending.
+    pub unsupported_app_components: Vec<u16>,
+}
+
+impl From<cgka_traits::app_components::GroupComponentCompatibility>
+    for AppGroupComponentCompatibility
+{
+    fn from(value: cgka_traits::app_components::GroupComponentCompatibility) -> Self {
+        Self {
+            member_gaps: value
+                .member_gaps
+                .into_iter()
+                .map(|gap| AppMemberComponentGap {
+                    member_id_hex: hex::encode(gap.member.as_slice()),
+                    missing_app_components: gap.missing.ids.into_iter().collect(),
+                    outdated_device_count: gap.outdated_leaves,
+                    device_count: gap.leaves,
+                })
+                .collect(),
+            unsupported_app_components: value.unsupported.ids.into_iter().collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppProtocolProfile {

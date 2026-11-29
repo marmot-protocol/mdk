@@ -3843,6 +3843,19 @@ impl AppClient {
         Ok(send_summary_from_effects(&effects))
     }
 
+    /// Which members run an app that lacks group features this device
+    /// supports, and which features this app lacks that the group holds data
+    /// for or every other member supports (mdk#3869). An advisory read of the
+    /// local ratchet tree for group details; it walks every leaf, so it is not
+    /// part of the published group state.
+    pub fn group_component_compatibility(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<crate::AppGroupComponentCompatibility, AppError> {
+        self.ensure_group(group_id)?;
+        Ok(self.runtime.group_component_compatibility(group_id)?.into())
+    }
+
     /// Whether this device can turn on account-devices in `group_id` now. An
     /// advisory read for offering the action; [`Self::enable_account_devices`]
     /// checks again on the state its Commit is prepared on.

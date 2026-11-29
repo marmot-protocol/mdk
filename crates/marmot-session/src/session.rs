@@ -2477,6 +2477,14 @@ impl AccountDeviceSession {
         self.engine.disbanding_support_blockers(group_id)
     }
 
+    /// See [`cgka_engine::engine::Engine::group_component_compatibility`].
+    pub fn group_component_compatibility(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<cgka_traits::app_components::GroupComponentCompatibility, EngineError> {
+        self.engine.group_component_compatibility(group_id)
+    }
+
     /// Why this device cannot turn on `marmot.group.account-devices.v1` in
     /// `group_id` now, or `None` when it can. Aggregate: never which members
     /// or devices block it.
