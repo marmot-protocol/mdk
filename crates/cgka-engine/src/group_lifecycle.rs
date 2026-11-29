@@ -1257,6 +1257,36 @@ impl<S: StorageProvider> Engine<S> {
             .any(|candidate| candidate.rejoin.is_some()))
     }
 
+    /// Whether any stored rejoin offer is currently actionable by
+    /// [`Self::rejoin_retry`] without explicit user confirmation: a rejoin
+    /// offer whose group is `removed` or `unrecoverable` (and not disbanded)
+    /// and either undecodable (to be retired) or not quarantined.
+    ///
+    /// Manual rejoin offers on healthy live groups await explicit
+    /// [`Self::confirm_group_rejoin`] / [`Self::decline_group_rejoin`] and are
+    /// skipped by `rejoin_retry`, so they do not keep maintenance owed.
+    pub fn has_retryable_rejoin_offers(&self) -> Result<bool, EngineError> {
+        for candidate in self.storage.list_welcomes()? {
+            if candidate.rejoin.is_none() {
+                continue;
+            }
+            let group = match self.stored_group_record(&candidate.group_id) {
+                Ok(Some(group)) => group,
+                Ok(None) | Err(EngineError::UnknownGroup(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            if (!group.removed && !group.unrecoverable) || group.disbanded.is_some() {
+                continue;
+            }
+            if serde_json::from_slice::<TransportMessage>(&candidate.welcome_bytes).is_err()
+                || self.quarantined_reason(&candidate.group_id).is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Retry stored offers after trusted removal or Unrecoverable repair.
     /// The caller unseals each eligible offer before asking for the next one.
     pub fn rejoin_retry(&mut self) -> Result<RejoinRetry<'_, S>, EngineError> {

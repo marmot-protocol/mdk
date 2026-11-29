@@ -51,8 +51,6 @@ pub(crate) struct EpochGapHolds {
     /// Each group whose due self-update the epoch-gap hold holds, and when
     /// that hold ends.
     pub(crate) held: Vec<(cgka_traits::GroupId, cgka_traits::Timestamp)>,
-    /// A group is unrecoverable.
-    pub(crate) unrecoverable: bool,
     /// A group could not be read now.
     pub(crate) group_unread: bool,
 }
@@ -201,19 +199,14 @@ impl AppClient {
 
     /// Each live group whose due self-update the epoch-gap hold holds now,
     /// with the second that hold ends: 24 h after the gap opened (mdk#2258).
-    /// Also whether a group is unrecoverable, and whether a group could not
-    /// be read now, such as one not yet hydrated, which leaves the others'
-    /// due times standing and counts as owed.
+    /// Also whether a group could not be read now, such as one not yet
+    /// hydrated, which leaves the others' due times standing and counts as
+    /// owed.
     pub(crate) fn epoch_gap_hold_ends(&self) -> Result<EpochGapHolds, super::AppError> {
         let now_ms = super::recovery::wall_now_ms()?;
         let mut held = Vec::new();
-        let mut unrecoverable = false;
         let mut group_unread = false;
         for group_id in self.runtime.live_group_ids()? {
-            unrecoverable |= matches!(
-                self.runtime.epoch_state(&group_id),
-                Some(cgka_traits::EpochState::Unrecoverable { .. })
-            );
             let Ok(record) = self.runtime.group_record(&group_id) else {
                 group_unread = true;
                 continue;
@@ -225,19 +218,11 @@ impl AppClient {
                 held.push((group_id, cgka_traits::Timestamp(until_ms.div_ceil(1_000))));
             }
         }
-        Ok(EpochGapHolds {
-            held,
-            unrecoverable,
-            group_unread,
-        })
+        Ok(EpochGapHolds { held, group_unread })
     }
 
     fn try_maintenance_due(&self) -> Result<marmot_session::MaintenanceDue, super::AppError> {
-        let EpochGapHolds {
-            held,
-            unrecoverable,
-            group_unread,
-        } = self.epoch_gap_hold_ends()?;
+        let EpochGapHolds { held, group_unread } = self.epoch_gap_hold_ends()?;
         let mut due = self.runtime.maintenance_due(&held)?;
         let mut at = |at: u64| {
             due.at = Some(due.at.map_or(cgka_traits::Timestamp(at), |earliest| {
@@ -264,12 +249,13 @@ impl AppClient {
         if let Some(next) = device_groups.at {
             at(next);
         }
-        if unrecoverable
-            || group_unread
-            || reinvite_owed
-            || device_groups.owed
-            || self.runtime.has_rejoin_offers()?
-        {
+        // Automatic rejoin retries only run when maintenance passes are active,
+        // and only act on offers for removed/unrecoverable groups (never manual
+        // rejoin offers awaiting user confirmation on healthy live groups).
+        let rejoin_retry_owed = !self.runtime.maintenance_is_paused()
+            && self.maintenance_passes()? == super::MaintenancePasses::Run
+            && self.runtime.has_retryable_rejoin_offers()?;
+        if group_unread || reinvite_owed || device_groups.owed || rejoin_retry_owed {
             due.retry_while_owed = true;
         }
         Ok(due)

@@ -39,6 +39,23 @@ struct RecipientState {
     coordinators: Vec<MemberId>,
 }
 
+/// Whether `state` brings fresh coordinator-set or epoch evidence relative to
+/// `record`, which unparks a parked recipient episode or resets an active one.
+fn recipient_recovery_fresh_evidence(record: &Record, state: &RecipientState) -> bool {
+    record.candidate_set_hash != Some(state.candidate_set_hash)
+        || record.native_epoch.is_none_or(|epoch| state.epoch > epoch)
+}
+
+/// Whether `prepare_group_recovery` must immediately replace `record` without
+/// waiting for `record.expires_at`: fresh evidence arrived (even if parked), or
+/// the local branch token moved on an unparked episode with attempts left.
+fn recipient_recovery_needs_immediate_replacement(record: &Record, state: &RecipientState) -> bool {
+    recipient_recovery_fresh_evidence(record, state)
+        || (record.phase != Phase::Parked
+            && Some(state.token) != record.local_state_token
+            && record.total_attempts < MAX_RECIPIENT_ATTEMPTS)
+}
+
 impl<A, R, K> AccountDeviceRuntime<A, R, K>
 where
     A: TransportAdapter,
@@ -148,15 +165,20 @@ where
     }
 
     /// When group recovery next has work, in unix seconds (mdk#3265), and
-    /// whether a coordinator still has a grant or publication under way,
-    /// which is advanced once per run and retried every 15 s while it lasts.
-    /// It mirrors what [`Self::prepare_group_recovery`] does with each record:
-    /// a live request is retried at its `retry_at`, and one past its expiry
-    /// still has work then — a recipient is renewed, or parked once out of
-    /// attempts, and a coordinator is deleted once its commit cooldown has
-    /// also passed. A publication is retried at its `retry_at` whatever its
-    /// expiry, and a completed commit that was withdrawn is owed until it is
-    /// published again. `None` when no record has work.
+    /// whether immediate preparation or coordination is owed (retried every
+    /// 15 s while it lasts). It mirrors what [`Self::prepare_group_recovery`]
+    /// does with each record: a live request is retried at its `retry_at`, and
+    /// one past its expiry still has work then — a recipient is renewed, or
+    /// parked once out of attempts, and a coordinator is deleted once its
+    /// commit cooldown has also passed. A recipient record wakes immediately
+    /// when its group has recovered (stale cleanup), when fresh evidence
+    /// arrives (even while parked), or when its local state token changes with
+    /// attempts remaining, and a newly `Unrecoverable` group with no recipient
+    /// record wakes immediately while below `MAX_RECIPIENT_JOBS`. A truly
+    /// parked recipient with no fresh evidence stays quiescent. A publication
+    /// is retried at its `retry_at` whatever its expiry, and a completed
+    /// commit that was withdrawn is owed until it is published again. `None`
+    /// when no record has a scheduled time.
     pub(super) fn group_recovery_due(&self) -> AccountResult<(Option<u64>, bool)> {
         if self.maintenance_paused {
             return Ok((None, false));
@@ -169,6 +191,7 @@ where
             .map_err(SessionError::from)?;
         let mut next = None::<u64>;
         let mut coordinating = false;
+        let mut recipient_count = 0usize;
         for record in &records {
             // The run retries a request only before it expires, and never
             // one that is complete, parked or out of attempts.
@@ -176,12 +199,40 @@ where
                 && record.retry_at < record.expires_at
                 && !matches!(record.phase, Phase::Complete | Phase::Parked);
             let at = match record.role {
-                Role::Recipient if record.phase == Phase::Parked => continue,
-                Role::Recipient if record.total_attempts >= MAX_RECIPIENT_ATTEMPTS => {
-                    record.expires_at
+                Role::Recipient => {
+                    recipient_count += 1;
+                    match self.session.engine.check_group_live(&record.group_id) {
+                        Err(EngineError::GroupNotHydrated(_)) => {
+                            if record.phase == Phase::Parked {
+                                continue;
+                            }
+                        }
+                        Err(EngineError::UnknownGroup(_)) => continue,
+                        Err(error) => return Err(error.into()),
+                        Ok(()) => match self.recipient_recovery_state(&record.group_id)? {
+                            None => {
+                                coordinating = true;
+                                continue;
+                            }
+                            Some(state) => {
+                                if recipient_recovery_needs_immediate_replacement(record, &state) {
+                                    coordinating = true;
+                                    continue;
+                                }
+                                if record.phase == Phase::Parked {
+                                    continue;
+                                }
+                            }
+                        },
+                    }
+                    if record.total_attempts >= MAX_RECIPIENT_ATTEMPTS {
+                        record.expires_at
+                    } else if retried {
+                        record.retry_at
+                    } else {
+                        record.expires_at
+                    }
                 }
-                Role::Recipient if retried => record.retry_at,
-                Role::Recipient => record.expires_at,
                 // Quarantine keeps publication debt, but the run neither
                 // retries nor deletes the record.
                 Role::Coordinator if self.recovery_group_quarantined(&record.group_id) => continue,
@@ -208,6 +259,20 @@ where
                 }
             };
             next = Some(next.map_or(at, |next| next.min(at)));
+        }
+        if !coordinating && recipient_count < MAX_RECIPIENT_JOBS {
+            for group_id in self.session.engine.unrecoverable_group_ids() {
+                if records
+                    .iter()
+                    .any(|record| record.role == Role::Recipient && record.group_id == group_id)
+                {
+                    continue;
+                }
+                if self.recipient_recovery_state(&group_id)?.is_some() {
+                    coordinating = true;
+                    break;
+                }
+            }
         }
         Ok((next, coordinating))
     }
@@ -334,13 +399,10 @@ where
                         .delete_group_recovery(&record.group_id, record.role, &record.request_id)
                         .map_err(SessionError::from)?;
                 } else if let Some(state) = state {
-                    let hash = state.candidate_set_hash;
-                    let evidence = record.candidate_set_hash != Some(hash)
-                        || record.native_epoch.is_none_or(|epoch| state.epoch > epoch);
-                    if evidence
+                    let evidence = recipient_recovery_fresh_evidence(record, &state);
+                    if recipient_recovery_needs_immediate_replacement(record, &state)
                         || (record.phase != Phase::Parked
-                            && (record.expires_at <= now
-                                || Some(state.token) != record.local_state_token)
+                            && record.expires_at <= now
                             && record.total_attempts < MAX_RECIPIENT_ATTEMPTS)
                     {
                         if let Some(mut replacement) =

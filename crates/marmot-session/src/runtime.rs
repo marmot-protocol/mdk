@@ -1557,6 +1557,10 @@ where
         self.session.has_rejoin_offers()
     }
 
+    pub fn has_retryable_rejoin_offers(&self) -> SessionResult<bool> {
+        self.session.has_retryable_rejoin_offers()
+    }
+
     pub async fn retry_rejoins_after_trusted_removal(&mut self) -> SessionResult<bool> {
         self.session.retry_rejoins_after_trusted_removal().await
     }

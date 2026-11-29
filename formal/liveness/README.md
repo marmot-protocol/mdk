@@ -33,6 +33,16 @@ The unfair configuration omits those assumptions. Infinite valid self-updates vi
 enabled administrative action that is never chosen violates fair scheduling. Marmot v1 makes no progress guarantee in
 either execution.
 
+In production scheduling (`group_recovery_due`, `has_retryable_rejoin_offers`, `recovery_owed_given`), `SF_vars(RepairJoiner)`
+applies to enabled repair transitions only. Bounded automatic rejoin episodes that exhaust their retry budget park
+(`Phase::Parked`), exhausted epoch-gap obligations park (`NeedsDeepRepair`), and manual rejoin offers on healthy live
+groups wait for explicit user confirmation (`confirm_group_rejoin` / `decline_group_rejoin`); `prepare_group_recovery`,
+`rejoin_retry`, and `epoch_gap::visit` already skip those states, so the scheduler stays quiescent while they hold.
+Every enabled repair step still wakes maintenance immediately—a newly `Unrecoverable` group without a recovery row,
+fresh evidence (`candidate_set_hash`, `native_epoch`) or a `local_state_token` change on a recipient row, stale-row
+cleanup, a retryable rejoin offer on a removed or unrecoverable non-disbanded group, or an explicit `retry_group_rejoin`
+/ `confirm_group_rejoin`—with the worker's `session_maintenance_late` watchdog as backstop.
+
 ## Rust mirror
 
 The Rust/Stateright mirror is
