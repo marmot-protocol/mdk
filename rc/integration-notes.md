@@ -1,18 +1,18 @@
-# MDK 0.19.0 → 0.20.0-rc.4 Integration Guide
+# MDK 0.19.0 → 0.20.0-rc.5 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.19.0` (`3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`)
-- **Target:** `0.20.0-rc.4` (`07567caf0814fa0f5688c5da83a7209f94c71e03`)
+- **Target:** `0.20.0-rc.5` (`1b5dbc47111a046752daa1cfa20da724768af63b`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
 
 - UniFFI breaking ABI changes (11): changed UniFFI type `LocalSendStatusFfi`, changed UniFFI type `MarmotEventFfi`, changed UniFFI type `MarmotKitError`, changed UniFFI type `MarmotOptions`, changed UniFFI type `NotificationTrafficClassFfi`
 - C ABI breaking changes (11): changed C type `MarmotClientOptions`, changed C type `MarmotEvent`, changed C type `MarmotEvent_Tag`, changed C type `MarmotLocalSendStatus`, changed C type `MarmotNotificationTrafficClass`
-- SQLite storage migrations (14): migrations.rs, migrations.rs, 0219_agent_item_order.rs, 0220_chat_activity_creation_fallback.rs, 0221_agent_item_expired_targets.rs
+- SQLite storage migrations (15): migrations.rs, migrations.rs, 0219_agent_item_order.rs, 0220_chat_activity_creation_fallback.rs, 0221_agent_item_expired_targets.rs
 - Pending changelog.d fragment contains `### Breaking changes`
-- Commit trailer `Release-Impact: minor` (8): 2376a640d (Start empty account databases from a migration baseline (#3609)), 3cb8e4a86 (Add unified opt-in onboarding flags across Rust, UniFFI, and C (#3775)), a3228a2c5 (Retire dead reconcile_subscription stack and bound dry-run NEG deadline (#3789))
+- Commit trailer `Release-Impact: minor` (9): 2376a640d (Start empty account databases from a migration baseline (#3609)), 3cb8e4a86 (Add unified opt-in onboarding flags across Rust, UniFFI, and C (#3775)), a3228a2c5 (Retire dead reconcile_subscription stack and bound dry-run NEG deadline (#3789))
 
 ## Storage migrations (required upgrade coordination)
 
@@ -30,6 +30,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `crates/storage-sqlite/src/base/migrations/0226_local_submission_refused.rs`
 - `crates/storage-sqlite/src/base/migrations/0227_welcome_expiry_mark.rs`
 - `crates/storage-sqlite/src/base/migrations/0228_canonicalize_group_id_hex.rs`
+- `crates/storage-sqlite/src/base/migrations/0229_unsealed_welcome.rs`
 - `crates/storage-sqlite/src/base/migrations/baseline.sql`
 - `crates/storage-sqlite/src/shared/migrations.rs`
 
@@ -65,6 +66,16 @@ This release advances the SQLite account schema. Downgrade across these migratio
   `Settled(WelcomeSettlement::Expired)` now means a Welcome marked expired, at any clock (mdk#3589).
 - `Engine::own_account_leaves_tagged_by` returns each leaf's signature key with the slot its tag read as.
 - `Engine::queue_app_message_with_audit_context` takes the intent's `only_to_members`.
+- The engine no longer seals or unseals the account inbox (mdk#3498). Sends and creates return unsealed
+  `OutboundWelcome`s; bind the sealed messages with `Engine::bind_sealed_welcomes`, together with the commit's first
+  fanout write when it has one. `ingest` stops at `IngestOutcome::InboxSealed` for a Welcome addressed to this
+  client; pass the unseal result to `ingest_unsealed`. To keep wire provenance across unsealing, use
+  `Engine::begin_ingest_with_audit_context` and pass its continuation to `ingest_unsealed_with_audit_context`.
+  `confirm_group_rejoin` takes the unsealed offer. Read it with `stored_welcome`, which takes the confirmation's
+  `local_state_token` and refuses a stale one before anything is unsealed.
+  `Engine::rejoin_retry` yields one eligible stored offer at a time. Unseal each offer and apply its result before
+  asking for the next one.
+  `Engine::transport_peeler` is removed.
 - Implement `EntropySource::fill_bytes` to supply engine randomness. The system default is `OsEntropy`.
   Direct callers of `Identity::load_or_generate` pass the MLS crypto provider used to generate new signers (mdk#3497).
 - `open_history`, `open_with_recovery_key`, and the corresponding `Engine` methods now return redacted-`Debug`
@@ -144,6 +155,9 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `StorageOpenProgress` is now `#[non_exhaustive]` and adds `StorageOpenProgress::MigrationBatchFinished`, which
   reports the number of ledger entries committed by the fresh-account baseline. Exhaustive matches outside
   `storage-sqlite` need a wildcard arm (and may handle `MigrationBatchFinished`).
+- Schema migration 0229 gates the stored-message payload tag 17, which carries a Welcome the engine staged before the
+  session sealed it (mdk#3498). The migration changes no table; older binaries refuse schema 229, because they cannot
+  decode that tag. Downgrade is not supported.
 - `MoveRejectedSlot` drops `tag_signature_key`: a move's carried `removed` records go into the destination with no
   key (marmot#520). Facts captured before keep reading; the stored key is ignored.
 - `SqliteStorageOptions::cipher_compatibility` and `SqlCipherHardening::cipher_compatibility` (`1..=4`) are now
@@ -167,6 +181,15 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `MARMOT_APP_EVENT_KIND_AGENT_ACTIVITY` and `MARMOT_APP_EVENT_KIND_AGENT_OPERATION` become
   `MARMOT_APP_EVENT_KIND_AGENT_ITEM` and `MARMOT_APP_EVENT_KIND_AGENT_REQUEST`, and the old shape's tag constants
   (`AGENT_ACTIVITY_STATUS_TAG`, `AGENT_OPERATION_*_TAG`) are removed.
+- The account inbox leaves `TransportPeeler` for the new async `InboxSealer` (mdk#3498): `peel_welcome`,
+  `wrap_welcome`, `wrap_welcome_with_metadata` and `wrap_group_recovery` are gone, and the remaining group-message
+  methods are synchronous. `SendResult`'s and `AutoPublish`'s `welcomes` are unsealed `OutboundWelcome`s; a caller
+  seals each and returns it as a `SealedWelcome`. `CgkaEngine::ingest` answers `IngestOutcome::InboxSealed` for a
+  Welcome addressed to this client, finished by the new `ingest_unsealed`; `join_welcome` takes the unsealed
+  content. `StoredMessagePayload::UnsealedWelcome` (tag 17) holds a Welcome until it is bound or, for a founding
+  Welcome, its delivery deadline passes.
+  `WelcomeSizeCheck::oversized_welcome` takes `OutboundWelcome`s, and `TransportAdapter::size_class_over_event_len`
+  judges an event by its length.
 - Implement `EntropySource::fill_bytes` to supply entropy (mdk#3497). The default `next_u64` reads eight
   little-endian bytes from that source.
 - `RosterTagKeyStorage` gains `hold_roster_tag_keys_as_removed`, which marks a slot's unexpired keys as held as
@@ -224,6 +247,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   `min_epoch..=group.epoch`, for active epoch-gap handoffs across partial advances.
 - `Engine::stored_outbound_welcome_status`, an outbound Welcome's status read from its stored rows without the
   live-group gate, for the sender's invite delivery view (mdk#1706).
+- `Engine::unsealed_owed_welcomes` lists founding Welcomes a create left unsealed, for maintenance to seal (mdk#3498).
 - Add NIP-46 remote-signing support to `wn` and `wnd`:
   - `wn login --bunker-stdin` / `wn accounts nip46 login --bunker-stdin` read `bunker://` URIs from stdin (rejecting NIP-46 URIs on argv), review and confirm permissions (interactively or via `--approve-permissions`), connect, and log in via `MarmotAppRuntime::nip46_login` with optional `--default-relays` and `--bootstrap-relays` (publishing missing relay lists to the default relays).
   - `wn login --nostrconnect` / `wn accounts nip46 login --nostrconnect` support client-initiated `nostrconnect://` pairing (printing the pairing offer URI before awaiting `connect` and login, both locally and streamed through `wnd`).
@@ -322,6 +346,8 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `InviteDeliveryProblemFfi::InboxLookupFailed` (mdk#2261): no usable inbox relay is known for the recipient and MDK's
   latest lookup of their inbox relay list failed; MDK looks it up again at its next retry. A host that matches the enum
   exhaustively must handle it.
+- `SqliteAppStorage::recovery_recheck_owed_seconds`, which reads covered and retired re-check seconds for a batch of
+  `(route, relay, since, until)` units under one connection lock instead of per-unit queries.
 - `recovery_unit_debts` reads many units' debts, each with its unit state, and `staged_recovery_first_seconds`
   reads the oldest staged second in many ranges, each under one connection lock.
 - `renew_roster_tag_keys` updates `last_seen_at` for a slot's unexpired roster tag keys in one statement and leaves
@@ -393,6 +419,14 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - Maintenance queues an MLS self-update as soon as it detects stale chat capabilities, instead of scheduling it up to
   five days out. The quiet period, contention jitter, and commit safety checks still apply.
 - `RelayHealthChanged` also fires when an inbox check changes a relay's state, never when one confirms it.
+- The engine no longer awaits the account signer, which may be a remote NIP-46 signer (mdk#3498). Welcomes and
+  recovery control are sealed and unsealed by an `InboxSealer` that `marmot-session` owns: pass one to
+  `SessionConfig::new` or `SessionConfig::with_storage` (for Nostr, `NostrInboxSealer::new(signer, clock)`), and
+  build `NostrMlsPeeler` without a signer. A new chat whose Welcomes cannot be sealed is still created; maintenance
+  delivers already sealed Welcomes before trying the signer for unsealed ones. It marks an unsealed Welcome expired
+  at its deadline without asking the signer. Prepared invites and recovery Adds bind their sealed Welcome rows
+  with the first commit fanout. If an invite is dropped during sealing or preflight, maintenance attempts to roll
+  it back and retries a failed rollback.
 - Replaced dated nightly pre-releases (`*-nightly.YYYYMMDD`, `nightly-meta/latest.json`) with daily canary-gated SemVer Release Candidates (`<track>-vX.Y.Z-rc.N`, `rc-meta:rc/latest.json` schema 2, `rc/signature_delta.json`) and one-click Stable promotion (`promote-release.yml` / `just promote-rc`).
 - Migrated strict directory reads (`fetch_directory_events_with_completion`) in `transport-nostr` onto chunked `FiniteRequests` using per-REQ raw-vs-admitted EVENT accounting (`raw_items == received_items`) and retired the duplicate `DirectoryWireTransport` wrapper.
 - `SendIntent::UnlinkDevice` may keep the removed leaf's signature key in the slot's `removed` record once that leaf
@@ -500,6 +534,9 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `UnlinkedPublishGate` now caches per-account resolution without rescanning `account.json` on every call and always returns the shared account stop handle so recovery or `lift_failed_link_publish_stop` unblocks existing publishers after transient lookup errors.
 - Dropping `subscribe_messages`, `subscribe_timeline_messages`, `subscribe_chats`, `subscribe_group_state`, or `subscribe_notifications` now exits its background forwarding task immediately instead of leaking broadcast receivers until runtime shutdown.
 - Hardened low-level runtime hygiene in `marmot-app`: replaced unchecked mutex `.lock().unwrap()` calls in `client/sync.rs`, stopped emitting rejected or device-group-kind application messages into `SyncSummary.events`, and made reconnect `drain_deferred_hydration` cancellation-aware on shutdown.
+- Batched the recovery runner's re-check survey into one storage read and reused the unit states and relay cooldowns
+  already loaded by the debt survey, eliminating hundreds of per-unit SQLite lock acquisitions on every recovery step
+  for accounts with many chats.
 - `wn-agent` answers a control request it cannot read with an `error` response instead of closing the connection
   silently (mdk#2242): `unsupported_protocol` for a missing or wrong `marmot_agent_control`, `unknown_request` for an
   unknown `type`, and `invalid_request` for anything else, naming a missing or repeated field and echoing the request
@@ -573,6 +610,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   socket binds serialize staging within a process so concurrent same-PID binds cannot collide.
 - Odin hosts can statically link the Markdown parser without duplicate runtime symbols. The parser also builds for
   GNU Windows targets with LLVM-MinGW.
+- Paced due maintenance `SelfUpdate` commits to at most two per maintenance pass, prioritizing manual and post-join rotations ahead of periodic leaf-refresh backlogs so multi-group upgrades or resumes do not trigger burst commit storms.
 - A finite history read whose caller stops polling it while its REQ waits to be queued no longer holds up live
   events on that relay connection. Before, the read could hold the SDK's subscription lock until it was polled
   again.
@@ -587,6 +625,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `marmot-app`: Blossom uploads and deletions now complete host and dial-safety validation before signing BUD-01 authorization events.
 - `marmot-app`: Host-facing Welcome redelivery now enforces group visibility so internal device-group Welcomes remain hidden from host redelivery calls.
 - Bounded active dry-run NIP-77 comparisons in `transport-nostr-adapter` (`sync_watching_neg_cap_detailed`) by the caller's `deadline`, so a relay sending non-converging `NEG-MSG` frames that continually reset `idle_timeout` cannot hold a per-relay NEG permit indefinitely.
+- Stopped the account worker from retrying epoch-pinned invitation-decision sends on every unrelated loop turn while the trusted device group is still settling a local commit or pending convergence inputs.
 - Hardened `storage-sqlite` database opening, deletion, compaction, and directory/media-catalog operations: SQLCipher
   compatibility and busy-timeout pragmas now apply in the order SQLCipher requires, migration `0228` and all
   `storage-sqlite` read/write boundaries canonicalize persisted `group_id_hex` values and checkpoint scopes to lowercase
@@ -745,7 +784,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ## Binding surface delta
 
 - **Baseline:** `v0.19.0` (`3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`)
-- **Target:** `07567caf0814fa0f5688c5da83a7209f94c71e03` (classified `minor`, target `0.20.0`)
+- **Target:** `1b5dbc47111a046752daa1cfa20da724768af63b` (classified `minor`, target `0.20.0`)
 
 ## UniFFI (`marmot-uniffi`)
 
@@ -868,5 +907,6 @@ Downgrade across these migrations is unsupported. Upgrade all processes sharing 
 - `crates/storage-sqlite/src/base/migrations/0226_local_submission_refused.rs`
 - `crates/storage-sqlite/src/base/migrations/0227_welcome_expiry_mark.rs`
 - `crates/storage-sqlite/src/base/migrations/0228_canonicalize_group_id_hex.rs`
+- `crates/storage-sqlite/src/base/migrations/0229_unsealed_welcome.rs`
 - `crates/storage-sqlite/src/base/migrations/baseline.sql`
 - `crates/storage-sqlite/src/shared/migrations.rs`

@@ -247,11 +247,12 @@
     "crates/storage-sqlite/src/base/migrations/0226_local_submission_refused.rs",
     "crates/storage-sqlite/src/base/migrations/0227_welcome_expiry_mark.rs",
     "crates/storage-sqlite/src/base/migrations/0228_canonicalize_group_id_hex.rs",
+    "crates/storage-sqlite/src/base/migrations/0229_unsealed_welcome.rs",
     "crates/storage-sqlite/src/base/migrations/baseline.sql",
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.20.0",
-  "target_sha": "07567caf0814fa0f5688c5da83a7209f94c71e03",
+  "target_sha": "1b5dbc47111a046752daa1cfa20da724768af63b",
   "uniffi": {
     "breaking": [
       "changed UniFFI type `LocalSendStatusFfi`",
