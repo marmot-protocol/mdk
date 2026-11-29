@@ -347,3 +347,38 @@ async fn an_emptied_slot_is_refilled_at_most_once_a_day() {
     assert!(!refill(&mut runtime));
     assert!(publisher.deletions().is_empty());
 }
+
+#[tokio::test]
+async fn a_failed_key_package_replay_preserves_the_empty_slot_repair() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("kp stale then empty slot").unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let publisher = FlakyKeyPackages::new(0);
+    let mut runtime = slot_runtime(
+        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        publisher.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT, "wss://elsewhere.example"],
+    );
+    runtime.publish_fresh_key_package().await.unwrap();
+    let stale = [TransportEndpoint(KEY_ENDPOINT.into())];
+    assert!(runtime.replay_key_package_to_stale_relays(&stale).unwrap());
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(publisher.publications().len(), 1, "respect relay backoff");
+
+    wall.set(now + DAY);
+    *publisher.remaining_failures.lock().unwrap() = 1;
+    runtime.run_due_maintenance().await.unwrap();
+    let publications = publisher.publications();
+    assert_eq!(publications.len(), 2);
+    assert_eq!(publications[1].endpoints, stale);
+    assert_eq!(publications[1].key_package, publications[0].key_package);
+
+    assert!(runtime.refill_emptied_slot(&stale).unwrap());
+    runtime.run_due_maintenance().await.unwrap();
+    let publications = publisher.publications();
+    assert_eq!(publications.len(), 3);
+    assert_ne!(publications[2].key_package, publications[0].key_package);
+}

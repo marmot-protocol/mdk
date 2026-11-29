@@ -965,6 +965,8 @@ pub struct SlotPublication {
     /// Lowercase hex event id.
     pub event_id: String,
     pub created_at: u64,
+    /// Relays that returned this winner and completed their read.
+    pub complete_endpoints: Vec<TransportEndpoint>,
     /// The KeyPackage it holds, when it holds a valid one of the account
     /// with the current profile (mdk#2628 item 3.7b).
     pub key_package: Option<SlotPublicationKeyPackage>,
@@ -1001,7 +1003,7 @@ pub fn account_key_package_slots_from_records(
     own_slot: Option<&str>,
 ) -> AccountKeyPackageSlots {
     let own_slot = own_slot.map(|slot| OwnSlotRead {
-        current: current_slot_publications(account, slot, records),
+        current: current_slot_publications(account, slot, records, complete_relays),
         complete,
         empty: relays_serving_nothing(account, slot, records, complete_relays),
     });
@@ -1050,15 +1052,16 @@ fn current_slot_publications(
     account: &str,
     slot: &str,
     records: &[RelayEventRecord],
+    complete_relays: &[TransportEndpoint],
 ) -> Vec<SlotPublication> {
-    let mut newest_by_relay = std::collections::BTreeMap::<&str, &RelayEventRecord>::new();
+    let mut newest_by_relay = std::collections::BTreeMap::new();
     for record in records.iter().filter(|record| {
         record.event.kind == KIND_MARMOT_KEY_PACKAGE
             && record.event.pubkey == account
             && record.event.tag_value("d") == Some(slot)
     }) {
         for endpoint in &record.endpoints {
-            let newest = newest_by_relay.entry(endpoint.as_str()).or_insert(record);
+            let newest = newest_by_relay.entry(endpoint).or_insert(record);
             if newest_publication_first(&record.event, newest.event.created_at, &newest.event.id)
                 .is_lt()
             {
@@ -1067,8 +1070,13 @@ fn current_slot_publications(
         }
     }
     let mut current: Vec<SlotPublication> = Vec::new();
-    for record in newest_by_relay.into_values() {
-        if !current.iter().any(|seen| seen.event_id == record.event.id) {
+    for (endpoint, record) in newest_by_relay {
+        let publication = if let Some(index) = current
+            .iter()
+            .position(|seen| seen.event_id == record.event.id)
+        {
+            &mut current[index]
+        } else {
             let key_package = key_package_and_metadata_from_borrowed_record(record)
                 .ok()
                 .filter(|(fetched, _)| {
@@ -1081,8 +1089,13 @@ fn current_slot_publications(
             current.push(SlotPublication {
                 event_id: record.event.id.clone(),
                 created_at: record.event.created_at,
+                complete_endpoints: Vec::new(),
                 key_package,
             });
+            current.last_mut().expect("just pushed the publication")
+        };
+        if complete_relays.contains(endpoint) {
+            publication.complete_endpoints.push(endpoint.clone());
         }
     }
     current

@@ -50,6 +50,8 @@ use cgka_traits::KeyPackageLifecycleState;
 /// How old this device's current publication must be before a relay that
 /// serves nothing in the slot gets a new one.
 const SLOT_REFILL_MIN_AGE_SECS: u64 = 24 * 60 * 60;
+/// The relay acknowledged this event before a read found it serving an older one.
+pub(super) const STALE_KEY_PACKAGE_READBACK: &str = "stale_readback";
 
 /// A current publication in this device's slot that this device did not
 /// make, as the host's read of the slot found it.
@@ -155,7 +157,8 @@ where
             .publication_targets
             .iter()
             .filter(|target| {
-                target.state == TransportFanoutAttemptState::Accepted
+                (target.state == TransportFanoutAttemptState::Accepted
+                    || target.failure_code.as_deref() == Some(STALE_KEY_PACKAGE_READBACK))
                     && empty.contains(&target.endpoint)
             })
             .count();
@@ -182,6 +185,49 @@ where
             "relays that accepted this device's key package serve nothing in its slot; publishing a new one"
         );
         Ok(true)
+    }
+
+    /// Retry the exact current signed event at relays that acknowledged it
+    /// but whose completed read serves an earlier event of this device.
+    /// The host checks the winner against its current lifecycle snapshot
+    /// before asking for repair. Keep each relay's existing retry backoff.
+    pub fn replay_key_package_to_stale_relays(
+        &mut self,
+        stale: &[TransportEndpoint],
+    ) -> AccountResult<bool> {
+        if stale.is_empty() || self.key_package_slot_withdrawn || self.maintenance_paused {
+            return Ok(false);
+        }
+        let Some(mut lifecycle) = self.session.key_package_lifecycle()? else {
+            return Ok(false);
+        };
+        if lifecycle.pending_replacement.is_some()
+            || self
+                .current_key_package_republish_fallback(&lifecycle)
+                .is_some()
+            || self.current_key_package_replacement_due(&lifecycle, self.wall_clock.now())
+        {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for target in &mut lifecycle.publication_targets {
+            if target.state == TransportFanoutAttemptState::Accepted
+                && stale.contains(&target.endpoint)
+                && self
+                    .routing
+                    .key_package_endpoints()
+                    .contains(&target.endpoint)
+            {
+                target.state = TransportFanoutAttemptState::AttemptedFailed;
+                target.failure_code = Some(STALE_KEY_PACKAGE_READBACK.into());
+                changed = true;
+            }
+        }
+        if changed {
+            lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
+            self.session.put_key_package_lifecycle(&lifecycle)?;
+        }
+        Ok(changed)
     }
 
     /// Whether this device's publication at `created_at` no longer stands in

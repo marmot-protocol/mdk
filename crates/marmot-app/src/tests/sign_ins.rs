@@ -1628,6 +1628,57 @@ pub(super) fn publish_two_days_ago(client: &AppClient) -> u64 {
     aged
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_serving_the_previous_key_package_gets_the_current_event_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let account = Account::new(1, true);
+    let mut phone = account.open(0).await;
+    published_key_package(&mut phone, &account.relay).await;
+    let slot = own_slot(&phone);
+    let previous = newest_in_slot(&account, &slot);
+    phone.rotate_key_package().await.unwrap();
+    let current = newest_in_slot(&account, &slot);
+    assert_ne!(previous.id, current.id);
+
+    relay_empties_slot(&account.relay, &slot);
+    account
+        .relay
+        .published_events
+        .lock()
+        .unwrap()
+        .push(previous.clone());
+
+    // A partial read may have missed the current event.
+    account.relay.unfinished_directory_reads.store(true, SeqCst);
+    phone.check_sign_ins().await.unwrap();
+    assert!(!phone.runtime.key_package_has_pending_fanout().unwrap());
+    account
+        .relay
+        .unfinished_directory_reads
+        .store(false, SeqCst);
+
+    // Simulate time passing since the ACK, so the existing fanout retry
+    // policy allows the replay on the next maintenance pass.
+    let storage = phone.app.account_storage("alice").unwrap();
+    let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+    for target in &mut lifecycle.publication_targets {
+        target.last_attempt_at = Some(cgka_traits::Timestamp(unix_now_seconds() - 3_601));
+    }
+    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+
+    phone.key_package_lifecycle_changed = false;
+    let report = phone.check_sign_ins().await.unwrap();
+    assert_eq!(report.foreign, Default::default());
+    assert!(!report.refilling);
+    assert!(phone.key_package_lifecycle_changed);
+    assert!(phone.runtime.key_package_has_pending_fanout().unwrap());
+    phone.run_due_maintenance().await.unwrap();
+    assert_eq!(newest_in_slot(&account, &slot).id, current.id);
+    assert_eq!(published_at(&phone), current.created_at);
+    assert!(!phone.runtime.key_package_has_pending_fanout().unwrap());
+}
+
 /// A deletion by id that the relay honored but never acknowledged leaves it
 /// serving nothing in this device's slot, though it accepted the device's
 /// KeyPackage. The next check reads the slot empty there and publishes a new

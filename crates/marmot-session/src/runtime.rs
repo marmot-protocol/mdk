@@ -2409,7 +2409,7 @@ where
         }
         let now = self.wall_clock.now();
         let current_endpoints = self.routing.key_package_endpoints();
-        // A withdrawn, superseded, or expired publication is replaced, not resent.
+        // Withdrawal, supersession, expiry and consumption all require replacement.
         Ok(self
             .session
             .key_package_lifecycle()?
@@ -2418,6 +2418,12 @@ where
                     && !lifecycle
                         .current_not_after
                         .is_some_and(|deadline| deadline <= now)
+                    && !lifecycle
+                        .last_consumed_key_package_ref
+                        .as_ref()
+                        .is_some_and(|consumed| {
+                            lifecycle.current_key_package_ref.as_ref() == Some(consumed)
+                        })
                     && lifecycle.generation_revision >= KEY_PACKAGE_GENERATION_REVISION
                     && lifecycle.authored_signed_event.is_some()
                     && lifecycle.publication_targets.iter().any(|target| {
@@ -9115,14 +9121,18 @@ fn note_key_package_attempt(
             target.failure_code = None;
         } else {
             target.state = TransportFanoutAttemptState::AttemptedFailed;
-            target.failure_code = Some(
-                if failed.contains(&target.endpoint) {
-                    "transport_rejected"
-                } else {
-                    "publish_failed"
-                }
-                .into(),
-            );
+            // An empty read can still make a fresh package due for a relay
+            // that acknowledged the event before the failed replay.
+            if target.failure_code.as_deref() != Some(own_slot::STALE_KEY_PACKAGE_READBACK) {
+                target.failure_code = Some(
+                    if failed.contains(&target.endpoint) {
+                        "transport_rejected"
+                    } else {
+                        "publish_failed"
+                    }
+                    .into(),
+                );
+            }
         }
     }
 }
