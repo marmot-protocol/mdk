@@ -2,6 +2,7 @@
 //! and the runtime-event publishing helpers the loop drives.
 
 mod attachments;
+mod fanout_tails;
 mod read_queue;
 pub(crate) mod recovery_credits;
 mod relay_checks;
@@ -1867,6 +1868,7 @@ async fn run_app_runtime_account_worker(
     client.detach_welcome_waves();
     client.start_startup_welcome_retry();
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
+    let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
     // Lookups of invited recipients' inbox lists, beside the writer too
     // (mdk#2261).
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
@@ -1890,16 +1892,18 @@ async fn run_app_runtime_account_worker(
         );
         #[cfg(test)]
         tests::welcome_wave_tests::held_after_notice_drain(&account_id_hex).await;
-        // And run beside the writer the Welcome waves it started.
+        // And run beside the writer the Welcome waves and secondary fanout tails it started.
         welcome_runs.adopt(&mut client);
+        fanout_tail_runs.adopt(&mut client);
         // An unlinked device stops: no sends, commits, publications or
         // pairing answers once its device group removed it. The account is
         // already marked unlinked; the runtime deactivates it once this
         // worker has exited (mdk#2628 D67).
         if client.device_unlinked() {
             stop_recovery_runner(&mut recovery_runner, &mut client).await;
-            // Its waves stop before its audit recording closes.
+            // Its waves and secondary fanout tails stop before its audit recording closes.
             welcome_runs.stop(&mut client).await;
+            fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
             // Leaving the loop, announce what the stop settled.
             publish_pending_welcome_delivery_events(
                 &events,
@@ -2171,9 +2175,11 @@ async fn run_app_runtime_account_worker(
                 // are recorded before the audit stop row.
                 if let Some(deadline) = lifecycle.welcome_wave_deadline() {
                     welcome_runs.settle_until(&mut client, &shared, deadline).await;
+                    fanout_tail_runs.settle_until(&mut client, deadline).await;
                 }
                 // The rest are cancelled and joined before the audit closes.
                 welcome_runs.cancel_and_join(Some(&mut client), false).await;
+                fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
                 // Leaving the loop, announce what the stop settled.
                 publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
                 client.finish_audit_recording();
@@ -2183,6 +2189,7 @@ async fn run_app_runtime_account_worker(
             stop = &mut shutdown => {
                 if stop.is_ok() {
                     welcome_runs.stop(&mut client).await;
+                    fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
                     // Leaving the loop, announce what the stop settled.
                     publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
                     client.finish_audit_recording();
@@ -2358,6 +2365,14 @@ async fn run_app_runtime_account_worker(
                     #[cfg(test)]
                     tests::welcome_wave_tests::held_after_settle(&account_id_hex).await;
                     welcome_runs.answer_waiting(&client, &shared);
+                }
+            }
+            // A detached quorum-met secondary relay tail returned: settle it on the writer.
+            ended = fanout_tail_runs.next(), if fanout_tail_runs.is_running() => {
+                if let Some(ended) = ended {
+                    maintenance_due_dirty = true;
+                    fanout_tail_runs.settle(&mut client, ended);
+                    schedule_pending_convergence_groups(&mut scheduled_convergence, &mut client);
                 }
             }
             // Consume completed blobs before admitting more commands.
@@ -2953,6 +2968,7 @@ async fn run_app_runtime_account_worker(
                         // each on it, so none reaches the reopened one, and
                         // answer their waits on it before the backoff.
                         welcome_runs.settle_all(&mut client, &shared).await;
+                        fanout_tail_runs.settle_all(&mut client).await;
                         publish_pending_welcome_delivery_events(
                             &events,
                             &account_id_hex,
@@ -3634,8 +3650,9 @@ async fn run_app_runtime_account_worker(
             }
         }
     }
-    // No Welcome wave outlives the worker; its Welcomes stay owed.
+    // No Welcome wave or secondary fanout tail outlives the worker.
     welcome_runs.end().await;
+    fanout_tail_runs.cancel_and_join(None).await;
     // A waiting host check gets the error a queued command gets; no read
     // outlives the worker.
     sign_in_reads.end().await;
@@ -6193,10 +6210,13 @@ fn respond_diagnosed<T>(
     reply(respond, result, client)
 }
 
-/// Reply at a quiescent point: publish A, then answer, so a host that awaited
-/// the reply reads at least the state it describes (mdk#3273).
+/// Reply at a quiescent point: publish A, acquire an L3 shutdown hold for any
+/// prepared detached fanout tails, then answer, so a host that awaited the
+/// reply reads at least the state it describes (mdk#3273) and an immediate
+/// shutdown keeps the relay plane open for secondary relay completion.
 fn reply<T>(respond: impl WorkerReply<T>, value: T, client: &AppClient) -> Result<(), T> {
     client.publish_read_state();
+    client.hold_prepared_outbound_fanout_tails();
     respond.send_reply(value)
 }
 

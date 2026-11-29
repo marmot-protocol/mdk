@@ -30,6 +30,14 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
   engine's own stateless crypto provider, for a backup written off the account worker.
 - `runtime.rs` — `AccountDeviceRuntime` plus its effect aggregates (`AccountDeviceEffects`, `AccountIngestEffects`,
   `PublishFailure`, `PendingResolution`), durable maintenance, and KeyPackage generator upgrades.
+  - `runtime/fanout_tails.rs` — detached background completion for quorum-met `OutboundFanout` secondary relays.
+    With `set_detached_outbound_fanout_tails(true)`, `drive_outbound_fanout` moves still-in-flight secondary relay
+    futures into a `PreparedOutboundFanoutTail` once quorum is met and MLS is no longer `Pending`, reserving their
+    target indices in memory while durable SQLite status stays `Attempting`. Foreground retries and retry delays skip
+    reserved indices so no concurrent retry races an in-flight send; `finish_outbound_fanout_tail` reconciles late
+    receipts without counting a new attempt and retires settled fanouts, while `abandon_outbound_fanout_tail` (or
+    process restart) drops only the reservation so durable `Attempting` targets retry with exposure preserved
+    (`formal/liveness/OutboundFanout.tla`).
   - `runtime/slot_announcement.rs` — the slot-announcement gate (mdk#2628 3.4): while the host names a device group,
     no KeyPackage reaches this device's slot until this device's own roster entry there names it. Maintenance
     announces first.

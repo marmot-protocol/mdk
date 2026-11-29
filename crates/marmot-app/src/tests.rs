@@ -1261,7 +1261,7 @@ impl ScriptedPushRelayClient {
             .collect()
     }
 
-    fn attempted_event_ids(&self) -> Vec<String> {
+    pub(crate) fn attempted_event_ids(&self) -> Vec<String> {
         self.attempted_events
             .lock()
             .unwrap()

@@ -193,3 +193,34 @@ after checking the graph. Selecting the supported in-memory backend changes
 no action, property, bound or tool version; failed disk-backend runs remain
 failed evidence. This backend also stores fingerprints: TLC/tool correctness
 and its reported collision risk remain trusted limitations.
+
+## Outbound fanout detached secondary completion
+
+`OutboundFanout.tla` is a bounded model of MDK's frozen `OutboundFanout` state machine with quorum-met detached
+secondary relay completion, checked by `formal/liveness/verify_outbound_fanout.py` in `just tla-liveness`.
+
+### Domain and claims
+
+There is one frozen outbound fanout targeting two relays (`Relays = {1, 2}`) with `Quorum = 1`, `MaxAttempts = 2`,
+and at most one crash. Durable SQLite fields (`status`, `exposed`, `attempts`, `mls`) survive crashes; volatile
+in-memory fields (`inFlight`, `tailOwned`) reset on crash or abandonment.
+
+- **Safety invariants (`OutboundFanout.fair.cfg`):**
+  - `NoRollbackAfterExposure`: a pending MLS commit never rolls back if any relay is `Accepted`, `Attempting`, or `exposed`.
+  - `ConfirmRequiresQuorum`: MLS confirms only once `AcceptedCount >= Quorum`.
+  - `NoConcurrentRetryWhileDetached`: while a detached secondary tail owns relay `r` (`tailOwned[r]`), its durable status is `Attempting` and no foreground retry can race against it.
+  - `DetachedOnlyAfterQuorum`: detached secondary tails exist only after quorum is met and MLS is confirmed.
+  - `RetireOnlyWhenSettled`: a fanout retires only after MLS resolves, every relay reaches `Accepted` or `TerminalFailed`, and no detached tail reservation remains.
+- **Liveness properties (weak fairness under `FairRun = TRUE`, violated under `FairRun = FALSE`):**
+  - `DetachedTailEventuallyReleases`: every detached tail reservation eventually releases via completion, abandonment, or crash.
+  - `SecondaryEventuallySettlesOrBounds`: once MLS confirms and a secondary relay is `Attempting`, it eventually settles or exhausts `MaxAttempts`.
+- **Sensitivity mutants and witnesses (`verify_outbound_fanout.py`):** 7 defect mutants (`rollback-exposed`, `concurrent-retry-while-detached`, `detach-before-quorum`, `retire-while-tail-owned`, `leak-tail-reservation`, `stalled-detached-tail-liveness`, `no-attempting-recovery`) plus 2 reachability witnesses (`single-attempt-detached-completion` and `crash-during-detached-tail-recovery`).
+
+### Implementation correspondence
+
+| Model action / state | Production owner | Corresponding Rust tests |
+| --- | --- | --- |
+| `StartForegroundAttempt`, `RelayAckForeground`, `RelayFail*` | `AccountDeviceRuntime::drive_outbound_fanout` (`crates/marmot-session/src/runtime.rs`) | `crates/marmot-session/tests/runtime/frozen_fanout.rs` |
+| `ConfirmMlsAndDetach`, `YieldConfirmedForegroundToDetached` | `drive_outbound_fanout` detaching in-flight `Sent` futures into `PreparedOutboundFanoutTail` (`crates/marmot-session/src/runtime/fanout_tails.rs`) | `quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellation`, `confirmed_secondary_retry_yields_into_detached_tail` |
+| `DetachedTailAck`, `DetachedTailFail*`, `RetireFanout` | `AccountDeviceRuntime::finish_outbound_fanout_tail` (`HeldAttemptToken` reattachment) + `FanoutTailRuns::settle` (`crates/marmot-app/src/runtime/account_worker/fanout_tails.rs`) | `quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellation`, `detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout`, `app_worker_completes_quorum_secondary_relay_in_background`, `a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail` |
+| `AbandonDetachedTail`, `Crash`, `Restart` | `AccountDeviceRuntime::abandon_outbound_fanout_tail` + durable `FanoutTargetStatus::Attempting` recovery | `abandoned_detached_fanout_tail_leaves_attempting_target_retryable` |

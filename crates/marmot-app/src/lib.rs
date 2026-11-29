@@ -2640,6 +2640,7 @@ impl MarmotApp {
             maintenance_failed_backlog: 0,
             unpublished_welcome_delivery: None,
             started_welcome_waves: Vec::new(),
+            pending_fanout_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_next_released_backfill_reload: false,
             #[cfg(test)]

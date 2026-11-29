@@ -78,6 +78,13 @@ use crate::time::{
 mod device_roster;
 pub use device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked, DeviceSelfReport};
 mod device_tag_key;
+mod fanout_tails;
+pub use fanout_tails::{CompletedOutboundFanoutTail, PreparedOutboundFanoutTail};
+use fanout_tails::{
+    DetachedFanoutTarget, DetachedPublishFuture, FanoutStep, OutboundPublishFuture,
+    SizeCheckFuture, apply_outbound_fanout_target_result, drain_ready_sending_now,
+    poll_fanout_steps,
+};
 mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
 mod own_slot;
@@ -820,6 +827,15 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// Waves prepared while detached, reserved and waiting for the host to
     /// take them (`take_prepared_welcome_tasks`).
     prepared_welcome_tasks: Vec<PreparedWelcomePublishTask>,
+    /// The publish handle detached secondary outbound-fanout tails run on
+    /// (`set_detached_outbound_fanout_tails`).
+    detached_fanout_tails_adapter: Option<Arc<dyn TransportAdapter>>,
+    /// In-flight secondary target indices owned by a detached tail per
+    /// frozen `OutboundFanout` message id (`fanout_tails`).
+    detached_outbound_fanout_tails: HashMap<cgka_traits::MessageId, Vec<usize>>,
+    /// Secondary outbound-fanout tails detached after quorum and waiting for
+    /// the host to take them (`take_prepared_outbound_fanout_tails`).
+    prepared_outbound_fanout_tails: Vec<PreparedOutboundFanoutTail>,
     /// Outbound Welcomes, staged or owed, that no attempt record holds yet,
     /// in the order this runtime met them. Maintenance publishes each once it
     /// is owed (see `welcome_delivery`).
@@ -928,6 +944,9 @@ where
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
+            detached_fanout_tails_adapter: None,
+            detached_outbound_fanout_tails: HashMap::new(),
+            prepared_outbound_fanout_tails: Vec::new(),
             watched_welcomes: Vec::new(),
             v5_prepared_welcomes: HashSet::new(),
             v5_withdrawn_welcomes: std::sync::Mutex::new(HashSet::new()),
@@ -5117,6 +5136,9 @@ where
                 continue;
             }
             for index in fanout.outstanding_target_indexes() {
+                if self.outbound_fanout_target_detached(fanout.message_id(), index) {
+                    continue;
+                }
                 if let Some(delay_ms) = frozen_fanout_target_retry_delay_ms(&fanout, index, now_ms)
                 {
                     earliest = Some(earliest.map_or(delay_ms, |prior: u64| prior.min(delay_ms)));
@@ -7160,7 +7182,9 @@ where
             .outstanding_target_indexes()
             .into_iter()
             .filter(|&index| {
-                !yield_before_attempt && frozen_fanout_target_retry_due(&fanout, index, now_ms)
+                !yield_before_attempt
+                    && !self.outbound_fanout_target_detached(fanout.message_id(), index)
+                    && frozen_fanout_target_retry_due(&fanout, index, now_ms)
             })
             .collect::<Vec<_>>();
         let attempted_any = !due.is_empty();
@@ -7209,7 +7233,6 @@ where
             // already reached a relay. Per-endpoint requests keep each
             // endpoint's outcome independent while removing the
             // one-awaited-ack-at-a-time serialization.
-            let adapter = &self.adapter;
             let account_id = fanout.request().account_id.clone();
             let message = fanout.request().message.clone();
             let target = fanout.request().target.clone();
@@ -7219,147 +7242,172 @@ where
             // explicit foreground pressure may interrupt this secondary tail.
             let finish_retries = accepted >= ack_goal;
             let mut pass_accepted = Vec::new();
+            let detached_adapter = self.detached_fanout_tails_adapter.clone();
+            let adapter = &self.adapter;
             // A commit's target is first checked for size, then, once marked,
-            // sent; any other target is sent at once, marked above.
-            let step = |index: usize, checked: bool| {
+            // sent; any other target is sent at once, marked above. When
+            // detached tails are enabled, sends capture an `Arc<dyn TransportAdapter>`
+            // so in-flight secondary relays can be moved into a detached tail
+            // once quorum is met without cancelling their sockets.
+            let make_check = |index: usize| -> SizeCheckFuture<'_> {
                 let message = message.clone();
                 let target = publish_target_with_endpoints(&target, vec![endpoints[index].clone()]);
-                let account_id = account_id.clone();
                 async move {
-                    if !checked {
-                        let refusal = adapter
-                            .commit_size_refusals(&message, &target)
-                            .await
-                            .into_iter()
-                            .find(|failure| target.endpoints().contains(&failure.endpoint));
-                        return FanoutStep::Checked { index, refusal };
-                    }
-                    let attempt = TransportPublishRequest {
-                        account_id,
-                        message,
-                        target,
-                        required_acks: 1,
-                    };
-                    let result = if commit {
-                        adapter.publish_commit(attempt).await
-                    } else {
-                        adapter.publish(attempt).await
-                    };
-                    FanoutStep::Sent { index, result }
+                    adapter
+                        .commit_size_refusals(&message, &target)
+                        .await
+                        .into_iter()
+                        .find(|failure| target.endpoints().contains(&failure.endpoint))
+                }
+                .boxed()
+            };
+            let make_send = |index: usize| -> OutboundPublishFuture<'_> {
+                let attempt = TransportPublishRequest {
+                    account_id: account_id.clone(),
+                    message: message.clone(),
+                    target: publish_target_with_endpoints(&target, vec![endpoints[index].clone()]),
+                    required_acks: 1,
+                };
+                if let Some(detached_adapter) = detached_adapter.as_ref() {
+                    let detached_adapter = Arc::clone(detached_adapter);
+                    OutboundPublishFuture::Detached(
+                        async move {
+                            publish_fanout_attempt(&*detached_adapter, attempt, commit).await
+                        }
+                        .boxed(),
+                    )
+                } else {
+                    OutboundPublishFuture::Borrowed(
+                        async move { publish_fanout_attempt(adapter, attempt, commit).await }
+                            .boxed(),
+                    )
                 }
             };
-            let mut attempts = due
-                .iter()
-                .map(|&index| step(index, !commit))
-                .collect::<FuturesUnordered<_>>();
-            loop {
-                // Drain immediately ready receipts after reaching quorum, but
-                // do not hold confirmation or Welcomes behind a stalled relay.
-                // Unfinished attempts stay durable and scheduler-visible for
-                // exact-event retry, including after cancellation or restart.
-                let next = if accepted >= ack_goal && !finish_retries {
-                    attempts.next().now_or_never().flatten()
-                } else if let Some(signal) = &secondary_retry_yield {
-                    // Only relay futures are cancelled. No engine transaction or
-                    // confirmation future is dropped, and ready receipts win ties.
-                    let next = attempts.next().fuse();
-                    let requested = signal.clone().fuse();
-                    futures::pin_mut!(next, requested);
-                    futures::select_biased! {
-                        result = next => result,
-                        () = requested => None,
-                    }
+            let mut checking: Vec<(usize, SizeCheckFuture<'_>)> = Vec::new();
+            let mut sending: Vec<(usize, OutboundPublishFuture<'_>)> = Vec::new();
+            for &index in &due {
+                if commit {
+                    checking.push((index, make_check(index)));
                 } else {
-                    attempts.next().await
+                    sending.push((index, make_send(index)));
+                }
+            }
+            let mut ready: VecDeque<FanoutStep> = VecDeque::new();
+            loop {
+                if ready.is_empty() {
+                    // Drain immediately ready receipts after reaching quorum, but
+                    // do not hold confirmation or Welcomes behind a stalled relay.
+                    // Unfinished attempts either detach into a background tail (when
+                    // enabled and quorum is met) or stay durable for exact-event retry.
+                    if accepted >= ack_goal && !finish_retries {
+                        drain_ready_sending_now(&mut sending, &mut ready);
+                        if ready.is_empty() {
+                            break;
+                        }
+                    } else if checking.is_empty() && sending.is_empty() {
+                        break;
+                    } else if let Some(signal) = &secondary_retry_yield {
+                        // Only relay futures are yielded/cancelled. No engine
+                        // transaction or confirmation future is dropped, and
+                        // ready receipts win ties.
+                        let yielded = {
+                            let polled =
+                                poll_fanout_steps(&mut checking, &mut sending, &mut ready).fuse();
+                            let requested = signal.clone().fuse();
+                            futures::pin_mut!(polled, requested);
+                            futures::select_biased! {
+                                () = polled => false,
+                                () = requested => true,
+                            }
+                        };
+                        if yielded {
+                            drain_ready_sending_now(&mut sending, &mut ready);
+                            if ready.is_empty() {
+                                break;
+                            }
+                        }
+                    } else {
+                        poll_fanout_steps(&mut checking, &mut sending, &mut ready).await;
+                    }
+                }
+                let Some(step) = ready.pop_front() else {
+                    break;
                 };
-                let (index, result) = match next {
-                    None => break,
-                    Some(FanoutStep::Checked {
+                match step {
+                    FanoutStep::Checked {
                         index,
                         refusal: Some(failure),
-                    }) => {
+                    } => {
                         pass_failed.push(PublishRelayFailure {
                             relay_url: failure.endpoint.0.clone(),
                             reason: failure.reason.clone(),
                         });
                         fanout.record_refusal_before_attempt(index, failure, now_ms)?;
                         self.session.put_outbound_fanout(&fanout)?;
-                        continue;
                     }
-                    Some(FanoutStep::Checked {
+                    FanoutStep::Checked {
                         index,
                         refusal: None,
-                    }) => {
-                        // Past quorum, a send started now would be cancelled
-                        // before it could finish; the target stays unmarked
-                        // for the next pass. The attempt is dated now, not when
-                        // the pass began: a slow check must not move the
-                        // commit's first attempt, and with it the read-back
-                        // bound, earlier (mdk#2332).
+                    } => {
+                        // Past quorum, a send started now would be cancelled or
+                        // immediately detached before finishing; the target stays
+                        // unmarked for the next pass. The attempt is dated now,
+                        // not when the pass began: a slow check must not move the
+                        // commit's first attempt, and with it the read-back bound,
+                        // earlier (mdk#2332).
                         if accepted < ack_goal || finish_retries {
                             fanout.mark_attempt_started_at(index, self.wall_clock.now_ms())?;
                             self.session.put_outbound_fanout(&fanout)?;
-                            attempts.push(step(index, true));
-                        }
-                        continue;
-                    }
-                    Some(FanoutStep::Sent { index, result }) => (index, result),
-                };
-                let endpoint = endpoints[index].clone();
-                let failure = match result {
-                    Ok(report) => {
-                        fanout.record_published_message_id(report.message_id)?;
-                        if report
-                            .accepted
-                            .iter()
-                            .any(|receipt| receipt.endpoint == endpoint)
-                        {
-                            accepted += usize::from(fanout.mark_target_accepted(index)?);
-                            None
-                        } else {
-                            Some(
-                                report
-                                    .failed
-                                    .iter()
-                                    .find(|failure| failure.endpoint == endpoint)
-                                    .cloned()
-                                    .unwrap_or_else(|| ambiguous_endpoint_failure(endpoint)),
-                            )
+                            sending.push((index, make_send(index)));
                         }
                     }
-                    Err(error) => {
-                        if let Some(message_id) = error.publish_message_id() {
-                            fanout.record_published_message_id(message_id.clone())?;
+                    FanoutStep::Sent { index, result } => {
+                        let endpoint = endpoints[index].clone();
+                        let relay_url = endpoint.0.clone();
+                        let (newly_accepted, failure) = apply_outbound_fanout_target_result(
+                            &mut fanout,
+                            index,
+                            endpoint,
+                            result,
+                        )?;
+                        accepted += usize::from(newly_accepted);
+                        match failure {
+                            Some(failure) => pass_failed.push(failure),
+                            None => pass_accepted.push(relay_url),
                         }
-                        Some(
-                            error
-                                .publish_endpoint_failures()
-                                .iter()
-                                .find(|failure| failure.endpoint == endpoint)
-                                .cloned()
-                                .unwrap_or_else(|| ambiguous_endpoint_failure(endpoint)),
-                        )
+                        self.session
+                            .put_observed_outbound_fanout(&mut fanout, self.wall_clock.now_ms())?;
                     }
-                };
-                match failure {
-                    Some(failure) => {
-                        pass_failed.push(PublishRelayFailure {
-                            relay_url: failure.endpoint.0.clone(),
-                            reason: failure.reason.clone(),
-                        });
-                        fanout.record_target_failure(index, failure)?;
-                    }
-                    None => pass_accepted.push(endpoints[index].0.clone()),
                 }
-                self.session
-                    .put_observed_outbound_fanout(&mut fanout, self.wall_clock.now_ms())?;
             }
-            if !attempts.is_empty() {
-                // Cancelled publishes may have reached a relay. Back off their
-                // exact-event retries instead of immediately blocking the worker again.
+            let had_pending_work = !checking.is_empty() || !sending.is_empty();
+            // Still-pending size checks were never marked Attempting in this pass.
+            drop(checking);
+            let mut detached_sending: Vec<(usize, DetachedPublishFuture)> = Vec::new();
+            if !sending.is_empty() && accepted >= ack_goal && detached_adapter.is_some() {
+                detached_sending = sending
+                    .into_iter()
+                    .filter_map(|(index, future)| {
+                        future.into_detached().map(|detached| (index, detached))
+                    })
+                    .collect();
+            } else {
+                drop(sending);
+            }
+
+            if had_pending_work {
+                // Any due target still `Attempting` that was not handed off to a
+                // detached tail had its in-flight publish cancelled and may have
+                // reached a relay. Back off its exact-event retry instead of
+                // immediately blocking the worker again.
+                let mut recorded_cancelled = false;
                 for &index in &due {
-                    if fanout.target_status(index)
-                        == Some(cgka_traits::FanoutTargetStatus::Attempting)
+                    let handed_off = detached_sending
+                        .iter()
+                        .any(|(detached_index, _)| *detached_index == index);
+                    if !handed_off
+                        && fanout.target_status(index)
+                            == Some(cgka_traits::FanoutTargetStatus::Attempting)
                     {
                         let failure = ambiguous_endpoint_failure(endpoints[index].clone());
                         pass_failed.push(PublishRelayFailure {
@@ -7367,11 +7415,13 @@ where
                             reason: failure.reason.clone(),
                         });
                         fanout.record_target_failure(index, failure)?;
+                        recorded_cancelled = true;
                     }
                 }
-                self.session.put_outbound_fanout(&fanout)?;
+                if recorded_cancelled {
+                    self.session.put_outbound_fanout(&fanout)?;
+                }
             }
-            drop(attempts);
             let report = frozen_fanout_report(&fanout);
             // Record this artifact before confirmation releases any frozen
             // Welcome continuations, preserving transport chronology in the
@@ -7396,8 +7446,60 @@ where
                 },
             );
             output.reports.push(report);
-            self.resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
-                .await?;
+            let resolve_result = self
+                .resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
+                .await;
+            // Only detach remaining secondary sends once MLS is no longer
+            // pending (matching OutboundFanout.tla::DetachedOnlyAfterQuorum).
+            // If MLS resolution failed or stayed Pending, drop the in-flight
+            // futures and record ambiguous failures so those targets enter
+            // backoff rather than staying immediately due as `Attempting`.
+            if !detached_sending.is_empty() {
+                if resolve_result.is_ok()
+                    && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+                {
+                    let in_flight = detached_sending
+                        .into_iter()
+                        .filter_map(|(index, future)| {
+                            (fanout.target_status(index)
+                                == Some(cgka_traits::FanoutTargetStatus::Attempting))
+                            .then(|| DetachedFanoutTarget {
+                                index,
+                                endpoint: endpoints[index].clone(),
+                                held_attempt: fanout.take_held_attempt(index),
+                                future,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if !in_flight.is_empty() {
+                        self.queue_detached_outbound_fanout_tail(PreparedOutboundFanoutTail::new(
+                            fanout.message_id().clone(),
+                            fanout.group_id().cloned(),
+                            context.clone(),
+                            in_flight,
+                        ));
+                    }
+                } else {
+                    let dropped_indices: Vec<usize> =
+                        detached_sending.iter().map(|(index, _)| *index).collect();
+                    drop(detached_sending);
+                    let mut recorded_dropped = false;
+                    for index in dropped_indices {
+                        if fanout.target_status(index)
+                            == Some(cgka_traits::FanoutTargetStatus::Attempting)
+                        {
+                            let failure = ambiguous_endpoint_failure(endpoints[index].clone());
+                            if fanout.record_target_failure(index, failure).is_ok() {
+                                recorded_dropped = true;
+                            }
+                        }
+                    }
+                    if recorded_dropped {
+                        let _ = self.session.put_outbound_fanout(&fanout);
+                    }
+                }
+            }
+            resolve_result?;
         }
         boxed(|| {
             self.abandon_unsent_pending_commit(&mut fanout, output, queue, context.clone(), pass)
@@ -7482,7 +7584,11 @@ where
                     },
                 });
         }
-        if fanout_outcome.outstanding_targets > 0
+        let has_unreserved_outstanding = fanout
+            .outstanding_target_indexes()
+            .into_iter()
+            .any(|index| !self.outbound_fanout_target_detached(fanout.message_id(), index));
+        if has_unreserved_outstanding
             && let Some(group_id) = fanout.group_id()
             && !output.pending_convergence.contains(group_id)
         {
@@ -7493,23 +7599,7 @@ where
             output.pending_convergence.push(group_id.clone());
         }
         output.fanout.push(fanout_outcome.clone());
-        // A relay's refusal of a confirmed commit outlives its fanout: every
-        // pass merges it into the commit's refusal record, and the delete
-        // merges it first, in the same transaction (mdk#2333).
-        let refusal = commit_refusal_of(&fanout);
-        // The intent goes first: a crash before the fanout's retirement leaves
-        // a resolved fanout a later pass retires, never an unnamed intent.
-        let intent_retired = self.retire_drained_queued_intent(&fanout);
-        if intent_retired
-            && fanout_outcome.fanout_complete
-            && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-            && !(fanout_outcome.accepted_targets > 0 && fanout.application_message().is_some())
-        {
-            self.session
-                .retire_outbound_fanout(&fanout, refusal.as_ref())?;
-        } else if let Some(refusal) = refusal {
-            self.session.merge_commit_refusal(&refusal)?;
-        }
+        self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome)?;
         Ok(status)
     }
 
@@ -8491,18 +8581,16 @@ fn publish_target_with_endpoints(
     }
 }
 
-/// One step of a frozen fanout pass for one target (mdk#2332): a commit's
-/// size check, then the send.
-enum FanoutStep {
-    /// The commit's size check, with the target's refusal if it has one.
-    Checked {
-        index: usize,
-        refusal: Option<TransportEndpointFailure>,
-    },
-    Sent {
-        index: usize,
-        result: Result<TransportPublishReport, TransportAdapterError>,
-    },
+async fn publish_fanout_attempt(
+    adapter: &dyn TransportAdapter,
+    attempt: TransportPublishRequest,
+    commit: bool,
+) -> Result<TransportPublishReport, TransportAdapterError> {
+    if commit {
+        adapter.publish_commit(attempt).await
+    } else {
+        adapter.publish(attempt).await
+    }
 }
 
 fn ambiguous_endpoint_failure(endpoint: TransportEndpoint) -> TransportEndpointFailure {

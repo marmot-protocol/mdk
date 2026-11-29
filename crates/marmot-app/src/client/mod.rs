@@ -1253,6 +1253,10 @@ pub struct AppClient {
     /// Welcome waves started beside the writer that the account worker has
     /// not taken yet (`welcome_waves`).
     pub(crate) started_welcome_waves: Vec<welcome_waves::StartedWelcomeWave>,
+    /// L3 shutdown hold acquired before a command replies whenever the command
+    /// prepared detached secondary outbound-fanout tails, released once
+    /// `FanoutTailRuns::adopt` spawns them with their own holds.
+    pub(crate) pending_fanout_tail_hold: std::sync::Mutex<Option<welcome_waves::WelcomeWaveHold>>,
     /// One-shot storage-read failure after durable release consumption.
     #[cfg(test)]
     pub(crate) fail_next_released_backfill_reload: bool,
