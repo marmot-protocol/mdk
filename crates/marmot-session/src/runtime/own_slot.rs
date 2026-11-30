@@ -209,7 +209,7 @@ where
         {
             return Ok(false);
         }
-        let mut changed = false;
+        let mut replayed = 0usize;
         for target in &mut lifecycle.publication_targets {
             if target.state == TransportFanoutAttemptState::Accepted
                 && stale.contains(&target.endpoint)
@@ -220,14 +220,20 @@ where
             {
                 target.state = TransportFanoutAttemptState::AttemptedFailed;
                 target.failure_code = Some(STALE_KEY_PACKAGE_READBACK.into());
-                changed = true;
+                replayed += 1;
             }
         }
-        if changed {
+        if replayed > 0 {
             lifecycle.phase = cgka_traits::MaintenancePhase::Fanout;
             self.session.put_key_package_lifecycle(&lifecycle)?;
+            tracing::info!(
+                target: TRACE_TARGET,
+                method = "replay_key_package_to_stale_relays",
+                relay_count = replayed,
+                "relays that accepted this device's key package serve an earlier one; replaying the current event"
+            );
         }
-        Ok(changed)
+        Ok(replayed > 0)
     }
 
     /// Whether this device's publication at `created_at` no longer stands in
