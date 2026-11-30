@@ -1057,6 +1057,16 @@ Whether the account can turn on account-devices in the group now, written to `ou
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_devices_activation)
 
+### `marmot_account_devices_report`
+
+Group eligibility and, for admins, one refusal reason per blocking member account. Free the report and its contents with `marmot_account_devices_report_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_devices_report)
+
+### `marmot_account_devices_report_free`
+
+Free a report returned by `marmot_account_devices_report`. NULL is a no-op.
+
 ### `marmot_enable_account_devices`
 
 Turn on account-devices in one admin Commit, only when the user asks; it can never be turned off. Returns `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED` unless `marmot_account_devices_activation` would answer `ELIGIBLE`. Free with `marmot_group_mutation_result_free`.

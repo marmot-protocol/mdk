@@ -1133,10 +1133,23 @@ impl AccountManager {
         account_ref: &str,
         group_id: &GroupId,
     ) -> Result<crate::AppAccountDevicesActivation, AppError> {
+        Ok(self
+            .read_devices_activation(account_ref, group_id, super::ActivationDetail::Summary)
+            .await?
+            .0)
+    }
+
+    pub(super) async fn read_devices_activation(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        detail: super::ActivationDetail,
+    ) -> Result<super::ActivationReport, AppError> {
         let (command, respond, response) = self.read_command(account_ref, ReadClass::R4).await?;
         command
             .send(AccountWorkerCommand::AccountDevicesActivation {
                 group_id: group_id.clone(),
+                detail,
                 respond,
             })
             .await

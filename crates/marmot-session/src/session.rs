@@ -2487,6 +2487,13 @@ impl AccountDeviceSession {
         self.engine.account_devices_activation_refusal(group_id)
     }
 
+    pub fn account_devices_report(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<cgka_engine::AccountDevicesReport, EngineError> {
+        self.engine.account_devices_report(group_id)
+    }
+
     /// See [`cgka_engine::engine::Engine::sibling_add_refusal`].
     pub fn sibling_add_refusal(
         &self,

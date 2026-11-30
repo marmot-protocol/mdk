@@ -36,9 +36,9 @@ mod telemetry;
 mod timeline;
 
 pub use group::{
-    CreateGroupOptionsFfi, DirectConversationOptionsFfi, InitialGroupImageFfi,
-    MemberKeyPackagePrewarmSummaryFfi, PreparedGroupImageUploadFfi,
-    PreparedGroupImageUploadStateFfi,
+    AccountDevicesBlockerFfi, AccountDevicesReportFfi, CreateGroupOptionsFfi,
+    DirectConversationOptionsFfi, InitialGroupImageFfi, MemberKeyPackagePrewarmSummaryFfi,
+    PreparedGroupImageUploadFfi, PreparedGroupImageUploadStateFfi,
 };
 pub use media::parse_media_imeta_tag;
 pub use nostr_verification::verify_public_nostr_event_json;

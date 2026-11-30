@@ -1571,6 +1571,9 @@ waits for the group to settle and checks once more before committing. If that se
 check refuses, the activation is dropped rather than retried, so read
 `account_devices_activation` again to show the outcome.
 
+Use [`account_devices_report`](API-GUIDE.md#marmotaccount_devices_report) when an
+admin needs to know which accounts block activation.
+
 ## Group-system previews
 
 `ChatListMessagePreviewFfi.groupSystem` and timeline `groupSystem` carry

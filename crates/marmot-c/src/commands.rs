@@ -61,17 +61,18 @@ use crate::types::follow_availability::{
     MarmotFollowAvailabilityPage, MarmotFollowAvailabilityRefreshStatus,
 };
 use crate::types::group::{
-    MarmotAccountDevicesActivation, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
-    MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
-    MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
-    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
-    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot,
-    MarmotGroupCreationResult, MarmotGroupDetails, MarmotGroupInviteDeclineResult,
-    MarmotGroupInviteResult, MarmotGroupManagementState, MarmotGroupMutationResult,
-    MarmotGroupPendingCommit, MarmotGroupRecoveryStatus, MarmotGroupRoster,
-    MarmotInitialGroupImage, MarmotInviteDeliveryList, MarmotInviteMembersResult,
-    MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
-    MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
+    MarmotAccountDevicesActivation, MarmotAccountDevicesReport, MarmotAppBlobEndpoint,
+    MarmotAppGroupMemberIdsList, MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState,
+    MarmotAppGroupRecord, MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions,
+    MarmotDetailedGroupCreationResult, MarmotDirectConversationOptions, MarmotDisbandRequest,
+    MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery,
+    MarmotGroupConversationSnapshot, MarmotGroupCreationResult, MarmotGroupDetails,
+    MarmotGroupInviteDeclineResult, MarmotGroupInviteResult, MarmotGroupManagementState,
+    MarmotGroupMutationResult, MarmotGroupPendingCommit, MarmotGroupRecoveryStatus,
+    MarmotGroupRoster, MarmotInitialGroupImage, MarmotInviteDeliveryList,
+    MarmotInviteMembersResult, MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef,
+    MarmotPendingWelcomeDeliveryList, MarmotPreparedGroupImageUpload,
+    MarmotPreparedGroupImageUploadList,
 };
 use crate::types::history_import::MarmotChatHistoryImportList;
 use crate::types::history_notice::{MarmotAccountRecoveryStatus, MarmotHistoryNoticeList};
@@ -1408,6 +1409,10 @@ c_cmd! {
     /// Ask before offering `marmot_enable_account_devices`. The answer is
     /// about the whole group, never which members or devices hold it back.
     async fn marmot_account_devices_activation(account_ref: str, group_id_hex: str) -> enum_ret(MarmotAccountDevicesActivation) = account_devices_activation;
+
+    /// Group eligibility and one reason per blocking member account.
+    /// Only admins see blockers. Free with `marmot_account_devices_report_free`.
+    async fn marmot_account_devices_report(account_ref: str, group_id_hex: str) -> rec(MarmotAccountDevicesReport) = account_devices_report;
 
     /// Turn on account-devices in one admin Commit, only when the user asks;
     /// it can never be turned off. Returns

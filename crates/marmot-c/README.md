@@ -857,6 +857,9 @@ The C ABI mirrors the [shared flow](../marmot-uniffi/README.md#turning-on-accoun
 `MARMOT_ACCOUNT_DEVICES_ACTIVATION_ELIGIBLE`. A refused activation returns
 `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED`; the last-error detail names the aggregate reason.
 
+Read [`marmot_account_devices_report`](API-GUIDE.md#marmot_account_devices_report)
+for blocking accounts, and release the result with `marmot_account_devices_report_free`.
+
 ## Audit v5 recording and delivery
 
 v5 replaces v4 as the audit format. Recording remains opt-in through `MarmotAuditLogSettings`,

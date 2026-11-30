@@ -9,9 +9,8 @@
 //!
 //! [`account_devices_activation_refusal`] is the one eligibility answer: the
 //! host's read before offering the action and the intent's check before
-//! staging both call it, on the state the Commit is prepared on. Its reasons
-//! are aggregate and never name the members or devices that block activation.
-//! The checks only name the reason for a refusal; the resulting-state rules
+//! staging both call it, on the state the Commit is prepared on. A detail
+//! read can also collect the blocking member accounts. The resulting-state rules
 //! that 2.1 enforces on every staged Commit stay the backstop
 //! ([`crate::app_components::validate_current_profile_invariants_for_staged_commit`]).
 //!
@@ -45,16 +44,30 @@ use cgka_traits::types::GroupId;
 use openmls::group::MlsGroup;
 use openmls::prelude::BasicCredential;
 
+/// Activation eligibility and the blocking member accounts from one group read.
+pub struct AccountDevicesReport {
+    pub refusal: Option<AccountDevicesActivationRefusal>,
+    pub blockers: Vec<(Vec<u8>, AccountDevicesActivationRefusal)>,
+}
+
+#[derive(Default)]
+struct AccountLeaves {
+    count: usize,
+    unsupported: bool,
+    carries_data: bool,
+}
+
 /// Why `self_id` cannot activate account-devices in `group` now, or `None`
-/// when it can.
+/// when it can. Report at most one blocker per account.
 ///
 /// The admin check comes first, so a member that may not activate learns
 /// nothing else about the group's leaves. The leaf checks walk the ratchet
 /// tree, so one device's support never stands in for a sibling's; the first
 /// failing rule, in the order the reasons are listed, is reported.
-pub(crate) fn account_devices_activation_refusal(
+fn account_devices_activation_refusal(
     group: &MlsGroup,
     self_id: &MemberId,
+    mut blockers: Option<&mut AccountDevicesReport>,
 ) -> Result<Option<AccountDevicesActivationRefusal>, EngineError> {
     let account = crate::app_components::admin_pubkey_from_member_id(self_id)?;
     if !crate::app_components::admins_of_group(group)?.contains(&account) {
@@ -69,33 +82,44 @@ pub(crate) fn account_devices_activation_refusal(
         return Ok(Some(AccountDevicesActivationRefusal::AlreadyRequired));
     }
 
-    let mut unsupported = false;
-    let mut carries_data = false;
-    let mut leaves_per_account: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut leaves_per_account: BTreeMap<Vec<u8>, AccountLeaves> = BTreeMap::new();
     for leaf in crate::app_components::ratchet_tree_leaves(group.export_ratchet_tree())? {
-        unsupported |= !crate::app_components::app_components_of_leaf(&leaf)?
+        let credential = BasicCredential::try_from(leaf.credential().clone())
+            .map_err(|_| EngineError::Other("a leaf has no basic credential".into()))?;
+        let identity = credential.identity();
+        let account = match leaves_per_account.get_mut(identity) {
+            Some(account) => account,
+            None => leaves_per_account.entry(identity.to_vec()).or_default(),
+        };
+        account.count += 1;
+        account.unsupported |= !crate::app_components::app_components_of_leaf(&leaf)?
             .contains(ACCOUNT_DEVICES_COMPONENT_ID);
-        carries_data |= crate::app_components::carries_account_devices_data(
+        account.carries_data |= crate::app_components::carries_account_devices_data(
             leaf.extensions().app_data_dictionary(),
         );
-        let identity = BasicCredential::try_from(leaf.credential().clone())
-            .map_err(|_| EngineError::Other("a leaf has no basic credential".into()))?
-            .identity()
-            .to_vec();
-        *leaves_per_account.entry(identity).or_default() += 1;
     }
-    Ok(if unsupported {
-        Some(AccountDevicesActivationRefusal::UnsupportedLeaves)
-    } else if carries_data {
-        Some(AccountDevicesActivationRefusal::LeafCarriesData)
-    } else if leaves_per_account
-        .values()
-        .any(|count| *count > MAX_LEAVES_PER_ACCOUNT)
-    {
-        Some(AccountDevicesActivationRefusal::LeafLimitExceeded)
-    } else {
-        None
-    })
+    let mut first = None;
+    let mut first_rank = u8::MAX;
+    for (identity, account) in leaves_per_account {
+        use AccountDevicesActivationRefusal as Refusal;
+        let (rank, reason) = if account.unsupported {
+            (0, Refusal::UnsupportedLeaves)
+        } else if account.carries_data {
+            (1, Refusal::LeafCarriesData)
+        } else if account.count > MAX_LEAVES_PER_ACCOUNT {
+            (2, Refusal::LeafLimitExceeded)
+        } else {
+            continue;
+        };
+        if rank < first_rank {
+            first = Some(reason);
+            first_rank = rank;
+        }
+        if let Some(report) = &mut blockers {
+            report.blockers.push((identity, reason));
+        }
+    }
+    Ok(first)
 }
 
 /// The error a refused activation returns: a non-admin gets the same answer
@@ -129,9 +153,30 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         group_id: &GroupId,
     ) -> Result<Option<AccountDevicesActivationRefusal>, EngineError> {
+        self.read_devices_activation(group_id, None)
+    }
+
+    /// Report the first refusal and, for admins, each blocking member account.
+    pub fn account_devices_report(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<AccountDevicesReport, EngineError> {
+        let mut report = AccountDevicesReport {
+            refusal: None,
+            blockers: Vec::new(),
+        };
+        report.refusal = self.read_devices_activation(group_id, Some(&mut report))?;
+        Ok(report)
+    }
+
+    fn read_devices_activation(
+        &self,
+        group_id: &GroupId,
+        blockers: Option<&mut AccountDevicesReport>,
+    ) -> Result<Option<AccountDevicesActivationRefusal>, EngineError> {
         self.ensure_group_live(group_id)?;
         self.with_mls_group(group_id, |group| {
-            account_devices_activation_refusal(group, self.identity.self_id())
+            account_devices_activation_refusal(group, self.identity.self_id(), blockers)
         })
     }
 
@@ -141,7 +186,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<SendResult, EngineError> {
         let mls_group = self.load_mls_group(&group_id)?;
         if let Some(reason) =
-            account_devices_activation_refusal(&mls_group, self.identity.self_id())?
+            account_devices_activation_refusal(&mls_group, self.identity.self_id(), None)?
         {
             return Err(refusal_error(group_id, reason));
         }

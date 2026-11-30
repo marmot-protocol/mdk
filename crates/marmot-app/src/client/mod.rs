@@ -3857,6 +3857,29 @@ impl AppClient {
             .into())
     }
 
+    pub(crate) fn read_devices_activation(
+        &self,
+        group_id: &GroupId,
+        detail: crate::runtime::ActivationDetail,
+    ) -> Result<crate::runtime::ActivationReport, AppError> {
+        use crate::runtime::ActivationDetail;
+        match detail {
+            ActivationDetail::Summary => {
+                Ok((self.account_devices_activation(group_id)?, Vec::new()))
+            }
+            ActivationDetail::Members => {
+                self.ensure_group(group_id)?;
+                let report = self.runtime.account_devices_report(group_id)?;
+                let members = report
+                    .blockers
+                    .into_iter()
+                    .map(|(id, reason)| (hex::encode(id), Some(reason).into()))
+                    .collect();
+                Ok((report.refusal.into(), members))
+            }
+        }
+    }
+
     /// Require `marmot.group.account-devices.v1` in one admin Commit, because
     /// the user asked: nothing else turns it on. Refused before anything is
     /// published unless [`Self::account_devices_activation`] would say

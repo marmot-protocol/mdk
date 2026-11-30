@@ -83,11 +83,11 @@ pub enum RelayPolicyFfi {
 }
 
 pub use commands::{
-    CreateGroupOptionsFfi, DirectConversationOptionsFfi, InitialGroupImageFfi,
-    LocalSendAcceptanceFfi, LocalSendStatusFfi, MediaUploadSubmissionFfi,
-    MemberKeyPackagePrewarmSummaryFfi, OnboardingSubscription, PreparedGroupImageUploadFfi,
-    PreparedGroupImageUploadStateFfi, PublicEventPreviewFfi, PublicEventPreviewStateFfi,
-    parse_media_imeta_tag, verify_public_nostr_event_json,
+    AccountDevicesBlockerFfi, AccountDevicesReportFfi, CreateGroupOptionsFfi,
+    DirectConversationOptionsFfi, InitialGroupImageFfi, LocalSendAcceptanceFfi, LocalSendStatusFfi,
+    MediaUploadSubmissionFfi, MemberKeyPackagePrewarmSummaryFfi, OnboardingSubscription,
+    PreparedGroupImageUploadFfi, PreparedGroupImageUploadStateFfi, PublicEventPreviewFfi,
+    PublicEventPreviewStateFfi, parse_media_imeta_tag, verify_public_nostr_event_json,
 };
 pub use conversions::{
     AccountDevicesActivationFfi, AppBlobEndpointFfi, AppGroupEncryptedMediaComponentFfi,

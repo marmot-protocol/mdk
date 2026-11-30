@@ -23,6 +23,18 @@ use crate::conversions::{
 use crate::errors::MarmotKitError;
 
 #[derive(Clone, uniffi::Record)]
+pub struct AccountDevicesBlockerFfi {
+    pub member_id_hex: String,
+    pub reason: AccountDevicesActivationFfi,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct AccountDevicesReportFfi {
+    pub eligibility: AccountDevicesActivationFfi,
+    pub blockers: Vec<AccountDevicesBlockerFfi>,
+}
+
+#[derive(Clone, uniffi::Record)]
 pub struct InitialGroupImageFfi {
     pub plaintext: Vec<u8>,
     pub media_type: String,
@@ -807,6 +819,29 @@ impl Marmot {
             .account_devices_activation(&account_ref, &group_id)
             .await?
             .into())
+    }
+
+    /// Group eligibility and one reason per blocking member account. Only admins see blockers.
+    pub async fn account_devices_report(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+    ) -> Result<AccountDevicesReportFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        let (eligibility, blockers) = self
+            .runtime
+            .account_devices_report(&account_ref, &group_id)
+            .await?;
+        Ok(AccountDevicesReportFfi {
+            eligibility: eligibility.into(),
+            blockers: blockers
+                .into_iter()
+                .map(|(member_id_hex, reason)| AccountDevicesBlockerFfi {
+                    member_id_hex,
+                    reason: reason.into(),
+                })
+                .collect(),
+        })
     }
 
     /// Turn on account-devices in one admin Commit. Call it only when the user

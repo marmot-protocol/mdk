@@ -102,8 +102,19 @@ async fn a_leaf_without_support_refuses_before_staging() {
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let result = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, result, Refusal::UnsupportedLeaves, epoch);
+    let report = alice.engine.account_devices_report(&gid).unwrap();
+    assert_eq!(report.refusal, Some(Refusal::UnsupportedLeaves));
+    assert_eq!(
+        report.blockers,
+        [(
+            bob.engine.self_id().as_slice().to_vec(),
+            Refusal::UnsupportedLeaves
+        )]
+    );
     // Bob, not an admin, still learns only that he cannot decide.
-    assert_eq!(refusal(&bob, &gid), Some(Refusal::NotAdmin));
+    let report = bob.engine.account_devices_report(&gid).unwrap();
+    assert_eq!(report.refusal, Some(Refusal::NotAdmin));
+    assert!(report.blockers.is_empty());
 
     // Nothing was left staged: the admin's next Commit goes through.
     let remove = alice
@@ -145,11 +156,8 @@ async fn an_account_over_the_leaf_limit_refuses_before_staging() {
     let mut alice = device(b"alice", true);
     let mut carol = device(b"carol", true);
     let carol_kp = carol.engine.fresh_key_package().await.unwrap();
-    let bob_kp = device(b"bob", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let mut bob = device(b"bob", true);
+    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
     let members = [carol_kp, bob_kp.clone()]
         .into_iter()
         .chain((0..MAX_LEAVES_PER_ACCOUNT).map(|_| sibling_key_package(&bob_kp, b"bob")))
@@ -159,6 +167,14 @@ async fn an_account_over_the_leaf_limit_refuses_before_staging() {
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let result = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, result, Refusal::LeafLimitExceeded, epoch);
+    let report = alice.engine.account_devices_report(&gid).unwrap();
+    assert_eq!(
+        report.blockers,
+        [(
+            bob.engine.self_id().as_slice().to_vec(),
+            Refusal::LeafLimitExceeded
+        )]
+    );
 }
 
 /// account-devices-v1.md, "Data": if the GroupContext carries an entry under

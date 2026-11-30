@@ -184,6 +184,16 @@ pub(crate) use subscriptions::{
 #[cfg(test)]
 use crate::TimelineMessageChange;
 
+pub type ActivationReport = (
+    crate::AppAccountDevicesActivation,
+    Vec<(String, crate::AppAccountDevicesActivation)>,
+);
+
+pub(crate) enum ActivationDetail {
+    Summary,
+    Members,
+}
+
 #[derive(Clone)]
 pub struct MarmotAppRuntime {
     events: broadcast::Sender<MarmotAppEvent>,
@@ -2628,6 +2638,17 @@ impl MarmotAppRuntime {
     ) -> Result<crate::AppAccountDevicesActivation, AppError> {
         self.accounts
             .account_devices_activation(account_ref, group_id)
+            .await
+    }
+
+    /// Blocking member accounts and their reasons from the same eligibility read.
+    pub async fn account_devices_report(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+    ) -> Result<ActivationReport, AppError> {
+        self.accounts
+            .read_devices_activation(account_ref, group_id, ActivationDetail::Members)
             .await
     }
 

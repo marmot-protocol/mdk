@@ -94,6 +94,7 @@ mod welcome_content;
 mod welcome_deadline;
 pub mod wire_format;
 
+pub use account_devices_activation::AccountDevicesReport;
 pub use convergence_clock::{
     ConvergenceClock, ConvergenceTime, ManualConvergenceClock, SystemConvergenceClock,
 };

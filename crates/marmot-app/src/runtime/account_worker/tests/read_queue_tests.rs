@@ -112,7 +112,7 @@ fn host_reads(
         }
         Waits HistoryImportProvenance { group_id: group_id(), event_id: "00".repeat(32) }
         Waits PendingWelcomeDeliveries {}
-        Waits AccountDevicesActivation { group_id: group_id() }
+        Waits AccountDevicesActivation { group_id: group_id(), detail: crate::runtime::ActivationDetail::Summary }
         Waits GroupPushDebugInfo { group_id: group_id() }
         Waits ExporterSecret { group_id: group_id(), label: "probe".into(), length: 32 }
         Waits SafeExportSecret { group_id: group_id(), component_id: 0 }

@@ -15,9 +15,9 @@ use marmot_uniffi::conversions::{
 // Group-creation option/image records live on the command module rather
 // than `conversions`, because they are inputs, not projections.
 use marmot_uniffi::{
-    CreateGroupOptionsFfi, DirectConversationOptionsFfi, InitialGroupImageFfi,
-    MemberKeyPackagePrewarmSummaryFfi, PreparedGroupImageUploadFfi,
-    PreparedGroupImageUploadStateFfi,
+    AccountDevicesBlockerFfi, AccountDevicesReportFfi, CreateGroupOptionsFfi,
+    DirectConversationOptionsFfi, InitialGroupImageFfi, MemberKeyPackagePrewarmSummaryFfi,
+    PreparedGroupImageUploadFfi, PreparedGroupImageUploadStateFfi,
 };
 
 use super::account::MarmotSendSummary;
@@ -355,6 +355,21 @@ c_enum! {
         MembersNeedUpdate,
         DevicesNeedReplacement,
         DeviceLimitExceeded,
+    }
+}
+
+c_mirror! {
+    MarmotAccountDevicesBlocker from AccountDevicesBlockerFfi {
+        str member_id_hex,
+        copy reason: MarmotAccountDevicesActivation,
+    }
+}
+
+c_mirror! {
+    MarmotAccountDevicesReport from AccountDevicesReportFfi,
+    free marmot_account_devices_report_free {
+        copy eligibility: MarmotAccountDevicesActivation,
+        vec blockers/blockers_len: MarmotAccountDevicesBlocker,
     }
 }
 

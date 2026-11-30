@@ -1122,6 +1122,13 @@ where
         Ok(self.session.account_devices_activation_refusal(group_id)?)
     }
 
+    pub fn account_devices_report(
+        &self,
+        group_id: &GroupId,
+    ) -> AccountResult<cgka_engine::AccountDevicesReport> {
+        Ok(self.session.account_devices_report(group_id)?)
+    }
+
     /// Why a same-account Add of `sibling` to `group_id` would be refused
     /// now, or `None`, without spending its KeyPackage. The send repeats the
     /// checks. See [`cgka_engine::engine::Engine::sibling_add_refusal`].

@@ -1119,6 +1119,12 @@ Install lifecycle-v1 and require it in one admin Commit.
 
 Whether the account can turn on account-devices in the group now, so its own devices can later add and remove each other there without an admin. Ask before offering `enable_account_devices`, and show the reason when it is not `Eligible`. The answer is about the whole group and never names the members or devices that hold it back; a non-admin only learns `NotAdmin`. It is advisory: `enable_account_devices` checks again.
 
+### `Marmot::account_devices_report`
+
+**Current.**
+
+Read activation eligibility and blocking accounts from the same group state. A non-admin receives `NotAdmin` and an empty list. For an admin, each blocking account appears once with its hex member ID and first applicable reason: `MembersNeedUpdate`, `DevicesNeedReplacement`, or `DeviceLimitExceeded`, in that order. `enable_account_devices` checks eligibility again before staging a Commit.
+
 ### `Marmot::enable_account_devices`
 
 **Current.**

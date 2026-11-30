@@ -16,6 +16,7 @@ mod runtime;
 mod session;
 mod time;
 
+pub use cgka_engine::AccountDevicesReport;
 /// Where a group's published answers stand (mdk#3273); see
 /// [`AccountDeviceRuntime::group_change_generations`].
 pub use cgka_engine::change_generation::{ChangeStamp, GroupChangeGeneration};

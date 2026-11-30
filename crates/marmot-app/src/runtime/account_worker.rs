@@ -474,7 +474,8 @@ pub(crate) enum AccountWorkerCommand {
     },
     AccountDevicesActivation {
         group_id: GroupId,
-        respond: ReadReply<Result<crate::AppAccountDevicesActivation, AppError>>,
+        detail: super::ActivationDetail,
+        respond: ReadReply<Result<super::ActivationReport, AppError>>,
     },
     EnableAccountDevices {
         group_id: GroupId,
@@ -5135,13 +5136,14 @@ async fn handle_startup_hydration_command(
         }
         AccountWorkerCommand::AccountDevicesActivation {
             group_id,
+            detail,
             mut respond,
         } => {
             respond.dispatched();
             let _ = client.runtime.ensure_group_hydrated(&group_id);
             let _ = reply(
                 respond,
-                client.account_devices_activation(&group_id),
+                client.read_devices_activation(&group_id, detail),
                 client,
             );
         }
@@ -6856,14 +6858,16 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::AccountDevicesActivation { group_id, respond } => {
-            Box::pin(async move {
-                let _ = client.runtime.ensure_group_hydrated(&group_id);
-                let result = client.account_devices_activation(&group_id);
-                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-                true
-            })
-        }
+        AccountWorkerCommand::AccountDevicesActivation {
+            group_id,
+            detail,
+            respond,
+        } => Box::pin(async move {
+            let _ = client.runtime.ensure_group_hydrated(&group_id);
+            let result = client.read_devices_activation(&group_id, detail);
+            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+            true
+        }),
         AccountWorkerCommand::EnableAccountDevices { group_id, respond } => Box::pin(async move {
             let result = client.enable_account_devices(&group_id).await;
             if result.is_ok() {
