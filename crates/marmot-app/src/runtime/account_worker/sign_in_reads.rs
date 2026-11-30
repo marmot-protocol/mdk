@@ -274,6 +274,7 @@ impl AccountWorkerCommand {
             | Self::HistoryImportProvenance { .. }
             | Self::BackupHistoryAvailability { .. }
             | Self::AcknowledgeGroupCatchingUp { .. }
+            | Self::GroupChangeRefusal { .. }
             | Self::AcknowledgeGroupCommitUndelivered { .. }
             | Self::GroupCommitDelivery { .. }
             | Self::GroupChangesNotDelivered { .. }
