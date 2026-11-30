@@ -50,6 +50,7 @@
       "- `Engine::stored_outbound_welcome_status`, an outbound Welcome's status read from its stored rows without the",
       "  live-group gate, for the sender's invite delivery view (mdk#1706).",
       "- `Engine::unsealed_owed_welcomes` lists founding Welcomes a create left unsealed, for maintenance to seal (mdk#3498).",
+      "- `Engine::has_retryable_rejoin_offers` reports whether any stored rejoin offer is actionable by automatic maintenance (`rejoin_retry`) without explicit user confirmation, excluding manual offers on healthy live groups.",
       "- Add NIP-46 remote-signing support to `wn` and `wnd`:",
       "  - `wn login --bunker-stdin` / `wn accounts nip46 login --bunker-stdin` read `bunker://` URIs from stdin (rejecting NIP-46 URIs on argv), review and confirm permissions (interactively or via `--approve-permissions`), connect, and log in via `MarmotAppRuntime::nip46_login` with optional `--default-relays` and `--bootstrap-relays` (publishing missing relay lists to the default relays).",
       "  - `wn login --nostrconnect` / `wn accounts nip46 login --nostrconnect` support client-initiated `nostrconnect://` pairing (printing the pairing offer URI before awaiting `connect` and login, both locally and streamed through `wnd`).",
@@ -494,6 +495,7 @@
       "  silently (mdk#2242): `unsupported_protocol` for a missing or wrong `marmot_agent_control`, `unknown_request` for an",
       "  unknown `type`, and `invalid_request` for anything else, naming a missing or repeated field and echoing the request",
       "  `id` when it could be read.",
+      "- Detached quorum-met secondary relay publishes for frozen `OutboundFanout` commits and application messages into background completion tasks in `marmot-session` and `marmot-app` instead of cancelling them at quorum, preventing spurious `publish_acknowledgement_unknown` failures, secondary relay socket teardowns, and 30-second retries.",
       "- An invite's or new chat's Welcome that reaches its delivery deadline (mdk#3589) now ends for good the first time MDK",
       "  sees the deadline passed while the Welcome is owed: a device clock set back afterwards no longer makes it sendable",
       "  again, and `redeliver_welcome` publishes nothing for it. A Welcome still staged with its unconfirmed commit is read",
@@ -538,6 +540,7 @@
       "  outage the chat can still show as an invitation until the decision is delivered. The account database advances to",
       "  schema 222.",
       "- Admitted finite requests in `transport-nostr-adapter` against a shared global queued-byte budget (192 MiB default, FIFO reservation with single-request exclusivity above capacity and sharing-group reservation so `FiniteRequests::sharing` reserves its shared budget once plus one private frame per active relay) so concurrent sweeps and directory reads bound queued frame memory without starving peer relays.",
+      "- Prioritize open conversations (fenced open conversations first, then unfenced open conversations and the account inbox) ahead of background fenced groups in the history recovery runner so a batched group live-REQ fence cannot starve the active chat or incoming Welcomes.",
       "- Unified GroupContext admin-policy (`0x8003`) and group-lifecycle (`0x800c`) validation across Legacy and Current profiles, rejected caller-supplied `0x800c` overrides during group creation and `UpdateAppComponents`, rejected joining `Disbanded` Welcomes in both profiles, and tightened wire bounds on `DeviceRosterV1::devices` and `SiblingWelcome::decode` relay lists (#3795, #2455, #2456).",
       "- `AccountDeviceRuntime::key_package_network_maintenance_due` and `maintenance_due` no longer report KeyPackage publication work as continuously owed when zero writable KeyPackage publication endpoints are configured, while keeping private-material expiry deadlines scheduled (follow-up to #3777).",
       "- Expired KeyPackages can now be retired from local MLS storage after their lifetime elapses, and session maintenance no longer republishes, fans out, or retains expired pending or current KeyPackages (mdk#3730).",
@@ -567,6 +570,7 @@
       "- A finite history read whose caller stops polling it while its REQ waits to be queued no longer holds up live",
       "  events on that relay connection. Before, the read could hold the SDK's subscription lock until it was polled",
       "  again.",
+      "- Quiesced three permanent 15-second background wake loops: watched Welcomes held by fanout backoff, route-retry pacing, or detached publishes now schedule maintenance at their stored retry/expiry times; parked `Unrecoverable` groups and manual rejoin offers awaiting explicit confirmation no longer keep session maintenance owed; and parked (`NeedsDeepRepair`) epoch-gap demands no longer keep the 15-second recovery seam polling.",
       "- Reconnecting a relay now immediately clears per-unit unreachable retry waits on that relay (while keeping timed",
       "  probes for parked broken units intact), so live-fenced groups resume history recovery and message delivery without",
       "  stalling for the 30-second unreachable retry wait.",
@@ -1342,13 +1346,33 @@
       "release_impact": "patch",
       "sha": "1b5dbc471",
       "subject": "Pause invitation-answer retries while device group settles (#3861)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "830652a55",
+      "subject": "fix(recovery): quiesce parked recovery, manual rejoin offers, and held watched Welcomes (#3865)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "4c0be6413",
+      "subject": "fix(fanout): detach quorum-met secondary relay publishes into background tails (#3867)"
+    },
+    {
+      "release_impact": "patch",
+      "sha": "b20371714",
+      "subject": "fix(recovery): prioritize open conversations and inbox over background fenced groups (#3870)"
+    },
+    {
+      "release_impact": "none",
+      "sha": "4de77e1ed",
+      "subject": "ci: keep NIP-46 e2e tests off public indexers; update curve25519-dalek (#3872)"
     }
   ],
   "computed_impact": "minor",
   "impact": "minor",
   "layers": {
     "changelog_fragments": {
-      "fragment_count": 96,
+      "fragment_count": 100,
       "impact": "minor",
       "sections": [
         "Breaking changes",
@@ -1364,8 +1388,8 @@
       "impact": "minor",
       "minor_count": 9,
       "missing_count": 71,
-      "patch_count": 20,
-      "total_commits": 120
+      "patch_count": 23,
+      "total_commits": 124
     },
     "mechanical_abi": {
       "c_additive_count": 34,
@@ -1398,7 +1422,7 @@
   },
   "schema": 1,
   "target_base_version": "0.20.0",
-  "target_sha": "1b5dbc47111a046752daa1cfa20da724768af63b",
+  "target_sha": "4de77e1ede51a6e2a86c66b73b87b50507f66b8d",
   "triggers": [
     "UniFFI breaking ABI changes (11): changed UniFFI type `LocalSendStatusFfi`, changed UniFFI type `MarmotEventFfi`, changed UniFFI type `MarmotKitError`, changed UniFFI type `MarmotOptions`, changed UniFFI type `NotificationTrafficClassFfi`",
     "C ABI breaking changes (11): changed C type `MarmotClientOptions`, changed C type `MarmotEvent`, changed C type `MarmotEvent_Tag`, changed C type `MarmotLocalSendStatus`, changed C type `MarmotNotificationTrafficClass`",

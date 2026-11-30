@@ -252,7 +252,7 @@
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.20.0",
-  "target_sha": "1b5dbc47111a046752daa1cfa20da724768af63b",
+  "target_sha": "4de77e1ede51a6e2a86c66b73b87b50507f66b8d",
   "uniffi": {
     "breaking": [
       "changed UniFFI type `LocalSendStatusFfi`",

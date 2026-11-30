@@ -1,9 +1,9 @@
-# MDK 0.19.0 → 0.20.0-rc.5 Integration Guide
+# MDK 0.19.0 → 0.20.0-rc.6 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.19.0` (`3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`)
-- **Target:** `0.20.0-rc.5` (`1b5dbc47111a046752daa1cfa20da724768af63b`)
+- **Target:** `0.20.0-rc.6` (`4de77e1ede51a6e2a86c66b73b87b50507f66b8d`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
@@ -248,6 +248,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - `Engine::stored_outbound_welcome_status`, an outbound Welcome's status read from its stored rows without the
   live-group gate, for the sender's invite delivery view (mdk#1706).
 - `Engine::unsealed_owed_welcomes` lists founding Welcomes a create left unsealed, for maintenance to seal (mdk#3498).
+- `Engine::has_retryable_rejoin_offers` reports whether any stored rejoin offer is actionable by automatic maintenance (`rejoin_retry`) without explicit user confirmation, excluding manual offers on healthy live groups.
 - Add NIP-46 remote-signing support to `wn` and `wnd`:
   - `wn login --bunker-stdin` / `wn accounts nip46 login --bunker-stdin` read `bunker://` URIs from stdin (rejecting NIP-46 URIs on argv), review and confirm permissions (interactively or via `--approve-permissions`), connect, and log in via `MarmotAppRuntime::nip46_login` with optional `--default-relays` and `--bootstrap-relays` (publishing missing relay lists to the default relays).
   - `wn login --nostrconnect` / `wn accounts nip46 login --nostrconnect` support client-initiated `nostrconnect://` pairing (printing the pairing offer URI before awaiting `connect` and login, both locally and streamed through `wnd`).
@@ -541,6 +542,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   silently (mdk#2242): `unsupported_protocol` for a missing or wrong `marmot_agent_control`, `unknown_request` for an
   unknown `type`, and `invalid_request` for anything else, naming a missing or repeated field and echoing the request
   `id` when it could be read.
+- Detached quorum-met secondary relay publishes for frozen `OutboundFanout` commits and application messages into background completion tasks in `marmot-session` and `marmot-app` instead of cancelling them at quorum, preventing spurious `publish_acknowledgement_unknown` failures, secondary relay socket teardowns, and 30-second retries.
 - An invite's or new chat's Welcome that reaches its delivery deadline (mdk#3589) now ends for good the first time MDK
   sees the deadline passed while the Welcome is owed: a device clock set back afterwards no longer makes it sendable
   again, and `redeliver_welcome` publishes nothing for it. A Welcome still staged with its unconfirmed commit is read
@@ -585,6 +587,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   outage the chat can still show as an invitation until the decision is delivered. The account database advances to
   schema 222.
 - Admitted finite requests in `transport-nostr-adapter` against a shared global queued-byte budget (192 MiB default, FIFO reservation with single-request exclusivity above capacity and sharing-group reservation so `FiniteRequests::sharing` reserves its shared budget once plus one private frame per active relay) so concurrent sweeps and directory reads bound queued frame memory without starving peer relays.
+- Prioritize open conversations (fenced open conversations first, then unfenced open conversations and the account inbox) ahead of background fenced groups in the history recovery runner so a batched group live-REQ fence cannot starve the active chat or incoming Welcomes.
 - Unified GroupContext admin-policy (`0x8003`) and group-lifecycle (`0x800c`) validation across Legacy and Current profiles, rejected caller-supplied `0x800c` overrides during group creation and `UpdateAppComponents`, rejected joining `Disbanded` Welcomes in both profiles, and tightened wire bounds on `DeviceRosterV1::devices` and `SiblingWelcome::decode` relay lists (#3795, #2455, #2456).
 - `AccountDeviceRuntime::key_package_network_maintenance_due` and `maintenance_due` no longer report KeyPackage publication work as continuously owed when zero writable KeyPackage publication endpoints are configured, while keeping private-material expiry deadlines scheduled (follow-up to #3777).
 - Expired KeyPackages can now be retired from local MLS storage after their lifetime elapses, and session maintenance no longer republishes, fans out, or retains expired pending or current KeyPackages (mdk#3730).
@@ -614,6 +617,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 - A finite history read whose caller stops polling it while its REQ waits to be queued no longer holds up live
   events on that relay connection. Before, the read could hold the SDK's subscription lock until it was polled
   again.
+- Quiesced three permanent 15-second background wake loops: watched Welcomes held by fanout backoff, route-retry pacing, or detached publishes now schedule maintenance at their stored retry/expiry times; parked `Unrecoverable` groups and manual rejoin offers awaiting explicit confirmation no longer keep session maintenance owed; and parked (`NeedsDeepRepair`) epoch-gap demands no longer keep the 15-second recovery seam polling.
 - Reconnecting a relay now immediately clears per-unit unreachable retry waits on that relay (while keeping timed
   probes for parked broken units intact), so live-fenced groups resume history recovery and message delivery without
   stalling for the 30-second unreachable retry wait.
@@ -784,7 +788,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ## Binding surface delta
 
 - **Baseline:** `v0.19.0` (`3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`)
-- **Target:** `1b5dbc47111a046752daa1cfa20da724768af63b` (classified `minor`, target `0.20.0`)
+- **Target:** `4de77e1ede51a6e2a86c66b73b87b50507f66b8d` (classified `minor`, target `0.20.0`)
 
 ## UniFFI (`marmot-uniffi`)
 
