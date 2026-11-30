@@ -81,6 +81,7 @@ A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNN
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_COOLDOWN_AFTER_UNREACHABLE
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_COOLDOWN_BASE_SECS
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_COOLDOWN_CAP_SECS
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_IDLE_SLEEP
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_QUANTA_PER_HOUR
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_EVENT_BYTES_PER_HOUR
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_QUANTUM

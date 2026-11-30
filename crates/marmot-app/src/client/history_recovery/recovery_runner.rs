@@ -666,8 +666,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 Step::Ran(_) | Step::Raced => continue,
                 Step::Idle { next_due } => self.retry_reconnects_by(next_due),
             };
-            let sleep =
-                next_due.map(|at| Duration::from_secs(at.saturating_sub(self.host.now_seconds())));
+            let sleep = next_due.map(|at| {
+                Duration::from_secs(at.saturating_sub(self.host.now_seconds()))
+                    .min(policy::RUNNER_MAX_IDLE_SLEEP)
+            });
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
@@ -891,6 +893,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let key = candidate.key.clone();
         let best_effort = candidate.best_effort;
         let compares = self.memory.compares(&key.relay);
+        let probe_since = self.memory.probe_since(&candidate);
         let open = self.open.clone();
         let repair = pass.is_some_and(|bound| bound.repair_until.is_some());
         let (plan, fetch_audit) = match self
@@ -903,6 +906,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     compares,
                     &policy,
                     candidate.fetch_until,
+                    candidate.relay_observed_cap,
+                    probe_since,
                 );
                 // A best-effort relay is charged nothing.
                 if let Ok(Some(plan)) = &plan
@@ -948,6 +953,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 });
             }
         };
+        self.memory
+            .spend_reconnect_probe(&candidate.key.relay, probe_since);
         let started = Instant::now();
         let deadline = started + policy.quantum;
         let ranges = plan.ranges.len();
@@ -1034,6 +1041,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         self.refresh_staged_group(&candidate, &report);
         self.memory
             .settled(&candidate, Some(&report), outcome, now, &self.policy);
+        self.memory
+            .settle_reconnect_probe(&candidate.key.relay, outcome);
         tracing::debug!(
             target: TARGET,
             method = "quantum",
@@ -1067,10 +1076,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Err(step) => return step,
         };
         let key = candidate.key.clone();
+        let probe_since = self.memory.probe_since(&candidate);
         let open = self.open.clone();
         let (plan, fetch_audit) = match self
             .debt_turn(pass, move |turn| {
-                let plan = recheck::begin(turn, &key, caps, &policy);
+                let plan = recheck::begin(turn, &key, caps, &policy, probe_since);
                 if let Ok(Some(plan)) = &plan {
                     open.begun(&plan.compare.key, AttemptKind::Recheck);
                 }
@@ -1118,6 +1128,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 });
             }
         };
+        self.memory
+            .spend_reconnect_probe(&candidate.key.relay, probe_since);
         let started = Instant::now();
         let deadline = started + policy.quantum;
         let ranges = plan.compare.ranges.len();
@@ -1192,6 +1204,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             now,
             &self.policy,
         );
+        self.memory
+            .settle_reconnect_probe(&candidate.key.relay, settled.outcome);
         self.signals
             .late_findings
             .fetch_add(facts.late, Ordering::Relaxed);
@@ -1262,8 +1276,22 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let recorded = self
                 .host
                 .turn(move |turn| {
-                    turn.app
-                        .record_recovery_relay_reconnected(&written, &policy.unit, turn.now)?;
+                    let spell_since = turn.app.record_recovery_relay_reconnected(
+                        &written,
+                        &policy.unit,
+                        turn.now,
+                    )?;
+                    let cooldown = match spell_since {
+                        Some(since) => {
+                            let active = turn
+                                .app
+                                .recovery_relay_health(&written)?
+                                .and_then(|health| health.cooldown)
+                                .is_some_and(|(_, until)| until > turn.now);
+                            Some((since, active))
+                        }
+                        None => None,
+                    };
                     if caps.is_some() {
                         let rearmed = turn
                             .app
@@ -1275,7 +1303,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                             rearmed as u64,
                         );
                     }
-                    Ok::<_, cgka_traits::storage::StorageError>(())
+                    Ok::<_, cgka_traits::storage::StorageError>(cooldown)
                 })
                 .await;
             match recorded {
@@ -1286,9 +1314,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     self.reconnect_failures = self.reconnect_failures.saturating_add(1);
                     self.reconnected().insert(relay);
                 }
-                Some(Ok(())) => {
+                Some(Ok(cooldown)) => {
                     self.reconnect_failures = 0;
-                    self.memory.relay_reconnected(&relay);
+                    self.memory.relay_reconnected(&relay, cooldown);
                     for units in self.windows.values_mut() {
                         units.retain(|key, _| key.relay != relay);
                     }

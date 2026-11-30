@@ -45,7 +45,7 @@ use transport_nostr_adapter::sweep::{RelayCaps, SweepRange};
 use super::admission::{Admission, Stalled};
 use super::compare::{CompareFacts, ComparePlan, PlannedRange, local_items, recorded_caps};
 use super::quantum::{QuantumReport, classify};
-use super::select::{Candidate, cooldown_until, suspended};
+use super::select::{Candidate, RelaySurveyHealth, relay_health, suspended};
 use super::{
     DebtTurn, RecoveryRunnerPolicy, RunnerRoute, UnitKey, WorkerTurn, fetch_route, recovery_caps,
 };
@@ -99,7 +99,7 @@ pub(super) fn survey(
     stalled: &Stalled,
     admission: &mut Admission<'_>,
     unit_states: &BTreeMap<UnitKey, RecoveryUnit>,
-    cooldowns: &mut BTreeMap<String, Option<u64>>,
+    relay_healths: &mut BTreeMap<String, RelaySurveyHealth>,
 ) -> StorageResult<Vec<Candidate>> {
     let app = turn.app;
     let now = turn.now;
@@ -152,7 +152,7 @@ pub(super) fn survey(
             }
             None => 0,
         };
-        let cooldown = cooldown_until(app, cooldowns, &key.relay, now)?;
+        let health = relay_health(app, relay_healths, &key.relay, now)?;
         let held_back =
             stalled.holds(route) || admission.backpressured(&key, &policy.staging, false)?;
         candidates.push(Candidate {
@@ -163,7 +163,10 @@ pub(super) fn survey(
             owed_seconds: to_check,
             position,
             last_served_at: unit.and_then(|unit| unit.last_served_at_seconds),
-            due_at: due.max(cooldown.unwrap_or(0)),
+            due_at: due,
+            relay_unreachable_streak: health.unreachable_streak,
+            relay_cooldown: health.cooldown,
+            relay_observed_cap: None,
             blocked: suspended(route) || held_back,
             recheck: true,
         });
@@ -282,6 +285,7 @@ pub(super) fn begin(
     key: &UnitKey,
     caps: Option<RelayCaps>,
     policy: &RecoveryRunnerPolicy,
+    allow_cooldown_probe_since: Option<u64>,
 ) -> StorageResult<Option<RecheckPlan>> {
     let app = turn.app;
     let now = turn.now;
@@ -306,7 +310,8 @@ pub(super) fn begin(
     if app
         .recovery_account_paused_until(&policy.unit, now)?
         .is_some_and(|until| until > now)
-        || cooldown_until(app, &mut BTreeMap::new(), &key.relay, now)?.is_some()
+        || relay_health(app, &mut BTreeMap::new(), &key.relay, now)?
+            .blocks_attempt(allow_cooldown_probe_since)
     {
         return Ok(None);
     }

@@ -865,3 +865,420 @@ async fn runner_post_join_retained_coverage_cannot_complete_an_older_welcome() {
         "a raw partial boundary does not disable the unanswered whole-range deadline"
     );
 }
+
+/// Joining a group must not force an account-wide `require_fresh_activation()`
+/// teardown of the inbox and unrelated healthy group subscriptions, while still
+/// recovering the joined group's post-join history and keeping a healthy live
+/// tail on the new group afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_join_does_not_force_account_wide_fresh_activation() {
+    let (_inbox_relay, inbox_url) = post_join_relay::mock_relay().await;
+    let (_existing_relay, existing_url) = post_join_relay::mock_relay().await;
+    let (_new_relay, new_url) = post_join_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("sender").unwrap();
+    let recipient = home.create_account("receiver").unwrap();
+    let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &inbox_url, config);
+    remember_test_member_inbox(&app, &recipient.account_id_hex, &inbox_url);
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.publish_key_package().await.unwrap();
+    receiver.prepare_transport().await.unwrap();
+    let mut sender = client_on_app_relay_plane(&app, "sender").await;
+
+    // Join an existing group on `existing_url` first and let its post-join finish.
+    let existing_group = sender
+        .create_group_with_options(
+            "existing healthy group",
+            &[&recipient.account_id_hex],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![existing_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    timeout(Duration::from_secs(15), async {
+        loop {
+            receiver.sync().await.unwrap();
+            receiver
+                .advance_post_join_maintenance_subscriptions()
+                .await
+                .unwrap();
+            if receiver
+                .runtime
+                .post_join_history_fetch(&existing_group)
+                .unwrap()
+                .is_some_and(|fetch| fetch.completion.is_some())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("existing group finishes post-join");
+
+    let existing_route_id = *receiver
+        .recovery_runner_routes()
+        .iter()
+        .find_map(|route| {
+            (route.group_id.as_deref() == Some(existing_group.as_slice())
+                && route.goal_until.is_none())
+            .then_some(&route.route)
+        })
+        .and_then(|route| match route {
+            storage_sqlite::TransportReconciliationRoute::Group(id) => Some(id),
+            storage_sqlite::TransportReconciliationRoute::Inbox => None,
+        })
+        .expect("existing group route");
+
+    // Capture the live inbox and existing-group subscription ids before
+    // joining the second group (subscription ids are scoped to the activation
+    // attempt, so an account-wide `require_fresh_activation()` replaces both).
+    let (inbox_id_before, existing_id_before) = {
+        let obs = receiver.adapter.replay_admission().await;
+        let inbox_id = obs
+            .sources()
+            .find(|source| source.group_routes().next().is_none())
+            .expect("active inbox source")
+            .id()
+            .to_owned();
+        let existing_id = obs
+            .sources()
+            .find(|source| source.group_routes().any(|id| *id == existing_route_id))
+            .expect("active existing group source")
+            .id()
+            .to_owned();
+        (inbox_id, existing_id)
+    };
+
+    // Now create a second group on `new_url` with pre-join history and join it.
+    let new_group = sender
+        .create_group_with_options(
+            "newly joined group",
+            &[&recipient.account_id_hex],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![new_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    sender
+        .send(&new_group, b"post-join history without activation reset")
+        .await
+        .unwrap();
+
+    timeout(Duration::from_secs(15), async {
+        loop {
+            receiver.sync().await.unwrap();
+            receiver
+                .advance_post_join_maintenance_subscriptions()
+                .await
+                .unwrap();
+            if receiver
+                .runtime
+                .post_join_history_fetch(&new_group)
+                .unwrap()
+                .is_some_and(|fetch| fetch.completion.is_some())
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("new group finishes post-join without full activation reset");
+
+    // Both the inbox and the unrelated existing group must have kept their
+    // original live subscription ids (no account-wide teardown).
+    let (inbox_id_after, existing_id_after) = {
+        let obs = receiver.adapter.replay_admission().await;
+        let inbox_id = obs
+            .sources()
+            .find(|source| source.group_routes().next().is_none())
+            .expect("active inbox source")
+            .id()
+            .to_owned();
+        let existing_id = obs
+            .sources()
+            .find(|source| source.group_routes().any(|id| *id == existing_route_id))
+            .expect("active existing group source")
+            .id()
+            .to_owned();
+        (inbox_id, existing_id)
+    };
+    assert_eq!(
+        inbox_id_after, inbox_id_before,
+        "post-join must not tear down and recreate the inbox subscription"
+    );
+    assert_eq!(
+        existing_id_after, existing_id_before,
+        "post-join must not tear down unrelated healthy group subscriptions"
+    );
+
+    // Pre-join history was recovered and the joined group retains a healthy
+    // live tail afterwards.
+    let fetch = receiver
+        .runtime
+        .post_join_history_fetch(&new_group)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetch.completion.as_ref().map(|value| value.outcome),
+        Some(cgka_traits::PostJoinHistoryFetchOutcome::Fetched)
+    );
+    assert!(
+        app.messages("receiver")
+            .unwrap()
+            .iter()
+            .any(|message| message.plaintext == "post-join history without activation reset"),
+        "post-join history must still be recovered completely"
+    );
+    let new_route = receiver
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|route| {
+            route.group_id.as_deref() == Some(new_group.as_slice()) && route.goal_until.is_none()
+        })
+        .expect("new group route");
+    let storage = app.account_storage("receiver").unwrap().app_storage();
+    let tails = receiver.live_tails(&storage, unix_now_seconds()).await;
+    assert!(
+        crate::client::history_recovery::recovery_runner::LiveTailRead::history_end(
+            &tails,
+            &new_route.route,
+            &new_route.required[0],
+        )
+        .is_some(),
+        "the newly joined group's live generation must keep a healthy live tail after post-join"
+    );
+}
+
+/// Rejoining a group whose route already carries an open live REQ generation
+/// from before the replacement Welcome must break that old generation for the
+/// rejoined route and reissue ONLY that route's batch family (leaving the
+/// inbox and unrelated healthy group subscriptions untouched), so post-join
+/// history is recovered completely without being masked by the old copy's tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_history() {
+    let (_inbox_relay, inbox_url) = post_join_relay::mock_relay().await;
+    let (_unrelated_relay, unrelated_url) = post_join_relay::mock_relay().await;
+    let (_rejoin_relay, rejoin_url) = post_join_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    let sender_account = home.create_account("sender").unwrap();
+    let recipient = home.create_account("receiver").unwrap();
+    let config = crate::MarmotAppConfig::white_noise()
+        .with_allow_loopback_relay_endpoints(true)
+        .with_dev_settlement_quiescence_ms(0);
+    let app = crate::MarmotApp::with_relay_and_config(dir.path(), &inbox_url, config);
+    remember_test_member_inbox(&app, &sender_account.account_id_hex, &inbox_url);
+    remember_test_member_inbox(&app, &recipient.account_id_hex, &inbox_url);
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.publish_key_package().await.unwrap();
+    receiver.prepare_transport().await.unwrap();
+    let mut sender = client_on_app_relay_plane(&app, "sender").await;
+
+    let unrelated_group = sender
+        .create_group_with_options(
+            "unrelated healthy group",
+            &[&recipient.account_id_hex],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![unrelated_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let rejoin_group = sender
+        .create_group_with_options(
+            "rejoined group",
+            &[&recipient.account_id_hex],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![rejoin_url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+
+    timeout(Duration::from_secs(15), async {
+        loop {
+            receiver.sync().await.unwrap();
+            receiver
+                .advance_post_join_maintenance_subscriptions()
+                .await
+                .unwrap();
+            let both_done = [&unrelated_group, &rejoin_group].into_iter().all(|group| {
+                receiver
+                    .runtime
+                    .post_join_history_fetch(group)
+                    .unwrap()
+                    .is_some_and(|fetch| fetch.completion.is_some())
+            });
+            if both_done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial joins complete post-join");
+
+    let route_id_for = |client: &crate::client::AppClient, group: &GroupId| {
+        *client
+            .recovery_runner_routes()
+            .iter()
+            .find_map(|route| {
+                (route.group_id.as_deref() == Some(group.as_slice()) && route.goal_until.is_none())
+                    .then_some(&route.route)
+            })
+            .and_then(|route| match route {
+                storage_sqlite::TransportReconciliationRoute::Group(id) => Some(id),
+                storage_sqlite::TransportReconciliationRoute::Inbox => None,
+            })
+            .expect("group route")
+    };
+    let unrelated_route_id = route_id_for(&receiver, &unrelated_group);
+    let rejoin_route_id = route_id_for(&receiver, &rejoin_group);
+
+    // Halt receiver's copy of `rejoin_group` while keeping a live REQ active on
+    // its route from before the replacement Welcome.
+    let storage = app.account_storage("receiver").unwrap();
+    let mut halted = cgka_traits::GroupStorage::get_group(&storage, &rejoin_group).unwrap();
+    halted.unrecoverable = true;
+    let receiver_account = receiver.adapter.account_id().clone();
+    drop(receiver);
+    app.relay_plane
+        .deactivate_account_context(&receiver_account)
+        .await
+        .unwrap();
+    storage.put_group(&halted).unwrap();
+    let mut receiver = client_on_app_relay_plane(&app, "receiver").await;
+    receiver.prepare_transport().await.unwrap();
+    receiver.sync().await.unwrap();
+
+    let sub_ids = |obs: &transport_nostr_adapter::ReplayAdmissionStatus| {
+        let inbox = obs
+            .sources()
+            .find(|source| source.group_routes().next().is_none())
+            .expect("active inbox source")
+            .id()
+            .to_owned();
+        let unrelated = obs
+            .sources()
+            .find(|source| source.group_routes().any(|id| *id == unrelated_route_id))
+            .expect("active unrelated group source")
+            .id()
+            .to_owned();
+        let rejoined = obs
+            .sources()
+            .find(|source| source.group_routes().any(|id| *id == rejoin_route_id))
+            .expect("active rejoined group source")
+            .id()
+            .to_owned();
+        (inbox, unrelated, rejoined)
+    };
+    let (inbox_before, unrelated_before, rejoin_before) = {
+        let obs = receiver.adapter.replay_admission().await;
+        sub_ids(&obs)
+    };
+
+    // Drive automatic rejoin until sender issues the replacement Welcome (which
+    // advances sender's epoch), then publish a message on the replacement epoch
+    // BEFORE receiver installs the replacement copy so receiver's pre-rejoin
+    // live REQ observes it while halted and only a broken old generation +
+    // post-join recovery can deliver it.
+    let sender_epoch_before = sender.group_mls_state(&rejoin_group).unwrap().epoch;
+    let mut sent_before_rejoin_applied = false;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            receiver.run_due_maintenance().await.unwrap();
+            sender.sync().await.unwrap();
+            sender.run_due_maintenance().await.unwrap();
+            if !sent_before_rejoin_applied
+                && sender.group_mls_state(&rejoin_group).unwrap().epoch > sender_epoch_before
+            {
+                sender
+                    .send(&rejoin_group, b"post-rejoin history after live REQ")
+                    .await
+                    .unwrap();
+                sent_before_rejoin_applied = true;
+            }
+            receiver.sync().await.unwrap();
+            let copy = cgka_traits::GroupStorage::get_group(&storage, &rejoin_group).unwrap();
+            if !copy.unrecoverable
+                && copy.local_copy_install_epoch > halted.local_copy_install_epoch
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("automatic rejoin replaces halted copy");
+    assert!(
+        sent_before_rejoin_applied,
+        "test must publish the message after the replacement Welcome and before receiver installs it"
+    );
+
+    timeout(Duration::from_secs(15), async {
+        loop {
+            receiver.sync().await.unwrap();
+            receiver
+                .advance_post_join_maintenance_subscriptions()
+                .await
+                .unwrap();
+            if receiver
+                .runtime
+                .post_join_history_fetch(&rejoin_group)
+                .unwrap()
+                .is_some_and(|fetch| fetch.completion.is_some())
+                && app
+                    .messages("receiver")
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.plaintext == "post-rejoin history after live REQ")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rejoined group finishes post-join and recovers missed message");
+
+    let (inbox_after, unrelated_after, rejoin_after) = {
+        let obs = receiver.adapter.replay_admission().await;
+        sub_ids(&obs)
+    };
+    assert_eq!(
+        inbox_after, inbox_before,
+        "rejoin post-join must not tear down the inbox subscription"
+    );
+    assert_eq!(
+        unrelated_after, unrelated_before,
+        "rejoin post-join must not tear down unrelated healthy group subscriptions"
+    );
+    assert_ne!(
+        rejoin_after, rejoin_before,
+        "rejoin post-join must reissue ONLY the rejoined group's batch generation"
+    );
+    let fetch = receiver
+        .runtime
+        .post_join_history_fetch(&rejoin_group)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fetch.completion.as_ref().map(|value| value.outcome),
+        Some(cgka_traits::PostJoinHistoryFetchOutcome::Fetched)
+    );
+}

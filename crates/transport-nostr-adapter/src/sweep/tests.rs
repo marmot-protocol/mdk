@@ -742,6 +742,112 @@ async fn unpublished_cap_is_learned_not_assumed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unknown_cap_single_event_uses_timestamp_split_instead_of_blind_halving() {
+    let range = SweepRange {
+        since: T0,
+        until: T0 + DAY - 1,
+    };
+
+    // (a) Single event deep in a 1-day slice on a relay with no NIP-11
+    // max_limit and no prior observed_cap: timestamp-guided split jumps
+    // directly to the event second instead of ~17 blind halvings, and NIP-77
+    // proves that second cleanly.
+    let mut factory = EventFactory::new();
+    let single = vec![factory.event(GROUP, T0 + 50_000)];
+    let mut relay = ModelRelay::new(Profile::Strfry, single.clone());
+    relay.caps.max_limit = None;
+    relay.caps.negentropy = true;
+    let mut sink = relay.sink();
+    let report = run_sweep(
+        request(range),
+        &relay,
+        &mut sink,
+        &MemoryStore::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.end, SweepEnd::Finished);
+    assert_eq!(report.outcome(), SweepOutcomeKind::Advanced);
+    assert!(
+        report.stats.halvings <= 2,
+        "timestamp-guided split should avoid ~17 blind halvings, got {}",
+        report.stats.halvings
+    );
+    assert_eq!(report.stats.saturated_seconds, 1);
+    assert_contiguous(&report.covered, range);
+    assert_admitted_once_in_order(&sink, &single, range);
+
+    // (b) When relay-wide observed_cap evidence (> 1) is supplied from another
+    // route on the same relay, a 1-event slice proves on the first REQ with
+    // zero halvings and without NIP-77.
+    let mut relay = ModelRelay::new(Profile::Strfry, single.clone());
+    relay.caps.max_limit = None;
+    relay.caps.negentropy = false;
+    let seeded_store = MemoryStore {
+        cursor: Mutex::new(Some(SweepCursor {
+            next_since: range.since,
+            delta: DAY,
+            observed_cap: Some(20),
+        })),
+        saves: Mutex::new(0),
+    };
+    let mut sink = relay.sink();
+    let report = run_sweep(
+        request(range),
+        &relay,
+        &mut sink,
+        &seeded_store,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(report.end, SweepEnd::Finished);
+    assert_eq!(report.stats.halvings, 0);
+    assert_eq!(report.stats.saturated_seconds, 0);
+    assert_contiguous(&report.covered, range);
+    assert_admitted_once_in_order(&sink, &single, range);
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_caps_never_skip_history() {
+    // Relays silently enforcing small caps (including cap = 1 and cap = 10)
+    // must never certify a truncated slice as complete; every event is fetched.
+    for (enforced_cap, negentropy, total) in
+        [(1usize, true, 6u64), (10, false, 30), (50, false, 150)]
+    {
+        let mut factory = EventFactory::new();
+        let range = SweepRange {
+            since: T0,
+            until: T0 + DAY - 1,
+        };
+        let events = spread(&mut factory, range, total);
+        let mut relay = ModelRelay::new(Profile::Strfry, events.clone());
+        relay.caps.max_limit = None;
+        relay.caps.negentropy = negentropy;
+        relay.enforced_cap = enforced_cap;
+        let mut sink = relay.sink();
+        let report = run_sweep(
+            request(range),
+            &relay,
+            &mut sink,
+            &MemoryStore::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            report.end,
+            SweepEnd::Finished,
+            "silent cap {enforced_cap} must finish"
+        );
+        assert!(
+            report.stats.halvings > 0,
+            "silent cap {enforced_cap} must be detected and split"
+        );
+        assert_contiguous(&report.covered, range);
+        assert_admitted_once_in_order(&sink, &events, range);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn rate_limits_are_waited_out_never_empty_pages() {
     let mut factory = EventFactory::new();
     let range = month();
