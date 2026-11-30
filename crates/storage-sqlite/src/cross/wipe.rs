@@ -272,6 +272,7 @@ impl SqliteAccountStorage {
                         &tx,
                         &cgka_traits::GroupId::new(group_id.clone()),
                     )?;
+                    super::routes::delete_group_recovery_state(&tx, &group_id)?;
                     tx.execute_cached(
                         "DELETE FROM local_group_deletion_frontiers WHERE group_id_hex = ?1",
                         params![group_id_hex],
@@ -284,7 +285,6 @@ impl SqliteAccountStorage {
                         )
                         .storage()?,
                     );
-                    delete_recovery_copy_tx(&tx, &group_id)?;
                 }
                 if let Some(at) = forgotten_at {
                     self.connection.note_openmls_write();
@@ -299,7 +299,6 @@ impl SqliteAccountStorage {
                         &tx,
                         &cgka_traits::GroupId::new(group_id.clone()),
                     )?;
-                    delete_recovery_copy_tx(&tx, &group_id)?;
                     for table in ["cgka_welcomes", "cgka_disband_tombstones"] {
                         tx.execute_cached(
                             &format!("DELETE FROM {table} WHERE group_id = ?1"),
@@ -455,23 +454,5 @@ fn retire_device_sync_preparations(
         params![u64_to_i64(at.0)?],
     )
     .storage()?;
-    Ok(())
-}
-
-/// The recovery ledger's copy of a group goes with the engine record it
-/// settled: a later join is a fresh copy, with no rejoin floor, settled relay
-/// or notice (mdk#2660 row 11).
-fn delete_recovery_copy_tx(tx: &rusqlite::Transaction<'_>, group_id: &[u8]) -> StorageResult<()> {
-    for table in [
-        "account_recovery_copies",
-        "account_recovery_copy_routes",
-        "account_recovery_copy_units",
-    ] {
-        tx.execute_cached(
-            &format!("DELETE FROM {table} WHERE group_id = ?1"),
-            params![group_id],
-        )
-        .storage()?;
-    }
     Ok(())
 }

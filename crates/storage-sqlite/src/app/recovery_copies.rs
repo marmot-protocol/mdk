@@ -416,3 +416,17 @@ impl SqliteAppStorage {
         Ok(dismissed > 0)
     }
 }
+
+/// The recovery ledger's copy of a group goes with the engine record it
+/// settled: a later join is a fresh copy, with no rejoin floor, settled relay
+/// or notice (mdk#2660 row 11).
+pub(crate) fn delete_recovery_copy_tx(conn: &Connection, group_id: &[u8]) -> StorageResult<()> {
+    for sql in [
+        "DELETE FROM account_recovery_copies WHERE group_id = ?1",
+        "DELETE FROM account_recovery_copy_routes WHERE group_id = ?1",
+        "DELETE FROM account_recovery_copy_units WHERE group_id = ?1",
+    ] {
+        conn.execute_cached(sql, [group_id]).storage()?;
+    }
+    Ok(())
+}

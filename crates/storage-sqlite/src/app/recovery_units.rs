@@ -26,7 +26,7 @@ use crate::base::connection::CachedSql;
 use crate::{SqliteAppStorage, SqliteResultExt, TransportReconciliationRoute};
 use cgka_traits::storage::StorageResult;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ACTIVE: i64 = 0;
 const BROKEN: i64 = 1;
@@ -1492,9 +1492,16 @@ fn remainder_revision_tx(
 /// coverage prune does for ranges and goals, so every span stays inside the
 /// route's goal and any re-arm turns a parked span back into ordinary debt.
 /// Parked parts were added to the route's remainder first. Fenced ranges
-/// wholly below the floor go too: nothing there is owed any more. Runs inside
-/// that prune.
-pub(crate) fn prune_spans_tx(conn: &Connection, floor: i64) -> StorageResult<()> {
+/// wholly below the floor go too: nothing there is owed any more. Retired
+/// units that no longer carry spans, fences, staged events, coverage, active
+/// backoff, or in-window saturation are deleted, followed by unreferenced
+/// `account_recovery_relays` rows whose cooldown and cached caps have aged
+/// past the floor. Runs inside that prune.
+pub(crate) fn prune_spans_tx(
+    conn: &Connection,
+    floor: i64,
+    live_relays: &BTreeSet<&str>,
+) -> StorageResult<()> {
     conn.execute_cached(
         "DELETE FROM account_recovery_unit_fences WHERE until_seconds < ?1",
         [floor],
@@ -1512,6 +1519,155 @@ pub(crate) fn prune_spans_tx(conn: &Connection, floor: i64) -> StorageResult<()>
         [floor],
     )
     .storage()?;
+    conn.execute_cached(
+        "DELETE FROM account_recovery_units
+         WHERE state = ?1
+           AND next_attempt_at_seconds = 0
+           AND (saturated_second IS NULL OR saturated_second < ?2)
+           AND NOT EXISTS (
+               SELECT 1 FROM account_recovery_unit_spans s
+               WHERE s.route_kind = account_recovery_units.route_kind
+                 AND s.route_id = account_recovery_units.route_id
+                 AND s.relay = account_recovery_units.relay
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM account_recovery_unit_fences f
+               WHERE f.route_kind = account_recovery_units.route_kind
+                 AND f.route_id = account_recovery_units.route_id
+                 AND f.relay = account_recovery_units.relay
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM account_recovery_staged st
+               WHERE st.route_kind = account_recovery_units.route_kind
+                 AND st.route_id = account_recovery_units.route_id
+                 AND st.relay = account_recovery_units.relay
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM account_recovery_coverage c
+               WHERE c.route_kind = account_recovery_units.route_kind
+                 AND c.route_id = account_recovery_units.route_id
+                 AND c.relay = account_recovery_units.relay
+           )",
+        params![RETIRED, floor],
+    )
+    .storage()?;
+    let stale_relays = conn
+        .prepare_cached(
+            "SELECT relay FROM account_recovery_relays
+             WHERE (cooldown_until_seconds IS NULL OR cooldown_until_seconds < ?1)
+               AND (caps_fetched_at_seconds IS NULL OR caps_fetched_at_seconds < ?1)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_units u WHERE u.relay = account_recovery_relays.relay)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_coverage c WHERE c.relay = account_recovery_relays.relay)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_unit_spans s WHERE s.relay = account_recovery_relays.relay)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_unit_fences f WHERE f.relay = account_recovery_relays.relay)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_staged st WHERE st.relay = account_recovery_relays.relay)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_copy_units cu WHERE cu.relay = account_recovery_relays.relay)",
+        )
+        .storage()?
+        .query_map([floor], |row| row.get::<_, String>(0))
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    for relay in stale_relays {
+        if !live_relays.contains(relay.as_str()) {
+            conn.execute_cached(
+                "DELETE FROM account_recovery_relays WHERE relay = ?1",
+                [relay.as_str()],
+            )
+            .storage()?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete all route-keyed recovery state for group `route_ids` (`route_kind = 1`)
+/// in the caller's transaction, then remove any relay referenced solely by those
+/// deleted routes from `account_recovery_relays`. If any deleted route had rows
+/// in `account_recovery_coverage_uncovers`, advance `pruned_through` to their
+/// highest generation so an in-flight fetch whose mark predates that loss cannot
+/// re-create coverage for the deleted route.
+pub(crate) fn delete_routes_recovery_state_tx(
+    conn: &Connection,
+    route_ids: &[&[u8]],
+) -> StorageResult<()> {
+    if route_ids.is_empty() {
+        return Ok(());
+    }
+    let mut relays = BTreeSet::new();
+    let mut max_deleted_uncover_gen: Option<i64> = None;
+    for route_id in route_ids {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT relay FROM account_recovery_units WHERE route_kind = 1 AND route_id = ?1
+                 UNION
+                 SELECT relay FROM account_recovery_coverage WHERE route_kind = 1 AND route_id = ?1
+                 UNION
+                 SELECT relay FROM account_recovery_unit_spans WHERE route_kind = 1 AND route_id = ?1
+                 UNION
+                 SELECT relay FROM account_recovery_unit_fences WHERE route_kind = 1 AND route_id = ?1
+                 UNION
+                 SELECT relay FROM account_recovery_staged WHERE route_kind = 1 AND route_id = ?1
+                 UNION
+                 SELECT relay FROM account_recovery_copy_units WHERE route_kind = 1 AND route_id = ?1",
+            )
+            .storage()?;
+        for relay in stmt
+            .query_map([*route_id], |row| row.get::<_, String>(0))
+            .storage()?
+        {
+            relays.insert(relay.storage()?);
+        }
+        let uncover_gen: Option<i64> = conn
+            .query_row_cached(
+                "SELECT MAX(generation) FROM account_recovery_coverage_uncovers
+                 WHERE route_kind = 1 AND route_id = ?1",
+                [*route_id],
+                |row| row.get(0),
+            )
+            .storage()?;
+        max_deleted_uncover_gen = max_deleted_uncover_gen.max(uncover_gen);
+    }
+    for route_id in route_ids {
+        for sql in [
+            "DELETE FROM account_recovery_coverage WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_coverage_goals WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_coverage_released WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_coverage_remainders WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_coverage_uncovers WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_units WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_unit_spans WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_unit_fences WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_staged WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_delivery_loss_evidence_routes WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_copy_units WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_copy_routes WHERE route_kind = 1 AND route_id = ?1",
+        ] {
+            conn.execute_cached(sql, [*route_id]).storage()?;
+        }
+    }
+    if let Some(generation) = max_deleted_uncover_gen {
+        conn.execute_cached(
+            "UPDATE account_recovery_coverage_uncover_state
+             SET pruned_through = MIN(generation, MAX(pruned_through, ?1))
+             WHERE singleton = 1",
+            [generation],
+        )
+        .storage()?;
+    }
+    for relay in relays {
+        conn.execute_cached(
+            "DELETE FROM account_recovery_relays
+             WHERE relay = ?1
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_units WHERE relay = ?1)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_coverage WHERE relay = ?1)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_unit_spans WHERE relay = ?1)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_unit_fences WHERE relay = ?1)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_staged WHERE relay = ?1)
+               AND NOT EXISTS (SELECT 1 FROM account_recovery_copy_units WHERE relay = ?1)",
+            [relay.as_str()],
+        )
+        .storage()?;
+    }
     Ok(())
 }
 

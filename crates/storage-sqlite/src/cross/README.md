@@ -9,7 +9,7 @@ the list only shrinks.
 
 | Module | The crossing | Called from |
 | --- | --- | --- |
-| `routes.rs` | Deleting a route's recovery inventory and NIP-77 reconciliation state when the engine deletes the route or the group | `protocol/storage/transport_routes.rs`, `protocol/storage/groups.rs` |
+| `routes.rs` | Deleting a route's recovery inventory, NIP-77 reconciliation state, and all route-keyed recovery ledger/unit/staging state (plus exclusive relays and group copy state on group deletion) when the engine deletes a route or group | `protocol/storage/transport_routes.rs`, `protocol/storage/groups.rs`, `cross/wipe.rs` |
 | `groups.rs` | Lifting the media-secret retirement barrier when a forgotten group rejoins | `protocol/storage/groups.rs` |
 | `handles.rs` | Constructing the app handle, sharing file-keyed notification revisions, and installing TEMP triggers on app tables for app and protocol mutations | `protocol/handle.rs` (`from_opened`), callers of `app_storage()` |
 | `release.rs` | Message release for replay: whether an app owns the messages, retiring seen-ring and inventory entries, un-covering their seconds in the coverage ledger, arming or invalidating the recovery ledger | `protocol/storage/messages.rs` |
