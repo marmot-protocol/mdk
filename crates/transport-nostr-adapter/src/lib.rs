@@ -1853,18 +1853,55 @@ impl NostrTransportAdapter {
             let mut state = self.state.write().await;
             let relay = state.relay_index.index_for(endpoint);
             let key = (account.cloned(), relay);
+            let has_active_coverage =
+                account.is_none_or(|id| state.account_replay_coverage.contains_key(id));
             let previous = state.replay_epochs.get(&key).copied();
             if let Some(previous) = previous {
-                if epoch < previous {
+                if epoch < previous.epoch {
                     return false;
                 }
-                if epoch == previous {
+                if epoch == previous.epoch {
+                    if previous.state == ReplayEpochState::PreActivation && has_active_coverage {
+                        state.replay_epochs.insert(
+                            key,
+                            ReplayEpochWatermark {
+                                epoch,
+                                state: ReplayEpochState::Active,
+                            },
+                        );
+                    }
                     return true;
                 }
             }
-            state.replay_epochs.insert(key, epoch);
+            let session_active = previous
+                .is_some_and(|previous| previous.state == ReplayEpochState::Active)
+                || account.is_some_and(|id| {
+                    state
+                        .account_replay_coverage
+                        .get(id)
+                        .is_some_and(|coverage| {
+                            coverage.subscriptions.values().any(|relays| {
+                                relays
+                                    .get(&relay)
+                                    .is_some_and(|replay| replay.input_ended())
+                            })
+                        })
+                });
+            let fresh_session =
+                previous.is_none_or(|previous| !session_active && previous.epoch[0] != epoch[0]);
+            state.replay_epochs.insert(
+                key,
+                ReplayEpochWatermark {
+                    epoch,
+                    state: if has_active_coverage {
+                        ReplayEpochState::Active
+                    } else {
+                        ReplayEpochState::PreActivation
+                    },
+                },
+            );
             let restart = if reason == ReplayRestart::ReceiverLoss
-                || previous.is_some_and(|previous| previous[0] != epoch[0])
+                || previous.is_some_and(|previous| session_active && previous.epoch[0] != epoch[0])
             {
                 ReplayRestart::ReceiverLoss
             } else {
@@ -1886,7 +1923,7 @@ impl NostrTransportAdapter {
                 coverage.restart_relay(
                     relay,
                     restart,
-                    if previous.is_none() {
+                    if fresh_session {
                         ReplayOrigin::Initial
                     } else {
                         ReplayOrigin::Changed
@@ -1913,7 +1950,7 @@ impl NostrTransportAdapter {
         if state
             .replay_epochs
             .get(&(account.cloned(), relay))
-            .is_some_and(|current| *current > epoch)
+            .is_some_and(|current| current.epoch > epoch)
         {
             return;
         }
@@ -1958,6 +1995,25 @@ impl NostrTransportAdapter {
         account_id: &MemberId,
     ) -> Option<SubscriptionAttempt> {
         self.state.read().await.activation_attempt(account_id)
+    }
+
+    /// Force the next [`TransportAdapter::sync_account_groups`] call to repack
+    /// and re-issue only the live batch families carrying `transport_group_ids`,
+    /// leaving the inbox and unrelated group batch families untouched.
+    pub async fn mark_group_routes_for_reissue(
+        &self,
+        account_id: &MemberId,
+        transport_group_ids: &[[u8; 32]],
+    ) {
+        if transport_group_ids.is_empty() {
+            return;
+        }
+        let mut state = self.state.write().await;
+        if let Some(routes) = state.accounts.get_mut(account_id) {
+            routes
+                .reissue_routes
+                .extend(transport_group_ids.iter().copied());
+        }
     }
 
     /// Fence the account's groups' live frames from now on (mdk#2660): a live
@@ -3062,6 +3118,7 @@ impl TransportAdapter for NostrTransportAdapter {
             // family repacks still retry.
             if routes.groups == sync.group_subscriptions
                 && !routes.retry_repacks
+                && routes.reissue_routes.is_empty()
                 && state.pending_unsubscribes.is_empty()
                 && state.pending_scoped_unsubscribes.is_empty()
             {
@@ -3079,7 +3136,7 @@ impl TransportAdapter for NostrTransportAdapter {
                 sync.since,
                 attempt,
             );
-            if to_add.is_empty() && to_remove.is_empty() {
+            if to_add.is_empty() && to_remove.is_empty() && routes.reissue_routes.is_empty() {
                 // Nothing to repack: only the teardown retries below run.
                 (Vec::new(), None)
             } else {
@@ -3096,7 +3153,12 @@ impl TransportAdapter for NostrTransportAdapter {
                     &to_remove,
                     state.account_subscription_eose(&sync.account_id).complete(),
                 );
-                (to_add, Some(repacks))
+                let repacks = if repacks.is_empty() && to_add.is_empty() && to_remove.is_empty() {
+                    None
+                } else {
+                    Some(repacks)
+                };
+                (to_add, repacks)
             }
         };
         let Some(repacks) = repacks else {
@@ -3105,6 +3167,7 @@ impl TransportAdapter for NostrTransportAdapter {
             if let Some(routes) = self.state.write().await.accounts.get_mut(&sync.account_id) {
                 routes.groups = sync.group_subscriptions;
                 routes.retry_repacks = false;
+                routes.reissue_routes.clear();
             }
             self.drain_pending_unsubscribes().await;
             drop(subscription_guard);
@@ -3480,6 +3543,11 @@ struct AccountRoutes {
     /// failed families are tried again even when no route changed shape: a
     /// route re-added to widen its floor can be equal to the one it replaces.
     retry_repacks: bool,
+    /// Group `transport_group_id`s whose live batch families must be repacked
+    /// into fresh generations on the next group sync (e.g., after a rejoin
+    /// replaced a copy on an already-subscribed route) without forcing an
+    /// account-wide activation teardown.
+    reissue_routes: HashSet<[u8; 32]>,
 }
 
 /// Endpoint coverage for the account's live inbox and group batch REQs, as
@@ -5487,6 +5555,27 @@ struct GroupRouteEntry {
     endpoints: Vec<CanonicalEndpoint>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayEpochState {
+    /// Observed before `account_replay_coverage` existed for this account.
+    /// An equal-epoch notification once coverage is installed promotes it to
+    /// `Active`.
+    PreActivation,
+    /// Bound to the account's live replay coverage.
+    Active,
+    /// Preserved across `deactivate_account` so stale queued frames from the
+    /// deactivated reader (`epoch < previous.epoch`) are still rejected, while
+    /// an equal-epoch queued frame cannot prematurely re-activate the old
+    /// reader before the new SDK reader emits its initial `Connected` boundary.
+    Deactivated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayEpochWatermark {
+    epoch: [u64; 2],
+    state: ReplayEpochState,
+}
+
 #[derive(Default)]
 struct AdapterState {
     /// Read for each live REQ's current connection (see
@@ -5500,7 +5589,7 @@ struct AdapterState {
     replay_ingresses: HashMap<MemberId, Arc<replay_ingress::ReplayIngressState>>,
     replay_losses: Arc<ReplayLosses>,
     /// Retained across account activation so queued old SDK generations fail closed.
-    replay_epochs: HashMap<(Option<MemberId>, RelayIndex), [u64; 2]>,
+    replay_epochs: HashMap<(Option<MemberId>, RelayIndex), ReplayEpochWatermark>,
     /// Highest activation attempt ever issued for each account in this process.
     ///
     /// Deliberately never cleared — not by `deactivate`, not by the failed
@@ -5655,6 +5744,7 @@ impl AdapterState {
                 batches: batches.to_vec(),
                 next_batch: u32::try_from(batches.len()).unwrap_or(u32::MAX),
                 retry_repacks: false,
+                reissue_routes: HashSet::new(),
             },
         );
         self.rebuild_transport_group_index();
@@ -5700,6 +5790,15 @@ impl AdapterState {
             account
                 .group_since
                 .extend(issued_group_since(&repack.routes));
+            for route in &repack.routes {
+                if let NostrSubscription::Group {
+                    transport_group_id, ..
+                } = route
+                    && let Ok(id) = <[u8; 32]>::try_from(transport_group_id.as_slice())
+                {
+                    account.reissue_routes.remove(&id);
+                }
+            }
             replaced.extend(repack.replaced.iter().cloned());
             created += repack.batches.len();
         }
@@ -5719,7 +5818,14 @@ impl AdapterState {
             .iter()
             .map(|group| group_route_key(account_id, group))
             .collect::<HashSet<_>>();
+        let live_route_ids = groups
+            .iter()
+            .filter_map(|group| <[u8; 32]>::try_from(group.transport_group_id.as_slice()).ok())
+            .collect::<HashSet<_>>();
         account.group_since.retain(|route, _| live.contains(route));
+        account
+            .reissue_routes
+            .retain(|route_id| live_route_ids.contains(route_id));
         account.groups = groups;
         account.retry_repacks = committed.contains(&false);
         self.metrics.subscriptions_created += created;
@@ -5895,6 +6001,11 @@ impl AdapterState {
         self.accounts.remove(account_id);
         self.forget_maintenance_routes(account_id);
         self.account_replay_coverage.remove(account_id);
+        for ((account, _), watermark) in &mut self.replay_epochs {
+            if account.as_ref() == Some(account_id) {
+                watermark.state = ReplayEpochState::Deactivated;
+            }
+        }
         self.metrics.subscriptions_removed += removed_count;
         self.rebuild_transport_group_index();
     }
@@ -6558,6 +6669,18 @@ fn plan_family_repacks(
         .chain(added.values())
         .filter_map(|route| carried_by.get(&route.route_key()).cloned())
         .collect::<HashSet<_>>();
+    for (key, carrier, _, _, _) in &wanted {
+        if let NostrSubscriptionRouteKey::Group {
+            transport_group_id, ..
+        } = key
+            && <[u8; 32]>::try_from(transport_group_id.as_slice())
+                .ok()
+                .is_some_and(|id| routes.reissue_routes.contains(&id))
+            && let Some(family) = carrier
+        {
+            dirty.insert(family.clone());
+        }
+    }
     let issued = |dirty: &HashSet<BatchFamily>, carrier: &Option<BatchFamily>, always: bool| {
         always
             || carrier
@@ -7698,6 +7821,7 @@ mod batch_tests {
             batches: pack_group_batches(&account, &live, SubscriptionAttempt::INITIAL, 0),
             next_batch: 1,
             retry_repacks: false,
+            reissue_routes: HashSet::new(),
         };
         // Leaving one route repacks its family; the route it keeps is issued
         // no later than the floor the sync asks for, replay complete or not.
@@ -7757,6 +7881,7 @@ mod batch_tests {
             next_batch: u32::try_from(batches.len()).unwrap(),
             batches,
             retry_repacks: false,
+            reissue_routes: HashSet::new(),
         }
     }
 
@@ -8216,5 +8341,373 @@ mod batch_tests {
         );
         assert_eq!(views[0].0, RelayReplay::Eose);
         assert!(adapter.account_subscription_eose(&account).await.complete());
+    }
+
+    /// Re-activating an account after `deactivate_account` creates a fresh
+    /// relay reader generation (`epoch[0]`). The retained watermark must still
+    /// reject stale frames from the deactivated reader, while treating the new
+    /// session's first `Connection` boundary as `Initial` (not `ReceiverLoss`)
+    /// so Inbox and GroupBatch can settle to `Eose`. A subsequent reader jump
+    /// while the session is active still classifies as `ReceiverLoss`.
+    #[tokio::test]
+    async fn deactivate_and_reactivate_does_not_mark_fresh_reader_as_receiver_loss() {
+        let relay = TransportEndpoint("wss://a.example".to_owned());
+        let adapter = NostrTransportAdapter::new(Arc::new(OwingRelayClient {
+            owing: TransportEndpoint("wss://unused.example".to_owned()),
+        }));
+        let account = MemberId::new(vec![0xA2; 32]);
+        let group = TransportGroupSubscription {
+            group_id: GroupId::new(vec![0x11; 16]),
+            transport_group_id: vec![0x33; 32],
+            endpoints: vec![relay.clone()],
+            retained_since: None,
+        };
+
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: vec![group.clone()],
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 1],
+                    ReplayRestart::Connection,
+                    Some(100),
+                )
+                .await
+        );
+        let first_ids = adapter
+            .state
+            .read()
+            .await
+            .account_subscription_ids(&account);
+        assert_eq!(first_ids.len(), 2);
+        for id in first_ids {
+            adapter.handle_relay_eose(relay.clone(), id).await;
+        }
+        assert!(adapter.account_subscription_eose(&account).await.complete());
+
+        adapter.deactivate_account(&account).await.unwrap();
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: vec![group],
+                since: Some(Timestamp(200)),
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            !adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 0],
+                    ReplayRestart::Connection,
+                    Some(99),
+                )
+                .await,
+            "stale frame from deactivated reader must still be rejected"
+        );
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 1],
+                    ReplayRestart::Connection,
+                    Some(100),
+                )
+                .await,
+            "queued frame at exact deactivated epoch must not re-activate old reader"
+        );
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [2, 2],
+                    ReplayRestart::Connection,
+                    Some(200),
+                )
+                .await,
+            "fresh reader's first Connection boundary after reactivation must succeed"
+        );
+
+        let second_ids = adapter
+            .state
+            .read()
+            .await
+            .account_subscription_ids(&account);
+        assert_eq!(second_ids.len(), 2);
+        {
+            let state = adapter.state.read().await;
+            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
+            let coverage = &state.account_replay_coverage[&account];
+            for id in &second_ids {
+                assert_eq!(
+                    coverage.subscriptions[id][&relay_idx],
+                    RelayReplay::Awaiting,
+                    "reactivation must keep Inbox and GroupBatch Awaiting, not Incomplete"
+                );
+            }
+        }
+        for id in &second_ids {
+            adapter.handle_relay_eose(relay.clone(), id.clone()).await;
+        }
+        assert!(
+            adapter.account_subscription_eose(&account).await.complete(),
+            "reactivated account must settle after EOSE"
+        );
+
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [3, 2],
+                    ReplayRestart::Connection,
+                    Some(300),
+                )
+                .await
+        );
+        {
+            let state = adapter.state.read().await;
+            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
+            let coverage = &state.account_replay_coverage[&account];
+            for id in &second_ids {
+                assert_eq!(
+                    coverage.subscriptions[id][&relay_idx],
+                    RelayReplay::Incomplete,
+                    "mid-session reader jump must still classify as ReceiverLoss"
+                );
+            }
+        }
+    }
+
+    /// A connection boundary observed *before* `activate_account` (when no
+    /// account coverage exists yet) must still treat a subsequent reconnect
+    /// after EOSE as `ReplayOrigin::Changed` (restarting completed sources to
+    /// `Awaiting`), whether or not the same epoch was observed again after
+    /// activation; and a reader jump after EOSE must still classify as
+    /// `ReceiverLoss`.
+    #[tokio::test]
+    async fn pre_activation_boundary_preserves_post_eose_reconnect_and_loss() {
+        for repeat_same_epoch in [false, true] {
+            let relay = TransportEndpoint("wss://a.example".to_owned());
+            let adapter = NostrTransportAdapter::new(Arc::new(OwingRelayClient {
+                owing: TransportEndpoint("wss://unused.example".to_owned()),
+            }));
+            let account = MemberId::new(vec![0xA3; 32]);
+            let group = TransportGroupSubscription {
+                group_id: GroupId::new(vec![0x12; 16]),
+                transport_group_id: vec![0x34; 32],
+                endpoints: vec![relay.clone()],
+                retained_since: None,
+            };
+
+            // Boundary arrives before account coverage exists.
+            assert!(
+                adapter
+                    .observe_replay_boundary(
+                        Some(&account),
+                        &relay,
+                        [1, 1],
+                        ReplayRestart::Connection,
+                        Some(100),
+                    )
+                    .await
+            );
+
+            adapter
+                .activate_account(TransportAccountActivation {
+                    account_id: account.clone(),
+                    inbox_endpoints: vec![relay.clone()],
+                    group_subscriptions: vec![group],
+                    since: Some(Timestamp(100)),
+                })
+                .await
+                .unwrap();
+
+            if repeat_same_epoch {
+                assert!(
+                    adapter
+                        .observe_replay_boundary(
+                            Some(&account),
+                            &relay,
+                            [1, 1],
+                            ReplayRestart::Connection,
+                            Some(100),
+                        )
+                        .await
+                );
+            }
+
+            let ids = adapter
+                .state
+                .read()
+                .await
+                .account_subscription_ids(&account);
+            for id in &ids {
+                adapter.handle_relay_eose(relay.clone(), id.clone()).await;
+            }
+            assert!(adapter.account_subscription_eose(&account).await.complete());
+
+            // A reconnect on the same reader must restart completed sources so
+            // replayed history is staged and ordered (not treated as live).
+            assert!(
+                adapter
+                    .observe_replay_boundary(
+                        Some(&account),
+                        &relay,
+                        [1, 2],
+                        ReplayRestart::Connection,
+                        Some(200),
+                    )
+                    .await
+            );
+            {
+                let state = adapter.state.read().await;
+                let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
+                let coverage = &state.account_replay_coverage[&account];
+                for id in &ids {
+                    assert_eq!(
+                        coverage.subscriptions[id][&relay_idx],
+                        RelayReplay::Awaiting,
+                        "post-EOSE reconnect must restart completed sources (repeat={repeat_same_epoch})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reactivating an account on the same reader/connection must re-arm the
+    /// active watermark so subsequent reconnects restart completed sources and
+    /// subsequent reader jumps classify as `ReceiverLoss`.
+    #[tokio::test]
+    async fn reactivation_on_same_reader_keeps_reconnect_and_loss_detection() {
+        let relay = TransportEndpoint("wss://a.example".to_owned());
+        let adapter = NostrTransportAdapter::new(Arc::new(OwingRelayClient {
+            owing: TransportEndpoint("wss://unused.example".to_owned()),
+        }));
+        let account = MemberId::new(vec![0xA4; 32]);
+        let group = TransportGroupSubscription {
+            group_id: GroupId::new(vec![0x13; 16]),
+            transport_group_id: vec![0x35; 32],
+            endpoints: vec![relay.clone()],
+            retained_since: None,
+        };
+
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: vec![group.clone()],
+                since: Some(Timestamp(100)),
+            })
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 1],
+                    ReplayRestart::Connection,
+                    Some(100),
+                )
+                .await
+        );
+        adapter.deactivate_account(&account).await.unwrap();
+
+        // Reactivate preserving the same reader/connection `[1, 1]`.
+        adapter
+            .activate_account(TransportAccountActivation {
+                account_id: account.clone(),
+                inbox_endpoints: vec![relay.clone()],
+                group_subscriptions: vec![group],
+                since: Some(Timestamp(150)),
+            })
+            .await
+            .unwrap();
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 1],
+                    ReplayRestart::Connection,
+                    Some(150),
+                )
+                .await
+        );
+        let ids = adapter
+            .state
+            .read()
+            .await
+            .account_subscription_ids(&account);
+        for id in &ids {
+            adapter.handle_relay_eose(relay.clone(), id.clone()).await;
+        }
+        assert!(adapter.account_subscription_eose(&account).await.complete());
+
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [1, 2],
+                    ReplayRestart::Connection,
+                    Some(200),
+                )
+                .await
+        );
+        {
+            let state = adapter.state.read().await;
+            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
+            let coverage = &state.account_replay_coverage[&account];
+            for id in &ids {
+                assert_eq!(
+                    coverage.subscriptions[id][&relay_idx],
+                    RelayReplay::Awaiting,
+                    "same-reader reactivation must still restart completed sources on reconnect"
+                );
+            }
+        }
+        for id in &ids {
+            adapter.handle_relay_eose(relay.clone(), id.clone()).await;
+        }
+
+        assert!(
+            adapter
+                .observe_replay_boundary(
+                    Some(&account),
+                    &relay,
+                    [2, 2],
+                    ReplayRestart::Connection,
+                    Some(300),
+                )
+                .await
+        );
+        {
+            let state = adapter.state.read().await;
+            let relay_idx = state.relay_index.existing_index_for(&relay).unwrap();
+            let coverage = &state.account_replay_coverage[&account];
+            for id in &ids {
+                assert_eq!(
+                    coverage.subscriptions[id][&relay_idx],
+                    RelayReplay::Incomplete,
+                    "reader jump after same-reader reactivation must classify as ReceiverLoss"
+                );
+            }
+        }
     }
 }

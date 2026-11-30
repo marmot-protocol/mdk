@@ -27,9 +27,17 @@ pub(crate) const RUNNER_PROBE_CAP_SECS: u64 = 24 * 60 * 60;
 pub(crate) const RUNNER_UNREACHABLE_RETRY_SECS: u64 = 30;
 /// Unreachable results in a row before the relay cools down.
 pub(crate) const RUNNER_COOLDOWN_AFTER_UNREACHABLE: u32 = 3;
-/// The first relay cooldown; each further one doubles it. A reconnect ends it.
+/// The first relay cooldown; each further one doubles it. A reconnect grants
+/// at most one bounded probe per outage spell; an actual answer ends it.
 pub(crate) const RUNNER_COOLDOWN_BASE_SECS: u64 = 60;
 pub(crate) const RUNNER_COOLDOWN_CAP_SECS: u64 = 60 * 60;
+/// Upper bound on an idle sleep in [`super::RecoveryRunner::run`] when a
+/// future deadline (`next_due`) exists. Mobile suspend/resume pauses monotonic
+/// timers while wall-clock time advances, so capping the sleep guarantees
+/// overdue probes, re-checks, or retries wake within 15 minutes even without a
+/// connectivity-restored signal. When nothing is scheduled (`next_due == None`),
+/// the runner stays quiescent until woken.
+pub(crate) const RUNNER_MAX_IDLE_SLEEP: Duration = Duration::from_secs(15 * 60);
 /// Quanta per rolling hour before the account breaker pauses the runner.
 ///
 /// A runaway-loop guard, not a pace: a pause is reported as a bug signal.
@@ -66,7 +74,7 @@ pub(crate) const RUNNER_FENCES_PER_UNIT: usize = 8;
 /// (decision 5).
 pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 /// A relay cooldown that lasted longer than this makes a re-check of each of
-/// the relay's units due once the relay answers or reconnects.
+/// the relay's units due once the relay answers.
 pub(crate) const RUNNER_RECHECK_AFTER_COOLDOWN_SECS: u64 = 60 * 60;
 
 /// How much fetched history may wait in staging.

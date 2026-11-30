@@ -2619,6 +2619,47 @@ async fn admission_learns_an_event_was_refused_for_its_groups_resources() {
     assert_eq!(admitted, Ok(Admitted::NoTrace));
 }
 
+/// `AppClient::note_connectivity_restored` wakes an idle spawned recovery
+/// runner promptly so overdue work runs after mobile suspend/resume, and once
+/// its survey finds nothing owed the runner returns to quiescence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connectivity_restored_wakes_idle_recovery_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let mut client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
+    let mut runner = client.spawn_recovery_runner().await.unwrap();
+    let mut surveyed = client.routing.subscribe_recovery_runner_catching_up();
+
+    // Serve startup turns (admission planning + initial survey) until the
+    // runner publishes its first survey and reaches idle, so the wake assertion
+    // below cannot be satisfied by a pending startup turn.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while surveyed.borrow().is_none() {
+            tokio::select! {
+                turn = runner.next_turn() => turn.serve(&mut client).await,
+                changed = surveyed.changed() => {
+                    changed.expect("runner survey watch stays open");
+                }
+            }
+        }
+    })
+    .await
+    .expect("startup survey must complete before signaling connectivity");
+    tokio::task::yield_now().await;
+
+    // Signal connectivity restored and verify the idle runner wakes promptly.
+    client.note_connectivity_restored().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runner.next_turn())
+        .await
+        .expect("ConnectivityRestored must wake an idle recovery runner")
+        .serve(&mut client)
+        .await;
+
+    runner.stop(&mut client).await;
+}
+
 /// Sleep into the next wall-clock second. The ledger's clock is wall-clock
 /// seconds with no seam, so a test of a second boundary waits for one.
 async fn next_second() {

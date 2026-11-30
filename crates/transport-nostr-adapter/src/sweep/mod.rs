@@ -585,6 +585,7 @@ struct Sweep<'a, R: ?Sized, K: ?Sized, C: ?Sized> {
     last_request: Option<Instant>,
     rate_limited_in_a_row: u32,
     blocked_in_a_row: u32,
+    timestamp_split_attempted: Option<u64>,
 }
 
 /// Run one sweep call: cover what it can of `request.range` on `relay`,
@@ -636,6 +637,7 @@ where
         last_request: None,
         rate_limited_in_a_row: 0,
         blocked_in_a_row: 0,
+        timestamp_split_attempted: None,
     };
     let end = if loaded && sweep.cursor.next_since > request.range.until {
         SweepEnd::Finished
@@ -756,7 +758,26 @@ where
                 return self.saturated_second(since).await;
             }
             self.stats.halvings += 1;
-            self.cursor.delta = (until - since).div_ceil(2).max(1);
+            // On an unproven single-event slice without a `more` hint, probe
+            // directly before the event's timestamp (or the event's own second
+            // when it sits at `since`) once per `since` before falling back to
+            // binary halving. Sparse 1-event slices skip O(log Δ) blind
+            // halvings while an adversarial cap=1 relay still converges in
+            // O(log Δ) without ever assuming an unobserved cap.
+            let guided = if !more
+                && received == 1
+                && events.len() == 1
+                && self.timestamp_split_attempted != Some(since)
+            {
+                let at = events[0].created_at.as_secs();
+                (at >= since && at <= until).then(|| {
+                    self.timestamp_split_attempted = Some(since);
+                    at.saturating_sub(since).max(1)
+                })
+            } else {
+                None
+            };
+            self.cursor.delta = guided.unwrap_or_else(|| (until - since).div_ceil(2).max(1));
             return self.save().await.err();
         };
         if self.grows(received) {

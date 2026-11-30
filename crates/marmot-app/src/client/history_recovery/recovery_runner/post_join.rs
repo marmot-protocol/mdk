@@ -1,7 +1,8 @@
 //! Post-join collection belongs to the same runner as ordinary history debt.
-//! A Welcome copy gets a fresh ordinary activation, never a comparison grant
-//! or native backward pager. Raw EOSE starts maintenance grace; only the
-//! admitted coverage ledger ends that copy's history fetch.
+//! A Welcome copy uses targeted group-subscription sync (never an account-wide
+//! activation teardown, comparison grant, or native backward pager). Raw EOSE
+//! starts maintenance grace; only the admitted coverage ledger ends that copy's
+//! history fetch.
 
 use std::collections::HashSet;
 
@@ -145,20 +146,52 @@ impl AppClient {
                 .values()
                 .any(|collection| !collection.active)
             {
-                // Consume the invalidation against the OLD generations before
-                // replacing them. New ordinary generations retain healthy future
-                // tails, so finishing collection never turns into idle polling.
+                // Consume the uncover mark against any pre-existing live
+                // generations first, breaking ONLY the newly joined/rejoined
+                // route(s) on those old generations. Then subscribe or repack
+                // ONLY those route families via targeted group sync (never
+                // forcing an account-wide `require_fresh_activation()` teardown
+                // of the inbox and unrelated healthy group subscriptions).
                 self.record_native_coverage(&app).await;
-                self.adapter.require_fresh_activation().await;
-                self.prepare_transport().await?;
+                let already_present = {
+                    let observation = self.adapter.replay_admission().await;
+                    self.history_recovery
+                        .state
+                        .runner_post_join
+                        .values()
+                        .filter(|collection| !collection.active)
+                        .filter_map(|collection| match collection.route {
+                            TransportReconciliationRoute::Group(route_id)
+                                if observation.sources().any(|source| {
+                                    source.group_routes().any(|id| *id == route_id)
+                                }) =>
+                            {
+                                Some(route_id)
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                if !already_present.is_empty() {
+                    self.adapter
+                        .mark_group_routes_for_reissue(&already_present)
+                        .await;
+                }
+                if let Err(error) = self.sync_runtime_groups().await {
+                    if error.is_account_not_active() {
+                        self.prepare_transport().await?;
+                    } else {
+                        return Err(error);
+                    }
+                }
                 for collection in self.history_recovery.state.runner_post_join.values_mut() {
                     collection.active = true;
                 }
                 self.routing.wake_recovery_runner();
             }
             // Installation is the engine's collection-start hook. Under this
-            // owner it means the fresh ordinary activation and its runnable debt,
-            // rather than a grant-owned temporary subscription.
+            // owner it means the targeted group-subscription sync and its
+            // runnable debt, rather than a grant-owned temporary subscription.
             for group_id in self.history_recovery.state.runner_post_join.keys() {
                 if self
                     .runtime

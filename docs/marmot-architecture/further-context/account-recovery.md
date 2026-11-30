@@ -938,16 +938,31 @@ time or an explicit `sync()`. Explicit passes and repairs use no window: a pass 
 before a healthy tail, and a repair reads through its request time.
 Units are served by class: held open conversation windows, then open conversation windows and the
 inbox, then background held groups, then the rest, then best-effort relays. Within a class each
-eligible unit runs once per round, smallest
-route debt first, so a large group is served every round. The runner sleeps until a bump, a
-hint change, a relay reconnect or its earliest retry time. An explicit pass runs each due unit
-once in place within a budget, as a directly owned client's `sync()` does.
+eligible unit runs once per round, healthy relays (`unreachable_streak == 0`) ahead of degraded
+relays, then smallest route debt first, so a large group is served every round. The runner sleeps
+until a bump, a hint change, a relay reconnect, a `ConnectivityRestored` signal, or its earliest
+retry time (capped at 15 minutes when a future deadline exists so mobile suspend/resume or clock
+jumps wake overdue work promptly; when nothing is scheduled it stays quiescent until woken). An
+explicit pass runs each due unit once in place within a budget, as a directly owned client's
+`sync()` does.
 Its starting values are convergence-ledger decision A19.
 
 The runner's inputs come from the account itself. A group with a conversation window open is
 in the window class while the window holds its capture. A reconnect is a relay whose
-connection generation in the account's relay pool moved since the runner last looked: it ends
-that relay's cooldown, its caps are read again, and the survey that follows reads fresh tails.
+connection generation in the account's relay pool moved since the runner last looked: its
+durable `unreachable_streak`, `cooldown_step`, and active cooldown stay intact until a recovery
+attempt actually answers (granting at most one bounded reconnect probe per continuous outage
+spell so rapid reconnect flaps cannot wipe exponential backoff), its caps are read again, and
+the survey that follows reads fresh tails.
+Formal liveness correspondence (`formal/liveness/ConvergenceLifecycle.tla` assumes fair
+`DeliverHistory`; dedicated Gen-3 runner liveness lives in the follow-up `InboundRecovery.tla`):
+healthy-first ordering (`unreachable_streak == 0`) sits strictly behind per-round `served`
+fairness, so every due unit—healthy or degraded—still runs once per round before any healthy
+unit runs a second time, and degraded relays cannot starve. Durable cooldowns remain strictly
+bounded by `cooldown_cap_seconds` (1 hour) across restarts, rechecks remain gated only by that
+bounded cooldown (with `cooldown_ended_tx` firing once the relay answers), and a single bounded
+reconnect probe per outage spell prevents 5-second flap storms without blocking eventual
+re-eligibility when the cooldown expires.
 The runner's first look only records the generations, so a connection made before it ends
 nothing. A reconnect that a lag of the pool's notifications skipped still moves the
 generation, and a relay that leaves the pool leaves the feed. An Unrecoverable group's routes are suspended: their debt keeps accruing, but their
