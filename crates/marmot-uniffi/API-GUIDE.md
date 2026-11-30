@@ -1117,7 +1117,7 @@ Install lifecycle-v1 and require it in one admin Commit.
 
 **Current.**
 
-Whether the account can turn on account-devices in the group now, so its own devices can later add and remove each other there without an admin. Ask before offering `enable_account_devices`, and show the reason when it is not `Eligible`. The answer is about the whole group and never names the members or devices that hold it back; a non-admin only learns `NotAdmin`. It is advisory: `enable_account_devices` checks again.
+Whether the account can turn on account-devices in the group now, so its own devices can later add and remove each other there without an admin. Ask before offering `enable_account_devices`, and show the reason when it is not `Eligible`; any member can ask to show what the group waits on. The answer is about the whole group and never names the members or devices that hold it back; a non-admin sees the same reasons, and `NotAdmin` only once every device is ready. It is advisory: `enable_account_devices` checks again.
 
 ### `Marmot::enable_account_devices`
 
@@ -1509,7 +1509,7 @@ How many chats this device is in still hold a device this account no longer has,
 
 **Current.**
 
-How many chats this device is in can't take any device of this account: they don't require `marmot.group.account-devices.v1`, name no relays a sibling Welcome can carry, or already hold this account's limit of 20 leaves. Once a link this device approved is made, MDK adds the new device to this device's other chats by itself when its "add to all my chats" setting is on, for a week after the link; these chats are passed over, and so, uncounted, is a chat that can take this account's devices but whose requirements the new device's KeyPackages don't meet, so zero does not mean the new device reaches every chat. A chat admin can turn the component on; removing a device frees its leaves. Show the count beside the device list, as "N chats can't add your other devices". Zero until this device trusts a device group, and always zero unless the host turns device groups on. It is not evented: read it when showing the device list. Runs on the account worker.
+The chats this device is in that can't take any device of this account, each with its `group_id_hex`, `reason` and `activation`: `AccountDevicesOff` (the chat doesn't require `marmot.group.account-devices.v1`; `activation` is the chat's `account_devices_activation` answer, so `Eligible` means this account can turn it on, `NotAdmin` that it waits on an admin, and the other reasons what it waits on), `ChatRelays` (it names no relays a sibling Welcome can carry) or `DeviceLimitReached` (it already holds this account's limit of 20 leaves; removing a device frees one). `activation` is `AlreadyEnabled` for the last two. Once a link this device approved is made, MDK adds the new device to this device's other chats by itself when its "add to all my chats" setting is on, for a week after the link; these chats are passed over, and both devices' link progress counts them as `closed`. A chat that can take this account's devices but whose requirements the new device's KeyPackages don't meet is passed over and not listed, so an empty list does not mean the new device reaches every chat. Group the list beside the device list, as "N chats can't add your other devices". Empty until this device trusts a device group, and always empty unless the host turns device groups on. It is not evented: read it when showing the device list. Runs on the account worker.
 
 </details>
 

@@ -701,7 +701,8 @@ adding to existing chats and bringing history; `--no-add-to-all-chats` and `--no
 No command creates or authenticates a device by its account key alone.
 
 The link status JSON includes `chat_progress` for each recent approved link. On the new device, `remaining` counts chats
-still joining. On its approver, it counts Adds still owed. An empty list means progress is unavailable.
+still joining. On its approver, it counts Adds still owed. `closed` counts the approver's chats that take no device of this
+account, which `total` leaves out. An empty list means progress is unavailable.
 
 Running the same `devices link start` flow on an already linked device moves only that device to the destination's
 device group. `link status` adds `moves[]`: Joining still trusts the old group; Made is the trust switch after the new

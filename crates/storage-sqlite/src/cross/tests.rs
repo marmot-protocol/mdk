@@ -845,6 +845,7 @@ fn public_api_boundaries_canonicalize_uppercase_group_ids_on_write_and_read() {
             digest: vec![1, 2, 3],
             total: 2,
             remaining: 1,
+            closed: 0,
             expires_at: 1_000,
         },
     )

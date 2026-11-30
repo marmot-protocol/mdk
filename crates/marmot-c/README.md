@@ -779,8 +779,9 @@ the [shared contract](../marmot-uniffi/README.md#compromise-warning).
 ## Linking a new device
 
 Read `chat_progress` and `chat_progress_len` on the returned snapshot. For an entry with `on_new_device` set, show the
-joining banner while `remaining` is positive. On the approver the count measures Adds still owed. An empty list means
-progress is unavailable. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`.
+joining banner while `remaining` is positive. On the approver the count measures Adds still owed. `closed` counts the
+approver's chats that take no device of this account, which `total` leaves out; the approver lists them through
+`marmot_chats_closed_to_linked_devices`. An empty list means progress is unavailable. Re-read on `MARMOT_EVENT_DEVICE_LINK_CHANGED`.
 
 `marmot_start_device_link`, `marmot_confirm_device_link_match` and `marmot_cancel_device_link` (on the new device),
 `marmot_link_device` and `marmot_decline_device_link` (on a device already signed in) and
@@ -853,8 +854,8 @@ The C ABI mirrors the [shared reporting operations](../marmot-uniffi/README.md#g
 ## Turning on account devices
 
 The C ABI mirrors the [shared flow](../marmot-uniffi/README.md#turning-on-account-devices). Call
-`marmot_account_devices_activation` and offer `marmot_enable_account_devices` only on
-`MARMOT_ACCOUNT_DEVICES_ACTIVATION_ELIGIBLE`. A refused activation returns
+`marmot_account_devices_activation`, from any member, to show what the group waits on, and offer
+`marmot_enable_account_devices` only on `MARMOT_ACCOUNT_DEVICES_ACTIVATION_ELIGIBLE`. A refused activation returns
 `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED`; the last-error detail names the aggregate reason.
 
 ## Audit v5 recording and delivery

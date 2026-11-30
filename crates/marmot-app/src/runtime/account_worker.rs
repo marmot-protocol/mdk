@@ -621,7 +621,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: ReadReply<Result<u32, AppError>>,
     },
     ChatsClosedToLinkedDevices {
-        respond: ReadReply<Result<u32, AppError>>,
+        respond: ReadReply<Result<Vec<crate::ChatClosedToLinkedDevices>, AppError>>,
     },
     SignOutThroughSiblingsStep {
         respond: oneshot::Sender<Result<crate::client::sign_out::SiblingSignOut, AppError>>,
