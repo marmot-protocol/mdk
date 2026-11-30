@@ -527,21 +527,6 @@ pub(super) fn settle(
         return Ok((outcome, None));
     }
     let key = &plan.key;
-    if report.unstaged_bytes > 0 {
-        // A slice that proves nothing: the bytes alone.
-        turn.app.stage_recovery_slice(
-            &RecoveryStagedSlice {
-                route: &key.route,
-                relay: &key.relay,
-                events: &[],
-                fetched_bytes: report.unstaged_bytes,
-                covered: &[],
-                proof: RecoveryCoverageProof::SweepSlice,
-                mark: plan.mark,
-            },
-            turn.now,
-        )?;
-    }
     // A sweep that stopped on a second its relay cannot prove stops there
     // again while the relay's caps stand: those it published, or none, where
     // the relay's own answer for the second said so (mdk#3264). A
@@ -550,14 +535,31 @@ pub(super) fn settle(
         SweepEnd::SaturatedSecond { second } if plan.compare.is_none() => Some(second),
         _ => None,
     };
-    let unit = turn.app.settle_recovery_unit_saturated(
-        &key.route,
-        &key.relay,
-        outcome,
-        saturated_second,
-        &policy.unit,
-        turn.now,
-    )?;
+    let unit = turn.app.with_transaction(|| {
+        if report.unstaged_bytes > 0 {
+            // A slice that proves nothing: the bytes alone.
+            turn.app.stage_recovery_slice(
+                &RecoveryStagedSlice {
+                    route: &key.route,
+                    relay: &key.relay,
+                    events: &[],
+                    fetched_bytes: report.unstaged_bytes,
+                    covered: &[],
+                    proof: RecoveryCoverageProof::SweepSlice,
+                    mark: plan.mark,
+                },
+                turn.now,
+            )?;
+        }
+        turn.app.settle_recovery_unit_saturated(
+            &key.route,
+            &key.relay,
+            outcome,
+            saturated_second,
+            &policy.unit,
+            turn.now,
+        )
+    })?;
     // The slicing only seeds the next quantum's first request, so a failed
     // write costs one resize and never changes the settled outcome.
     if (report.delta, report.observed_cap) != (plan.delta, plan.observed_cap)

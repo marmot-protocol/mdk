@@ -1,5 +1,5 @@
-//! The old recovery owner's obligations that the runner still reads: the
-//! pending demand read, maintenance reclamation and terminal-group retirement.
+//! Gen-3 recovery demand types, pending-demand projection, and terminal-group
+//! retirement over `account_recovery_epoch_gaps`.
 use super::*;
 #[cfg(test)]
 use crate::SqliteAccountStorage;
@@ -27,6 +27,18 @@ pub enum RecoveryCause {
     SubscriptionReplay = 7,
 }
 
+/// A pending demand's eligibility (`Ready` while automatic visits continue,
+/// `NeedsDeepRepair` once parked).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum RecoveryEligibility {
+    Ready = 0,
+    Retry = 1,
+    WaitingCapacity = 2,
+    WaitingCapability = 3,
+    NeedsDeepRepair = 4,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryDemandTicket {
     pub id: [u8; 16],
@@ -48,70 +60,7 @@ pub struct RecoveryDemand {
     pub caller_waiting: bool,
 }
 
-pub(super) fn invalid_demand() -> StorageError {
-    StorageError::Serialization("invalid recovery demand".into())
-}
-
-pub(super) fn recovery_cause(value: i64) -> StorageResult<RecoveryCause> {
-    Ok(match value {
-        0_i64 => RecoveryCause::QueueLoss,
-        1_i64 => RecoveryCause::EpochGap,
-        2_i64 => RecoveryCause::Maintenance,
-        3_i64 => RecoveryCause::ExplicitHistory,
-        4_i64 => RecoveryCause::KnownEvent,
-        5_i64 => RecoveryCause::IncrementalHistory,
-        6_i64 => RecoveryCause::NotificationLoss,
-        7_i64 => RecoveryCause::SubscriptionReplay,
-        _ => return Err(invalid_demand()),
-    })
-}
-
 impl SqliteAppStorage {
-    /// Remove prerequisites whose owning domain job no longer needs a session.
-    /// The caller supplies the complete current domain set; independent history
-    /// and loss obligations are never included in this reclamation.
-    pub fn retain_recovery_maintenance_jobs(
-        &self,
-        jobs: &[(Vec<u8>, Vec<u8>)],
-    ) -> StorageResult<()> {
-        let keys = jobs
-            .iter()
-            .map(|(job, group)| {
-                format!("maintenance:{}:{}:2", hex::encode(group), hex::encode(job))
-            })
-            .collect::<std::collections::HashSet<_>>();
-        // Every tick retains the same set: read first, and take a writer only
-        // when some prerequisite is no longer wanted (mdk#2923).
-        let stale = {
-            let conn = self.lock()?;
-            conn.prepare_cached(
-                "SELECT demand_key FROM account_recovery_obligations WHERE cause=2 AND predicate=2",
-            )
-            .storage()?
-            .query_map([], |row| row.get::<_, String>(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-            .into_iter()
-            .any(|key| !keys.contains(&key))
-        };
-        if !stale {
-            return Ok(());
-        }
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            let existing = conn.prepare_cached("SELECT demand_key FROM account_recovery_obligations WHERE cause=2 AND predicate=2")
-                .storage()?.query_map([], |row| row.get::<_, String>(0)).storage()?
-                .collect::<Result<Vec<_>, _>>().storage()?;
-            for key in existing {
-                if !keys.contains(&key) {
-                    conn.execute_cached("DELETE FROM account_recovery_obligations WHERE demand_key=?1 AND cause=2 AND predicate=2", [&key]).storage()?;
-                }
-            }
-            Ok(())
-        })
-    }
-
     /// Retire group-scoped recovery only after the account owner observes a
     /// terminal group. Account-wide loss evidence survives.
     pub fn retire_terminal_group_recovery(
@@ -120,15 +69,11 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let gaps_deleted =
-                crate::app::recovery_epoch_gap::delete_group_epoch_gaps_tx(&conn, group.as_slice())?;
-            let obligations_deleted = conn
-                .execute_cached(
-                    "DELETE FROM account_recovery_obligations WHERE group_id=?1 AND cause IN (1,2,4)",
-                    [group.as_slice()],
-                )
-                .storage()?;
-            Ok(gaps_deleted > 0 || obligations_deleted > 0)
+            let gaps_deleted = crate::app::recovery_epoch_gap::delete_group_epoch_gaps_tx(
+                &conn,
+                group.as_slice(),
+            )?;
+            Ok(gaps_deleted > 0)
         })
     }
 
@@ -162,76 +107,6 @@ impl SqliteAppStorage {
     pub fn pending_recovery_demands(&self) -> StorageResult<Vec<RecoveryDemand>> {
         let conn = self.lock()?;
         let mut demands = crate::app::recovery_epoch_gap::pending_epoch_gap_demands_tx(&conn)?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT id,revision,cause,predicate,eligibility,group_id,stalled_epoch,marker_token,
-             (SELECT known_event_id FROM account_recovery_scopes WHERE obligation_id=account_recovery_obligations.id AND known_event_id IS NOT NULL LIMIT 1), updated_at_ms, urgency
-             FROM account_recovery_obligations WHERE state=0 AND cause!=1 ORDER BY id",
-            )
-            .storage()?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<Vec<u8>>>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, Option<Vec<u8>>>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, bool>(10)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        for (
-            id,
-            revision,
-            cause,
-            predicate,
-            eligibility,
-            group_id,
-            epoch,
-            token,
-            known,
-            requested_at,
-            caller_waiting,
-        ) in rows
-        {
-            demands.push(RecoveryDemand {
-                ticket: RecoveryDemandTicket {
-                    id: id.try_into().map_err(|_| invalid_demand())?,
-                    revision: i64_to_u64(revision)?,
-                },
-                cause: recovery_cause(cause)?,
-                predicate: match predicate {
-                    0_i64 => RecoveryPredicate::AllEndpoints,
-                    1_i64 => RecoveryPredicate::RetainedKnownEvent,
-                    2_i64 => RecoveryPredicate::MaintenanceBoundary,
-                    3_i64 => RecoveryPredicate::ReplayAdmission,
-                    _ => return Err(invalid_demand()),
-                },
-                eligibility: match eligibility {
-                    0 => RecoveryEligibility::Ready,
-                    1 => RecoveryEligibility::Retry,
-                    2 => RecoveryEligibility::WaitingCapacity,
-                    3 => RecoveryEligibility::WaitingCapability,
-                    4 => RecoveryEligibility::NeedsDeepRepair,
-                    _ => return Err(invalid_demand()),
-                },
-                group_id,
-                requested_at_ms: i64_to_u64(requested_at)?,
-                caller_waiting,
-                known_event_id: known
-                    .map(|bytes| bytes.try_into().map_err(|_| invalid_demand()))
-                    .transpose()?,
-                stalled_epoch: epoch.map(i64_to_u64).transpose()?,
-                marker_token: token.map(i64_to_u64).transpose()?,
-            });
-        }
         demands.sort_by_key(|demand| demand.ticket.id);
         Ok(demands)
     }
@@ -244,23 +119,16 @@ mod tests {
     use crate::app::account_recovery::tests::assert_backend;
     use crate::base::test_support::{gid, sample_group};
 
-    fn group_recovery_rows(store: &SqliteAccountStorage) -> (i64, i64) {
-        let conn = store.lock().unwrap();
-        let gaps: i64 = conn
+    fn group_gap_count(store: &SqliteAccountStorage) -> i64 {
+        store
+            .lock()
+            .unwrap()
             .query_row(
                 "SELECT COUNT(*) FROM account_recovery_epoch_gaps WHERE group_id=?1",
                 [gid(1).as_slice()],
                 |row| row.get(0),
             )
-            .unwrap();
-        let obligations: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM account_recovery_obligations WHERE group_id=?1",
-                [gid(1).as_slice()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        (gaps, obligations)
+            .unwrap()
     }
 
     #[test]
@@ -275,29 +143,26 @@ mod tests {
             stalled_epoch: 1,
         }])
         .unwrap();
-        // An upgraded database can still hold the old owner's known-event and
-        // maintenance obligations for the group.
-        app.execute_batch_for_test(&format!(
-            "INSERT INTO account_recovery_obligations (id, demand_key, cause, predicate, group_id, created_at_ms, updated_at_ms)
-             VALUES (x'{known}', 'known', 4, 1, x'{group}', 1, 1), (x'{job}', 'maintenance', 2, 2, x'{group}', 1, 1);",
-            known = "08".repeat(16),
-            job = "09".repeat(16),
-            group = hex::encode(group.as_slice()),
-        ))
-        .unwrap();
         app.record_account_recovery_loss("alice", RecoveryLossCause::Queue, 55, 1, 1)
             .unwrap();
         let loss = app
             .recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
             .unwrap();
-        assert_eq!(group_recovery_rows(&store), (1, 2));
+        assert_eq!(group_gap_count(&store), 1);
 
-        store.lock().unwrap().execute_batch("CREATE TRIGGER fail_terminal_retire BEFORE DELETE ON account_recovery_obligations BEGIN SELECT RAISE(ABORT, 'injected terminal retire failure'); END;").unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_terminal_retire BEFORE DELETE ON account_recovery_epoch_gaps
+                 BEGIN SELECT RAISE(ABORT, 'injected terminal retire failure'); END;",
+            )
+            .unwrap();
         assert_backend(
             app.retire_terminal_group_recovery(&group),
             "injected terminal retire failure",
         );
-        assert_eq!(group_recovery_rows(&store), (1, 2));
+        assert_eq!(group_gap_count(&store), 1);
         store
             .lock()
             .unwrap()
@@ -305,7 +170,7 @@ mod tests {
             .unwrap();
 
         assert!(app.retire_terminal_group_recovery(&group).unwrap());
-        assert_eq!(group_recovery_rows(&store), (0, 0));
+        assert_eq!(group_gap_count(&store), 0);
         assert!(
             app.recovery_loss_snapshot("alice", RecoveryLossCause::Queue)
                 .unwrap()

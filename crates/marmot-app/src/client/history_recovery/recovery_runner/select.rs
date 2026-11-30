@@ -27,6 +27,7 @@ use transport_nostr_adapter::sweep::{RelayCaps, SweepRange, SweepRoute};
 
 use super::admission::{Admission, Stalled};
 use super::compare::{self, ComparePlan, PlannedRange};
+use super::policy::BackoffMap;
 use super::quantum::QuantumReport;
 use super::{
     DebtTurn, PriorityHints, RecoveryRunnerPolicy, RunnerRoute, UnitKey, fetch_route, recheck,
@@ -107,7 +108,7 @@ pub(super) struct Memory {
     rates: BTreeMap<TransportReconciliationRoute, (u64, u64)>,
     /// Units held back after local failures: until when, and the failures in
     /// a row.
-    local: BTreeMap<UnitKey, (u64, u32)>,
+    local: BackoffMap<UnitKey>,
     /// Each best-effort unit's first owed second at its last attempt that
     /// made no progress. A loss that moves it earlier is new debt; growth at
     /// the newest end, or an un-cover after it, is not.
@@ -117,7 +118,7 @@ pub(super) struct Memory {
     uncomparable: BTreeSet<String>,
     /// Re-checks held back after quanta that moved their pass nowhere: until
     /// when, and how many in a row.
-    recheck_holds: BTreeMap<UnitKey, (u64, u32)>,
+    recheck_holds: BackoffMap<UnitKey>,
     /// Re-checks served in the current explicit pass.
     rechecks_served: BTreeSet<UnitKey>,
     /// Bounded reconnect probes for relays currently in a durable cooldown
@@ -139,17 +140,17 @@ impl Memory {
     /// on its own is due again too, and a relay that would not compare is
     /// asked again, as after a reconnect.
     pub(super) fn rearmed(&mut self) {
-        self.local.clear();
+        self.local.clear_all();
         self.best_effort.clear();
         self.uncomparable.clear();
-        self.recheck_holds.clear();
+        self.recheck_holds.clear_all();
         self.reconnect_probes.clear();
     }
 
     pub(super) fn relay_reconnected(&mut self, relay: &str, cooldown: Option<(u64, bool)>) {
         self.best_effort.retain(|key, _| key.relay != relay);
         self.uncomparable.remove(relay);
-        self.recheck_holds.retain(|key, _| key.relay != relay);
+        self.recheck_holds.retain(|key| key.relay != relay);
         match cooldown {
             // Active cooldown: arm at most one probe per continuous outage
             // spell (`spell_since`). A spell already armed or spent stays as is.
@@ -250,16 +251,13 @@ impl Memory {
         match outcome {
             Outcome::Unanswered => {}
             Outcome::Advanced | Outcome::NoProgress | Outcome::NothingOwed if moved => {
-                self.recheck_holds.remove(key);
+                self.recheck_holds.clear(key);
             }
             _ => {
-                let failures = self
-                    .recheck_holds
-                    .get(key)
-                    .map_or(0, |(_, failures)| *failures)
-                    .saturating_add(1);
-                let until = now.saturating_add(policy.recheck_backoff_seconds(failures));
-                self.recheck_holds.insert(key.clone(), (until, failures));
+                self.recheck_holds
+                    .record_failure(key.clone(), now, |failures| {
+                        policy.recheck_backoff_seconds(failures)
+                    });
             }
         }
     }
@@ -274,15 +272,12 @@ impl Memory {
         policy: &RecoveryRunnerPolicy,
     ) {
         if outcome == RecoveryUnitOutcome::LocalFailure {
-            let failures = self
-                .local
-                .get(&candidate.key)
-                .map_or(0, |(_, failures)| *failures)
-                .saturating_add(1);
-            let until = now.saturating_add(policy.local_failure_backoff_seconds(failures));
-            self.local.insert(candidate.key.clone(), (until, failures));
+            self.local
+                .record_failure(candidate.key.clone(), now, |failures| {
+                    policy.local_failure_backoff_seconds(failures)
+                });
         } else {
-            self.local.remove(&candidate.key);
+            self.local.clear(&candidate.key);
         }
         if let Some(report) = report.filter(|report| report.proved_seconds > 0) {
             self.rates.insert(
@@ -423,9 +418,7 @@ pub(super) fn survey(
                     .insert(key.clone(), until);
                 Some(until)
             });
-            let owed_until = turn
-                .checked_until(route)
-                .min(history_end.or(fetch_until).unwrap_or(now));
+            let owed_until = turn.owed_until_capped(route, relay, fetch_until);
             units.push((route, key, best_effort, fetch_until, owed_until));
         }
     }
@@ -586,10 +579,7 @@ pub(super) fn pick(
         if candidate.blocked || tried {
             continue;
         }
-        let held = memory
-            .local
-            .get(&candidate.key)
-            .map_or(0, |(until, _)| *until);
+        let held = memory.local.until(&candidate.key);
         let due = candidate
             .due_at
             .max(memory.cooldown_due(&candidate))
@@ -677,10 +667,7 @@ fn pick_recheck(
         {
             continue;
         }
-        let held = memory
-            .recheck_holds
-            .get(&candidate.key)
-            .map_or(0, |(until, _)| *until);
+        let held = memory.recheck_holds.until(&candidate.key);
         let due = candidate
             .due_at
             .max(memory.cooldown_due(&candidate))
@@ -799,8 +786,7 @@ pub(super) fn begin(
         return Ok(None);
     }
     let mark = app.recovery_coverage_mark()?;
-    let owed_until = turn.owed_until(route, &key.relay);
-    let owed_until = fetch_until.map_or(owed_until, |until| until.min(owed_until));
+    let owed_until = turn.owed_until_capped(route, &key.relay, fetch_until);
     let mut ranges = Vec::new();
     for debt in app.recovery_unit_debt(&key.route, &key.relay, owed_until)? {
         if let Some(cursor) = app.recovery_unit_cursor(

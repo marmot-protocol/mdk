@@ -450,6 +450,8 @@ mod migration_0230_recovery_hot_path_indexes;
 mod migration_0231_link_chat_closed_count;
 #[path = "migrations/0232_epoch_gap_gen3.rs"]
 mod migration_0232_epoch_gap_gen3;
+#[path = "migrations/0233_drop_gen2_recovery_tables.rs"]
+mod migration_0233_drop_gen2_recovery_tables;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1696,6 +1698,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0232_epoch_gap_gen3",
         suspend_foreign_keys: &[],
         apply: migration_0232_epoch_gap_gen3::apply,
+    },
+    Migration {
+        version: 233,
+        name: "0233_drop_gen2_recovery_tables",
+        suspend_foreign_keys: &[],
+        apply: migration_0233_drop_gen2_recovery_tables::apply,
     },
 ];
 
@@ -4738,11 +4746,6 @@ mod tests {
             foreign_key(&conn, "pending_push_registration_removals", "group_id_hex"),
             None,
             "durable removal intent must survive projection group deletion"
-        );
-        assert_eq!(
-            foreign_key(&conn, "account_recovery_obligations", "group_id"),
-            Some(("cgka_groups".to_owned(), "CASCADE".to_owned())),
-            "durable recovery intent must survive projection deletion but cascade with its protocol group"
         );
 
         // An opened store enforces these declarations.

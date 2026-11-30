@@ -135,21 +135,6 @@ impl AppClient {
     }
 }
 
-/// The live stream does not redeliver restored historical events. An explicit
-/// request therefore proves the window through its own start, independently
-/// of live tails, while keeping later live traffic outside that bounded task.
-pub(super) struct RepairTails(pub(super) u64);
-
-impl super::tails::LiveTailRead for RepairTails {
-    fn history_end(
-        &self,
-        _route: &storage_sqlite::TransportReconciliationRoute,
-        _relay: &str,
-    ) -> Option<u64> {
-        Some(self.0)
-    }
-}
-
 impl<H: RunnerHost> RecoveryRunner<H> {
     /// Serve one explicit repair at this step boundary: re-arm, then passes
     /// until the ledger shows the window repaired, a pass serves nothing, or
@@ -221,13 +206,17 @@ fn rearm(turn: &DebtTurn<'_>) -> StorageResult<u64> {
         .iter()
         .map(|route| route.route.clone())
         .collect::<Vec<_>>();
-    turn.app.widen_recovery_coverage_goals(
-        &routes,
-        turn.now
-            .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS),
-        storage_sqlite::CopyFloorReason::Repair,
-    )?;
-    let rearmed = turn.app.rearm_all_recovery_units()?;
+    let floor = turn
+        .now
+        .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
+    let rearmed = turn.app.with_transaction(|| {
+        turn.app.widen_recovery_coverage_goals(
+            &routes,
+            floor,
+            storage_sqlite::CopyFloorReason::Repair,
+        )?;
+        turn.app.rearm_all_recovery_units()
+    })?;
     super::audit::rearmed(
         turn.audit,
         marmot_forensics::RecoveryRunnerChange::RepairRearmed,

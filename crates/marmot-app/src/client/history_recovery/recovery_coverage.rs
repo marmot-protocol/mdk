@@ -717,46 +717,24 @@ fn log_failure(method: &'static str, error: &AppError) {
 }
 
 impl AppClient {
-    /// Convert before any runner work or REQ, then charge later loss directly
-    /// to the ledger. All route floors are validated before the first write.
-    /// The caller is the shared loss-import seam, never the router callback.
+    /// Charge new or grown delivery-loss evidence directly into the Gen-3
+    /// coverage ledger. The caller is the shared loss-import seam, never the
+    /// router callback.
     pub(crate) fn synchronize_runner_loss(&self, app: &SqliteAppStorage) -> Result<bool, AppError> {
         let now = unix_now_seconds();
         let routes = self
             .current_coverage_routes()
-            .iter()
-            .map(|current| {
-                Ok(storage_sqlite::RecoveryConversionRoute {
-                    route: current.route.clone(),
-                    required_relays: current.required.clone(),
-                    standing_floor_seconds: self.standing_floor(current, now)?,
-                })
+            .into_iter()
+            .map(|current| storage_sqlite::RecoveryLossImportRoute {
+                route: current.route,
+                required_relays: current.required,
             })
-            .collect::<StorageResult<Vec<_>>>()?;
-        let input = storage_sqlite::RecoveryConversionInput {
+            .collect::<Vec<_>>();
+        let input = storage_sqlite::RecoveryLossImportInput {
             routes: &routes,
-            canonical_relay: &transport_nostr::canonical_relay,
             retention_floor_seconds: retention_floor(now),
             now_seconds: now,
         };
-        app.convert_recovery_obligations(&input)?;
-        if let Some(report) = app.recovery_conversion_report()? {
-            // Aggregate evidence that precedes the first runner quantum.
-            // Conversion never records history coverage or recovery success.
-            tracing::debug!(target: "marmot_app::recovery_runner", method = "conversion",
-                shadow_ranges = report.shadow_ranges,
-                shadow_remainders = report.shadow_remainders,
-                units_broken = report.units_broken,
-                epoch_gaps_reopened = report.epoch_gaps_reopened,
-                "recovery conversion complete");
-            for (cause, counts) in report.obligations {
-                tracing::debug!(target: "marmot_app::recovery_runner", method = "conversion",
-                    cause = ?cause, pending = counts.pending, parked = counts.parked,
-                    dismissed = counts.dismissed, settled = counts.settled,
-                    "recovery obligations converted");
-            }
-            app.acknowledge_recovery_conversion_report()?;
-        }
         Ok(app.import_recovery_loss_to_ledger(&self.state.label, &input)?)
     }
 

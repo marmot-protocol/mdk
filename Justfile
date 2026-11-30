@@ -622,6 +622,8 @@ tla-liveness: _tla-tools
         --out "${CARGO_TARGET_DIR:-target}/device-linking"
     python3 formal/liveness/verify_outbound_fanout.py --jar "$jar" \
         --out "${CARGO_TARGET_DIR:-target}/outbound-fanout"
+    python3 formal/liveness/verify_inbound_recovery.py --jar "$jar" \
+        --out "${CARGO_TARGET_DIR:-target}/inbound-recovery"
 
 tla-liveness-counterexample: _tla-tools
     #!/usr/bin/env bash

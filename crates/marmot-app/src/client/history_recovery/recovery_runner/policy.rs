@@ -180,3 +180,67 @@ impl RecoveryRunnerPolicy {
             .min(self.unit.backoff_cap_seconds)
     }
 }
+
+/// Shared in-memory per-key failure backoff table (`until_seconds`, streak),
+/// replacing duplicate `(u64, u32)` maps across unit local failures, re-check
+/// holds, and admission group holds.
+pub(super) struct BackoffMap<K>(std::collections::BTreeMap<K, (u64, u32)>);
+
+impl<K> Default for BackoffMap<K> {
+    fn default() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+}
+
+impl<K: Ord> BackoffMap<K> {
+    pub(super) fn record_failure(
+        &mut self,
+        key: K,
+        now: u64,
+        delay: impl FnOnce(u32) -> u64,
+    ) -> u64 {
+        let failures = self
+            .0
+            .get(&key)
+            .map_or(0, |(_, failures)| *failures)
+            .saturating_add(1);
+        let until = now.saturating_add(delay(failures));
+        self.0.insert(key, (until, failures));
+        until
+    }
+
+    pub(super) fn clear(&mut self, key: &K) {
+        self.0.remove(key);
+    }
+
+    pub(super) fn clear_all(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|key, _| keep(key));
+    }
+
+    pub(super) fn until(&self, key: &K) -> u64 {
+        self.0.get(key).map_or(0, |(until, _)| *until)
+    }
+
+    pub(super) fn next_due_after(&self, now: u64) -> Option<u64> {
+        self.0
+            .values()
+            .map(|(until, _)| *until)
+            .filter(|due| *due > now)
+            .min()
+    }
+
+    pub(super) fn active_keys(&self, now: u64) -> std::collections::BTreeSet<K>
+    where
+        K: Clone,
+    {
+        self.0
+            .iter()
+            .filter(|(_, (until, _))| *until > now)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+}

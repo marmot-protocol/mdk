@@ -78,7 +78,7 @@ use storage_sqlite::{
     StagedRecoveryEvent, StagedRecoverySettlement, TransportReconciliationRoute,
 };
 
-use super::policy::RecoveryStagingBounds;
+use super::policy::{BackoffMap, RecoveryStagingBounds};
 use super::select::suspended;
 use super::{
     DebtTurn, PassBound, RecoveryRunner, RecoveryRunnerPolicy, RunnerHost, RunnerRoute, Step,
@@ -907,7 +907,7 @@ pub(super) struct Drained {
 pub(super) struct Memory {
     /// Groups waiting behind a staged event the engine kept no trace of:
     /// until when, and the tries in a row.
-    held: BTreeMap<GroupKey, (u64, u32)>,
+    held: BackoffMap<GroupKey>,
     /// Admission turns that failed in a row, and until when admission waits.
     failures: u32,
     paused_until: u64,
@@ -917,20 +917,15 @@ impl Memory {
     /// The earliest second admission has something to retry.
     fn next_due(&self, now: u64) -> Option<u64> {
         self.held
-            .values()
-            .map(|(until, _)| *until)
-            .chain(std::iter::once(self.paused_until))
-            .filter(|due| *due > now)
+            .next_due_after(now)
+            .into_iter()
+            .chain((self.paused_until > now).then_some(self.paused_until))
             .min()
     }
 
     /// The groups held behind an untraced event at `now`.
     fn held_at(&self, now: u64) -> BTreeSet<GroupKey> {
-        self.held
-            .iter()
-            .filter(|(_, (until, _))| *until > now)
-            .map(|(group, _)| group.clone())
-            .collect()
+        self.held.active_keys(now)
     }
 
     /// How a pass ends at `now`, with `groups` the held groups its last plan
@@ -947,13 +942,9 @@ impl Memory {
     }
 
     fn hold(&mut self, group: GroupKey, now: u64, policy: &RecoveryRunnerPolicy) {
-        let tries = self
-            .held
-            .get(&group)
-            .map_or(0, |(_, tries)| *tries)
-            .saturating_add(1);
-        let until = now.saturating_add(policy.local_failure_backoff_seconds(tries));
-        self.held.insert(group, (until, tries));
+        self.held.record_failure(group, now, |tries| {
+            policy.local_failure_backoff_seconds(tries)
+        });
     }
 
     fn failed(
@@ -1105,7 +1096,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 groups_held = kept_back.len(),
             );
             for group in moved.difference(&kept_back) {
-                self.admission.held.remove(group);
+                self.admission.held.clear(group);
             }
             for group in kept_back {
                 self.admission.hold(group, now, &self.policy);

@@ -468,12 +468,9 @@ impl AppClient {
     /// Re-read the parked set and return the groups whose own occurrences
     /// changed since the last call, or `None` when nothing changed. The first
     /// call only records the baseline. A failed read keeps the old baseline,
-    /// so the next publication seam retries. An upgrade conversion that
-    /// changed the notices is announced once, even when the set reads the
-    /// same.
+    /// so the next publication seam retries.
     pub(crate) fn take_history_notice_changes(&mut self) -> Option<Vec<GroupId>> {
         let mut causes = Vec::new();
-        let mut converted = None;
         let current: HistoryNoticeBaseline = match self
             .app
             .account_storage(&self.state.label)
@@ -481,11 +478,6 @@ impl AppClient {
                 let app = storage.app_storage();
                 let parked = app.parked_recovery_obligations()?;
                 let rejoins = self.rejoin_notices()?;
-                if !app.recovery_conversion_pending()?
-                    && app.recovery_conversion_notices_changed()?
-                {
-                    converted = Some(app);
-                }
                 Ok((parked, rejoins))
             }) {
             Ok((parked, rejoins)) => parked
@@ -516,19 +508,6 @@ impl AppClient {
                 return None;
             }
         };
-        // The announcement is the caller's, right after this; once the
-        // baseline is set a lost one is only a missed event, and hosts read
-        // the notices after every open.
-        if let Some(app) = &converted
-            && app.acknowledge_recovery_conversion_notices().is_err()
-        {
-            tracing::debug!(
-                target: "marmot_app::recovery",
-                method = "take_history_notice_changes",
-                "conversion notice acknowledgement failed; announcing again at the next seam",
-            );
-        }
-        let announce_all = converted.is_some();
         let previous = self
             .history_recovery
             .state
@@ -539,7 +518,7 @@ impl AppClient {
             .state
             .history_notice_baseline
             .as_ref()?;
-        if previous == *current && !announce_all {
+        if previous == *current {
             return None;
         }
         self.record_history_notice_changes(&previous, &causes);
@@ -550,12 +529,8 @@ impl AppClient {
             .as_ref()?;
         let mut groups = previous
             .iter()
-            .filter(|entry| announce_all || !current.contains(entry))
-            .chain(
-                current
-                    .iter()
-                    .filter(|entry| announce_all || !previous.contains(entry)),
-            )
+            .filter(|entry| !current.contains(entry))
+            .chain(current.iter().filter(|entry| !previous.contains(entry)))
             .filter_map(|(_, _, group)| group.clone())
             .collect::<Vec<_>>();
         groups.sort();
@@ -633,8 +608,16 @@ pub(crate) fn park_recovery_for_test(storage: &storage_sqlite::SqliteAccountStor
             (TransportReconciliationRoute::Group(id), floor)
         })
         .collect::<Vec<_>>();
+    let scopes = floors
+        .iter()
+        .map(|(route, since)| storage_sqlite::RecoveryEpochGapScope {
+            route,
+            since_seconds: *since,
+            relays: &[],
+        })
+        .collect::<Vec<_>>();
     assert!(
-        app.begin_recovery_epoch_gap_retry(demand.ticket, &floors, now)
+        app.begin_recovery_epoch_gap_retry_scoped(demand.ticket, &scopes, now)
             .unwrap()
     );
     let visits = app

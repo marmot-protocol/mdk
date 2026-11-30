@@ -441,11 +441,11 @@ async fn recovery_runner_resumes_a_failed_recheck_pass_and_uncovers_nothing() {
     assert!(still_covered(&account));
 }
 
-/// A re-check whose settle commits and whose progress write then fails keeps
-/// its attempt open, and the refund that follows changes nothing: the relay's
-/// answer stands and the account keeps the charge.
+/// A re-check whose progress write fails rolls back its settle atomically:
+/// relay health stays unchanged, the attempt stays open, and the refund that
+/// follows returns the unsettled attempt charge without touching relay health.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_runner_keeps_a_settled_recheck_whose_progress_write_failed() {
+async fn recovery_runner_rolls_back_a_recheck_settle_whose_progress_write_failed() {
     let account = account();
     let clock = Clock::new();
     let t0 = clock.now();
@@ -466,7 +466,7 @@ async fn recovery_runner_keeps_a_settled_recheck_whose_progress_write_failed() {
     account.live_boundary(&route, RELAY, floor, t0 - 1);
     host.tails.stand(&route, RELAY, t0);
     account.record_caps(RELAY, caps(500, true), t0);
-    // The relay failed once before, so an answer shows in its streak.
+    // The relay failed once before, so an uncommitted settle leaves its streak intact.
     account
         .app
         .settle_recovery_recheck(&route, RELAY, Outcome::Unreachable, &test_policy().unit, t0)
@@ -504,7 +504,11 @@ async fn recovery_runner_keeps_a_settled_recheck_whose_progress_write_failed() {
     );
     let pass = account.unit(&route, RELAY).recheck;
     assert_eq!(pass.completed_at_seconds, None, "its progress was not kept");
-    assert_eq!(streak(), 0, "its settle committed the relay's answer");
+    assert_eq!(
+        streak(),
+        1,
+        "its settle rolled back atomically with the failed progress write"
+    );
     assert_eq!(attempts(), 1);
     assert!(!open.is_empty(), "its attempt stays open");
 
@@ -513,8 +517,8 @@ async fn recovery_runner_keeps_a_settled_recheck_whose_progress_write_failed() {
         .unwrap();
     open.refund(&account.app, &test_policy().unit, clock.now());
     assert!(open.is_empty());
-    assert_eq!(attempts(), 1, "the refund kept the settled charge");
-    assert_eq!(streak(), 0, "and the relay's answer");
+    assert_eq!(attempts(), 0, "the refund returned the unsettled charge");
+    assert_eq!(streak(), 1, "and left relay health untouched");
 }
 
 /// A repair that makes a pass due while one of its quanta runs is not

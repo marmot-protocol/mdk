@@ -100,14 +100,11 @@ impl SqliteAccountStorage {
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?;
-            let mut unknown_bounds = false;
             for id in &ids {
-                let invalidated:bool=conn.query_row_cached("SELECT inventory_invalidated FROM cgka_released_transport_receipts WHERE id=?1",[id],|r|r.get(0)).storage()?;
-                let removed = crate::cross::release::retire_transport_receipts(
+                crate::cross::release::retire_transport_receipts(
                     &conn,
                     &MessageId::new(id.clone()),
                 )?;
-                unknown_bounds |= removed == 0 && !invalidated;
             }
             // Every release above is retired, but only one that was stall
             // evidence arms its group's epoch gap: the engine judged the rest
@@ -132,9 +129,6 @@ impl SqliteAccountStorage {
                     epoch,
                     unix_now_seconds_i64(),
                 )?;
-            }
-            if unknown_bounds {
-                crate::cross::release::invalidate_recovery_inventory(&conn)?;
             }
             conn.execute_cached("DELETE FROM cgka_released_transport_receipts", [])
                 .storage()?;
@@ -337,7 +331,6 @@ impl SqliteAccountStorage {
             if crate::cross::release::retire_transport_receipts(&conn, &record.id)? == 0
                 && !invalidated
             {
-                crate::cross::release::invalidate_recovery_inventory(&conn)?;
                 // No inventory row placed this message on a route and second,
                 // so no coverage was reopened for it: only the epoch gap the
                 // journal arms still owes its redelivery, whatever the engine
@@ -1718,8 +1711,7 @@ mod tests {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT (SELECT count(*) FROM account_recovery_obligations)
-                      + (SELECT count(*) FROM account_recovery_epoch_gaps)",
+                "SELECT count(*) FROM account_recovery_epoch_gaps",
                 [],
                 |row| row.get(0),
             )

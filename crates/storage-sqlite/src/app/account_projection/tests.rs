@@ -6492,7 +6492,6 @@ fn idle_maintenance_checks_take_no_writer() {
     )));
     assert_eq!(app.prune_attachment_uploads(100, 64).unwrap(), 0);
     assert_eq!(app.recover_attachment_uploads(100, 32, 0).unwrap(), 0);
-    app.retain_recovery_maintenance_jobs(&[]).unwrap();
     assert_eq!(app.count_push_join_window_time(1_000).unwrap(), 0);
     assert!(app.pending_chat_presentation_inputs().unwrap().is_empty());
     assert!(app.content_reports_backfill_complete().unwrap());

@@ -42,8 +42,3 @@ pub(crate) fn arm_released_epoch(
 ) -> StorageResult<()> {
     crate::app::recovery_epoch_gap::arm_released_epoch_tx(conn, group, epoch, now)
 }
-
-/// Marks the recovery inventory incomplete when a release cannot bound it.
-pub(crate) fn invalidate_recovery_inventory(conn: &rusqlite::Connection) -> StorageResult<()> {
-    crate::app::account_recovery::invalidate_inventory_tx(conn)
-}

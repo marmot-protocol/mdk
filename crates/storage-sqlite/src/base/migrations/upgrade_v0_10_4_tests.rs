@@ -192,13 +192,20 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
         let fresh = SqliteAccountStorage::in_memory().unwrap();
         assert_eq!(schema(&conn), schema(&fresh.lock().unwrap()));
         assert!(fresh.was_created_empty().unwrap());
-        // The member-capability cache v0.10.4 kept is dropped (0121), and the
-        // dead Gen-1/Gen-2 epoch-gap tables are dropped (0232).
+        // The member-capability cache v0.10.4 kept is dropped (0121), the dead
+        // Gen-1/Gen-2 epoch-gap tables are dropped (0232), and the remaining
+        // dead Gen-2 recovery tables are dropped (0233).
         for dropped in [
             "cgka_member_capabilities",
             "app_epoch_stall_evidence",
             "app_group_recovery_failures",
             "account_recovery_epoch_gap_retries",
+            "account_recovery_scopes",
+            "account_recovery_obligations",
+            "account_recovery_state",
+            "account_recovery_comparison",
+            "account_recovery_conversion_counts",
+            "account_recovery_conversion",
         ] {
             assert!(
                 !schema(&conn)
@@ -216,8 +223,6 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
 
         // Nothing v0.10.4 held becomes recovery debt or a notice.
         for table in [
-            "account_recovery_obligations",
-            "account_recovery_scopes",
             "account_recovery_epoch_gaps",
             "account_delivery_loss_evidence",
             "account_delivery_spill",

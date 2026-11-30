@@ -670,9 +670,10 @@ impl SqliteAppStorage {
     /// released-receipt revision does not restart it, so flooding or partial
     /// advances cannot extend an active hold. Reopening a previously parked
     /// (`exhausted = 1`) or dismissed (`retired = 1`) gap at a strictly higher
-    /// stalled epoch starts a fresh episode window; because it requires
-    /// observing a strictly higher peer epoch after a completed/parked episode,
-    /// it cannot be used to suppress rotation indefinitely.
+    /// stalled epoch starts a fresh episode window; each episode remains
+    /// bounded (to `EPOCH_GAP_SELF_UPDATE_HOLD_MS`, lifting automatically on
+    /// park or dismissal), and `acknowledge_group_catching_up` remains
+    /// available to the user at any time during an active catch-up window.
     pub fn epoch_gap_recovery_open_since(
         &self,
         group_id: &[u8],

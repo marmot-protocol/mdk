@@ -327,37 +327,24 @@ durable acquisition intent; selected presentation and source demand commit toget
 
 ## Account recovery ledger
 
-`account_recovery.rs` and `account_recovery/` keep the old recovery owner's account-private tables for the
-account-open conversion and the epoch-gap obligations the recovery runner serves (mdk#2660 phase 4). The app-side
-runner supplies validated facts and owns execution policy. Design:
+`account_recovery.rs` and `account_recovery/` hold the account-private delivery-loss handoff,
+epoch-gap demand coordination, and history-notice dismissal state that the Gen-3 recovery runner
+serves. The app-side runner supplies validated facts and owns execution policy. Design:
 [account recovery](../../docs/marmot-architecture/further-context/account-recovery.md); ownership history: the
 [#1946 ownership design](https://github.com/marmot-protocol/mdk/blob/9489bb091/docs/marmot-architecture/further-context/account-recovery-ownership.md).
 
-- **Loss evidence.** The overflow marker task, the notification-lag writer and a discarded spill row write loss
-  evidence only; the worker imports it into ledger debt transactionally. A NULL imported count means not yet
-  imported, including a valid zero-count loss marker. Zero-count loss is evidence.
-- **Frozen scopes (`account_recovery/plan.rs`).** The old owner's versioned scope payloads. Nothing writes a new one;
-  conversion reads their checkpoints. Inventory expiration, compaction, message release and route or group deletion
-  void the checkpoints of the scopes they overlap (the exact event for known-event scopes) in the same transaction,
-  so conversion never counts removed input as coverage. Receipt release records scoped invalidation before deleting
-  inventory; consumption falls back to conservative invalidation only if neither inventory bounds nor that durable
-  flag exist. No-op admission never scans recovery scopes, and idempotent deletes void nothing.
-- **Demand and notices (`account_recovery/demand.rs`, `notice.rs`).** Epoch-gap demand the runner arms and serves,
-  and terminal-group retirement, which deletes the group's epoch-gap, maintenance and
-  known-event rows atomically with its failure report. A parked occurrence is one "history may be incomplete"
-  notice; dismissal retires exactly that revision (`state = 2`, never coverage).
-- **Retention.** `retained_recovery_event` checks exact route, event, and frozen window membership after the caller
-  synchronizes release receipts; it does not certify successful decryption or engine readiness. Completed known-event
-  rows need owner-managed reclamation once no ticket or grant can reference them. An unbounded `since = None` includes
-  older retained input, so its retirement must invalidate proof. The owner must use finite automatic goals, preserve
-  uncovered older-history debt, and never silently clip an explicit full-history request to the retention floor.
-- **Migrations.** 0092 replaced the overflow and epoch-demand tables while keeping their Rust storage methods as
-  adapters; 0093 added the route-policy snapshot, a unique explicit-history row, and a receipt-journal invalidation
-  flag, preserving populated obligations, loss evidence, retry state, receipts, maintenance, inventory, and cursors.
-  Unexpected duplicate explicit rows make migration fail atomically; no demand is silently discarded. Later
-  migrations add stall observations, recovery comparison, the loss `created_at` bound, and history notices; 0215
-  marks whether each journaled release is stall evidence, and only those arm an epoch gap when consumed. A release
-  no inventory row placed counts as evidence, since that gap is all that re-owes it.
+- **Loss evidence (`account_recovery/loss.rs`).** The overflow marker task, the notification-lag writer and a
+  discarded spill row write loss evidence only; the worker imports it into Gen-3 ledger debt transactionally via
+  `import_recovery_loss_to_ledger`. A NULL imported count means not yet imported, including a valid zero-count loss
+  marker. Zero-count loss is evidence.
+- **Demand and notices (`account_recovery/demand.rs`, `notice.rs`).** Epoch-gap demand (`account_recovery_epoch_gaps`)
+  that the runner arms and serves, and terminal-group retirement, which deletes the group's epoch-gap and maintenance
+  rows atomically with its failure report. A parked occurrence is one "history may be incomplete" notice; dismissal
+  retires exactly that revision (`state = 2`, never coverage).
+- **Migrations.** Legacy Gen-2 recovery tables were retired and dropped in migration
+  `0233_drop_gen2_recovery_tables` (after epoch gaps moved to native Gen-3 `account_recovery_epoch_gaps` in `0232`).
+  Migration `0215` marks whether each journaled receipt release is stall evidence, and only those arm an epoch gap
+  when consumed; a release no inventory row placed counts as evidence, since that gap is all that re-owes it.
 - **Coverage ledger (`recovery_coverage.rs`, migration 0123, mdk#2660).** Per route (the inbox or a group's transport
   route) and relay, the inclusive `created_at` ranges proved complete, each with its proof (live boundary, comparison
   certificate, sweep slice, re-check), plus each route's goal floor. `record_recovery_coverage` is the one write entry
@@ -434,10 +421,10 @@ runner supplies validated facts and owns execution policy. Design:
   `CopyFloorReason`, and `Clamp` keeps it at or above the highest floor recorded for its route (`copy_floor_tx`: one
   probe of `account_recovery_copy_routes_by_route` and a copy lookup in the same transaction; a route no rejoin
   settled reads no row and is not clamped). So `widen_recovery_coverage_goals`, `uncover_recovery_coverage` and
-  `begin_recovery_epoch_gap_retry` stop at the floor, whoever begins the visit, and the retention prune parks nothing
+  `begin_recovery_epoch_gap_retry_scoped` stop at the floor, whoever begins the visit, and the retention prune parks nothing
   below it, with relays or without (a route keeps one remainder, which would otherwise join a second owed below the
   floor to debt above it). Only `Loss` (loss
-  import and the upgrade conversion) and `Repair` (explicit repair) reach below it, and so does one second the device
+  import) and `Repair` (explicit repair) reach below it, and so does one second the device
   held: a released receipt, or a staged row given back, un-covers its own second, so the re-check fetches it again.
   That second alone is owed: when it lies below the route's goal, the seconds its goal widening opens below the floor
   lay outside the goal, owed nothing, and retire as `BeforeThisCopy` in the same transaction
@@ -446,33 +433,16 @@ runner supplies validated facts and owns execution policy. Design:
   Retired spans stay in the re-check, loss inside them reopens them and explicit repair re-arms them; a relay that
   leaves the route keeps every span retired below the floor, with its reason, through
   `retire_gone_recovery_units`, so its return owes only from the floor.
-- **Upgrade conversion (`account_recovery/convert.rs`, migration 0136, mdk#2660 phase 4).**
-  `convert_recovery_obligations` turns the old owner's queue-loss, notification-loss, explicit, incremental and
-  native-replay obligations into ledger debt and runner retry state, once, before the runner first starts.
-  Epoch-gap, known-event and maintenance obligations stay, except a satisfied epoch gap: the old owner satisfied one
-  once its relays answered, never once the engine left the stalled epoch, so the last step reopens it as pending and
-  ready at its next revision, with its scopes (mdk#3059). The caller passes what storage does not have: every
-  current route (the inbox included, so routing is hydrated) with its required relays and standing floor, the
-  ledger's spelling of a relay a stored scope names, the retention floor and the time. Each step is one transaction
-  that also advances the marker (`recovery_conversion_pending`), so a crash leaves every row intact or converted and
-  gone, the next call resumes, and a finished conversion does nothing. In order: phase 2's live-boundary ranges and
-  shadow remainders are dropped (comparison, sweep and re-check ranges stay), goals settle at the window floor and
-  every current route's standing goal starts; dismissed rows retire their uncertified scopes' windows on the relays
-  they recorded, below where live loss reaches that route; live loss un-covers what it reached once, as an import
-  charges it (a generation that named its routes reaches only those, from their bounds; any other reaches every route
-  from its floor), parks what lies below the window, and counts as imported; parked rows break their routes' required relays that still owe history,
-  under one revision per route, keeping the earliest park time, each with a probe due at once; a pending explicit repair re-arms every
-  unit; satisfied rows go and satisfied epoch gaps reopen. Converted rows are deleted with their scopes, with no third
-  state, and nothing becomes coverage. `recovery_conversion_report` keeps the counts by cause and disposition, and the
-  reopened epoch gaps (`epoch_gaps_reopened`, migration 0152), until `acknowledge_recovery_conversion_report`, and `recovery_conversion_notices_changed` asks for one announcement of
-  the changed "history may be incomplete" notices. Converted loss evidence stays, imported and with no obligation;
-  `converted_recovery_loss` lists it by account and cause until the worker has finished the relay plane's overflow
-  recovery and calls `reclaim_converted_recovery_loss`, which deletes each generation still at its converted count
-  (newer or grown loss stays for the import). After conversion, `import_recovery_loss_to_ledger` imports only
-  new or grown evidence into ledger debt, without creating old-owner obligations. It uses the same route and
-  retention inputs, un-covers the generations' reach and keeps below-window debt parked, atomically with the
-  imported counts and the converted-loss set. Duplicate observations leave subsequent fetch
-  proof intact. The existing `converted_recovery_loss` and reclaim handoff also own these later generations.
+- **Loss import handoff (`account_recovery/loss.rs`, migration 0233).**
+  The legacy Gen-2 obligation/scope/conversion tables (`account_recovery_scopes`, `account_recovery_obligations`,
+  `account_recovery_state`, `account_recovery_comparison`, `account_recovery_conversion`,
+  `account_recovery_conversion_counts`) were dropped in migration `0233_drop_gen2_recovery_tables`.
+  `import_recovery_loss_to_ledger` imports new or grown delivery-loss evidence (`account_delivery_loss_evidence`)
+  directly into Gen-3 ledger debt: it un-covers each generation's reach, parks below-retention debt, records the
+  imported counts, and writes the handoff watermark into `account_recovery_conversion_loss` atomically. Duplicate
+  observations leave subsequent fetch proof intact. `converted_recovery_loss` lists imported watermarks by account and
+  cause until the worker finishes the relay plane's overflow recovery and calls `reclaim_converted_recovery_loss`, which
+  deletes each generation still at its imported count (newer or grown loss stays for the next import).
 
 ## Tests and benchmarks
 

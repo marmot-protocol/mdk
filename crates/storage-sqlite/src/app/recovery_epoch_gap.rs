@@ -472,7 +472,9 @@ impl SqliteAppStorage {
     }
 
     /// Begin one due visit and un-cover its bounded route windows atomically
-    /// across all relays on each supplied route.
+    /// across all relays on each supplied route. Test convenience wrapper over
+    /// [`Self::begin_recovery_epoch_gap_retry_scoped`].
+    #[cfg(test)]
     pub fn begin_recovery_epoch_gap_retry(
         &self,
         ticket: RecoveryDemandTicket,

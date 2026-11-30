@@ -5,12 +5,6 @@ use super::*;
 use crate::SqliteAccountStorage;
 use crate::SqliteAppStorage;
 
-/// `incomplete_reason` recorded with `state = 2` when the user retires a parked
-/// obligation: the history may be incomplete. Retirement is its own outcome and
-/// is never coverage. The value is meaningful only while `state = 2`; any new
-/// demand that reopens the row clears it.
-pub(crate) const RETIRED_HISTORY_MAY_BE_INCOMPLETE: i64 = 0;
-
 /// One parked occurrence: automatic recovery stopped without proving this
 /// history complete and waits for new evidence, an explicit deep repair, or a
 /// retirement. `ticket.revision` identifies the occurrence; new evidence rearms
@@ -26,83 +20,21 @@ pub struct ParkedRecoveryObligation {
     pub parked_at_ms: Option<u64>,
 }
 
-type ParkedRow = (Vec<u8>, i64, i64, Option<Vec<u8>>, Option<i64>);
-
-fn parked(rows: Vec<ParkedRow>) -> StorageResult<Vec<ParkedRecoveryObligation>> {
-    rows.into_iter()
-        .map(|(id, revision, cause, group_id, parked_at)| {
-            Ok(ParkedRecoveryObligation {
-                ticket: RecoveryDemandTicket {
-                    id: id.try_into().map_err(|_| demand::invalid_demand())?,
-                    revision: i64_to_u64(revision)?,
-                },
-                cause: demand::recovery_cause(cause)?,
-                group_id,
-                parked_at_ms: parked_at.map(i64_to_u64).transpose()?,
-            })
-        })
-        .collect()
-}
-
 impl SqliteAppStorage {
-    /// Every pending obligation parked for explicit deep repair, oldest first.
-    /// The set is input-relative to unresolved demand keys, never a history log.
+    /// Every pending parked epoch-gap occurrence awaiting explicit deep repair,
+    /// oldest first.
     pub fn parked_recovery_obligations(&self) -> StorageResult<Vec<ParkedRecoveryObligation>> {
         let conn = self.lock()?;
-        let mut notices = crate::app::recovery_epoch_gap::parked_epoch_gap_notices_tx(&conn, None)?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT id,revision,cause,group_id,parked_at_ms FROM account_recovery_obligations
-                 WHERE state=0 AND eligibility=4 AND cause!=1 ORDER BY parked_at_ms,id",
-            )
-            .storage()?
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        notices.extend(parked(rows)?);
-        notices.sort_by_key(|notice| (notice.parked_at_ms, notice.ticket.id));
-        Ok(notices)
+        crate::app::recovery_epoch_gap::parked_epoch_gap_notices_tx(&conn, None)
     }
 
-    /// Parked occurrences scoped to one group, oldest first. Account-wide
-    /// demand (loss, incremental or explicit history) is not included.
+    /// Parked occurrences scoped to one group, oldest first.
     pub fn parked_group_recovery_obligations(
         &self,
         group_id: &[u8],
     ) -> StorageResult<Vec<ParkedRecoveryObligation>> {
         let conn = self.lock()?;
-        let mut notices =
-            crate::app::recovery_epoch_gap::parked_epoch_gap_notices_tx(&conn, Some(group_id))?;
-        let rows = conn
-            .prepare_cached(
-                "SELECT id,revision,cause,group_id,parked_at_ms FROM account_recovery_obligations
-                 WHERE state=0 AND eligibility=4 AND cause!=1 AND group_id=?1 ORDER BY parked_at_ms,id",
-            )
-            .storage()?
-            .query_map([group_id], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        notices.extend(parked(rows)?);
-        notices.sort_by_key(|notice| (notice.parked_at_ms, notice.ticket.id));
-        Ok(notices)
+        crate::app::recovery_epoch_gap::parked_epoch_gap_notices_tx(&conn, Some(group_id))
     }
 
     /// Retire exactly one parked occurrence because the user accepted that its
@@ -111,8 +43,7 @@ impl SqliteAppStorage {
     /// retirement and a new revision. It never marks coverage.
     ///
     /// Returns false for an unknown, stale or no-longer-parked notice. A later
-    /// new demand for the same key (a higher epoch, a new join or request)
-    /// reopens the row as fresh pending debt.
+    /// new demand for a higher epoch reopens the row as fresh pending debt.
     pub fn retire_parked_recovery_obligation(
         &self,
         id: [u8; 16],
@@ -123,19 +54,7 @@ impl SqliteAppStorage {
         let now = sqlite_integer(now_ms)?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            if crate::app::recovery_epoch_gap::retire_parked_epoch_gap_tx(&conn, id, revision, now)?
-            {
-                return Ok(true);
-            }
-            let retired = conn
-                .execute_cached(
-                    "UPDATE account_recovery_obligations SET state=2,incomplete_reason=?3,urgency=0,
-                         revision=revision+1,updated_at_ms=MAX(updated_at_ms,?4)
-                     WHERE id=?1 AND revision=?2 AND state=0 AND eligibility=4 AND cause IN (2,4)",
-                    params![id.as_slice(), revision, RETIRED_HISTORY_MAY_BE_INCOMPLETE, now],
-                )
-                .storage()?;
-            Ok(retired == 1)
+            crate::app::recovery_epoch_gap::retire_parked_epoch_gap_tx(&conn, id, revision, now)
         })
     }
 }
@@ -221,18 +140,6 @@ mod tests {
             .unwrap()
     }
 
-    fn legacy_row(store: &SqliteAccountStorage, id: [u8; 16]) -> (i64, Option<i64>, i64) {
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT state,incomplete_reason,revision FROM account_recovery_obligations WHERE id=?1",
-                [id.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap()
-    }
-
     #[test]
     fn parking_lists_one_occurrence_with_cause_and_time() {
         let store = fixture();
@@ -281,28 +188,6 @@ mod tests {
                 .unwrap(),
             "a second dismissal of the same occurrence is stale"
         );
-    }
-
-    /// A parked row of a cause the account-open conversion turns into ledger
-    /// debt is refused: retiring it here would leave its loss evidence behind.
-    #[test]
-    fn a_cause_awaiting_conversion_is_never_retired_here() {
-        let store = fixture();
-        let app = store.app_storage();
-        app.execute_batch_for_test(&format!(
-            "INSERT INTO account_recovery_obligations (id, demand_key, cause, account_label, marker_token, pending_since, dropped_count, created_at_ms, updated_at_ms, eligibility, parked_at_ms)
-             VALUES (x'{id}', 'overflow:alice', 0, 'alice', 7, 1, 3, 1, 1, 4, 1);",
-            id = "42".repeat(16),
-        ))
-        .unwrap();
-        let notice = app.parked_recovery_obligations().unwrap().remove(0);
-        assert_eq!(notice.cause, RecoveryCause::QueueLoss);
-        let before = legacy_row(&store, notice.ticket.id);
-        assert!(
-            !app.retire_parked_recovery_obligation(notice.ticket.id, notice.ticket.revision, 2_000)
-                .unwrap()
-        );
-        assert_eq!(legacy_row(&store, notice.ticket.id), before);
     }
 
     #[test]

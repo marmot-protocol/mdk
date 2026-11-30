@@ -262,69 +262,6 @@ async fn the_answers_mark_a_survey_that_lands_after_them() {
     );
 }
 
-/// A conversion that changed the notices is announced once, then
-/// acknowledged: the account's parked loss, a notice, becomes its routes'
-/// parks, which raise none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_conversion_that_changed_the_notices_is_announced_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut client, app, _, route) = fixture(&dir).await;
-    client.take_history_notice_changes();
-    park(&app, &route);
-    // The old owner's parked account-wide queue loss, imported evidence and
-    // all, as a build from before the conversion leaves it.
-    let now = crate::unix_now_seconds();
-    app.execute_batch_for_test(&format!(
-        "INSERT INTO account_delivery_loss_evidence (account_label, cause, marker_token,
-             pending_since, dropped_count, imported_count, bound_state, route_state)
-         VALUES ('alice', 0, 42, {now}, 1, 1, 2, 0);
-         INSERT INTO account_recovery_obligations (id, demand_key, cause, account_label,
-             marker_token, pending_since, dropped_count, created_at_ms, updated_at_ms,
-             eligibility, parked_at_ms)
-         VALUES (x'{id}', 'overflow:alice', 0, 'alice', 42, {now}, 1, {ms}, {ms}, 4, {ms});",
-        id = "42".repeat(16),
-        ms = now * 1000,
-    ))
-    .unwrap();
-    assert_eq!(
-        client.take_history_notice_changes(),
-        Some(Vec::new()),
-        "the old owner's account-wide loss names no group"
-    );
-
-    // The old owner's parked loss above is what a build from before the
-    // conversion leaves: rewind the conversion marker, as that build never
-    // ran it. The fixture's own open converted, before any of it existed.
-    let owner = client.app.clone();
-    owner
-        .relay_plane
-        .deactivate_account_context(client.adapter.account_id())
-        .await
-        .unwrap();
-    crate::client::history_recovery::recovery_coverage::scenario_tests::fault_connection(&client)
-        .execute(
-            "UPDATE account_recovery_conversion SET step = 0 WHERE singleton = 1",
-            [],
-        )
-        .unwrap();
-    drop(client);
-    assert!(app.recovery_conversion_pending().unwrap());
-    let mut client = client_on_app_relay_plane(&owner, "alice").await;
-    assert!(!app.recovery_conversion_pending().unwrap());
-    assert!(app.recovery_conversion_notices_changed().unwrap());
-    assert!(client.history_notices().unwrap().is_empty());
-    assert!(
-        app.parked_recovery_routes()
-            .unwrap()
-            .iter()
-            .any(|parked| parked.route == route)
-    );
-
-    assert_eq!(client.take_history_notice_changes(), Some(Vec::new()));
-    assert!(!app.recovery_conversion_notices_changed().unwrap());
-    assert_eq!(client.take_history_notice_changes(), None);
-}
-
 /// Raise `group`'s rejoin notice the way a debt turn settles a replaced
 /// copy, over its current `route`.
 pub(super) fn rejoin(
@@ -424,18 +361,8 @@ async fn each_groups_notices_move_with_what_they_read() {
     for demand in app.pending_recovery_demands().unwrap() {
         super::park_recovery_for_test(&storage, demand.ticket.id);
     }
-    let now = crate::unix_now_seconds();
-    app.execute_batch_for_test(&format!(
-        "INSERT INTO account_recovery_obligations (id, demand_key, cause, account_label,
-             marker_token, pending_since, dropped_count, created_at_ms, updated_at_ms,
-             eligibility, parked_at_ms)
-         VALUES (x'{id}', 'overflow:alice', 0, 'alice', 42, {now}, 1, {ms}, {ms}, 4, {ms});",
-        id = "42".repeat(16),
-        ms = now * 1000,
-    ))
-    .unwrap();
     assert_eq!(ids(&client, &group).len(), 1);
-    assert_eq!(read(&client).notices(&LiveFacts(&client)).len(), 3);
+    assert_eq!(read(&client).notices(&LiveFacts(&client)).len(), 2);
 
     rejoin(&app, &group, &route);
     rejoin(&app, &other, &other_route);
@@ -469,7 +396,7 @@ async fn each_groups_notices_move_with_what_they_read() {
             group_id_hex: hex::encode(group.as_slice()),
             trust: storage_sqlite::DeviceGroupTrust::Untrusted,
             key_package_ref_hex: None,
-            recorded_at: now,
+            recorded_at: crate::unix_now_seconds(),
         })
         .unwrap()
     );

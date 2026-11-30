@@ -58,6 +58,42 @@ impl OpenAttempts {
         self.lock().is_empty()
     }
 
+    pub(super) fn contains(&self, key: &UnitKey) -> bool {
+        self.lock().contains_key(key)
+    }
+
+    /// Settle one open attempt as `Unanswered` after a post-begin failure
+    /// prevented the quantum from running. Removes `key` only once storage
+    /// commits the refund so a failed refund stays tracked for stop cleanup.
+    pub(super) fn refund_one(
+        &self,
+        key: &UnitKey,
+        app: &SqliteAppStorage,
+        policy: &RecoveryUnitPolicy,
+        now: u64,
+    ) {
+        let Some(kind) = self.lock().get(key).copied() else {
+            return;
+        };
+        let outcome = RecoveryUnitOutcome::Unanswered;
+        let refunded = match kind {
+            AttemptKind::Debt => app
+                .settle_recovery_unit(&key.route, &key.relay, outcome, policy, now)
+                .map(drop),
+            AttemptKind::Recheck => {
+                app.settle_recovery_recheck(&key.route, &key.relay, outcome, policy, now)
+            }
+        };
+        match refunded {
+            Ok(()) => {
+                self.lock().remove(key);
+            }
+            Err(error) => {
+                log_failure("refund_open_attempt", error);
+            }
+        }
+    }
+
     /// Settle every attempt still open as `Unanswered`: refund its charge and
     /// give its relay no verdict. A storage write, no waiting. Call it only
     /// once the runner can send no more turns.
@@ -88,6 +124,61 @@ impl OpenAttempts {
             refunded = open.len() - failed,
             failed,
             "recovery runner stopped with attempts open; refunded them"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use storage_sqlite::{SqliteAccountStorage, TransportReconciliationRoute};
+
+    #[test]
+    fn refund_one_clears_open_attempt_and_restores_budget_or_keeps_key_on_error() {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let app = storage.app_storage();
+        let policy = super::super::RecoveryRunnerPolicy::default().unit;
+        let now = 1_750_000_000;
+        let route = TransportReconciliationRoute::Inbox;
+        let relay = "wss://relay.example".to_owned();
+
+        let open = OpenAttempts::default();
+        let debt_key = UnitKey {
+            route: route.clone(),
+            relay: relay.clone(),
+        };
+
+        // Debt attempt: refund_one settles as Unanswered, restores rolling-hour budget, and removes key.
+        app.begin_recovery_unit_attempt(&route, &relay, None, now)
+            .unwrap();
+        open.begun(&debt_key, AttemptKind::Debt);
+        assert_eq!(app.recovery_account_usage(now).unwrap().attempts, 1);
+        assert!(open.contains(&debt_key));
+
+        open.refund_one(&debt_key, &app, &policy, now);
+        assert_eq!(app.recovery_account_usage(now).unwrap().attempts, 0);
+        assert!(!open.contains(&debt_key));
+
+        // Recheck attempt: refund_one also settles as Unanswered and removes key.
+        app.begin_recovery_unit_attempt(&route, &relay, None, now)
+            .unwrap();
+        open.begun(&debt_key, AttemptKind::Recheck);
+        assert_eq!(app.recovery_account_usage(now).unwrap().attempts, 1);
+
+        open.refund_one(&debt_key, &app, &policy, now);
+        assert_eq!(app.recovery_account_usage(now).unwrap().attempts, 0);
+        assert!(!open.contains(&debt_key));
+
+        // Failed refund (invalid empty relay rejected by storage) leaves key tracked for stop cleanup.
+        let invalid_key = UnitKey {
+            route,
+            relay: String::new(),
+        };
+        open.begun(&invalid_key, AttemptKind::Debt);
+        open.refund_one(&invalid_key, &app, &policy, now);
+        assert!(
+            open.contains(&invalid_key),
+            "failed refund must leave key tracked in OpenAttempts for stop-time cleanup"
         );
     }
 }
