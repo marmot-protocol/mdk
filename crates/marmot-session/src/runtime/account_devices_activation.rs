@@ -15,8 +15,10 @@
 //!
 //! The due time lives in memory only: a restart notices the group again and
 //! draws a new delay. A send that fails, or an activation that loses branch
-//! selection, leaves no due time behind, so the next pass that finds the
-//! selected branch still eligible draws a new delay too. Eligibility is read
+//! selection or is given up, leaves no due time behind, and no due time is
+//! drawn while the group cannot take a commit from this device, so the first
+//! recheck that finds the selected branch eligible and the group free draws a
+//! new delay too. Eligibility is read
 //! on the component recheck's interval, except for a group that already has a
 //! due time, which is read on every pass until it is activated or refused.
 
@@ -24,8 +26,8 @@ use cgka_traits::engine::SendIntent;
 use cgka_traits::{EngineError, GroupId, Timestamp, TransportAdapter};
 
 use super::{
-    AccountDeviceEffects, AccountDeviceRuntime, MaintenanceTiming, TRACE_TARGET, boxed,
-    skips_group_this_tick,
+    AccountDeviceEffects, AccountDeviceRuntime, MaintenanceDue, MaintenanceTiming, TRACE_TARGET,
+    boxed, skips_group_this_tick,
 };
 use crate::error::AccountResult;
 use crate::key_package::KeyPackagePublisher;
@@ -58,8 +60,8 @@ where
 
     /// Note `group_id`'s eligibility, read on the component recheck
     /// (`recheck`) or because it already has a due time: draw a due time for a
-    /// group newly found eligible, and drop the due time of one that no
-    /// longer is. A group whose state cannot be read keeps its due time and is
+    /// group newly found eligible that can take a commit from this device now,
+    /// and drop the due time of one that no longer is eligible. A group whose state cannot be read keeps its due time and is
     /// read again on the next pass.
     pub(super) fn schedule_account_devices_activation(
         &mut self,
@@ -70,6 +72,16 @@ where
         if !self.account_devices_auto_activation
             || (!recheck && !self.account_devices_activation_due.contains_key(group_id))
         {
+            return Ok(());
+        }
+        // A removed, disbanded or unrecoverable copy never takes a commit, and
+        // the engine's eligibility read does not say so: a due time kept for
+        // it would wake maintenance for good.
+        let Some(group) = skips_group_this_tick(self.session.group_record(group_id))? else {
+            return Ok(());
+        };
+        if group.is_terminal() || group.unrecoverable {
+            self.account_devices_activation_due.remove(group_id);
             return Ok(());
         }
         let Some(refusal) = skips_group_this_tick(
@@ -84,7 +96,12 @@ where
             self.account_devices_activation_due.remove(group_id);
             return Ok(());
         }
-        if !self.account_devices_activation_due.contains_key(group_id) {
+        // A group that cannot take a commit from this device now, its own
+        // activation still pending included, is noticed on a later recheck,
+        // so an activation given up after a long wait gets a full new delay.
+        if !self.account_devices_activation_due.contains_key(group_id)
+            && self.device_group_takes_commit(group_id, &[])?
+        {
             let delay_ms = self
                 .entropy
                 .sample_inclusive(0, self.maintenance_timing.activation_delay_max_ms());
@@ -151,12 +168,23 @@ where
         Ok(())
     }
 
-    /// The earliest due activation, for [`Self::maintenance_due`].
-    pub(super) fn account_devices_activation_next_due(&self) -> Option<Timestamp> {
+    /// Each due activation, for [`Self::maintenance_due`]: a held group's
+    /// waits for its hold to end, as its self-update does.
+    pub(super) fn account_devices_activations_due(
+        &self,
+        held: &[(GroupId, Timestamp)],
+        due: &mut MaintenanceDue,
+    ) {
         if !self.account_devices_auto_activation {
-            return None;
+            return;
         }
-        self.account_devices_activation_due.values().min().copied()
+        for (group_id, at) in &self.account_devices_activation_due {
+            let hold = held
+                .iter()
+                .find(|(held, _)| held == group_id)
+                .map(|(_, until)| *until);
+            due.at(hold.map_or(*at, |until| until.max(*at)));
+        }
     }
 }
 
