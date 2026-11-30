@@ -23,7 +23,8 @@ poll type, call `withdrawPollVote` with the poll event id. The account can vote 
 
 Both commands require a valid local poll row in the same group. MDK checks openness at admission and again against the
 response event's `created_at` timestamp. If the deadline passes while the command is queued, MDK rejects the response
-without projecting or publishing it.
+without projecting or publishing it. MDK also rejects a withdrawal if this device knows of a current vote whose
+timestamp is ahead of the withdrawal's timestamp.
 
 `TimelineMessageRecordFfi.poll` is present on valid kind-1068 rows. It contains the ordered options and counts, total
 participating authenticated identities, the account's effective sent selection, creator, deadline, and current open
@@ -38,8 +39,10 @@ change another participant's vote. Deletion and retention can therefore also cha
 
 MDK gives withdrawals and same-second replacements a second tag, `["marmot-poll-revision", "<revision>"]`, with a
 positive signed-64-bit decimal integer without leading zeros. Responses without this tag have revision zero and must
-include a selection. Older MDK clients ignore withdrawals and break same-second ties by event id, so mixed versions
-can display different results.
+include a selection. Devices allocate revisions from the responses they have seen. If two devices for the same account
+use the same timestamp and revision, the event id breaks the tie. This does not guarantee that the last tap wins.
+Older MDK clients ignore withdrawals and break same-second ties by event id alone, so mixed versions can display
+different results.
 
 If `kind == 1068` while `poll == nil`, the event used unsupported or invalid poll semantics. Render a localized
 unsupported-poll state rather than presenting the raw question as a usable poll. Chat-list previews carry `kind` but

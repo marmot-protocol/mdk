@@ -1865,7 +1865,7 @@ impl SqliteAppStorage {
         let Some(message) = visible_timeline_record(&conn, group_id_hex, poll_event_id)? else {
             return Ok(PollVotePage::default());
         };
-        let mut votes = effective_poll_votes(&conn, std::slice::from_ref(&message))?
+        let mut votes = effective_poll_votes(&conn, std::slice::from_ref(&message), None)?
             .into_iter()
             .next()
             .map(|(_, _, votes)| votes)
@@ -1879,6 +1879,25 @@ impl SqliteAppStorage {
             votes,
             has_more_after,
         })
+    }
+
+    /// Timestamp of this voter's current selection, excluding withdrawals.
+    pub fn poll_vote_time(
+        &self,
+        group_id_hex: &str,
+        poll_event_id: &str,
+        voter: &str,
+    ) -> StorageResult<Option<u64>> {
+        let conn = self.lock()?;
+        let Some(message) = visible_timeline_record(&conn, group_id_hex, poll_event_id)? else {
+            return Ok(None);
+        };
+        Ok(
+            effective_poll_votes(&conn, std::slice::from_ref(&message), Some(voter))?
+                .into_iter()
+                .next()
+                .and_then(|(_, _, votes)| votes.first().map(|vote| vote.voted_at)),
+        )
     }
 
     /// Highest retained revision from this voter in the given second. Include
@@ -5212,6 +5231,7 @@ const POLL_REVISION_SQL: &str = "CASE WHEN json_valid(app_events.tags_json) THEN
 fn effective_poll_votes(
     conn: &Connection,
     messages: &[TimelineMessageRecord],
+    voter: Option<&str>,
 ) -> StorageResult<Vec<(usize, PollDefinition, Vec<PollVote>)>> {
     let mut definitions = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
@@ -5250,6 +5270,11 @@ fn effective_poll_votes(
     // Literal kinds keep one cached plan; see `app_events_targeting_message_tx`.
     let response_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_POLL_RESPONSE)?;
     let delete_kind = u64_to_i64(MARMOT_APP_EVENT_KIND_DELETE)?;
+    let voter_filter = if voter.is_some() {
+        "AND app_events.sender = ?"
+    } else {
+        ""
+    };
     for (group, poll_ids) in by_group {
         for chunk in poll_ids.chunks(SQLITE_BIND_PARAMETER_CHUNK) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
@@ -5271,6 +5296,7 @@ fn effective_poll_votes(
                     WHERE edges.group_id_hex = ?
                       AND edges.kind = {response_kind}
                       AND app_events.invalidated = 0
+                      {voter_filter}
                       AND NOT EXISTS (
                           SELECT 1
                           FROM message_modifier_edges AS delete_edges
@@ -5291,9 +5317,14 @@ fn effective_poll_votes(
                  WHERE voter_rank <= ?
                  ORDER BY voter_rank"
             );
-            let mut values = Vec::<rusqlite::types::Value>::with_capacity(chunk.len() + 3);
+            let mut values = Vec::<rusqlite::types::Value>::with_capacity(
+                chunk.len() + 3 + usize::from(voter.is_some()),
+            );
             values.push(rusqlite::types::Value::Text(POLL_REVISION_TAG.to_owned()));
             values.push(rusqlite::types::Value::Text(group.clone()));
+            if let Some(voter) = voter {
+                values.push(rusqlite::types::Value::Text(voter.to_owned()));
+            }
             values.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
             values.push(rusqlite::types::Value::Integer(
                 MAX_POLL_RESPONSES_PER_AUTHOR as i64,
@@ -5365,7 +5396,7 @@ fn effective_poll_votes(
 }
 
 fn hydrate_polls(conn: &Connection, messages: &mut [TimelineMessageRecord]) -> StorageResult<()> {
-    let polls = effective_poll_votes(conn, messages)?;
+    let polls = effective_poll_votes(conn, messages, None)?;
     if polls.is_empty() {
         return Ok(());
     }

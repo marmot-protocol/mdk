@@ -5374,6 +5374,15 @@ impl AppClient {
                         created_at,
                     )?;
                     let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    if option_ids.is_empty()
+                        && storage
+                            .poll_vote_time(&group_id_hex, poll_event_id, &sender)?
+                            .is_some_and(|voted_at| voted_at > created_at)
+                    {
+                        return Err(AppError::InvalidAppMessagePayload(
+                            "poll withdrawal timestamp precedes the current vote".into(),
+                        ));
+                    }
                     *revision = match storage.poll_response_revision_at(
                         &group_id_hex,
                         poll_event_id,

@@ -4063,6 +4063,13 @@ async fn tagged_poll_sticker_peer() {
         .cast_poll_vote(a, &group, poll_id.clone(), vec!["0".into()])
         .await
         .unwrap();
+    wait_for_timeline_update(&mut bob_timeline, |update| {
+        matches!(update, marmot_app::RuntimeTimelineMessageUpdate::Projection(projection)
+            if projection.update.timeline_messages.iter().any(|row|
+                row.message_id_hex == *poll_id && row.poll.as_ref().is_some_and(|poll|
+                    poll.participants == 1 && poll.options[0].votes == 1)))
+    })
+    .await;
     for (selection, participants, counts) in [
         (&["0", "1"][..], 2, [2, 1]),
         (&["1"][..], 2, [1, 1]),
