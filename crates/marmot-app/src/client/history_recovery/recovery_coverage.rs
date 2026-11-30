@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cgka_traits::storage::{GroupStorage, StorageError, StorageProvider, StorageResult};
 use storage_sqlite::{
-    RecoveryCause, RecoveryCopy, RecoveryCoverageMark, RecoveryCoverageProof,
-    RecoveryCoverageSlice, RecoveryRejoin, SqliteAppStorage,
+    RecoveryCopy, RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageSlice,
+    RecoveryEpochGapScope, RecoveryRejoin, SqliteAppStorage,
     TRANSPORT_RECONCILIATION_RETENTION_SECS, TransportReconciliationRoute,
 };
 use transport_nostr::MarmotRelayPlaneAccountAdapter;
@@ -28,6 +28,54 @@ use crate::client::AppClient;
 use crate::notifications::unix_now_seconds;
 
 const TARGET: &str = "marmot_app::recovery_coverage";
+
+/// How far back before an epoch gap opened the first return visit re-opens
+/// proved coverage (24 hours, matching the self-update hold and stall
+/// continuation window). Subsequent visits widen progressively (72h on visit 2,
+/// 7d on visit 3, full route goal window on visit 4+) so recent missing commits
+/// recover without wiping 30 days of proved history while older commits in
+/// quiet groups are still reached before the gap can exhaust and park.
+pub(crate) const EPOCH_GAP_UNCOVER_LOOKBACK_SECS: u64 = 24 * 60 * 60;
+
+/// Progressive lookback floor for 1-indexed `visit_number` of an epoch-gap
+/// return visit on `route`.
+///
+/// - Visit 1: `anchor - 24h` (avoids wiping 30 days of proved history on active chats)
+/// - Visit 2: `anchor - 72h`
+/// - Visit 3: `anchor - 7d`
+/// - Visit 4+: full route goal window (clamped by `retention_floor`), ensuring
+///   no epoch gap can exhaust its visit budget and park without checking every
+///   retained second back to the route's coverage goal.
+///
+/// `anchor` is `(opened_at_ms / 1_000).min(now_seconds)` (guarding against
+/// forward clock skew and synthetic test clocks). The returned floor never
+/// reaches below `retention_floor` or the route's durable coverage goal.
+pub(crate) fn epoch_gap_visit_floor(
+    app: &SqliteAppStorage,
+    route: &TransportReconciliationRoute,
+    opened_at_ms: u64,
+    visit_number: u64,
+    now_seconds: u64,
+    retention_floor: u64,
+) -> StorageResult<u64> {
+    let goal = app
+        .recovery_coverage_goal(route)?
+        .unwrap_or(retention_floor)
+        .max(retention_floor);
+    let lookback_days = match visit_number {
+        0 | 1 => Some(1_u64),
+        2 => Some(3_u64),
+        3 => Some(7_u64),
+        _ => None,
+    };
+    let Some(days) = lookback_days else {
+        return Ok(goal);
+    };
+    let anchor = (opened_at_ms / 1_000).min(now_seconds);
+    let window_floor =
+        retention_floor.max(anchor.saturating_sub(EPOCH_GAP_UNCOVER_LOOKBACK_SECS * days));
+    Ok(goal.max(window_floor))
+}
 
 /// One live REQ's generation on one relay: the request, the relay as the
 /// ledger spells it, and the adapter's generation. Account-private.
@@ -335,9 +383,9 @@ fn fence_plan(ticket: ReplayFenceTicket, fences: &[LiveFence]) -> ReplayFencePla
 /// Runner-owned debt and live-fence handoffs.
 #[cfg_attr(not(test), allow(dead_code))]
 impl AppClient {
-    /// A newly armed gap contradicts earlier coverage of this group's retained
-    /// history. Commit its legacy diagnostic obligation and runnable ledger
-    /// debt together, once per obligation revision, before waking the owner.
+    /// A newly armed gap contradicts recent coverage of this group's history.
+    /// Commit its Gen-3 epoch-gap row and bounded required-relay ledger debt
+    /// together, once per revision, before waking the recovery runner.
     pub(crate) fn arm_epoch_gap_recovery(
         &self,
         intents: &[storage_sqlite::StoredEpochBackfillIntent],
@@ -353,36 +401,49 @@ impl AppClient {
         let floor = retention_floor(now);
         let changed = storage.with_transaction(|storage| -> Result<bool, AppError> {
             let app = storage.app_storage();
-            let before = app.pending_recovery_demands()?;
+            let before = app.recovery_epoch_gaps()?;
             app.arm_epoch_backfill_intents(intents)?;
             let mut changed = false;
-            for demand in app.pending_recovery_demands()?.iter().filter(|demand| {
-                demand.cause == RecoveryCause::EpochGap
-                    && !before.iter().any(|prior| prior.ticket == demand.ticket)
-            }) {
+            for gap in app
+                .recovery_epoch_gaps()?
+                .into_iter()
+                .filter(|gap| !before.iter().any(|prior| prior.ticket == gap.ticket))
+            {
                 let routes = current
                     .iter()
-                    .filter(|route| route.group_id == demand.group_id)
+                    .filter(|route| route.group_id.as_deref() == Some(gap.group_id.as_slice()))
                     .collect::<Vec<_>>();
                 if routes.is_empty() {
                     return Err(
                         StorageError::Backend("epoch gap routes are not installed".into()).into(),
                     );
                 }
-                let floors = routes
+                let servable = routes
                     .into_iter()
+                    .filter(|route| !route.required.is_empty())
+                    .collect::<Vec<_>>();
+                if servable.is_empty() {
+                    continue;
+                }
+                let scopes = servable
+                    .iter()
                     .map(|route| {
-                        // The Welcome time is only a goal hint, never evidence for
-                        // invalidation. Preserve the actual durable goal, bounded
-                        // by retention; a route with no goal owes the whole window.
-                        let since = app
-                            .recovery_coverage_goal(&route.route)?
-                            .unwrap_or(floor)
-                            .max(floor);
-                        Ok((route.route.clone(), since))
+                        let since = epoch_gap_visit_floor(
+                            &app,
+                            &route.route,
+                            gap.opened_at_ms,
+                            gap.visits.saturating_add(1),
+                            now,
+                            floor,
+                        )?;
+                        Ok(RecoveryEpochGapScope {
+                            route: &route.route,
+                            since_seconds: since,
+                            relays: &route.required,
+                        })
                     })
                     .collect::<Result<Vec<_>, AppError>>()?;
-                app.begin_recovery_epoch_gap_retry(demand.ticket, &floors, now)?;
+                app.begin_recovery_epoch_gap_retry_scoped(gap.ticket, &scopes, now)?;
                 changed = true;
             }
             Ok(changed)

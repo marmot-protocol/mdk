@@ -298,15 +298,56 @@ async fn recovery_announced_key() {
         ))
         .await
         .unwrap();
-    peers.recipient.prepare_group_recovery().unwrap();
-    peers
-        .recipient
-        .advance_group_recovery(
-            std::slice::from_ref(&device_group),
-            &mut AccountDeviceEffects::default(),
-        )
-        .await
+    let store = SqliteAccountStorage::open_encrypted(
+        peers._dir.path().join("bob.sqlite"),
+        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+    )
+    .unwrap();
+    let initial_challenge = store
+        .list_group_recoveries()
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            record.group_id == peers.group
+                && record.role == storage_sqlite::GroupRecoveryRole::Recipient
+        })
         .unwrap();
+    assert_eq!(
+        initial_challenge.phase,
+        storage_sqlite::GroupRecoveryPhase::Challenge
+    );
+    drop(store);
+
+    // Repeating recovery turns while the device group is held must never burn
+    // `attempts` / `total_attempts` or park the recipient, even past
+    // `MAX_RECIPIENT_ATTEMPTS` (32) iterations.
+    let hold_until = Timestamp(peers.wall.now().0 + 120);
+    for _ in 0..40 {
+        let prepared = peers
+            .recipient
+            .prepare_group_recovery_holding(std::slice::from_ref(&device_group))
+            .unwrap();
+        assert!(
+            prepared.is_empty(),
+            "held device group must defer Challenge reservation without burning attempts"
+        );
+        peers
+            .recipient
+            .advance_group_recovery(
+                std::slice::from_ref(&device_group),
+                &mut AccountDeviceEffects::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let due = peers
+        .recipient
+        .maintenance_due(&[(device_group.clone(), hold_until)])
+        .unwrap();
+    assert!(
+        due.at.is_none_or(|at| at >= hold_until),
+        "held Challenge must wait until the device-group hold ends: {due:?}"
+    );
     let waiting = peers
         .recipient
         .key_package_maintenance_status()
@@ -331,6 +372,73 @@ async fn recovery_announced_key() {
         })
         .unwrap();
     assert_eq!(waiting.phase, storage_sqlite::GroupRecoveryPhase::Challenge);
+    assert_eq!(
+        waiting.attempts, initial_challenge.attempts,
+        "held Challenge ticks must not increment attempts"
+    );
+    assert_eq!(
+        waiting.total_attempts, initial_challenge.total_attempts,
+        "held Challenge ticks must not burn total_attempts"
+    );
+    drop(store);
+
+    // Even when a long device-group hold outlasts `initial_challenge.expires_at`,
+    // the held Challenge must neither expire into a Request nor consume attempts
+    // until the hold releases.
+    let expired_at = initial_challenge.expires_at + 60;
+    let long_hold_until = Timestamp(expired_at + 120);
+    peers.wall.set(expired_at);
+    let due = peers
+        .recipient
+        .maintenance_due(&[(device_group.clone(), long_hold_until)])
+        .unwrap();
+    assert!(
+        due.at.is_none_or(|at| at >= long_hold_until),
+        "expired held Challenge must wait until the device-group hold ends instead of spinning: {due:?}"
+    );
+    for _ in 0..5 {
+        let prepared = peers
+            .recipient
+            .prepare_group_recovery_holding(std::slice::from_ref(&device_group))
+            .unwrap();
+        assert!(
+            prepared.is_empty(),
+            "expired held Challenge must stay deferred while the device group is held"
+        );
+        peers
+            .recipient
+            .advance_group_recovery(
+                std::slice::from_ref(&device_group),
+                &mut AccountDeviceEffects::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let store = SqliteAccountStorage::open_encrypted(
+        peers._dir.path().join("bob.sqlite"),
+        &SqlCipherKey::new("live recovery cancellation key").unwrap(),
+    )
+    .unwrap();
+    let still_held = store
+        .list_group_recoveries()
+        .unwrap()
+        .into_iter()
+        .find(|record| {
+            record.group_id == peers.group
+                && record.role == storage_sqlite::GroupRecoveryRole::Recipient
+        })
+        .unwrap();
+    assert_eq!(
+        still_held.phase,
+        storage_sqlite::GroupRecoveryPhase::Challenge,
+        "expired held Challenge must not turn into a Request while held"
+    );
+    assert_eq!(still_held.request_id, initial_challenge.request_id);
+    assert_eq!(still_held.attempts, initial_challenge.attempts);
+    assert_eq!(still_held.total_attempts, initial_challenge.total_attempts);
+    // Rewind clock back to `waiting.retry_at` so the rest of the test exercises
+    // immediate Challenge completion on release; also verify renewal on release
+    // when expired in a dedicated test below.
     peers.wall.set(waiting.retry_at);
     drop(store);
     // Released, the device makes its first Commit in its device group, as
@@ -341,7 +449,7 @@ async fn recovery_announced_key() {
         .await
         .unwrap();
     assert!(first.failures.is_empty(), "{:?}", first.failures);
-    peers.recipient.prepare_group_recovery().unwrap();
+    peers.recipient.prepare_group_recovery_holding(&[]).unwrap();
     peers
         .bob_adapter
         .error_for_endpoints(vec![TransportEndpoint(

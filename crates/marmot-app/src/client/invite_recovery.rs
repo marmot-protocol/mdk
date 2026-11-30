@@ -167,18 +167,16 @@ impl AppClient {
                 pending_reinvites = pending_reinvites.saturating_add(1);
             }
         }
-        let storage = self.app.account_storage(&self.state.label)?;
         let history_notice_ids = read.group_notice_ids(group_id, facts);
         let status = crate::GroupRecoveryStatus {
             pending_reinvites,
             failed_reinvites,
             group_id_hex: hex::encode(group_id.as_slice()),
             automatic_recovery_failed: !group.is_terminal()
-                && (storage.app_storage().automatic_recovery_failed(group_id)?
-                    || matches!(
-                        self.runtime.group_rejoin_status(group_id)?,
-                        marmot_session::GroupRejoinStatus::Parked { .. }
-                    )),
+                && matches!(
+                    self.runtime.group_rejoin_status(group_id)?,
+                    marmot_session::GroupRejoinStatus::Parked { .. }
+                ),
             rejoin_invitations,
             history_may_be_incomplete: !history_notice_ids.is_empty(),
             history_notice_ids,
@@ -205,10 +203,7 @@ impl AppClient {
         // projection refresh is repaired by the ordinary reopen/drain path.
         let summary = self.drain_pending_session_events().await?;
         self.pending_applied_sync_summary.merge(summary);
-        self.app
-            .account_storage(&self.state.label)?
-            .app_storage()
-            .clear_recovery_failure(&group_id)?;
+        self.history_recovery.clear_recovered_group(&group_id);
         self.mark_group_projection_dirty_hex(hex::encode(group_id.as_slice()));
         self.group_recovery_status(&group_id)
     }
@@ -253,15 +248,7 @@ impl AppClient {
                 _ => None,
             };
             if let Some(group_id) = group {
-                let changed = self
-                    .app
-                    .account_storage(&self.state.label)?
-                    .app_storage()
-                    .clear_recovery_failure(group_id)?;
                 self.history_recovery.clear_recovered_group(group_id);
-                if changed {
-                    self.mark_recovery_status_changed(group_id);
-                }
             }
         }
         Ok(())
@@ -309,7 +296,10 @@ impl AppClient {
                 before.push((group_id, parked));
             }
         }
-        let peers = self.runtime.prepare_group_recovery();
+        self.sync_key_package_announcement_group()?;
+        self.sync_device_tag_group()?;
+        let held = self.epoch_gap_held_groups()?;
+        let peers = self.runtime.prepare_group_recovery_holding(&held);
         // Preparation can commit earlier groups before a later group fails.
         let mut status_changes = Ok(());
         for (group_id, parked) in before {

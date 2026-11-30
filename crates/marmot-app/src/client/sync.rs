@@ -3660,12 +3660,19 @@ impl AppClient {
         if refused_group.is_none() {
             client.remember_transport_cursor(outer_transport_at);
         }
-        client.detect_epoch_stall(
-            group_id_hint,
-            &source_message_id_hex,
-            &effects.outcome,
-            cgka_traits::transport::Timestamp(outer_transport_at),
-        );
+        // `retain_effect_projection` already ran `observe_recovery_evidence`
+        // over `effects.effects.events`. Skip the duplicate `ResourceRefused`
+        // observation here when the effects batch already carried the matching
+        // `TransportObjectResourceRefused { TransportDeferredCapacity }` event
+        // for the same group so one refusal only reaches the detector once.
+        if !ingest_outcome_already_observed_as_capacity_refusal(&effects) {
+            client.detect_epoch_stall(
+                group_id_hint,
+                &source_message_id_hex,
+                &effects.outcome,
+                cgka_traits::transport::Timestamp(outer_transport_at),
+            );
+        }
         // A delivery can contain several application events. If projection
         // fails after an earlier event staged its acknowledgement, keep that
         // event in the durable engine outbox so a retained or reopened client
@@ -7028,6 +7035,31 @@ pub(crate) fn epoch_stall_now_ms() -> u64 {
     crate::notifications::unix_now_ms().max(0) as u64
 }
 
+/// Whether `retain_effect_projection` -> `observe_recovery_evidence` already
+/// observed this ingest's `TransportDeferredCapacity` refusal via its matching
+/// `GroupEvent::TransportObjectResourceRefused`, so `detect_epoch_stall` must
+/// not observe the same refusal a second time.
+fn ingest_outcome_already_observed_as_capacity_refusal(
+    effects: &marmot_session::AccountIngestEffects,
+) -> bool {
+    match &effects.outcome {
+        IngestOutcome::ResourceRefused {
+            group_id,
+            resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
+        } => effects.effects.events.iter().any(|event| {
+            matches!(
+                event,
+                cgka_traits::engine::GroupEvent::TransportObjectResourceRefused {
+                    group_id: event_group,
+                    resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
+                    ..
+                } if event_group == group_id
+            )
+        }),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{incomplete_full_history_repair, transport_reconciliation_record};
@@ -8098,14 +8130,13 @@ mod tests {
                 .history_recovery
                 .test_state()
                 .epoch_stall
-                .wedge_evidence(&departed)
-                .is_some(),
+                .has_signalled_at(&departed, cgka_traits::EpochId(epoch)),
             "the arm must open a recovery run to retire"
         );
         assert_eq!(
-            storage.epoch_stall_evidence().unwrap().len(),
+            storage.pending_epoch_backfill_intents().unwrap().len(),
             1,
-            "the arm must persist the run's evidence row"
+            "the arm must persist the epoch-gap row"
         );
 
         make_group_terminal(&client, &departed, false);
@@ -8113,17 +8144,16 @@ mod tests {
         assert!(!client.has_pending_epoch_backfill());
 
         assert!(
-            client
+            !client
                 .history_recovery
                 .test_state()
                 .epoch_stall
-                .wedge_evidence(&departed)
-                .is_none(),
+                .has_signalled_at(&departed, cgka_traits::EpochId(epoch)),
             "the in-memory recovery run must be retired with the intent"
         );
         assert!(
-            storage.epoch_stall_evidence().unwrap().is_empty(),
-            "the durable evidence row must be retired with the intent"
+            storage.pending_epoch_backfill_intents().unwrap().is_empty(),
+            "the durable epoch-gap row must be retired with the intent"
         );
     }
 
@@ -8162,7 +8192,7 @@ mod tests {
                 BackfillDecision::Arm,
                 EpochStallBackfillTrigger::UndecryptableThreshold,
             );
-            assert_eq!(storage.epoch_stall_evidence().unwrap().len(), 1);
+            assert_eq!(storage.pending_epoch_backfill_intents().unwrap().len(), 1);
             let admitted_id = if admit_prefix {
                 let delivery = route.probe(
                     crate::unix_now_seconds().saturating_sub(1),
@@ -8184,14 +8214,12 @@ mod tests {
                     .is_empty()
             );
             assert!(
-                client
+                !client
                     .history_recovery
                     .test_state()
                     .epoch_stall
-                    .wedge_evidence(&group)
-                    .is_none()
+                    .has_signalled_at(&group, cgka_traits::EpochId(epoch))
             );
-            assert!(storage.epoch_stall_evidence().unwrap().is_empty());
             assert!(storage.pending_epoch_backfill_intents().unwrap().is_empty());
             if let Some(id) = admitted_id {
                 assert!(
@@ -8204,8 +8232,7 @@ mod tests {
 
     /// The retry the drop's ordering exists for. A failed durable retire must
     /// leave the intent row behind, because that row is the only thing that
-    /// brings the group back through restore into the drop — clearing it anyway
-    /// would strand the evidence row with nothing left to retire it.
+    /// brings the group back through restore into the drop.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_retire_keeps_the_intent_row_so_the_next_restore_retries() {
         use marmot_forensics::EpochStallBackfillTrigger;
@@ -8242,7 +8269,6 @@ mod tests {
             EpochStallBackfillTrigger::ResourceRefusal,
         );
         assert_eq!(storage.pending_epoch_backfill_intents().unwrap().len(), 1);
-        assert_eq!(storage.epoch_stall_evidence().unwrap().len(), 1);
         make_group_terminal(&client, &departed, false);
 
         client.fail_next_terminal_recovery_retire = true;
@@ -8258,10 +8284,13 @@ mod tests {
             1,
             "a failed retire must keep the intent row that drives the retry"
         );
-        assert_eq!(
-            storage.epoch_stall_evidence().unwrap().len(),
-            1,
-            "the evidence row the retire failed on is still there to retire"
+        assert!(
+            client
+                .history_recovery
+                .test_state()
+                .epoch_stall
+                .has_signalled_at(&departed, cgka_traits::EpochId(epoch)),
+            "the in-memory run stays until the durable retire succeeds"
         );
 
         // The next restore re-admits the surviving row and completes both.
@@ -8273,18 +8302,96 @@ mod tests {
             "the retried pass clears the intent row"
         );
         assert!(
-            storage.epoch_stall_evidence().unwrap().is_empty(),
-            "the retried pass retires the durable evidence row"
-        );
-        assert!(
-            client
+            !client
                 .history_recovery
                 .test_state()
                 .epoch_stall
-                .wedge_evidence(&departed)
-                .is_none(),
+                .has_signalled_at(&departed, cgka_traits::EpochId(epoch)),
             "the retried pass retires the in-memory run"
         );
+    }
+
+    #[test]
+    fn capacity_refusal_dedup_matches_only_same_group_deferred_capacity_event() {
+        use cgka_traits::engine::GroupEvent;
+        use cgka_traits::ingest::{InboundResourceLimit, IngestOutcome};
+        use cgka_traits::{GroupId, MessageId};
+
+        let group_a = GroupId::new(vec![0xaa; 16]);
+        let group_b = GroupId::new(vec![0xbb; 16]);
+        let refusal_event = |group_id: GroupId, resource: InboundResourceLimit| {
+            GroupEvent::TransportObjectResourceRefused {
+                group_id,
+                message_id: MessageId::new(vec![0x11; 32]),
+                resource,
+            }
+        };
+
+        let matching = marmot_session::AccountIngestEffects {
+            outcome: IngestOutcome::ResourceRefused {
+                group_id: group_a.clone(),
+                resource: InboundResourceLimit::TransportDeferredCapacity,
+            },
+            effects: marmot_session::AccountDeviceEffects {
+                events: vec![refusal_event(
+                    group_a.clone(),
+                    InboundResourceLimit::TransportDeferredCapacity,
+                )],
+                ..Default::default()
+            },
+            left_object_unpersisted: true,
+        };
+        assert!(super::ingest_outcome_already_observed_as_capacity_refusal(
+            &matching
+        ));
+
+        let without_event = marmot_session::AccountIngestEffects {
+            outcome: IngestOutcome::ResourceRefused {
+                group_id: group_a.clone(),
+                resource: InboundResourceLimit::TransportDeferredCapacity,
+            },
+            effects: marmot_session::AccountDeviceEffects::default(),
+            left_object_unpersisted: true,
+        };
+        assert!(!super::ingest_outcome_already_observed_as_capacity_refusal(
+            &without_event
+        ));
+
+        let other_group = marmot_session::AccountIngestEffects {
+            outcome: IngestOutcome::ResourceRefused {
+                group_id: group_a.clone(),
+                resource: InboundResourceLimit::TransportDeferredCapacity,
+            },
+            effects: marmot_session::AccountDeviceEffects {
+                events: vec![refusal_event(
+                    group_b,
+                    InboundResourceLimit::TransportDeferredCapacity,
+                )],
+                ..Default::default()
+            },
+            left_object_unpersisted: true,
+        };
+        assert!(!super::ingest_outcome_already_observed_as_capacity_refusal(
+            &other_group
+        ));
+
+        let other_limit = marmot_session::AccountIngestEffects {
+            outcome: IngestOutcome::ResourceRefused {
+                group_id: group_a.clone(),
+                resource: InboundResourceLimit::TransportDeferredCapacity,
+            },
+            effects: marmot_session::AccountDeviceEffects {
+                events: vec![refusal_event(
+                    group_a,
+                    InboundResourceLimit::TransportDeferredRetryBudget,
+                )],
+                ..Default::default()
+            },
+            left_object_unpersisted: true,
+        };
+        assert!(!super::ingest_outcome_already_observed_as_capacity_refusal(
+            &other_limit
+        ));
     }
 
     #[test]

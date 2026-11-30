@@ -2664,11 +2664,6 @@ impl MarmotApp {
         // Initial access also restores durable backfill work, with or without
         // new releases, so open does not read the intent table twice.
         client.transport_receipts()?;
-        // After that call, never before: it restores the durable intents, drops
-        // the terminal ones and retires their runs, so a group retired there
-        // cannot have its evidence re-seeded into the detector here.
-        let persisted_evidence = self.epoch_stall_evidence(&client.state.label)?;
-        client.restore_persisted_epoch_stall_evidence(persisted_evidence);
         // Reads only the durable terminal guards, never live group state, so it
         // runs on deferred opens too — and it must, because it is now the sole
         // reconciler for a disband whose live projection never completed.
@@ -5150,30 +5145,6 @@ impl MarmotApp {
             .app_storage()
             .arm_epoch_backfill_intents(intents)?;
         Ok(())
-    }
-
-    pub(crate) fn record_epoch_stall_evidence(
-        &self,
-        label: &str,
-        evidence: &[storage_sqlite::StoredEpochStallEvidence],
-        fruitless_threshold: u32,
-    ) -> Result<Vec<GroupId>, AppError> {
-        self.ensure_account_state(label)?;
-        Ok(self
-            .account_storage(label)?
-            .app_storage()
-            .record_recovery_evidence(evidence, fruitless_threshold)?)
-    }
-
-    pub(crate) fn epoch_stall_evidence(
-        &self,
-        label: &str,
-    ) -> Result<Vec<storage_sqlite::StoredEpochStallEvidence>, AppError> {
-        self.ensure_account_state(label)?;
-        Ok(self
-            .account_storage(label)?
-            .app_storage()
-            .epoch_stall_evidence()?)
     }
 
     /// `group_id_hex` of every `account_groups` row carrying

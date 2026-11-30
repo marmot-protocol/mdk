@@ -2208,10 +2208,10 @@ could split it for everyone. Wait for it to sync, or continue anyway?" To contin
 acknowledgement admits one change attempt at the device's current epoch, is consumed even
 if that attempt fails, and is not persisted. Use the
 strongest wording for invites: a member invited onto a branch that later loses is left
-with a Welcome that no longer works. Without an acknowledgement, the check lifts once
-recovery catches the group up or the device moves past that epoch. Dismissing the group's
-history notice does not lift it. Scheduled self-updates wait up to a day for the group to
-catch up, then proceed.
+with a Welcome that no longer works. Without an acknowledgement, the check lifts once recovery catches the group up, automatic
+epoch-gap recovery gives up (parks after exhausting return visits or its history notice is
+dismissed), 24 hours pass since the gap opened, or the device moves past that epoch.
+Scheduled self-updates also wait up to a day for the group to catch up, then proceed.
 
 A group change counts as published once one group relay accepts it, and MDK keeps
 retrying the other group relays with the same event. Until they accept it, members who

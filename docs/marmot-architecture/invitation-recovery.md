@@ -57,25 +57,16 @@ Dismissal only requires the stored offer and remains possible when live MLS stat
 queries filter offer metadata before loading MLS state; confirmation only loads the selected offer's group.
 Trusted-removal reentry and the existing Unrecoverable repair exception retain their automatic behavior.
 
-The durable `automatic_recovery_failed` flag is raised only after three relay-confirmed full-history replays
-complete without recovering anything. It reuses the existing confirmed-fruitless-replay evidence and its threshold,
-not the undecryptable-message threshold or the less conservative arm-count escalation. Initial backfill arms,
-transport errors, timeouts, and unconfirmed drains cannot raise this warning. Any kept delivery or observed epoch
-progress during a replay suppresses that replay's failure evidence for all tracked groups; this intentionally
-favors delayed warnings on busy accounts over false alarms.
+The `automatic_recovery_failed` flag on `GroupRecoveryStatus` is raised when automatic rejoin for an
+unrecoverable group exhausts its bounded attempts and parks (`GroupRejoinStatus::Parked`). Parked epoch-gap
+history recovery is surfaced separately through `history_may_be_incomplete` / `history_notice_ids` (`HistoryNotice`).
+Hosts may describe `automatic_recovery_failed` as **"Unable to restore group synchronization."** It is neither
+proof of removal nor authorization to replace cryptographic state. The query suppresses it once removal or disband
+is authoritative; an Unrecoverable copy whose automatic rejoin is parked continues to display it until explicit
+rejoin or retry clears the parked state. Hosts subscribe to `GroupStateUpdated` and reread the recovery query
+after account open.
 
-Hosts may describe the flag as **"Unable to restore group synchronization."** It is neither proof of removal nor
-authorization to replace cryptographic state. Authenticated current-epoch application traffic from another member,
-or a successful join, clears the warning and saved replay evidence. Local self-updates and other epoch advances
-alone do not clear a latched warning. A quiet group can therefore retain the warning until authenticated peer
-traffic arrives. Evidence collected before a local epoch change is no longer counted toward a future warning,
-so repeated local movement may delay detection; it cannot erase an already-reported failure. Recovery continues
-under the existing backoff policy after the warning is shown. The warning never changes `pending_confirmation`
-or the authoritative roster. The query suppresses it once removal or disband is authoritative; an Unrecoverable
-copy still awaiting repair can continue to display it. Hosts subscribe to `GroupStateUpdated` and reread the recovery query after account open.
-
-Migration 67 gates the new serialized recovery fields against older writers and adds the recovery-failure latch. Replay evidence and newly earned warnings are written atomically. Authenticated recovery also
-clears persisted replay evidence so reopening cannot resurrect a resolved warning.
+Migration 67 gated the serialized recovery fields against older writers and introduced the recovery-failure latch; migration 232 subsequently removed the legacy Gen-1 replay-evidence tables so `automatic_recovery_failed` derives solely from a parked automatic rejoin (`GroupRejoinStatus::Parked`). Authenticated recovery clears any parked state so reopening cannot resurrect a resolved warning.
 Existing history and invitation acceptance are preserved on upgrade. An intent already deleted by a previous MDK
 version cannot be reconstructed: an affected existing group can still expose the advisory warning and recover through
 a new invitation plus explicit rejoin. Client applications must adopt the new query and confirmation APIs to render

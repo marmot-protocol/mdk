@@ -427,6 +427,7 @@ pub(crate) fn reopen_goal(
 fn uncover_on_route_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
+    relays: Option<&[String]>,
     since_seconds: u64,
     until_seconds: Option<u64>,
     reach: Reach,
@@ -444,7 +445,7 @@ fn uncover_on_route_tx(
         Reach::Evidence => evidence_opens_tx(conn, route, since)?,
         Reach::Reason(_) => None,
     };
-    remove_coverage_tx(conn, Some(route), since, until_seconds)?;
+    remove_coverage_tx(conn, Some(route), relays, since, until_seconds)?;
     goal_tx(conn, route, since, reopen_settled)?;
     log_uncover_tx(conn, Some(route), &[(since, until_seconds)], now_seconds)?;
     match opened {
@@ -486,11 +487,12 @@ fn evidence_opens_tx(
 }
 
 /// Remove `[since, until]` (`until` open to the top when `None`) from the
-/// coverage of `route`, or of every route. A range straddling either edge
-/// keeps its outer part with its proof time.
+/// coverage of `route`, or of every route, optionally limited to `relays`. A
+/// range straddling either edge keeps its outer part with its proof time.
 fn remove_coverage_tx(
     conn: &Connection,
     route: Option<&TransportReconciliationRoute>,
+    relays: Option<&[String]>,
     since_seconds: u64,
     until_seconds: Option<u64>,
 ) -> StorageResult<()> {
@@ -524,6 +526,9 @@ fn remove_coverage_tx(
         .collect::<Result<Vec<_>, _>>()
         .storage()?;
     for (kind, id, relay, proof, old_since, old_until, recorded) in overlapping {
+        if relays.is_some_and(|allowed| !allowed.iter().any(|item| item == &relay)) {
+            continue;
+        }
         conn.execute_cached(
             "DELETE FROM account_recovery_coverage
              WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3 AND proof = ?4
@@ -671,7 +676,7 @@ pub(crate) fn uncover_loss_tx(
         [floor],
     )
     .storage()?;
-    remove_coverage_tx(conn, None, floor_seconds, None)?;
+    remove_coverage_tx(conn, None, None, floor_seconds, None)?;
     log_uncover_tx(conn, None, &[(floor_seconds, None)], now_seconds)
 }
 
@@ -707,6 +712,31 @@ pub(crate) fn uncover_route_tx(
     uncover_on_route_tx(
         conn,
         route,
+        None,
+        floor_seconds,
+        None,
+        Reach::Reason(reason),
+        true,
+        now_seconds,
+    )
+}
+
+/// Like [`uncover_route_tx`], but removes stored coverage only for `relays`
+/// (when non-empty), sparing best-effort relays that do not certify epoch-gap
+/// visits.
+pub(crate) fn uncover_route_relays_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    relays: &[String],
+    floor_seconds: u64,
+    reason: CopyFloorReason,
+    now_seconds: u64,
+) -> StorageResult<()> {
+    let filter = (!relays.is_empty()).then_some(relays);
+    uncover_on_route_tx(
+        conn,
+        route,
+        filter,
         floor_seconds,
         None,
         Reach::Reason(reason),
@@ -772,6 +802,7 @@ pub(crate) fn uncover_second_tx(
     uncover_on_route_tx(
         conn,
         route,
+        None,
         second,
         Some(second),
         Reach::Evidence,
@@ -2636,7 +2667,7 @@ mod tests {
         storage
             .connection
             .with_transaction(|| {
-                remove_coverage_tx(&*storage.lock()?, Some(&route), 500, Some(700))
+                remove_coverage_tx(&*storage.lock()?, Some(&route), None, 500, Some(700))
             })
             .unwrap();
         assert_eq!(

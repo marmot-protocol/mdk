@@ -2062,18 +2062,8 @@ impl SqliteAppStorage {
             let conn = self.lock()?;
             let rearmed = rearm_all_units_tx(&conn)?;
             // Explicit repair grants a fresh epoch-gap visit budget too.
-            // Conversion's internal unit re-arm leaves epoch obligations alone.
-            conn.execute_cached("DELETE FROM account_recovery_epoch_gap_retries", [])
-                .storage()?;
-            conn.execute_cached(
-                "UPDATE account_recovery_obligations
-                 SET eligibility=0, parked_at_ms=NULL,
-                     evidence_floor_epoch=CASE WHEN eligibility=4 THEN stalled_epoch ELSE evidence_floor_epoch END,
-                     revision=revision+1
-                 WHERE cause=1 AND state=0",
-                [],
-            )
-            .storage()?;
+            // Conversion's internal unit re-arm leaves epoch gaps alone.
+            crate::app::recovery_epoch_gap::rearm_all_epoch_gaps_tx(&conn)?;
             Ok(rearmed)
         })
     }

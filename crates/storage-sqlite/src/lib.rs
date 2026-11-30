@@ -53,7 +53,7 @@ pub use app::account_projection::{
     AccountStoredPushRegistration, AppEventReplayCursor, DeleteLocalGroupDataResult,
     LocalGroupDeletionInvitation, SelfMembership, StoredAccountGroup, StoredAccountGroupComponent,
     StoredAccountState, StoredAppMessageQuery, StoredAppMessageRecord, StoredEpochBackfillIntent,
-    StoredEpochStallEvidence, StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
+    StoredGroupStanding, StoredNostrRoute, clamp_to_max_future_skew,
 };
 pub use app::attachment_acquisition::{
     ATTACHMENT_ACQUISITION_BATCH_LIMIT, ATTACHMENT_CHECKPOINT_BYTES, ATTACHMENT_REMOVAL_BATCH,
@@ -140,7 +140,7 @@ pub use app::recovery_coverage::{
     RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageProved, RecoveryCoverageRange,
     RecoveryCoverageSlice,
 };
-pub use app::recovery_epoch_gap::RecoveryEpochGapRetry;
+pub use app::recovery_epoch_gap::{RecoveryEpochGap, RecoveryEpochGapRetry, RecoveryEpochGapScope};
 pub use app::recovery_staging::{
     RecoveryStaged, RecoveryStagedSlice, RecoveryStagedUsage, StagedRecoveryEvent,
     StagedRecoveryEvents, StagedRecoverySettlement,

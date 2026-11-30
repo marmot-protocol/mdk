@@ -105,5 +105,6 @@ pub(crate) fn delete_group_recovery_state(
         .storage()?;
     let refs: Vec<&[u8]> = route_ids.iter().map(Vec::as_slice).collect();
     delete_routes_app_state(conn, &refs)?;
+    crate::app::recovery_epoch_gap::delete_group_epoch_gaps_tx(conn, group_id)?;
     crate::app::recovery_copies::delete_recovery_copy_tx(conn, group_id)
 }

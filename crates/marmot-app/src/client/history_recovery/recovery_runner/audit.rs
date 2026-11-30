@@ -19,7 +19,7 @@ use marmot_forensics::{
 };
 use nostr::prelude::RelayUrl;
 use storage_sqlite::{
-    RecoveryCause, RecoveryRouteRemainder, RecoveryUnit, RecoveryUnitBreak, RecoveryUnitOutcome,
+    RecoveryRouteRemainder, RecoveryUnit, RecoveryUnitBreak, RecoveryUnitOutcome,
     RecoveryUnitState, SqliteAppStorage, TransportReconciliationRoute,
 };
 use transport_nostr_adapter::compare::CompareEnd;
@@ -249,16 +249,8 @@ fn visiting_epoch_gap(app: &SqliteAppStorage, route: &RunnerRoute) -> bool {
     let Some(group) = route.group_id.as_deref() else {
         return false;
     };
-    let Ok(demands) = app.pending_recovery_demands() else {
-        return false;
-    };
-    demands.into_iter().any(|demand| {
-        demand.cause == RecoveryCause::EpochGap
-            && demand.group_id.as_deref() == Some(group)
-            && app
-                .recovery_epoch_gap_retry(demand.ticket)
-                .is_ok_and(|state| state.is_some_and(|state| state.in_progress))
-    })
+    app.recovery_epoch_gap(group)
+        .is_ok_and(|gap| gap.is_some_and(|gap| !gap.retired && gap.in_progress))
 }
 
 /// Whether the unit, as the begin turn read it, holds a probe.

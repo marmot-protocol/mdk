@@ -174,25 +174,6 @@ pub struct StoredEpochBackfillIntent {
     pub stalled_epoch: u64,
 }
 
-/// Durable per-group evidence that full-history replay is not moving a group
-/// off one stalled epoch, carried across restarts.
-///
-/// One row per group at most, cascading with the protocol group, so the table
-/// is bounded by the account's group count rather than by stall history. The
-/// arm run itself stays process-local; only the relay-confirmed evidence and
-/// the wall-clock arm mark that paces the next attempt are durable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredEpochStallEvidence {
-    pub group_id_hex: String,
-    pub stalled_epoch: u64,
-    pub fruitless_completions: u32,
-    /// Whether the run that gathered this evidence already reported it, so a
-    /// restart cannot re-report a group already reported. Scoped to
-    /// `stalled_epoch`: a group observed at any other epoch discards it.
-    pub fruitless_reported: bool,
-    pub last_arm_at_ms: u64,
-}
-
 /// Minimal outline of a group still pending the local device's join
 /// confirmation, for invite-policy reconciliation. Deliberately carries no
 /// profile/component payload: the policy decision needs only the group id and
@@ -637,7 +618,7 @@ impl SqliteAppStorage {
                 let group = hex::decode(&intent.group_id_hex).map_err(|error| {
                     StorageError::Serialization(format!("invalid epoch backfill group id: {error}"))
                 })?;
-                crate::app::account_recovery::arm_epoch_tx(
+                crate::app::recovery_epoch_gap::arm_epoch_tx(
                     &conn,
                     &group,
                     u64_to_i64(intent.stalled_epoch)?,
@@ -654,8 +635,8 @@ impl SqliteAppStorage {
         let mut statement = conn
             .prepare_cached(
                 "SELECT group_id, stalled_epoch
-                 FROM account_recovery_obligations
-                 WHERE cause = 1 AND state = 0
+                 FROM account_recovery_epoch_gaps
+                 WHERE retired = 0
                  ORDER BY updated_at_ms, group_id",
             )
             .storage()?;
@@ -679,15 +660,19 @@ impl SqliteAppStorage {
     /// When unresolved epoch-gap recovery first said this group moved past
     /// `local_epoch` without this device (mdk#2258), in wall-clock
     /// milliseconds, or `None` when no such gap is open. Pending, parked and
-    /// user-retired obligations all count: none of them has caught the device
+    /// user-retired gaps all count: none of them has caught the device
     /// up, and retiring a "history may be incomplete" notice changes no MLS
     /// state. Only recovery that clears the gap, or a local epoch above the
     /// stalled one, closes it.
     ///
-    /// The time is when the group's obligation row was first armed. Re-arming
-    /// it at a higher stalled epoch does not restart it, and nor does any
-    /// later revision (several of which, such as capacity deferral, flooding
-    /// can drive). A bound measured from it can end early, never be extended.
+    /// The time is when the current gap episode was armed. Re-arming an active
+    /// (`retired = 0 AND exhausted = 0`) gap at a higher stalled epoch or via a
+    /// released-receipt revision does not restart it, so flooding or partial
+    /// advances cannot extend an active hold. Reopening a previously parked
+    /// (`exhausted = 1`) or dismissed (`retired = 1`) gap at a strictly higher
+    /// stalled epoch starts a fresh episode window; because it requires
+    /// observing a strictly higher peer epoch after a completed/parked episode,
+    /// it cannot be used to suppress rotation indefinitely.
     pub fn epoch_gap_recovery_open_since(
         &self,
         group_id: &[u8],
@@ -696,19 +681,20 @@ impl SqliteAppStorage {
         let since: Option<i64> = self
             .lock()?
             .query_row_cached(
-                "SELECT MIN(created_at_ms) FROM account_recovery_obligations
-                 WHERE cause = 1 AND state IN (0, 2) AND group_id = ?1 AND stalled_epoch >= ?2",
+                "SELECT opened_at_ms FROM account_recovery_epoch_gaps
+                 WHERE group_id = ?1 AND stalled_epoch >= ?2",
                 params![group_id, u64_to_i64(local_epoch)?],
                 |row| row.get(0),
             )
+            .optional()
             .storage()?;
         since.map(i64_to_u64).transpose()
     }
 
     /// Whether automatic recovery gave up on an epoch gap open at
-    /// `local_epoch` or above in this group: its obligation parked once its
-    /// return visits ran out, or the user retired its notice. Nothing fetches
-    /// the missing Commit again without new evidence or an explicit repair.
+    /// `local_epoch` or above in this group: its gap parked once its return
+    /// visits ran out, or the user retired its notice. Nothing fetches the
+    /// missing Commit again without new evidence or an explicit repair.
     pub fn epoch_gap_recovery_given_up(
         &self,
         group_id: &[u8],
@@ -716,9 +702,9 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         self.lock()?
             .query_row_cached(
-                "SELECT EXISTS(SELECT 1 FROM account_recovery_obligations
-                 WHERE cause = 1 AND group_id = ?1 AND stalled_epoch >= ?2
-                     AND ((state = 0 AND eligibility = 4) OR state = 2))",
+                "SELECT EXISTS(SELECT 1 FROM account_recovery_epoch_gaps
+                 WHERE group_id = ?1 AND stalled_epoch >= ?2
+                     AND (exhausted = 1 OR retired = 1))",
                 params![group_id, u64_to_i64(local_epoch)?],
                 |row| row.get(0),
             )
@@ -742,119 +728,14 @@ impl SqliteAppStorage {
                 })?;
                 let stalled_epoch = u64_to_i64(intent.stalled_epoch)?;
                 conn.execute_cached(
-                    "DELETE FROM account_recovery_obligations
-                     WHERE cause = 1 AND group_id = ?1 AND stalled_epoch = ?2",
+                    "DELETE FROM account_recovery_epoch_gaps
+                     WHERE group_id = ?1 AND stalled_epoch = ?2",
                     params![group_id, stalled_epoch],
                 )
                 .storage()?;
             }
             Ok(())
         })
-    }
-
-    /// Record a group's frozen-epoch evidence, replacing any earlier row.
-    ///
-    /// A plain replace rather than the monotonic merge
-    /// [`Self::arm_epoch_backfill_intents`] uses: the in-memory detector is the
-    /// single writer and already owns the reset rules, so a stale row losing to
-    /// the live one is the intended outcome at every stalled epoch.
-    pub fn record_epoch_stall_evidence(
-        &self,
-        evidence: &[StoredEpochStallEvidence],
-    ) -> StorageResult<()> {
-        if evidence.is_empty() {
-            return Ok(());
-        }
-        let now = unix_now_seconds_i64();
-        self.connection.with_transaction(|| {
-            let conn = self.lock()?;
-            for entry in evidence {
-                let group_id = hex::decode(&entry.group_id_hex).map_err(|error| {
-                    StorageError::Serialization(format!("invalid epoch stall group id: {error}"))
-                })?;
-                conn.execute_cached(
-                    "INSERT INTO app_epoch_stall_evidence
-                        (group_id, stalled_epoch, fruitless_completions, fruitless_reported,
-                         last_arm_at_ms, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(group_id) DO UPDATE SET
-                        qualified_certificate = CASE WHEN stalled_epoch != excluded.stalled_epoch OR excluded.fruitless_completions < fruitless_completions THEN NULL ELSE qualified_certificate END,
-                        last_sample_at_ms = CASE WHEN stalled_epoch != excluded.stalled_epoch OR excluded.fruitless_completions < fruitless_completions THEN NULL ELSE last_sample_at_ms END,
-                        stalled_epoch = excluded.stalled_epoch,
-                        fruitless_completions = excluded.fruitless_completions,
-                        fruitless_reported = excluded.fruitless_reported,
-                        last_arm_at_ms = excluded.last_arm_at_ms,
-                        updated_at = excluded.updated_at",
-                    params![
-                        group_id,
-                        u64_to_i64(entry.stalled_epoch)?,
-                        i64::from(entry.fruitless_completions),
-                        i64::from(entry.fruitless_reported),
-                        u64_to_i64(entry.last_arm_at_ms)?,
-                        now
-                    ],
-                )
-                .storage()?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Every group's frozen-epoch evidence, for account-open restore.
-    ///
-    /// Epoch movement alone need not persist a reset: restore discards stale
-    /// per-epoch evidence on the first observation at another epoch. The app
-    /// explicitly clears this row alongside a recovery-failure warning when
-    /// authenticated peer activity or a join resolves that recovery run, so a
-    /// same-epoch restart cannot resurrect evidence already cleared by a peer.
-    pub fn epoch_stall_evidence(&self) -> StorageResult<Vec<StoredEpochStallEvidence>> {
-        let conn = self.lock()?;
-        let mut statement = conn
-            .prepare_cached(
-                "SELECT group_id, stalled_epoch, fruitless_completions, fruitless_reported, last_arm_at_ms
-                 FROM app_epoch_stall_evidence
-                 ORDER BY updated_at, group_id",
-            )
-            .storage()?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        rows.into_iter()
-            .map(
-                |(
-                    group_id,
-                    stalled_epoch,
-                    fruitless_completions,
-                    fruitless_reported,
-                    last_arm_at_ms,
-                )| {
-                    Ok(StoredEpochStallEvidence {
-                        group_id_hex: hex::encode(group_id),
-                        stalled_epoch: i64_to_u64(stalled_epoch)?,
-                        // Errors rather than saturating: a corrupt count must
-                        // not clamp toward the escalation threshold.
-                        fruitless_completions: u32::try_from(i64_to_u64(fruitless_completions)?)
-                            .map_err(|error| {
-                                StorageError::Serialization(format!(
-                                    "invalid epoch stall completion count: {error}"
-                                ))
-                            })?,
-                        fruitless_reported: fruitless_reported != 0,
-                        last_arm_at_ms: i64_to_u64(last_arm_at_ms)?,
-                    })
-                },
-            )
-            .collect()
     }
 
     /// Read only the pending-confirmation, non-archived group outlines.
