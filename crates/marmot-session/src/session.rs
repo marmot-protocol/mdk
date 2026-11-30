@@ -1322,6 +1322,14 @@ impl AccountDeviceSession {
         Ok(self.engine.admin_pubkeys(group_id)?)
     }
 
+    /// See [`cgka_engine::engine::Engine::member_add_leaf_not_afters`].
+    pub fn member_add_leaf_not_afters(
+        &self,
+        group_id: &GroupId,
+    ) -> SessionResult<std::collections::HashMap<MemberId, u64>> {
+        Ok(self.engine.member_add_leaf_not_afters(group_id)?)
+    }
+
     /// See [`cgka_engine::engine::Engine::set_device_tag_group`].
     pub fn set_device_tag_group(&mut self, group_id: Option<GroupId>) -> SessionResult<()> {
         Ok(self.engine.set_device_tag_group(group_id)?)

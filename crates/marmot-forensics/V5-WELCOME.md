@@ -56,6 +56,12 @@ cannot prove that a producer used a real clock, a validated event or consent.
   accepted invitation. No projection-field history or UI visibility claim.
 - `group_baseline`: local epoch and bounded membership/admin status, with explicit
   partial/failed capture. No keys, MLS state, payloads or invented global state.
+- `group_added_leaves`: written beside each `group_baseline` when the tree reads,
+  the accounts holding a leaf no commit or Update has replaced since its Add, each
+  with the earliest KeyPackage lifetime end among those leaves (empty when none).
+  A joiner that judges those lifetimes refuses every Welcome into the group once
+  one has passed, so this names the member holding invites back. No row when the
+  tree could not be read.
 
 For `welcome_unwrapped`, `validated` requires both inner references and no
 reason. `rejected` establishes a classified wrong-target or invalid transport

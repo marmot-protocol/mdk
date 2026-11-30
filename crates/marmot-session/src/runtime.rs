@@ -1220,6 +1220,14 @@ where
         Ok(self.session.admin_pubkeys(group_id)?)
     }
 
+    /// See [`cgka_engine::engine::Engine::member_add_leaf_not_afters`].
+    pub fn member_add_leaf_not_afters(
+        &self,
+        group_id: &GroupId,
+    ) -> AccountResult<std::collections::HashMap<MemberId, u64>> {
+        Ok(self.session.member_add_leaf_not_afters(group_id)?)
+    }
+
     /// Which roster slot the leaf at `leaf_index` belongs to, read from its
     /// device tag against the device group's current `roster`. `None` when
     /// `epoch` is not the group's current epoch or no leaf sits at that

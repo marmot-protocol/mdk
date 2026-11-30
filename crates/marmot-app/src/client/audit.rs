@@ -107,9 +107,19 @@ impl AppClient {
         let selected = selected_groups.len() as u32;
         for (group_id, group) in selected_groups {
             let admins = self.runtime.admin_pubkeys(&group_id).ok();
+            let add_leaf_not_afters = self.runtime.member_add_leaf_not_afters(&group_id).ok();
             if let Some(probe) = &mut self.audit_v5_probe {
-                probe.baseline(&group, admins.as_deref(), reason, None);
+                probe.baseline(
+                    &group,
+                    admins.as_deref(),
+                    add_leaf_not_afters.as_ref(),
+                    reason,
+                    None,
+                );
             }
+            // Each group writes two rows, so 64 groups alone would fill the
+            // probe's pending bound and drop the inventory row below.
+            self.flush_live_v5_events();
         }
         if let Some(probe) = &mut self.audit_v5_probe {
             probe.baseline_inventory(

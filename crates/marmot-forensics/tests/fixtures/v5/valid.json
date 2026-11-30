@@ -279,6 +279,36 @@
     }
   },
   {
+    "name": "added_leaves",
+    "record": {
+      "schema_version": "marmot-forensics-audit/v5",
+      "source_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "session_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "seq": "9",
+      "wall_time_ms": "0",
+      "mono_us": "0",
+      "producer": {
+        "mdk_revision": "0e2c48241da467abfb83830d5e6f72921a1af248",
+        "build_profile": "debug",
+        "platform": "macos",
+        "host_build": null
+      },
+      "group_ref": "1e50a718a6a13c6bac32359e1bdadfacb0a3e41845081b0dfdeb197bfb648b10",
+      "event": {
+        "type": "group_added_leaves",
+        "reason": "joined",
+        "epoch": "1",
+        "members": [
+          {
+            "member_ref": "8dc149328f6915c0e83420b2d1cceab7dfa483679259b58b979af7fff1ebc5f7",
+            "add_leaf_not_after": "1796083200"
+          }
+        ],
+        "members_complete": true
+      }
+    }
+  },
+  {
     "name": "prepared_invite",
     "record": {
       "schema_version": "marmot-forensics-audit/v5",

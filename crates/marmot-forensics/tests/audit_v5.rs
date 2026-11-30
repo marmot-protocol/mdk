@@ -171,7 +171,7 @@ fn all_contract_fixtures_round_trip_through_rust_and_schema() {
         })
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(kinds, catalog);
-    assert_eq!(kinds.len(), 17);
+    assert_eq!(kinds.len(), 18);
 }
 
 #[test]
@@ -402,6 +402,12 @@ fn forbidden_success_combinations_are_rejected_by_both_layers() {
         ),
         ("baseline", "/event/epoch", Value::Null),
         ("baseline", "/event/members/0/admin", Value::Null),
+        (
+            "added_leaves",
+            "/event/members/0/add_leaf_not_after",
+            json!(1_796_083_200),
+        ),
+        ("added_leaves", "/event/members_complete", json!(false)),
         ("baseline_partial", "/event/limitations", json!([])),
         ("baseline_partial", "/event/members_complete", json!(true)),
         ("baseline_failed", "/event/epoch", json!("0")),
@@ -411,6 +417,33 @@ fn forbidden_success_combinations_are_rejected_by_both_layers() {
         assert!(!schema.is_valid(&body), "schema accepted {name} {path}");
         assert!(decode(&body).is_err(), "Rust accepted {name} {path}");
     }
+}
+
+/// Rules JSON Schema cannot express: the added-leaf list is sorted by member
+/// with no repeats, and the row names its group.
+#[test]
+fn added_leaves_are_sorted_unique_and_group_scoped() {
+    let schema = validator();
+    let body = fixture("added_leaves");
+    assert!(schema.is_valid(&body));
+    assert!(decode(&body).is_ok());
+
+    let mut empty = body.clone();
+    empty["event"]["members"] = json!([]);
+    assert!(decode(&empty).is_ok(), "an empty list means no such leaf");
+
+    let member = body["event"]["members"][0].clone();
+    let mut repeated = body.clone();
+    repeated["event"]["members"] = json!([member.clone(), member]);
+    assert!(
+        decode(&repeated).is_err(),
+        "Rust accepted a repeated member"
+    );
+
+    let mut account_scoped = body;
+    account_scoped["group_ref"] = Value::Null;
+    assert!(!schema.is_valid(&account_scoped));
+    assert!(decode(&account_scoped).is_err());
 }
 
 #[test]

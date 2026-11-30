@@ -137,6 +137,17 @@
       "if": {
         "properties": {
           "event": {
+            "properties": { "type": { "const": "group_added_leaves" } },
+            "required": ["type"]
+          }
+        }
+      },
+      "then": { "properties": { "group_ref": { "$ref": "#/$defs/GroupRef" } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "event": {
             "properties": {
               "type": {
                 "const": "welcome_prepared"
@@ -2446,6 +2457,38 @@
         }
       ]
     },
+    "GroupAddedLeaves": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "reason", "epoch", "members", "members_complete"],
+      "properties": {
+        "type": { "const": "group_added_leaves" },
+        "reason": { "$ref": "#/$defs/BaselineReason" },
+        "epoch": { "$ref": "#/$defs/U64String" },
+        "members": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AddedLeafMember" },
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "members_complete": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "members_complete": { "const": false } } },
+          "then": { "properties": { "members": { "minItems": 64 } } }
+        }
+      ]
+    },
+    "AddedLeafMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["member_ref", "add_leaf_not_after"],
+      "properties": {
+        "member_ref": { "$ref": "#/$defs/MemberRef" },
+        "add_leaf_not_after": { "$ref": "#/$defs/U64String" }
+      }
+    },
     "GroupBaselineInventory": {
       "type": "object",
       "additionalProperties": false,
@@ -2613,6 +2656,9 @@
         },
         {
           "$ref": "#/$defs/GroupBaselineInventory"
+        },
+        {
+          "$ref": "#/$defs/GroupAddedLeaves"
         },
         {
           "$ref": "#/$defs/OperationalEvent_recorder_started"

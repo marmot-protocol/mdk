@@ -6,7 +6,7 @@
 //! checkpoint are distinct evidence boundaries. The sender's Welcome rows,
 //! preparation and publication alike, are the account runtime's; the probe
 //! records a created group's baseline.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -428,10 +428,13 @@ impl WelcomeProbe {
 
     /// Snapshot the authoritative stored roster once at a canonical create or
     /// join boundary. Admin policy read failure is explicit partial coverage.
+    /// With `add_leaf_not_afters` (the tree read; `None` when it failed), a
+    /// `group_added_leaves` row follows the baseline.
     pub(super) fn baseline(
         &mut self,
         group: &Group,
         admins: Option<&[[u8; 32]]>,
+        add_leaf_not_afters: Option<&HashMap<MemberId, u64>>,
         reason: BaselineReason,
         cause_outer_event_ref: Option<NostrEventRef>,
     ) {
@@ -478,7 +481,7 @@ impl WelcomeProbe {
         }
         let members_complete = member_count == Some(members.len() as u32);
         self.record(
-            Some(group_ref),
+            Some(group_ref.clone()),
             Event::GroupBaseline(GroupBaseline {
                 reason,
                 cause_outer_event_ref,
@@ -499,6 +502,35 @@ impl WelcomeProbe {
                 },
             }),
         );
+        if let Some(not_afters) = add_leaf_not_afters {
+            let mut members = not_afters
+                .iter()
+                .filter_map(|(id, not_after)| {
+                    Some(AddedLeafMember {
+                        member_ref: MemberRef::from_member_identity(id.as_slice()).ok()?,
+                        add_leaf_not_after: (*not_after).into(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Past the limit, keep the earliest lifetimes: those are the
+            // ones holding invites back.
+            members.sort_by(|a, b| {
+                (a.add_leaf_not_after.get(), &a.member_ref)
+                    .cmp(&(b.add_leaf_not_after.get(), &b.member_ref))
+            });
+            let members_complete = members.len() <= MAX_MEMBERS;
+            members.truncate(MAX_MEMBERS);
+            members.sort_by(|a, b| a.member_ref.cmp(&b.member_ref));
+            self.record(
+                Some(group_ref),
+                Event::GroupAddedLeaves(GroupAddedLeaves {
+                    reason,
+                    epoch: group.epoch.0.into(),
+                    members,
+                    members_complete,
+                }),
+            );
+        }
     }
 
     /// Counts the selected stored groups and read failures without claiming

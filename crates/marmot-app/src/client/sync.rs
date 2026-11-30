@@ -3523,9 +3523,12 @@ impl AppClient {
                 let initial_join = probe.joined(receive.clone(), &group);
                 if initial_join && client.audit.records_v5() {
                     let admins = client.runtime.admin_pubkeys(group_id).ok();
+                    let add_leaf_not_afters =
+                        client.runtime.member_add_leaf_not_afters(group_id).ok();
                     probe.baseline(
                         &group,
                         admins.as_deref(),
+                        add_leaf_not_afters.as_ref(),
                         marmot_forensics::v5::BaselineReason::Joined,
                         Some(receive.1),
                     );

@@ -2917,10 +2917,12 @@ impl AppClient {
             && let Ok(group) = self.runtime.group_record(&group_id)
         {
             let admins = self.runtime.admin_pubkeys(&group_id).ok();
+            let add_leaf_not_afters = self.runtime.member_add_leaf_not_afters(&group_id).ok();
             if let Some(probe) = &mut self.audit_v5_probe {
                 probe.baseline(
                     &group,
                     admins.as_deref(),
+                    add_leaf_not_afters.as_ref(),
                     marmot_forensics::v5::BaselineReason::Created,
                     None,
                 );
