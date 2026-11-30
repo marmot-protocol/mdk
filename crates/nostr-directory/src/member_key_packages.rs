@@ -396,6 +396,8 @@ struct HopProgress {
     cleared: HashSet<usize>,
     /// Cleared members whose read was complete and not from the future.
     completed: HashSet<usize>,
+    /// Completed relay reads within a hop that did not finish on every relay.
+    answered: HashMap<usize, BTreeSet<RelayUrl>>,
 }
 
 /// Under [`MemberResolutionPolicy::Partial`], when each step that waits for
@@ -1011,27 +1013,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         result
     }
 
-    fn relay_lists_from_records(
-        &self,
-        target: &MemberTarget,
-        records: Vec<transport_nostr::DirectoryRelayEventRecord>,
-        endpoints: &[TransportEndpoint],
-    ) -> AccountRelayListStatus {
-        let mut status = fresh_relay_list_status_from_records(
-            &target.account_id_hex,
-            records,
-            self.directory_freshness(),
-        )
-        .value;
-        if status.bootstrap_relays.is_empty() {
-            status.bootstrap_relays = endpoints
-                .iter()
-                .map(|endpoint| endpoint.0.clone())
-                .collect();
-        }
-        merge_relay_list_status(target.cached_relay_lists.clone(), status)
-    }
-
     /// Run one metadata hop with identical batching, partial-record retention,
     /// and bounded per-author fallback on both discovery and advertised relays.
     /// Completion belongs to this hop only; callers reconcile hops separately.
@@ -1146,35 +1127,41 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         drop(results);
         let mut progress = HopProgress::default();
         for (index, endpoints, outcome, hints) in received {
-            let account_id = targets[index].account_id_hex.clone();
+            let target = &mut targets[index];
             let records = outcome
                 .records
                 .into_iter()
-                .filter(|record| record.event.pubkey == account_id)
+                .filter(|record| record.event.pubkey == target.account_id_hex)
                 .collect::<Vec<_>>();
             if outcome.complete {
-                targets[index]
+                target
                     .completed_relay_records
                     .extend(records.iter().cloned());
             }
-            targets[index]
+            target
                 .relay_records
                 .extend(hints.into_iter().chain(records));
-            targets[index].relay_lists = self.relay_lists_from_records(
-                &targets[index],
-                targets[index].relay_records.clone(),
-                &endpoints,
+            let fresh = fresh_relay_list_status_from_records(
+                &target.account_id_hex,
+                target.relay_records.clone(),
+                self.directory_freshness(),
             );
+            let mut status = fresh.value;
+            if status.bootstrap_relays.is_empty() {
+                status.bootstrap_relays =
+                    endpoints.into_iter().map(|endpoint| endpoint.0).collect();
+            }
+            target.relay_lists = merge_relay_list_status(target.cached_relay_lists.clone(), status);
             progress.cleared.insert(index);
-            if outcome.complete
-                && !fresh_relay_list_status_from_records(
-                    &account_id,
-                    targets[index].relay_records.clone(),
-                    self.directory_freshness(),
-                )
-                .rejected_future
-            {
+            if fresh.rejected_future {
+                continue;
+            }
+            if outcome.complete {
                 progress.completed.insert(index);
+            } else if !outcome.complete_endpoints.is_empty() {
+                progress
+                    .answered
+                    .insert(index, endpoint_identities(&outcome.complete_endpoints));
             }
         }
         Ok(progress)
@@ -1259,27 +1246,37 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 indices.iter().map(move |index| (*index, read.clone()))
             })
             .collect::<HashMap<_, _>>();
-        let attempted_outbox = by_outboxes
-            .values()
-            .flatten()
+        let mut invalid_outboxes = HashSet::new();
+        let mut outbox_groups = Vec::with_capacity(by_outboxes.len());
+        for (endpoints, indices) in by_outboxes {
+            // Check the route limit before removing relays already read.
+            let Ok(mut endpoints) = self
+                .relay_plane
+                .sanitize_relay_endpoints(endpoints, "member inbox outbox admission")
+            else {
+                invalid_outboxes.extend(indices);
+                continue;
+            };
+            endpoints.retain(|endpoint| {
+                !RelayUrl::parse(endpoint.as_str()).is_ok_and(|relay| {
+                    indices.iter().all(|index| {
+                        first_hop
+                            .answered
+                            .get(index)
+                            .is_some_and(|answered| answered.contains(&relay))
+                    })
+                })
+            });
+            if !endpoints.is_empty() {
+                // A relay that answered each original group may truncate a merged batch.
+                outbox_groups.push((endpoints, indices));
+            }
+        }
+        let attempted_outbox = outbox_groups
+            .iter()
+            .flat_map(|(_, indices)| indices)
             .copied()
             .collect::<HashSet<_>>();
-        let mut invalid_outboxes = HashSet::new();
-        let outbox_groups: Vec<_> = by_outboxes
-            .into_iter()
-            .filter_map(|(endpoints, indices)| {
-                match self
-                    .relay_plane
-                    .sanitize_relay_endpoints(endpoints, "member inbox outbox admission")
-                {
-                    Ok(endpoints) => Some((endpoints, indices)),
-                    Err(_) => {
-                        invalid_outboxes.extend(indices);
-                        None
-                    }
-                }
-            })
-            .collect();
         let outbox_hop = self
             .resolve_relay_list_hop(
                 targets,
@@ -1287,9 +1284,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 cut_offs.map(|cut_offs| cut_offs.outbox_hop),
             )
             .await?;
-        unfinished.extend(attempted_outbox.iter().copied().filter(|index| {
-            !invalid_outboxes.contains(index) && !outbox_hop.cleared.contains(index)
-        }));
+        unfinished.extend(
+            attempted_outbox
+                .iter()
+                .copied()
+                .filter(|index| !outbox_hop.cleared.contains(index)),
+        );
         let completed_outbox = outbox_hop.completed;
         // A list counts only when a completed reply in this lookup served it,
         // so a lookup no reply gave a list confirms none. Lists published in

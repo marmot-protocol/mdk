@@ -41,6 +41,8 @@ failure instead. Invalid references, storage failures and fetch-resource errors 
 policies. Incomplete relay reads can fall back per account; an error from the completion fetch aborts the lookup.
 Over-budget published member routes remain account-local and do not renew prewarm readiness.
 `resolve_member_key_packages` and composition prewarm retain their atomic readiness contract.
+The outbox hop skips relays that completed the same relay-list query during discovery.
+A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
 
 `refresh_follow_availability` checks at most 100 direct follows, four at a time, with a 10-second target deadline and
 a five-minute overall deadline. Each target uses at most two relay fetch calls: relay-list discovery when no safe

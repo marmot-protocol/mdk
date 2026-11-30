@@ -1529,6 +1529,174 @@ async fn direct_start_after_prewarm_reads_relay_lists() {
     app.close_storage().unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn lookup_reuses_answered_outbox() {
+    let healthy = "wss://shared.example";
+    let stalled = "wss://stalled.example";
+    for (prewarmed, listed_stalled) in [(false, false), (true, false), (true, true)] {
+        let (_dir, app, accounts, fetcher) =
+            member_resolution_fixture_with_relays(1, false, vec![healthy.into(), stalled.into()])
+                .await;
+        let account = &accounts[0].account_id_hex;
+        let member = [account.as_str()];
+        if listed_stalled {
+            let mut events = fetcher.events.lock().unwrap();
+            let list = events
+                .iter_mut()
+                .find(|event| event.kind == KIND_NIP65_RELAY_LIST)
+                .unwrap();
+            *list = NostrTransportEvent::new_unsigned_at(
+                account.clone(),
+                KIND_NIP65_RELAY_LIST,
+                vec![
+                    vec!["r".into(), healthy.into()],
+                    vec!["r".into(), stalled.into()],
+                ],
+                String::new(),
+                list.created_at,
+            );
+        }
+        let directory = app.directory();
+        if prewarmed {
+            directory
+                .prewarm_group_member_key_packages(&member)
+                .await
+                .unwrap();
+        }
+
+        fetcher.leave_unanswered(stalled);
+        *fetcher.stalled_endpoint.lock().unwrap() = Some(stalled.into());
+        fetcher.requests.lock().unwrap().clear();
+        let (entered, release) = fetcher.hold_fetches_for_kind(KIND_NIP65_RELAY_LIST);
+        let packages_entered = Arc::new(tokio::sync::Notify::new());
+        let signal = packages_entered.clone();
+        fetcher.never_answer(move |request| {
+            if request
+                .queries
+                .iter()
+                .any(|query| query.kind == KIND_MARMOT_KEY_PACKAGE)
+            {
+                signal.notify_one();
+            }
+            false
+        });
+        let (packages, early) =
+            tokio::join!(directory.resolve_member_key_packages(&member), async {
+                tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                    .await
+                    .unwrap();
+                let (entered, pending_release) =
+                    fetcher.hold_fetches_for_kind(KIND_NIP65_RELAY_LIST);
+                let release = if listed_stalled {
+                    release.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                        .await
+                        .unwrap();
+                    pending_release
+                } else {
+                    release
+                };
+                let early =
+                    tokio::time::timeout(Duration::from_millis(100), packages_entered.notified())
+                        .await;
+                release.notify_one();
+                early
+            });
+        assert_eq!(packages.unwrap().len(), 1);
+        assert!(
+            early.is_err(),
+            "KeyPackages were read before route selection"
+        );
+        {
+            let requests = fetcher.requests.lock().unwrap();
+            let reads = requests
+                .iter()
+                .filter(|request| {
+                    request.queries.iter().any(|query| {
+                        query.authors.contains(account)
+                            && matches!(query.kind, KIND_NIP65_RELAY_LIST | KIND_MARMOT_KEY_PACKAGE)
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reads.len(),
+                if listed_stalled { 3 } else { 2 },
+                "prewarmed={prewarmed}, listed_stalled={listed_stalled}: {reads:#?}"
+            );
+            assert_eq!(
+                reads[0].endpoints,
+                [
+                    TransportEndpoint(healthy.into()),
+                    TransportEndpoint(stalled.into())
+                ]
+            );
+            assert!(
+                reads[0]
+                    .queries
+                    .iter()
+                    .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
+            );
+            if listed_stalled {
+                assert_eq!(reads[1].endpoints, [TransportEndpoint(stalled.into())]);
+                assert!(
+                    reads[1]
+                        .queries
+                        .iter()
+                        .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
+                );
+            }
+            key_package_read(reads.last().unwrap());
+        }
+        app.close_storage().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbox_reads_keep_author_sets() {
+    let healthy = "wss://shared.example";
+    let stalled = "wss://stalled.example";
+    let outbox = "wss://outbox.example";
+    let (_dir, app, accounts, fetcher) =
+        member_resolution_fixture_with_relays(2, false, vec![healthy.into(), stalled.into()]).await;
+    let first = &accounts[0].account_id_hex;
+    let second = &accounts[1].account_id_hex;
+    let mut discovery = Vec::new();
+    let mut outbox_events = Vec::new();
+    for mut event in fetcher.events.lock().unwrap().iter().cloned() {
+        match event.kind {
+            KIND_NIP65_RELAY_LIST => {
+                if &event.pubkey == second {
+                    event.tags.clear();
+                }
+                event.tags.push(vec!["r".into(), outbox.into()]);
+                discovery.push(event);
+            }
+            KIND_MARMOT_INBOX_RELAY_LIST => {
+                fetcher
+                    .events_only_in_single_author
+                    .lock()
+                    .unwrap()
+                    .insert(event.id.clone());
+                outbox_events.push(event);
+            }
+            _ => outbox_events.push(event),
+        }
+    }
+    fetcher
+        .events_by_endpoint
+        .lock()
+        .unwrap()
+        .extend([(healthy.into(), discovery), (outbox.into(), outbox_events)]);
+    fetcher.leave_unanswered(stalled);
+    let packages = app
+        .directory()
+        .resolve_member_key_packages(&[first, second])
+        .await
+        .unwrap();
+    assert_eq!(packages.len(), 2, "both outbox inbox lists must be found");
+    app.close_storage().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_create_after_prewarm_decides_on_current_routes() {
     for status in [
