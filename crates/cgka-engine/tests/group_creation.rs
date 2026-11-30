@@ -2842,6 +2842,149 @@ async fn create_group_rejects_invitee_keypackage_with_excessive_lifetime_range()
     );
 }
 
+fn parse_key_package(kp: &cgka_traits::engine::KeyPackage) -> MlsKeyPackage {
+    let MlsMessageBodyIn::KeyPackage(kp) = MlsMessageIn::tls_deserialize_exact(kp.bytes())
+        .unwrap()
+        .extract()
+    else {
+        panic!("expected an MLS KeyPackage");
+    };
+    kp.validate(
+        &openmls_rust_crypto::RustCrypto::default(),
+        ProtocolVersion::Mls10,
+    )
+    .unwrap()
+}
+
+/// `template` re-signed under a fresh key with `lifetime`: a KeyPackage of
+/// `account` whose leaf stays the Add's own leaf, since nobody holds its key
+/// to commit with it once it is in a group.
+fn key_package_with_lifetime(
+    template: &cgka_traits::engine::KeyPackage,
+    account: &[u8],
+    lifetime: Lifetime,
+) -> cgka_traits::engine::KeyPackage {
+    let template = parse_key_package(template);
+    let leaf = template.leaf_node();
+    let scheme = cgka_engine::DEFAULT_CIPHERSUITE.signature_algorithm();
+    let signer = SignatureKeyPair::new(scheme).unwrap();
+    let mut dictionary = leaf
+        .extensions()
+        .app_data_dictionary()
+        .unwrap()
+        .dictionary()
+        .clone();
+    let template_proof = dictionary
+        .get(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID)
+        .unwrap();
+    let created_at = u64::from_be_bytes(template_proof[32..40].try_into().unwrap());
+    let proof = account_identity_proof_component(
+        &pad32(account),
+        signer.public(),
+        cgka_engine::DEFAULT_CIPHERSUITE,
+        scheme,
+        created_at,
+        proof_signer(account).as_ref(),
+    )
+    .unwrap();
+    dictionary.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
+    let mut extensions = leaf.extensions().clone();
+    extensions
+        .add_or_replace(Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dictionary),
+        ))
+        .unwrap();
+    let bundle = MlsKeyPackage::builder()
+        .leaf_node_capabilities(leaf.capabilities().clone())
+        .leaf_node_extensions(extensions)
+        .key_package_lifetime(lifetime)
+        .build(
+            cgka_engine::DEFAULT_CIPHERSUITE,
+            &openmls_rust_crypto::OpenMlsRustCrypto::default(),
+            &signer,
+            CredentialWithKey {
+                credential: leaf.credential().clone(),
+                signature_key: signer.public().into(),
+            },
+        )
+        .unwrap();
+    cgka_traits::engine::KeyPackage::new(
+        MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap(),
+    )
+    .with_protocol_profile(ProtocolProfile::Current)
+}
+
+/// A member who never committed after being added keeps the Add's leaf, and
+/// with it the lifetime of the KeyPackage it was added by. Once that lifetime
+/// ends, the member is still a member, so it must not keep anyone else from
+/// joining: a Welcome's tree is joined without judging the lifetimes of the
+/// leaves already in it (RFC 9420 §7.3). Before this, every Welcome into such a
+/// group failed for every invitee, as an ignored delivery classed
+/// `invalid_encoding`.
+#[tokio::test]
+async fn welcome_joins_a_group_whose_dormant_member_key_package_lifetime_ended() {
+    let mut alice = build_current_client(b"alice");
+    let mut dave = build_current_client(b"dave");
+    let mut carol = build_current_client(b"carol");
+
+    let unix_now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    // The lifetime must outlast the Add and end before the Welcome, so only
+    // the re-signing and the Add run inside it.
+    let template = dave.fresh_key_package().await.unwrap();
+    let not_after = unix_now() + 3;
+    let dormant_kp = key_package_with_lifetime(
+        &template,
+        b"dave",
+        Lifetime::init(not_after - 3_600, not_after),
+    );
+    let (group_id, _) = alice
+        .create_group(CreateGroupRequest {
+            name: "dormant member".into(),
+            description: "".into(),
+            members: vec![dormant_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+
+    // OpenMLS judges lifetimes on the system clock.
+    while unix_now() <= not_after {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let SendResult::GroupEvolution {
+        welcomes, pending, ..
+    } = alice
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: vec![carol.fresh_key_package().await.unwrap()],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    let carol_welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
+    alice.confirm_published(pending).await.unwrap();
+
+    join_raw(&mut carol, carol_welcome).await.unwrap();
+    assert_eq!(
+        carol.epoch(&group_id).unwrap(),
+        alice.epoch(&group_id).unwrap()
+    );
+    assert_eq!(carol.members(&group_id).unwrap().len(), 3);
+}
+
 #[test]
 fn engine_builder_defaults_to_current_and_requires_explicit_legacy_fixture_seam() {
     let current = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())

@@ -1853,8 +1853,14 @@ impl<S: StorageProvider> Engine<S> {
                 self.clear_live_openmls_group_on_storage(storage, &group_id)?;
             }
 
-            let staged = processed
-                .into_staged_welcome(&provider, None)
+            // A leaf still carries its KeyPackage's lifetime until its member
+            // commits, so a member who never does outlives it. Judging those
+            // lifetimes here would refuse every later Welcome into the group
+            // (RFC 9420 §7.3 notes this). Each was judged when its Add was
+            // committed and when every member applied it.
+            let staged = openmls::group::JoinBuilder::new(&provider, processed)
+                .skip_lifetime_validation()
+                .build()
                 .map_err(classify_openmls_welcome_error)?;
             let welcome_sender = staged
                 .welcome_sender()

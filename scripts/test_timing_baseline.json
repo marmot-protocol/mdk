@@ -81,6 +81,9 @@
     "crates/cgka-engine/tests/deferred_peel_lifecycle.rs": {
       "short_timeout": 1
     },
+    "crates/cgka-engine/tests/group_creation.rs": {
+      "sleep": 1
+    },
     "crates/cgka-engine/tests/publish_lifecycle.rs": {
       "sleep": 1
     },
