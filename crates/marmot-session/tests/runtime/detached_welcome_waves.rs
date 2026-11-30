@@ -530,14 +530,22 @@ async fn an_interrupted_maintenance_release_stays_owed() {
     wall.set(300_000 + 3_600);
     runtime.run_due_maintenance().await.unwrap();
     let mut waves = runtime.take_prepared_welcome_tasks();
-    assert_eq!(waves.len(), 2, "maintenance releases each group's Welcome");
-    let at = waves
+    let frank_at = waves
         .iter()
         .position(|wave| wave.message_ids() == std::slice::from_ref(&frank))
         .expect("frank's Welcome is released as a wave of its own");
-    let frank_wave = waves.remove(at);
-    let grace_wave = waves.pop().unwrap();
-    assert_eq!(grace_wave.message_ids(), std::slice::from_ref(&grace));
+    let frank_wave = waves.remove(frank_at);
+    let grace_at = waves
+        .iter()
+        .position(|wave| wave.message_ids() == std::slice::from_ref(&grace))
+        .expect("grace's Welcome is released as a wave of its own");
+    let grace_wave = waves.remove(grace_at);
+    for wave in waves {
+        runtime
+            .finish_welcome_publish_task(wave.run().await)
+            .await
+            .unwrap();
+    }
     runtime.abandon_welcome_publish_task(std::slice::from_ref(&frank));
     drop(frank_wave);
     runtime.run_due_maintenance().await.unwrap();
@@ -862,6 +870,12 @@ async fn a_remaining_pass_cut_short_keeps_the_settled_acceptance() {
     assert_eq!(welcome_publishes(&adapter).len(), tried, "no retry before backoff");
     wall.set(300_000 + 31);
     runtime.run_due_maintenance().await.unwrap();
+    for task in runtime.take_prepared_welcome_tasks() {
+        runtime
+            .finish_welcome_publish_task(task.run().await)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         inbox_target(&runtime, &welcome, SLOW_INBOX),
         (cgka_traits::TransportFanoutAttemptState::Accepted, 2),

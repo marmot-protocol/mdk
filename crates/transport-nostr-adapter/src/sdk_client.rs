@@ -55,23 +55,34 @@ const SDK_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// retry budget. The SDK default adaptively grows to 60 seconds, which leaves
 /// queued messages idle long after mobile connectivity has returned.
 const SDK_RELAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-// nostr-sdk 0.44 waits up to 10s for each relay's OK response. Keep this
-// wrapper above that so SDK endpoint-level success/failure results surface
-// instead of a MDK-level timeout masking them.
-const SDK_RELAY_PUBLISH_WAIT: Duration = Duration::from_secs(12);
-/// Publishing to relays is best-effort over a flaky network: retry the send a
-/// few times (with a short backoff) before giving up, so a single slow relay
-/// doesn't fail the whole publish.
-const SDK_RELAY_PUBLISH_ATTEMPTS: usize = 3;
-const SDK_RELAY_PUBLISH_RETRY_BACKOFF: Duration = Duration::from_millis(600);
-/// Overall wall-clock ceiling for a single `publish_event` fan-out. The
-/// per-relay connect/send/retry budget above still applies to each relay, but
-/// the whole publish aborts and returns once this elapses. Without it, a publish
-/// to relays that are all unreachable (or that cannot meet `required_acks`)
-/// waits out every relay's full retry budget (~38s) before failing; this bounds
-/// that degraded case. Sized to still allow a slow relay one full connect plus
-/// send attempt (`SDK_RELAY_CONNECT_WAIT + SDK_RELAY_PUBLISH_WAIT`) with margin.
+/// Per-attempt SDK `OK` / authentication wait passed explicitly to `nostr-sdk`.
+/// Kept strictly below `SDK_RELAY_PUBLISH_WAIT` so SDK endpoint-level
+/// success/failure results surface before MDK's per-attempt wrapper fires.
+const SDK_RELAY_SDK_OK_WAIT: Duration = Duration::from_secs(6);
+/// Outer wrapper timeout for a single relay publish attempt.
+const SDK_RELAY_PUBLISH_WAIT: Duration = Duration::from_secs(7);
+/// Publishing to relays is best-effort over a flaky network: retry once (with
+/// a short backoff) within the overall publish deadline so a transient failure
+/// can recover without attempt 2 ever being aborted mid-flight by the outer
+/// ceiling.
+const SDK_RELAY_PUBLISH_ATTEMPTS: usize = 2;
+const SDK_RELAY_PUBLISH_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// Overall wall-clock ceiling for a single `publish_event` fan-out. Sized
+/// strictly above the worst-case single-relay connect + all send attempts +
+/// retry backoffs (`5s + 2 * 7s + 0.5s = 19.5s < 20s`) so a silent relay
+/// finishes its retry loop cleanly instead of being aborted mid-attempt.
 const SDK_RELAY_PUBLISH_OVERALL_WAIT: Duration = Duration::from_secs(20);
+
+// Pin the publish timeout hierarchy at compile time so inner retries can never
+// exceed the outer ceiling and force mid-flight socket teardown.
+const _: () = {
+    assert!(SDK_RELAY_PUBLISH_ATTEMPTS >= 2);
+    assert!(SDK_RELAY_PUBLISH_WAIT.as_millis() > SDK_RELAY_SDK_OK_WAIT.as_millis());
+    let per_relay_worst_ms = SDK_RELAY_CONNECT_WAIT.as_millis()
+        + SDK_RELAY_PUBLISH_WAIT.as_millis() * (SDK_RELAY_PUBLISH_ATTEMPTS as u128)
+        + SDK_RELAY_PUBLISH_RETRY_BACKOFF.as_millis() * ((SDK_RELAY_PUBLISH_ATTEMPTS - 1) as u128);
+    assert!(per_relay_worst_ms < SDK_RELAY_PUBLISH_OVERALL_WAIT.as_millis());
+};
 /// Whole-batch ceiling. Individual events retain the existing 20-second
 /// ceiling, while a pathological multi-event teardown cannot multiply that
 /// bound without limit.
@@ -3268,8 +3279,16 @@ impl NostrSdkRelayClient {
                     .client
                     .send_event(event)
                     .to([endpoint.clone()])
+                    .ok_timeout(SDK_RELAY_SDK_OK_WAIT)
+                    .authentication_timeout(SDK_RELAY_SDK_OK_WAIT)
                     .await
-                    .map_err(|_| local_failure("send event failed"))?;
+                    .map_err(|error| {
+                        if error.kind() == SdkErrorKind::Timeout {
+                            local_failure("send event timed out")
+                        } else {
+                            local_failure("send event failed")
+                        }
+                    })?;
                 let remote = output.failed.get(endpoint).map(String::as_str);
                 if relay_endpoint_publish_accepted(output.success.contains_key(endpoint), remote) {
                     Ok(typed_relay_ack_kind(output.success.get(endpoint)))
@@ -3299,7 +3318,12 @@ impl NostrSdkRelayClient {
                     .await
                     .map_err(|_| local_failure("send event failed"))?
                     .ok_or_else(|| local_failure("send event failed"))?;
-                match relay.send_event(event).await {
+                match relay
+                    .send_event(event)
+                    .ok_timeout(SDK_RELAY_SDK_OK_WAIT)
+                    .authentication_timeout(SDK_RELAY_SDK_OK_WAIT)
+                    .await
+                {
                     Ok(output) => Ok(typed_relay_ack_kind(Some(output.status()))),
                     Err(error) if error.kind() == SdkErrorKind::Rejected => {
                         let message = error.to_string();
@@ -3308,6 +3332,9 @@ impl NostrSdkRelayClient {
                         } else {
                             Err(relay_failure(&message))
                         }
+                    }
+                    Err(error) if error.kind() == SdkErrorKind::Timeout => {
+                        Err(local_failure("send event timed out"))
                     }
                     // Do not classify local transport errors by their Display,
                     // which may contain a URL or describe an ambiguous send.
@@ -10634,20 +10661,20 @@ mod tests {
 
     #[test]
     fn publish_timeout_exceeds_sdk_ok_wait() {
-        assert!(SDK_RELAY_PUBLISH_WAIT > Duration::from_secs(10));
+        assert!(SDK_RELAY_PUBLISH_WAIT > SDK_RELAY_SDK_OK_WAIT);
     }
 
     #[test]
-    fn publish_overall_wait_bounds_degraded_publish_below_per_relay_budget() {
+    fn publish_overall_wait_accommodates_full_per_relay_retry_budget() {
         // Worst case a single relay can occupy: one connect plus every send
         // attempt and the backoffs between them.
         let per_relay_worst = SDK_RELAY_CONNECT_WAIT
             + SDK_RELAY_PUBLISH_WAIT * SDK_RELAY_PUBLISH_ATTEMPTS as u32
             + SDK_RELAY_PUBLISH_RETRY_BACKOFF * (SDK_RELAY_PUBLISH_ATTEMPTS as u32 - 1);
-        // The overall ceiling must cap the degraded fan-out below that budget...
-        assert!(SDK_RELAY_PUBLISH_OVERALL_WAIT < per_relay_worst);
-        // ...while still allowing a slow relay one full connect + send attempt.
-        assert!(SDK_RELAY_PUBLISH_OVERALL_WAIT >= SDK_RELAY_CONNECT_WAIT + SDK_RELAY_PUBLISH_WAIT);
+        // Every attempt + backoff + connect must fit strictly inside the outer
+        // ceiling so a silent relay completes its retry loop instead of being
+        // aborted mid-attempt.
+        assert!(per_relay_worst < SDK_RELAY_PUBLISH_OVERALL_WAIT);
     }
 
     #[tokio::test]
@@ -10854,13 +10881,29 @@ mod tests {
             stored_ids.lock().await.contains(&expected_id),
             "the relay must receive the event before withholding OK"
         );
-        advance(SDK_RELAY_PUBLISH_OVERALL_WAIT + Duration::from_secs(1)).await;
+        let started = tokio::time::Instant::now();
         let err = publish
             .await
             .expect("publish task must not panic")
             .expect_err("a relay withholding OK should miss the required ack deadline");
 
-        assert!(err.to_string().contains("publish timed out"));
+        let expected_min_elapsed = SDK_RELAY_SDK_OK_WAIT * SDK_RELAY_PUBLISH_ATTEMPTS as u32
+            + SDK_RELAY_PUBLISH_RETRY_BACKOFF * (SDK_RELAY_PUBLISH_ATTEMPTS as u32 - 1);
+        assert!(
+            started.elapsed() >= expected_min_elapsed,
+            "all retry attempts and backoffs must run (elapsed {:?}, expected >= {:?})",
+            started.elapsed(),
+            expected_min_elapsed
+        );
+        assert!(
+            started.elapsed() < SDK_RELAY_PUBLISH_OVERALL_WAIT,
+            "all retry attempts must complete before the outer ceiling (elapsed {:?})",
+            started.elapsed()
+        );
+        assert!(
+            !err.to_string().contains("publish timed out"),
+            "outer ceiling must not abort attempt 2 mid-flight, got: {err}"
+        );
         assert_eq!(
             err.publish_message_id().unwrap().as_slice(),
             hex::decode(expected_id).unwrap()
@@ -12197,7 +12240,7 @@ mod tests {
         // Advance that clock, then observe actual retry EVENTs before sending
         // any OK; an expired first SDK wait is never treated as still active.
         tokio::time::pause();
-        advance(Duration::from_secs(11)).await;
+        advance(SDK_RELAY_SDK_OK_WAIT + Duration::from_secs(1)).await;
         advance(SDK_RELAY_PUBLISH_RETRY_BACKOFF).await;
         tokio::time::resume();
         while attempts.values().any(|count| *count < 2) {
@@ -12217,9 +12260,10 @@ mod tests {
         );
         assert!(!publish.is_finished());
 
-        // Admit the refill late enough that its legitimate ACK can follow the
-        // first cohort's deadline, while its own SDK ACK wait remains live.
-        let release_at = started + Duration::from_secs(17);
+        // Admit the refill while the first cohort's retry attempt is still live,
+        // then advance past the first cohort's overall deadline while the refill
+        // keeps its own fresh deadline and retry window.
+        let release_at = started + Duration::from_secs(11);
         assert!(tokio::time::Instant::now() < release_at);
         tokio::time::pause();
         advance(release_at.saturating_duration_since(tokio::time::Instant::now())).await;
@@ -12241,6 +12285,8 @@ mod tests {
         // Receiving raw OK notifications alone would be an earlier boundary.
 
         tokio::time::pause();
+        advance(SDK_RELAY_SDK_OK_WAIT + Duration::from_secs(1)).await;
+        advance(SDK_RELAY_PUBLISH_RETRY_BACKOFF).await;
         advance(
             (started + Duration::from_secs(21))
                 .saturating_duration_since(tokio::time::Instant::now()),

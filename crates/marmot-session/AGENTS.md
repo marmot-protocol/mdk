@@ -30,14 +30,19 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
   engine's own stateless crypto provider, for a backup written off the account worker.
 - `runtime.rs` — `AccountDeviceRuntime` plus its effect aggregates (`AccountDeviceEffects`, `AccountIngestEffects`,
   `PublishFailure`, `PendingResolution`), durable maintenance, and KeyPackage generator upgrades.
+  Frozen `OutboundFanout` retries keep below-quorum and unconfirmed (`FanoutMlsState::Pending(_)`) `RetryableUnavailable`
+  targets on prompt `5s` retries (never expiring `Pending` commits), while already-confirmed commits and accepted
+  application messages use bounded exponential backoff (`5s -> 10s -> 20s -> ... -> 1h`) for `RetryableUnavailable`
+  secondary catch-up targets, (`30s -> 60s -> ... -> 1h`) for `PossiblyExposed`, and a 24h secondary catch-up retention
+  TTL measured from first acceptance (`OutboundFanout::abandon_secondary_targets`).
   - `runtime/fanout_tails.rs` — detached background completion for quorum-met `OutboundFanout` secondary relays.
     With `set_detached_outbound_fanout_tails(true)`, `drive_outbound_fanout` moves still-in-flight secondary relay
     futures into a `PreparedOutboundFanoutTail` once quorum is met and MLS is no longer `Pending`, reserving their
     target indices in memory while durable SQLite status stays `Attempting`. Foreground retries and retry delays skip
     reserved indices so no concurrent retry races an in-flight send; `finish_outbound_fanout_tail` reconciles late
-    receipts without counting a new attempt and retires settled fanouts, while `abandon_outbound_fanout_tail` (or
-    process restart) drops only the reservation so durable `Attempting` targets retry with exposure preserved
-    (`formal/liveness/OutboundFanout.tla`).
+    receipts without counting a new attempt, applies the 24h secondary retention TTL if expired, and retires settled
+    fanouts, while `abandon_outbound_fanout_tail` (or process restart) drops only the reservation so durable
+    `Attempting` targets retry with exposure preserved (`formal/liveness/OutboundFanout.tla`).
   - `runtime/slot_announcement.rs` — the slot-announcement gate (mdk#2628 3.4): while the host names a device group,
     no KeyPackage reaches this device's slot until this device's own roster entry there names it. Maintenance
     announces first.
@@ -133,7 +138,10 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     With `set_detached_welcome_waves` on (the app's account worker, mdk#3466), every Welcome wave with a relay
     attempt to make is prepared and reserved on the runtime, and left for the host to run beside it
     (`take_prepared_welcome_tasks`): a founding create's, a host's owed Welcomes, the confirming pass's released
-    ones, maintenance's watched release and the startup retry. The task holds the adapter, clock and prepared
+    ones, maintenance's retry of stored Welcome fanouts (`retry_confirmed_transport_fanouts`), maintenance's watched
+    release and the startup retry. Unmet Welcome retry records keep `bounded_until` aligned to `deliver_until` (and
+    legacy 24h rows are extended rather than deleted) so `attempt_count` and hourly exponential backoff do not reset
+    daily; once a Welcome meets `required_acks`, `bounded_until` clamps to 24h for secondary inbox catch-up. The task holds the adapter, clock and prepared
     attempts, plus the session-owned Welcome holds and native-selection gate. Each queued adapter start waits for native
     selection to finish and checks its current hold; already-started I/O continues. The host finishes it in input
     order (`finish_welcome_publish_task`), after dropping the

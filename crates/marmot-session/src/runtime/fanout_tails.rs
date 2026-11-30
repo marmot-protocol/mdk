@@ -423,10 +423,22 @@ where
                 None => pass_accepted.push(relay_url),
             }
         }
+        let now_ms = self.wall_clock.now_ms();
+        let mut expired_secondary = false;
+        if is_secondary_retention_expired(&fanout, now_ms) {
+            let expirable = fanout
+                .outstanding_target_indexes()
+                .into_iter()
+                .filter(|&index| !self.outbound_fanout_target_detached(fanout.message_id(), index))
+                .collect::<Vec<_>>();
+            if !expirable.is_empty() && fanout.abandon_secondary_targets(&expirable)? > 0 {
+                expired_secondary = true;
+            }
+        }
         let mut output = AccountDeviceEffects::default();
         if updated {
             self.session
-                .put_observed_outbound_fanout(&mut fanout, self.wall_clock.now_ms())?;
+                .put_observed_outbound_fanout(&mut fanout, now_ms)?;
             let report = frozen_fanout_report(&fanout);
             self.record_audit_event(
                 fanout.group_id(),
@@ -447,6 +459,8 @@ where
                     ),
                 },
             );
+        } else if expired_secondary {
+            self.session.put_outbound_fanout(&fanout)?;
         }
         let fanout_outcome = fanout.outcome();
         if fanout_outcome.accepted_targets > 0 {
