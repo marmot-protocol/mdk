@@ -2755,7 +2755,7 @@ async fn baseline_marks_an_invalid_member_identity_as_partial_and_counts_account
 
         let mut invalid = group.clone();
         invalid.members[0].id = cgka_traits::types::MemberId::new(Vec::new());
-        capture.baseline(&invalid, None, BaselineReason::Opened, None);
+        capture.baseline(&invalid, None, None, BaselineReason::Opened, None);
         let Event::GroupBaseline(row) = &capture.rows[0].fields().event else {
             panic!("expected baseline");
         };
@@ -2767,7 +2767,7 @@ async fn baseline_marks_an_invalid_member_identity_as_partial_and_counts_account
         // an identity fault: the baseline lists and counts the account once.
         let mut second_device = group;
         second_device.members.push(second_device.members[0].clone());
-        capture.baseline(&second_device, None, BaselineReason::Opened, None);
+        capture.baseline(&second_device, None, None, BaselineReason::Opened, None);
         let Event::GroupBaseline(row) = &capture.rows[1].fields().event else {
             panic!("expected baseline");
         };
@@ -2777,4 +2777,97 @@ async fn baseline_marks_an_invalid_member_identity_as_partial_and_counts_account
     })
     .await
     .expect("bounded baseline identity scenario");
+}
+
+/// A device that has not committed since its Add keeps the leaf its
+/// KeyPackage built, and that KeyPackage's lifetime with it. Once the lifetime
+/// ends, a joiner that judges it refuses every Welcome into the group, so the
+/// baseline is followed by a row naming each such account with that
+/// lifetime's end, and nothing for an account whose leaves have all committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn added_leaves_name_an_invitee_still_on_its_added_leaf() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut scenario = Scenario::new().await;
+        let group_id = scenario.create().await;
+        let rows = &scenario.sender_capture().rows;
+        let (at, added) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(at, row)| match &row.fields().event {
+                Event::GroupAddedLeaves(added) => Some((at, added.clone())),
+                _ => None,
+            })
+            .expect("added leaves row");
+        assert!(matches!(
+            &rows[at - 1].fields().event,
+            Event::GroupBaseline(baseline) if baseline.reason == BaselineReason::Created
+        ));
+        assert_eq!(added.reason, BaselineReason::Created);
+        assert!(added.members_complete);
+
+        // Bob was added and has not joined, let alone committed. Alice's
+        // founding commit replaced the leaf she created the group with.
+        let bob = cgka_traits::types::MemberId::new(hex::decode(&scenario.bob_id).unwrap());
+        let not_after = scenario
+            .alice
+            .runtime
+            .member_add_leaf_not_afters(&group_id)
+            .unwrap()[&bob];
+        assert_eq!(
+            added.members,
+            vec![AddedLeafMember {
+                member_ref: MemberRef::from_member_identity(bob.as_slice()).unwrap(),
+                add_leaf_not_after: not_after.into(),
+            }]
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(not_after > now, "a fresh KeyPackage has not expired");
+    })
+    .await
+    .expect("bounded added leaves scenario");
+}
+
+/// More accounts than a row holds keep the earliest lifetimes, the ones
+/// holding invites back, listed in member order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn added_leaves_past_the_member_limit_keep_the_earliest_lifetimes() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut scenario = Scenario::new().await;
+        let group_id = scenario.create().await;
+        let group = scenario.alice.runtime.group_record(&group_id).unwrap();
+        let account = |i: u64| cgka_traits::types::MemberId::new(vec![i as u8 + 1; 32]);
+        let not_afters = (0..=MAX_MEMBERS as u64)
+            .map(|i| (account(i), 1_000 + i))
+            .collect::<HashMap<_, _>>();
+        let mut capture = probe();
+        capture.baseline(
+            &group,
+            None,
+            Some(&not_afters),
+            BaselineReason::Opened,
+            None,
+        );
+        let Event::GroupAddedLeaves(row) = &capture.rows[1].fields().event else {
+            panic!("expected added leaves after the baseline");
+        };
+        assert!(!row.members_complete);
+        assert_eq!(row.members.len(), MAX_MEMBERS);
+        assert!(
+            row.members
+                .windows(2)
+                .all(|pair| pair[0].member_ref < pair[1].member_ref)
+        );
+        let latest =
+            MemberRef::from_member_identity(account(MAX_MEMBERS as u64).as_slice()).unwrap();
+        assert!(
+            row.members.iter().all(|member| member.member_ref != latest),
+            "the latest lifetime is the one left out"
+        );
+        assert_eq!(capture.invalid, 0);
+    })
+    .await
+    .expect("bounded added leaves limit scenario");
 }

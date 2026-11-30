@@ -486,6 +486,20 @@ pub(super) fn validate(record: &RecordFields) -> Result<(), ContractError> {
                 _ => return Err(ContractError::rule("partial baseline inventory counts")),
             }
         }
+        Event::GroupAddedLeaves(e) => {
+            require(has_group, "added leaves require group")?;
+            require(
+                e.members.len() <= MAX_MEMBERS
+                    && e.members
+                        .windows(2)
+                        .all(|w| w[0].member_ref < w[1].member_ref),
+                "members must be bounded, sorted and unique",
+            )?;
+            require(
+                e.members_complete || e.members.len() == MAX_MEMBERS,
+                "incomplete added leaves must stop at the member limit",
+            )?;
+        }
     }
     Ok(())
 }

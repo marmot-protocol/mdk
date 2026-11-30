@@ -5805,6 +5805,36 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
+    /// Each account in `group_id`'s current tree that holds a leaf still the
+    /// one its Add built from a KeyPackage, with the earliest such
+    /// KeyPackage's `Lifetime.not_after`, in Unix seconds: devices that have
+    /// not committed or sent an Update since they were added. This device's
+    /// own leaf counts like any other. Advisory; it authorizes nothing.
+    pub fn member_add_leaf_not_afters(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<HashMap<MemberId, u64>, EngineError> {
+        self.with_live_mls_group(group_id, |group| {
+            let mut earliest = HashMap::new();
+            for member in group.members() {
+                let leaf = group
+                    .public_group()
+                    .leaf(member.index)
+                    .ok_or_else(|| EngineError::Other("selected member leaf unavailable".into()))?;
+                let Some(lifetime) = add_leaf_lifetime(leaf)? else {
+                    continue;
+                };
+                earliest
+                    .entry(crate::identity::validated_member_id_of_leaf(leaf)?)
+                    .and_modify(|not_after: &mut u64| {
+                        *not_after = (*not_after).min(lifetime.not_after());
+                    })
+                    .or_insert(lifetime.not_after());
+            }
+            Ok(earliest)
+        })
+    }
+
     /// Return the current Marmot admin policy keys mirrored from signed MLS
     /// group state.
     pub fn admin_pubkeys(&self, group_id: &GroupId) -> Result<Vec<[u8; 32]>, EngineError> {

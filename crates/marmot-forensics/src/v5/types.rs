@@ -630,6 +630,31 @@ pub struct GroupBaselineInventory {
     pub failed_read_count: Option<u32>,
 }
 
+/// The accounts in a group holding a leaf no commit or Update has replaced
+/// since its Add, read from the tree at `epoch` beside each `group_baseline`.
+/// Such a leaf keeps the lifetime of the KeyPackage its Add built it from, and
+/// a joiner that judges those lifetimes refuses every Welcome into the group
+/// once one has passed, so this names the member holding invites back. An
+/// empty list means no such leaf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupAddedLeaves {
+    pub reason: BaselineReason,
+    pub epoch: U64String,
+    pub members: Vec<AddedLeafMember>,
+    /// False only when `members` stopped at [`MAX_MEMBERS`].
+    pub members_complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddedLeafMember {
+    pub member_ref: MemberRef,
+    /// The earliest KeyPackage `Lifetime.not_after`, in Unix seconds, among
+    /// this account's leaves still as their Add built them.
+    pub add_leaf_not_after: U64String,
+}
+
 /// A successful local writer open. Producer provenance and source/session identity
 /// are on the enclosing record; this row makes no completeness or uptime claim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +752,7 @@ pub enum Event {
     AppGroupUpdateFinished(AppGroupUpdateFinished),
     GroupBaseline(GroupBaseline),
     GroupBaselineInventory(GroupBaselineInventory),
+    GroupAddedLeaves(GroupAddedLeaves),
     Operational(Box<OperationalEvent>),
 }
 
@@ -750,6 +776,7 @@ enum WelcomeEvent {
     AppGroupUpdateFinished(AppGroupUpdateFinished),
     GroupBaseline(GroupBaseline),
     GroupBaselineInventory(GroupBaselineInventory),
+    GroupAddedLeaves(GroupAddedLeaves),
 }
 
 impl Serialize for Event {
@@ -777,6 +804,7 @@ impl Serialize for Event {
             Event::AppGroupUpdateFinished(e) => WelcomeEvent::AppGroupUpdateFinished(e.clone()),
             Event::GroupBaseline(e) => WelcomeEvent::GroupBaseline(e.clone()),
             Event::GroupBaselineInventory(e) => WelcomeEvent::GroupBaselineInventory(e.clone()),
+            Event::GroupAddedLeaves(e) => WelcomeEvent::GroupAddedLeaves(e.clone()),
             Event::Operational(e) => return e.serialize(serializer),
         };
         welcome.serialize(serializer)
@@ -812,6 +840,7 @@ impl<'de> Deserialize<'de> for Event {
                 | "app_group_update_finished"
                 | "group_baseline"
                 | "group_baseline_inventory"
+                | "group_added_leaves"
         ) {
             let e: WelcomeEvent =
                 serde_json::from_value(value).map_err(serde::de::Error::custom)?;
@@ -833,6 +862,7 @@ impl<'de> Deserialize<'de> for Event {
                 WelcomeEvent::AppGroupUpdateFinished(e) => Event::AppGroupUpdateFinished(e),
                 WelcomeEvent::GroupBaseline(e) => Event::GroupBaseline(e),
                 WelcomeEvent::GroupBaselineInventory(e) => Event::GroupBaselineInventory(e),
+                WelcomeEvent::GroupAddedLeaves(e) => Event::GroupAddedLeaves(e),
             })
         } else {
             Ok(Event::Operational(Box::new(

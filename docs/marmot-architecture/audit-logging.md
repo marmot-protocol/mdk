@@ -26,7 +26,8 @@ records new Welcome evidence. It keeps the existing best-effort recorder semanti
 failure never interrupts the engine, and the file remains local until the host configures
 delivery. Existing v4 files are preserved and remain enumerable.
 On a hydrated account open or a live audit enable, at most 64 stored groups receive
-`group_baseline` rows. The account-scoped `group_baseline_inventory` row reports how many were
+`group_baseline` rows, each followed by a `group_added_leaves` row naming the accounts that still hold a leaf as
+their Add built it, with that KeyPackage's lifetime end. The account-scoped `group_baseline_inventory` row reports how many were
 eligible, selected, omitted by that cap, and unreadable; these are read counts, not durable-write
 claims. A failed group enumeration leaves all four counts unknown.
 
