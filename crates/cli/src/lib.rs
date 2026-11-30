@@ -1419,6 +1419,16 @@ fn app_for_role(
     if let Some(ms) = wn_dev_settlement_quiescence_ms()? {
         config = config.with_dev_settlement_quiescence_ms(ms);
     }
+    // Explicit test builds only: WN_DEV_DISCOVERY_INDEXERS (comma-separated)
+    // replaces the public discovery indexers, so end-to-end tests stay on
+    // their local relay.
+    if cfg!(feature = "test-policy-overrides")
+        && let Ok(value) = std::env::var("WN_DEV_DISCOVERY_INDEXERS")
+    {
+        let mut deployment = config.deployment.clone();
+        deployment.discovery_indexer_relays = value.split(',').map(str::to_owned).collect();
+        config = config.with_deployment(deployment);
+    }
     Ok(MarmotApp::with_relays_and_account_home_and_config(
         home,
         relay.into_iter().collect(),

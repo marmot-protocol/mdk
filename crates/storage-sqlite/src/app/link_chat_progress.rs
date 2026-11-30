@@ -13,6 +13,8 @@ pub struct LinkChatReport {
     pub digest: Vec<u8>,
     pub total: u32,
     pub remaining: u32,
+    /// The sender's chats closed to linked devices, which `total` leaves out.
+    pub closed: u32,
     pub expires_at: u64,
 }
 
@@ -22,6 +24,7 @@ pub struct LinkChatPage<'a> {
     pub revision: u32,
     pub page: u32,
     pub total: u32,
+    pub closed: u32,
     pub expires_at: u64,
     pub tokens: &'a [u8],
     pub message_id: &'a [u8],
@@ -32,6 +35,7 @@ pub struct LinkChatPage<'a> {
 pub struct ReceivedLinkChatReport {
     pub revision: u32,
     pub total: u32,
+    pub closed: u32,
     pub available_pages: u32,
 }
 
@@ -49,7 +53,8 @@ impl SqliteAppStorage {
     }
 
     /// Save the sender's scan before attempting its publication. A change to
-    /// remaining alone keeps the inventory revision so no pages need resending.
+    /// remaining alone keeps the inventory revision so no pages need resending;
+    /// a changed closed count is sent on every page, so it takes a new one.
     pub fn save_link_chat_report(
         &self,
         group: &str,
@@ -57,15 +62,16 @@ impl SqliteAppStorage {
     ) -> StorageResult<u32> {
         let group = canonical_group_id_hex(group);
         self.lock()?.query_row_cached(
-            "INSERT INTO link_chat_reports(group_id,slot,link_ref,digest,revision,total,remaining,expires_at)
-             VALUES(?1,?2,?3,?4,1,?5,?6,?7) ON CONFLICT(group_id,slot) DO UPDATE SET
+            "INSERT INTO link_chat_reports(group_id,slot,link_ref,digest,revision,total,remaining,expires_at,closed)
+             VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8) ON CONFLICT(group_id,slot) DO UPDATE SET
              revision=CASE WHEN link_ref!=excluded.link_ref THEN 1
-                           ELSE revision+(digest!=excluded.digest) END,
+                           ELSE revision+(digest!=excluded.digest OR closed!=excluded.closed) END,
              link_ref=excluded.link_ref,digest=excluded.digest,total=excluded.total,
-             remaining=excluded.remaining,expires_at=excluded.expires_at RETURNING revision",
+             remaining=excluded.remaining,expires_at=excluded.expires_at,closed=excluded.closed
+             RETURNING revision",
             params![
                 group.as_ref(), report.slot, report.link_ref, report.digest, report.total,
-                report.remaining, u64_to_i64(report.expires_at)?
+                report.remaining, u64_to_i64(report.expires_at)?, report.closed
             ],
             |row| row.get(0),
         ).storage()
@@ -77,7 +83,7 @@ impl SqliteAppStorage {
         let conn = self.lock()?;
         let mut stmt = conn
             .prepare_cached(
-                "SELECT slot,link_ref,digest,total,remaining,expires_at FROM link_chat_reports
+                "SELECT slot,link_ref,digest,total,remaining,expires_at,closed FROM link_chat_reports
              WHERE group_id=?1 AND expires_at>?2 ORDER BY slot",
             )
             .storage()?;
@@ -89,6 +95,7 @@ impl SqliteAppStorage {
                 digest: r.get(2)?,
                 total: r.get(3)?,
                 remaining: r.get(4)?,
+                closed: r.get(6)?,
                 expires_at: expiry
                     .try_into()
                     .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, expiry))?,
@@ -110,17 +117,21 @@ impl SqliteAppStorage {
         let group = group.as_ref();
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            let previous: Option<(String, u32, u32, i64)> = conn.query_row_cached(
-                "SELECT link_ref,revision,total,expires_at FROM link_chat_report_pages WHERE group_id=?1 LIMIT 1",
-                [group], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            let previous: Option<(String, u32, u32, i64, u32)> = conn.query_row_cached(
+                "SELECT link_ref,revision,total,expires_at,closed FROM link_chat_report_pages WHERE group_id=?1 LIMIT 1",
+                [group], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             ).optional().storage()?;
-            if let Some((link, revision, total, expiry)) = previous {
+            if let Some((link, revision, total, expiry, closed)) = previous {
                 let same_link = link == page.link_ref;
                 let same_revision = same_link && revision == page.revision;
                 if same_link && revision > page.revision {
                     return Ok(());
                 }
-                if same_revision && (total != page.total || i64_to_u64(expiry)? != page.expires_at) {
+                if same_revision
+                    && (total != page.total
+                        || closed != page.closed
+                        || i64_to_u64(expiry)? != page.expires_at)
+                {
                     return Ok(());
                 }
                 if !same_revision {
@@ -130,13 +141,13 @@ impl SqliteAppStorage {
                 }
             }
             conn.execute_cached(
-                "INSERT INTO link_chat_report_pages(group_id,link_ref,revision,page,total,expires_at,tokens,message_id)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(group_id,page) DO UPDATE SET
+                "INSERT INTO link_chat_report_pages(group_id,link_ref,revision,page,total,expires_at,tokens,message_id,closed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(group_id,page) DO UPDATE SET
                  tokens=excluded.tokens,message_id=excluded.message_id
                  WHERE tokens=excluded.tokens",
                  params![
                      group, page.link_ref, page.revision, page.page, page.total,
-                     u64_to_i64(page.expires_at)?, page.tokens, page.message_id
+                     u64_to_i64(page.expires_at)?, page.tokens, page.message_id, page.closed
                  ],
             ).storage()?;
             Ok(())
@@ -153,14 +164,15 @@ impl SqliteAppStorage {
         let group = canonical_group_id_hex(group);
         self.lock()?
             .query_row_cached(
-                "SELECT revision,total,COUNT(message_id) FROM link_chat_report_pages
-             WHERE group_id=?1 AND link_ref=?2 AND expires_at>?3 GROUP BY revision,total",
+                "SELECT revision,total,closed,COUNT(message_id) FROM link_chat_report_pages
+             WHERE group_id=?1 AND link_ref=?2 AND expires_at>?3 GROUP BY revision,total,closed",
                 params![group.as_ref(), link, u64_to_i64(now)?],
                 |row| {
                     Ok(ReceivedLinkChatReport {
                         revision: row.get(0)?,
                         total: row.get(1)?,
-                        available_pages: row.get(2)?,
+                        closed: row.get(2)?,
+                        available_pages: row.get(3)?,
                     })
                 },
             )
@@ -230,6 +242,28 @@ mod tests {
     use super::*;
     use crate::SqliteAccountStorage;
 
+    /// Every page carries the closed count and a receiver drops a page whose
+    /// count differs from its revision's, so a changed count must take a new
+    /// revision; a changed `remaining` alone sends nothing new.
+    #[test]
+    fn a_changed_closed_count_takes_a_new_revision() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let report = |remaining, closed| LinkChatReport {
+            slot: "slot".into(),
+            link_ref: "link".into(),
+            digest: vec![1],
+            total: 2,
+            remaining,
+            closed,
+            expires_at: 100,
+        };
+        let save = |report| store.save_link_chat_report("group", &report).unwrap();
+        assert_eq!(save(report(2, 0)), 1);
+        assert_eq!(save(report(1, 0)), 1);
+        assert_eq!(save(report(1, 3)), 2);
+        assert_eq!(store.link_chat_reports("group", 10).unwrap()[0].closed, 3);
+    }
+
     #[test]
     fn reordered_withdrawn_and_replayed_pages_preserve_the_latest_inventory() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
@@ -239,6 +273,7 @@ mod tests {
                 revision,
                 page,
                 total: 2,
+                closed: 0,
                 expires_at: 100,
                 tokens,
                 message_id,

@@ -333,6 +333,7 @@ async fn a_first_link_creates_the_device_group_with_the_chosen_label_and_setting
             on_new_device: true,
             total: 0,
             remaining: 0,
+            closed: 0,
         }]
     );
 }

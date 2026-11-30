@@ -822,3 +822,39 @@ async fn a_fence_armed_after_its_generation_synchronized_wakes_the_runner() {
         "the runner is woken to answer the fence"
     );
 }
+
+/// `live_state` returns the live tails and fence counts from the same
+/// observation both when new boundaries are written and on steady-state
+/// follow-up turns when no slices are written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_state_returns_consistent_tails_and_counts_on_write_and_steady_state() {
+    let fixture = fixture().await;
+    owe_retained_window(&fixture);
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let later = unix_now_seconds() + HOUR;
+
+    let (first_tails, first_read) = fixture.client.live_state(&app, later).await;
+    let expected_read = fixture.client.recovery_runner_live_counts().await;
+    assert!(
+        !first_read.counts.is_empty(),
+        "live_state captured admitted live counts"
+    );
+    assert!(
+        first_read == expected_read,
+        "live_state returns the same ticket, held routes, and LiveCount entries as recovery_runner_live_counts"
+    );
+    assert!(
+        first_tails.owed_until(&group, &relay(), later) < later,
+        "standing tail present on initial observation"
+    );
+
+    // Second observation writes zero new slices and returns the tails and
+    // fence counts from its post-write observation without a third adapter lock.
+    let (steady_tails, steady_read) = fixture.client.live_state(&app, later).await;
+    assert_eq!(steady_tails, first_tails);
+    assert!(
+        steady_read == first_read,
+        "steady-state live_state preserves exact ticket, held routes, and LiveCount entries"
+    );
+}

@@ -467,8 +467,10 @@ impl EngineError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountDevicesActivationRefusal {
-    /// This device's account is not an active admin. Only an admin may change
-    /// the required-component list.
+    /// This device's account is not an active admin, and nothing else holds
+    /// activation back: the group waits only on an admin, since only an admin
+    /// may change the required-component list. Every other reason is checked
+    /// first, so a member who is not an admin sees it too.
     NotAdmin,
     /// The group already requires the component.
     AlreadyRequired,

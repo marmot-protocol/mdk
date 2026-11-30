@@ -936,8 +936,9 @@ live fence can raise an endpoint to its own end. Nothing polls such a unit on a 
 own: once its window is proved, newer history waits for a wake, a reconnect, another unit's due
 time or an explicit `sync()`. Explicit passes and repairs use no window: a pass still stops
 before a healthy tail, and a repair reads through its request time.
-Units are served by class: held groups, then open conversation windows and the inbox, then the
-rest, then best-effort relays. Within a class each eligible unit runs once per round, smallest
+Units are served by class: held open conversation windows, then open conversation windows and the
+inbox, then background held groups, then the rest, then best-effort relays. Within a class each
+eligible unit runs once per round, smallest
 route debt first, so a large group is served every round. The runner sleeps until a bump, a
 hint change, a relay reconnect or its earliest retry time. An explicit pass runs each due unit
 once in place within a budget, as a directly owned client's `sync()` does.
@@ -1097,9 +1098,10 @@ stranded and its unit still pursues its debt. Each unit keeps every
 capture range it still owes (migration 0135), up to 8, so the hold survives a restart, which
 forgets the counts. Past 8 the newest are joined into one, which can only fence more.
 Once a capture is covered its fence drops, even while its staged events wait behind another
-relay's cold-start debt; those events then follow the released frames. Fenced groups are the
-runner's first class. Until the switch-over the adapter's hold keeps owner capture, and PR 5
-maps the recorder's live counts into the runner's own input.
+relay's cold-start debt; those events then follow the released frames. Fenced groups outrank
+unfenced peers in their tier: a fenced open conversation comes first, and background fenced groups
+run after open conversations and the inbox. Until the switch-over the adapter's hold keeps owner
+capture, and PR 5 maps the recorder's live counts into the runner's own input.
 
 The adapter's hold (PR 5c) holds one group, and nothing enables it before the switch-over. A
 count becomes a fact only once its boundary is admitted, and a boundary is admitted only once

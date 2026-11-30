@@ -93,7 +93,7 @@ const NO_FRONTIER: u64 = i64::MAX.unsigned_abs();
 /// One live REQ's count on one relay, as the fence reads it. PR 5 maps the
 /// coverage recorder's live count facts into these. Not `Debug`: it carries
 /// routes and the relay.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LiveCount {
     /// The routes its filter carries.
     pub(crate) routes: Vec<TransportReconciliationRoute>,
@@ -332,8 +332,9 @@ impl<'t> Admission<'t> {
     }
 
     /// Every route of each group whose live frames a fence holds: the runner
-    /// serves them first. A route owing older history outside any capture
-    /// still holds the group's shared frontier, so the fence waits on it too.
+    /// serves them ahead of unfenced groups in their tier. A route owing older
+    /// history outside any capture still holds the group's shared frontier, so
+    /// the fence waits on it too.
     pub(super) fn fenced_routes(
         &mut self,
     ) -> StorageResult<BTreeMap<TransportReconciliationRoute, u64>> {

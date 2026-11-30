@@ -1058,7 +1058,11 @@ impl SqliteAppStorage {
             // Every route is now settled below the floor: a current route
             // parked what it owed there, and the rest keep nothing below it.
             settle_goals_tx(&conn, floor_seconds)?;
-            crate::app::recovery_units::prune_spans_tx(&conn, floor)?;
+            let live_relays = routes
+                .iter()
+                .flat_map(|(_, relays)| relays.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>();
+            crate::app::recovery_units::prune_spans_tx(&conn, floor, &live_relays)?;
             Ok(deleted)
         })
     }
@@ -1205,6 +1209,16 @@ impl SqliteAppStorage {
         routes: impl IntoIterator<Item = &'r TransportReconciliationRoute>,
     ) -> StorageResult<BTreeMap<TransportReconciliationRoute, u64>> {
         let conn = self.lock()?;
+        let any_released: bool = conn
+            .query_row_cached(
+                "SELECT EXISTS(SELECT 1 FROM account_recovery_coverage_released)",
+                [],
+                |row| row.get(0),
+            )
+            .storage()?;
+        if !any_released {
+            return Ok(BTreeMap::new());
+        }
         let mut read = BTreeSet::new();
         let mut newest = BTreeMap::new();
         for route in routes {

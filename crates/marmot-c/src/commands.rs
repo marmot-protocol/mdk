@@ -47,7 +47,7 @@ use crate::types::chat_list::{
 };
 use crate::types::common::{MarmotMessageTag, MarmotStringArray, MarmotStringList};
 use crate::types::compromise_warning::MarmotCompromiseWarningItemList;
-use crate::types::device_link::MarmotDeviceLinkSnapshot;
+use crate::types::device_link::{MarmotChatClosedToLinkedDevicesList, MarmotDeviceLinkSnapshot};
 use crate::types::directory::MarmotCachedIdentityProjectionList;
 use crate::types::directory::MarmotUserDirectorySearchResultList;
 use crate::types::draft::MarmotMessageDraftAttachmentInput;
@@ -949,19 +949,22 @@ c_cmd! {
     /// the chat doesn't take a same-account removal; a chat admin can remove it.
     /// Zero while device groups are off. Not evented: read it when showing the device list.
     async fn marmot_removed_device_leftover_chats(account_ref: str) -> scalar(u32) = removed_device_leftover_chats;
-    /// How many chats this device is in can't take any device of this
-    /// account, linked or not: they don't require
-    /// `marmot.group.account-devices.v1`, name no relays a sibling Welcome
-    /// can carry, or already hold this account's limit of 20 leaves. Once a
-    /// link this device approved is made, the new device is added to this
-    /// device's other chats when its "add to all my chats" setting is on,
-    /// for a week after the link. A chat that can take this account's
-    /// devices but whose requirements the new device's KeyPackages don't
-    /// meet is passed over and not counted, so zero does not mean the new
-    /// device reaches every chat. A chat admin can turn the component on;
-    /// removing a device frees its leaves. Zero while device
-    /// groups are off. Not evented: read it when showing the device list.
-    async fn marmot_chats_closed_to_linked_devices(account_ref: str) -> scalar(u32) = chats_closed_to_linked_devices;
+    /// The chats this device is in that can't take any device of this
+    /// account, linked or not, each with its reason: they don't require
+    /// `marmot.group.account-devices.v1` (`activation` says what turning it
+    /// on waits on there), name no relays a sibling Welcome can carry, or
+    /// already hold this account's limit of 20 leaves. Once a link this
+    /// device approved is made, the new device is added to this device's
+    /// other chats when its "add to all my chats" setting is on, for a week
+    /// after the link, and both devices' link progress counts these as
+    /// `closed`. A chat that can take this account's devices but whose
+    /// requirements the new device's KeyPackages don't meet is passed over
+    /// and not listed, so an empty list does not mean the new device
+    /// reaches every chat. A chat admin can turn the component on; removing
+    /// a device frees its leaves. Empty while device groups are off. Not
+    /// evented: read it when showing the device list. Free with
+    /// `marmot_chat_closed_to_linked_devices_list_free`.
+    async fn marmot_chats_closed_to_linked_devices(account_ref: str) -> rec(MarmotChatClosedToLinkedDevicesList) = chats_closed_to_linked_devices;
 
     /// List the sign-ins of this account that this device does not
     /// recognize, the earliest to appear first. Always empty unless the host turns device groups on. Re-read on the
@@ -1405,8 +1408,10 @@ c_cmd! {
     async fn marmot_enable_group_disbanding(account_ref: str, group_id_hex: str) -> rec(MarmotGroupMutationResult) = enable_group_disbanding;
 
     /// Whether the account can turn on account-devices in the group now.
-    /// Ask before offering `marmot_enable_account_devices`. The answer is
-    /// about the whole group, never which members or devices hold it back.
+    /// Ask before offering `marmot_enable_account_devices`, or to show any
+    /// member what the group waits on: `NOT_ADMIN` only once nothing else
+    /// holds it back. The answer is about the whole group, never which
+    /// members or devices hold it back.
     async fn marmot_account_devices_activation(account_ref: str, group_id_hex: str) -> enum_ret(MarmotAccountDevicesActivation) = account_devices_activation;
 
     /// Turn on account-devices in one admin Commit, only when the user asks;

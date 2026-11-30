@@ -432,7 +432,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   when its trusted device-group pin changes or a hand-off commits genuinely new stock, including through a pending
   native projection retry. Failed/duplicate inserts do not advance the memory-only received-stock generation.
   Never retain a selection context across maintenance passes.
-  `chats_closed_to_linked_devices` counts the chats that take no same-account Add at all. Add at most
+  `chats_closed_to_linked_devices` lists the chats that take no same-account Add at all, each with its reason, and
+  the kind 477 inventory carries their count as `closed`. Add at most
   `LINK_CHAT_ADDS_PER_PASS` chats a pass.
 - Report post-link chat progress from the direct Add scan through `client/link_chat_progress.rs`. Send kind 477 only
   after a complete scan. Bind its inventory to the original confirmed KeyPackageRef. On the receiver, match complete
@@ -1033,9 +1034,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   capture older than the window fences nothing. A wake-collection (`CursorPersistence::Frozen`) process's runner
   admits and answers fences but fetches only for every route of a group whose live frames a fence holds (they share
   its frontier), or for an explicit full-history repair (`fetches_unasked`). The runner reads live counts through its
-  own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_counts` maps the admitted counts into it
-  with the adapter's fence ticket and held routes; the host answers `fence_live_frames` with that ticket after a
-  successful debt turn.
+  own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
+  for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
+  answers `fence_live_frames` with that ticket after a successful debt turn.
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
   The adapter fetches no history of its own; ordinary ordered ingress and count facts stay. Worker startup/reconnect and direct seating
   repeat this guard. Failed preparation leaves the runner absent and the existing paced subscription-refresh retry

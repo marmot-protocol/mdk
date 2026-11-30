@@ -845,6 +845,7 @@ fn public_api_boundaries_canonicalize_uppercase_group_ids_on_write_and_read() {
             digest: vec![1, 2, 3],
             total: 2,
             remaining: 1,
+            closed: 0,
             expires_at: 1_000,
         },
     )
@@ -889,4 +890,492 @@ fn public_api_boundaries_canonicalize_uppercase_group_ids_on_write_and_read() {
             "{table}.{column} must only store canonical lowercase group ids"
         );
     }
+}
+
+fn seed_route_recovery_state(
+    store: &SqliteAccountStorage,
+    group_id: &[u8],
+    route_id: [u8; 32],
+    relays: &[&str],
+    now: u64,
+    event_seed: u8,
+) {
+    use crate::{
+        CopyFloorReason, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryCoverageSlice,
+        RecoveryRelayCaps, RecoveryUnitOutcome, RecoveryUnitPolicy, TransportReconciliationItem,
+        TransportReconciliationRoute,
+    };
+    let app = store.app_storage();
+    let route = TransportReconciliationRoute::Group(route_id);
+    let policy = RecoveryUnitPolicy {
+        backoff_base_seconds: 30,
+        backoff_cap_seconds: 300,
+        break_after_no_progress: 3,
+        unreachable_retry_seconds: 30,
+        cooldown_after_unreachable: 3,
+        cooldown_base_seconds: 60,
+        cooldown_cap_seconds: 3_600,
+        max_attempts_per_hour: 120,
+        max_event_bytes_per_hour: 64 * 1024 * 1024,
+        recheck_after_cooldown_seconds: 3_600,
+        probe_base_seconds: 3_600,
+        probe_cap_seconds: 86_400,
+    };
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&route),
+        now - 1_000,
+        CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.record_reconciliation_items(std::iter::once((
+        &route,
+        &TransportReconciliationItem {
+            event_id: [event_seed; 32],
+            created_at: now - 500,
+        },
+    )))
+    .unwrap();
+    app.uncover_recovery_coverage(
+        std::slice::from_ref(&route),
+        now - 900,
+        CopyFloorReason::Loss,
+    )
+    .unwrap();
+    let mark = app.recovery_coverage_mark().unwrap();
+    for relay in relays {
+        app.record_recovery_relay_caps(
+            relay,
+            Some(RecoveryRelayCaps {
+                max_limit: Some(500),
+                negentropy: true,
+            }),
+            now,
+        )
+        .unwrap();
+        let slice = RecoveryCoverageSlice {
+            route: &route,
+            relay,
+            since_seconds: now - 800,
+            until_seconds: now - 700,
+            proof: RecoveryCoverageProof::SweepSlice,
+        };
+        app.record_recovery_coverage_since(&[slice], now, mark)
+            .unwrap();
+        app.begin_recovery_unit_attempt(&route, relay, None, now)
+            .unwrap();
+        app.settle_recovery_unit(
+            &route,
+            relay,
+            RecoveryUnitOutcome::NoProgress,
+            &policy,
+            now + 10,
+        )
+        .unwrap();
+        app.set_recovery_unit_fences(
+            &route,
+            relay,
+            &[RecoveryCoverageRange {
+                since_seconds: now - 600,
+                until_seconds: now - 550,
+            }],
+        )
+        .unwrap();
+    }
+    let staged_id = [event_seed.wrapping_add(1); 32];
+    let conn = store.lock().unwrap();
+    conn.execute(
+        "INSERT INTO account_recovery_staged
+         (event_id, route_kind, route_id, relay, created_at_seconds, payload, metadata, format, bytes, staged_at_seconds)
+         VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+        params![
+            staged_id.as_slice(),
+            route_id.as_slice(),
+            relays[0],
+            (now - 400) as i64,
+            b"sensitive-group-payload".as_slice(),
+            b"sensitive-group-meta".as_slice(),
+            43_i64,
+            now as i64
+        ],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO account_state(label, local_account_id_hex, updated_at)
+         VALUES ('default', 'aa', 1);
+         INSERT OR IGNORE INTO account_delivery_loss_evidence
+         (account_label, cause, marker_token, pending_since, dropped_count)
+         VALUES ('default', 1, 1, 100, 1);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_delivery_loss_evidence_routes
+         (account_label, cause, marker_token, route_kind, route_id, bound_seconds)
+         VALUES ('default', 1, 1, 1, ?1, ?2)",
+        params![route_id.as_slice(), (now - 500) as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_recovery_coverage_released (route_kind, route_id, second)
+         VALUES (1, ?1, ?2)",
+        params![route_id.as_slice(), (now - 450) as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_recovery_coverage_remainders
+         (route_kind, route_id, since_seconds, until_seconds, park_revision, parked_at_seconds)
+         VALUES (1, ?1, ?2, ?3, 1, ?4)",
+        params![
+            route_id.as_slice(),
+            (now - 950) as i64,
+            (now - 900) as i64,
+            now as i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_recovery_unit_spans
+         (route_kind, route_id, relay, kind, since_seconds, until_seconds, reason)
+         VALUES (1, ?1, ?2, 0, ?3, ?4, NULL)",
+        params![
+            route_id.as_slice(),
+            relays[0],
+            (now - 650) as i64,
+            (now - 620) as i64
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_recovery_copies (group_id, install_epoch, floor_seconds)
+         VALUES (?1, 2, ?2)",
+        params![group_id, (now - 1_000) as i64],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_recovery_copy_routes (group_id, route_kind, route_id)
+         VALUES (?1, 1, ?2)",
+        params![group_id, route_id.as_slice()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO account_recovery_copy_units (group_id, route_kind, route_id, relay)
+         VALUES (?1, 1, ?2, ?3)",
+        params![group_id, route_id.as_slice(), relays[0]],
+    )
+    .unwrap();
+}
+
+const ROUTE_RECOVERY_TABLES: &[&str] = &[
+    "transport_reconciliation_items",
+    "transport_reconciliation_route_state",
+    "account_recovery_coverage",
+    "account_recovery_coverage_goals",
+    "account_recovery_coverage_released",
+    "account_recovery_coverage_remainders",
+    "account_recovery_coverage_uncovers",
+    "account_recovery_units",
+    "account_recovery_unit_spans",
+    "account_recovery_unit_fences",
+    "account_recovery_staged",
+    "account_delivery_loss_evidence_routes",
+    "account_recovery_copy_routes",
+    "account_recovery_copy_units",
+];
+
+fn count_for_route(store: &SqliteAccountStorage, table: &str, route_id: &[u8; 32]) -> i64 {
+    store
+        .lock()
+        .unwrap()
+        .query_row(
+            &format!("SELECT count(*) FROM {table} WHERE route_kind = 1 AND route_id = ?1"),
+            params![route_id.as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Forgetting a group locally must erase every route-keyed recovery table row
+/// (including staged payloads/metadata), its copy tracking, and any relay used
+/// exclusively by the forgotten group, while leaving surviving groups, shared
+/// relays, and account-wide uncover entries intact.
+#[test]
+fn forget_group_local_erases_all_route_recovery_state_and_exclusive_relays() {
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::types::EpochId;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let now = crate::base::codec::unix_now_seconds_i64() as u64;
+    let forgotten = cgka_traits::GroupId::new(vec![0x11; 16]);
+    let survivor = cgka_traits::GroupId::new(vec![0x22; 16]);
+    let route_forgotten = [0xA1; 32];
+    let route_survivor = [0xB2; 32];
+
+    {
+        let conn = store.lock().unwrap();
+        for group in [&forgotten, &survivor] {
+            conn.execute(
+                "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 1, x'00')",
+                params![group.as_slice()],
+            )
+            .unwrap();
+        }
+    }
+    store
+        .put_transport_group_route(&route_forgotten, &forgotten, EpochId(1))
+        .unwrap();
+    store
+        .put_transport_group_route(&route_survivor, &survivor, EpochId(1))
+        .unwrap();
+
+    let exclusive = "wss://forgotten-only.example";
+    let shared = "wss://shared.example";
+    // Capture a fetch mark before the forgotten route's loss + forget to prove
+    // a stale completion cannot re-create coverage after the uncover row goes.
+    let stale_mark = store.app_storage().recovery_coverage_mark().unwrap();
+    seed_route_recovery_state(
+        &store,
+        forgotten.as_slice(),
+        route_forgotten,
+        &[exclusive, shared],
+        now,
+        0x10,
+    );
+    seed_route_recovery_state(
+        &store,
+        survivor.as_slice(),
+        route_survivor,
+        &[shared],
+        now,
+        0x20,
+    );
+    // Add an account-wide uncover row (`route_kind IS NULL`) to prove erasure
+    // only removes route-scoped rows.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_recovery_coverage_uncovers
+             (generation, route_kind, route_id, since_seconds, until_seconds, recorded_at_seconds)
+             VALUES (999, NULL, NULL, ?1, NULL, ?2)",
+            params![(now - 500) as i64, now as i64],
+        )
+        .unwrap();
+
+    assert!(
+        store
+            .forget_group_local(&forgotten, cgka_traits::Timestamp(now))
+            .unwrap()
+    );
+
+    for table in ROUTE_RECOVERY_TABLES {
+        assert_eq!(
+            count_for_route(&store, table, &route_forgotten),
+            0,
+            "{table} still retained rows for forgotten route"
+        );
+        assert!(
+            count_for_route(&store, table, &route_survivor) > 0,
+            "{table} lost rows for surviving route"
+        );
+    }
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM account_recovery_copies WHERE group_id = ?1",
+                params![forgotten.as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
+                params![exclusive],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "relay exclusive to forgotten group must be erased"
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
+                params![shared],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1,
+        "shared relay must stay for surviving group"
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM account_recovery_coverage_uncovers WHERE route_kind IS NULL"
+        ),
+        1,
+        "account-wide uncover row must stay intact"
+    );
+
+    // A stale fetch whose mark predates the forgotten route's loss must be
+    // rejected instead of re-creating coverage for the forgotten route.
+    let stale_slice = crate::RecoveryCoverageSlice {
+        route: &crate::TransportReconciliationRoute::Group(route_forgotten),
+        relay: exclusive,
+        since_seconds: now - 900,
+        until_seconds: now - 800,
+        proof: crate::RecoveryCoverageProof::SweepSlice,
+    };
+    assert!(
+        !store
+            .app_storage()
+            .record_recovery_coverage_since(&[stale_slice], now, stale_mark)
+            .unwrap(),
+        "stale fetch predating deleted route's uncover must be rejected"
+    );
+    assert_eq!(
+        count_for_route(&store, "account_recovery_coverage", &route_forgotten),
+        0,
+        "rejected stale fetch must not recreate deleted route coverage"
+    );
+}
+
+/// Terminal local group deletion (disbanded/left group) and single-route
+/// deletion both purge all route-keyed recovery rows and exclusive relays.
+#[test]
+fn terminal_local_delete_and_route_deletes_purge_route_recovery_state() {
+    use cgka_traits::storage::GroupStorage;
+    use cgka_traits::types::EpochId;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let now = crate::base::codec::unix_now_seconds_i64() as u64;
+    let terminal_group = cgka_traits::GroupId::new(vec![0x33; 16]);
+    let active_group = cgka_traits::GroupId::new(vec![0x44; 16]);
+    let route_terminal = [0xC3; 32];
+    let route_old = [0xD4; 32];
+    let route_current = [0xE5; 32];
+
+    {
+        let conn = store.lock().unwrap();
+        for group in [&terminal_group, &active_group] {
+            conn.execute(
+                "INSERT INTO cgka_groups(id, epoch, record) VALUES (?1, 1, x'00')",
+                params![group.as_slice()],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO cgka_disband_tombstones(group_id, record) VALUES (?1, x'00')",
+            params![terminal_group.as_slice()],
+        )
+        .unwrap();
+    }
+    for (route, group, epoch) in [
+        (route_terminal, &terminal_group, 1),
+        (route_old, &active_group, 1),
+        (route_current, &active_group, 2),
+    ] {
+        store
+            .put_transport_group_route(&route, group, EpochId(epoch))
+            .unwrap();
+    }
+
+    let relay_terminal = "wss://terminal-only.example";
+    let relay_old = "wss://old-route-only.example";
+    let relay_current = "wss://current-route.example";
+    seed_route_recovery_state(
+        &store,
+        terminal_group.as_slice(),
+        route_terminal,
+        &[relay_terminal],
+        now,
+        0x30,
+    );
+    seed_route_recovery_state(
+        &store,
+        active_group.as_slice(),
+        route_old,
+        &[relay_old],
+        now,
+        0x40,
+    );
+    seed_route_recovery_state(
+        &store,
+        active_group.as_slice(),
+        route_current,
+        &[relay_current],
+        now,
+        0x50,
+    );
+
+    // 1. Terminal delete_local_group_data wipes route recovery state before
+    //    `DELETE FROM cgka_groups` cascades `cgka_transport_group_routes`.
+    store
+        .delete_local_group_data(&hex::encode(terminal_group.as_slice()))
+        .unwrap();
+    for table in ROUTE_RECOVERY_TABLES {
+        assert_eq!(
+            count_for_route(&store, table, &route_terminal),
+            0,
+            "{table} still retained rows after terminal delete_local_group_data"
+        );
+    }
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
+                params![relay_terminal],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+
+    // 2. Deleting a rotated old route purges its recovery rows and exclusive
+    //    relay while preserving the group's current route.
+    store.delete_transport_group_route(&route_old).unwrap();
+    for table in ROUTE_RECOVERY_TABLES {
+        assert_eq!(
+            count_for_route(&store, table, &route_old),
+            0,
+            "{table} still retained rows after delete_transport_group_route"
+        );
+        assert!(
+            count_for_route(&store, table, &route_current) > 0,
+            "{table} lost rows for surviving current route"
+        );
+    }
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
+                params![relay_old],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM account_recovery_relays WHERE relay = ?1",
+                params![relay_current],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        1
+    );
 }

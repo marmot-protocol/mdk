@@ -793,9 +793,10 @@ impl Marmot {
 
     /// Whether this account can turn on account-devices in the group now, so
     /// its own devices can later add and remove each other there without an
-    /// admin. Ask before offering `enable_account_devices`. The answer is
-    /// about the whole group and never names the members or devices that
-    /// hold it back.
+    /// admin. Ask before offering `enable_account_devices`, or to show any
+    /// member what the group waits on: `NotAdmin` only once nothing else
+    /// holds it back. The answer is about the whole group and never names the
+    /// members or devices that hold it back.
     pub async fn account_devices_activation(
         &self,
         account_ref: String,
@@ -820,9 +821,8 @@ impl Marmot {
     ) -> Result<GroupMutationResultFfi, MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
         let group_id_hex = hex::encode(group_id.as_slice());
-        let state =
-            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
-        ensure_group_admin(&state, &group_id_hex)?;
+        // The engine checks the admin last, so a non-admin learns what the
+        // group waits on, as `account_devices_activation` says.
         let summary = self
             .runtime
             .enable_account_devices(&account_ref, &group_id)

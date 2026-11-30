@@ -444,6 +444,10 @@ mod migration_0227_welcome_expiry_mark;
 mod migration_0228_canonicalize_group_id_hex;
 #[path = "migrations/0229_unsealed_welcome.rs"]
 mod migration_0229_unsealed_welcome;
+#[path = "migrations/0230_recovery_hot_path_indexes.rs"]
+mod migration_0230_recovery_hot_path_indexes;
+#[path = "migrations/0231_link_chat_closed_count.rs"]
+mod migration_0231_link_chat_closed_count;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1672,6 +1676,18 @@ const MIGRATIONS: &[Migration] = &[
         name: "0229_unsealed_welcome",
         suspend_foreign_keys: &[],
         apply: migration_0229_unsealed_welcome::apply,
+    },
+    Migration {
+        version: 230,
+        name: "0230_recovery_hot_path_indexes",
+        suspend_foreign_keys: &[],
+        apply: migration_0230_recovery_hot_path_indexes::apply,
+    },
+    Migration {
+        version: 231,
+        name: "0231_link_chat_closed_count",
+        suspend_foreign_keys: &[],
+        apply: migration_0231_link_chat_closed_count::apply,
     },
 ];
 

@@ -208,12 +208,11 @@ impl RunnerHost for AccountRunnerHost {
                 if let Err(error) = app.arm_due_recovery_probes(now) {
                     return Some(Err(error));
                 }
-                let tails = client.recovery_runner_live_tails(&app, now).await;
+                let (tails, live) = client.recovery_runner_live_state(&app, now).await;
                 let mut routes = client.recovery_runner_routes();
                 if inbox.is_none() {
                     routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
                 }
-                let live = client.recovery_runner_live_counts().await;
                 let (result, fences) = {
                     let audit =
                         |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);

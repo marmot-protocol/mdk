@@ -2024,9 +2024,10 @@ async fn recovery_runner_serves_held_groups_first_then_small_debts_and_every_gro
         served.push(name(&summary.key.route));
     }
 
-    // The held group goes first although it owes more than the small one.
-    // Then each round serves the small debt first and the large one next,
-    // while the best-effort relay waits for the class above it to clear.
+    // Among background groups (with no open window or inbox debt), the held
+    // group goes first although it owes more than the small one. Then each
+    // round serves the small debt first and the large one next, while the
+    // best-effort relay waits for the class above it to clear.
     assert_eq!(
         served,
         ["held", "small", "large", "small", "large", "small"]
@@ -2069,6 +2070,66 @@ async fn recovery_runner_serves_an_open_conversation_before_smaller_debts() {
     assert_eq!(ran(runner.step().await).key.route, open);
     assert_eq!(account.covered_through(&open, RELAY), clock.now());
     assert_eq!(ran(runner.step().await).key.route, closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_serves_open_conversations_and_inbox_before_background_fenced_groups() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let (open_held, open_plain, bg_held, bg_plain) = (group(1), group(2), group(3), group(4));
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let other = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    // Give higher-priority routes larger debts than lower-priority routes so
+    // the serving order proves class precedence rather than smallest-debt order.
+    account.goal(&open_held, t0 - 4 * HOUR);
+    account.goal(&open_plain, t0 - 3 * HOUR);
+    account.goal(&Route::Inbox, t0 - 2 * HOUR);
+    account.goal(&bg_held, t0 - HOUR);
+    account.goal(&bg_plain, t0 - 30 * 60);
+    let routes = vec![
+        RunnerRoute {
+            window: true,
+            best_effort: vec![OTHER_RELAY.to_owned()],
+            ..required(&open_held, &[RELAY])
+        },
+        RunnerRoute {
+            window: true,
+            ..required(&open_plain, &[RELAY])
+        },
+        required(&Route::Inbox, &[RELAY]),
+        required(&bg_held, &[RELAY]),
+        required(&bg_plain, &[RELAY]),
+    ];
+    let host = TestHost::new(&account, &clock, routes, &[&relay, &other]);
+    for route in [&open_held, &open_plain, &Route::Inbox, &bg_held, &bg_plain] {
+        host.tails.stand(route, RELAY, t0 + 1);
+    }
+    host.tails.stand(&open_held, OTHER_RELAY, t0 + 1);
+    let (mut runner, handle) = runner(&host, test_policy());
+    handle.set_hints(PriorityHints {
+        held: BTreeSet::from([open_held.clone(), bg_held.clone()]),
+        window: BTreeSet::new(),
+    });
+
+    let mut served = Vec::new();
+    for _ in 0..6 {
+        let summary = ran(runner.step().await);
+        assert_eq!(summary.outcome, Outcome::Advanced);
+        served.push((summary.key.route, summary.key.relay));
+    }
+
+    assert_eq!(
+        served,
+        vec![
+            (open_held.clone(), RELAY.to_owned()),
+            (Route::Inbox, RELAY.to_owned()),
+            (open_plain, RELAY.to_owned()),
+            (bg_held, RELAY.to_owned()),
+            (bg_plain, RELAY.to_owned()),
+            (open_held, OTHER_RELAY.to_owned()),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

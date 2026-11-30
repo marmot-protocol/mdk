@@ -2391,3 +2391,229 @@ fn a_returning_relay_owes_its_whole_goal_again() {
         "only the still-gone unit is left to reopen"
     );
 }
+
+#[test]
+fn budget_and_probe_reads_perform_no_writes() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let route = group(9);
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&route),
+        NOW - 600,
+        crate::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    let policy = RecoveryUnitPolicy {
+        probe_base_seconds: 7_200,
+        ..POLICY
+    };
+    app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
+        .unwrap();
+    let broken = app
+        .settle_recovery_unit(&route, RELAY, RecoveryUnitOutcome::Refused, &policy, NOW)
+        .unwrap();
+    // Advance past the rolling budget window (so the budget row is expired)
+    // while remaining before the broken unit's probe time.
+    let probe_at = broken.next_attempt_at_seconds;
+    let check_at = NOW + 3_600 + 120;
+    assert!(check_at < probe_at);
+
+    let before = store.lock().unwrap().total_changes();
+    assert_eq!(app.recovery_account_usage(check_at).unwrap().attempts, 0);
+    assert_eq!(
+        app.recovery_account_paused_until(&policy, check_at)
+            .unwrap(),
+        None
+    );
+    assert_eq!(app.arm_due_recovery_probes(check_at).unwrap(), 0);
+    assert_eq!(
+        store.lock().unwrap().total_changes(),
+        before,
+        "expired-budget reads and non-due probe checks must not mutate SQLite"
+    );
+
+    // Once the probe time arrives, arm_due_recovery_probes still arms it.
+    assert_eq!(app.arm_due_recovery_probes(probe_at).unwrap(), 1);
+}
+
+/// Retention pruning deletes retired units that have no spans, fences, staged
+/// rows, coverage, active backoff, or in-window saturation left, and drops
+/// unreferenced `account_recovery_relays` rows once their cached caps and
+/// cooldowns have aged past the retention floor.
+#[test]
+fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let gone_route = group(1);
+    let backoff_route = group(2);
+    let live_route = group(3);
+    let dropped_relay = "wss://dropped.example";
+    let backing_off_relay = "wss://backing-off.example";
+    let cooling_relay = "wss://cooling.example";
+    let live_no_unit_relay = "wss://live-no-unit.example";
+
+    // 1. A gone unit retired with spans wholly below the upcoming floor, plus
+    //    stale cached caps on its exclusive relay.
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&gone_route),
+        NOW - 1_000,
+        crate::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.record_recovery_relay_caps(
+        dropped_relay,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        NOW - 600,
+    )
+    .unwrap();
+    app.begin_recovery_unit_attempt(&gone_route, dropped_relay, None, NOW - 600)
+        .unwrap();
+    settle(
+        &app,
+        &gone_route,
+        dropped_relay,
+        RecoveryUnitOutcome::NoProgress,
+        NOW - 500,
+    );
+    app.retire_gone_recovery_units(&gone_route, Some(&[dropped_relay.to_owned()]), NOW - 500)
+        .unwrap();
+    assert_eq!(
+        app.recovery_unit(&gone_route, dropped_relay)
+            .unwrap()
+            .unwrap()
+            .state,
+        RecoveryUnitState::Retired
+    );
+
+    // 2. A dismissed active retired unit currently waiting out a backoff.
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&backoff_route),
+        NOW - 1_000,
+        crate::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.begin_recovery_unit_attempt(&backoff_route, backing_off_relay, None, NOW - 600)
+        .unwrap();
+    settle(
+        &app,
+        &backoff_route,
+        backing_off_relay,
+        RecoveryUnitOutcome::NoProgress,
+        NOW - 500,
+    );
+    app.retire_route_park_as_converted(&backoff_route);
+    settle(
+        &app,
+        &backoff_route,
+        backing_off_relay,
+        RecoveryUnitOutcome::Unreachable,
+        NOW,
+    );
+    assert!(
+        app.recovery_unit(&backoff_route, backing_off_relay)
+            .unwrap()
+            .unwrap()
+            .next_attempt_at_seconds
+            > 0
+    );
+
+    // 3. A live active unit on RELAY with in-window coverage.
+    owing(&app, &live_route, NOW - 1_000, (NOW - 1_000, NOW));
+    app.begin_recovery_unit_attempt(&live_route, RELAY, None, NOW)
+        .unwrap();
+    app.record_recovery_relay_caps(
+        RELAY,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        NOW,
+    )
+    .unwrap();
+
+    // 4. An unreferenced relay with a cooldown still above the first floor.
+    storage
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO account_recovery_relays
+             (relay, unreachable_streak, cooldown_step, cooldown_since_seconds, cooldown_until_seconds)
+             VALUES (?1, 3, 1, ?2, ?3)",
+            rusqlite::params![cooling_relay, (NOW - 100) as i64, NOW as i64],
+        )
+        .unwrap();
+
+    // 5. A relay with old cached caps and no recovery rows at all, protected
+    //    only by membership in `live_routes`.
+    app.record_recovery_relay_caps(
+        live_no_unit_relay,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        NOW - 600,
+    )
+    .unwrap();
+
+    let live_routes = [(
+        live_route.clone(),
+        vec![RELAY.to_owned(), live_no_unit_relay.to_owned()],
+    )];
+    app.prune_recovery_coverage(NOW - 200, &live_routes)
+        .unwrap();
+
+    assert!(
+        app.recovery_unit(&gone_route, dropped_relay)
+            .unwrap()
+            .is_none(),
+        "empty retired unit whose spans aged past floor must be deleted"
+    );
+    assert!(
+        app.recovery_relay_health(dropped_relay).unwrap().is_none(),
+        "unreferenced relay with aged caps must be deleted"
+    );
+    assert!(
+        app.recovery_unit(&backoff_route, backing_off_relay)
+            .unwrap()
+            .is_some(),
+        "retired unit with active backoff wait must be preserved"
+    );
+    assert!(
+        app.recovery_relay_health(backing_off_relay)
+            .unwrap()
+            .is_some(),
+        "relay referenced by surviving unit must be preserved"
+    );
+    assert!(
+        app.recovery_unit(&live_route, RELAY).unwrap().is_some(),
+        "live active unit must be preserved"
+    );
+    assert!(
+        app.recovery_relay_health(RELAY).unwrap().is_some(),
+        "live relay must be preserved"
+    );
+    assert!(
+        app.recovery_relay_health(cooling_relay).unwrap().is_some(),
+        "unreferenced relay with cooldown >= floor must be preserved"
+    );
+
+    // Once the floor passes the cooling relay's cooldown_until_seconds, it is pruned too.
+    app.prune_recovery_coverage(NOW + 1, &live_routes).unwrap();
+    assert!(
+        app.recovery_relay_health(cooling_relay).unwrap().is_none(),
+        "unreferenced relay whose cooldown aged past floor must be deleted"
+    );
+    assert!(
+        app.recovery_relay_health(RELAY).unwrap().is_some(),
+        "live relay with active unit must stay even after caps age"
+    );
+    assert!(
+        app.recovery_relay_health(live_no_unit_relay)
+            .unwrap()
+            .is_some(),
+        "unreferenced relay named in current routes must stay even after caps age"
+    );
+}

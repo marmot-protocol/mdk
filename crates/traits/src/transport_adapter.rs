@@ -345,6 +345,22 @@ pub struct OutboundFanout {
     held_attempts: HeldAttempts,
 }
 
+/// Unforgeable in-memory proof that a detached continuation owns a target's
+/// current `Attempting` attempt on a specific frozen [`OutboundFanout`]
+/// (`message_id`, `index`, `attempt_count`).
+///
+/// Only [`OutboundFanout::take_held_attempt`] mints this token, and
+/// [`OutboundFanout::reattach_held_attempt`] consumes it once to restore
+/// in-memory attempt ownership on a reloaded fanout without incrementing the
+/// attempt count or clearing earlier exposure.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct HeldAttemptToken {
+    message_id: MessageId,
+    index: usize,
+    attempt_count: u32,
+}
+
 /// Per target, whether the in-memory fanout holding this started the target's
 /// current attempt and still awaits its result.
 ///
@@ -991,6 +1007,43 @@ impl OutboundFanout {
             | FanoutTargetStatus::Failed
             | FanoutTargetStatus::Abandoned => Ok(false),
         }
+    }
+
+    /// Take the in-memory attempt-ownership proof for `index` so a detached
+    /// continuation can reconcile this exact attempt after reloading from
+    /// storage. Returns `None` unless this value started `index`'s current
+    /// `Attempting` attempt and has not yet ended or handed it off.
+    #[doc(hidden)]
+    pub fn take_held_attempt(&mut self, index: usize) -> Option<HeldAttemptToken> {
+        if self.target_status(index) != Some(FanoutTargetStatus::Attempting) {
+            return None;
+        }
+        if !self.held_attempts.end(index) {
+            return None;
+        }
+        Some(HeldAttemptToken {
+            message_id: self.message_id().clone(),
+            index,
+            attempt_count: self.target_attempt_count(index),
+        })
+    }
+
+    /// Reattach an in-memory attempt-ownership proof minted by
+    /// [`Self::take_held_attempt`] onto a reloaded fanout when `message_id`,
+    /// `index`, `attempt_count`, and durable `Attempting` status still match.
+    /// Never increments `attempt_count` or clears `target_possible_exposure`.
+    #[doc(hidden)]
+    pub fn reattach_held_attempt(&mut self, token: HeldAttemptToken) -> bool {
+        self.ensure_target_metadata_len();
+        if self.message_id() != &token.message_id
+            || self.target_status(token.index) != Some(FanoutTargetStatus::Attempting)
+            || self.target_attempt_count(token.index) != token.attempt_count
+        {
+            return false;
+        }
+        self.held_attempts
+            .start(token.index, self.target_statuses.len());
+        true
     }
 
     /// Record an acknowledgement. It leaves the exposure bit as it was: the
@@ -4065,5 +4118,81 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.privacy_safe_kind(), expected, "{error:?}");
         }
+    }
+
+    #[test]
+    fn held_attempt_token_reattaches_only_matching_attempt_and_preserves_prior_exposure() {
+        let request = fanout_request();
+        let ep1 = request.target.endpoints()[1].clone();
+        let mut fanout = OutboundFanout::stage(request, None, None, 1_000).unwrap();
+        fanout.mark_attempt_started_at(0, 1_000).unwrap();
+        fanout.mark_attempt_started_at(1, 1_000).unwrap();
+        fanout.mark_attempt_started_at(2, 1_000).unwrap();
+        fanout.mark_target_accepted(0).unwrap();
+        fanout.mark_target_accepted(2).unwrap();
+
+        let token = fanout
+            .take_held_attempt(1)
+            .expect("started attempt mints one ownership token");
+        assert!(
+            fanout.take_held_attempt(1).is_none(),
+            "token can only be taken once"
+        );
+
+        // Simulate reloading from SQLite (drops in-memory `held_attempts`).
+        let bytes = serde_json::to_vec(&fanout).unwrap();
+        let mut reloaded: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
+        assert!(reloaded.reattach_held_attempt(token));
+        assert_eq!(reloaded.target_attempt_count(1), 1);
+
+        let rejected = TransportEndpointFailure {
+            endpoint: ep1.clone(),
+            reason: "blocked: policy".into(),
+            kind: TransportEndpointFailureKind::TerminalRejected,
+            rejection_category: None,
+            pre_send: false,
+            size_class: None,
+        };
+        reloaded.record_target_failure(1, rejected.clone()).unwrap();
+        assert_eq!(reloaded.target_status(1), Some(FanoutTargetStatus::Failed));
+        assert!(!reloaded.possible_exposure());
+        assert!(reloaded.outcome().fanout_complete);
+
+        // A stale token from attempt 1 must not attach after attempt 2 starts.
+        let mut stale_source: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
+        stale_source.mark_attempt_started_at(1, 1_500).unwrap();
+        let attempt2_token = stale_source.take_held_attempt(1).unwrap();
+        let mut still_attempt1: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            !still_attempt1.reattach_held_attempt(attempt2_token),
+            "mismatched attempt_count must not reattach"
+        );
+
+        // Reattaching onto an already-exposed target must never clear exposure.
+        let mut exposed_fanout: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
+        exposed_fanout
+            .record_target_failure(
+                1,
+                TransportEndpointFailure {
+                    endpoint: ep1.clone(),
+                    reason: "timeout".into(),
+                    kind: TransportEndpointFailureKind::PossiblyExposed,
+                    rejection_category: None,
+                    pre_send: false,
+                    size_class: None,
+                },
+            )
+            .unwrap();
+        exposed_fanout.mark_attempt_started_at(1, 2_000).unwrap();
+        let token2 = exposed_fanout.take_held_attempt(1).unwrap();
+        let bytes2 = serde_json::to_vec(&exposed_fanout).unwrap();
+        let mut reloaded2: OutboundFanout = serde_json::from_slice(&bytes2).unwrap();
+        assert!(reloaded2.reattach_held_attempt(token2));
+        reloaded2.record_target_failure(1, rejected).unwrap();
+        assert_eq!(
+            reloaded2.target_status(1),
+            Some(FanoutTargetStatus::PossiblyExposed)
+        );
+        assert!(reloaded2.possible_exposure());
     }
 }

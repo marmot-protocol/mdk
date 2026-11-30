@@ -273,9 +273,10 @@ pub use client::compromise_warning::{CompromiseWarningItem, CompromiseWarningRea
 pub use client::device_group::ConfirmedDeviceLink;
 pub use client::device_group::{LinkedDevice, LinkedDeviceStatus};
 pub use client::device_pairing::{
-    DeviceGroupMoveSibling, DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkChoices,
-    DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState,
-    DeviceLinkSnapshot, LinkChatProgress, NewDeviceLinkState,
+    ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkChoices, DeviceLinkEmoji,
+    DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
+    LinkChatProgress, NewDeviceLinkState,
 };
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
 pub use client::sign_ins::{SignInResponse, UnrecognizedSignIn, UnrecognizedSignInState};
@@ -2640,6 +2641,7 @@ impl MarmotApp {
             maintenance_failed_backlog: 0,
             unpublished_welcome_delivery: None,
             started_welcome_waves: Vec::new(),
+            pending_fanout_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_next_released_backfill_reload: false,
             #[cfg(test)]
