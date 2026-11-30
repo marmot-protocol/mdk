@@ -5,18 +5,21 @@
 use crate::RuntimePerformanceOperation as RuntimeOp;
 use zeroize::Zeroizing;
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
 use cgka_traits::{GroupId, SecretBytes};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::account_worker::GroupCreationRequest;
+use super::event_routing::runtime_group_event_route;
 use super::{
-    AccountManager, AccountSummary, AccountWorkerCommand, Emit, ReadClass, ReadReply, Unpublished,
-    WorkerCommands, WorkerLane, account_worker_response, local_account_worker_response,
-    long_account_worker_catch_up_response, long_account_worker_response,
-    publish_app_runtime_group_state_updated,
+    AccountManager, AccountSummary, AccountWorkerCommand, Emit, GROUP_CHANGE_CATCH_UP_RECHECK,
+    ReadClass, ReadReply, Unpublished, WorkerCommands, WorkerLane, account_worker_response,
+    local_account_worker_response, long_account_worker_catch_up_response,
+    long_account_worker_response, publish_app_runtime_group_state_updated,
+    wait_for_runtime_shutdown,
 };
 use crate::client::read_state::{ReadAnswer, ReadState, reissue};
 use crate::messages::AppMessageIntent;
@@ -26,10 +29,10 @@ use crate::{
     AppGroupConversationSnapshot, AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord,
     AppGroupRoster, AppPreparedGroupImageUpload, AppQuarantinedGroup, CanonicalCreatedGroup,
     CreatedGroup, GroupInviteDeclineResult, GroupPushDebugInfo, MaintenanceRunSummary,
-    MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest, MediaUploadResult,
-    NotificationSettings, PendingWelcomeDelivery, PushPlatform, PushRegistration,
-    PushRegistrationShareOutcome, PushRegistrationSyncResult, RetentionSweepReport,
-    SecureDeleteExpiredResult, SendSummary,
+    MarmotAppEvent, MediaAttachmentReference, MediaDownloadResult, MediaUploadRequest,
+    MediaUploadResult, NotificationSettings, PendingWelcomeDelivery, PushPlatform,
+    PushRegistration, PushRegistrationShareOutcome, PushRegistrationSyncResult,
+    RetentionSweepReport, SecureDeleteExpiredResult, SendSummary,
 };
 use marmot_observability::AppPerformanceOperation;
 
@@ -431,6 +434,96 @@ impl AccountManager {
                 "committed mutation succeeded but post-mutation catch-up failed; state will refresh on the next cycle"
             );
         }
+    }
+
+    /// Run one group change, and when its group is still catching up
+    /// ([`AppError::GroupCatchingUp`]), wait a bounded time for it to catch
+    /// up before the refusal reaches the host (mdk#2283).
+    ///
+    /// The wait fetches nothing itself: the live subscription and the
+    /// recovery runner, which serves a held group first, own catching up.
+    /// Whenever the group's state or the account's recovery status may have
+    /// changed, and at least every `GROUP_CHANGE_CATCH_UP_RECHECK`, it asks
+    /// the worker which refusal the gate would give the change with no
+    /// acknowledgement, and retries `attempt` only once there is none. A
+    /// retry uses an admission mode that ignores host acknowledgements. The
+    /// read avoids sending retries while the group remains behind. When the
+    /// gate would refuse for another reason, such as an undelivered commit,
+    /// that refusal reaches the host without a retry.
+    /// When the budget ends with the group still behind, or the runtime shuts
+    /// down, the first refusal reaches the host. A retry, once sent, runs to
+    /// completion like any change.
+    async fn admit_group_change<T, F, Fut>(
+        &self,
+        command: &WorkerCommands,
+        group_id: &GroupId,
+        method: &'static str,
+        gate: GroupChangeGate,
+        mut attempt: F,
+    ) -> Result<T, AppError>
+    where
+        F: FnMut(bool) -> Fut,
+        Fut: Future<Output = Result<T, AppError>>,
+    {
+        let mut result = attempt(false).await;
+        if !matches!(result, Err(AppError::GroupCatchingUp(_))) {
+            return result;
+        }
+        let started_at = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.shared.group_change_catch_up_wait();
+        let mut stopping = self.shared.lifecycle().subscribe_shutdown();
+        let mut attempts = 1_u32;
+        // Subscribe after each refused attempt, so what it published about its
+        // own group cannot wake this wait: disband publishes the group's state
+        // even on a refusal. A catch-up that lands during an attempt waits at
+        // most one recheck. A check publishes nothing, so the subscription
+        // holds across checks and keeps what lands during one.
+        let mut events = self.events.subscribe();
+        let mut next_recheck = tokio::time::Instant::now() + GROUP_CHANGE_CATCH_UP_RECHECK;
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                () = wait_for_runtime_shutdown(&mut stopping) => break,
+                () = tokio::time::sleep_until(deadline.min(next_recheck)) => {}
+                () = group_may_have_caught_up(&mut events, group_id) => {}
+            }
+            // A check the worker cannot answer within one recheck, or before
+            // the budget ends, counts as still behind: a busy worker is often
+            // the one catching the group up. Dropping its reply changes
+            // nothing. The next check is due one interval after this one starts.
+            next_recheck = tokio::time::Instant::now() + GROUP_CHANGE_CATCH_UP_RECHECK;
+            let refusal = tokio::select! {
+                biased;
+                () = wait_for_runtime_shutdown(&mut stopping) => break,
+                () = tokio::time::sleep_until(deadline.min(next_recheck)) => continue,
+                refusal = group_change_refusal(command, group_id, gate) => refusal,
+            };
+            match refusal {
+                Err(AppError::GroupCatchingUp(_)) => {}
+                Ok(()) => {
+                    attempts += 1;
+                    result = attempt(true).await;
+                    if !matches!(result, Err(AppError::GroupCatchingUp(_))) {
+                        break;
+                    }
+                    events = self.events.subscribe();
+                    next_recheck = tokio::time::Instant::now() + GROUP_CHANGE_CATCH_UP_RECHECK;
+                }
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        tracing::info!(
+            target: "marmot_app::runtime",
+            method = method,
+            attempts = attempts,
+            waited_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            caught_up = !matches!(result, Err(AppError::GroupCatchingUp(_))),
+            "group change waited for its group to catch up"
+        );
+        result
     }
 
     pub(super) fn spawn_create_catch_up(&self, command: WorkerCommands) {
@@ -1120,15 +1213,27 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::EnableGroupDisbanding {
-                group_id: group_id.clone(),
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "enable_group_disbanding",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::EnableGroupDisbanding {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "enable_group_disbanding")
             .await;
         self.schedule_audit_log_tracker_update("enable_group_disbanding");
@@ -1157,15 +1262,27 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::EnableAccountDevices {
-                group_id: group_id.clone(),
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "enable_account_devices",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::EnableAccountDevices {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "enable_account_devices")
             .await;
         self.schedule_audit_log_tracker_update("enable_account_devices");
@@ -1178,15 +1295,27 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<AppDisbandRequest, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::DisbandGroup {
-                group_id: group_id.clone(),
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let request = account_worker_response(response).await?;
+        let command_ref = &command;
+        let request = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "disband_group",
+                GroupChangeGate::Request,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::DisbandGroup {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "disband_group").await;
         self.schedule_audit_log_tracker_update("disband_group");
         Ok(request)
@@ -1363,18 +1492,31 @@ impl AccountManager {
         let started_at = Instant::now();
         let result = async {
             let command = self.worker_commands(account_ref).await?;
-            let (respond, response) = oneshot::channel();
-            command
-                .send(AccountWorkerCommand::InviteMembers {
-                    group_id: group_id.clone(),
-                    members: members.to_vec(),
-                    initial_admins: initial_admins.to_vec(),
-                    member_resolution,
-                    respond,
-                })
-                .await
-                .map_err(|_| AppError::TransportClosed)?;
-            let summary = account_worker_response(response).await?;
+            let member_resolution = &member_resolution;
+            let command_ref = &command;
+            let summary = self
+                .admit_group_change(
+                    &command,
+                    group_id,
+                    "invite_members",
+                    GroupChangeGate::Commit,
+                    |automatic_retry| async move {
+                        let (respond, response) = oneshot::channel();
+                        command_ref
+                            .send(AccountWorkerCommand::InviteMembers {
+                                automatic_retry,
+                                group_id: group_id.clone(),
+                                members: members.to_vec(),
+                                initial_admins: initial_admins.to_vec(),
+                                member_resolution: *member_resolution,
+                                respond,
+                            })
+                            .await
+                            .map_err(|_| AppError::TransportClosed)?;
+                        account_worker_response(response).await
+                    },
+                )
+                .await?;
             if summary.operation.is_some() {
                 self.spawn_invite_catch_up(command);
                 self.schedule_audit_log_tracker_update("invite_members");
@@ -1397,16 +1539,28 @@ impl AccountManager {
         members: &[String],
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::RemoveMembers {
-                group_id: group_id.clone(),
-                members: members.to_vec(),
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "remove_members",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::RemoveMembers {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            members: members.to_vec(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "remove_members").await;
         self.schedule_audit_log_tracker_update("remove_members");
         Ok(summary)
@@ -2336,17 +2490,30 @@ impl AccountManager {
         media_type: String,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::UpdateGroupImage {
-                group_id: group_id.clone(),
-                plaintext,
-                media_type,
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = long_account_worker_response(response).await?;
+        let (plaintext, media_type) = (&plaintext, &media_type);
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "update_group_image",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::UpdateGroupImage {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            plaintext: plaintext.clone(),
+                            media_type: media_type.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    long_account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "update_group_image").await;
         Ok(summary)
     }
@@ -2404,17 +2571,30 @@ impl AccountManager {
         data: Vec<u8>,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::UpdateAppComponent {
-                group_id: group_id.clone(),
-                component_id,
-                data,
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let (component_id, data) = (&component_id, &data);
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "update_app_component",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::UpdateAppComponent {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            component_id: *component_id,
+                            data: data.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "update_app_component")
             .await;
         self.schedule_audit_log_tracker_update("update_app_component");
@@ -2428,16 +2608,29 @@ impl AccountManager {
         disappearing_message_secs: u64,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::UpdateMessageRetention {
-                group_id: group_id.clone(),
-                disappearing_message_secs,
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let disappearing_message_secs = &disappearing_message_secs;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "update_message_retention",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::UpdateMessageRetention {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            disappearing_message_secs: *disappearing_message_secs,
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "update_message_retention")
             .await;
         self.schedule_audit_log_tracker_update("update_message_retention");
@@ -2451,16 +2644,29 @@ impl AccountManager {
         endpoints: Vec<AppBlobEndpoint>,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::ReplaceEncryptedMediaBlobEndpoints {
-                group_id: group_id.clone(),
-                endpoints,
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let endpoints = &endpoints;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "replace_encrypted_media_blob_endpoints",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::ReplaceEncryptedMediaBlobEndpoints {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            endpoints: endpoints.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "replace_encrypted_media_blob_endpoints")
             .await;
         self.schedule_audit_log_tracker_update("replace_encrypted_media_blob_endpoints");
@@ -2476,18 +2682,31 @@ impl AccountManager {
         thumbhash: Option<String>,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::UpdateGroupAvatarUrl {
-                group_id: group_id.clone(),
-                url,
-                dim,
-                thumbhash,
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let (url, dim, thumbhash) = (&url, &dim, &thumbhash);
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "update_group_avatar_url",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::UpdateGroupAvatarUrl {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            url: url.clone(),
+                            dim: dim.clone(),
+                            thumbhash: thumbhash.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "update_group_avatar_url")
             .await;
         self.schedule_audit_log_tracker_update("update_group_avatar_url");
@@ -2503,16 +2722,28 @@ impl AccountManager {
         let started_at = Instant::now();
         let result = async {
             let command = self.worker_commands(account_ref).await?;
-            let (respond, response) = oneshot::channel();
-            command
-                .send(AccountWorkerCommand::PromoteAdmin {
-                    group_id: group_id.clone(),
-                    member_ref: member_ref.to_owned(),
-                    respond,
-                })
-                .await
-                .map_err(|_| AppError::TransportClosed)?;
-            let summary = account_worker_response(response).await?;
+            let command_ref = &command;
+            let summary = self
+                .admit_group_change(
+                    &command,
+                    group_id,
+                    "promote_admin",
+                    GroupChangeGate::Commit,
+                    |automatic_retry| async move {
+                        let (respond, response) = oneshot::channel();
+                        command_ref
+                            .send(AccountWorkerCommand::PromoteAdmin {
+                                automatic_retry,
+                                group_id: group_id.clone(),
+                                member_ref: member_ref.to_owned(),
+                                respond,
+                            })
+                            .await
+                            .map_err(|_| AppError::TransportClosed)?;
+                        account_worker_response(response).await
+                    },
+                )
+                .await?;
             self.catch_up_committed(command, "promote_admin").await;
             self.schedule_audit_log_tracker_update("promote_admin");
             Ok(summary)
@@ -2533,16 +2764,28 @@ impl AccountManager {
         member_ref: &str,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::DemoteAdmin {
-                group_id: group_id.clone(),
-                member_ref: member_ref.to_owned(),
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "demote_admin",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::DemoteAdmin {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            member_ref: member_ref.to_owned(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "demote_admin").await;
         self.schedule_audit_log_tracker_update("demote_admin");
         Ok(summary)
@@ -2554,15 +2797,27 @@ impl AccountManager {
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::SelfDemoteAdmin {
-                group_id: group_id.clone(),
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "self_demote_admin",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::SelfDemoteAdmin {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "self_demote_admin").await;
         self.schedule_audit_log_tracker_update("self_demote_admin");
         Ok(summary)
@@ -2576,17 +2831,30 @@ impl AccountManager {
         description: Option<String>,
     ) -> Result<SendSummary, AppError> {
         let command = self.worker_commands(account_ref).await?;
-        let (respond, response) = oneshot::channel();
-        command
-            .send(AccountWorkerCommand::UpdateGroupProfile {
-                group_id: group_id.clone(),
-                name,
-                description,
-                respond,
-            })
-            .await
-            .map_err(|_| AppError::TransportClosed)?;
-        let summary = account_worker_response(response).await?;
+        let (name, description) = (&name, &description);
+        let command_ref = &command;
+        let summary = self
+            .admit_group_change(
+                &command,
+                group_id,
+                "update_group_profile",
+                GroupChangeGate::Commit,
+                |automatic_retry| async move {
+                    let (respond, response) = oneshot::channel();
+                    command_ref
+                        .send(AccountWorkerCommand::UpdateGroupProfile {
+                            automatic_retry,
+                            group_id: group_id.clone(),
+                            name: name.clone(),
+                            description: description.clone(),
+                            respond,
+                        })
+                        .await
+                        .map_err(|_| AppError::TransportClosed)?;
+                    account_worker_response(response).await
+                },
+            )
+            .await?;
         self.catch_up_committed(command, "update_group_profile")
             .await;
         self.schedule_audit_log_tracker_update("update_group_profile");
@@ -3452,10 +3720,116 @@ impl AccountManager {
     }
 }
 
+/// Which admission gate a group change passes: a change that prepares a
+/// commit is refused first while the group's own commit is pending; a
+/// disband request passes the advisory gates alone.
+#[derive(Clone, Copy)]
+enum GroupChangeGate {
+    Commit,
+    Request,
+}
+
+/// The refusal the gate would give a change to `group_id` with no
+/// acknowledgement, without spending one (mdk#2283).
+async fn group_change_refusal(
+    command: &WorkerCommands,
+    group_id: &GroupId,
+    gate: GroupChangeGate,
+) -> Result<(), AppError> {
+    let (respond, response) = oneshot::channel();
+    command
+        .send(AccountWorkerCommand::GroupChangeRefusal {
+            group_id: group_id.clone(),
+            prepares_commit: matches!(gate, GroupChangeGate::Commit),
+            respond,
+        })
+        .await
+        .map_err(|_| AppError::TransportClosed)?;
+    account_worker_response(response).await
+}
+
+/// Resolve once `group_id`'s state, or its account's recovery status, may
+/// have changed. Lag resolves too: a missed event may have been one of them.
+async fn group_may_have_caught_up(
+    events: &mut broadcast::Receiver<MarmotAppEvent>,
+    group_id: &GroupId,
+) {
+    loop {
+        match events.recv().await {
+            Ok(MarmotAppEvent::RecoveryStatusChanged { .. })
+            | Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Ok(event) => {
+                if runtime_group_event_route(&event).is_some_and(|(_, group)| group == group_id) {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ReadReply;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_group_change_rechecks_as_soon_as_its_previous_check_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = super::super::MarmotAppRuntime::new(crate::MarmotApp::with_relay(
+            dir.path(),
+            "wss://relay.example",
+        ));
+        let manager = runtime.accounts();
+        let (commands, mut received) = crate::runtime::test_worker_channel(1);
+        let group_id = GroupId::new([1; 16]);
+        let mut attempts = 0;
+        let change = manager.admit_group_change(
+            &commands,
+            &group_id,
+            "test",
+            GroupChangeGate::Commit,
+            |automatic_retry| {
+                assert_eq!(automatic_retry, attempts != 0);
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(AppError::GroupCatchingUp(hex::encode(group_id.as_slice())))
+                } else {
+                    Ok(())
+                })
+            },
+        );
+        let worker = async {
+            let Some(AccountWorkerCommand::GroupChangeRefusal { respond: first, .. }) =
+                received.recv().await
+            else {
+                panic!("expected the first refusal check");
+            };
+            let first_started = tokio::time::Instant::now();
+            let Some(AccountWorkerCommand::GroupChangeRefusal {
+                respond: second, ..
+            }) = received.recv().await
+            else {
+                panic!("expected the next refusal check");
+            };
+            assert!(first.is_closed(), "the first check should time out");
+            let elapsed = first_started.elapsed();
+            assert!(
+                elapsed < GROUP_CHANGE_CATCH_UP_RECHECK * 3 / 2,
+                "the next check started after {elapsed:?}"
+            );
+            second.send(Ok(())).unwrap();
+        };
+
+        let (result, ()) = tokio::time::timeout(GROUP_CHANGE_CATCH_UP_RECHECK * 4, async {
+            tokio::join!(change, worker)
+        })
+        .await
+        .expect("the change and refusal checks should complete");
+        result.unwrap();
+        assert_eq!(attempts, 2);
+        runtime.shutdown().await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn accept_waits_past_local_limit() {
