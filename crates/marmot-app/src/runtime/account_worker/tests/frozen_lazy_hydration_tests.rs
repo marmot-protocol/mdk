@@ -1,0 +1,558 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use cgka_traits::{
+    GroupId, IngestOutcome, InputRejectionCategory, MemberId, MessageId, Timestamp,
+    TransportDelivery, TransportDeliveryPlane, TransportDeliverySource, TransportEndpoint,
+    TransportEnvelope, TransportMessage, TransportSource,
+};
+use marmot_account::AccountHome;
+use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp as NostrTimestamp};
+use tokio::sync::oneshot;
+use transport_nostr_adapter::NostrRelayEvent;
+use transport_nostr_peeler::NostrTransportEvent;
+
+use super::*;
+use crate::tests::{
+    ScriptedPushRelayClient, client_on_app_relay_plane, remember_test_member_inbox,
+};
+use crate::{
+    AppClient, CursorPersistence, MarmotApp, MarmotAppConfig, MarmotAppRuntime,
+    NotificationCollectionStatus, NotificationWakeSource,
+};
+
+const RELAY_URL: &str = "wss://relay.example";
+
+struct ThreeGroupFixture {
+    alice_dir: tempfile::TempDir,
+    _bob_dir: tempfile::TempDir,
+    relay: Arc<ScriptedPushRelayClient>,
+    _bob_app: MarmotApp,
+    bob: AppClient,
+    group_a: GroupId,
+    group_b: GroupId,
+    group_c: GroupId,
+    cursor_before: Option<u64>,
+}
+
+async fn deliver_new_events_to_plane(
+    relay: &ScriptedPushRelayClient,
+    from: usize,
+    plane: &transport_nostr::MarmotRelayPlane,
+) -> usize {
+    let events = relay.published_events.lock().unwrap()[from..].to_vec();
+    let next = from + events.len();
+    for event in events {
+        let _ = plane
+            .handle_relay_event_for_test(NostrRelayEvent {
+                endpoint: TransportEndpoint(RELAY_URL.to_owned()),
+                subscription_id: Some("frozen-lazy-hydration".to_owned()),
+                event,
+            })
+            .await;
+    }
+    next
+}
+
+async fn subscribe_read_state(
+    runtime: &MarmotAppRuntime,
+    account: &str,
+) -> tokio::sync::watch::Receiver<Arc<crate::client::read_state::ReadState>> {
+    let (respond, subscribed) = oneshot::channel();
+    runtime
+        .accounts()
+        .worker_commands(account)
+        .await
+        .unwrap()
+        .send(AccountWorkerCommand::SubscribeReadStateForTest { respond })
+        .await
+        .unwrap();
+    subscribed
+        .await
+        .unwrap()
+        .expect("worker publishes read state")
+}
+
+async fn setup_three_groups_for_alice_and_bob() -> ThreeGroupFixture {
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let alice_account = AccountHome::open(alice_dir.path())
+        .create_account("alice")
+        .unwrap();
+    let bob_account = AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let alice_app = MarmotApp::with_relay_and_config(
+        alice_dir.path(),
+        RELAY_URL,
+        MarmotAppConfig::white_noise(),
+    )
+    .with_test_relay_client(relay.clone());
+    let bob_app =
+        MarmotApp::with_relay_and_config(bob_dir.path(), RELAY_URL, MarmotAppConfig::white_noise())
+            .with_test_relay_client(relay.clone());
+
+    remember_test_member_inbox(&alice_app, &bob_account.account_id_hex, RELAY_URL);
+    remember_test_member_inbox(&bob_app, &alice_account.account_id_hex, RELAY_URL);
+    alice_app
+        .set_local_notifications_enabled("alice", true)
+        .unwrap();
+
+    let mut alice = client_on_app_relay_plane(&alice_app, "alice").await;
+    alice.publish_key_package().await.unwrap();
+    let mut bob = client_on_app_relay_plane(&bob_app, "bob").await;
+
+    let mut cursor = relay.published_events.lock().unwrap().len();
+    let mut group_ids = Vec::with_capacity(3);
+    for name in ["Group A", "Group B", "Group C"] {
+        let group = bob
+            .create_group(name, &[alice_account.account_id_hex.as_str()])
+            .await
+            .unwrap()
+            .operation
+            .expect("eligible fixture member");
+        cursor = deliver_new_events_to_plane(&relay, cursor, &alice_app.relay_plane).await;
+        alice.sync().await.unwrap();
+        alice.accept_group_invite(&group).unwrap();
+        group_ids.push(group);
+    }
+
+    // Deliver one initial message in Group A while Advance is active so Alice
+    // has a non-None durable transport cursor before reopening Frozen.
+    bob.send(&group_ids[0], b"baseline message").await.unwrap();
+    let _ = deliver_new_events_to_plane(&relay, cursor, &alice_app.relay_plane).await;
+    alice.sync().await.unwrap();
+
+    let cursor_before = alice_app
+        .load_state("alice")
+        .unwrap()
+        .last_transport_timestamp;
+    assert!(
+        cursor_before.is_some(),
+        "baseline Advance sync must establish a durable transport cursor"
+    );
+
+    drop(alice);
+    alice_app.close_storage().unwrap();
+    drop(alice_app);
+
+    ThreeGroupFixture {
+        alice_dir,
+        _bob_dir: bob_dir,
+        relay,
+        _bob_app: bob_app,
+        bob,
+        group_a: group_ids[0].clone(),
+        group_b: group_ids[1].clone(),
+        group_c: group_ids[2].clone(),
+        cursor_before,
+    }
+}
+
+fn open_alice_app(
+    alice_dir: &tempfile::TempDir,
+    relay: &Arc<ScriptedPushRelayClient>,
+    cursor_persistence: CursorPersistence,
+) -> MarmotApp {
+    MarmotApp::with_relay_and_config(
+        alice_dir.path(),
+        RELAY_URL,
+        MarmotAppConfig::white_noise().with_cursor_persistence(cursor_persistence),
+    )
+    .with_test_relay_client(relay.clone())
+}
+
+fn signed_unknown_group_event(created_at: u64) -> NostrTransportEvent {
+    let keys = Keys::generate();
+    let unknown_route_hex = hex::encode([0x5a_u8; 32]);
+    let event = EventBuilder::new(Kind::Custom(445), "opaque-unknown-group-payload")
+        .tag(Tag::parse(["h", &unknown_route_hex]).unwrap())
+        .custom_created_at(NostrTimestamp::from(created_at))
+        .finalize(&keys)
+        .unwrap();
+    NostrTransportEvent {
+        id: event.id.to_hex(),
+        pubkey: event.pubkey.to_hex(),
+        created_at: event.created_at.as_secs(),
+        kind: u64::from(event.kind.as_u16()),
+        tags: event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice().to_vec())
+            .collect(),
+        content: event.content,
+        sig: Some(event.sig.to_string()),
+    }
+}
+
+/// Opening a multi-group account under `CursorPersistence::Frozen` (the iOS
+/// NSE runtime path) must hydrate 0 groups at open, hydrate ONLY the targeted
+/// group on an incoming push while decrypting/projecting its notification and
+/// preserving the frozen cursor, reuse that group on a second push, ignore
+/// unknown-group traffic without hydrating unrelated groups, and leave normal
+/// `CursorPersistence::Advance` open behavior unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_notification() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+
+    // 1) Frozen open + initial catch-up hydrates 0 of 3 groups.
+    let read_state = subscribe_read_state(&frozen_runtime, "alice").await;
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        3,
+        "Frozen open must keep all 3 groups unhydrated (0 hydrated)"
+    );
+    {
+        let snapshot = read_state.borrow();
+        assert!(snapshot.groups[&fx.group_a].awaits_hydration);
+        assert!(snapshot.groups[&fx.group_b].awaits_hydration);
+        assert!(snapshot.groups[&fx.group_c].awaits_hydration);
+    }
+
+    // 2) Push #1 for Group A hydrates ONLY Group A and returns its notification.
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    fx.bob.send(&fx.group_a, b"hello in group A").await.unwrap();
+    let cursor = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.relay_plane).await;
+
+    let wake1 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake1.error, None);
+    assert_eq!(wake1.status, NotificationCollectionStatus::NewData);
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+    assert!(
+        wake1.notifications.iter().any(|n| {
+            n.group_id_hex == group_a_hex && n.preview_text.as_deref() == Some("hello in group A")
+        }),
+        "expected decrypted notification for Group A, got: {:?}",
+        wake1.notifications
+    );
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        2,
+        "push for Group A must hydrate only Group A (leaving B and C unhydrated)"
+    );
+    {
+        let snapshot = read_state.borrow();
+        assert!(!snapshot.groups[&fx.group_a].awaits_hydration);
+        assert!(snapshot.groups[&fx.group_b].awaits_hydration);
+        assert!(snapshot.groups[&fx.group_c].awaits_hydration);
+    }
+    assert_eq!(
+        frozen_app
+            .load_state("alice")
+            .unwrap()
+            .last_transport_timestamp,
+        fx.cursor_before,
+        "Frozen wake must not advance durable transport cursor"
+    );
+
+    // 3) Push #2 for Group A reuses already-hydrated Group A cleanly.
+    fx.bob
+        .send(&fx.group_a, b"second push in group A")
+        .await
+        .unwrap();
+    let _cursor = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.relay_plane).await;
+
+    let wake2 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake2.error, None);
+    assert_eq!(wake2.status, NotificationCollectionStatus::NewData);
+    assert!(
+        wake2.notifications.iter().any(|n| {
+            n.group_id_hex == group_a_hex
+                && n.preview_text.as_deref() == Some("second push in group A")
+        }),
+        "expected second decrypted notification for Group A, got: {:?}",
+        wake2.notifications
+    );
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        2,
+        "second push for Group A must reuse Group A and leave B and C unhydrated"
+    );
+    assert_eq!(
+        frozen_app
+            .load_state("alice")
+            .unwrap()
+            .last_transport_timestamp,
+        fx.cursor_before,
+        "second Frozen wake must still not advance durable transport cursor"
+    );
+
+    // 4) Unknown-group event does not hydrate unrelated groups B and C.
+    let unknown_event = signed_unknown_group_event(fx.cursor_before.unwrap_or(1_700_000_000) + 60);
+    let _ = frozen_app
+        .relay_plane
+        .handle_relay_event_for_test(NostrRelayEvent {
+            endpoint: TransportEndpoint(RELAY_URL.to_owned()),
+            subscription_id: Some("frozen-unknown".to_owned()),
+            event: unknown_event,
+        })
+        .await;
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        2,
+        "unknown-group push must not hydrate Groups B or C"
+    );
+
+    frozen_runtime.shutdown().await;
+    frozen_app.close_storage().unwrap();
+    drop(frozen_app);
+
+    // 5) Control: normal CursorPersistence::Advance open still hydrates all 3 groups.
+    let live_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Advance);
+    let live_runtime = MarmotAppRuntime::new(live_app.clone());
+    live_runtime.reconcile_accounts().await.unwrap();
+    live_runtime.catch_up_accounts().await.unwrap();
+    assert_eq!(
+        live_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        0,
+        "normal CursorPersistence::Advance open must still hydrate all stored groups"
+    );
+    live_runtime.shutdown().await;
+}
+
+/// Direct `AppClient` open under `CursorPersistence::Frozen` also hydrates 0
+/// groups at open, ignores unknown-group deliveries without hydrating existing
+/// groups, and joins an inbound GiftWrap/Welcome without hydrating unrelated
+/// existing groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_direct_client_unknown_group_and_welcome_do_not_hydrate_unrelated_groups() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let alice_id_hex = AccountHome::open(fx.alice_dir.path())
+        .account("alice")
+        .unwrap()
+        .account_id_hex;
+    let alice_member_id = MemberId::new(hex::decode(&alice_id_hex).unwrap());
+
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let mut alice = client_on_app_relay_plane(&frozen_app, "alice").await;
+
+    // 1) Direct client open in Frozen mode hydrates 0 of 3 groups.
+    let unhydrated_open: HashSet<GroupId> =
+        alice.runtime.unhydrated_group_ids().into_iter().collect();
+    assert_eq!(
+        unhydrated_open.len(),
+        3,
+        "Frozen direct client open must hydrate 0 of 3 groups"
+    );
+    assert!(unhydrated_open.contains(&fx.group_a));
+    assert!(unhydrated_open.contains(&fx.group_b));
+    assert!(unhydrated_open.contains(&fx.group_c));
+
+    // 2) Unknown-group delivery directly through session/engine ingest hydrates 0 groups.
+    let ts = Timestamp(fx.cursor_before.unwrap_or(1_700_000_000) + 10);
+    let unknown_delivery = TransportDelivery {
+        account_id: alice_member_id,
+        group_id_hint: None,
+        source: TransportDeliverySource {
+            transport: TransportSource("nostr".to_owned()),
+            plane: TransportDeliveryPlane::Group,
+            endpoint: Some(TransportEndpoint(RELAY_URL.to_owned())),
+            subscription_id: Some("frozen-unknown-direct".to_owned()),
+            wire: None,
+        },
+        received_at: ts,
+        message: TransportMessage {
+            id: MessageId::new([0x99_u8; 32].to_vec()),
+            payload: vec![0xaa, 0xbb, 0xcc],
+            timestamp: ts,
+            causal_deps: Vec::new(),
+            source: TransportSource("nostr".to_owned()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: [0x77_u8; 32].to_vec(),
+            },
+        },
+    };
+    let ingest = alice
+        .runtime
+        .ingest_delivery(&unknown_delivery)
+        .await
+        .unwrap();
+    assert_eq!(
+        ingest.outcome,
+        IngestOutcome::Ignored {
+            category: InputRejectionCategory::UnknownGroup,
+        }
+    );
+    assert_eq!(
+        alice.runtime.unhydrated_group_ids().len(),
+        3,
+        "unknown-group delivery must leave all 3 existing groups unhydrated"
+    );
+
+    // 3) Inbound GiftWrap / Welcome joins Group D without hydrating Groups A, B, or C.
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let group_d = fx
+        .bob
+        .create_group("Group D", &[alice_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture member");
+    let _ = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.relay_plane).await;
+    alice.sync().await.unwrap();
+
+    let group_d_hex = hex::encode(group_d.as_slice());
+    assert!(
+        frozen_app.group("alice", &group_d_hex).unwrap().is_some(),
+        "Welcome push in Frozen mode must join Group D"
+    );
+    let unhydrated_after_welcome: HashSet<GroupId> =
+        alice.runtime.unhydrated_group_ids().into_iter().collect();
+    assert_eq!(
+        unhydrated_after_welcome.len(),
+        3,
+        "GiftWrap/Welcome for Group D must not hydrate unrelated existing Groups A, B, or C"
+    );
+    assert!(unhydrated_after_welcome.contains(&fx.group_a));
+    assert!(unhydrated_after_welcome.contains(&fx.group_b));
+    assert!(unhydrated_after_welcome.contains(&fx.group_c));
+    assert!(!unhydrated_after_welcome.contains(&group_d));
+    assert_eq!(
+        frozen_app
+            .load_state("alice")
+            .unwrap()
+            .last_transport_timestamp,
+        fx.cursor_before,
+        "Welcome join in Frozen mode must preserve frozen cursor"
+    );
+    drop(alice);
+}
+
+/// Notification reply action (`send_message` on a `CursorPersistence::Frozen`
+/// runtime) must lazily hydrate ONLY the target group and leave unrelated
+/// groups unhydrated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_runtime_send_reply_hydrates_only_target_group() {
+    let fx = setup_three_groups_for_alice_and_bob().await;
+
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+
+    let read_state = subscribe_read_state(&frozen_runtime, "alice").await;
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        3
+    );
+
+    frozen_runtime
+        .send_message("alice", &fx.group_b, b"quick reply in group B".to_vec())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        2,
+        "replying to Group B must hydrate only Group B, leaving Groups A and C unhydrated"
+    );
+    {
+        let snapshot = read_state.borrow();
+        assert!(snapshot.groups[&fx.group_a].awaits_hydration);
+        assert!(!snapshot.groups[&fx.group_b].awaits_hydration);
+        assert!(snapshot.groups[&fx.group_c].awaits_hydration);
+    }
+
+    frozen_runtime.shutdown().await;
+}
+
+/// Reconnecting a `CursorPersistence::Frozen` worker after a transport
+/// consumer exit must preserve lazy per-group hydration instead of draining
+/// all user groups eagerly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_worker_reconnect_preserves_lazy_hydration() {
+    let fx = setup_three_groups_for_alice_and_bob().await;
+
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let alice_id = MemberId::new(
+        hex::decode(
+            frozen_app
+                .account_home()
+                .account("alice")
+                .unwrap()
+                .account_id_hex,
+        )
+        .unwrap(),
+    );
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app);
+    frozen_runtime.start().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if fx.relay.inbox_subscription_count(&alice_id) >= 1
+                && matches!(
+                    frozen_runtime
+                        .unhydrated_group_count_for_test("alice")
+                        .await,
+                    Ok(3)
+                )
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Frozen startup should activate transport while keeping all 3 groups unhydrated");
+
+    let subscriptions_before = fx.relay.inbox_subscription_count(&alice_id);
+    frozen_runtime
+        .shared_services()
+        .relay_plane()
+        .simulate_notification_consumer_exit_for_test();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if fx.relay.inbox_subscription_count(&alice_id) > subscriptions_before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Frozen worker should reconnect after transport consumer exit");
+
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        3,
+        "Frozen worker reconnect must keep all 3 user groups unhydrated"
+    );
+
+    frozen_runtime.shutdown().await;
+}

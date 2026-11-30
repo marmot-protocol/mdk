@@ -5168,6 +5168,11 @@ impl AppClient {
             .product_analytics
             .observed(family, operation, ProductUnit::Action);
         let work = async move {
+            self.ensure_group(group_id)?;
+            // Under lazy per-group hydration (`CursorPersistence::Frozen`),
+            // promote only the targeted group before reading its terminal or
+            // moderation state.
+            let _ = self.runtime.ensure_group_hydrated(group_id)?;
             self.ensure_group_application_messages_allowed(group_id)?;
             // A retained sticker was authorized before its event was admitted.
             if prepared.is_none()
@@ -7515,6 +7520,8 @@ impl AppClient {
             .collect();
         self.encrypted_media_not_required_epochs
             .retain(|group_id_hex, _| live.contains(group_id_hex.as_str()));
+        let unhydrated: HashSet<GroupId> =
+            self.runtime.unhydrated_group_ids().into_iter().collect();
         for group in &self.state.groups {
             stats.groups_considered += 1;
             let Ok(group_id_bytes) = hex::decode(&group.group_id_hex) else {
@@ -7528,6 +7535,9 @@ impl AppClient {
                 continue;
             };
             let group_id = GroupId::new(group_id_bytes);
+            if unhydrated.contains(&group_id) {
+                continue;
+            }
             // The projected component is a positive-only fast path: `true`
             // warms without an MLS group load. A projected `false` may be
             // stale (a rebuild error can leave it lagging the signed

@@ -2793,3 +2793,154 @@ async fn a_removed_device_record_is_dropped_after_30_days() {
     laptop.run_due_maintenance().await.unwrap();
     assert!(published_kinds(&relay, before).is_empty());
 }
+
+/// Opening an account with `CursorPersistence::Frozen` when device groups are
+/// enabled must still name `device_tag_group` (hydrating only the hidden device
+/// group and installing its route, plus settling any held `AwaitingWelcome`
+/// join) while leaving all user chats unhydrated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_open_names_device_tag_group_without_hydrating_user_chats() {
+    let Devices {
+        _dirs,
+        relay,
+        phone_app,
+        laptop_app,
+        mut phone,
+        mut laptop,
+        link,
+    } = phone_and_laptop().await;
+    laptop
+        .dev_record_confirmed_device_link(link.clone())
+        .unwrap();
+    let device_group = phone.dev_create_device_group(link).await.unwrap();
+    let mut cursor = 0;
+    deliver_new(&mut laptop, &relay, &mut cursor).await;
+    laptop.sync().await.unwrap();
+    assert_eq!(
+        trust(&laptop_app, &device_group),
+        Some(DeviceGroupTrust::Linked)
+    );
+
+    let peer = phone_app.account_home().create_account("bob").unwrap();
+    remember_test_member_inbox(&phone_app, &peer.account_id_hex, "wss://relay.example");
+    let mut bob = phone_app.client("bob").await.unwrap();
+    bob.publish_key_package().await.unwrap();
+    drop(bob);
+    let chat_group = phone
+        .create_group("user chat", &[peer.account_id_hex.as_str()])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let phone_root = phone_app.account_home().root().to_path_buf();
+    let laptop_root = laptop_app.account_home().root().to_path_buf();
+    let device_group_hex = hex::encode(device_group.as_slice());
+
+    // Simulate a crash on laptop after joining the device group MLS state but
+    // before its `AwaitingWelcome` trust row settled to `Linked`.
+    assert!(
+        laptop_app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .set_device_group_trust(
+                &device_group_hex,
+                DeviceGroupTrust::Linked,
+                DeviceGroupTrust::AwaitingWelcome,
+                None,
+                1,
+            )
+            .unwrap()
+    );
+    drop(phone);
+    drop(laptop);
+    drop(laptop_app);
+    drop(phone_app);
+
+    let frozen_phone_app = MarmotApp::with_relay_and_config(
+        &phone_root,
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_cursor_persistence(CursorPersistence::Frozen),
+    )
+    .with_test_relay_client(relay.clone());
+    let frozen_client = frozen_phone_app.client("alice").await.unwrap();
+    assert_eq!(
+        frozen_client.runtime.device_tag_group(),
+        Some(&device_group),
+        "Frozen direct open must name device_tag_group so sibling SelfRemove holds and tagging work"
+    );
+    assert!(
+        frozen_client.runtime.group_record(&device_group).is_ok(),
+        "named device group must be hydrated"
+    );
+    assert!(
+        frozen_client
+            .routing
+            .snapshot()
+            .group_routes
+            .iter()
+            .any(|route| route.group_id == device_group),
+        "hidden device-group route must be installed on Frozen open"
+    );
+    assert_eq!(
+        frozen_client.runtime.unhydrated_group_ids(),
+        vec![chat_group.clone()],
+        "user chat must remain unhydrated on Frozen open"
+    );
+    drop(frozen_client);
+
+    // Reopening the laptop under Frozen must also settle the held
+    // `AwaitingWelcome` device-group row to `Linked` and name `device_tag_group`.
+    let frozen_laptop_app = MarmotApp::with_relay_and_config(
+        &laptop_root,
+        "wss://relay.example",
+        MarmotAppConfig::white_noise()
+            .with_dev_settlement_quiescence_ms(0)
+            .with_dev_scheduled_convergence_delay_ms(0)
+            .with_device_groups(true)
+            .with_allow_loopback_blob_endpoints(true)
+            .with_cursor_persistence(CursorPersistence::Frozen),
+    )
+    .with_test_relay_client(relay.clone());
+    let frozen_laptop = frozen_laptop_app.client("alice").await.unwrap();
+    assert_eq!(
+        trust(&frozen_laptop_app, &device_group),
+        Some(DeviceGroupTrust::Linked),
+        "Frozen open must settle a held AwaitingWelcome device group to Linked"
+    );
+    assert_eq!(
+        frozen_laptop.runtime.device_tag_group(),
+        Some(&device_group),
+        "Frozen open must name device_tag_group after settling AwaitingWelcome"
+    );
+    assert!(
+        frozen_laptop
+            .routing
+            .snapshot()
+            .group_routes
+            .iter()
+            .any(|route| route.group_id == device_group),
+        "settled device-group route must be installed on Frozen open"
+    );
+    drop(frozen_laptop);
+    drop(frozen_laptop_app);
+
+    // Worker-backed Frozen open must match: device group named/hydrated, user
+    // chat still unhydrated.
+    let frozen_runtime = MarmotAppRuntime::new(frozen_phone_app);
+    frozen_runtime.start().await.unwrap();
+    assert_eq!(
+        frozen_runtime
+            .unhydrated_group_count_for_test("alice")
+            .await
+            .unwrap(),
+        1,
+        "Frozen worker open must keep the user chat unhydrated while hydrating the device group"
+    );
+    frozen_runtime.shutdown().await;
+}

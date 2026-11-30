@@ -345,11 +345,7 @@ impl AppClient {
             return Ok(Vec::new());
         }
         let storage = self.app.account_storage(&self.state.label)?;
-        if self.skips_quarantined_group_reads(group_id) {
-            // No live routing component until it rehydrates (mdk#2318). Its
-            // delete stored the then-current route, which the engine can
-            // keep receiving on: it retains a quarantined group's inbound
-            // input as deferred peels and replays them on recovery.
+        let stored_fallback = || -> Result<Vec<TransportGroupSubscription>, AppError> {
             let Some(current) = storage
                 .app_storage()
                 .local_group_deletion_prior_nostr_routes(&hex::encode(group_id.as_slice()))?
@@ -366,9 +362,27 @@ impl AppClient {
                 replaced_at: None,
             }
             .subscription(group_id)?;
-            return self.local_deleted_group_subscriptions_from(&storage, group_id, current);
+            self.local_deleted_group_subscriptions_from(&storage, group_id, current)
+        };
+        if self.skips_quarantined_group_reads(group_id) {
+            // No live routing component until it rehydrates (mdk#2318). Its
+            // delete stored the then-current route, which the engine can
+            // keep receiving on: it retains a quarantined group's inbound
+            // input as deferred peels and replays them on recovery.
+            return stored_fallback();
         }
-        let routing = self.nostr_routing_for_group(group_id)?;
+        let routing = match self.nostr_routing_for_group(group_id) {
+            Ok(routing) => routing,
+            Err(error)
+                if matches!(
+                    error.as_engine_error(),
+                    Some(cgka_traits::error::EngineError::GroupNotHydrated(_))
+                ) =>
+            {
+                return stored_fallback();
+            }
+            Err(error) => return Err(error),
+        };
         let current = routing.subscription(group_id)?;
         if storage
             .app_storage()

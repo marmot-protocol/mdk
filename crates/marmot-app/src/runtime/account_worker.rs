@@ -1866,7 +1866,9 @@ async fn run_app_runtime_account_worker(
     // commands while a degraded relay is slow. The startup retry is the
     // first wave.
     client.detach_welcome_waves();
-    client.start_startup_welcome_retry();
+    if app.cursor_persistence() != crate::CursorPersistence::Frozen {
+        client.start_startup_welcome_retry();
+    }
     let mut welcome_runs = welcome_runs::WelcomeRuns::default();
     let mut fanout_tail_runs = fanout_tails::FanoutTailRuns::default();
     // Lookups of invited recipients' inbox lists, beside the writer too
@@ -3104,19 +3106,29 @@ async fn run_app_runtime_account_worker(
                                     // reads that answer from A must not
                                     // either: A moves to the reopened client
                                     // only once it is drained.
-                                    let hydration_result = tokio::select! {
-                                        biased;
-                                        _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-                                            reopened.finish_audit_recording();
-                                            break 'worker;
-                                        }
-                                        stop = &mut shutdown => {
-                                            if stop.is_ok() {
+                                    let hydration_result = if app.cursor_persistence()
+                                        == crate::CursorPersistence::Frozen
+                                    {
+                                        // `local_client_with_relay_plane_and_hydration_scoped`
+                                        // already prepared the frozen device group without
+                                        // eagerly hydrating user chats.
+                                        reopened.publish_read_state();
+                                        Ok(())
+                                    } else {
+                                        tokio::select! {
+                                            biased;
+                                            _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
                                                 reopened.finish_audit_recording();
+                                                break 'worker;
                                             }
-                                            break 'worker;
+                                            stop = &mut shutdown => {
+                                                if stop.is_ok() {
+                                                    reopened.finish_audit_recording();
+                                                }
+                                                break 'worker;
+                                            }
+                                            result = drain_deferred_hydration(&mut reopened) => result,
                                         }
-                                        result = drain_deferred_hydration(&mut reopened) => result,
                                     };
                                     if let Err(err) = hydration_result {
                                         publish_app_runtime_account_error(
@@ -4732,6 +4744,14 @@ async fn run_startup_hydration_pipeline(
     shutdown: &mut oneshot::Receiver<()>,
     lifecycle: &RuntimeLifecycle,
 ) -> StartupHydrationOutcome {
+    if app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        // Wake-collection runtimes (iOS NSE, notification actions) stay lazily
+        // hydrated: 0 chat groups hydrate at open (the single hidden device
+        // group was already prepared during open), and each user chat promotes
+        // on demand only when an inbound push, send, or query targets it.
+        client.publish_read_state();
+        return StartupHydrationOutcome::Completed;
+    }
     if client.runtime.unhydrated_group_ids().is_empty() {
         finish_deferred_hydration_reconciliation(client);
         return StartupHydrationOutcome::Completed;
@@ -9246,6 +9266,11 @@ impl ScheduledConvergence {
 /// gets no wake here; its sends wait out their backoff unless a reopen or a
 /// connectivity edge wakes them first.
 fn wake_retained_sends_after_transport_start(client: &mut AppClient, method: &'static str) {
+    // A Frozen wake-collection runtime (NSE) must neither wake main-app
+    // outbound fanouts nor hydrate unrelated groups to inspect them.
+    if client.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+        return;
+    }
     if let Err(error) = client.wake_retained_sends(RetainedSendWake::BelowQuorum) {
         tracing::warn!(
             target: "marmot_app::account_worker",
@@ -10355,6 +10380,7 @@ mod tests {
 
     #[cfg(feature = "test-policy-overrides")]
     mod automatic_group_recovery_tests;
+    mod frozen_lazy_hydration_tests;
     #[cfg(feature = "test-policy-overrides")]
     mod hydration_request_tests;
     #[cfg(feature = "test-policy-overrides")]

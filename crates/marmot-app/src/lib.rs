@@ -2346,8 +2346,15 @@ impl MarmotApp {
         relay_plane: &MarmotRelayPlane,
         lifecycle: Option<runtime::RuntimeLifecycle>,
     ) -> Result<AppClient, AppError> {
-        self.local_client_with_relay_plane_and_hydration(label, relay_plane, lifecycle, false, None)
-            .await
+        let defer_group_hydration = self.cursor_persistence() == CursorPersistence::Frozen;
+        self.local_client_with_relay_plane_and_hydration(
+            label,
+            relay_plane,
+            lifecycle,
+            defer_group_hydration,
+            None,
+        )
+        .await
     }
 
     async fn local_client_with_relay_plane_and_hydration(
@@ -2677,6 +2684,13 @@ impl MarmotApp {
             // These repairs read live group state. Deferred runtime opens run
             // them after the account worker's hydration pipeline instead.
             client.reconcile_hydrated_account_state()?;
+            client.record_v5_baselines(marmot_forensics::v5::BaselineReason::Opened);
+        } else if self.cursor_persistence() == CursorPersistence::Frozen {
+            // Wake-collection runtimes (iOS NSE, notification actions) stay
+            // lazily hydrated (0 user chats hydrated) while still reconciling
+            // and naming the single hidden device group so sibling SelfRemove
+            // holds and tagged commits remain intact.
+            client.prepare_frozen_device_group();
             client.record_v5_baselines(marmot_forensics::v5::BaselineReason::Opened);
         }
         // Hosts read the notice list after open; later changes raise an event.

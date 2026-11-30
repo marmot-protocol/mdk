@@ -643,7 +643,7 @@ type HeldPublish = (u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 #[derive(Default)]
 pub(crate) struct ScriptedPushRelayClient {
     publish_results: std::sync::Mutex<std::collections::VecDeque<bool>>,
-    published_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
+    pub(crate) published_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
     attempted_events: std::sync::Mutex<Vec<NostrTransportEvent>>,
     attempted_publish_routes: std::sync::Mutex<Vec<(u64, Vec<TransportEndpoint>)>>,
     pub(crate) block_indexer_publish: std::sync::atomic::AtomicBool,
