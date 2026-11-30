@@ -33,10 +33,10 @@ use transport_nostr_adapter::compare::{
     CompareEnd, ComparePolicy, CompareReply, CompareRequest, CompareSink, run_comparison,
 };
 use transport_nostr_adapter::sweep::{
-    ClosedReason, CoveredSlice, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay, SecondReply, SliceProof,
-    SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd, SweepPolicy, SweepRange,
-    SweepRelay, SweepRequest, SweepRoute, SweepSink, SweepSinkError, SweepStoreError,
-    UnreachableKind, run_sweep,
+    ClosedReason, CoveredSlice, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SdkSweepRelay,
+    SecondReply, SliceProof, SliceQuery, SliceReply, SweepCursor, SweepCursorStore, SweepEnd,
+    SweepPolicy, SweepRange, SweepRelay, SweepRequest, SweepRoute, SweepSink, SweepSinkError,
+    SweepStoreError, UnreachableKind, run_sweep, slice_count_proof,
 };
 
 const GROUP: [u8; 32] = [3; 32];
@@ -1410,5 +1410,93 @@ async fn an_interrupted_comparison_ends_neg_and_starts_no_acquisition() {
     );
     assert_eq!(fixture.limit.stats().total_reqs, 0);
     assert_eq!(relay.take_fetched_bytes(), 0);
+    fixture.sdk.shutdown().await;
+}
+
+/// `SdkSweepRelay::fetch_group_batch_slice` sends a single multi-`#h` REQ over
+/// the wire, proves completeness when `received < cap`, excludes unrequested
+/// groups, and fails count proof when the batched reply hits `limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_sweep_group_batch_slice_fetches_multiple_groups_in_one_req() {
+    let fixture = Fixture::new().await;
+    let keys = Keys::generate();
+    let group_a = [0x11; 32];
+    let group_b = [0x22; 32];
+    let group_c = [0x33; 32];
+    let events_a = [
+        group_event(&keys, group_a, T0 + 10, 1),
+        group_event(&keys, group_a, T0 + 20, 2),
+    ];
+    let events_b = [
+        group_event(&keys, group_b, T0 + 15, 3),
+        group_event(&keys, group_b, T0 + 25, 4),
+    ];
+    let events_c = [
+        group_event(&keys, group_c, T0 + 12, 5),
+        group_event(&keys, group_c, T0 + 22, 6),
+    ];
+    let all: Vec<Event> = events_a
+        .iter()
+        .chain(&events_b)
+        .chain(&events_c)
+        .cloned()
+        .collect();
+    fixture.store(&all).await;
+
+    let relay = fixture.relay();
+    assert!(relay.supports_group_batch_slice());
+
+    // 1. Quiet batch for [group_a, group_b] under cap=500 completes in 1 REQ
+    //    and returns strictly group_a + group_b events (excluding group_c).
+    let reply = relay
+        .fetch_group_batch_slice(GroupBatchSliceQuery {
+            nostr_group_ids: vec![group_a, group_b],
+            since: T0,
+            until: T0 + 60,
+            limit: Some(500),
+        })
+        .await
+        .expect("SdkSweepRelay supports group batching");
+    let SliceReply::Answered {
+        events,
+        received,
+        more,
+    } = reply
+    else {
+        panic!("expected Answered, got {reply:?}");
+    };
+    assert_eq!(received, 4);
+    assert!(!more);
+    assert!(
+        slice_count_proof(relay.caps(), None, received as u32, more).is_some(),
+        "4 < 500 proves completeness for both batched routes"
+    );
+    let returned_ids: HashSet<_> = events.iter().map(|e| e.id).collect();
+    let expected_ids: HashSet<_> = events_a.iter().chain(&events_b).map(|e| e.id).collect();
+    assert_eq!(returned_ids, expected_ids);
+    let stats = fixture.limit.stats();
+    assert_eq!(stats.total_reqs, 1, "must issue strictly one wire REQ");
+    assert_eq!(stats.max_tag_values_seen, 2);
+
+    // 2. Clamped/capped batch reply (cap=4 with 4 matching events) must NOT
+    //    pass `slice_count_proof`.
+    let small_cap_relay =
+        fixture.relay_with_caps(r#"{"supported_nips":[1,11],"limitation":{"max_limit":4}}"#);
+    let capped = small_cap_relay
+        .fetch_group_batch_slice(GroupBatchSliceQuery {
+            nostr_group_ids: vec![group_a, group_b],
+            since: T0,
+            until: T0 + 60,
+            limit: Some(4),
+        })
+        .await
+        .expect("SdkSweepRelay supports group batching");
+    let SliceReply::Answered { received, more, .. } = capped else {
+        panic!("expected Answered, got {capped:?}");
+    };
+    assert!(
+        slice_count_proof(small_cap_relay.caps(), None, received as u32, more).is_none(),
+        "reply reaching cap=4 must NOT prove completeness"
+    );
     fixture.sdk.shutdown().await;
 }

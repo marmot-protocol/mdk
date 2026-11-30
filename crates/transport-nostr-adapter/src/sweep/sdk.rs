@@ -35,8 +35,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClosedReason, RelayCaps, SecondReply, SliceQuery, SliceReply, SweepRange, SweepRelay,
-    SweepRoute, UnreachableKind,
+    ClosedReason, GroupBatchSliceQuery, RelayCaps, SecondReply, SliceQuery, SliceReply, SweepRange,
+    SweepRelay, SweepRoute, UnreachableKind,
 };
 use crate::NostrSdkRelayClient;
 use crate::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
@@ -182,6 +182,63 @@ impl SdkSweepRelay {
             .fetch_add(reply.fetched_bytes, Ordering::Relaxed);
         Some(reply)
     }
+    /// One slice REQ over `filter` with `limit`, handling the single post-AUTH
+    /// retry and NIP-67 `auth` / `more` hints identically for single-route and
+    /// multi-`#h` group-batch slice queries.
+    async fn fetch_filter_slice(&self, filter: Filter, limit: Option<u32>) -> SliceReply {
+        let max_items = limit.map_or(usize::MAX, |limit| limit as usize);
+        // One over the limit, so a relay that ignores `limit` reads as a cut.
+        let Some(mut reply) = self
+            .acquire(filter.clone(), max_items.saturating_add(1))
+            .await
+        else {
+            return SliceReply::Unreachable(UnreachableKind::Disconnected);
+        };
+        // A reply retried after authentication joins two attempts' pages,
+        // which no count proves as one, and its retry ran on what the first
+        // attempt left of the budget, so a cut proves nothing either: ask the
+        // slice once more, now authenticated, and answer with that page alone.
+        if reply.retried
+            && !reply.auth
+            && matches!(
+                reply.end,
+                FiniteEnd::Eose | FiniteEnd::ItemLimit | FiniteEnd::ByteLimit
+            )
+        {
+            let Some(fresh) = self.acquire(filter, max_items.saturating_add(1)).await else {
+                return SliceReply::Unreachable(UnreachableKind::Disconnected);
+            };
+            // A relay that asked to authenticate again may still hold events
+            // back, however the retry ended: no further ask.
+            if fresh.retried {
+                return SliceReply::Closed(ClosedReason(Some(
+                    TransportEndpointRejectionCategory::AuthRequired,
+                )));
+            }
+            reply = fresh;
+        }
+        match failed_end(reply.end) {
+            // NIP-67 `auth` after the finite request's retry: the relay may
+            // still hold events back, so it stands as an `auth-required:`
+            // refusal would; splitting the slice cannot help.
+            Ok(()) if reply.auth => SliceReply::Closed(ClosedReason(Some(
+                TransportEndpointRejectionCategory::AuthRequired,
+            ))),
+            Ok(()) => SliceReply::Answered {
+                received: reply.raw_items,
+                events: reply.events,
+                more: reply.more,
+            },
+            Err(FailedEnd::Cut) => SliceReply::Answered {
+                events: Vec::new(),
+                received: usize::MAX,
+                more: true,
+            },
+            Err(FailedEnd::Closed(reason)) => SliceReply::Closed(reason),
+            Err(FailedEnd::Unreachable(kind)) => SliceReply::Unreachable(kind),
+            Err(FailedEnd::Busy) => SliceReply::Busy,
+        }
+    }
 }
 
 /// A terminal request end other than a complete reply.
@@ -218,55 +275,18 @@ impl SweepRelay for SdkSweepRelay {
     }
 
     async fn fetch_slice(&self, query: SliceQuery) -> SliceReply {
-        let limit = query.limit.map_or(usize::MAX, |limit| limit as usize);
-        // One over the limit, so a relay that ignores `limit` reads as a cut.
-        let Some(mut reply) = self.acquire(query.filter(), limit.saturating_add(1)).await else {
-            return SliceReply::Unreachable(UnreachableKind::Disconnected);
-        };
-        // A reply retried after authentication joins two attempts' pages,
-        // which no count proves as one, and its retry ran on what the first
-        // attempt left of the budget, so a cut proves nothing either: ask the
-        // slice once more, now authenticated, and answer with that page alone.
-        if reply.retried
-            && !reply.auth
-            && matches!(
-                reply.end,
-                FiniteEnd::Eose | FiniteEnd::ItemLimit | FiniteEnd::ByteLimit
-            )
-        {
-            let Some(fresh) = self.acquire(query.filter(), limit.saturating_add(1)).await else {
-                return SliceReply::Unreachable(UnreachableKind::Disconnected);
-            };
-            // A relay that asked to authenticate again may still hold events
-            // back, however the retry ended: no further ask.
-            if fresh.retried {
-                return SliceReply::Closed(ClosedReason(Some(
-                    TransportEndpointRejectionCategory::AuthRequired,
-                )));
-            }
-            reply = fresh;
+        self.fetch_filter_slice(query.filter(), query.limit).await
+    }
+
+    fn supports_group_batch_slice(&self) -> bool {
+        true
+    }
+
+    async fn fetch_group_batch_slice(&self, query: GroupBatchSliceQuery) -> Option<SliceReply> {
+        if query.nostr_group_ids.is_empty() {
+            return None;
         }
-        match failed_end(reply.end) {
-            // NIP-67 `auth` after the finite request's retry: the relay may
-            // still hold events back, so it stands as an `auth-required:`
-            // refusal would; splitting the slice cannot help.
-            Ok(()) if reply.auth => SliceReply::Closed(ClosedReason(Some(
-                TransportEndpointRejectionCategory::AuthRequired,
-            ))),
-            Ok(()) => SliceReply::Answered {
-                received: reply.raw_items,
-                events: reply.events,
-                more: reply.more,
-            },
-            Err(FailedEnd::Cut) => SliceReply::Answered {
-                events: Vec::new(),
-                received: usize::MAX,
-                more: true,
-            },
-            Err(FailedEnd::Closed(reason)) => SliceReply::Closed(reason),
-            Err(FailedEnd::Unreachable(kind)) => SliceReply::Unreachable(kind),
-            Err(FailedEnd::Busy) => SliceReply::Busy,
-        }
+        Some(self.fetch_filter_slice(query.filter(), query.limit).await)
     }
 
     async fn fetch_second(&self, route: SweepRoute, second: u64, cap: Option<u32>) -> SecondReply {

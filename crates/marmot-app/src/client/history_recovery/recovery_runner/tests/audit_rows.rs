@@ -586,6 +586,8 @@ async fn recovery_runner_writes_a_closed_race_window_in_its_next_survey() {
     assert!(
         runner
             .races
+            .lock()
+            .unwrap()
             .raced(&route, t0 - RECOVERY_RUNNER_RACED_WINDOW_SECS)
             .is_none()
     );

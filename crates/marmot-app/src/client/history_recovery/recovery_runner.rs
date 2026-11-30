@@ -66,6 +66,8 @@ mod tails;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -73,6 +75,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::TransportDelivery;
 use cgka_traits::storage::{StorageError, StorageResult};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use marmot_forensics::{AuditEventKind, RecoveryRunnerCap, RecoveryRunnerChange};
 use nostr::prelude::Event;
 use storage_sqlite::{
@@ -92,7 +96,7 @@ use crate::AppError;
 use crate::runtime::account_worker::recovery_credits::{self, RecoveryCreditPool};
 use open_attempts::AttemptKind;
 pub(crate) use open_attempts::OpenAttempts;
-use select::{Candidate, Memory, Pick};
+use select::{BegunBatch, Candidate, Memory, PickMany, PickedWork};
 
 const TARGET: &str = "marmot_app::recovery_runner";
 
@@ -336,6 +340,11 @@ pub(crate) struct QuantumSummary {
     pub(crate) outcome: RecoveryUnitOutcome,
     /// A re-check quantum rather than debt.
     pub(crate) recheck: bool,
+    /// Units settled in this step (`1` for single/fallback, `k` for a proven
+    /// multi-`#h` quiet-sweep batch).
+    pub(crate) quanta: u32,
+    /// Units in this step that settled `Advanced`.
+    pub(crate) advanced: u32,
 }
 
 /// What one step did. Not `Debug`.
@@ -381,13 +390,25 @@ pub(crate) fn recovery_runner_counts() -> RecoveryRunnerCounts {
 
 /// Wake signals other than the coalescing watch, and the runner's aggregate
 /// counts.
-#[derive(Default)]
 struct Signals {
     /// Relays that reconnected since the runner last looked.
     reconnected: Mutex<BTreeSet<String>>,
     /// Events re-checks found inside ranges already covered by this runner.
     /// The process total is [`recovery_runner_counts`].
     late_findings: AtomicU64,
+    /// Generation counter incremented on genuine `ConnectivityRestored` edges
+    /// so the runner clears per-spell reconnect-probe memory across relays.
+    connectivity_restored: Arc<AtomicU64>,
+}
+
+impl Signals {
+    fn new(connectivity_restored: Arc<AtomicU64>) -> Self {
+        Self {
+            reconnected: Mutex::default(),
+            late_findings: AtomicU64::new(0),
+            connectivity_restored,
+        }
+    }
 }
 
 /// The relay pool's connection feed and the generations the runner has
@@ -526,6 +547,16 @@ impl RecoveryRunnerHandle {
         self.bump();
     }
 
+    /// Signal a genuine OS connectivity restoration: refreshes per-spell
+    /// reconnect-probe allowance across relays and wakes the runner.
+    #[cfg(test)]
+    pub(crate) fn connectivity_restored(&self) {
+        self.signals
+            .connectivity_restored
+            .fetch_add(1, Ordering::Release);
+        self.bump();
+    }
+
     /// Stop the runner. A quantum in flight is cancelled and settled as
     /// preempted.
     pub(crate) fn shutdown(&self) {
@@ -594,7 +625,7 @@ pub(crate) struct RecoveryRunner<H> {
     /// Attempts begun and not settled, for its owner to refund on a stop.
     open: OpenAttempts,
     /// Begins abandoned as raced, coalesced per route for the audit.
-    races: audit::Races,
+    races: Arc<Mutex<audit::Races>>,
     /// Raced rows whose window closed, for the next survey turn to write: no
     /// turn is awaited only to write a row. The survey drains them inside its
     /// turn, so a turn whose preparation fails leaves them for the retry.
@@ -604,315 +635,230 @@ pub(crate) struct RecoveryRunner<H> {
     /// updates it inside its turn, where it writes the rows for the change,
     /// so a turn that fails after them writes none of them again.
     suspended: Arc<Mutex<Option<BTreeSet<TransportReconciliationRoute>>>>,
+    /// Last observed `Signals::connectivity_restored` generation.
+    seen_connectivity_restored: u64,
 }
 
-impl<H: RunnerHost> RecoveryRunner<H> {
-    pub(crate) fn new(
-        host: Arc<H>,
-        policy: RecoveryRunnerPolicy,
-        credits: Arc<RecoveryCreditPool>,
-    ) -> (Self, RecoveryRunnerHandle) {
-        Self::waking_on(host, policy, credits, watch::channel(0).0)
-    }
+/// Result of awaiting a future bounded by runner cancellation and an optional
+/// explicit pass bound.
+enum BoundedEnd {
+    Stopped,
+    PassEnded,
+}
 
-    /// As [`Self::new`], also woken by every bump of `wake`: the account's
-    /// chokepoints bump the sender its routing holds, whoever owns the runner.
-    pub(crate) fn waking_on(
-        host: Arc<H>,
-        policy: RecoveryRunnerPolicy,
-        credits: Arc<RecoveryCreditPool>,
-        wake: watch::Sender<u64>,
-    ) -> (Self, RecoveryRunnerHandle) {
-        let (hints_tx, hints) = watch::channel(PriorityHints::default());
-        let (passes_tx, passes) = mpsc::channel(PASS_REQUESTS);
-        let signals = Arc::new(Signals::default());
-        let cancel = CancellationToken::new();
-        let runner = Self {
-            host,
-            policy,
-            credits,
-            signals: signals.clone(),
-            windows: BTreeMap::new(),
-            wake: wake.subscribe(),
-            hints,
-            passes,
-            cancel: cancel.clone(),
-            memory: Memory::default(),
-            admission: admission::Memory::default(),
-            survey_failures: 0,
-            reconnect_failures: 0,
-            connections: None,
-            reported_pause: None,
-            open: OpenAttempts::default(),
-            races: audit::Races::default(),
-            unwritten_races: Arc::default(),
-            suspended: Arc::default(),
-        };
-        let handle = RecoveryRunnerHandle {
-            wake,
-            hints: hints_tx,
-            passes: passes_tx,
-            signals,
-            cancel,
-        };
-        (runner, handle)
-    }
+/// One settled unit produced by a relay lane.
+struct SettledUnit {
+    candidate: Candidate,
+    report: Option<quantum::QuantumReport>,
+    outcome: RecoveryUnitOutcome,
+    recheck_moved: bool,
+    mark_served: bool,
+}
 
-    /// The attempts it has begun and not settled, for its owner to refund
-    /// once it has stopped ([`OpenAttempts::refund`]).
-    pub(crate) fn open_attempts(&self) -> OpenAttempts {
-        self.open.clone()
-    }
+enum LaneResult {
+    Ran {
+        primary: QuantumSummary,
+        settled: Vec<SettledUnit>,
+    },
+    Raced(Candidate),
+    Idle,
+    Stopped,
+}
 
-    /// Run the account's task until it is shut down or its worker is gone.
-    pub(crate) fn spawn(self) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(self.run())
-    }
+/// Outcome returned by one relay lane to the runner loop so `Memory`,
+/// `windows`, and `races` update exclusively on the runner loop.
+struct LaneOutcome {
+    relay: String,
+    probe_since: Option<u64>,
+    connectivity_gen: u64,
+    probe_spent: bool,
+    would_not_compare: bool,
+    batch_saturated: bool,
+    result: LaneResult,
+}
 
-    async fn run(mut self) {
-        loop {
-            if let Ok(request) = self.passes.try_recv() {
-                self.serve(request).await;
-                self.windows.clear();
-                continue;
-            }
-            let next_due = match self.step().await {
-                Step::Stopped => break,
-                Step::Ran(_) | Step::Raced => continue,
-                Step::Idle { next_due } => self.retry_reconnects_by(next_due),
-            };
-            let sleep = next_due.map(|at| {
-                Duration::from_secs(at.saturating_sub(self.host.now_seconds()))
-                    .min(policy::RUNNER_MAX_IDLE_SLEEP)
-            });
-            tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => break,
-                Some(request) = self.passes.recv() => self.serve(request).await,
-                changed = self.wake.changed() => if changed.is_err() { break },
-                changed = self.hints.changed() => if changed.is_err() { break },
-                () = Connections::published(&mut self.connections) => {}
-                () = sleep_for(sleep) => {}
-            }
-        }
-        tracing::debug!(target: TARGET, method = "run", "recovery runner stopped");
-    }
-
-    /// One caller's explicit request on the spawned task.
-    async fn serve(&mut self, request: Request) {
-        match request {
-            Request::Pass { bound, reply } => {
-                let _ = reply.send(self.run_pass_within(&bound).await);
-            }
-            Request::Repair { bound, reply } => {
-                let _ = reply.send(self.repair(&bound).await);
-            }
+impl LaneOutcome {
+    fn stopped(relay: String, probe_since: Option<u64>, connectivity_gen: u64) -> Self {
+        Self {
+            relay,
+            probe_since,
+            connectivity_gen,
+            probe_spent: false,
+            would_not_compare: false,
+            batch_saturated: false,
+            result: LaneResult::Stopped,
         }
     }
 
-    /// Read ordinary debt, except that an explicit repair's bounded request
-    /// also visits the historical part of a healthy live subscription. Its
-    /// authority returns unchanged as soon as that request ends or is dropped.
-    async fn debt_turn<T, F>(&self, pass: Option<&PassBound>, run: F) -> Option<StorageResult<T>>
-    where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let until = pass.and_then(|bound| bound.repair_until);
+    fn idle(relay: String, probe_since: Option<u64>, connectivity_gen: u64) -> Self {
+        Self {
+            relay,
+            probe_since,
+            connectivity_gen,
+            probe_spent: false,
+            would_not_compare: false,
+            batch_saturated: false,
+            result: LaneResult::Idle,
+        }
+    }
+
+    fn raced(candidate: Candidate, probe_since: Option<u64>, connectivity_gen: u64) -> Self {
+        Self {
+            relay: candidate.key.relay.clone(),
+            probe_since,
+            connectivity_gen,
+            probe_spent: false,
+            would_not_compare: false,
+            batch_saturated: false,
+            result: LaneResult::Raced(candidate),
+        }
+    }
+}
+
+struct LaneRequest {
+    work: PickedWork,
+    fenced: bool,
+    compares: bool,
+    probe_since: Option<u64>,
+    connectivity_gen: u64,
+    pass: Option<PassBound>,
+    cancel: CancellationToken,
+}
+
+/// Shared handles captured by one per-relay lane execution.
+struct LaneContext<H> {
+    host: Arc<H>,
+    policy: RecoveryRunnerPolicy,
+    credits: Arc<RecoveryCreditPool>,
+    signals: Arc<Signals>,
+    open: OpenAttempts,
+    races: Arc<Mutex<audit::Races>>,
+}
+
+type LaneFuture = Pin<Box<dyn Future<Output = LaneOutcome> + Send>>;
+
+enum PlanBackground {
+    Spawned,
+    Idle { next_due: Option<u64> },
+    Stopped,
+}
+
+async fn bounded_cancel<T>(
+    cancel: &CancellationToken,
+    pass: Option<&PassBound>,
+    read: impl Future<Output = T>,
+) -> Result<T, BoundedEnd> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(BoundedEnd::Stopped),
+        () = pass_end(pass) => Err(BoundedEnd::PassEnded),
+        value = read => Ok(value),
+    }
+}
+
+async fn host_debt_turn<H: RunnerHost, T, F>(
+    host: &H,
+    pass: Option<&PassBound>,
+    run: F,
+) -> Option<StorageResult<T>>
+where
+    F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let until = pass.and_then(|bound| bound.repair_until);
+    host.debt_turn(move |turn| {
+        if let Some(until) = until {
+            let tails = tails::OwedBound::Repair(until);
+            run(&DebtTurn {
+                tails: &tails,
+                ..*turn
+            })
+        } else {
+            run(turn)
+        }
+    })
+    .await
+}
+
+impl<H: RunnerHost> LaneContext<H> {
+    async fn refund_open_attempt(&self, key: &UnitKey) -> Option<()> {
+        let open = self.open.clone();
+        let key = key.clone();
+        let policy = self.policy.unit;
         self.host
-            .debt_turn(move |turn| {
-                if let Some(until) = until {
-                    let tails = tails::OwedBound::Repair(until);
-                    run(&DebtTurn {
-                        tails: &tails,
-                        ..*turn
-                    })
-                } else {
-                    run(turn)
-                }
-            })
+            .turn(move |turn| open.refund_one(&key, turn.app, &policy, turn.now))
             .await
     }
 
-    /// One step: admit, then select, credit, begin, quantum, stage, settle.
-    pub(crate) async fn step(&mut self) -> Step {
-        let woken = self.wake.borrow_and_update().has_changed();
-        let reprioritized = self.hints.borrow_and_update().has_changed();
-        if woken || reprioritized {
-            self.windows.clear();
-        }
-        let step = self.step_within(None, true).await;
-        if matches!(step, Step::Idle { .. }) {
-            self.windows.clear();
-        }
-        step
-    }
-
-    /// One explicit pass in place, as a directly owned client's `sync()` and
-    /// `next_event()` will run it after the switch-over: each unit due now runs
-    /// once, in the runner's order, until every one has run or `budget` is
-    /// spent. A unit it does not reach keeps its debt. A quantum the budget
-    /// cuts gives its request in flight up to the sweep's interrupt grace
-    /// (`INTERRUPT_GRACE`) to report what it read.
-    pub(crate) async fn run_pass(&mut self, budget: Duration) -> PassReport {
-        self.run_pass_within(&PassBound::within(budget)).await
-    }
-
-    /// As [`Self::run_pass`], until `bound` ends.
-    async fn run_pass_within(&mut self, bound: &PassBound) -> PassReport {
-        self.memory.new_round();
-        let mut report = PassReport::default();
-        while !bound.ended() {
-            match self.step_within(Some(bound), false).await {
-                Step::Ran(summary) => {
-                    report.quanta += 1;
-                    if summary.outcome == RecoveryUnitOutcome::Advanced {
-                        report.advanced += 1;
-                    }
-                }
-                Step::Raced => {}
-                // A bounded admission batch yielded with more immediate work.
-                // Give it another scheduling step within this caller's bound.
-                Step::Idle { next_due: Some(at) } if at <= self.host.now_seconds() => {}
-                Step::Idle { .. } | Step::Stopped => break,
-            }
-        }
-        report
-    }
-
-    async fn step_within(&mut self, pass: Option<&PassBound>, new_round: bool) -> Step {
-        if self.cancel.is_cancelled() {
-            return Step::Stopped;
-        }
-        self.note_reconnects();
-        if let Some(step) = self.take_reconnects(pass).await {
-            return step;
-        }
-        let admission::Drained {
-            due: admission_due,
-            stalled,
-        } = match self.admit(pass).await {
-            Ok(drained) => drained,
-            Err(step) => return step,
-        };
-        let policy = self.policy;
-        let suspended = Arc::clone(&self.suspended);
-        let races = Arc::clone(&self.unwritten_races);
-        let background = pass.is_none();
-        let mut windows = std::mem::take(&mut self.windows);
-        let (mut survey, epoch_gap_due, windows) = match self
-            .debt_turn(pass, move |turn| {
-                // Each row is written where what it records is: whatever
-                // fails later in the turn, none of them is written again.
-                let races =
-                    std::mem::take(&mut *races.lock().unwrap_or_else(PoisonError::into_inner));
-                let mut suspended = suspended.lock().unwrap_or_else(PoisonError::into_inner);
-                if turn.audits {
-                    for (group, row) in races {
-                        (turn.audit)(group.as_deref(), row);
-                    }
-                    audit::suspensions(turn, &mut suspended);
-                } else {
-                    // The recorder keeps no rows: the first survey once it
-                    // does records every route it finds suspended.
-                    *suspended = None;
-                }
-                let visits = epoch_gap::advance(turn, &policy, &stalled)?;
-                let survey = select::survey(
-                    turn,
-                    &policy,
-                    &stalled,
-                    background.then_some((&visits.visit_ends, &mut windows)),
-                )?;
-                Ok((survey, visits.next_due, windows))
-            })
-            .await
-        {
-            None => return Step::Stopped,
-            Some(Ok(surveyed)) => {
-                self.survey_failures = 0;
-                surveyed
-            }
-            Some(Err(error)) => {
-                self.survey_failures = self.survey_failures.saturating_add(1);
-                log_failure("survey", error);
-                let hold = policy.local_failure_backoff_seconds(self.survey_failures);
-                return Step::Idle {
-                    next_due: sooner(
-                        Some(self.host.now_seconds().saturating_add(hold)),
-                        admission_due,
-                    ),
-                };
-            }
-        };
-        self.windows = windows;
-        let admission_due = sooner(admission_due, epoch_gap_due);
-        self.host.surveyed(std::mem::take(&mut survey.catching_up));
-        let now = self.host.now_seconds();
-        if let Some(step) = self.report_pause(survey.paused_until, now).await {
-            return step;
-        }
-        let mut hints = self.hints.borrow().clone();
-        hints.held.append(&mut survey.fenced);
-        hints.window.append(&mut survey.window);
-        // A wake-collection process fetches only what its live input waits
-        // on: the units of every route of a group whose frames a fence holds.
-        // Other debt waits for an Advance process or an explicit repair.
-        if !self.policy.fetches_unasked && pass.is_none_or(|bound| bound.repair_until.is_none()) {
-            survey
-                .candidates
-                .retain(|candidate| hints.held.contains(&candidate.key.route));
-            survey
-                .rechecks
-                .retain(|candidate| hints.held.contains(&candidate.key.route));
-        }
-        let candidate = match select::pick(survey, &mut self.memory, &hints, now, new_round) {
-            Pick::Unit(candidate) => candidate,
-            Pick::Idle { next_due } => {
-                return Step::Idle {
-                    next_due: sooner(next_due, admission_due),
-                };
-            }
-        };
-        let credit = tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => return Step::Stopped,
-            () = pass_end(pass) => return Step::Idle { next_due: None },
-            credit = recovery_credits::acquire_recovery_credit(&self.credits) => credit,
-        };
-        let fenced = hints.held.contains(&candidate.key.route);
-        let step = self.quantum(candidate, pass, fenced).await;
-        drop(credit);
-        step
-    }
-
-    /// Begin, run, stage and settle one quantum on `candidate`, holding a
-    /// credit. `fenced` says a fence holds its group's live frames.
-    async fn quantum(
-        &mut self,
-        candidate: Candidate,
-        pass: Option<&PassBound>,
-        fenced: bool,
-    ) -> Step {
-        if candidate.recheck {
-            return self.recheck(candidate, pass).await;
-        }
-        let policy = self.policy;
-        let caps = match self
-            .bounded(pass, self.host.relay_caps(&candidate.key.relay))
-            .await
+    async fn execute(self, req: LaneRequest) -> LaneOutcome {
+        let relay_url = req.work.primary.key.relay.clone();
+        // Fetch NIP-11 relay caps BEFORE acquiring a scarce process-wide
+        // RecoveryCreditPool permit so a slow/stalled HTTP fetch never holds a
+        // recovery credit across accounts or other relay lanes.
+        let caps = match bounded_cancel(
+            &req.cancel,
+            req.pass.as_ref(),
+            self.host.relay_caps(&relay_url),
+        )
+        .await
         {
             Ok(caps) => caps,
-            Err(step) => return step,
+            Err(BoundedEnd::Stopped) => {
+                return LaneOutcome::stopped(relay_url, req.probe_since, req.connectivity_gen);
+            }
+            Err(BoundedEnd::PassEnded) => {
+                return LaneOutcome::idle(relay_url, req.probe_since, req.connectivity_gen);
+            }
         };
+
+        let credit = tokio::select! {
+            biased;
+            () = req.cancel.cancelled() => {
+                return LaneOutcome::stopped(relay_url, req.probe_since, req.connectivity_gen);
+            }
+            () = pass_end(req.pass.as_ref()) => {
+                return LaneOutcome::idle(relay_url, req.probe_since, req.connectivity_gen);
+            }
+            credit = recovery_credits::acquire_recovery_credit(&self.credits) => credit,
+        };
+
+        let outcome = if req.work.primary.recheck {
+            self.run_recheck(req, caps).await
+        } else {
+            let can_batch = !req.work.batch_peers.is_empty()
+                && self.policy.max_quiet_sweep_batch_routes > 1
+                && self
+                    .host
+                    .sweep_relay(&relay_url, caps, self.policy.request_timeout)
+                    .is_some_and(|relay| relay.supports_group_batch_slice());
+            if can_batch {
+                self.run_batch_debt(req, caps).await
+            } else {
+                self.run_single_debt(req, caps).await
+            }
+        };
+        drop(credit);
+        outcome
+    }
+
+    async fn run_single_debt(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
+        let policy = self.policy;
+        let candidate = req.work.primary;
         let key = candidate.key.clone();
         let best_effort = candidate.best_effort;
-        let compares = self.memory.compares(&key.relay);
-        let probe_since = self.memory.probe_since(&candidate);
+        let compares = req.compares;
+        let probe_since = req.probe_since;
+        let fenced = req.fenced;
         let open = self.open.clone();
-        let repair = pass.is_some_and(|bound| bound.repair_until.is_some());
-        let (plan, fetch_audit) = match self
-            .debt_turn(pass, move |turn| {
+        let repair = req
+            .pass
+            .as_ref()
+            .is_some_and(|bound| bound.repair_until.is_some());
+        let fetch_until = candidate.fetch_until;
+        let relay_observed_cap = candidate.relay_observed_cap;
+
+        let (plan, fetch_audit) =
+            match host_debt_turn(&*self.host, req.pass.as_ref(), move |turn| {
                 let plan = select::begin(
                     turn,
                     &key,
@@ -920,8 +866,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     caps,
                     compares,
                     &policy,
-                    candidate.fetch_until,
-                    candidate.relay_observed_cap,
+                    fetch_until,
+                    relay_observed_cap,
                     probe_since,
                 );
                 // A best-effort relay is charged nothing.
@@ -950,41 +896,99 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 }))
             })
             .await
-        {
-            None => return Step::Stopped,
-            Some(Ok(Some(begun))) => begun,
-            Some(Ok(None)) => return self.raced(&candidate),
-            Some(Err(error)) => {
-                log_failure("begin", error);
-                if self.open.contains(&candidate.key)
-                    && self.refund_open_attempt(&candidate.key).await.is_none()
-                {
-                    return Step::Stopped;
+            {
+                None => {
+                    return LaneOutcome::stopped(
+                        candidate.key.relay,
+                        probe_since,
+                        req.connectivity_gen,
+                    );
                 }
-                let outcome = RecoveryUnitOutcome::LocalFailure;
-                let now = self.host.now_seconds();
-                self.memory
-                    .settled(&candidate, None, outcome, now, &self.policy);
-                return Step::Ran(QuantumSummary {
-                    key: candidate.key,
-                    best_effort,
-                    outcome,
-                    recheck: false,
-                });
-            }
-        };
-        self.memory
-            .spend_reconnect_probe(&candidate.key.relay, probe_since);
+                Some(Ok(Some(begun))) => begun,
+                Some(Ok(None)) => {
+                    return LaneOutcome::raced(candidate, probe_since, req.connectivity_gen);
+                }
+                Some(Err(error)) => {
+                    log_failure("begin", error);
+                    if self.open.contains(&candidate.key)
+                        && self.refund_open_attempt(&candidate.key).await.is_none()
+                    {
+                        return LaneOutcome::stopped(
+                            candidate.key.relay,
+                            probe_since,
+                            req.connectivity_gen,
+                        );
+                    }
+                    let outcome = RecoveryUnitOutcome::LocalFailure;
+                    let summary = QuantumSummary {
+                        key: candidate.key.clone(),
+                        best_effort,
+                        outcome,
+                        recheck: false,
+                        quanta: 1,
+                        advanced: 0,
+                    };
+                    return LaneOutcome {
+                        relay: candidate.key.relay.clone(),
+                        probe_since,
+                        connectivity_gen: req.connectivity_gen,
+                        probe_spent: false,
+                        would_not_compare: false,
+                        batch_saturated: false,
+                        result: LaneResult::Ran {
+                            primary: summary,
+                            settled: vec![SettledUnit {
+                                candidate,
+                                report: None,
+                                outcome,
+                                recheck_moved: false,
+                                mark_served: false,
+                            }],
+                        },
+                    };
+                }
+            };
+
+        self.execute_single_debt_plan(
+            candidate,
+            plan,
+            fetch_audit,
+            req.pass.as_ref(),
+            &req.cancel,
+            probe_since,
+            req.connectivity_gen,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_debt_plan(
+        &self,
+        candidate: Candidate,
+        plan: select::SweepPlan,
+        fetch_audit: Option<audit::FetchAudit>,
+        pass: Option<&PassBound>,
+        cancel: &CancellationToken,
+        probe_since: Option<u64>,
+        connectivity_gen: u64,
+    ) -> LaneOutcome {
+        let policy = self.policy;
+        let best_effort = candidate.best_effort;
         let started = Instant::now();
         let deadline = started + policy.quantum;
         let ranges = plan.ranges.len();
-        tracing::debug!(target: TARGET, method = "attempt_started",
-            recheck = false, best_effort, ranges);
+        tracing::debug!(
+            target: TARGET,
+            method = "attempt_started",
+            recheck = false,
+            best_effort,
+            ranges
+        );
 
         // The pass's end preempts the quantum as shutdown does. The sweep's
         // own deadline stays the quantum's, so a cut pass reads as a
         // preemption, never as the relay's verdict.
-        let preempt = self.cancel.child_token();
+        let preempt = cancel.child_token();
         let (report, facts) = {
             let host = &*self.host;
             let run = async {
@@ -1010,12 +1014,16 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         let report = preempted_by_transport_stop(&*self.host, report);
-        if let (Some(compared), Some(facts)) = (&plan.compare, facts)
-            && compare::would_not_compare(compared, facts.end)
-        {
-            self.memory.would_not_compare(&candidate.key.relay);
-        }
+        let would_not_compare = matches!(
+            (&plan.compare, facts),
+            (Some(compared), Some(facts)) if compare::would_not_compare(compared, facts.end)
+        );
         let open = self.open.clone();
+        let raced = self
+            .races
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(&candidate.key.route);
         let fetched = audit::FetchResult {
             outcome: RecoveryUnitOutcome::LocalFailure,
             end: facts.map_or(audit::sweep_end(report.end), |facts| {
@@ -1023,7 +1031,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }),
             duration_ms: elapsed_ms(started),
             late_findings: 0,
-            raced: self.races.take(&candidate.key.route),
+            raced,
         };
         let group = candidate.group_id.clone();
         let outcome = match self
@@ -1050,19 +1058,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             })
             .await
         {
-            None => return Step::Stopped,
+            None => {
+                return LaneOutcome::stopped(candidate.key.relay, probe_since, connectivity_gen);
+            }
             Some(Ok(outcome)) => outcome,
             Some(Err(error)) => {
                 log_failure("settle", error);
                 RecoveryUnitOutcome::LocalFailure
             }
         };
-        let now = self.host.now_seconds();
-        self.refresh_staged_group(&candidate, &report);
-        self.memory
-            .settled(&candidate, Some(&report), outcome, now, &self.policy);
-        self.memory
-            .settle_reconnect_probe(&candidate.key.relay, outcome);
         tracing::debug!(
             target: TARGET,
             method = "quantum",
@@ -1076,30 +1080,602 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             newly_covered_seconds = report.newly_covered_seconds,
             proved_events = report.proved_events,
         );
-        Step::Ran(QuantumSummary {
-            key: candidate.key,
+        let summary = QuantumSummary {
+            key: candidate.key.clone(),
             best_effort,
             outcome,
             recheck: false,
-        })
+            quanta: 1,
+            advanced: u32::from(outcome == RecoveryUnitOutcome::Advanced),
+        };
+        LaneOutcome {
+            relay: candidate.key.relay.clone(),
+            probe_since,
+            connectivity_gen,
+            probe_spent: true,
+            would_not_compare,
+            batch_saturated: false,
+            result: LaneResult::Ran {
+                primary: summary,
+                settled: vec![SettledUnit {
+                    candidate,
+                    report: Some(report),
+                    outcome,
+                    recheck_moved: false,
+                    mark_served: false,
+                }],
+            },
+        }
     }
 
-    /// Begin, run, stage and settle one re-check quantum on `candidate`,
-    /// holding a credit.
-    async fn recheck(&mut self, candidate: Candidate, pass: Option<&PassBound>) -> Step {
+    async fn run_batch_debt(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
         let policy = self.policy;
-        let caps = match self
-            .bounded(pass, self.host.relay_caps(&candidate.key.relay))
+        let primary = req.work.primary;
+        let peers = req.work.batch_peers;
+        let compares = req.compares;
+        let probe_since = req.probe_since;
+        let fenced = req.fenced;
+        let open = self.open.clone();
+        let repair = req
+            .pass
+            .as_ref()
+            .is_some_and(|bound| bound.repair_until.is_some());
+
+        let primary_for_turn = primary.clone();
+        let peers_for_turn = peers.clone();
+        let begun = match host_debt_turn(&*self.host, req.pass.as_ref(), move |turn| {
+            let begun = select::begin_batch(
+                turn,
+                &primary_for_turn,
+                &peers_for_turn,
+                caps,
+                compares,
+                &policy,
+                probe_since,
+            )?;
+            let Some(begun) = begun else {
+                return Ok(None);
+            };
+            match begun {
+                BegunBatch::Single(plan) => {
+                    if !plan.best_effort {
+                        open.begun(&plan.key, AttemptKind::Debt);
+                    }
+                    let fetch_audit = turn
+                        .routes
+                        .iter()
+                        .find(|route| turn.audits && route.route == plan.key.route)
+                        .and_then(|route| {
+                            audit::FetchAudit::new(
+                                route,
+                                &plan.key.relay,
+                                plan.best_effort,
+                                plan.compare.is_some(),
+                                audit::debt_purpose(turn, route, repair, fenced),
+                                !plan.best_effort && audit::probing(plan.prior.as_ref()),
+                                &plan.ranges,
+                            )
+                        });
+                    Ok(Some(BegunBatchWithAudit::Single(
+                        plan,
+                        Box::new(fetch_audit),
+                    )))
+                }
+                BegunBatch::Batch {
+                    entries,
+                    query_since,
+                    query_until,
+                } => {
+                    for entry in &entries {
+                        if !entry.plan.best_effort {
+                            open.begun(&entry.plan.key, AttemptKind::Debt);
+                        }
+                    }
+                    let audits = entries
+                        .iter()
+                        .map(|entry| {
+                            turn.routes
+                                .iter()
+                                .find(|route| turn.audits && route.route == entry.plan.key.route)
+                                .and_then(|route| {
+                                    audit::FetchAudit::new(
+                                        route,
+                                        &entry.plan.key.relay,
+                                        entry.plan.best_effort,
+                                        false,
+                                        audit::debt_purpose(turn, route, repair, fenced),
+                                        !entry.plan.best_effort
+                                            && audit::probing(entry.plan.prior.as_ref()),
+                                        &entry.plan.ranges,
+                                    )
+                                })
+                        })
+                        .collect();
+                    Ok(Some(BegunBatchWithAudit::Batch {
+                        entries,
+                        audits,
+                        query_since,
+                        query_until,
+                    }))
+                }
+            }
+        })
+        .await
+        {
+            None => {
+                return LaneOutcome::stopped(primary.key.relay, probe_since, req.connectivity_gen);
+            }
+            Some(Ok(Some(begun))) => begun,
+            Some(Ok(None)) => {
+                return LaneOutcome::raced(primary, probe_since, req.connectivity_gen);
+            }
+            Some(Err(error)) => {
+                log_failure("begin_batch", error);
+                if self.open.contains(&primary.key)
+                    && self.refund_open_attempt(&primary.key).await.is_none()
+                {
+                    return LaneOutcome::stopped(
+                        primary.key.relay,
+                        probe_since,
+                        req.connectivity_gen,
+                    );
+                }
+                for peer in &peers {
+                    if self.open.contains(&peer.key)
+                        && self.refund_open_attempt(&peer.key).await.is_none()
+                    {
+                        return LaneOutcome::stopped(
+                            primary.key.relay,
+                            probe_since,
+                            req.connectivity_gen,
+                        );
+                    }
+                }
+                let outcome = RecoveryUnitOutcome::LocalFailure;
+                let summary = QuantumSummary {
+                    key: primary.key.clone(),
+                    best_effort: primary.best_effort,
+                    outcome,
+                    recheck: false,
+                    quanta: 1,
+                    advanced: 0,
+                };
+                return LaneOutcome {
+                    relay: primary.key.relay.clone(),
+                    probe_since,
+                    connectivity_gen: req.connectivity_gen,
+                    probe_spent: false,
+                    would_not_compare: false,
+                    batch_saturated: false,
+                    result: LaneResult::Ran {
+                        primary: summary,
+                        settled: vec![SettledUnit {
+                            candidate: primary,
+                            report: None,
+                            outcome,
+                            recheck_moved: false,
+                            mark_served: false,
+                        }],
+                    },
+                };
+            }
+        };
+
+        let (mut entries, mut audits, query_since, query_until) = match begun {
+            BegunBatchWithAudit::Single(plan, fetch_audit) => {
+                return self
+                    .execute_single_debt_plan(
+                        primary,
+                        *plan,
+                        *fetch_audit,
+                        req.pass.as_ref(),
+                        &req.cancel,
+                        probe_since,
+                        req.connectivity_gen,
+                    )
+                    .await;
+            }
+            BegunBatchWithAudit::Batch {
+                entries,
+                audits,
+                query_since,
+                query_until,
+            } => (entries, audits, query_since, query_until),
+        };
+
+        let started = Instant::now();
+        let deadline = started + policy.quantum;
+        let batch_routes = entries.len();
+        tracing::debug!(
+            target: TARGET,
+            method = "batch_attempt_started",
+            routes = batch_routes,
+        );
+
+        let preempt = req.cancel.child_token();
+        let execution = {
+            let run = quantum::run_batch(
+                &*self.host,
+                &entries,
+                query_since,
+                query_until,
+                deadline,
+                &preempt,
+                &policy,
+            );
+            tokio::pin!(run);
+            tokio::select! {
+                ran = &mut run => ran,
+                () = pass_end(req.pass.as_ref()) => {
+                    preempt.cancel();
+                    run.await
+                }
+            }
+        };
+
+        match execution {
+            quantum::BatchExecution::Proven {
+                routes: staged_routes,
+                fetched_bytes,
+            } => {
+                let open = self.open.clone();
+                let duration_ms = elapsed_ms(started);
+                let raced_counts: Vec<u64> = {
+                    let mut races = self.races.lock().unwrap_or_else(PoisonError::into_inner);
+                    entries
+                        .iter()
+                        .map(|entry| races.take(&entry.plan.key.route))
+                        .collect()
+                };
+                let settled = match self
+                    .host
+                    .turn(move |turn| {
+                        let mut results = Vec::with_capacity(entries.len());
+                        let mut remaining_bytes = fetched_bytes;
+                        for (((entry, staged_input), fetch_audit), raced) in entries
+                            .into_iter()
+                            .zip(staged_routes)
+                            .zip(audits)
+                            .zip(raced_counts)
+                        {
+                            let route_bytes = remaining_bytes;
+                            let res = quantum::stage_and_settle_batch_route(
+                                turn,
+                                &entry.plan,
+                                &staged_input,
+                                route_bytes,
+                                &policy,
+                            );
+                            match res {
+                                Ok((report, outcome, after)) => {
+                                    // Bytes committed on this route's transaction.
+                                    remaining_bytes = 0;
+                                    open.settled(&entry.plan.key);
+                                    if let Some(fetch_audit) = fetch_audit {
+                                        fetch_audit.record(
+                                            turn.audit,
+                                            &report,
+                                            audit::FetchResult {
+                                                outcome,
+                                                end: audit::sweep_end(report.end),
+                                                duration_ms,
+                                                late_findings: 0,
+                                                raced,
+                                            },
+                                        );
+                                    }
+                                    if let Some(after) = &after {
+                                        audit::unit_changed(
+                                            turn.audit,
+                                            entry.candidate.group_id.as_deref(),
+                                            entry.plan.prior.as_ref(),
+                                            after,
+                                        );
+                                    }
+                                    results.push((entry.candidate, Some(report), outcome));
+                                }
+                                Err(error) => {
+                                    log_failure("batch_settle", error);
+                                    let outcome = RecoveryUnitOutcome::LocalFailure;
+                                    if let Some(fetch_audit) = fetch_audit {
+                                        let fallback_report = quantum::QuantumReport {
+                                            end: SweepEnd::SinkFailed,
+                                            requests: 1,
+                                            answers: 1,
+                                            rate_limited: false,
+                                            unstaged_bytes: 0,
+                                            newly_covered_seconds: 0,
+                                            proved_seconds: staged_input.proved_seconds,
+                                            proved_events: staged_input.proved_events,
+                                            events_fetched: staged_input.events_fetched,
+                                            events_staged: 0,
+                                            delta: staged_input.delta,
+                                            observed_cap: staged_input.observed_cap,
+                                            stop: Some(quantum::SinkStop::Local),
+                                        };
+                                        fetch_audit.record(
+                                            turn.audit,
+                                            &fallback_report,
+                                            audit::FetchResult {
+                                                outcome,
+                                                end: audit::sweep_end(SweepEnd::SinkFailed),
+                                                duration_ms,
+                                                late_findings: 0,
+                                                raced,
+                                            },
+                                        );
+                                    }
+                                    results.push((entry.candidate, None, outcome));
+                                }
+                            }
+                        }
+                        results
+                    })
+                    .await
+                {
+                    None => {
+                        return LaneOutcome::stopped(
+                            primary.key.relay,
+                            probe_since,
+                            req.connectivity_gen,
+                        );
+                    }
+                    Some(results) => results,
+                };
+
+                let quanta = u32::try_from(settled.len()).unwrap_or(u32::MAX);
+                let advanced = settled
+                    .iter()
+                    .filter(|(_, _, outcome)| *outcome == RecoveryUnitOutcome::Advanced)
+                    .count() as u32;
+                let primary_outcome = settled
+                    .first()
+                    .map_or(RecoveryUnitOutcome::LocalFailure, |(_, _, outcome)| {
+                        *outcome
+                    });
+                tracing::debug!(
+                    target: TARGET,
+                    method = "batch_quantum",
+                    routes = batch_routes,
+                    quanta,
+                    advanced,
+                    primary_outcome = outcome_label(primary_outcome),
+                );
+                let summary = QuantumSummary {
+                    key: primary.key.clone(),
+                    best_effort: primary.best_effort,
+                    outcome: primary_outcome,
+                    recheck: false,
+                    quanta,
+                    advanced,
+                };
+                let settled_units = settled
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (candidate, report, outcome))| SettledUnit {
+                        candidate,
+                        report,
+                        outcome,
+                        recheck_moved: false,
+                        mark_served: index > 0,
+                    })
+                    .collect();
+                LaneOutcome {
+                    relay: primary.key.relay,
+                    probe_since,
+                    connectivity_gen: req.connectivity_gen,
+                    probe_spent: true,
+                    would_not_compare: false,
+                    batch_saturated: false,
+                    result: LaneResult::Ran {
+                        primary: summary,
+                        settled: settled_units,
+                    },
+                }
+            }
+            quantum::BatchExecution::FallbackToPrimary {
+                batch_bytes,
+                batch_requests,
+                batch_answers,
+                batch_events,
+                rate_limited: batch_rate_limited,
+                observed_cap: batch_observed_cap,
+                saturated,
+            } => {
+                let mut primary_entry = entries.remove(0);
+                let primary_audit = audits.remove(0);
+                let peer_keys: Vec<UnitKey> =
+                    entries.into_iter().map(|entry| entry.plan.key).collect();
+                if let Some(cap) = batch_observed_cap {
+                    primary_entry.plan.observed_cap =
+                        primary_entry.plan.observed_cap.max(Some(cap));
+                }
+
+                // Run ordinary single-route sweep on primary within the
+                // remaining quantum deadline.
+                let mut report = {
+                    let run = quantum::run(
+                        &*self.host,
+                        &primary_entry.plan,
+                        deadline,
+                        &preempt,
+                        &policy,
+                    );
+                    tokio::pin!(run);
+                    tokio::select! {
+                        ran = &mut run => ran,
+                        () = pass_end(req.pass.as_ref()) => {
+                            preempt.cancel();
+                            run.await
+                        }
+                    }
+                };
+                report.requests = report.requests.saturating_add(batch_requests);
+                report.answers = report.answers.saturating_add(batch_answers);
+                report.events_fetched = report.events_fetched.saturating_add(batch_events);
+                report.unstaged_bytes = report.unstaged_bytes.saturating_add(batch_bytes);
+                if batch_rate_limited && report.answers == batch_answers {
+                    report.rate_limited = true;
+                }
+                let report = preempted_by_transport_stop(&*self.host, report);
+                self.settle_primary_and_refund_peers(
+                    primary_entry.candidate,
+                    primary_entry.plan,
+                    primary_audit,
+                    report,
+                    peer_keys,
+                    started,
+                    probe_since,
+                    req.connectivity_gen,
+                    saturated,
+                )
+                .await
+            }
+            quantum::BatchExecution::RelayFailed {
+                end,
+                batch_bytes,
+                batch_requests,
+                rate_limited,
+            } => {
+                let primary_entry = entries.remove(0);
+                let primary_audit = audits.remove(0);
+                let peer_keys: Vec<UnitKey> =
+                    entries.into_iter().map(|entry| entry.plan.key).collect();
+                let report = preempted_by_transport_stop(
+                    &*self.host,
+                    quantum::QuantumReport {
+                        end,
+                        requests: batch_requests,
+                        answers: 0,
+                        rate_limited,
+                        unstaged_bytes: batch_bytes,
+                        newly_covered_seconds: 0,
+                        proved_seconds: 0,
+                        proved_events: 0,
+                        events_fetched: 0,
+                        events_staged: 0,
+                        delta: primary_entry.plan.delta,
+                        observed_cap: primary_entry.plan.observed_cap,
+                        stop: None,
+                    },
+                );
+                self.settle_primary_and_refund_peers(
+                    primary_entry.candidate,
+                    primary_entry.plan,
+                    primary_audit,
+                    report,
+                    peer_keys,
+                    started,
+                    probe_since,
+                    req.connectivity_gen,
+                    false,
+                )
+                .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_primary_and_refund_peers(
+        &self,
+        candidate: Candidate,
+        plan: select::SweepPlan,
+        fetch_audit: Option<audit::FetchAudit>,
+        report: quantum::QuantumReport,
+        peer_keys: Vec<UnitKey>,
+        started: Instant,
+        probe_since: Option<u64>,
+        connectivity_gen: u64,
+        batch_saturated: bool,
+    ) -> LaneOutcome {
+        let policy = self.policy;
+        let open = self.open.clone();
+        let raced = self
+            .races
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(&candidate.key.route);
+        let fetched = audit::FetchResult {
+            outcome: RecoveryUnitOutcome::LocalFailure,
+            end: audit::sweep_end(report.end),
+            duration_ms: elapsed_ms(started),
+            late_findings: 0,
+            raced,
+        };
+        let group = candidate.group_id.clone();
+        let outcome = match self
+            .host
+            .turn(move |turn| {
+                // Refund every peer attempt as Unanswered (zero backoff, zero
+                // relay verdict, attempt charge returned).
+                for peer_key in &peer_keys {
+                    open.refund_one(peer_key, turn.app, &policy.unit, turn.now);
+                }
+                let settled = quantum::settle(turn, &plan, &report, &policy);
+                if settled.is_ok() {
+                    open.settled(&plan.key);
+                }
+                let outcome = settled.as_ref().ok().map(|(outcome, _)| *outcome);
+                if let Some(fetch_audit) = fetch_audit {
+                    let outcome = outcome.unwrap_or(fetched.outcome);
+                    fetch_audit.record(
+                        turn.audit,
+                        &report,
+                        audit::FetchResult { outcome, ..fetched },
+                    );
+                }
+                if let Ok((_, Some(after))) = &settled {
+                    audit::unit_changed(turn.audit, group.as_deref(), plan.prior.as_ref(), after);
+                }
+                settled.map(|(outcome, _)| outcome)
+            })
             .await
         {
-            Ok(caps) => caps,
-            Err(step) => return step,
+            None => {
+                return LaneOutcome::stopped(candidate.key.relay, probe_since, connectivity_gen);
+            }
+            Some(Ok(outcome)) => outcome,
+            Some(Err(error)) => {
+                log_failure("settle_fallback", error);
+                RecoveryUnitOutcome::LocalFailure
+            }
         };
+        let summary = QuantumSummary {
+            key: candidate.key.clone(),
+            best_effort: candidate.best_effort,
+            outcome,
+            recheck: false,
+            quanta: 1,
+            advanced: u32::from(outcome == RecoveryUnitOutcome::Advanced),
+        };
+        LaneOutcome {
+            relay: candidate.key.relay.clone(),
+            probe_since,
+            connectivity_gen,
+            probe_spent: true,
+            would_not_compare: false,
+            batch_saturated,
+            result: LaneResult::Ran {
+                primary: summary,
+                settled: vec![SettledUnit {
+                    candidate,
+                    report: Some(report),
+                    outcome,
+                    recheck_moved: false,
+                    mark_served: false,
+                }],
+            },
+        }
+    }
+
+    async fn run_recheck(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
+        let policy = self.policy;
+        let candidate = req.work.primary;
         let key = candidate.key.clone();
-        let probe_since = self.memory.probe_since(&candidate);
+        let probe_since = req.probe_since;
         let open = self.open.clone();
-        let (plan, fetch_audit) = match self
-            .debt_turn(pass, move |turn| {
+        let (plan, fetch_audit) =
+            match host_debt_turn(&*self.host, req.pass.as_ref(), move |turn| {
                 let plan = recheck::begin(turn, &key, caps, &policy, probe_since);
                 if let Ok(Some(plan)) = &plan {
                     open.begun(&plan.compare.key, AttemptKind::Recheck);
@@ -1130,60 +1706,96 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 }))
             })
             .await
-        {
-            None => return Step::Stopped,
-            Some(Ok(Some(begun))) => begun,
-            Some(Ok(None)) => return self.raced(&candidate),
-            Some(Err(error)) => {
-                log_failure("recheck_begin", error);
-                if self.open.contains(&candidate.key)
-                    && self.refund_open_attempt(&candidate.key).await.is_none()
-                {
-                    return Step::Stopped;
+            {
+                None => {
+                    return LaneOutcome::stopped(
+                        candidate.key.relay,
+                        probe_since,
+                        req.connectivity_gen,
+                    );
                 }
-                let outcome = RecoveryUnitOutcome::LocalFailure;
-                let now = self.host.now_seconds();
-                self.memory
-                    .recheck_settled(&candidate.key, false, outcome, now, &self.policy);
-                return Step::Ran(QuantumSummary {
-                    key: candidate.key,
-                    best_effort: false,
-                    outcome,
-                    recheck: true,
-                });
-            }
-        };
-        self.memory
-            .spend_reconnect_probe(&candidate.key.relay, probe_since);
+                Some(Ok(Some(begun))) => begun,
+                Some(Ok(None)) => {
+                    return LaneOutcome::raced(candidate, probe_since, req.connectivity_gen);
+                }
+                Some(Err(error)) => {
+                    log_failure("recheck_begin", error);
+                    if self.open.contains(&candidate.key)
+                        && self.refund_open_attempt(&candidate.key).await.is_none()
+                    {
+                        return LaneOutcome::stopped(
+                            candidate.key.relay,
+                            probe_since,
+                            req.connectivity_gen,
+                        );
+                    }
+                    let outcome = RecoveryUnitOutcome::LocalFailure;
+                    let summary = QuantumSummary {
+                        key: candidate.key.clone(),
+                        best_effort: false,
+                        outcome,
+                        recheck: true,
+                        quanta: 1,
+                        advanced: 0,
+                    };
+                    return LaneOutcome {
+                        relay: candidate.key.relay.clone(),
+                        probe_since,
+                        connectivity_gen: req.connectivity_gen,
+                        probe_spent: false,
+                        would_not_compare: false,
+                        batch_saturated: false,
+                        result: LaneResult::Ran {
+                            primary: summary,
+                            settled: vec![SettledUnit {
+                                candidate,
+                                report: None,
+                                outcome,
+                                recheck_moved: false,
+                                mark_served: false,
+                            }],
+                        },
+                    };
+                }
+            };
+
         let started = Instant::now();
         let deadline = started + policy.quantum;
         let ranges = plan.compare.ranges.len();
-        tracing::debug!(target: TARGET, method = "attempt_started",
-            recheck = true, best_effort = false, ranges);
+        tracing::debug!(
+            target: TARGET,
+            method = "attempt_started",
+            recheck = true,
+            best_effort = false,
+            ranges
+        );
 
-        let preempt = self.cancel.child_token();
+        let preempt = req.cancel.child_token();
         let (report, facts) = {
             let run = compare::run(&*self.host, &plan.compare, deadline, &preempt, &policy);
             tokio::pin!(run);
             tokio::select! {
                 ran = &mut run => ran,
-                () = pass_end(pass) => {
+                () = pass_end(req.pass.as_ref()) => {
                     preempt.cancel();
                     run.await
                 }
             }
         };
         let report = preempted_by_transport_stop(&*self.host, report);
-        if compare::would_not_compare(&plan.compare, facts.end) {
-            self.memory.would_not_compare(&candidate.key.relay);
-        }
+        let would_not_compare = compare::would_not_compare(&plan.compare, facts.end);
         let open = self.open.clone();
+        let raced = self
+            .races
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(&candidate.key.route);
         let fetched = audit::FetchResult {
             outcome: RecoveryUnitOutcome::LocalFailure,
             end: audit::compare_end(facts.end),
             duration_ms: elapsed_ms(started),
             late_findings: facts.late,
-            raced: self.races.take(&candidate.key.route),
+            raced,
         };
         let settled = match self
             .host
@@ -1209,7 +1821,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             })
             .await
         {
-            None => return Step::Stopped,
+            None => {
+                return LaneOutcome::stopped(
+                    candidate.key.relay,
+                    probe_since,
+                    req.connectivity_gen,
+                );
+            }
             Some(Ok(settled)) => settled,
             Some(Err(error)) => {
                 log_failure("recheck_settle", error);
@@ -1220,17 +1838,6 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 }
             }
         };
-        let now = self.host.now_seconds();
-        self.refresh_staged_group(&candidate, &report);
-        self.memory.recheck_settled(
-            &candidate.key,
-            settled.moved,
-            settled.outcome,
-            now,
-            &self.policy,
-        );
-        self.memory
-            .settle_reconnect_probe(&candidate.key.relay, settled.outcome);
         self.signals
             .late_findings
             .fetch_add(facts.late, Ordering::Relaxed);
@@ -1247,24 +1854,599 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             proved_seconds = report.proved_seconds,
             late_findings = facts.late,
         );
-        Step::Ran(QuantumSummary {
-            key: candidate.key,
+        let summary = QuantumSummary {
+            key: candidate.key.clone(),
             best_effort: false,
             outcome: settled.outcome,
             recheck: true,
-        })
+            quanta: 1,
+            advanced: u32::from(settled.outcome == RecoveryUnitOutcome::Advanced),
+        };
+        LaneOutcome {
+            relay: candidate.key.relay.clone(),
+            probe_since,
+            connectivity_gen: req.connectivity_gen,
+            probe_spent: true,
+            would_not_compare,
+            batch_saturated: false,
+            result: LaneResult::Ran {
+                primary: summary,
+                settled: vec![SettledUnit {
+                    candidate,
+                    report: Some(report),
+                    outcome: settled.outcome,
+                    recheck_moved: settled.moved,
+                    mark_served: false,
+                }],
+            },
+        }
+    }
+}
+
+enum BegunBatchWithAudit {
+    Single(Box<select::SweepPlan>, Box<Option<audit::FetchAudit>>),
+    Batch {
+        entries: Vec<select::BegunBatchEntry>,
+        audits: Vec<Option<audit::FetchAudit>>,
+        query_since: u64,
+        query_until: u64,
+    },
+}
+
+impl<H: RunnerHost> RecoveryRunner<H> {
+    pub(crate) fn new(
+        host: Arc<H>,
+        policy: RecoveryRunnerPolicy,
+        credits: Arc<RecoveryCreditPool>,
+    ) -> (Self, RecoveryRunnerHandle) {
+        Self::waking_on(host, policy, credits, watch::channel(0).0)
     }
 
-    /// Refund one attempt left open in storage after a post-closure `debt_turn`
-    /// failure prevented its quantum from running. Returns `None` once the host
-    /// is gone so stop-time [`OpenAttempts::refund`] handles it instead.
-    async fn refund_open_attempt(&self, key: &UnitKey) -> Option<()> {
-        let open = self.open.clone();
-        let key = key.clone();
-        let policy = self.policy.unit;
-        self.host
-            .turn(move |turn| open.refund_one(&key, turn.app, &policy, turn.now))
+    /// As [`Self::new`], also woken by every bump of `wake`: the account's
+    /// chokepoints bump the sender its routing holds, whoever owns the runner.
+    pub(crate) fn waking_on(
+        host: Arc<H>,
+        policy: RecoveryRunnerPolicy,
+        credits: Arc<RecoveryCreditPool>,
+        wake: watch::Sender<u64>,
+    ) -> (Self, RecoveryRunnerHandle) {
+        Self::waking_on_with_connectivity(host, policy, credits, wake, Arc::new(AtomicU64::new(0)))
+    }
+
+    /// As [`Self::waking_on`], also observing `connectivity_restored` so
+    /// `AppClient::note_connectivity_restored` refreshes per-spell
+    /// reconnect-probe allowance across relays.
+    pub(crate) fn waking_on_with_connectivity(
+        host: Arc<H>,
+        policy: RecoveryRunnerPolicy,
+        credits: Arc<RecoveryCreditPool>,
+        wake: watch::Sender<u64>,
+        connectivity_restored: Arc<AtomicU64>,
+    ) -> (Self, RecoveryRunnerHandle) {
+        let (hints_tx, hints) = watch::channel(PriorityHints::default());
+        let (passes_tx, passes) = mpsc::channel(PASS_REQUESTS);
+        let seen_connectivity_restored = connectivity_restored.load(Ordering::Acquire);
+        let signals = Arc::new(Signals::new(connectivity_restored));
+        let cancel = CancellationToken::new();
+        let runner = Self {
+            host,
+            policy,
+            credits,
+            signals: signals.clone(),
+            windows: BTreeMap::new(),
+            wake: wake.subscribe(),
+            hints,
+            passes,
+            cancel: cancel.clone(),
+            memory: Memory::default(),
+            admission: admission::Memory::default(),
+            survey_failures: 0,
+            reconnect_failures: 0,
+            connections: None,
+            reported_pause: None,
+            open: OpenAttempts::default(),
+            races: Arc::default(),
+            unwritten_races: Arc::default(),
+            suspended: Arc::default(),
+            seen_connectivity_restored,
+        };
+        let handle = RecoveryRunnerHandle {
+            wake,
+            hints: hints_tx,
+            passes: passes_tx,
+            signals,
+            cancel,
+        };
+        (runner, handle)
+    }
+
+    /// The attempts it has begun and not settled, for its owner to refund
+    /// once it has stopped ([`OpenAttempts::refund`]).
+    pub(crate) fn open_attempts(&self) -> OpenAttempts {
+        self.open.clone()
+    }
+
+    /// Run the account's task until it is shut down or its worker is gone.
+    pub(crate) fn spawn(self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(self.run())
+    }
+
+    fn lane_context(&self) -> LaneContext<H> {
+        LaneContext {
+            host: Arc::clone(&self.host),
+            policy: self.policy,
+            credits: Arc::clone(&self.credits),
+            signals: Arc::clone(&self.signals),
+            open: self.open.clone(),
+            races: Arc::clone(&self.races),
+        }
+    }
+
+    fn build_lane_request(
+        &self,
+        work: PickedWork,
+        fenced: bool,
+        pass: Option<PassBound>,
+        cancel: CancellationToken,
+    ) -> LaneRequest {
+        let compares = self.memory.compares(&work.primary.key.relay);
+        let probe_since = self.memory.probe_since(&work.primary);
+        LaneRequest {
+            work,
+            fenced,
+            compares,
+            probe_since,
+            connectivity_gen: self.seen_connectivity_restored,
+            pass,
+            cancel,
+        }
+    }
+
+    fn apply_lane_outcome(&mut self, outcome: LaneOutcome) -> Step {
+        if outcome.would_not_compare {
+            self.memory.would_not_compare(&outcome.relay);
+        }
+        if outcome.batch_saturated {
+            let now = self.host.now_seconds();
+            self.memory.suppress_batch(
+                &outcome.relay,
+                now.saturating_add(select::BATCH_SATURATION_COOLDOWN_SECS),
+            );
+        }
+        if outcome.probe_spent && outcome.connectivity_gen == self.seen_connectivity_restored {
+            self.memory
+                .spend_reconnect_probe(&outcome.relay, outcome.probe_since);
+        }
+        match outcome.result {
+            LaneResult::Stopped => Step::Stopped,
+            LaneResult::Idle => Step::Idle { next_due: None },
+            LaneResult::Raced(candidate) => self.raced(&candidate),
+            LaneResult::Ran { primary, settled } => {
+                let now = self.host.now_seconds();
+                let mut any_answered_outcome = None;
+                for unit in settled {
+                    if let Some(report) = &unit.report {
+                        self.refresh_staged_group(&unit.candidate, report);
+                    }
+                    if unit.mark_served {
+                        self.memory.mark_served(unit.candidate.key.clone());
+                    }
+                    if unit.candidate.recheck {
+                        self.memory.recheck_settled(
+                            &unit.candidate.key,
+                            unit.recheck_moved,
+                            unit.outcome,
+                            now,
+                            &self.policy,
+                        );
+                    } else {
+                        self.memory.settled(
+                            &unit.candidate,
+                            unit.report.as_ref(),
+                            unit.outcome,
+                            now,
+                            &self.policy,
+                        );
+                    }
+                    if matches!(
+                        unit.outcome,
+                        RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::NoProgress
+                    ) {
+                        any_answered_outcome = Some(unit.outcome);
+                    }
+                }
+                if let Some(answered) = any_answered_outcome {
+                    self.memory.settle_reconnect_probe(&outcome.relay, answered);
+                }
+                Step::Ran(primary)
+            }
+        }
+    }
+
+    fn finish_background_lane(
+        &mut self,
+        outcome: LaneOutcome,
+        in_flight_relays: &mut BTreeSet<String>,
+    ) -> bool {
+        in_flight_relays.remove(&outcome.relay);
+        matches!(self.apply_lane_outcome(outcome), Step::Stopped)
+    }
+
+    async fn drain_lanes(
+        &mut self,
+        lanes: &mut FuturesUnordered<LaneFuture>,
+        in_flight_relays: &mut BTreeSet<String>,
+        lane_cancel: &CancellationToken,
+    ) {
+        if lanes.is_empty() {
+            return;
+        }
+        lane_cancel.cancel();
+        while let Some(outcome) = lanes.next().await {
+            self.finish_background_lane(outcome, in_flight_relays);
+        }
+    }
+
+    async fn run(mut self) {
+        let mut lanes: FuturesUnordered<LaneFuture> = FuturesUnordered::new();
+        let mut in_flight_relays: BTreeSet<String> = BTreeSet::new();
+        let mut lane_cancel = self.cancel.child_token();
+        let max_lanes = self.policy.max_concurrent_relay_lanes.max(1);
+
+        loop {
+            if let Ok(request) = self.passes.try_recv() {
+                self.drain_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+                    .await;
+                if self.cancel.is_cancelled() {
+                    break;
+                }
+                lane_cancel = self.cancel.child_token();
+                self.serve(request).await;
+                self.windows.clear();
+                continue;
+            }
+            if self.cancel.is_cancelled() {
+                break;
+            }
+
+            let next_due = if lanes.len() < max_lanes {
+                match self
+                    .plan_background_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+                    .await
+                {
+                    PlanBackground::Stopped => break,
+                    PlanBackground::Spawned => None,
+                    PlanBackground::Idle { next_due } => {
+                        self.retry_reconnects_by_excluding(&in_flight_relays, next_due)
+                    }
+                }
+            } else {
+                None
+            };
+
+            let sleep = if lanes.len() < max_lanes {
+                next_due.map(|at| {
+                    Duration::from_secs(at.saturating_sub(self.host.now_seconds()))
+                        .min(policy::RUNNER_MAX_IDLE_SLEEP)
+                })
+            } else {
+                None
+            };
+
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => break,
+                Some(outcome) = lanes.next(), if !lanes.is_empty() => {
+                    if self.finish_background_lane(outcome, &mut in_flight_relays) {
+                        break;
+                    }
+                }
+                Some(request) = self.passes.recv() => {
+                    self.drain_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+                        .await;
+                    if self.cancel.is_cancelled() {
+                        break;
+                    }
+                    lane_cancel = self.cancel.child_token();
+                    self.serve(request).await;
+                    self.windows.clear();
+                }
+                changed = self.wake.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    self.windows.clear();
+                }
+                changed = self.hints.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    self.windows.clear();
+                }
+                () = Connections::published(&mut self.connections) => {}
+                () = sleep_for(sleep) => {}
+            }
+        }
+        self.drain_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+            .await;
+        tracing::debug!(target: TARGET, method = "run", "recovery runner stopped");
+    }
+
+    /// Shared survey preparation for both background multi-lane planning and
+    /// foreground single-step passes: drains admission, runs the survey debt
+    /// turn (races, suspensions, epoch-gap visits, unit survey), reports any
+    /// account pause, merges priority hints, and applies `fetches_unasked`.
+    async fn survey_for_pick(
+        &mut self,
+        pass: Option<&PassBound>,
+    ) -> Result<(select::Survey, PriorityHints, Option<u64>, u64), Step> {
+        let admission::Drained {
+            due: admission_due,
+            stalled,
+        } = self.admit(pass).await?;
+        let policy = self.policy;
+        let suspended = Arc::clone(&self.suspended);
+        let races = Arc::clone(&self.unwritten_races);
+        let background = pass.is_none();
+        let mut windows = std::mem::take(&mut self.windows);
+        let (mut survey, epoch_gap_due, windows) = match self
+            .debt_turn(pass, move |turn| {
+                // Each row is written where what it records is: whatever
+                // fails later in the turn, none of them is written again.
+                let races =
+                    std::mem::take(&mut *races.lock().unwrap_or_else(PoisonError::into_inner));
+                let mut suspended = suspended.lock().unwrap_or_else(PoisonError::into_inner);
+                if turn.audits {
+                    for (group, row) in races {
+                        (turn.audit)(group.as_deref(), row);
+                    }
+                    audit::suspensions(turn, &mut suspended);
+                } else {
+                    // The recorder keeps no rows: the first survey once it
+                    // does records every route it finds suspended.
+                    *suspended = None;
+                }
+                let visits = epoch_gap::advance(turn, &policy, &stalled)?;
+                let mut survey = select::survey(
+                    turn,
+                    &policy,
+                    &stalled,
+                    background.then_some((&visits.visit_ends, &mut windows)),
+                )?;
+                survey.epoch_gap_groups = visits.active_groups;
+                Ok((survey, visits.next_due, windows))
+            })
             .await
+        {
+            None => return Err(Step::Stopped),
+            Some(Ok(surveyed)) => {
+                self.survey_failures = 0;
+                surveyed
+            }
+            Some(Err(error)) => {
+                self.survey_failures = self.survey_failures.saturating_add(1);
+                log_failure("survey", error);
+                let hold = policy.local_failure_backoff_seconds(self.survey_failures);
+                return Err(Step::Idle {
+                    next_due: sooner(
+                        Some(self.host.now_seconds().saturating_add(hold)),
+                        admission_due,
+                    ),
+                });
+            }
+        };
+        self.windows = windows;
+        let admission_due = sooner(admission_due, epoch_gap_due);
+        self.host.surveyed(std::mem::take(&mut survey.catching_up));
+        let now = self.host.now_seconds();
+        if let Some(step) = self.report_pause(survey.paused_until, now).await {
+            return Err(step);
+        }
+        let mut hints = self.hints.borrow().clone();
+        hints.held.append(&mut survey.fenced);
+        hints.window.append(&mut survey.window);
+        // A wake-collection process fetches only what its live input waits
+        // on: the units of every route of a group whose frames a fence holds.
+        // Other debt waits for an Advance process or an explicit repair.
+        if !self.policy.fetches_unasked && pass.is_none_or(|bound| bound.repair_until.is_none()) {
+            survey
+                .candidates
+                .retain(|candidate| hints.held.contains(&candidate.key.route));
+            survey
+                .rechecks
+                .retain(|candidate| hints.held.contains(&candidate.key.route));
+        }
+        Ok((survey, hints, admission_due, now))
+    }
+
+    async fn plan_background_lanes(
+        &mut self,
+        lanes: &mut FuturesUnordered<LaneFuture>,
+        in_flight_relays: &mut BTreeSet<String>,
+        lane_cancel: &CancellationToken,
+    ) -> PlanBackground {
+        let woken = self.wake.borrow_and_update().has_changed();
+        let reprioritized = self.hints.borrow_and_update().has_changed();
+        if woken || reprioritized {
+            self.windows.clear();
+        }
+        if self.cancel.is_cancelled() {
+            return PlanBackground::Stopped;
+        }
+        self.take_connectivity_restored();
+        self.note_reconnects();
+        if let Some(step) = self
+            .take_reconnects_with_lanes(None, Some((lanes, in_flight_relays)))
+            .await
+        {
+            return match step {
+                Step::Stopped => PlanBackground::Stopped,
+                Step::Idle { next_due } => PlanBackground::Idle { next_due },
+                Step::Ran(_) | Step::Raced => unreachable!("reconnects only return Stopped/Idle"),
+            };
+        }
+        let (survey, hints, admission_due, now) = match self.survey_for_pick(None).await {
+            Ok(prepared) => prepared,
+            Err(Step::Stopped) => return PlanBackground::Stopped,
+            Err(Step::Idle { next_due }) => return PlanBackground::Idle { next_due },
+            Err(Step::Ran(_) | Step::Raced) => {
+                unreachable!("survey_for_pick only returns Stopped/Idle on early exit")
+            }
+        };
+        let available_slots = self
+            .policy
+            .max_concurrent_relay_lanes
+            .max(1)
+            .saturating_sub(lanes.len());
+        if available_slots == 0 {
+            return PlanBackground::Spawned;
+        }
+        let picked = match select::pick_many(
+            survey,
+            &mut self.memory,
+            &hints,
+            now,
+            true,
+            in_flight_relays,
+            available_slots,
+            self.policy.max_quiet_sweep_batch_routes,
+        ) {
+            PickMany::Units(units) => units,
+            PickMany::Idle { next_due } => {
+                if lanes.is_empty() {
+                    self.windows.clear();
+                }
+                return PlanBackground::Idle {
+                    next_due: sooner(next_due, admission_due),
+                };
+            }
+        };
+        for work in picked {
+            let relay = work.primary.key.relay.clone();
+            let fenced = hints.held.contains(&work.primary.key.route);
+            debug_assert!(!in_flight_relays.contains(&relay));
+            in_flight_relays.insert(relay);
+            let ctx = self.lane_context();
+            let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
+            lanes.push(Box::pin(ctx.execute(req)));
+        }
+        PlanBackground::Spawned
+    }
+
+    /// One caller's explicit request on the spawned task.
+    async fn serve(&mut self, request: Request) {
+        match request {
+            Request::Pass { bound, reply } => {
+                let _ = reply.send(self.run_pass_within(&bound).await);
+            }
+            Request::Repair { bound, reply } => {
+                let _ = reply.send(self.repair(&bound).await);
+            }
+        }
+    }
+
+    /// Read ordinary debt, except that an explicit repair's bounded request
+    /// also visits the historical part of a healthy live subscription. Its
+    /// authority returns unchanged as soon as that request ends or is dropped.
+    async fn debt_turn<T, F>(&self, pass: Option<&PassBound>, run: F) -> Option<StorageResult<T>>
+    where
+        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        host_debt_turn(&*self.host, pass, run).await
+    }
+
+    /// One step: admit, then select, caps, credit, begin, quantum, stage, settle.
+    pub(crate) async fn step(&mut self) -> Step {
+        let woken = self.wake.borrow_and_update().has_changed();
+        let reprioritized = self.hints.borrow_and_update().has_changed();
+        if woken || reprioritized {
+            self.windows.clear();
+        }
+        let step = self.step_within(None, true).await;
+        if matches!(step, Step::Idle { .. }) {
+            self.windows.clear();
+        }
+        step
+    }
+
+    /// One explicit pass in place, as a directly owned client's `sync()` and
+    /// `next_event()` will run it after the switch-over: each unit due now runs
+    /// once, in the runner's order, until every one has run or `budget` is
+    /// spent. A unit it does not reach keeps its debt. A quantum the budget
+    /// cuts gives its request in flight up to the sweep's interrupt grace
+    /// (`INTERRUPT_GRACE`) to report what it read.
+    pub(crate) async fn run_pass(&mut self, budget: Duration) -> PassReport {
+        self.run_pass_within(&PassBound::within(budget)).await
+    }
+
+    /// As [`Self::run_pass`], until `bound` ends.
+    async fn run_pass_within(&mut self, bound: &PassBound) -> PassReport {
+        self.memory.new_round();
+        let mut report = PassReport::default();
+        while !bound.ended() {
+            match self.step_within(Some(bound), false).await {
+                Step::Ran(summary) => {
+                    report.quanta = report.quanta.saturating_add(summary.quanta);
+                    report.advanced = report.advanced.saturating_add(summary.advanced);
+                }
+                Step::Raced => {}
+                // A bounded admission batch yielded with more immediate work.
+                // Give it another scheduling step within this caller's bound.
+                Step::Idle { next_due: Some(at) } if at <= self.host.now_seconds() => {}
+                Step::Idle { .. } | Step::Stopped => break,
+            }
+        }
+        report
+    }
+
+    async fn step_within(&mut self, pass: Option<&PassBound>, new_round: bool) -> Step {
+        if self.cancel.is_cancelled() {
+            return Step::Stopped;
+        }
+        self.take_connectivity_restored();
+        self.note_reconnects();
+        if let Some(step) = self.take_reconnects_with_lanes(pass, None).await {
+            return step;
+        }
+        let (survey, hints, admission_due, now) = match self.survey_for_pick(pass).await {
+            Ok(prepared) => prepared,
+            Err(step) => return step,
+        };
+        let empty = BTreeSet::new();
+        let work = match select::pick_many(
+            survey,
+            &mut self.memory,
+            &hints,
+            now,
+            new_round,
+            &empty,
+            1,
+            self.policy.max_quiet_sweep_batch_routes,
+        ) {
+            PickMany::Units(mut units) => units.pop().expect("pick_many returned non-empty"),
+            PickMany::Idle { next_due } => {
+                return Step::Idle {
+                    next_due: sooner(next_due, admission_due),
+                };
+            }
+        };
+        let fenced = hints.held.contains(&work.primary.key.route);
+        let ctx = self.lane_context();
+        let req = self.build_lane_request(work, fenced, pass.cloned(), self.cancel.child_token());
+        let outcome = ctx.execute(req).await;
+        self.apply_lane_outcome(outcome)
+    }
+
+    /// Observe any genuine `ConnectivityRestored` edge signaled since the last
+    /// step, clearing per-spell reconnect-probe memory across relays.
+    fn take_connectivity_restored(&mut self) {
+        let current = self.signals.connectivity_restored.load(Ordering::Acquire);
+        if current != self.seen_connectivity_restored {
+            self.seen_connectivity_restored = current;
+            self.memory.connectivity_restored();
+            self.windows.clear();
+        }
     }
 
     /// Other sources must be able to reach newly staged history on the
@@ -1282,7 +2464,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// a row a stop loses changes nothing else.
     fn raced(&mut self, candidate: &Candidate) -> Step {
         let route = &candidate.key.route;
-        if let Some(row) = self.races.raced(route, self.host.now_seconds()) {
+        if let Some(row) = self
+            .races
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .raced(route, self.host.now_seconds())
+        {
             self.unwritten_races
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1295,76 +2482,133 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// again (a known change re-arms the units planned with other caps). The
     /// survey that follows reads fresh tails, so a reconnect's new tail, which
     /// starts at its EOSE, leaves the downtime owed as ordinary sweep debt.
-    /// A shutdown or the pass's end during a caps read leaves that relay
-    /// and the rest for the next step. Returns the step to end with, if any.
-    async fn take_reconnects(&mut self, pass: Option<&PassBound>) -> Option<Step> {
-        let mut relays = std::mem::take(&mut *self.reconnected());
+    /// When background `active` lanes are supplied, relays busy on an active
+    /// lane stay queued for the next pass and active lanes keep draining while
+    /// awaiting NIP-11 caps. A shutdown or the pass's end during a caps read
+    /// leaves that relay and the rest for the next step.
+    async fn take_reconnects_with_lanes(
+        &mut self,
+        pass: Option<&PassBound>,
+        mut active: Option<(&mut FuturesUnordered<LaneFuture>, &mut BTreeSet<String>)>,
+    ) -> Option<Step> {
+        let mut relays = match active.as_ref() {
+            Some((_, in_flight_relays)) => {
+                let mut guard = self.reconnected();
+                let mut ready = BTreeSet::new();
+                let mut busy = BTreeSet::new();
+                for relay in std::mem::take(&mut *guard) {
+                    if in_flight_relays.contains(&relay) {
+                        busy.insert(relay);
+                    } else {
+                        ready.insert(relay);
+                    }
+                }
+                *guard = busy;
+                ready
+            }
+            None => std::mem::take(&mut *self.reconnected()),
+        };
         while let Some(relay) = relays.pop_first() {
-            let caps = match self.bounded(pass, self.host.relay_caps(&relay)).await {
-                Ok(caps) => caps.map(recovery_caps),
+            let caps_outcome = match active.as_mut() {
+                Some((lanes, in_flight_relays)) => {
+                    let host = Arc::clone(&self.host);
+                    let relay_for_caps = relay.clone();
+                    let read = host.relay_caps(&relay_for_caps);
+                    tokio::pin!(read);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = self.cancel.cancelled() => break Err(Step::Stopped),
+                            Some(outcome) = lanes.next(), if !lanes.is_empty() => {
+                                if self.finish_background_lane(outcome, in_flight_relays) {
+                                    break Err(Step::Stopped);
+                                }
+                            }
+                            caps = &mut read => break Ok(caps.map(recovery_caps)),
+                        }
+                    }
+                }
+                None => self
+                    .bounded(pass, self.host.relay_caps(&relay))
+                    .await
+                    .map(|caps| caps.map(recovery_caps)),
+            };
+            let caps = match caps_outcome {
+                Ok(caps) => caps,
                 Err(step) => {
                     relays.insert(relay);
                     self.reconnected().append(&mut relays);
                     return Some(step);
                 }
             };
-            let written = relay.clone();
-            let policy = self.policy;
-            let recorded = self
-                .host
-                .turn(move |turn| {
-                    let (cooldown, rearmed) = turn.app.with_transaction(|| {
-                        let spell_since = turn.app.record_recovery_relay_reconnected(
-                            &written,
-                            &policy.unit,
-                            turn.now,
-                        )?;
-                        let cooldown = match spell_since {
-                            Some(since) => {
-                                let active = turn
-                                    .app
-                                    .recovery_relay_health(&written)?
-                                    .and_then(|health| health.cooldown)
-                                    .is_some_and(|(_, until)| until > turn.now);
-                                Some((since, active))
-                            }
-                            None => None,
-                        };
-                        let rearmed = if caps.is_some() {
-                            Some(
-                                turn.app
-                                    .record_recovery_relay_caps(&written, caps, turn.now)?,
-                            )
-                        } else {
-                            None
-                        };
-                        Ok::<_, cgka_traits::storage::StorageError>((cooldown, rearmed))
-                    })?;
-                    if let Some(rearmed) = rearmed {
-                        audit::rearmed(
-                            turn.audit,
-                            RecoveryRunnerChange::CapsRearmed,
-                            Some(&written),
-                            rearmed as u64,
-                        );
-                    }
-                    Ok::<_, cgka_traits::storage::StorageError>(cooldown)
-                })
-                .await;
-            match recorded {
-                None => return Some(Step::Stopped),
-                Some(Err(error)) => {
-                    // Retried on the local-failure backoff (`retry_reconnects_by`).
-                    log_failure("relay_reconnected", error);
-                    self.reconnect_failures = self.reconnect_failures.saturating_add(1);
-                    self.reconnected().insert(relay);
+            if let Some(step) = self.record_reconnected_relay(relay, caps).await {
+                return Some(step);
+            }
+        }
+        None
+    }
+
+    async fn record_reconnected_relay(
+        &mut self,
+        relay: String,
+        caps: Option<RecoveryRelayCaps>,
+    ) -> Option<Step> {
+        let written = relay.clone();
+        let policy = self.policy;
+        let recorded = self
+            .host
+            .turn(move |turn| {
+                let (cooldown, rearmed) = turn.app.with_transaction(|| {
+                    let spell_since = turn.app.record_recovery_relay_reconnected(
+                        &written,
+                        &policy.unit,
+                        turn.now,
+                    )?;
+                    let cooldown = match spell_since {
+                        Some(since) => {
+                            let active = turn
+                                .app
+                                .recovery_relay_health(&written)?
+                                .and_then(|health| health.cooldown)
+                                .is_some_and(|(_, until)| until > turn.now);
+                            Some((since, active))
+                        }
+                        None => None,
+                    };
+                    let rearmed = if caps.is_some() {
+                        Some(
+                            turn.app
+                                .record_recovery_relay_caps(&written, caps, turn.now)?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok::<_, cgka_traits::storage::StorageError>((cooldown, rearmed))
+                })?;
+                if let Some(rearmed) = rearmed {
+                    audit::rearmed(
+                        turn.audit,
+                        RecoveryRunnerChange::CapsRearmed,
+                        Some(&written),
+                        rearmed as u64,
+                    );
                 }
-                Some(Ok(cooldown)) => {
-                    self.reconnect_failures = 0;
-                    self.memory.relay_reconnected(&relay, cooldown);
-                    for units in self.windows.values_mut() {
-                        units.retain(|key, _| key.relay != relay);
-                    }
+                Ok::<_, cgka_traits::storage::StorageError>(cooldown)
+            })
+            .await;
+        match recorded {
+            None => return Some(Step::Stopped),
+            Some(Err(error)) => {
+                // Retried on the local-failure backoff (`retry_reconnects_by_excluding`).
+                log_failure("relay_reconnected", error);
+                self.reconnect_failures = self.reconnect_failures.saturating_add(1);
+                self.reconnected().insert(relay);
+            }
+            Some(Ok(cooldown)) => {
+                self.reconnect_failures = 0;
+                self.memory.relay_reconnected(&relay, cooldown);
+                for units in self.windows.values_mut() {
+                    units.retain(|key, _| key.relay != relay);
                 }
             }
         }
@@ -1396,10 +2640,19 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     }
 
     /// When an idle task wakes: at `next_due`, or sooner while a reconnect
-    /// waits to be recorded, on the local-failure backoff. Its relay's units
-    /// may all be cooling or broken, waiting for exactly that write.
-    fn retry_reconnects_by(&self, next_due: Option<u64>) -> Option<u64> {
-        if self.reconnected().is_empty() {
+    /// for a relay not currently in flight waits to be recorded, on the
+    /// local-failure backoff. Its relay's units may all be cooling or broken,
+    /// waiting for exactly that write.
+    fn retry_reconnects_by_excluding(
+        &self,
+        in_flight_relays: &BTreeSet<String>,
+        next_due: Option<u64>,
+    ) -> Option<u64> {
+        if self
+            .reconnected()
+            .iter()
+            .all(|relay| in_flight_relays.contains(relay))
+        {
             return next_due;
         }
         let retry = self.host.now_seconds().saturating_add(

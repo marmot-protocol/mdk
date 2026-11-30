@@ -9,7 +9,7 @@
 //! lower than its rejoin's floor, so it never reopens what lay before the
 //! copy, and a visit completes from that floor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cgka_traits::storage::StorageResult;
 use storage_sqlite::{RecoveryEpochGapScope, TRANSPORT_RECONCILIATION_RETENTION_SECS};
@@ -26,6 +26,9 @@ pub(super) struct Advanced {
     pub(super) started: bool,
     /// Latest visit endpoint by group, including visits in backoff or parked.
     pub(super) visit_ends: BTreeMap<Vec<u8>, u64>,
+    /// Groups with an active unresolved epoch gap (excluded from quiet-sweep
+    /// batching so epoch-gap handling stays isolated).
+    pub(super) active_groups: BTreeSet<Vec<u8>>,
 }
 
 /// Prepare due return visits and report the earliest future one. This runs in
@@ -40,6 +43,7 @@ pub(super) fn advance(
     let mut next = None;
     let mut started = false;
     let mut visit_ends = BTreeMap::new();
+    let mut active_groups = BTreeSet::new();
     let floor = turn
         .now
         .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
@@ -52,6 +56,7 @@ pub(super) fn advance(
         if gap.exhausted || gap.parked_at_ms.is_some() {
             continue;
         }
+        active_groups.insert(gap.group_id.clone());
         let routes = turn
             .routes
             .iter()
@@ -181,5 +186,6 @@ pub(super) fn advance(
         next_due: next,
         started,
         visit_ends,
+        active_groups,
     })
 }

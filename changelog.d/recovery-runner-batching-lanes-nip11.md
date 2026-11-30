@@ -1,0 +1,6 @@
+### Changed
+
+- Moved `RecoveryRunner` NIP-11 relay-capability HTTP fetches ahead of `RecoveryCreditPool` permit acquisition so slow or stalled NIP-11 fetches no longer hold scarce process-wide recovery credits across accounts or relay lanes.
+- Added bounded multi-`#h` quiet-sweep batching (up to 16 overlapping group routes per relay) over `SweepRelay::fetch_group_batch_slice` so quiet group routes on the same relay certify in one `REQ` + `EOSE` round-trip when below the relay's cap, while strictly demuxing returned events by `#h` tag, preserving `OpenAttempts` and transactional settlement/refund semantics, and falling back cleanly to per-route sweeps on any capped, `more`-hinted, closed, or uncovered reply.
+- Added bounded per-relay concurrency lanes (up to 3 distinct relays concurrently, strictly at most 1 in-flight quantum per relay URL) in `RecoveryRunner`'s background loop so a slow or stalled relay cannot block healthy relays in the same account, while keeping foreground explicit passes/repairs deterministic and draining/refunding in-flight lanes cleanly on shutdown.
+- Refreshed `RecoveryRunner`'s per-spell reconnect-probe allowance on genuine `ConnectivityRestored` signals while keeping duplicate reconnect flaps within the same outage spell capped at one probe.
