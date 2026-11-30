@@ -1,7 +1,8 @@
 //! C mirrors of the group conversions.
 
 use marmot_uniffi::conversions::{
-    AccountDevicesActivationFfi, AppBlobEndpointFfi, AppGroupEncryptedMediaComponentFfi,
+    AccountDevicesActivationFfi, AccountDevicesBlockFfi, AccountDevicesBlockerFfi,
+    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupEncryptedMediaComponentFfi,
     AppGroupHydrationQuarantineReasonFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
     AppGroupMlsStateFfi, AppGroupRecordFfi, AppProtocolProfileFfi, AppQuarantinedGroupFfi,
     CreatedGroupFfi, DisbandFailureReasonFfi, DisbandRequestFfi, EncryptedMediaVersionFfi,
@@ -359,6 +360,50 @@ c_enum! {
 }
 
 c_enum! {
+    /// Why one account's devices hold account-devices activation back.
+    MarmotAccountDevicesBlock from AccountDevicesBlockFfi {
+        /// A device of the account runs a client without support yet.
+        NeedsUpdate,
+        /// A device's leaf carries data under the component's id; that
+        /// device has to replace its leaf or rejoin.
+        NeedsReplacement,
+        /// The account has more devices in the group than the limit.
+        DeviceLimitExceeded,
+    }
+}
+
+/// The unset value under `has_own_account == false`; read it only when set.
+#[allow(clippy::derivable_impls)]
+impl Default for MarmotAccountDevicesBlock {
+    fn default() -> Self {
+        Self::NeedsUpdate
+    }
+}
+
+c_mirror! {
+    /// One account that holds account-devices activation back.
+    MarmotAccountDevicesBlocker from AccountDevicesBlockerFfi {
+        str account_id_hex,
+        copy block: MarmotAccountDevicesBlock,
+    }
+}
+
+c_mirror! {
+    /// What turning on account-devices in a group waits on, as this account
+    /// may be told. Never which of an account's devices, or how many.
+    MarmotAccountDevicesReadiness from AccountDevicesReadinessFfi,
+    free marmot_account_devices_readiness_free {
+        /// The group's reason, the same for every member.
+        copy activation: MarmotAccountDevicesActivation,
+        /// Set when this account's own devices hold activation back.
+        opt_copy has_own_account/own_account: MarmotAccountDevicesBlock,
+        /// Each blocking account with one reason. Empty unless this account
+        /// is an active admin.
+        vec blocking_accounts/blocking_accounts_len: MarmotAccountDevicesBlocker,
+    }
+}
+
+c_enum! {
     /// Marmot protocol profile the group runs.
     MarmotAppProtocolProfile from AppProtocolProfileFfi {
         Legacy,
@@ -601,6 +646,12 @@ c_mirror! {
         /// Convergence stopped retrying a batch that kept failing; new
         /// input or `marmot_retry_group_convergence` resumes it.
         copy convergence_parked: bool,
+        /// Some account's devices do not support disbanding yet. Every
+        /// member sees this; `disbanding_blockers` is filled only for an
+        /// active admin.
+        copy has_disbanding_blockers: bool,
+        /// This account's own devices are among them.
+        copy own_account_blocks_disbanding: bool,
     }
 }
 
@@ -656,6 +707,12 @@ c_mirror! {
         copy leave_blocked: bool,
         /// Offer Cancel on the blocked leave (`marmot_cancel_leave`).
         copy can_cancel_leave: bool,
+        /// Some account's devices do not support disbanding yet. Every
+        /// member sees this; `disbanding_blockers` is filled only for an
+        /// active admin.
+        copy has_disbanding_blockers: bool,
+        /// This account's own devices are among them.
+        copy own_account_blocks_disbanding: bool,
     }
 }
 

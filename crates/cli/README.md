@@ -369,7 +369,8 @@ grants admin to an invitee inside the same invite commit. An `--admin` that is n
 `initial_admin_not_invited` before anything is published. Invite results carry selected `initial_admins` and the
 original `requested_initial_admins`. An unavailable invitee receives no admin rights.
 `groups management` mirrors the MarmotKit management state (`is_self_admin`, `can_invite`, `can_leave`,
-`requires_self_demote_before_leave`, `leave_blocked`, `can_enable_disbanding`, `can_disband`, `disbanding_blockers`,
+`requires_self_demote_before_leave`, `leave_blocked`, `can_enable_disbanding`, `can_disband`,
+`has_disbanding_blockers`, `own_account_blocks_disbanding`, `disbanding_blockers` (filled only for an active admin),
 per-member `member_actions`). Leave hints use the shared core capability selector and remain advisory; the command
 rechecks current authority. `can_leave` is false for unaccepted invitations and unrecoverable groups.
 Leave demotes an eligible nonlast admin account itself before its ordinary departure, so

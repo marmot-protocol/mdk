@@ -1122,6 +1122,22 @@ where
         Ok(self.session.account_devices_activation_refusal(group_id)?)
     }
 
+    /// Each account whose devices hold account-devices activation back, with
+    /// one reason each. Every blocking account: the caller decides who may
+    /// see which. See
+    /// [`cgka_engine::engine::Engine::account_devices_activation_blockers`].
+    pub fn account_devices_activation_blockers(
+        &self,
+        group_id: &GroupId,
+    ) -> AccountResult<
+        Vec<(
+            MemberId,
+            cgka_traits::error::AccountDevicesActivationRefusal,
+        )>,
+    > {
+        Ok(self.session.account_devices_activation_blockers(group_id)?)
+    }
+
     /// Why a same-account Add of `sibling` to `group_id` would be refused
     /// now, or `None`, without spending its KeyPackage. The send repeats the
     /// checks. See [`cgka_engine::engine::Engine::sibling_add_refusal`].

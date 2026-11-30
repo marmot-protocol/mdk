@@ -274,6 +274,8 @@ mod tests {
             required_app_components: vec![],
             disbanding_enabled: true,
             disbanding: false,
+            has_disbanding_blockers: false,
+            own_account_blocks_disbanding: false,
             disbanding_blockers: vec![],
             disband_request: None,
             convergence_parked: false,
@@ -483,6 +485,9 @@ mod tests {
         assert!(state.can_enable_disbanding);
         assert!(!state.can_disband);
 
+        // An account without support holds disbanding back. Only an admin
+        // gets the list, so the group-wide flag decides the capability.
+        disabled.has_disbanding_blockers = true;
         disabled.disbanding_blockers = vec![bob_id.to_owned()];
         let state = group_management_state_ffi(
             self_id,

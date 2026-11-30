@@ -3165,15 +3165,24 @@ impl AppClient {
             .app_components
             .contains(cgka_traits::app_components::GROUP_LIFECYCLE_COMPONENT_ID)
             && group.disbanded.is_none();
-        let disbanding_blockers = if disbanding_enabled || group.disbanded.is_some() {
+        let blockers: Vec<_> = if disbanding_enabled || group.disbanded.is_some() {
             Vec::new()
         } else {
             self.runtime
                 .disbanding_support_blockers(group_id)?
                 .into_iter()
-                .map(|member| hex::encode(member.as_slice()))
+                .map(|account| (account, ()))
                 .collect()
         };
+        let has_disbanding_blockers = !blockers.is_empty();
+        let is_admin = has_disbanding_blockers && self.account_is_admin(group_id)?;
+        let (own_account, disbanding_blockers) =
+            crate::groups::disclosed_blockers(blockers, &self.runtime.self_id(), is_admin);
+        let own_account_blocks_disbanding = own_account.is_some();
+        let disbanding_blockers = disbanding_blockers
+            .into_iter()
+            .map(|(account, ())| hex::encode(account.as_slice()))
+            .collect();
         Ok(AppGroupMlsState {
             group_id_hex: hex::encode(group_id.as_slice()),
             protocol_profile: group.protocol_profile.into(),
@@ -3191,6 +3200,8 @@ impl AppClient {
                 .collect(),
             disbanding_enabled,
             disbanding: self.runtime.disbanding_in_progress(group_id)?,
+            has_disbanding_blockers,
+            own_account_blocks_disbanding,
             disbanding_blockers,
             disband_request: self.runtime.disband_request(group_id)?.map(Into::into),
         })
@@ -3843,18 +3854,46 @@ impl AppClient {
         Ok(send_summary_from_effects(&effects))
     }
 
-    /// Whether this device can turn on account-devices in `group_id` now. An
-    /// advisory read for offering the action; [`Self::enable_account_devices`]
-    /// checks again on the state its Commit is prepared on.
+    /// What turning on account-devices in `group_id` waits on, as this
+    /// account may be told: the group's reason, whether its own devices hold
+    /// activation back, and, for an active admin only, every account that
+    /// does. An advisory read for offering the action;
+    /// [`Self::enable_account_devices`] checks again on the state its Commit
+    /// is prepared on.
     pub fn account_devices_activation(
         &self,
         group_id: &GroupId,
-    ) -> Result<crate::AppAccountDevicesActivation, AppError> {
+    ) -> Result<crate::AppAccountDevicesReadiness, AppError> {
         self.ensure_group(group_id)?;
-        Ok(self
+        let activation = self
             .runtime
             .account_devices_activation_refusal(group_id)?
-            .into())
+            .into();
+        let blockers: Vec<_> = self
+            .runtime
+            .account_devices_activation_blockers(group_id)?
+            .into_iter()
+            .filter_map(|(account, reason)| {
+                Some((
+                    account,
+                    crate::AppAccountDevicesBlock::from_refusal(reason)?,
+                ))
+            })
+            .collect();
+        let is_admin = !blockers.is_empty() && self.account_is_admin(group_id)?;
+        let (own_account, blocking_accounts) =
+            crate::groups::disclosed_blockers(blockers, &self.runtime.self_id(), is_admin);
+        Ok(crate::AppAccountDevicesReadiness {
+            activation,
+            own_account,
+            blocking_accounts: blocking_accounts
+                .into_iter()
+                .map(|(account, block)| crate::AppAccountDevicesBlocker {
+                    account_id_hex: hex::encode(account.as_slice()),
+                    block,
+                })
+                .collect(),
+        })
     }
 
     /// Require `marmot.group.account-devices.v1` in one admin Commit, because

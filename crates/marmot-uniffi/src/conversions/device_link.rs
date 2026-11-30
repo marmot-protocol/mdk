@@ -309,8 +309,9 @@ impl From<ChatClosedToLinkedDevicesReason> for ChatClosedToLinkedDevicesReasonFf
 }
 
 /// One of this device's chats that takes no device of this account.
-/// `activation` is the chat's `account_devices_activation` answer: what an
-/// `AccountDevicesOff` chat waits on, `AlreadyEnabled` for the others.
+/// `activation` is the `activation` of the chat's `account_devices_activation`
+/// answer: what an `AccountDevicesOff` chat waits on, `AlreadyEnabled` for the
+/// others.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ChatClosedToLinkedDevicesFfi {
     pub group_id_hex: String,

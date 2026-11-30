@@ -276,9 +276,9 @@ c_enum! {
 
 c_mirror! {
     /// One of this device's chats that takes no device of this account.
-    /// `activation` is the chat's `marmot_account_devices_activation`
-    /// answer: what an `ACCOUNT_DEVICES_OFF` chat waits on,
-    /// `ALREADY_ENABLED` for the others.
+    /// `activation` is the `activation` of the chat's
+    /// `marmot_account_devices_activation` answer: what an
+    /// `ACCOUNT_DEVICES_OFF` chat waits on, `ALREADY_ENABLED` for the others.
     MarmotChatClosedToLinkedDevices from ChatClosedToLinkedDevicesFfi,
     list(MarmotChatClosedToLinkedDevicesList, marmot_chat_closed_to_linked_devices_list_free) {
         str group_id_hex,
