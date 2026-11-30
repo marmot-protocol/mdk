@@ -1063,7 +1063,7 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 ### `marmot_enable_account_devices`
 
-Turn on account-devices in one admin Commit, only when the user asks; it can never be turned off. Returns `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED` unless `marmot_account_devices_activation` would answer `ELIGIBLE`. Free with `marmot_group_mutation_result_free`.
+Turn on account-devices in one admin Commit now; while device groups are on, an admin's device also turns it on by itself once the group is eligible, after a random delay of up to 15 minutes. It can never be turned off. Returns `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED` unless `marmot_account_devices_activation` would answer `ELIGIBLE`. Free with `marmot_group_mutation_result_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotenable_account_devices)
 

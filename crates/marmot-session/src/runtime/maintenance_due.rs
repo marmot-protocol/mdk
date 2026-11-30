@@ -146,6 +146,9 @@ where
                 }
             }
         }
+        if !self.maintenance_paused {
+            due.at_opt(self.account_devices_activation_next_due());
+        }
         for obligation in obligations.iter().filter(open) {
             self.obligation_due(obligation, held, &mut due)?;
         }

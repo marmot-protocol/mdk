@@ -5767,6 +5767,10 @@ impl MarmotApp {
         if let Some(timing) = dev_maintenance_timing(&self.config) {
             runtime = runtime.with_maintenance_timing(timing);
         }
+        // An admin's device turns account-devices on in each group that can
+        // take it, unasked, while this device uses several devices per account
+        // (account-devices-v1.md, "Activation in an existing group").
+        runtime.set_account_devices_auto_activation(self.device_groups_enabled());
         Ok(OpenAppAccount {
             runtime,
             engine_storage,

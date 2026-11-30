@@ -1,8 +1,8 @@
 // Advertising `marmot.group.account-devices.v1` (mdk#2628, item 2.2). A build
 // that starts advertising it replaces this device's published KeyPackage and
 // refreshes its own leaf in each existing group through the randomized
-// stale-leaf refresh. Neither makes an existing group require it; only an
-// admin turns it on, when the user asks (item 2.4).
+// stale-leaf refresh. Neither makes an existing group require it; an admin's
+// device turns it on (item 2.4, `account_devices_auto_activation.rs`).
 
 /// A current-profile device of `account`; its build advertises
 /// account-devices when `upgraded`, on top of what it supported before.

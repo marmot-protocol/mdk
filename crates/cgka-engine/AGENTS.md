@@ -126,7 +126,8 @@ Load-bearing departures from the original plan; each is also documented at its s
 8. **Advertise only what the engine implements.** `EngineBuilder::build` refuses a protocol-owned component id outside
    `ADVERTISABLE_PROTOCOL_APP_COMPONENTS`. A component joins that list only once the engine enforces every rule of it,
    because a group may require what its members advertise. Advertising never changes an existing group: upgrades
-   require a component only when asked and never add account-devices (0x800d). Creation requires account-devices,
+   require a component only when asked and never add account-devices (0x800d); only `SendIntent::EnableAccountDevices`
+   does, sent on the host's request or by `marmot-session`'s automatic activation. Creation requires account-devices,
    unasked, exactly when the creator's leaf and every founding KeyPackage advertise it (`group_lifecycle.rs`). The
    device roster (0x800e, mdk#2628 3.1) is advertisable in every build; `marmot-app` lists it only when the host turns
    device groups on. The host never lists
