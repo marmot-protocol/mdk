@@ -247,6 +247,10 @@ impl RunnerHost for AccountRunnerHost {
         self.relay_caps.caps(relay, self.allow_loopback).await
     }
 
+    fn supports_group_batch_slice(&self, relay: &str) -> bool {
+        RelayUrl::parse(relay).is_ok() && self.relay_client().is_some()
+    }
+
     fn sweep_relay(
         &self,
         relay: &str,
@@ -458,7 +462,10 @@ impl AppClient {
     /// chokepoint bumps. Its turns wait until this client's owner serves them.
     async fn build_recovery_runner(&self) -> AccountRunner {
         self.routing.track_route_changes();
-        let (turns_tx, turns) = mpsc::channel(1);
+        // Sized for the runner loop plus up to `RUNNER_MAX_CONCURRENT_RELAY_LANES`
+        // concurrent per-relay lane tasks submitting worker turns without
+        // needlessly serializing on channel capacity.
+        let (turns_tx, turns) = mpsc::channel(1 + super::policy::RUNNER_MAX_CONCURRENT_RELAY_LANES);
         let account_id = self.adapter.account_id().clone();
         let host = AccountRunnerHost {
             turns: turns_tx,

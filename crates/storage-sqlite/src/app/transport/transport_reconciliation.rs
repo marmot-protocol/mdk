@@ -475,64 +475,65 @@ impl SqliteAppStorage {
         let configured_floor =
             reconcile_until.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
         let (route_kind, route_id) = route.storage_key();
-        let mut conn = self.lock()?;
-        // Deferred read-only transaction: takes no write lock and keeps one
-        // consistent WAL snapshot across the floor read and the item query.
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .storage()?;
-        let inventory_since = read_inventory_since_tx(&tx, route_kind, route_id, configured_floor)?;
-        let lower = since.max(inventory_since);
-        if lower > until {
-            return Ok(TransportReconciliationInventory {
-                since: inventory_since,
-                items: Vec::new(),
-            });
-        }
-        let Ok(lower_i64) = i64::try_from(lower) else {
-            return Ok(TransportReconciliationInventory {
-                since: inventory_since,
-                items: Vec::new(),
-            });
-        };
-        let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
-        let mut statement = tx
-            .prepare_cached(
-                "SELECT event_id, created_at
-                 FROM transport_reconciliation_items
-                 WHERE route_kind = ?1 AND route_id = ?2
-                   AND created_at >= ?3 AND created_at <= ?4
-                 ORDER BY created_at, event_id",
-            )
-            .storage()?;
-        let items = statement
-            .query_map(params![route_kind, route_id, lower_i64, upper_i64], |row| {
-                let event_id = row.get::<_, Vec<u8>>(0)?;
-                let created_at = row.get::<_, i64>(1)?;
-                Ok((event_id, created_at))
-            })
-            .storage()?
-            .map(|row| {
-                let (event_id, created_at) = row.storage()?;
-                let event_id = event_id.try_into().map_err(|_| {
-                    StorageError::Serialization(
-                        "invalid transport reconciliation event id".to_owned(),
-                    )
-                })?;
-                let created_at = u64::try_from(created_at).map_err(|_| {
-                    StorageError::Serialization(
-                        "invalid transport reconciliation timestamp".to_owned(),
-                    )
-                })?;
-                Ok(TransportReconciliationItem {
-                    event_id,
-                    created_at,
+        // Deferred read-only transaction: takes no write lock, keeps one
+        // consistent WAL snapshot across the floor read and the item query,
+        // and reuses any enclosing `with_transaction` on this thread.
+        self.connection.with_transaction_mode(true, || {
+            let conn = self.lock()?;
+            let inventory_since =
+                read_inventory_since_tx(&conn, route_kind, route_id, configured_floor)?;
+            let lower = since.max(inventory_since);
+            if lower > until {
+                return Ok(TransportReconciliationInventory {
+                    since: inventory_since,
+                    items: Vec::new(),
+                });
+            }
+            let Ok(lower_i64) = i64::try_from(lower) else {
+                return Ok(TransportReconciliationInventory {
+                    since: inventory_since,
+                    items: Vec::new(),
+                });
+            };
+            let upper_i64 = i64::try_from(until).unwrap_or(i64::MAX);
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT event_id, created_at
+                     FROM transport_reconciliation_items
+                     WHERE route_kind = ?1 AND route_id = ?2
+                       AND created_at >= ?3 AND created_at <= ?4
+                     ORDER BY created_at, event_id",
+                )
+                .storage()?;
+            let items = statement
+                .query_map(params![route_kind, route_id, lower_i64, upper_i64], |row| {
+                    let event_id = row.get::<_, Vec<u8>>(0)?;
+                    let created_at = row.get::<_, i64>(1)?;
+                    Ok((event_id, created_at))
                 })
+                .storage()?
+                .map(|row| {
+                    let (event_id, created_at) = row.storage()?;
+                    let event_id = event_id.try_into().map_err(|_| {
+                        StorageError::Serialization(
+                            "invalid transport reconciliation event id".to_owned(),
+                        )
+                    })?;
+                    let created_at = u64::try_from(created_at).map_err(|_| {
+                        StorageError::Serialization(
+                            "invalid transport reconciliation timestamp".to_owned(),
+                        )
+                    })?;
+                    Ok(TransportReconciliationItem {
+                        event_id,
+                        created_at,
+                    })
+                })
+                .collect::<StorageResult<Vec<_>>>()?;
+            Ok(TransportReconciliationInventory {
+                since: inventory_since,
+                items,
             })
-            .collect::<StorageResult<Vec<_>>>()?;
-        Ok(TransportReconciliationInventory {
-            since: inventory_since,
-            items,
         })
     }
 
@@ -1241,6 +1242,15 @@ mod tests {
             .unwrap();
         assert_eq!(clamped.since, now - 150);
         assert_eq!(clamped.items, vec![items[2].clone()]);
+
+        // Range reads also compose cleanly inside an enclosing `with_transaction`
+        // (for example `select::begin_batch` planning NIP-77 debt atomically).
+        let nested = app
+            .with_transaction(|| {
+                app.transport_reconciliation_inventory_in_range(&route, now, now - 250, now - 150)
+            })
+            .unwrap();
+        assert_eq!(nested, narrow);
 
         // Inverted or below-floor ranges return empty cleanly.
         let inverted = app
