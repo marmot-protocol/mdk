@@ -415,9 +415,10 @@ impl AppClient {
     }
 
     pub(crate) async fn retry_pending_push_registration_shares_best_effort(&mut self) -> bool {
-        // A device signing out announces no push token; its retries stop
-        // until the sign-out ends (mdk#2628 D67).
-        if self.signing_out() {
+        // A device signing out or running a Frozen wake-collection pass (NSE)
+        // announces no push token; its retries wait for an Advance runtime
+        // (mdk#2628 D67).
+        if self.signing_out() || self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
             return false;
         }
         let snapshots_pending = self.send_owed_push_snapshots().await;
@@ -458,6 +459,9 @@ impl AppClient {
     }
 
     pub(crate) fn has_pending_push_registration_work(&self) -> bool {
+        if self.app.cursor_persistence() == crate::CursorPersistence::Frozen {
+            return false;
+        }
         match self
             .app
             .has_pending_push_registration_work(&self.state.label)

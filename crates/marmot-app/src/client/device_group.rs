@@ -703,6 +703,66 @@ impl AppClient {
         Ok(())
     }
 
+    /// Lightweight open/reconnect preparation for `CursorPersistence::Frozen`
+    /// runtimes (iOS NSE, notification actions): keep all user chats lazily
+    /// hydrated (0 user chats hydrated), reconcile durable device-group state,
+    /// settle any held `AwaitingWelcome` device group whose join was
+    /// interrupted before trust settled, name `device_tag_group` via
+    /// [`Self::sync_device_tag_group`] (hydrating only that single device group
+    /// so sibling `SelfRemove` holds and tagged commits remain intact), and
+    /// install its hidden route.
+    pub(crate) fn prepare_frozen_device_group(&mut self) {
+        if let Err(err) = self.reconcile_device_groups() {
+            tracing::warn!(
+                target: "marmot_app::client::device_group",
+                method = "prepare_frozen_device_group",
+                error_kind = err.privacy_safe_kind(),
+                "frozen device-group reconciliation failed"
+            );
+        }
+        if let Ok(storage) = self.app.account_storage(&self.state.label)
+            && let Ok(records) = storage.app_storage().device_groups()
+        {
+            for record in records {
+                if record.trust != DeviceGroupTrust::AwaitingWelcome {
+                    continue;
+                }
+                let Ok(bytes) = hex::decode(&record.group_id_hex) else {
+                    continue;
+                };
+                let group_id = GroupId::new(bytes);
+                if matches!(self.stored_group(&group_id), Ok(Some(_)))
+                    && let Err(err) = self.settle_held_device_group(&group_id)
+                {
+                    tracing::warn!(
+                        target: "marmot_app::client::device_group",
+                        method = "prepare_frozen_device_group",
+                        error_kind = err.privacy_safe_kind(),
+                        "frozen held device-group settlement failed"
+                    );
+                }
+            }
+        }
+        if let Err(err) = self.sync_device_tag_group() {
+            tracing::warn!(
+                target: "marmot_app::client::device_group",
+                method = "prepare_frozen_device_group",
+                error_kind = err.privacy_safe_kind(),
+                "frozen device-tag-group sync failed"
+            );
+        }
+        if let Some(device_group) = self.runtime.device_tag_group().cloned()
+            && let Err(err) = self.ensure_device_group_route(&device_group)
+        {
+            tracing::warn!(
+                target: "marmot_app::client::device_group",
+                method = "prepare_frozen_device_group",
+                error_kind = err.privacy_safe_kind(),
+                "frozen device-group route install failed"
+            );
+        }
+    }
+
     /// Test-policy hook: act on `link` as the existing device, as if pairing
     /// had confirmed it now, and deliver the founding Welcome. The new
     /// device's roster entry has no label and both settings off.

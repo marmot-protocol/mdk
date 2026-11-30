@@ -143,8 +143,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   it, and its replacement cannot see that change. Startup and reconnect settle trust with no command after them, so a
   new seam that settles trust must reach one of those two.
 - Name the device group to tag from (mdk#2628 3.1d) with `sync_device_tag_group`, which picks the same group the
-  announcement does. Naming hydrates it, so never name it at a deferred open's end: the post-hydration reconcile
-  does, as do settling a join, creating a group, maintenance and every KeyPackage publication. Name it before reading
+  announcement does. Naming hydrates it, so never name it at an `Advance` deferred open's end: the post-hydration
+  reconcile does, as do settling a join, creating a group, maintenance and every KeyPackage publication. Under
+  `CursorPersistence::Frozen` (iOS NSE / notification actions), user chats stay lazily hydrated on open and reconnect
+  (0 user chats hydrated until targeted by an inbound push, send, or query), while `prepare_frozen_device_group` runs
+  during open to reconcile durable device-group state, settle any held `AwaitingWelcome` join, call
+  `sync_device_tag_group`, and install the hidden device-group route so sibling `SelfRemove` holds remain intact. Name it before reading
   whether the current KeyPackage still serves (`key_package_republish_falls_back`), since an untagged one is stale once
   this device tags. The founder's founding entry carries its own tag signature key; the Add that links every other
   device sets its key (marmot#521), and that device makes its first commit there in maintenance or, before a host

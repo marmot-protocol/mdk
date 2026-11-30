@@ -48,6 +48,15 @@ fresh evidence (`candidate_set_hash`, `native_epoch`) or a `local_state_token` c
 cleanup, a retryable rejoin offer on a removed or unrecoverable non-disbanded group, or an explicit `retry_group_rejoin`
 / `confirm_group_rejoin`—with the worker's `session_maintenance_late` watchdog as backstop.
 
+Wake-collection runtimes opened with `CursorPersistence::Frozen` (iOS Notification Service Extension / notification
+actions) are intentionally ephemeral read/decrypt side-processes: they run with `MaintenancePasses::Frozen` (no
+`FreezePass`, `SettlePass`, cursor advancement, startup retained-send wakes, or Welcome retries) and keep user chats
+lazily hydrated until an inbound push, send, or query targets a group (`ensure_group_hydrated` rehydrates that group
+before any engine use, while `prepare_frozen_device_group` reconciles and names the hidden device group). The restart
+rehydration and fair-progress guarantees in `ConvergenceLifecycle.tla`, `DeviceLinking.tla`, and `OutboundFanout.tla`
+belong to the `CursorPersistence::Advance` main app runtime, which still drains deferred hydration and runs full
+reconciliation, retained-send wakes, and Welcome retries on open and reconnect.
+
 ## Rust mirror
 
 The Rust/Stateright mirror is
