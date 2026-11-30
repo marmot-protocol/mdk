@@ -693,17 +693,12 @@ fn key_package_tables() -> [(&'static str, Rows); 2] {
     ]
 }
 
-/// Every table the account's history notices read, counted whole: the
-/// recovery obligations (legacy parked ones), the Gen-3 epoch-gap table
-/// (parked epoch-gap notices), and the recovery copies (rejoin notices). A
-/// REPLACE deletes a row of the table it writes, so no row a REPLACE deletes
-/// goes uncounted.
-fn recovery_notice_tables() -> [&'static str; 3] {
-    [
-        "account_recovery_obligations",
-        "account_recovery_epoch_gaps",
-        "account_recovery_copies",
-    ]
+/// Every table the account's history notices read, counted whole: the Gen-3
+/// epoch-gap table (parked epoch-gap notices) and the recovery copies (rejoin
+/// notices). A REPLACE deletes a row of the table it writes, so no row a
+/// REPLACE deletes goes uncounted.
+fn recovery_notice_tables() -> [&'static str; 2] {
+    ["account_recovery_epoch_gaps", "account_recovery_copies"]
 }
 
 /// Every table a published group answer reads.
@@ -1646,34 +1641,6 @@ mod tests {
         for (sql, moves) in [
             (
                 format!(
-                    "INSERT INTO account_recovery_obligations
-                         (demand_key, cause, group_id, stalled_epoch, created_at_ms, updated_at_ms)
-                     VALUES ('gap', 1, x'{group_hex}', 0, 0, 0)"
-                ),
-                true,
-            ),
-            (
-                "UPDATE account_recovery_obligations SET updated_at_ms = 1".to_owned(),
-                true,
-            ),
-            (
-                "UPDATE account_recovery_obligations SET state = 0, eligibility = 4,
-                     parked_at_ms = 2"
-                    .to_owned(),
-                true,
-            ),
-            (
-                format!(
-                    "INSERT INTO account_recovery_obligations
-                         (demand_key, cause, group_id, stalled_epoch, created_at_ms, updated_at_ms)
-                     VALUES ('gap', 1, x'{group_hex}', 1, 3, 3)
-                     ON CONFLICT (demand_key) DO UPDATE SET stalled_epoch = excluded.stalled_epoch"
-                ),
-                true,
-            ),
-            ("DELETE FROM account_recovery_obligations".to_owned(), true),
-            (
-                format!(
                     "INSERT INTO account_recovery_epoch_gaps
                          (group_id, stalled_epoch, evidence_floor_epoch, opened_at_ms, updated_at_ms)
                      VALUES (x'{group_hex}', 0, 0, 0, 0)"
@@ -1706,32 +1673,10 @@ mod tests {
                 true,
             ),
             ("DELETE FROM account_recovery_copies".to_owned(), true),
-            (
-                format!(
-                    "INSERT INTO account_recovery_obligations
-                         (demand_key, cause, group_id, stalled_epoch, created_at_ms, updated_at_ms)
-                     VALUES ('gap', 1, x'{group_hex}', 0, 0, 0)"
-                ),
-                true,
-            ),
-            (
-                format!("DELETE FROM cgka_groups WHERE id = x'{group_hex}'"),
-                true,
-            ),
         ] {
             execute(&storage, &sql);
             assert_eq!(moved(), moves, "{sql}");
         }
-        let left: i64 = storage
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM account_recovery_obligations",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(left, 0, "the group's delete cascaded to its obligation");
     }
 
     fn insert_group(storage: &SqliteAccountStorage, group: &GroupId) {

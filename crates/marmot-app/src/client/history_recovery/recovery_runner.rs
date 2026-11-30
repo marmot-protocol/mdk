@@ -207,8 +207,23 @@ impl DebtTurn<'_> {
         route: &RunnerRoute,
         relay: &str,
     ) -> u64 {
-        self.checked_until(route)
-            .min(self.tails.owed_until(&route.route, relay, self.now))
+        self.owed_until_capped(route, relay, None)
+    }
+
+    /// Like [`Self::owed_until`], optionally capped by a passive background
+    /// window (`cap`) when no standing tail or retained goal end applies.
+    pub(super) fn owed_until_capped(
+        &self,
+        route: &RunnerRoute,
+        relay: &str,
+        cap: Option<u64>,
+    ) -> u64 {
+        self.checked_until(route).min(
+            self.tails
+                .history_end(&route.route, relay)
+                .or(cap)
+                .unwrap_or(self.now),
+        )
     }
 
     /// The last second a re-check of `route` passes over: now, or a retained
@@ -707,7 +722,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         self.host
             .debt_turn(move |turn| {
                 if let Some(until) = until {
-                    let tails = repair::RepairTails(until);
+                    let tails = tails::OwedBound::Repair(until);
                     run(&DebtTurn {
                         tails: &tails,
                         ..*turn
@@ -941,6 +956,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Some(Ok(None)) => return self.raced(&candidate),
             Some(Err(error)) => {
                 log_failure("begin", error);
+                if self.open.contains(&candidate.key)
+                    && self.refund_open_attempt(&candidate.key).await.is_none()
+                {
+                    return Step::Stopped;
+                }
                 let outcome = RecoveryUnitOutcome::LocalFailure;
                 let now = self.host.now_seconds();
                 self.memory
@@ -1116,6 +1136,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Some(Ok(None)) => return self.raced(&candidate),
             Some(Err(error)) => {
                 log_failure("recheck_begin", error);
+                if self.open.contains(&candidate.key)
+                    && self.refund_open_attempt(&candidate.key).await.is_none()
+                {
+                    return Step::Stopped;
+                }
                 let outcome = RecoveryUnitOutcome::LocalFailure;
                 let now = self.host.now_seconds();
                 self.memory
@@ -1164,9 +1189,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             .host
             .turn(move |turn| {
                 let settled = recheck::settle(turn, &plan, &report, &facts, &policy);
-                // A failed progress write after a committed settle leaves the
-                // key open too; its refund finds the attempt settled and
-                // changes nothing.
+                // `recheck::settle` commits unstaged bytes, settle, and
+                // progress in one transaction, so a failed progress write rolls
+                // back the whole settle and leaves the attempt open for refund.
                 if settled.is_ok() {
                     open.settled(&plan.compare.key);
                 }
@@ -1230,6 +1255,18 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         })
     }
 
+    /// Refund one attempt left open in storage after a post-closure `debt_turn`
+    /// failure prevented its quantum from running. Returns `None` once the host
+    /// is gone so stop-time [`OpenAttempts::refund`] handles it instead.
+    async fn refund_open_attempt(&self, key: &UnitKey) -> Option<()> {
+        let open = self.open.clone();
+        let key = key.clone();
+        let policy = self.policy.unit;
+        self.host
+            .turn(move |turn| open.refund_one(&key, turn.app, &policy, turn.now))
+            .await
+    }
+
     /// Other sources must be able to reach newly staged history on the
     /// admission frontier of its group (or the inbox), including a recheck's
     /// late findings.
@@ -1276,26 +1313,34 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let recorded = self
                 .host
                 .turn(move |turn| {
-                    let spell_since = turn.app.record_recovery_relay_reconnected(
-                        &written,
-                        &policy.unit,
-                        turn.now,
-                    )?;
-                    let cooldown = match spell_since {
-                        Some(since) => {
-                            let active = turn
-                                .app
-                                .recovery_relay_health(&written)?
-                                .and_then(|health| health.cooldown)
-                                .is_some_and(|(_, until)| until > turn.now);
-                            Some((since, active))
-                        }
-                        None => None,
-                    };
-                    if caps.is_some() {
-                        let rearmed = turn
-                            .app
-                            .record_recovery_relay_caps(&written, caps, turn.now)?;
+                    let (cooldown, rearmed) = turn.app.with_transaction(|| {
+                        let spell_since = turn.app.record_recovery_relay_reconnected(
+                            &written,
+                            &policy.unit,
+                            turn.now,
+                        )?;
+                        let cooldown = match spell_since {
+                            Some(since) => {
+                                let active = turn
+                                    .app
+                                    .recovery_relay_health(&written)?
+                                    .and_then(|health| health.cooldown)
+                                    .is_some_and(|(_, until)| until > turn.now);
+                                Some((since, active))
+                            }
+                            None => None,
+                        };
+                        let rearmed = if caps.is_some() {
+                            Some(
+                                turn.app
+                                    .record_recovery_relay_caps(&written, caps, turn.now)?,
+                            )
+                        } else {
+                            None
+                        };
+                        Ok::<_, cgka_traits::storage::StorageError>((cooldown, rearmed))
+                    })?;
+                    if let Some(rearmed) = rearmed {
                         audit::rearmed(
                             turn.audit,
                             RecoveryRunnerChange::CapsRearmed,

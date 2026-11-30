@@ -891,7 +891,6 @@ fn a_routed_loss_leaves_other_routes_coverage_and_budgets_alone() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     app.ensure_account_projection("alice").unwrap();
-    crate::app::account_recovery::finish_conversion_for_test(&app, NOW);
     let (lost, kept) = (group(1), group(2));
     for route in [&lost, &kept] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));

@@ -485,33 +485,27 @@ mod tests {
             app.config.allow_loopback_relay_endpoints,
         );
         relay.connect_relays(&["wss://relay.example"]).await;
-        // A nightly-shaped durable input, written as an earlier owner wrote
-        // it before any runner opened the account: a newer saved cursor
-        // beside a still-unadmitted native inbox scope with no floor.
-        let ledger = app.account_storage("alice").unwrap().app_storage();
+        // Durable inbox loss predating the saved cursor: opening the account
+        // imports it into inbox ledger debt without lowering a new group's live
+        // REQ floor.
         let cursor = unix_now_seconds().saturating_sub(60);
-        let payload = serde_json::json!({
-            "required_endpoints": ["wss://relay.example"],
-            "admitted_endpoints": ["wss://relay.example"],
-            "checkpoints": [], "retained_known_event": false, "attempt_serial": 1,
-            "obligation_revision": 1, "loss_revision": 0, "route_revision": 0,
-            "inventory_revision": 0,
-        });
-        ledger
-            .execute_batch_for_test(&format!(
-                "INSERT INTO account_recovery_obligations (id, demand_key, cause, predicate,
-                     created_at_ms, updated_at_ms)
-                 VALUES (x'{id}', 'replay:{snapshot}', 7, 3, 0, 0);
-                 INSERT INTO account_recovery_scopes (obligation_id, scope_id, route_kind,
-                     route_role, until_seconds, snapshot_state, scope_format, scope_payload)
-                 VALUES (x'{id}', 1, 0, 0, {cursor}, 1, 1, CAST('{payload}' AS BLOB));",
-                id = "07".repeat(16),
-                snapshot = "07".repeat(32),
-            ))
-            .unwrap();
         let mut state = app.load_state("alice").unwrap();
         state.last_transport_timestamp = Some(cursor);
         app.save_state(&state).unwrap();
+        let ledger = app.account_storage("alice").unwrap().app_storage();
+        let inbox = storage_sqlite::TransportReconciliationRoute::Inbox;
+        let older = cursor.saturating_sub(600);
+        ledger
+            .record_account_recovery_loss_routed(
+                "alice",
+                storage_sqlite::RecoveryLossCause::Queue,
+                7,
+                1,
+                cursor,
+                Some(older),
+                Some(&[(inbox.clone(), older)]),
+            )
+            .unwrap();
 
         let mut client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
         let before = relay.accepted_subscriptions().len();
@@ -546,11 +540,9 @@ mod tests {
             live_since.iter().all(|since| *since == expected),
             "new group's live REQs {live_since:?}, expected {expected:?}"
         );
-        let inbox = storage_sqlite::TransportReconciliationRoute::Inbox;
-        assert!(!ledger.recovery_conversion_pending().unwrap());
         assert!(
             ledger.recovery_coverage_goal(&inbox).unwrap().unwrap() < cursor - 120,
-            "conversion keeps older inbox debt beyond the new group's live range"
+            "inbox debt stays older than the new group's live range"
         );
         assert!(
             ledger

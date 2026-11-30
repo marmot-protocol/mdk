@@ -1671,61 +1671,9 @@ pub(crate) fn delete_routes_recovery_state_tx(
     Ok(())
 }
 
-/// The upgrade conversion's park (mdk#2660 PR 5d): a parked obligation of the
-/// old owner becomes a park on each of `relays` that owes the route history
-/// up to `now_seconds`. Each breaks for no progress, keeping
-/// `parked_at_seconds`, the time the obligation parked. The route's converted
-/// parks share one revision, its remainder's when it has one. Conversion has
-/// no runner policy, so each park's first probe is due at once and a failed
-/// one waits the policy's probe base. A relay that owes nothing is left as it
-/// is, and so is one already broken: its own park stands. Returns the units
-/// broken.
-pub(crate) fn break_converted_route_tx(
-    conn: &Connection,
-    route: &TransportReconciliationRoute,
-    relays: &[String],
-    parked_at_seconds: u64,
-    now_seconds: u64,
-) -> StorageResult<u64> {
-    let mut revision = None;
-    let mut broken = 0;
-    for relay in relays {
-        if unit_tx(conn, route, relay)?
-            .is_some_and(|unit| matches!(unit.state, RecoveryUnitState::Broken(_)))
-            || unit_debt_tx(conn, route, relay, now_seconds)?.is_empty()
-        {
-            continue;
-        }
-        let revision = match revision {
-            Some(revision) => revision,
-            None => *revision.insert(match remainder_revision_tx(conn, route)? {
-                Some(revision) => revision,
-                None => i64_to_u64(next_park_revision_tx(conn)?)?,
-            }),
-        };
-        ensure_unit_tx(conn, route, relay)?;
-        let unit = unit_tx(conn, route, relay)?.ok_or_else(invalid)?;
-        park_tx(
-            conn,
-            &unit,
-            RecoveryUnitBreak::NoProgress,
-            Some(RecoveryUnitPark {
-                revision,
-                parked_at_seconds,
-            }),
-            None,
-            now_seconds,
-        )?;
-        broken += 1;
-    }
-    Ok(broken)
-}
-
-/// The upgrade conversion's dismissal (mdk#2660 PR 5d): a notice the user
-/// dismissed under the old owner becomes `ranges` retired as dismissed on this
-/// unit, never coverage, so the runner does not raise it again. What the relay
-/// already covers or has retired is left out. An active unit becomes retired,
-/// as a dismissal leaves it; a broken or retired one keeps its state.
+/// Test helper: retire `ranges` as dismissed on `(route, relay)`, never
+/// coverage, leaving out anything the relay already covers or retired.
+#[cfg(test)]
 pub(crate) fn retire_converted_ranges_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,

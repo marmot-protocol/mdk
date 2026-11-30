@@ -399,34 +399,42 @@ pub(super) fn settle(
         report.stop,
         true,
     );
-    if report.unstaged_bytes > 0 {
-        turn.app.stage_recovery_slice(
-            &RecoveryStagedSlice {
-                route: &key.route,
-                relay: &key.relay,
-                events: &[],
-                fetched_bytes: report.unstaged_bytes,
-                covered: &[],
-                proof: RecoveryCoverageProof::Recheck,
-                mark: plan.compare.mark,
-            },
-            turn.now,
-        )?;
-    }
-    turn.app
-        .settle_recovery_recheck(&key.route, &key.relay, outcome, &policy.unit, turn.now)?;
     let complete = facts.end == CompareEnd::Finished && report.stop.is_none();
     let moved = complete || facts.checked_through.is_some();
-    if moved {
-        turn.app.record_recovery_recheck(
+    turn.app.with_transaction(|| {
+        if report.unstaged_bytes > 0 {
+            turn.app.stage_recovery_slice(
+                &RecoveryStagedSlice {
+                    route: &key.route,
+                    relay: &key.relay,
+                    events: &[],
+                    fetched_bytes: report.unstaged_bytes,
+                    covered: &[],
+                    proof: RecoveryCoverageProof::Recheck,
+                    mark: plan.compare.mark,
+                },
+                turn.now,
+            )?;
+        }
+        turn.app.settle_recovery_recheck(
             &key.route,
             &key.relay,
-            plan.pass.revision,
-            facts.checked_through.unwrap_or(0),
-            complete,
+            outcome,
+            &policy.unit,
             turn.now,
         )?;
-    }
+        if moved {
+            turn.app.record_recovery_recheck(
+                &key.route,
+                &key.relay,
+                plan.pass.revision,
+                facts.checked_through.unwrap_or(0),
+                complete,
+                turn.now,
+            )?;
+        }
+        Ok::<_, cgka_traits::storage::StorageError>(())
+    })?;
     Ok(RecheckSettled {
         outcome,
         complete,

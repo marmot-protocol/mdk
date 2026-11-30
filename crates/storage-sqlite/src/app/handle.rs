@@ -47,4 +47,15 @@ impl SqliteAppStorage {
     pub fn connection_serial(&self) -> u64 {
         self.connection.serial()
     }
+
+    /// Run `f` inside one SQLite write transaction on the shared account
+    /// connection. Nested calls on the same thread join the outer transaction
+    /// so multi-step app writes commit or roll back atomically.
+    pub fn with_transaction<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<cgka_traits::storage::StorageError>,
+        F: FnOnce() -> Result<T, E>,
+    {
+        self.connection.with_transaction(f)
+    }
 }

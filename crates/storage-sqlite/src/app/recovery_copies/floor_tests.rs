@@ -355,22 +355,18 @@ fn no_writer_reopens_what_lay_before_a_rejoined_copy() {
                 .unwrap();
             rejoined.visit(rejoined.goal - 3_000);
         }),
-        (
-            "an epoch-gap visit armed by a release that invalidated the inventory",
-            |rejoined| {
-                let now = i64::try_from(rejoined.now).unwrap();
-                rejoined
-                    .storage
-                    .connection
-                    .with_transaction(|| {
-                        let conn = rejoined.storage.lock()?;
-                        crate::cross::release::invalidate_recovery_inventory(&conn)?;
-                        crate::cross::release::arm_released_epoch(&conn, GROUP, 1, now)
-                    })
-                    .unwrap();
-                rejoined.visit(rejoined.goal - 3_000);
-            },
-        ),
+        ("an epoch-gap visit armed by a release", |rejoined| {
+            let now = i64::try_from(rejoined.now).unwrap();
+            rejoined
+                .storage
+                .connection
+                .with_transaction(|| {
+                    let conn = rejoined.storage.lock()?;
+                    crate::cross::release::arm_released_epoch(&conn, GROUP, 1, now)
+                })
+                .unwrap();
+            rejoined.visit(rejoined.goal - 3_000);
+        }),
         ("a relay leaving and returning", |rejoined| {
             let relays = [RELAY.to_owned()];
             rejoined
@@ -478,7 +474,6 @@ fn loss_and_repair_reach_before_a_rejoined_copy() {
     let rejoined = Rejoined::new();
     let lowest = rejoined.goal - 3_000;
     rejoined.app.ensure_account_projection("alice").unwrap();
-    crate::app::account_recovery::finish_conversion_for_test(&rejoined.app, rejoined.now);
     rejoined
         .app
         .record_account_recovery_loss_routed(

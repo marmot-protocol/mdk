@@ -12,7 +12,7 @@ the list only shrinks.
 | `routes.rs` | Deleting a route's recovery inventory, NIP-77 reconciliation state, and all route-keyed recovery ledger/unit/staging state (plus exclusive relays, group copy state, and Gen-3 epoch-gap state on group deletion) when the engine deletes a route or group | `protocol/storage/transport_routes.rs`, `protocol/storage/groups.rs`, `cross/wipe.rs` |
 | `groups.rs` | Lifting the media-secret retirement barrier when a forgotten group rejoins | `protocol/storage/groups.rs` |
 | `handles.rs` | Constructing the app handle, sharing file-keyed notification revisions, and installing TEMP triggers on app tables for app and protocol mutations | `protocol/handle.rs` (`from_opened`), callers of `app_storage()` |
-| `release.rs` | Message release for replay: whether an app owns the messages, retiring seen-ring and inventory entries, un-covering their seconds in the coverage ledger, arming or invalidating the recovery ledger | `protocol/storage/messages.rs` |
+| `release.rs` | Message release for replay: whether an app owns the messages, retiring seen-ring and inventory entries, un-covering their seconds in the coverage ledger, and arming the Gen-3 epoch-gap table | `protocol/storage/messages.rs` |
 | `outbound.rs` | The confirm path consuming the local submission and the draft a message came from, and waking the app's draft observer; the observer's type, its slot on the account handle and its setter, which `marmot-session` calls on the engine's storage | `protocol/storage/outbound.rs` |
 | `device_group_moves.rs` | Exact authenticated Welcome consumption records Joined; selected Made cuts trust with capture, old-debt retirement and bootstrap | protocol Welcome admission; finite session move owner |
 | `sibling_welcome_resends.rs` | Immutable first accepted-publication time in the fanout receipt transaction, carrier reservation/attachment, and group-lifetime cleanup | `marmot-session` receipt persistence and `marmot-app` DG/publication projection |
@@ -30,11 +30,9 @@ traits protocol code implements for it.
 
 ## Schema links that stay
 
-These are schema, which step 4 does not change. The foreign keys and triggers stay on `allow-list.txt`; the others are
+These are schema, which step 4 does not change. The triggers stay on `allow-list.txt`; the others are
 not table references the test can see.
 
-- **Foreign keys:** `account_recovery_obligations` references `cgka_groups` and is deleted in cascade with a group
-  (migration 0092).
 - **Triggers:** migration 0072 creates the 17 chat-list key triggers. Twelve on the engine's leave and disband tables
   rewrite `chat_list_rows`; five on `account_groups` and `chat_list_rows` read those engine tables.
 - **One migration ledger:** both sides' migrations run in one strictly ordered registry (`base/migrations.rs`), and the

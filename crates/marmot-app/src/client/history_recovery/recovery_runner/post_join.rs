@@ -37,9 +37,6 @@ impl AppClient {
         Box::pin(async move {
             let storage = self.app.account_storage(&self.state.label)?;
             let app = storage.app_storage();
-            // The old comparison owner no longer services these requests.
-            // Durable domain fetches below are the new owner's source of work.
-            app.retain_recovery_maintenance_jobs(&[])?;
             let now = super::host::unix_now();
             let routes = self.recovery_runner_routes();
             let mut waiting = HashSet::new();

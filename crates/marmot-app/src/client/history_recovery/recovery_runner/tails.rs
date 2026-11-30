@@ -1,15 +1,17 @@
-//! The live-tail seam.
+//! The live-tail and owed-bound seam.
 //!
 //! While a live REQ stays open in one healthy generation, its relay sends it
 //! everything stored from the REQ's tail start on, so those seconds are not
 //! owed while the generation lasts. The ledger never holds a tail: storage's
 //! debt reads stay durable-only (goal − covered − parked − retired), and the
-//! runner subtracts the tail in memory. A tail can lapse with no event, as
-//! soon as its relay is no longer connected on the generation's own
-//! connection, so it is a query: every debt read asks again, and no answer
-//! outlives the worker turn that read it. A healthy tail is never fencing and
-//! never charged; once its generation breaks, its seconds are owed until a
-//! later EOSE or a fetch proves them.
+//! runner subtracts the tail in memory through [`OwedBound`]. A tail can lapse
+//! with no event, as soon as its relay is no longer connected on the
+//! generation's own connection, so it is a query: every debt read asks again,
+//! and no answer outlives the worker turn that read it. A healthy tail is never
+//! fencing and never charged; once its generation breaks, its seconds are owed
+//! until a later EOSE or a fetch proves them.
+
+use std::collections::BTreeMap;
 
 use storage_sqlite::{SqliteAppStorage, TransportReconciliationRoute};
 
@@ -34,6 +36,41 @@ pub(crate) trait LiveTailRead: Send + Sync {
     }
 }
 
+/// Single overlay governing the upper history second owed on a debt turn:
+///
+/// - [`OwedBound::Live`]: normal live-tail authority, except a newly joined
+///   copy's finite post-join collection pins its route through its activation
+///   time until collected.
+/// - [`OwedBound::Repair`]: an explicit full-history repair checks through its
+///   request time even inside a healthy live tail (since a relay may restore
+///   stored events without redelivering them on the open live REQ).
+pub(crate) enum OwedBound {
+    Live {
+        live: LiveTails,
+        post_join: BTreeMap<TransportReconciliationRoute, u64>,
+    },
+    Repair(u64),
+}
+
+impl LiveTailRead for OwedBound {
+    fn history_end(&self, route: &TransportReconciliationRoute, relay: &str) -> Option<u64> {
+        match self {
+            Self::Live { live, post_join } => post_join
+                .get(route)
+                .copied()
+                .or_else(|| live.history_end(route, relay)),
+            Self::Repair(until) => Some(*until),
+        }
+    }
+
+    fn collecting(&self, route: &TransportReconciliationRoute) -> bool {
+        match self {
+            Self::Live { post_join, .. } => post_join.contains_key(route),
+            Self::Repair(_) => false,
+        }
+    }
+}
+
 impl AppClient {
     /// The live tails a runner's debt turn subtracts, read now: it
     /// re-observes the adapter and asks the relay client whether each
@@ -47,7 +84,7 @@ impl AppClient {
         now: u64,
     ) -> Box<dyn LiveTailRead> {
         let live = self.live_tails(app, now).await;
-        self.wrap_post_join_tails(live)
+        self.owed_bound(live)
     }
 
     /// Update live coverage for a debt turn and return its live tails together
@@ -59,13 +96,13 @@ impl AppClient {
         now: u64,
     ) -> (Box<dyn LiveTailRead>, LiveCountRead) {
         let (live, counts) = self.live_state(app, now).await;
-        (self.wrap_post_join_tails(live), counts)
+        (self.owed_bound(live), counts)
     }
 
-    fn wrap_post_join_tails(&self, live: LiveTails) -> Box<dyn LiveTailRead> {
-        Box::new(PostJoinTails {
+    fn owed_bound(&self, live: LiveTails) -> Box<dyn LiveTailRead> {
+        Box::new(OwedBound::Live {
             live,
-            collecting: self
+            post_join: self
                 .history_recovery
                 .state
                 .runner_post_join
@@ -74,26 +111,5 @@ impl AppClient {
                 .map(|collection| (collection.route.clone(), collection.until))
                 .collect(),
         })
-    }
-}
-
-/// A joined copy owes a finite collection through its activation time, even
-/// inside an otherwise healthy live tail. After completion ordinary tail
-/// authority resumes; this never authorizes periodic history polling.
-struct PostJoinTails {
-    live: LiveTails,
-    collecting: std::collections::BTreeMap<TransportReconciliationRoute, u64>,
-}
-
-impl LiveTailRead for PostJoinTails {
-    fn history_end(&self, route: &TransportReconciliationRoute, relay: &str) -> Option<u64> {
-        self.collecting
-            .get(route)
-            .copied()
-            .or_else(|| self.live.history_end(route, relay))
-    }
-
-    fn collecting(&self, route: &TransportReconciliationRoute) -> bool {
-        self.collecting.contains_key(route)
     }
 }

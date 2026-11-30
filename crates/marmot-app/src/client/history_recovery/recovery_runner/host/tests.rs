@@ -2119,7 +2119,6 @@ async fn runner_loss_handoff_restores_the_guard_after_reclaim_failure() {
     )
     .await;
     let app = storage.app_storage();
-    assert!(!app.recovery_conversion_pending().unwrap());
     let route = group_routes(&client).pop().unwrap();
     let since = unix_now_seconds() - 100;
     for (cause, token, count) in [
@@ -2288,11 +2287,9 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
     // conversion's.
     cover(&mut client, &storage).await;
 
-    // What a build from before the conversion leaves: the old owner's
-    // pending queue loss, its evidence not yet charged to the ledger, and a
-    // conversion it never ran. The open above converted before the loss
-    // existed, so its marker is rewound. The loss starts inside retention,
-    // so the runner can prove all of it.
+    // Unimported durable delivery-loss evidence left on disk across reopen:
+    // opening imports it into every route's ledger debt from its bound before
+    // the runner takes a step, and the runner alone covers it with real sweeps.
     let now = unix_now_seconds();
     let bound = now - HOUR;
     let faults = fault_connection(&client);
@@ -2300,50 +2297,32 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
         .execute_batch(&format!(
             "INSERT INTO account_delivery_loss_evidence (account_label, cause, marker_token,
                  pending_since, dropped_count, bound_state, bound_seconds, route_state)
-             VALUES ('alice', 0, 42, {now}, 1, 1, {bound}, 0);
-             INSERT INTO account_recovery_obligations (id, demand_key, cause, account_label,
-                 marker_token, pending_since, dropped_count, created_at_ms, updated_at_ms)
-             VALUES (x'{id}', 'overflow:alice', 0, 'alice', 42, {now}, 1, {ms}, {ms});",
-            id = "42".repeat(16),
-            ms = now * 1000,
+             VALUES ('alice', 0, 42, {now}, 1, 1, {bound}, 0);"
         ))
         .unwrap();
-    assert!(queue_loss(&storage));
     assert_eq!(
         owed_from(&client, &storage).await,
         None,
-        "nothing is owed before the open converts"
+        "nothing is owed before the open imports the loss"
     );
     app.relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
-    faults
-        .execute(
-            "UPDATE account_recovery_conversion SET step = 0 WHERE singleton = 1",
-            [],
-        )
-        .unwrap();
     drop(client);
-    assert!(storage.recovery_conversion_pending().unwrap());
     let before = charged(&storage);
 
-    // The open converts before it seats the runner: the loss is every
+    // The open imports loss before it seats the runner: the loss is every
     // route's debt from its bound, and no runner attempt has run since.
     let mut client = app.client("alice").await.unwrap();
     assert!(client.has_in_place_recovery_runner());
-    assert!(!storage.recovery_conversion_pending().unwrap());
-    assert!(
-        storage.recovery_conversion_report().unwrap().is_none(),
-        "the conversion's report was taken before the runner was seated"
-    );
     assert!(!queue_loss(&storage));
     assert_eq!(charged(&storage), before);
     assert!(
         owed_from(&client, &storage)
             .await
             .is_some_and(|since| since <= bound),
-        "the converted loss is owed from its bound"
+        "the imported loss is owed from its bound"
     );
 
     // The runner alone covers it, over the relay's real replies.
@@ -2448,17 +2427,10 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
-    faults
-        .execute(
-            "UPDATE account_recovery_conversion SET step = 0 WHERE singleton = 1",
-            [],
-        )
-        .unwrap();
     drop(client);
 
     let mut client = app.client("alice").await.unwrap();
     assert!(client.has_in_place_recovery_runner());
-    assert!(!storage.recovery_conversion_pending().unwrap());
     let gap = storage
         .pending_recovery_demands()
         .unwrap()

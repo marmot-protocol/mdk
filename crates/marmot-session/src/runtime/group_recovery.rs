@@ -343,6 +343,10 @@ where
     /// the device group that must carry its tag-key commit or KeyPackage
     /// announcement is held (e.g. by an active epoch gap). Checking this before
     /// reserving prevents held ticks from burning `MAX_RECIPIENT_ATTEMPTS`.
+    ///
+    /// Hydrates any matching held device group first, then delegates directly
+    /// to [`Self::recipient_challenge_hold_until`] so both paths evaluate the
+    /// exact same predicate.
     fn recipient_challenge_held(
         &mut self,
         held: &[GroupId],
@@ -351,28 +355,28 @@ where
         if held.is_empty() {
             return Ok(false);
         }
-        if self
-            .device_tag_group
-            .as_ref()
-            .is_some_and(|group| held.contains(group))
-            && !self.device_tag_key_settled()?
+        let mut to_hydrate = Vec::with_capacity(2);
+        if let Some(group) = self.device_tag_group.as_ref()
+            && held.contains(group)
         {
-            return Ok(true);
+            to_hydrate.push(group.clone());
         }
-        if self
-            .key_package_announcement_group
-            .as_ref()
-            .is_some_and(|group| held.contains(group))
+        if let Some(group) = self.key_package_announcement_group.as_ref()
+            && held.contains(group)
+            && !to_hydrate.contains(group)
         {
-            let announced_ready = match self.active_pending_key_package_ref(now)? {
-                Some(kp_ref) => self.key_package_announced(&kp_ref)?,
-                None => false,
-            };
-            if !announced_ready {
-                return Ok(true);
-            }
+            to_hydrate.push(group.clone());
         }
-        Ok(false)
+        for group in to_hydrate {
+            let _ = self.session.ensure_group_hydrated(&group);
+        }
+        let held_with_until = held
+            .iter()
+            .map(|group| (group.clone(), Timestamp(0)))
+            .collect::<Vec<_>>();
+        Ok(self
+            .recipient_challenge_hold_until(&held_with_until, now)?
+            .is_some())
     }
 
     /// Reserve one bounded recovery turn before the host resolves inbox routes.

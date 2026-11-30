@@ -54,7 +54,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::base::migrations::{MIGRATIONS, run};
+    use crate::base::migrations::run_through;
     use rusqlite::Connection;
 
     fn marker(conn: &Connection) -> (i64, i64, i64) {
@@ -71,16 +71,12 @@ mod tests {
     #[test]
     fn every_database_starts_with_the_conversion_pending() {
         let mut upgraded = Connection::open_in_memory().unwrap();
-        let before = MIGRATIONS
-            .iter()
-            .position(|migration| migration.version == 136)
-            .unwrap();
-        run(&mut upgraded, &MIGRATIONS[..before]).unwrap();
-        run(&mut upgraded, MIGRATIONS).unwrap();
+        run_through(&mut upgraded, 135).unwrap();
+        run_through(&mut upgraded, 136).unwrap();
         assert_eq!(marker(&upgraded), (0, 0, 0));
 
         let mut fresh = Connection::open_in_memory().unwrap();
-        run(&mut fresh, MIGRATIONS).unwrap();
+        run_through(&mut fresh, 136).unwrap();
         assert_eq!(marker(&fresh), (0, 0, 0));
         for table in [
             "account_recovery_conversion_counts",

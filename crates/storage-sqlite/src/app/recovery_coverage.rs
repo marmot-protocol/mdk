@@ -563,6 +563,12 @@ fn remove_coverage_tx(
 
 /// Append un-covered ranges on `route` (every route when `None`) under the
 /// account's next generation, then prune the log to its row bound.
+///
+/// The uncover log is intentionally route-scoped rather than relay-scoped: for
+/// a relay-filtered uncover ([`uncover_route_relays_tx`]), stored best-effort
+/// coverage is spared while any concurrent in-flight slice on that route whose
+/// mark predates the uncover conservatively subtracts the range, and
+/// `probe_on_uncover_tx` only affects broken required units.
 fn log_uncover_tx(
     conn: &Connection,
     route: Option<&TransportReconciliationRoute>,
@@ -723,7 +729,9 @@ pub(crate) fn uncover_route_tx(
 
 /// Like [`uncover_route_tx`], but removes stored coverage only for `relays`
 /// (when non-empty), sparing best-effort relays that do not certify epoch-gap
-/// visits.
+/// visits. The uncover log remains route-scoped (see [`log_uncover_tx`]), so
+/// already-stored best-effort coverage stays intact while concurrent in-flight
+/// slices on the route conservatively honor the uncover mark.
 pub(crate) fn uncover_route_relays_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
@@ -1378,12 +1386,11 @@ mod tests {
             .collect()
     }
 
-    /// A fresh account for alice whose upgrade conversion has finished.
+    /// A fresh account for alice ready for Gen-3 loss imports.
     fn converted() -> SqliteAccountStorage {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let app = storage.app_storage();
         app.ensure_account_projection("alice").unwrap();
-        crate::app::account_recovery::finish_conversion_for_test(&app, 1_000);
         storage
     }
 

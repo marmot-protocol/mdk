@@ -142,9 +142,6 @@ discover_constants \
 discover_constants \
     "crates/transport-nostr-adapter/src/lib.rs" \
     "(RELAY_REPLAY_PAGE_LIMIT|REPLAY_BUFFER_MAX_[A-Z0-9_]+|REPLAY_WAIT_LIMIT|REPLAY_OPEN_UNTIL)"
-discover_constants \
-    "crates/storage-sqlite/src/app/account_recovery/plan.rs" \
-    "RECOVERY_PARK_AFTER_[A-Z0-9_]+"
 discover_constants "crates/marmot-app/src/client/history_recovery/epoch_stall.rs" "EPOCH_STALL_[A-Z0-9_]+"
 discover_constants \
     "crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs" \
