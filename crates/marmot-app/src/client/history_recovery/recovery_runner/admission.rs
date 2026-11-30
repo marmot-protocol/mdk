@@ -93,7 +93,7 @@ const NO_FRONTIER: u64 = i64::MAX.unsigned_abs();
 /// One live REQ's count on one relay, as the fence reads it. PR 5 maps the
 /// coverage recorder's live count facts into these. Not `Debug`: it carries
 /// routes and the relay.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LiveCount {
     /// The routes its filter carries.
     pub(crate) routes: Vec<TransportReconciliationRoute>,

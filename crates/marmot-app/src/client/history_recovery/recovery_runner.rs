@@ -233,7 +233,7 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
         T: Send + 'static;
 
     /// Run `turn` on the worker with the live tails and live counts read at
-    /// its start ([`AppClient::recovery_runner_live_tails`](crate::client::AppClient)).
+    /// its start ([`AppClient::recovery_runner_live_state`](crate::client::AppClient)).
     /// Preparation errors are returned without calling `turn`, through the
     /// same local-failure handling as its storage reads. `None` means stopped.
     async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
