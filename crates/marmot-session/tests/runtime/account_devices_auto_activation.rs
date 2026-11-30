@@ -23,6 +23,9 @@ impl EntropySource for FixedRandom {
 struct ActivationFixture {
     _dir: tempfile::TempDir,
     bob: AccountDeviceSession,
+    /// Bob's convergence clock, so his settlement window passes without a
+    /// real-time wait.
+    bob_clock: Arc<cgka_engine::convergence_clock::ManualConvergenceClock>,
     group_id: GroupId,
     wall: Arc<TestWallClock>,
     monotonic: Arc<TestMonotonicClock>,
@@ -38,7 +41,15 @@ impl ActivationFixture {
         let dir = relaxed_storage_dir().unwrap();
         let key = SqlCipherKey::new("automatic account-devices activation").unwrap();
         let alice_database = dir.path().join("alice.sqlite");
-        let mut bob = account_devices_session(dir.path().join("bob.sqlite"), &key, b"bob", true);
+        let bob_clock = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+            0,
+            unix_now() * 1_000,
+        ));
+        let mut bob = AccountDeviceSession::open(
+            account_devices_config(dir.path().join("bob.sqlite"), &key, b"bob", true)
+                .convergence_clock_for_test(bob_clock.clone()),
+        )
+        .unwrap();
         let mut alice = account_devices_session(&alice_database, &key, b"alice", false);
         let bob_kp = bob.fresh_key_package().await.unwrap();
         let welcome = welcome_for_key_package(&mut alice, &bob.self_id(), bob_kp, "chat").await;
@@ -83,6 +94,7 @@ impl ActivationFixture {
         let fixture = Self {
             _dir: dir,
             bob,
+            bob_clock,
             group_id,
             wall,
             monotonic,
@@ -198,10 +210,9 @@ async fn an_admin_device_activates_account_devices_after_its_delay_once_every_le
             ingested.outcome
         );
     }
-    tokio::time::sleep(std::time::Duration::from_millis(
-        cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 200,
-    ))
-    .await;
+    fixture
+        .bob_clock
+        .advance_ms(cgka_engine::canonicalization::V1_SETTLEMENT_QUIESCENCE_MS + 1);
     fixture.bob.advance_convergence(&group_id).await.unwrap();
     assert_eq!(
         fixture.bob.epoch(&group_id).unwrap(),
