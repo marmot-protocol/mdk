@@ -412,6 +412,21 @@ impl Marmot {
         Ok(summary.into())
     }
 
+    /// Clear this account's selection for an accepted open poll.
+    pub async fn withdraw_poll_vote(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        poll_event_id: String,
+    ) -> Result<SendSummaryFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        Ok(self
+            .runtime
+            .withdraw_poll_vote(&account_ref, &group_id, poll_event_id)
+            .await?
+            .into())
+    }
+
     /// Initial history fetch for a group (or, when `group_id_hex` is None,
     /// the account-wide tail). Used to populate the conversation view before
     /// the subscription stream takes over.

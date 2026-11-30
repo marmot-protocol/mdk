@@ -5089,15 +5089,14 @@ impl AppClient {
 
     fn ensure_poll_response_valid_at(
         &self,
-        group_id: &GroupId,
+        group_id_hex: &str,
         poll_event_id: &str,
         option_ids: &[String],
         response_created_at: u64,
     ) -> Result<(), AppError> {
-        let group_id_hex = hex::encode(group_id.as_slice());
         let message = self
             .app
-            .timeline_message(&self.state.label, &group_id_hex, poll_event_id)?
+            .timeline_message(&self.state.label, group_id_hex, poll_event_id)?
             .ok_or_else(|| {
                 AppError::InvalidAppMessagePayload(
                     "poll response requires a valid locally accepted poll in this group".into(),
@@ -5195,7 +5194,7 @@ impl AppClient {
             // NIP-25 has no native un-react: kind-7 reactions are retracted with a
             // kind-5 delete. Resolve every matching active own reaction from the
             // projection and place all ids in one tombstone so remove-all is atomic.
-            let intent = match intent {
+            let mut intent = match intent {
                 AppMessageIntent::Report {
                     target_message_id,
                     reason,
@@ -5354,36 +5353,62 @@ impl AppClient {
                 }
                 _ => None,
             };
+            let group_id_hex = hex::encode(group_id.as_slice());
             let (event, payload) = if let Some((event, payload)) = prepared {
                 event.validate_sender(&sender).map_err(|_| {
                     AppError::InvalidAppMessagePayload("invalid local submission author".into())
                 })?;
                 (event, payload)
             } else {
+                let created_at = unix_now_seconds();
+                if let AppMessageIntent::PollResponse {
+                    poll_event_id,
+                    option_ids,
+                    revision,
+                } = &mut intent
+                {
+                    self.ensure_poll_response_valid_at(
+                        &group_id_hex,
+                        poll_event_id,
+                        option_ids,
+                        created_at,
+                    )?;
+                    let storage = self.app.account_storage(&self.state.label)?.app_storage();
+                    if option_ids.is_empty()
+                        && storage
+                            .poll_vote_time(&group_id_hex, poll_event_id, &sender)?
+                            .is_some_and(|voted_at| voted_at > created_at)
+                    {
+                        return Err(AppError::InvalidAppMessagePayload(
+                            "poll withdrawal timestamp precedes the current vote".into(),
+                        ));
+                    }
+                    *revision = match storage.poll_response_revision_at(
+                        &group_id_hex,
+                        poll_event_id,
+                        &sender,
+                        created_at,
+                    )? {
+                        Some(previous) => previous.checked_add(1).ok_or_else(|| {
+                            AppError::InvalidAppMessagePayload(
+                                "poll response revision exhausted".into(),
+                            )
+                        })?,
+                        None => i64::from(option_ids.is_empty()),
+                    };
+                }
                 let event = match draft.as_ref().and_then(|(_, reply)| reply.as_deref()) {
                     Some(reply) => build_inner_event_with_media_reply(
                         &intent,
                         &sender,
-                        unix_now_seconds(),
+                        created_at,
                         Some(reply),
                     )?,
-                    None => build_inner_event(&intent, &sender, unix_now_seconds())?,
+                    None => build_inner_event(&intent, &sender, created_at)?,
                 };
                 let payload = encode_inner_event(&event)?;
                 (event, payload)
             };
-            if let AppMessageIntent::PollResponse {
-                poll_event_id,
-                option_ids,
-            } = &intent
-            {
-                self.ensure_poll_response_valid_at(
-                    group_id,
-                    poll_event_id,
-                    option_ids,
-                    event.created_at,
-                )?;
-            }
             let _draft_guard = if let Some((revision, _)) = draft {
                 let storage = self.app.draft_storage(&self.state.label)?;
                 self.engine_storage.set_message_draft_commit_observer(
@@ -5404,7 +5429,6 @@ impl AppClient {
                 None
             };
 
-            let group_id_hex = hex::encode(group_id.as_slice());
             let app_event_id = event.id.clone();
             audit_context
                 .get_or_insert_with(Default::default)
@@ -8779,13 +8803,15 @@ mod poll_send_validation_tests {
         };
         let selection = ["0".into()];
 
-        validate_stamped_poll_response(&poll_event, 110, &selection).unwrap();
-        let error = validate_stamped_poll_response(&poll_event, 111, &selection).unwrap_err();
-        assert!(matches!(
-            error,
-            AppError::InvalidAppMessagePayload(message)
-                if message == "poll is closed at the response event timestamp"
-        ));
+        for selections in [&selection[..], &[]] {
+            validate_stamped_poll_response(&poll_event, 110, selections).unwrap();
+            let error = validate_stamped_poll_response(&poll_event, 111, selections).unwrap_err();
+            assert!(matches!(
+                error,
+                AppError::InvalidAppMessagePayload(message)
+                    if message == "poll is closed at the response event timestamp"
+            ));
+        }
     }
 }
 

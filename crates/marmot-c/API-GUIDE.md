@@ -2692,11 +2692,17 @@ blocks and `out` is released with `marmot_send_summary_free`; recompile for the 
 
 **Current.** C mirror of the typed replacement-vote API.
 
-Pass the complete option-id selection from the poll projection; an empty selection is not an unvote. The poll must be
+Pass the complete option-id selection from the poll projection. To clear it, use `marmot_withdraw_poll_vote`. The poll must be
 valid, local to the named group, and open. MDK revalidates it against the response event's actual timestamp at send
 time, and it remains votable after conversation reclassification. The call blocks and `out` is released with
 `marmot_send_summary_free`. See
 [the shared poll contract](../marmot-uniffi/POLLS.md).
+
+### `marmot_withdraw_poll_vote`
+
+Clear this account's selection in an open poll. Pass the poll event id from the named group's timeline. The call blocks
+while MDK sends the response. Inputs are borrowed, and the caller releases a returned summary with
+`marmot_send_summary_free`. See [the shared poll contract](../marmot-uniffi/POLLS.md).
 
 ### `marmot_message_reactions`
 

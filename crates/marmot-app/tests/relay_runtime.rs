@@ -4049,26 +4049,79 @@ async fn tagged_poll_sticker_peer() {
             .collect::<Vec<_>>(),
         ["Tea", "Coffee"]
     );
-    runtime
-        .cast_poll_vote(b, &group, poll_id.clone(), vec!["0".into(), "1".into()])
+    let mut alice_timeline = runtime
+        .subscribe_timeline_messages(
+            a,
+            TimelineMessageQuery {
+                group_id_hex: Some(group_hex.clone()),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    let voted = runtime
-        .timeline_message(b, &group_hex, poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
+    runtime
+        .cast_poll_vote(a, &group, poll_id.clone(), vec!["0".into()])
+        .await
         .unwrap();
-    assert_eq!(voted.participants, 1);
-    assert_eq!(voted.local_selection, ["0", "1"]);
-    assert_eq!(
-        voted
-            .options
-            .iter()
-            .map(|option| option.votes)
-            .collect::<Vec<_>>(),
-        [1, 1]
-    );
+    wait_for_timeline_update(&mut bob_timeline, |update| {
+        matches!(update, marmot_app::RuntimeTimelineMessageUpdate::Projection(projection)
+            if projection.update.timeline_messages.iter().any(|row|
+                row.message_id_hex == *poll_id && row.poll.as_ref().is_some_and(|poll|
+                    poll.participants == 1 && poll.options[0].votes == 1)))
+    })
+    .await;
+    for (selection, participants, counts) in [
+        (&["0", "1"][..], 2, [2, 1]),
+        (&["1"][..], 2, [1, 1]),
+        (&[][..], 1, [1, 0]),
+        (&["1"][..], 2, [1, 1]),
+    ] {
+        if selection.is_empty() {
+            runtime
+                .withdraw_poll_vote(b, &group, poll_id.clone())
+                .await
+                .unwrap();
+        } else {
+            runtime
+                .cast_poll_vote(
+                    b,
+                    &group,
+                    poll_id.clone(),
+                    selection.iter().map(|id| (*id).to_owned()).collect(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let matches_tally = |poll: &cgka_traits::PollProjection| {
+            poll.participants == participants
+                && [poll.options[0].votes, poll.options[1].votes] == counts
+        };
+        wait_for_timeline_update(&mut alice_timeline, |update| {
+            matches!(update, marmot_app::RuntimeTimelineMessageUpdate::Projection(projection)
+                if projection.update.timeline_messages.iter().any(|row|
+                    row.message_id_hex == *poll_id && row.poll.as_ref().is_some_and(matches_tally)))
+        })
+        .await;
+        for (account, local_selection) in [(a, &["0"][..]), (b, selection)] {
+            let voted = runtime
+                .timeline_message(account, &group_hex, poll_id)
+                .unwrap()
+                .unwrap()
+                .poll
+                .unwrap();
+            assert!(matches_tally(&voted));
+            assert_eq!(voted.local_selection, local_selection);
+            if selection.is_empty() {
+                let votes = runtime
+                    .poll_votes(account, &group_hex, poll_id, None, 100)
+                    .unwrap()
+                    .votes;
+                assert_eq!(votes.len(), 1);
+                assert_eq!(&votes[0].voter, a);
+            }
+        }
+    }
 
     // Fetch a signed pack through the public path so sticker authorization is real.
     use sonar_stickers::{PackAddress, Sticker, StickerPack, build_pack_tags};

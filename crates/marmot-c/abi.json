@@ -714,7 +714,8 @@
     "marmot_user_search_update_free": "void marmot_user_search_update_free(struct MarmotUserSearchUpdate *ptr);",
     "marmot_verify_public_nostr_event_json": "MarmotStatus marmot_verify_public_nostr_event_json(const char *event_json, uint8_t *out);",
     "marmot_watch_backup_restore": "MarmotStatus marmot_watch_backup_restore(const struct MarmotClient *client, const char *account_ref, struct MarmotBackupRestoreSubscription **out_sub);",
-    "marmot_wipe_outcome_free": "void marmot_wipe_outcome_free(struct MarmotWipeOutcome *ptr);"
+    "marmot_wipe_outcome_free": "void marmot_wipe_outcome_free(struct MarmotWipeOutcome *ptr);",
+    "marmot_withdraw_poll_vote": "MarmotStatus marmot_withdraw_poll_vote(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *poll_event_id, struct MarmotSendSummary **out);"
   },
   "types": {
     "MarmotAccountAttachmentEntry": "typedef struct MarmotAccountAttachmentEntry {{ bool metadata_limited; char *group_id_hex; struct MarmotAttachmentEntry entry; } MarmotAccountAttachmentEntry;",

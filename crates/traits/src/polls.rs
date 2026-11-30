@@ -13,6 +13,7 @@ pub const POLL_OPTION_TAG: &str = "option";
 pub const POLL_TYPE_TAG: &str = "polltype";
 pub const POLL_ENDS_AT_TAG: &str = "endsAt";
 pub const POLL_RESPONSE_TAG: &str = "response";
+pub const POLL_REVISION_TAG: &str = "marmot-poll-revision";
 pub const POLL_MIN_OPTIONS: usize = 2;
 pub const POLL_MAX_OPTIONS: usize = 10;
 pub const POLL_MAX_QUESTION_BYTES: usize = 1_024;
@@ -142,10 +143,28 @@ pub fn poll_response_tags(
     poll_event_id: &str,
     option_ids: &[String],
 ) -> Result<Vec<Vec<String>>, PollError> {
+    stamped_poll_response_tags(poll_event_id, option_ids, 0)
+}
+
+/// A positive revision orders responses within one second. An empty
+/// selection is a withdrawal only when it carries that explicit tag.
+pub fn stamped_poll_response_tags(
+    poll_event_id: &str,
+    option_ids: &[String],
+    revision: i64,
+) -> Result<Vec<Vec<String>>, PollError> {
     validate_event_id(poll_event_id)?;
-    validate_selection_shape(option_ids, POLL_MAX_OPTIONS)?;
-    let mut tags = Vec::with_capacity(option_ids.len() + 1);
+    if revision < 0 {
+        return Err(PollError::InvalidTags);
+    }
+    if revision == 0 || !option_ids.is_empty() {
+        validate_selection_shape(option_ids, POLL_MAX_OPTIONS)?;
+    }
+    let mut tags = Vec::with_capacity(option_ids.len() + 1 + usize::from(revision > 0));
     tags.push(vec![EVENT_REF_TAG.to_owned(), poll_event_id.to_owned()]);
+    if revision > 0 {
+        tags.push(vec![POLL_REVISION_TAG.to_owned(), revision.to_string()]);
+    }
     tags.extend(
         option_ids
             .iter()
@@ -214,7 +233,8 @@ pub fn parse_poll_response(event: &MarmotAppEvent) -> Result<(String, Vec<String
     }
     let mut target = None;
     let mut selections = Vec::new();
-    for tag in &event.tags {
+    let mut stamped = false;
+    for (index, tag) in event.tags.iter().enumerate() {
         match tag.first().map(String::as_str) {
             Some(EVENT_REF_TAG) => {
                 if tag.len() != 2 || target.is_some() {
@@ -229,11 +249,23 @@ pub fn parse_poll_response(event: &MarmotAppEvent) -> Result<(String, Vec<String
                 }
                 selections.push(tag[1].clone());
             }
+            Some(POLL_REVISION_TAG) => {
+                if index != 1
+                    || tag.len() != 2
+                    || !matches!(tag[1].as_bytes().first(), Some(b'1'..=b'9'))
+                    || tag[1].parse::<i64>().is_err()
+                {
+                    return Err(PollError::InvalidTags);
+                }
+                stamped = true;
+            }
             _ => {}
         }
     }
     let target = target.ok_or(PollError::InvalidTarget)?;
-    validate_selection_shape(&selections, POLL_MAX_OPTIONS)?;
+    if !stamped || !selections.is_empty() {
+        validate_selection_shape(&selections, POLL_MAX_OPTIONS)?;
+    }
     Ok((target, selections))
 }
 
@@ -249,6 +281,9 @@ pub fn validate_poll_response(
             .is_some_and(|deadline| response_created_at > deadline)
     {
         return Err(PollError::InvalidDeadline);
+    }
+    if selections.is_empty() {
+        return Ok(());
     }
     let option_ids = poll
         .options
@@ -458,6 +493,21 @@ mod tests {
             parse_poll_response(&response),
             Ok((poll_id, vec!["0".into()]))
         );
+    }
+
+    #[test]
+    fn empty_response_requires_a_revision() {
+        let target = vec!["e".into(), "22".repeat(32)];
+        for (tags, error) in [
+            (vec![target.clone()], PollError::InvalidSelection),
+            (
+                vec![target, vec!["marmot-poll-revision".into(), "01".into()]],
+                PollError::InvalidTags,
+            ),
+        ] {
+            let response = event(MARMOT_APP_EVENT_KIND_POLL_RESPONSE, 150, tags, "");
+            assert_eq!(parse_poll_response(&response), Err(error));
+        }
     }
 
     #[test]

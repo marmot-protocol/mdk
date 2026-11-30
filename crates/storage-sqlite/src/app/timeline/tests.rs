@@ -307,6 +307,76 @@ fn polls_fold_latest_response_and_delete_falls_back_deterministically() {
 }
 
 #[test]
+fn poll_withdrawal_survives_replay() {
+    let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+    store
+        .ensure_account_projection_with_identity("local", "alice")
+        .unwrap();
+    let group = "11".repeat(32);
+    let poll_id = "22".repeat(32);
+    store
+        .record_app_event(&poll(&poll_id, "creator", 100))
+        .unwrap();
+    let alice = poll_response(&"ff".repeat(32), "alice", &poll_id, 150, "1", "sent");
+    let bob = poll_response(&"ee".repeat(32), "bob", &poll_id, 150, "0", "received");
+    store.record_app_event(&bob).unwrap();
+
+    let mut withdrawal = alice.clone();
+    withdrawal.message_id_hex = "44".repeat(32);
+    withdrawal.source_message_id_hex = Some("withdrawal".into());
+    withdrawal.tags = vec![
+        vec!["e".into(), poll_id.clone()],
+        vec!["marmot-poll-revision".into(), "1".into()],
+    ];
+    store.record_app_event(&withdrawal).unwrap();
+    store.record_app_event(&alice).unwrap();
+    store.record_app_event(&withdrawal).unwrap();
+
+    store.rebuild_message_timeline_for_group(&group).unwrap();
+    let projected = store
+        .timeline_message(&group, &poll_id)
+        .unwrap()
+        .unwrap()
+        .poll
+        .unwrap();
+    assert!(projected.local_selection.is_empty());
+    assert_eq!(projected.participants, 1);
+    assert_eq!(
+        [projected.options[0].votes, projected.options[1].votes],
+        [1, 0]
+    );
+    let votes = store.poll_votes(&group, &poll_id, None, 100).unwrap().votes;
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes[0].voter, "bob");
+
+    let mut revote = alice;
+    revote.message_id_hex = "33".repeat(32);
+    revote.source_message_id_hex = Some("revote".into());
+    revote
+        .tags
+        .insert(1, vec!["marmot-poll-revision".into(), "2".into()]);
+    store.record_app_event(&revote).unwrap();
+
+    // A newer timestamp after the deadline must not clear the revote.
+    withdrawal.message_id_hex = "55".repeat(32);
+    withdrawal.source_message_id_hex = Some("late-withdrawal".into());
+    withdrawal.recorded_at = 201;
+    store.record_app_event(&withdrawal).unwrap();
+    let projected = store
+        .timeline_message(&group, &poll_id)
+        .unwrap()
+        .unwrap()
+        .poll
+        .unwrap();
+    assert_eq!(projected.local_selection, ["1"]);
+    assert_eq!(projected.participants, 2);
+    assert_eq!(
+        [projected.options[0].votes, projected.options[1].votes],
+        [1, 1]
+    );
+}
+
+#[test]
 fn poll_reply_survives_rebuild() {
     let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
     let group = "11".repeat(32);

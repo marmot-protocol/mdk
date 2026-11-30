@@ -762,51 +762,36 @@ async fn cast_poll_vote_rejects_unknown_closed_and_invalid_selections_before_sen
         now.saturating_sub(1),
     );
     let error = runtime
-        .cast_poll_vote(&account.label, &group, closed_poll_id, vec!["0".into()])
+        .cast_poll_vote(
+            &account.label,
+            &group,
+            closed_poll_id.clone(),
+            vec!["0".into()],
+        )
         .await
         .unwrap_err();
     assert!(
         matches!(&error, AppError::InvalidAppMessagePayload(message) if message == "poll is closed"),
         "unexpected error: {error:?}"
     );
+    let error = runtime
+        .withdraw_poll_vote(&account.label, &group, closed_poll_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::InvalidAppMessagePayload(message) if message == "poll is closed")
+    );
 
     let open_poll_id = "44".repeat(32);
     record_poll(open_poll_id.clone(), now, now.saturating_add(60));
-    let error = runtime
-        .cast_poll_vote(&account.label, &group, open_poll_id, vec!["missing".into()])
-        .await
-        .unwrap_err();
-    assert!(matches!(error, AppError::InvalidAppMessagePayload(_)));
-
-    let sibling_poll_id = "66".repeat(32);
-    record_poll(sibling_poll_id.clone(), now, now.saturating_add(60));
-    app.record_account_app_event(
-        &account.label,
-        &AppMessageProjection {
-            authority: None,
-            message_id_hex: "77".repeat(32),
-            source_message_id_hex: None,
-            direction: "received".into(),
-            group_id_hex: group_id_hex.clone(),
-            sender: account.account_id_hex.clone(),
-            plaintext: String::new(),
-            kind: cgka_traits::MARMOT_APP_EVENT_KIND_POLL_RESPONSE,
-            tags: cgka_traits::poll_response_tags(&sibling_poll_id, &["1".into()]).unwrap(),
-            source_epoch: Some(1),
-            retention: None,
-            recorded_at: Some(now.saturating_add(1)),
-            origin_commit_id: None,
-            moderation_grant: false,
-        },
-    )
-    .unwrap();
-    let projected = runtime
-        .timeline_message(&account.label, &group_id_hex, &sibling_poll_id)
-        .unwrap()
-        .unwrap()
-        .poll
-        .unwrap();
-    assert_eq!(projected.local_selection, ["1"]);
+    for options in [vec!["missing".into()], Vec::new()] {
+        let error = runtime
+            .cast_poll_vote(&account.label, &group, open_poll_id.clone(), options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::InvalidAppMessagePayload(message)
+            if message == "poll response contains an invalid selection"));
+    }
 
     runtime.shutdown_and_close().await.unwrap();
 }
@@ -913,12 +898,29 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
             .cast_poll_vote(
                 "alice",
                 &named_pair,
-                created_direct_poll_id,
+                created_direct_poll_id.clone(),
                 vec!["1".into()]
             )
             .await
             .is_err()
     );
+    runtime
+        .withdraw_poll_vote("alice", &direct, created_direct_poll_id.clone())
+        .await
+        .unwrap();
+    let cleared = runtime
+        .timeline_message(
+            "alice",
+            &hex::encode(direct.as_slice()),
+            &created_direct_poll_id,
+        )
+        .unwrap()
+        .unwrap()
+        .poll
+        .unwrap();
+    assert!(cleared.local_selection.is_empty());
+    assert_eq!(cleared.participants, 0);
+    assert_eq!(cleared.options[1].votes, 0);
     let named_pair_poll = runtime
         .create_poll(
             "alice",
@@ -1001,8 +1003,43 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
             .into_iter()
             .map(|vote| (vote.voter, vote.option_ids))
             .collect::<Vec<_>>(),
-        [(alice.account_id_hex, vec!["1".to_owned()])]
+        [(alice.account_id_hex.clone(), vec!["1".to_owned()])]
     );
+
+    let group_id_hex = hex::encode(group.as_slice());
+    app.record_account_app_event(
+        "alice",
+        &AppMessageProjection {
+            authority: None,
+            message_id_hex: "77".repeat(32),
+            source_message_id_hex: None,
+            direction: "received".into(),
+            group_id_hex: group_id_hex.clone(),
+            sender: alice.account_id_hex,
+            plaintext: String::new(),
+            kind: cgka_traits::MARMOT_APP_EVENT_KIND_POLL_RESPONSE,
+            tags: cgka_traits::poll_response_tags(&poll_id, &["0".into()]).unwrap(),
+            source_epoch: Some(1),
+            retention: None,
+            recorded_at: Some(crate::unix_now_seconds() + 600),
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+    )
+    .unwrap();
+    let error = runtime
+        .withdraw_poll_vote("alice", &group, poll_id.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::InvalidAppMessagePayload(message)
+        if message == "poll withdrawal timestamp precedes the current vote"));
+    let poll = runtime
+        .timeline_message("alice", &group_id_hex, &poll_id)
+        .unwrap()
+        .unwrap()
+        .poll
+        .unwrap();
+    assert_eq!(poll.local_selection, ["0"]);
 
     runtime.shutdown_and_close().await.unwrap();
 }

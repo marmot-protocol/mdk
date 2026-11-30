@@ -18,21 +18,31 @@ messages. Context must not contain `imeta`, `option`, `polltype`, `endsAt`, or `
 keeps its existing signature and supplies no context.
 
 Use `castPollVote` with the poll event id and the complete selected option-id list. It is a replacement, not a delta:
-send one id for single choice and one through ten unique ids for multiple choice. The poll must already be a valid local
-timeline row in the same group and still be open. An empty selection is not an unvote operation.
-MDK checks openness when the command is accepted and again against the response event's actual `created_at` timestamp
-at the shared send boundary. If the deadline passes while the command is queued, the call fails and no response is
-locally projected or confirmed.
+send one id for single choice and one through ten unique ids for multiple choice. To clear the last selection in either
+poll type, call `withdrawPollVote` with the poll event id. The account can vote again while the poll is open.
+
+Both commands require a valid local poll row in the same group. MDK checks openness at admission and again against the
+response event's `created_at` timestamp. If the deadline passes while the command is queued, MDK rejects the response
+without projecting or publishing it. MDK also rejects a withdrawal if this device knows of a current vote whose
+timestamp is ahead of the withdrawal's timestamp.
 
 `TimelineMessageRecordFfi.poll` is present on valid kind-1068 rows. It contains the ordered options and counts, total
 participating authenticated identities, the account's effective sent selection, creator, deadline, and current open
 state. Kind-1018 responses do not form timeline rows. For each authenticated author MDK selects the response with the
-greatest `(created_at, canonical event id)`; author deletion, an accepted moderator deletion, or retention expiry falls
-back to the newest retained valid response. Projection work considers at most the newest 64 retained responses per
-author.
+greatest `(created_at, revision, canonical event id)`. A withdrawal is a response with no selections. If it wins, the
+author is absent from the tally and vote list even if an earlier response arrives later. Author deletion, an accepted
+moderator deletion, or retention expiry of the winning response falls back to the newest retained valid response.
+Projection work considers at most the newest 64 retained responses per author.
 That bound is applied before full response validation: if one author publishes 64 newer malformed or out-of-window
 replacements, an older valid response is no longer counted. This is an intentional per-author work bound and cannot
 change another participant's vote. Deletion and retention can therefore also change a projected tally after `endsAt`.
+
+MDK gives withdrawals and same-second replacements a second tag, `["marmot-poll-revision", "<revision>"]`, with a
+positive signed-64-bit decimal integer without leading zeros. Responses without this tag have revision zero and must
+include a selection. Devices allocate revisions from the responses they have seen. If two devices for the same account
+use the same timestamp and revision, the event id breaks the tie. This does not guarantee that the last tap wins.
+Older MDK clients ignore withdrawals and break same-second ties by event id alone, so mixed versions can display
+different results.
 
 If `kind == 1068` while `poll == nil`, the event used unsupported or invalid poll semantics. Render a localized
 unsupported-poll state rather than presenting the raw question as a usable poll. Chat-list previews carry `kind` but
@@ -62,6 +72,5 @@ Polls are coordination tools, not anonymous or election-grade voting. Every grou
 identity with each response, and distributed clients/relays do not provide a global sequencer at the closing boundary.
 Hosts must not describe the feature as anonymous or use the result for high-stakes elections.
 
-The C surface mirrors this contract as `marmot_create_poll`, `marmot_create_tagged_poll`, `marmot_cast_poll_vote`, `marmot_poll_votes`, and the
-nullable `MarmotTimelineMessageRecord.poll`. Recompile C clients against the matching generated header because the
-timeline record layout changes.
+The C surface mirrors this contract with `marmot_create_poll`, `marmot_create_tagged_poll`, `marmot_cast_poll_vote`,
+`marmot_withdraw_poll_vote`, `marmot_poll_votes`, and the nullable `MarmotTimelineMessageRecord.poll`.

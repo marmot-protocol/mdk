@@ -14,11 +14,11 @@ use cgka_traits::app_event::{
 };
 use cgka_traits::polls::{
     POLL_ENDS_AT_TAG, POLL_MAX_TAGS, POLL_OPTION_TAG, POLL_RESPONSE_TAG, POLL_TYPE_TAG,
+    stamped_poll_response_tags,
 };
 use cgka_traits::reporting::ReportReason;
 use cgka_traits::{
-    MARMOT_APP_EVENT_KIND_POLL, MARMOT_APP_EVENT_KIND_POLL_RESPONSE, PollType, poll_response_tags,
-    poll_tags,
+    MARMOT_APP_EVENT_KIND_POLL, MARMOT_APP_EVENT_KIND_POLL_RESPONSE, PollType, poll_tags,
 };
 use nostr::nips::nip21::Nip21;
 use serde_json::{Map, Value, json};
@@ -260,6 +260,7 @@ pub(crate) enum AppMessageIntent {
     PollResponse {
         poll_event_id: String,
         option_ids: Vec<String>,
+        revision: i64,
     },
     Media {
         attachments: Vec<MediaAttachmentReference>,
@@ -534,8 +535,9 @@ pub(crate) fn build_inner_event_with_media_reply(
         AppMessageIntent::PollResponse {
             poll_event_id,
             option_ids,
+            revision,
         } => {
-            let tags = poll_response_tags(poll_event_id, option_ids)
+            let tags = stamped_poll_response_tags(poll_event_id, option_ids, *revision)
                 .map_err(|error| AppError::InvalidAppMessagePayload(error.to_string()))?;
             Ok(event(
                 MARMOT_APP_EVENT_KIND_POLL_RESPONSE,
