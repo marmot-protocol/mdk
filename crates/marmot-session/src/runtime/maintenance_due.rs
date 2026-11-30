@@ -27,7 +27,7 @@ impl MaintenanceDue {
         self.retry_while_owed = true;
     }
 
-    fn at(&mut self, at: Timestamp) {
+    pub(super) fn at(&mut self, at: Timestamp) {
         self.at = Some(self.at.map_or(at, |earliest| earliest.min(at)));
     }
 
@@ -145,6 +145,9 @@ where
                     None => due.owed(),
                 }
             }
+        }
+        if !self.maintenance_paused {
+            self.account_devices_activations_due(held, &mut due);
         }
         for obligation in obligations.iter().filter(open) {
             self.obligation_due(obligation, held, &mut due)?;

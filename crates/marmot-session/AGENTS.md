@@ -85,6 +85,17 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     published while that commit is due, and a staged one that no longer advertises what this device would build is
     replaced. The engine tags only from the entry at this device's slot. A refresh held back this way
     counts toward `key_package_refresh_overdue` like one held back by its announcement.
+  - `runtime/account_devices_activation.rs` — automatic account-devices activation (marmot#528), on only while the
+    host turns it on (`set_account_devices_auto_activation`; `marmot-app` follows device groups). The component
+    recheck reads each live group's eligibility from the engine (`account_devices_activation_refusal`: `None` means
+    this account is an active admin and the group can take it); that read does not see a removed, disbanded or
+    unrecoverable copy, so the step drops those first. An eligible group that can take a commit from this device now
+    (`device_group_takes_commit`, so never while its own activation is pending) gets an in-memory wall-clock due time
+    up to `MaintenanceTiming::account_devices_activation_delay_max` away, reported by `maintenance_due` (a held
+    group's at its hold's end). A group with a due time is read every pass and loses it once refused. The pass's last
+    step sends one due activation per pass as an automatic `SendIntent::EnableAccountDevices` behind the same gate
+    and no pending departure. A sent, failed, given-up or lost activation keeps no due time, so the group draws a new
+    delay when a recheck finds it eligible and free again; a restart draws one too.
   - `runtime/removed_slot_expiry.rs` — maintenance drops `removed` slot records 30 days after their `rejected_at`, by
     this device's clock (device-roster-v1.md), in one roster update after the KeyPackage steps. `not_me` records stay.
   - `runtime/sign_in_rejection.rs` — the host's rejected sign-ins (mdk#2628 3.2) as `not_me` rejected slots, in one

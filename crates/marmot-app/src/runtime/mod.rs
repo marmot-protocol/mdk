@@ -2631,8 +2631,9 @@ impl MarmotAppRuntime {
             .await
     }
 
-    /// Turn on account-devices in `group_id` in one admin Commit. Only call
-    /// this when the user asks.
+    /// Turn on account-devices in `group_id` in one admin Commit now. While
+    /// device groups are on, an admin's device also turns it on by itself
+    /// once the group is eligible, after a random delay of up to 15 minutes.
     pub async fn enable_account_devices(
         &self,
         account_ref: &str,

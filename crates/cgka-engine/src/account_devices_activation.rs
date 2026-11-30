@@ -28,9 +28,10 @@
 //! commit proposals by reference: in normal operation retained inbound
 //! proposals live in message storage, not OpenMLS's proposal store. Like
 //! `EnableDisbanding`, the intent keeps no `OwnCommitIntent`, so when branch
-//! selection supersedes it nothing re-issues it. The user asks again, and the
-//! checks then run on the winning branch: an activation that lost to an Add
-//! of an unsupported device is refused there instead of committed.
+//! selection supersedes it nothing re-issues it. The user asks again, or the
+//! session's automatic activation finds the winning branch eligible after a
+//! new delay, and the checks then run on that branch: an activation that lost
+//! to an Add of an unsupported device is refused there instead of committed.
 
 use std::collections::BTreeMap;
 

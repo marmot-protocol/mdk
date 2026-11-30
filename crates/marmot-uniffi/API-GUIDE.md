@@ -1123,7 +1123,7 @@ What turning on account-devices in the group waits on, so its own devices can la
 
 **Current.**
 
-Turn on account-devices (`marmot.group.account-devices.v1`) in one admin Commit. Call it only when the user asks: MDK never turns it on by itself, and a group can never turn it off. Refused before anything is published with `AccountDevicesActivationRefused`, carrying the same group reason, unless `account_devices_activation` would answer `Eligible`.
+Turn on account-devices (`marmot.group.account-devices.v1`) in one admin Commit now. While device groups are on, an admin's device also turns it on by itself once the group is eligible, after a random delay of up to 15 minutes, so hosts need not offer the action; a group can never turn it off. Refused before anything is published with `AccountDevicesActivationRefused`, carrying the same group reason, unless `account_devices_activation` would answer `Eligible`.
 
 ### `Marmot::disband_group`
 

@@ -3897,7 +3897,9 @@ impl AppClient {
     }
 
     /// Require `marmot.group.account-devices.v1` in one admin Commit, because
-    /// the user asked: nothing else turns it on. Refused before anything is
+    /// the user asked rather than waiting for maintenance to turn it on after
+    /// its random delay (`marmot_session`'s automatic activation, on while
+    /// device groups are). Refused before anything is
     /// published unless [`Self::account_devices_activation`] would say
     /// `Eligible`.
     pub async fn enable_account_devices(

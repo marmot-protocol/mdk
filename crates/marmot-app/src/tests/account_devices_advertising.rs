@@ -1,8 +1,8 @@
 //! MDK advertises `marmot.group.account-devices.v1` (mdk#2628, item 2.2):
 //! fresh KeyPackages and new leaves list it, a group founded only by devices
 //! that advertise it requires it (item 2.3), and devices that do not are
-//! still invited into groups that do not require it. An admin turns it on in
-//! an existing group only when the user asks (item 2.4).
+//! still invited into groups that do not require it. An admin's device turns
+//! it on in an existing group, on request or by itself (item 2.4).
 
 use super::canonical_membership::{app_at, deliver_new, published_key_package};
 use super::*;

@@ -1,8 +1,8 @@
 // Advertising `marmot.group.account-devices.v1` (mdk#2628, item 2.2). A build
 // that starts advertising it replaces this device's published KeyPackage and
 // refreshes its own leaf in each existing group through the randomized
-// stale-leaf refresh. Neither makes an existing group require it; only an
-// admin turns it on, when the user asks (item 2.4).
+// stale-leaf refresh. Neither makes an existing group require it; an admin's
+// device turns it on (item 2.4, `account_devices_auto_activation.rs`).
 
 /// A current-profile device of `account`; its build advertises
 /// account-devices when `upgraded`, on top of what it supported before.
@@ -12,26 +12,33 @@ fn account_devices_session(
     account: &[u8],
     upgraded: bool,
 ) -> AccountDeviceSession {
+    AccountDeviceSession::open(account_devices_config(path, key, account, upgraded)).unwrap()
+}
+
+/// The configuration [`account_devices_session`] opens.
+fn account_devices_config(
+    path: impl Into<std::path::PathBuf>,
+    key: &SqlCipherKey,
+    account: &[u8],
+    upgraded: bool,
+) -> SessionConfig {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
     let mut components = default_group_components();
     if upgraded {
         components.insert(ACCOUNT_DEVICES_COMPONENT_ID);
     }
-    AccountDeviceSession::open(
-        SessionConfig::new(
-            path,
-            SqlCipherKey::new(key.as_secret_str()).unwrap(),
-            pad32(account),
-            Box::new(MockPeeler),
-            Arc::new(MockSealer),
-        )
-        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
-            keys: deterministic_nostr_keys(account),
-        }))
-        .protocol_profile(ProtocolProfile::Current)
-        .supported_app_components(components),
+    SessionConfig::new(
+        path,
+        SqlCipherKey::new(key.as_secret_str()).unwrap(),
+        pad32(account),
+        Box::new(MockPeeler),
+        Arc::new(MockSealer),
     )
-    .unwrap()
+    .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+        keys: deterministic_nostr_keys(account),
+    }))
+    .protocol_profile(ProtocolProfile::Current)
+    .supported_app_components(components)
 }
 
 /// Accounts whose leaf in `group_id` does not advertise `component_id`, as

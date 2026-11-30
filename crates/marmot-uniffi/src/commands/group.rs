@@ -812,8 +812,10 @@ impl Marmot {
             .into())
     }
 
-    /// Turn on account-devices in one admin Commit. Call it only when the user
-    /// asks; it can never be turned off. Refused with
+    /// Turn on account-devices in one admin Commit now. While device groups
+    /// are on, an admin's device also turns it on by itself once the group is
+    /// eligible, after a random delay of up to 15 minutes; it can never be
+    /// turned off. Refused with
     /// `AccountDevicesActivationRefused` unless `account_devices_activation`
     /// would answer `Eligible`.
     pub async fn enable_account_devices(

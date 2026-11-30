@@ -442,8 +442,9 @@ impl MarmotAppConfig {
         self
     }
 
-    /// Turn multi-device (device roster, device linking, device groups) on or
-    /// off for this device. On by default.
+    /// Turn multi-device (device roster, device linking, device groups, and
+    /// automatic account-devices activation in the groups this account
+    /// administers) on or off for this device. On by default.
     pub fn with_device_groups(mut self, enabled: bool) -> Self {
         self.device_groups = enabled;
         self

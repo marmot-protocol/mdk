@@ -75,6 +75,7 @@ use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
 };
 
+mod account_devices_activation;
 mod device_roster;
 pub use device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked, DeviceSelfReport};
 mod device_tag_key;
@@ -135,6 +136,9 @@ const MAX_SELF_UPDATES_PER_PASS: usize = 2;
 const PERIODIC_MIN_SECS: u64 = 24 * 24 * 60 * 60;
 const PERIODIC_MAX_SECS: u64 = 36 * 24 * 60 * 60;
 const COMPONENT_MIGRATION_RECHECK: Duration = Duration::from_secs(10 * 60);
+/// The upper bound of the random delay before an automatic account-devices
+/// activation (`runtime/account_devices_activation.rs`).
+const ACCOUNT_DEVICES_ACTIVATION_DELAY_MAX_SECS: u64 = 15 * 60;
 const TRANSPORT_FANOUT_RETENTION_SECS: u64 = 24 * 60 * 60;
 /// How long a due self-update waits for the group's previous commit to reach
 /// every group relay (mdk#2255). The owed relays keep being retried, backing
@@ -192,6 +196,9 @@ pub struct MaintenanceTiming {
     /// Grace after end-of-stored-events, or its timeout, before the quiet
     /// window starts.
     pub post_eose_grace: Duration,
+    /// Upper bound of the random delay between finding a group eligible for
+    /// automatic account-devices activation and committing it.
+    pub account_devices_activation_delay_max: Duration,
 }
 
 impl MaintenanceTiming {
@@ -204,6 +211,7 @@ impl MaintenanceTiming {
             contention_jitter_max: Duration::ZERO,
             eose_timeout: Duration::ZERO,
             post_eose_grace: Duration::ZERO,
+            account_devices_activation_delay_max: Duration::ZERO,
         }
     }
 
@@ -221,6 +229,9 @@ impl Default for MaintenanceTiming {
             ),
             eose_timeout: Duration::from_secs(MAINTENANCE_EOSE_TIMEOUT_SECS),
             post_eose_grace: Duration::from_secs(MAINTENANCE_POST_EOSE_GRACE_SECS),
+            account_devices_activation_delay_max: Duration::from_secs(
+                ACCOUNT_DEVICES_ACTIVATION_DELAY_MAX_SECS,
+            ),
         }
     }
 }
@@ -820,11 +831,18 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     device_tag_group: Option<GroupId>,
     maintenance_activity: std::sync::Mutex<MaintenanceActivity>,
     maintenance_quiet_monotonic: HashMap<cgka_traits::MessageId, Duration>,
-    /// Monotonic time each group's own-leaf currency was last read from the
-    /// engine. It changes only with an own commit or a new build, so the
-    /// per-tick sweep reads it at most every [`COMPONENT_MIGRATION_RECHECK`]
-    /// unless a stored due time arrived.
+    /// Monotonic time each group's own-leaf currency, and its eligibility
+    /// for automatic account-devices activation, were last read from the
+    /// engine. The per-tick sweep reads them at most every
+    /// [`COMPONENT_MIGRATION_RECHECK`] unless a stored due time arrived.
     component_migration_checked_at: HashMap<GroupId, Duration>,
+    /// Whether maintenance activates account-devices in eligible groups on
+    /// its own (`runtime/account_devices_activation.rs`). The host turns it
+    /// on; off by default.
+    account_devices_auto_activation: bool,
+    /// When each group found eligible is due its automatic account-devices
+    /// activation, by the wall clock. In memory only.
+    account_devices_activation_due: HashMap<GroupId, Timestamp>,
     /// Secondary maintenance writes must not discard committed session effects.
     /// Keep their group-scoped reconciliation owned until a quiet retry succeeds.
     pending_leaf_reconciliations: HashMap<GroupId, Option<Timestamp>>,
@@ -948,6 +966,8 @@ where
             maintenance_activity: std::sync::Mutex::new(MaintenanceActivity::default()),
             maintenance_quiet_monotonic: HashMap::new(),
             component_migration_checked_at: HashMap::new(),
+            account_devices_auto_activation: false,
+            account_devices_activation_due: HashMap::new(),
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
@@ -3748,6 +3768,7 @@ where
                 }
             }
         }
+        boxed(|| self.activate_due_account_devices(held, &mut output)).await?;
         if let Some(mut delivery) = rollbacks {
             self.seal_rollback_batch = None;
             let mut recovered = std::mem::take(&mut delivery.batch.output);
@@ -3757,18 +3778,40 @@ where
         Ok(output)
     }
 
-    /// Queue a self-update when an own leaf is missing supported components.
-    /// The normal quiet period, contention jitter, and commit holds apply.
+    /// Queue a self-update when an own leaf is missing supported components,
+    /// and an automatic account-devices activation when a group can take one
+    /// (`runtime/account_devices_activation.rs`). The normal quiet period,
+    /// contention jitter, and commit holds apply to the self-update.
     ///
     /// This pass only schedules. A group whose state cannot be read is skipped
     /// for this tick; it never stops maintenance for the rest of the account.
     fn schedule_leaf_refreshes(&mut self, now: Timestamp) -> AccountResult<()> {
         let active_obligations = self.session.maintenance_obligations()?;
-        for group_id in self.session.live_group_ids()? {
+        let live_groups = self.session.live_group_ids()?;
+        self.account_devices_activation_due
+            .retain(|group_id, _| live_groups.contains(group_id));
+        for group_id in live_groups {
             if self.pending_leaf_reconciliations.contains_key(&group_id) {
                 continue;
             }
-            if let Err(error) = self.schedule_leaf_refresh(&group_id, now, &active_obligations) {
+            let elapsed = self.monotonic_clock.elapsed();
+            let recheck = self
+                .component_migration_checked_at
+                .get(&group_id)
+                .is_none_or(|checked| {
+                    elapsed.saturating_sub(*checked) >= COMPONENT_MIGRATION_RECHECK
+                });
+            if recheck {
+                self.component_migration_checked_at
+                    .insert(group_id.clone(), elapsed);
+            }
+            let scheduled = if recheck {
+                self.schedule_leaf_refresh(&group_id, now, &active_obligations)
+            } else {
+                Ok(())
+            }
+            .and_then(|()| self.schedule_account_devices_activation(&group_id, now, recheck));
+            if let Err(error) = scheduled {
                 tracing::warn!(
                     target: TRACE_TARGET,
                     method = "schedule_leaf_refreshes",
@@ -3791,15 +3834,6 @@ where
         use sha2::{Digest, Sha256};
 
         let elapsed = self.monotonic_clock.elapsed();
-        let recently_checked = self
-            .component_migration_checked_at
-            .get(group_id)
-            .is_some_and(|checked| elapsed.saturating_sub(*checked) < COMPONENT_MIGRATION_RECHECK);
-        if recently_checked {
-            return Ok(());
-        }
-        self.component_migration_checked_at
-            .insert(group_id.clone(), elapsed);
         let Some(stored) = skips_group_this_tick(self.session.group_maintenance(group_id))? else {
             return Ok(());
         };

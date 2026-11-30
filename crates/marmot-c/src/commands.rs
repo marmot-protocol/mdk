@@ -1417,8 +1417,10 @@ c_cmd! {
     /// `marmot_account_devices_readiness_free`.
     async fn marmot_account_devices_activation(account_ref: str, group_id_hex: str) -> rec(MarmotAccountDevicesReadiness) = account_devices_activation;
 
-    /// Turn on account-devices in one admin Commit, only when the user asks;
-    /// it can never be turned off. Returns
+    /// Turn on account-devices in one admin Commit now; while device groups
+    /// are on, an admin's device also turns it on by itself once the group is
+    /// eligible, after a random delay of up to 15 minutes. It can never be
+    /// turned off. Returns
     /// `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED` unless
     /// `marmot_account_devices_activation` would answer `ELIGIBLE`. Free with
     /// `marmot_group_mutation_result_free`.
