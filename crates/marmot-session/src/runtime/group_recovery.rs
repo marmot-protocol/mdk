@@ -179,11 +179,15 @@ where
     /// is retried at its `retry_at` whatever its expiry, and a completed
     /// commit that was withdrawn is owed until it is published again. `None`
     /// when no record has a scheduled time.
-    pub(super) fn group_recovery_due(&self) -> AccountResult<(Option<u64>, bool)> {
+    pub(super) fn group_recovery_due(
+        &self,
+        held: &[(GroupId, Timestamp)],
+    ) -> AccountResult<(Option<u64>, bool)> {
         if self.maintenance_paused {
             return Ok((None, false));
         }
         let now = self.wall_clock.now().0;
+        let challenge_hold_until = self.recipient_challenge_hold_until(held, Timestamp(now))?;
         let records = self
             .session
             .storage
@@ -225,7 +229,12 @@ where
                             }
                         },
                     }
-                    if record.total_attempts >= MAX_RECIPIENT_ATTEMPTS {
+                    if record.phase == Phase::Challenge
+                        && let Some(hold_until) = challenge_hold_until
+                        && hold_until > now
+                    {
+                        record.retry_at.max(hold_until)
+                    } else if record.total_attempts >= MAX_RECIPIENT_ATTEMPTS {
                         record.expires_at
                     } else if retried {
                         record.retry_at
@@ -277,9 +286,109 @@ where
         Ok((next, coordinating))
     }
 
+    /// Active pending KeyPackage replacement ref that must be announced in
+    /// `key_package_announcement_group`, or `None` when none is ready/live.
+    fn active_pending_key_package_ref(&self, now: Timestamp) -> AccountResult<Option<Vec<u8>>> {
+        let Some(lifecycle) = self.session.key_package_lifecycle()? else {
+            return Ok(None);
+        };
+        let Some(pending) = lifecycle.pending_replacement.as_ref() else {
+            return Ok(None);
+        };
+        if self.pending_replacement_obsolete(&lifecycle, pending, now) {
+            return Ok(None);
+        }
+        Ok(Some(pending.key_package_ref.clone()))
+    }
+
+    /// When any active device-group hold blocking a recipient `Phase::Challenge`
+    /// ends, using the same unsettled-tag-key / unannounced-KeyPackage predicate
+    /// as [`Self::recipient_challenge_held`] (read-only over hydrated state).
+    fn recipient_challenge_hold_until(
+        &self,
+        held: &[(GroupId, Timestamp)],
+        now: Timestamp,
+    ) -> AccountResult<Option<u64>> {
+        if held.is_empty() {
+            return Ok(None);
+        }
+        let mut until = None::<u64>;
+        if let Some(group) = self.device_tag_group.as_ref()
+            && let Some((_, hold_until)) = held.iter().find(|(g, _)| g == group)
+            && !self.device_tag_key_settled_hydrated()?
+        {
+            until = Some(until.map_or(hold_until.0, |prior| prior.max(hold_until.0)));
+        }
+        if let Some(group) = self.key_package_announcement_group.as_ref()
+            && let Some((_, hold_until)) = held.iter().find(|(g, _)| g == group)
+        {
+            let announced_ready = match self.active_pending_key_package_ref(now)? {
+                Some(kp_ref) => self.own_device_slot()?.is_some_and(|slot| {
+                    self.merged_device_roster_hydrated(group)
+                        .and_then(|mut roster| roster.devices.remove(&slot))
+                        .is_some_and(|entry| {
+                            entry.announced_key_package.as_deref() == Some(kp_ref.as_slice())
+                        })
+                }),
+                None => false,
+            };
+            if !announced_ready {
+                until = Some(until.map_or(hold_until.0, |prior| prior.max(hold_until.0)));
+            }
+        }
+        Ok(until)
+    }
+
+    /// Whether a recipient `Phase::Challenge` cannot advance right now because
+    /// the device group that must carry its tag-key commit or KeyPackage
+    /// announcement is held (e.g. by an active epoch gap). Checking this before
+    /// reserving prevents held ticks from burning `MAX_RECIPIENT_ATTEMPTS`.
+    fn recipient_challenge_held(
+        &mut self,
+        held: &[GroupId],
+        now: Timestamp,
+    ) -> AccountResult<bool> {
+        if held.is_empty() {
+            return Ok(false);
+        }
+        if self
+            .device_tag_group
+            .as_ref()
+            .is_some_and(|group| held.contains(group))
+            && !self.device_tag_key_settled()?
+        {
+            return Ok(true);
+        }
+        if self
+            .key_package_announcement_group
+            .as_ref()
+            .is_some_and(|group| held.contains(group))
+        {
+            let announced_ready = match self.active_pending_key_package_ref(now)? {
+                Some(kp_ref) => self.key_package_announced(&kp_ref)?,
+                None => false,
+            };
+            if !announced_ready {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Reserve one bounded recovery turn before the host resolves inbox routes.
     /// Cancellation retains the durable retry deadline, never a reusable permit.
     pub fn prepare_group_recovery(&mut self) -> AccountResult<Vec<MemberId>> {
+        self.prepare_group_recovery_holding(&[])
+    }
+
+    /// Like [`Self::prepare_group_recovery`], while respecting host-held groups
+    /// (`held`): a recipient `Phase::Challenge` whose device group is held and
+    /// still owes a tag-key or KeyPackage-announcement commit is deferred
+    /// without incrementing `attempts` or `total_attempts`.
+    pub fn prepare_group_recovery_holding(
+        &mut self,
+        held: &[GroupId],
+    ) -> AccountResult<Vec<MemberId>> {
         self.recovery_turn.clear();
         if self.maintenance_paused {
             return Ok(Vec::new());
@@ -387,6 +496,10 @@ where
                     .map_err(SessionError::from)?;
             }
         }
+        let challenge_held = records
+            .iter()
+            .any(|record| record.role == Role::Recipient && record.phase == Phase::Challenge)
+            && self.recipient_challenge_held(held, Timestamp(now))?;
         for record in &records {
             if record.role == Role::Recipient {
                 if !self.session.ensure_group_hydrated(&record.group_id)? {
@@ -400,8 +513,10 @@ where
                         .map_err(SessionError::from)?;
                 } else if let Some(state) = state {
                     let evidence = recipient_recovery_fresh_evidence(record, &state);
+                    let defer_held_challenge = record.phase == Phase::Challenge && challenge_held;
                     if recipient_recovery_needs_immediate_replacement(record, &state)
-                        || (record.phase != Phase::Parked
+                        || (!defer_held_challenge
+                            && record.phase != Phase::Parked
                             && record.expires_at <= now
                             && record.total_attempts < MAX_RECIPIENT_ATTEMPTS)
                     {
@@ -428,7 +543,8 @@ where
                                 })
                                 .map_err(SessionError::from)?;
                         }
-                    } else if record.phase != Phase::Parked
+                    } else if !defer_held_challenge
+                        && record.phase != Phase::Parked
                         && record.total_attempts >= MAX_RECIPIENT_ATTEMPTS
                         && record.expires_at <= now
                     {
@@ -495,6 +611,9 @@ where
         records.retain(|record| {
             record.phase != Phase::Complete
                 && record.phase != Phase::Parked
+                && !(record.role == Role::Recipient
+                    && record.phase == Phase::Challenge
+                    && challenge_held)
                 && (record.role != Role::Coordinator
                     || !self.recovery_group_quarantined(&record.group_id))
                 && (record.role != Role::Recipient

@@ -694,11 +694,16 @@ fn key_package_tables() -> [(&'static str, Rows); 2] {
 }
 
 /// Every table the account's history notices read, counted whole: the
-/// recovery obligations (the parked ones) and the recovery copies (the
-/// rejoin notices). A REPLACE deletes a row of the table it writes, so no
-/// row a REPLACE deletes goes uncounted.
-fn recovery_notice_tables() -> [&'static str; 2] {
-    ["account_recovery_obligations", "account_recovery_copies"]
+/// recovery obligations (legacy parked ones), the Gen-3 epoch-gap table
+/// (parked epoch-gap notices), and the recovery copies (rejoin notices). A
+/// REPLACE deletes a row of the table it writes, so no row a REPLACE deletes
+/// goes uncounted.
+fn recovery_notice_tables() -> [&'static str; 3] {
+    [
+        "account_recovery_obligations",
+        "account_recovery_epoch_gaps",
+        "account_recovery_copies",
+    ]
 }
 
 /// Every table a published group answer reads.
@@ -874,11 +879,10 @@ const WHOLE_ROW_TABLES: &[(&str, &str, i64, i64)] = &[
     ("cgka_transport_fanout", "group_id", RAW_ID, STATE),
     ("device_groups", "group_id_hex", HEX_ID, STATE),
     // Invitation recovery, which a group's recovery status reads: rejoin
-    // offers, fresh-material reinvites, rejoin progress and the failure flag.
+    // offers, fresh-material reinvites, and rejoin progress.
     ("cgka_welcomes", "group_id", RAW_ID, STATE),
     ("cgka_own_commit_intents", "group_id", RAW_ID, STATE),
     ("cgka_group_rejoin", "group_id", RAW_ID, STATE),
-    ("app_group_recovery_failures", "group_id", RAW_ID, STATE),
 ];
 
 fn trigger_sql() -> String {
@@ -1162,8 +1166,6 @@ mod tests {
              VALUES (?1, 0, zeroblob(32), x'00')",
             "UPDATE cgka_group_rejoin SET record = x'01' WHERE group_id = ?1",
             "DELETE FROM cgka_group_rejoin WHERE group_id = ?1",
-            "INSERT INTO app_group_recovery_failures (group_id) VALUES (?1)",
-            "DELETE FROM app_group_recovery_failures WHERE group_id = ?1",
         ] {
             let before = generation(&storage, &group);
             let other_before = generation(&storage, &other);
@@ -1670,6 +1672,19 @@ mod tests {
                 true,
             ),
             ("DELETE FROM account_recovery_obligations".to_owned(), true),
+            (
+                format!(
+                    "INSERT INTO account_recovery_epoch_gaps
+                         (group_id, stalled_epoch, evidence_floor_epoch, opened_at_ms, updated_at_ms)
+                     VALUES (x'{group_hex}', 0, 0, 0, 0)"
+                ),
+                true,
+            ),
+            (
+                "UPDATE account_recovery_epoch_gaps SET exhausted = 1, parked_at_ms = 2".to_owned(),
+                true,
+            ),
+            ("DELETE FROM account_recovery_epoch_gaps".to_owned(), true),
             (
                 format!(
                     "INSERT INTO account_recovery_copies (group_id, install_epoch)

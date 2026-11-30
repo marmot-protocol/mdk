@@ -489,27 +489,6 @@ fn untouched(store: &SqliteAccountStorage) -> (Vec<Vec<Value>>, Vec<Vec<Value>>)
     )
 }
 
-/// The certified gap's obligation columns the conversion may change, and its
-/// scopes whole.
-fn certified_gap(store: &SqliteAccountStorage) -> (Vec<Vec<Value>>, Vec<Vec<Value>>) {
-    let conn = store.lock().unwrap();
-    let certified = id(CERTIFIED_GAP);
-    (
-        rows(
-            &conn,
-            &format!(
-                "SELECT state, eligibility, revision, incomplete_reason, parked_at_ms,
-                     created_at_ms, updated_at_ms, stalled_epoch, demand_key
-                 FROM account_recovery_obligations WHERE id = {certified}"
-            ),
-        ),
-        rows(
-            &conn,
-            &format!("SELECT * FROM account_recovery_scopes WHERE obligation_id = {certified}"),
-        ),
-    )
-}
-
 fn causes(store: &SqliteAccountStorage) -> Vec<i64> {
     let conn = store.lock().unwrap();
     rows(&conn, "SELECT cause FROM account_recovery_obligations")
@@ -607,12 +586,13 @@ fn a_v0_14_0_database_converts_every_row_kind() {
     convert(&store).unwrap();
 
     assert!(!app.recovery_conversion_pending().unwrap());
-    // Pending and parked epoch gaps, maintenance and known events are left
-    // with their scopes; the certified epoch gap stays, reopened.
+    // Epoch gaps moved into Gen-3 `account_recovery_epoch_gaps` in migration
+    // 0232; maintenance and known events remain in `account_recovery_obligations`.
     assert_eq!(untouched(&store), untouched_before);
     let mut left = causes(&store);
     left.sort_unstable();
-    assert_eq!(left, vec![1, 1, 1, 2, 4]);
+    assert_eq!(left, vec![2, 4]);
+    assert_eq!(app.recovery_epoch_gaps().unwrap().len(), 3);
     assert_eq!(scope_count(&store), 0);
     assert_eq!(orphan_scopes(&store), 0);
 
@@ -1048,11 +1028,11 @@ fn a_pending_explicit_repair_rearms_every_unit_last() {
 }
 
 /// 0.14.0's owner satisfied an epoch gap once its relays answered for the
-/// gap's window, never once the engine left the stalled epoch (mdk#3059), and
-/// nothing the runner reads sees a satisfied row. The conversion reopens it as
-/// pending, ready demand at its next revision, keeping its epoch, creation time
-/// and scopes, so the runner visits it; once its visits run out it parks with
-/// the "history may be incomplete" notice like any gap the runner arms.
+/// gap's window, never once the engine left the stalled epoch (mdk#3059).
+/// Migration 0232 moves it into `account_recovery_epoch_gaps` reopened as
+/// active demand at its next revision, keeping its epoch and creation time,
+/// so the runner visits it; once its visits run out it parks with the
+/// "history may be incomplete" notice like any gap the runner arms.
 #[test]
 fn a_certified_epoch_gap_reopens_as_ready_demand_that_parks_visibly() {
     let store = v0_14_0();
@@ -1065,36 +1045,22 @@ fn a_certified_epoch_gap_reopens_as_ready_demand_that_parks_visibly() {
             .into_iter()
             .find(|demand| demand.ticket.id == gap_id)
     };
-    assert!(
-        gap(&app).is_none(),
-        "the runner never reads a satisfied gap"
-    );
-    let (_, scopes_before) = certified_gap(&store);
-
-    convert(&store).unwrap();
-
-    let (after, scopes_after) = certified_gap(&store);
-    assert_eq!(
-        after,
-        vec![vec![
-            Value::Integer(0),
-            Value::Integer(RecoveryEligibility::Ready as i64),
-            Value::Integer(4),
-            Value::Null,
-            Value::Null,
-            Value::Integer(1000),
-            Value::Integer(i64::try_from(NOW * 1000).unwrap()),
-            Value::Integer(5),
-            Value::Text("epoch:0d".into()),
-        ]],
-        "pending and ready at its next revision, its epoch and creation kept"
-    );
-    assert_eq!(scopes_after, scopes_before, "its scopes stay");
-    let demand = gap(&app).expect("the runner reads the reopened gap");
+    // Migration 0232 already migrated & reopened the satisfied 0.14.0 gap.
+    let demand = gap(&app).expect("migration 0232 reopened the satisfied gap");
     assert_eq!(demand.cause, RecoveryCause::EpochGap);
     assert_eq!(demand.eligibility, RecoveryEligibility::Ready);
+    assert_eq!(demand.ticket.revision, 4);
     assert_eq!(demand.group_id.as_deref(), Some(&[0x0d][..]));
     assert_eq!(demand.stalled_epoch, Some(5));
+
+    convert(&store).unwrap();
+    assert_eq!(
+        app.recovery_conversion_report()
+            .unwrap()
+            .unwrap()
+            .epoch_gaps_reopened,
+        1
+    );
 
     // The runner's first visit begins on it, and its last visit parks it.
     assert!(
@@ -1165,14 +1131,16 @@ fn each_step_stores_its_marker_and_counts_by_value() {
     let after_pending = vec![(0, 0, 1), parked[0], dismissed, parked[1], (7, 0, 1)];
     let mut settled = after_pending.clone();
     settled.insert(1, (0, 3, 1));
+    // Migration 0232 already reopened the 0.14.0 satisfied epoch gap and
+    // recorded `epoch_gaps_reopened = 1` on the pending conversion marker.
     assert_eq!(
         seen,
         vec![
-            ((1, 0), Some(W + 20_000), vec![], 0),
-            ((2, 0), Some(W + 20_000), vec![dismissed], 0),
-            ((3, 0), Some(W + 500), vec![dismissed], 2),
-            ((4, 0), Some(W), after_parked, 2),
-            ((5, 0), Some(W), after_pending, 2),
+            ((1, 1), Some(W + 20_000), vec![], 0),
+            ((2, 1), Some(W + 20_000), vec![dismissed], 0),
+            ((3, 1), Some(W + 500), vec![dismissed], 2),
+            ((4, 1), Some(W), after_parked, 2),
+            ((5, 1), Some(W), after_pending, 2),
             ((6, 1), Some(W), settled, 2),
         ]
     );

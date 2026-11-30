@@ -12,10 +12,11 @@
 use std::collections::BTreeMap;
 
 use cgka_traits::storage::StorageResult;
-use storage_sqlite::{RecoveryCause, RecoveryEligibility, TRANSPORT_RECONCILIATION_RETENTION_SECS};
+use storage_sqlite::{RecoveryEpochGapScope, TRANSPORT_RECONCILIATION_RETENTION_SECS};
 
 use super::admission::{Admission, Stalled};
 use super::{DebtTurn, RecoveryRunnerPolicy, sooner};
+use crate::client::history_recovery::recovery_coverage::epoch_gap_visit_floor;
 
 /// A newly opened visit needs ordinary debt selection before more admission;
 /// otherwise ready local history can keep draining in bounded worker batches.
@@ -42,78 +43,101 @@ pub(super) fn advance(
     let floor = turn
         .now
         .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS);
-    // Only a park stops visits. The old owner's capacity and capability waits
-    // have no releaser under the runner, so an upgraded gap in one is visited
-    // like a ready one; admission's hold below is what keeps a group it cannot
-    // drain from being swept.
-    for demand in app
-        .pending_recovery_demands()?
-        .into_iter()
-        .filter(|demand| demand.cause == RecoveryCause::EpochGap)
-    {
-        let state = app.recovery_epoch_gap_retry(demand.ticket)?;
-        if let (Some(state), Some(group)) = (state, &demand.group_id) {
-            visit_ends.insert(group.clone(), state.visit_until_seconds);
+    // Only a park stops visits. Admission's hold below is what keeps a group
+    // it cannot drain from being swept.
+    for gap in app.recovery_epoch_gaps()? {
+        if gap.visits > 0 || gap.in_progress || gap.exhausted {
+            visit_ends.insert(gap.group_id.clone(), gap.visit_until_seconds);
         }
-        if demand.eligibility == RecoveryEligibility::NeedsDeepRepair {
+        if gap.exhausted || gap.parked_at_ms.is_some() {
             continue;
         }
         let routes = turn
             .routes
             .iter()
-            .filter(|route| route.group_id.is_some() && route.group_id == demand.group_id)
+            .filter(|route| route.group_id.as_deref() == Some(gap.group_id.as_slice()))
             .collect::<Vec<_>>();
         // Route hydration/lifecycle and admission wake the same runner. Neither
         // an absent source nor a suspended copy grants an automatic visit.
         if routes.is_empty()
             || routes
                 .iter()
-                .any(|route| route.suspended() || stalled.holds(route) || route.required.is_empty())
+                .any(|route| route.suspended() || stalled.holds(route))
         {
             continue;
         }
-        let floors = routes
-            .iter()
-            .map(|route| {
-                Ok((
-                    route.route.clone(),
-                    app.recovery_coverage_goal(&route.route)?
-                        .unwrap_or(floor)
-                        .max(floor),
-                ))
-            })
-            .collect::<StorageResult<Vec<_>>>()?;
-        if state.is_some_and(|state| state.exhausted) {
-            app.begin_recovery_epoch_gap_retry(demand.ticket, &floors, turn.now)?;
+        // Only routes with required relays can serve recovery. A retained prior
+        // route whose required list is empty must not block the group's other
+        // servable routes from visiting.
+        let servable = routes
+            .into_iter()
+            .filter(|route| !route.required.is_empty())
+            .collect::<Vec<_>>();
+        if servable.is_empty() {
             continue;
         }
-
-        if let Some(state) = state.filter(|state| state.in_progress) {
+        let visit_number = if gap.in_progress {
+            gap.visits.max(1)
+        } else {
+            gap.visits.saturating_add(1)
+        };
+        let floors = servable
+            .iter()
+            .map(|route| {
+                let since = epoch_gap_visit_floor(
+                    app,
+                    &route.route,
+                    gap.opened_at_ms,
+                    visit_number,
+                    turn.now,
+                    floor,
+                )?;
+                Ok((route.route.clone(), since))
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        let scopes = servable
+            .iter()
+            .zip(&floors)
+            .map(|(route, (_, since))| RecoveryEpochGapScope {
+                route: &route.route,
+                since_seconds: *since,
+                relays: &route.required,
+            })
+            .collect::<Vec<_>>();
+        if gap.in_progress {
             // A rejoined copy's gap is in its own epochs: storage began the
             // visit no lower than the rejoin's floor (mdk#2660 row 11), and
             // what lay before the copy is retired, never covered, so the visit
             // completes from the same floor.
-            let copy_floor = match &demand.group_id {
-                Some(group_id) => app.recovery_copy_floor(group_id)?.unwrap_or(0),
-                None => 0,
-            };
+            let copy_floor = app.recovery_copy_floor(&gap.group_id)?.unwrap_or(0);
             let mut complete = true;
             let mut answered = false;
-            for (route, (_, since)) in routes.iter().zip(&floors) {
+            let mut any_pursued = false;
+            for (route, (_, since)) in servable.iter().zip(&floors) {
                 let since = (*since).max(copy_floor);
                 // If retention overtook the visit, still require proof at the
                 // surviving floor instead of certifying an empty interval.
-                let visit_until = state.visit_until_seconds.max(since);
+                let visit_until = gap.visit_until_seconds.max(since);
                 for relay in &route.required {
+                    let ceiling = turn.owed_until(route, relay).min(visit_until);
+                    // A retained prior route whose ceiling ended before this
+                    // visit's progressive floor owes nothing on this visit and
+                    // must not certify `answered` while active routes fail.
+                    if since > ceiling {
+                        continue;
+                    }
                     let covered = app.recovery_coverage_covers(
                         &route.route,
                         std::slice::from_ref(relay),
                         since,
-                        turn.owed_until(route, relay).min(visit_until),
+                        ceiling,
                     )?;
                     answered |= covered;
-                    if !covered && !admission.source_left_frontier(route, relay)? {
-                        complete = false;
+                    if !covered && admission.source_pursued(route, relay)? {
+                        any_pursued = true;
+                        if !admission.source_left_frontier(route, relay)? {
+                            complete = false;
+                        }
                     }
                 }
                 if admission.ready_for(route)? {
@@ -123,36 +147,34 @@ pub(super) fn advance(
             // The host cleared genuinely resolved epochs before this turn.
             // Only this group's releasable history postpones completion;
             // unrelated staging cannot starve its next visit. Failed sources
-            // do not obstruct a healthy sweep, but an outage with no completed
-            // source leaves this visit in progress across backoff and restart.
-            if !complete || !answered {
+            // do not obstruct a healthy sweep, and a transient outage while at
+            // least one source is still pursued leaves this visit in progress
+            // across backoff and restart. When every required source has
+            // stopped pursuing (broken without a probe, retired, or saturated),
+            // finish the visit so bounded backoff and eventual parking still
+            // make progress instead of freezing `in_progress` forever.
+            if !complete || (!answered && any_pursued) {
                 continue;
             }
-            let exhausted = state.visits >= u64::from(policy.unit.break_after_no_progress);
-            let shift = state.visits.saturating_sub(1).min(63) as u32;
+            let exhausted = gap.visits >= u64::from(policy.unit.break_after_no_progress);
+            let shift = gap.visits.saturating_sub(1).min(63) as u32;
             let delay = policy
                 .unit
                 .backoff_base_seconds
                 .saturating_mul(1_u64 << shift)
                 .min(policy.unit.backoff_cap_seconds);
             if app.finish_recovery_epoch_gap_retry(
-                demand.ticket,
-                state.visits,
-                turn.now,
-                delay,
-                exhausted,
+                gap.ticket, gap.visits, turn.now, delay, exhausted,
             )? && !exhausted
             {
                 next = sooner(next, Some(turn.now.saturating_add(delay)));
             }
         } else {
-            if let Some(state) = state
-                && state.next_retry_at_seconds > turn.now
-            {
-                next = sooner(next, Some(state.next_retry_at_seconds));
+            if gap.next_retry_at_seconds > turn.now {
+                next = sooner(next, Some(gap.next_retry_at_seconds));
                 continue;
             }
-            started |= app.begin_recovery_epoch_gap_retry(demand.ticket, &floors, turn.now)?;
+            started |= app.begin_recovery_epoch_gap_retry_scoped(gap.ticket, &scopes, turn.now)?;
         }
     }
     Ok(Advanced {

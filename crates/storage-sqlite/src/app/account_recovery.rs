@@ -163,67 +163,6 @@ pub(crate) fn invalidate_inventory_tx(conn: &Connection) -> StorageResult<()> {
     Ok(())
 }
 
-fn milliseconds(seconds: i64) -> StorageResult<i64> {
-    seconds
-        .checked_mul(1000)
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| {
-            StorageError::Serialization("recovery timestamp outside supported range".into())
-        })
-}
-
-pub(crate) fn arm_epoch_tx(
-    conn: &Connection,
-    group: &[u8],
-    epoch: i64,
-    now: i64,
-) -> StorageResult<()> {
-    join_epoch_tx(conn, group, epoch, now, false)
-}
-
-pub(crate) fn arm_released_epoch_tx(
-    conn: &Connection,
-    group: &[u8],
-    epoch: i64,
-    now: i64,
-) -> StorageResult<()> {
-    join_epoch_tx(conn, group, epoch, now, true)
-}
-
-fn join_epoch_tx(
-    conn: &Connection,
-    group: &[u8],
-    epoch: i64,
-    now: i64,
-    released_input: bool,
-) -> StorageResult<()> {
-    let key = format!("epoch:{}", hex::encode(group));
-    conn.execute_cached(
-        "INSERT INTO account_recovery_obligations
-         (demand_key, cause, group_id, stalled_epoch, evidence_floor_epoch, created_at_ms, updated_at_ms)
-         VALUES (?1, 1, ?2, ?3, ?3, ?4, ?4)
-         ON CONFLICT(demand_key) DO UPDATE SET
-             evidence_floor_epoch = CASE
-                 WHEN state = 0 AND eligibility != 4
-                     THEN MIN(COALESCE(evidence_floor_epoch, stalled_epoch), excluded.stalled_epoch)
-                 ELSE excluded.stalled_epoch
-             END,
-             stalled_epoch = MAX(stalled_epoch, excluded.stalled_epoch),
-             revision = revision + 1, state = 0, eligibility = 0, incomplete_reason = NULL,
-             updated_at_ms = excluded.updated_at_ms
-         WHERE excluded.stalled_epoch > stalled_epoch OR ?5",
-        params![key, group, epoch, milliseconds(now)?, released_input],
-    )
-    .storage()?;
-    conn.execute_cached(
-        "INSERT OR IGNORE INTO account_recovery_scopes(obligation_id, scope_id, group_id)
-         SELECT id, 0, group_id FROM account_recovery_obligations WHERE demand_key = ?1",
-        [key],
-    )
-    .storage()?;
-    Ok(())
-}
-
 /// Merges one charge into a generation's `created_at` bound: a running
 /// minimum while every charge is known, and unknown for good once one is not.
 /// SQLite evaluates each assignment against the row before the update.
@@ -278,14 +217,19 @@ mod tests {
         }
     }
 
-    /// Every obligation's (cause, state, eligibility, revision), in id order.
-    fn obligations(store: &SqliteAccountStorage) -> Vec<(i64, i64, i64, i64)> {
+    /// Every Gen-3 epoch gap's (stalled_epoch, retired, exhausted, revision), in group order.
+    fn epoch_gaps(store: &SqliteAccountStorage) -> Vec<(i64, i64, i64, i64)> {
         store
             .lock()
             .unwrap()
-            .prepare("SELECT cause, state, eligibility, revision FROM account_recovery_obligations ORDER BY id")
+            .prepare(
+                "SELECT stalled_epoch, retired, exhausted, revision
+                 FROM account_recovery_epoch_gaps ORDER BY group_id",
+            )
             .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
@@ -308,31 +252,21 @@ mod tests {
             .unwrap()
         };
         arm(7);
-        store
-            .lock()
-            .unwrap()
-            .execute_batch("UPDATE account_recovery_obligations SET eligibility = 3")
-            .unwrap();
-        let before = obligations(&store);
+        let before = epoch_gaps(&store);
         arm(7);
         arm(6);
-        assert_eq!(obligations(&store), before, "nothing new to recover");
+        assert_eq!(epoch_gaps(&store), before, "nothing new to recover");
         arm(8);
-        let (_, state, eligibility, revision) = obligations(&store)[0];
-        assert_eq!(state, 0);
-        assert!(matches!(eligibility, 0 | 1), "a higher epoch rearms");
-        assert!(revision > before[0].3);
+        let (stalled_epoch, retired, exhausted, revision) = epoch_gaps(&store)[0];
+        assert_eq!((stalled_epoch, retired, exhausted), (8, 0, 0));
+        assert!(revision > before[0].3, "a higher epoch rearms");
         store
             .lock()
             .unwrap()
-            .execute_batch("UPDATE account_recovery_obligations SET state = 1")
+            .execute_batch("UPDATE account_recovery_epoch_gaps SET retired = 1, exhausted = 1")
             .unwrap();
         arm(8);
-        assert_eq!(
-            obligations(&store)[0].1,
-            1,
-            "the same epoch reopens nothing"
-        );
+        assert_eq!(epoch_gaps(&store)[0].1, 1, "the same epoch reopens nothing");
     }
 
     #[test]
@@ -349,7 +283,7 @@ mod tests {
             stalled_epoch: 7,
         }])
         .unwrap();
-        let before = obligations(&store);
+        let before = epoch_gaps(&store);
         store
             .lock()
             .unwrap()
@@ -360,7 +294,7 @@ mod tests {
             )
             .unwrap();
         assert_backend(store.consume_released_transport_receipts(), "injected");
-        assert_eq!(obligations(&store), before);
+        assert_eq!(epoch_gaps(&store), before);
         store
             .lock()
             .unwrap()
@@ -370,7 +304,7 @@ mod tests {
             store.consume_released_transport_receipts().unwrap().len(),
             1
         );
-        let after = obligations(&store);
+        let after = epoch_gaps(&store);
         assert_eq!(after[0].3, before[0].3 + 1, "the release rearms the gap");
         assert!(
             store
@@ -378,7 +312,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(obligations(&store), after);
+        assert_eq!(epoch_gaps(&store), after);
     }
 
     /// A frozen scope payload as the old owner wrote it: relays `a` and `b`

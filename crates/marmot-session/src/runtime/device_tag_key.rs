@@ -192,12 +192,31 @@ where
         }
     }
 
-    fn device_tag_key(&mut self, group_id: &GroupId) -> AccountResult<TagKey> {
+    /// Read-only equivalent of [`Self::device_tag_key_settled`] over already
+    /// hydrated group state, for scheduling checks such as `group_recovery_due`.
+    pub(super) fn device_tag_key_settled_hydrated(&self) -> AccountResult<bool> {
+        let Some(group_id) = self.device_tag_group.as_ref() else {
+            return Ok(true);
+        };
+        if self.key_package_slot_withdrawn {
+            return Ok(true);
+        }
+        let Some(roster) = self.merged_device_roster_hydrated(group_id) else {
+            return Ok(true);
+        };
+        Ok(!matches!(
+            self.device_tag_key_from_roster(group_id, &roster)?,
+            TagKey::Due(_)
+        ))
+    }
+
+    fn device_tag_key_from_roster(
+        &self,
+        group_id: &GroupId,
+        roster: &cgka_traits::app_components::DeviceRosterV1,
+    ) -> AccountResult<TagKey> {
         let Some(slot) = self.own_device_slot()? else {
             return Ok(TagKey::Blocked("slot_unavailable"));
-        };
-        let Some(roster) = self.merged_device_roster(group_id) else {
-            return Ok(TagKey::Blocked("device_group_unreadable"));
         };
         let own_key = self.session.own_signature_key();
         let Some(entry) = roster.devices.get(&slot) else {
@@ -206,7 +225,7 @@ where
         if entry.tag_signature_key.as_deref() != Some(own_key.as_slice()) {
             return Ok(TagKey::Blocked("entry_key_not_own"));
         }
-        let Ok(made) = self.session.made_device_links(group_id, &roster) else {
+        let Ok(made) = self.session.made_device_links(group_id, roster) else {
             return Ok(TagKey::Blocked("device_group_unreadable"));
         };
         Ok(if made.contains(&slot) {
@@ -214,5 +233,12 @@ where
         } else {
             TagKey::Due(slot)
         })
+    }
+
+    fn device_tag_key(&mut self, group_id: &GroupId) -> AccountResult<TagKey> {
+        let Some(roster) = self.merged_device_roster(group_id) else {
+            return Ok(TagKey::Blocked("device_group_unreadable"));
+        };
+        self.device_tag_key_from_roster(group_id, &roster)
     }
 }

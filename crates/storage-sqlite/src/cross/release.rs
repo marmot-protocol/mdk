@@ -40,7 +40,7 @@ pub(crate) fn arm_released_epoch(
     epoch: i64,
     now: i64,
 ) -> StorageResult<()> {
-    crate::app::account_recovery::arm_released_epoch_tx(conn, group, epoch, now)
+    crate::app::recovery_epoch_gap::arm_released_epoch_tx(conn, group, epoch, now)
 }
 
 /// Marks the recovery inventory incomplete when a release cannot bound it.

@@ -8,8 +8,6 @@ sql base/migrations.rs message_timeline
 
 # Foreign keys from app tables to protocol tables (schema; stays).
 fk account_recovery_obligations cgka_groups
-fk app_epoch_stall_evidence cgka_groups
-fk app_group_recovery_failures cgka_groups
 
 # Triggers that span the sides, all from migration 0072 (schema; stays).
 trigger account_groups chat_list_keys_account_groups_DELETE

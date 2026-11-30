@@ -691,32 +691,12 @@ fn pending_tx(conn: &Connection, input: &RecoveryConversionInput<'_>) -> Storage
     delete_converted_tx(conn, filter, Disposition::Pending).map(|_| ())
 }
 
-/// Satisfied obligations of the converted causes go: nothing is owed. A
-/// satisfied epoch gap instead becomes pending and ready again, at its next
-/// revision, as a released receipt reopens one. The old owner satisfied a gap
-/// once its relays answered for the gap's window, never once the engine left
-/// the stalled epoch, and a group still stalled there arms nothing again: its
-/// stall evidence, restored before this step runs, keeps the detector to paced
-/// re-assessment at that epoch. So the runner visits the gap like any epoch
-/// gap it arms, the host drops it first when the group has moved past its
-/// epoch, and a gap whose visits run out parks with its notice. Its scopes,
-/// its epoch and its creation time stay as they are.
-fn settled_tx(conn: &Connection, input: &RecoveryConversionInput<'_>) -> StorageResult<()> {
-    delete_converted_tx(conn, "state = 1", Disposition::Settled)?;
-    let reopened = conn
-        .execute_cached(
-            "UPDATE account_recovery_obligations
-             SET state = 0, eligibility = ?1, revision = revision + 1,
-                 incomplete_reason = NULL, parked_at_ms = NULL, updated_at_ms = ?2
-             WHERE cause = ?3 AND state = 1",
-            params![
-                RecoveryEligibility::Ready as i64,
-                milliseconds(sqlite_integer(input.now_seconds)?)?,
-                RecoveryCause::EpochGap as i64,
-            ],
-        )
-        .storage()?;
-    add_count_tx(conn, "epoch_gaps_reopened", reopened as u64)
+/// Satisfied obligations of the converted causes go: nothing is owed.
+/// Epoch gaps moved to `account_recovery_epoch_gaps` in migration 0232 (which
+/// also reopened any pre-conversion `state = 1` epoch gaps directly); the
+/// remaining Gen-2 conversion tables and step bookkeeping are retired next.
+fn settled_tx(conn: &Connection, _input: &RecoveryConversionInput<'_>) -> StorageResult<()> {
+    delete_converted_tx(conn, "state = 1", Disposition::Settled).map(|_| ())
 }
 
 /// The converted loss not reclaimed yet, by account label and cause.

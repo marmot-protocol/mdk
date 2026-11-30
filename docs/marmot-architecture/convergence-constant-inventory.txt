@@ -45,10 +45,9 @@ A6|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_BACK
 A7|crates/marmot-app/src/lib.rs|APP_RUNTIME_RELAY_REBUILD_LOOKBACK
 A8|crates/marmot-app/src/lib.rs|TRANSPORT_CURSOR_MAX_FUTURE_SKEW
 A9|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_ESCALATION_ARM_THRESHOLD
-# A10 keeps its symbols and values; #1946 changes observations to qualified local evaluations.
+# A10 keeps its live symbols; Gen-1 fruitless completion tracking was deleted when EpochGap moved natively into Gen 3.
 A10|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_WEDGE_REARM_INTERVAL_MS
 A10|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS
-A10|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD
 A10|crates/marmot-app/src/client/history_recovery/epoch_stall.rs|EPOCH_STALL_CLOCK_SKEW_ALLOWANCE_MS
 # A11 keeps only the process credit pool; #2068 deleted the bounded exact-ID path.
 A11|crates/marmot-app/src/runtime/account_worker/recovery_credits.rs|MAX_CONCURRENT_JOBS
@@ -93,6 +92,7 @@ A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNN
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_STAGED_ACCOUNT_BYTES
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_ADMISSION_PER_TURN
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_FENCES_PER_UNIT
+A19|crates/marmot-app/src/client/history_recovery/recovery_coverage.rs|EPOCH_GAP_UNCOVER_LOOKBACK_SECS
 A19|crates/transport-nostr-adapter/src/sweep/mod.rs|INTERRUPT_GRACE
 # A20 is the runner's comparison windows and re-check schedule.
 A20|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_RECHECK_INTERVAL_SECS

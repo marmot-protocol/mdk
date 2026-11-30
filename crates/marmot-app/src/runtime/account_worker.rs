@@ -10435,7 +10435,6 @@ mod tests {
     use marmot_account::AccountHome;
 
     use crate::MarmotApp;
-    use crate::client::history_recovery::epoch_stall::BackfillDecision;
     use crate::tests::{ScriptedPushRelayClient, client_on_app_relay_plane};
 
     fn setup_state(kind: AccountSetupKind, phase: AccountSetupPhase) -> AccountSetupState {
@@ -11138,31 +11137,47 @@ mod tests {
             "alice",
         );
         while received.try_recv().is_ok() {}
-        assert_eq!(
-            client
-                .history_recovery
-                .test_state()
-                .epoch_stall
-                .observe_resource_refusal(group_id.clone(), epoch, 1),
-            BackfillDecision::Arm
-        );
-        // This test exercises notification delivery from a durable warning,
-        // not qualification. Actual evidence counting is covered by the
-        // qualified local-evaluation and storage certificate tests.
-        client
-            .history_recovery
-            .test_state()
-            .epoch_stall
-            .restore_wedge_evidence([(
-                group_id.clone(),
-                crate::client::history_recovery::epoch_stall::EpochStallEvidence {
-                    stalled_epoch: epoch.0,
-                    fruitless_completions: 3,
-                    fruitless_reported: true,
-                    last_arm_at_ms: 1,
+        use cgka_traits::storage::GroupStorage;
+        // Pause automatic rejoin maintenance so the synthetic parked record
+        // below stays in place while we exercise projection checkpointing.
+        client.runtime.pause_maintenance();
+        let storage = app.account_storage("alice").unwrap();
+        let mut unrecoverable = storage.get_group(&group_id).unwrap();
+        unrecoverable.unrecoverable = true;
+        storage.put_group(&unrecoverable).unwrap();
+        let request_id = [0x42; 32];
+        let future = crate::unix_now_seconds() + 3_600;
+        storage
+            .put_group_recovery(&storage_sqlite::GroupRecoveryRecord {
+                group_id: group_id.clone(),
+                request_id,
+                role: storage_sqlite::GroupRecoveryRole::Recipient,
+                peer: cgka_traits::MemberId::new(vec![1; 32]),
+                leaf_index: 0,
+                local_state_token: Some([2; 32]),
+                expires_at: future,
+                retry_at: future,
+                attempts: 32,
+                total_attempts: 32,
+                candidate_set_hash: None,
+                native_epoch: Some(epoch),
+                observed_epoch: None,
+                remote_rearmed: false,
+                commit_started_at: None,
+                phase: storage_sqlite::GroupRecoveryPhase::Parked,
+                message: cgka_traits::group_recovery::GroupRecoveryMessage {
+                    group_id: group_id.clone(),
+                    request_id,
+                    expires_at: future,
+                    body: cgka_traits::group_recovery::GroupRecoveryBody::Request {
+                        device_key_hash: [3; 32],
+                    },
                 },
-            )]);
-        client.persist_epoch_stall_evidence([&group_id]);
+                outbound: None,
+                commit_id: None,
+            })
+            .unwrap();
+        client.mark_recovery_status_changed(&group_id);
         client
             .finish_scheduled_convergence_effects(
                 &group_id,
@@ -11199,17 +11214,14 @@ mod tests {
             received.try_recv().is_err(),
             "a status transition is broadcast once"
         );
-        let effects = marmot_session::AccountDeviceEffects {
-            events: vec![cgka_traits::engine::GroupEvent::GroupJoined {
-                group_id: group_id.clone(),
-                via_welcome: cgka_traits::MessageId::new(vec![1; 32]),
-                welcomer: None,
-                explicitly_confirmed: true,
-                forwarded: Default::default(),
-            }],
-            ..Default::default()
-        };
-        client.observe_recovery_health(&effects).unwrap();
+        storage
+            .delete_group_recovery(
+                &group_id,
+                storage_sqlite::GroupRecoveryRole::Recipient,
+                &request_id,
+            )
+            .unwrap();
+        client.mark_recovery_status_changed(&group_id);
         publish_client_pending_projection_updates(
             &mut client,
             &events,

@@ -266,22 +266,27 @@ where
 
     /// `group_id`'s roster as its merged state holds it, or `None` when it
     /// cannot be read.
-    pub(super) fn merged_device_roster(&mut self, group_id: &GroupId) -> Option<DeviceRosterV1> {
+    pub(super) fn merged_device_roster_hydrated(
+        &self,
+        group_id: &GroupId,
+    ) -> Option<DeviceRosterV1> {
         self.session
-            .ensure_group_hydrated(group_id)
+            .app_component(group_id, DEVICE_ROSTER_COMPONENT_ID)
             .ok()
-            .and_then(|_| {
-                self.session
-                    .app_component(group_id, DEVICE_ROSTER_COMPONENT_ID)
-                    .ok()
-            })
             .flatten()
             .and_then(|bytes| decode_device_roster_v1(&bytes).ok())
     }
 
+    pub(super) fn merged_device_roster(&mut self, group_id: &GroupId) -> Option<DeviceRosterV1> {
+        self.session
+            .ensure_group_hydrated(group_id)
+            .ok()
+            .and_then(|_| self.merged_device_roster_hydrated(group_id))
+    }
+
     /// This device's KeyPackage slot as the roster keys it, if it has one
     /// that is 32 bytes.
-    pub(super) fn own_device_slot(&mut self) -> AccountResult<Option<DeviceSlotId>> {
+    pub(super) fn own_device_slot(&self) -> AccountResult<Option<DeviceSlotId>> {
         Ok(self
             .session
             .key_package_lifecycle()?

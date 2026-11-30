@@ -754,3 +754,441 @@ async fn a_rejoined_copys_epoch_gap_visit_starts_at_its_floor() {
     );
     assert!(account.debt(&route, RELAY, now - 1).is_empty());
 }
+
+/// An epoch-gap return visit re-opens only a bounded recent window (24 h before
+/// the gap opened) on required relays: days 2..30 of already-proved history on
+/// required relays and all proved history on best-effort relays stay covered.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_visit_preserves_older_proved_coverage_and_best_effort_relays() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let now = clock.now();
+    let route = group(1);
+    let thirty_days_ago = now - storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS;
+    account.goal(&route, thirty_days_ago);
+    account.swept(&route, RELAY, &[], thirty_days_ago, now - 1);
+    account.swept(&route, OTHER_RELAY, &[], thirty_days_ago, now - 1);
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let mut owned = required(&route, &[RELAY]);
+    owned.best_effort = vec![OTHER_RELAY.to_owned()];
+    owned.group_id = Some(vec![0x0a]);
+    let required_relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let best_effort_relay = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![owned],
+        &[&required_relay, &best_effort_relay],
+    );
+    host.tails.stand(&route, RELAY, now);
+    host.tails.stand(&route, OTHER_RELAY, now);
+    let (mut owner, _) = runner(&host, test_policy());
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Advanced);
+    let expected_floor =
+        now - crate::client::history_recovery::recovery_coverage::EPOCH_GAP_UNCOVER_LOOKBACK_SECS;
+
+    // Days 2..30 on the required relay were never uncovered or re-fetched.
+    let queries = required_relay.queries();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(queries[0].since, expected_floor);
+    assert!(
+        account
+            .app
+            .recovery_coverage_covers(&route, &[RELAY.into()], thirty_days_ago, expected_floor - 1)
+            .unwrap(),
+        "older proved coverage before the bounded lookback window must remain intact"
+    );
+    // Best-effort relay was never uncovered or queried by the epoch-gap visit.
+    assert!(
+        best_effort_relay.queries().is_empty(),
+        "best-effort relay must not be uncovered by an epoch-gap visit"
+    );
+    assert!(
+        account
+            .app
+            .recovery_coverage_covers(&route, &[OTHER_RELAY.into()], thirty_days_ago, now - 1)
+            .unwrap()
+    );
+}
+
+/// Subsequent epoch-gap return visits widen progressively (24h -> 72h -> 7d ->
+/// full route goal) so an older missing commit in a quiet group is reached
+/// before the gap exhausts its visits and parks, while best-effort relays stay
+/// untouched.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_return_visits_widen_to_full_goal_window_before_parking() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let start = clock.now();
+    let day = crate::client::history_recovery::recovery_coverage::EPOCH_GAP_UNCOVER_LOOKBACK_SECS;
+    let route = group(1);
+    let fifteen_days_ago = start - 15 * day;
+    account.goal(&route, fifteen_days_ago);
+    account.swept(&route, RELAY, &[], fifteen_days_ago, start - 1);
+    account.swept(&route, OTHER_RELAY, &[], fifteen_days_ago, start - 1);
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    // Pin opened_at_ms to `start` (matching the synthetic clock) so lookback
+    // expectations are deterministic.
+    account
+        .app
+        .execute_batch_for_test(&format!(
+            "UPDATE account_recovery_epoch_gaps SET opened_at_ms = {}",
+            start * 1_000
+        ))
+        .unwrap();
+
+    let mut owned = required(&route, &[RELAY]);
+    owned.best_effort = vec![OTHER_RELAY.to_owned()];
+    owned.group_id = Some(vec![0x0a]);
+    let required_relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let best_effort_relay = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![owned],
+        &[&required_relay, &best_effort_relay],
+    );
+    host.tails.stand(&route, RELAY, start);
+    host.tails.stand(&route, OTHER_RELAY, start);
+    let mut policy = test_policy();
+    policy.unit.break_after_no_progress = 6;
+    policy.unit.backoff_base_seconds = 10;
+    policy.unit.backoff_cap_seconds = 100;
+    let (mut owner, _) = runner(&host, policy);
+
+    let expected_floors = [
+        start - day,
+        start - 3 * day,
+        start - 7 * day,
+        fifteen_days_ago,
+    ];
+    for (idx, expected_since) in expected_floors.into_iter().enumerate() {
+        let before_queries = required_relay.queries().len();
+        assert_eq!(ran(owner.step().await).outcome, Outcome::Advanced);
+        let queries = required_relay.queries();
+        let visit_queries = &queries[before_queries..];
+        assert!(
+            !visit_queries.is_empty(),
+            "visit {} must query the required relay",
+            idx + 1
+        );
+        assert_eq!(
+            visit_queries.iter().map(|query| query.since).min(),
+            Some(expected_since),
+            "visit {} must uncover from the expected progressive lookback floor",
+            idx + 1
+        );
+        // Complete the visit and advance past its backoff for the next visit.
+        let _ = owner.step().await;
+        let gap = account
+            .app
+            .recovery_epoch_gap(&[0x0a])
+            .unwrap()
+            .expect("unparked gap");
+        assert!(
+            !gap.exhausted,
+            "gap must reach full goal window before exhausting (visit {})",
+            idx + 1
+        );
+        assert!(
+            !gap.in_progress && gap.next_retry_at_seconds > clock.now(),
+            "visit {} must finish and schedule next retry",
+            idx + 1
+        );
+        clock.advance(gap.next_retry_at_seconds - clock.now());
+        host.tails.stand(&route, RELAY, clock.now());
+    }
+    assert!(
+        best_effort_relay.queries().is_empty(),
+        "best-effort relay must remain untouched across all progressive visits"
+    );
+}
+
+/// A retained prior route with no required relays must not block an epoch-gap
+/// return visit on the group's servable route.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_visits_servable_route_despite_empty_required_retained_route() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let now = clock.now();
+    let retained_route = group(1);
+    let current_route = group(2);
+    account.goal(&retained_route, now - 200);
+    account.goal(&current_route, now - 100);
+    account.swept(&current_route, RELAY, &[], now - 100, now - 1);
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+    let mut retained = required(&retained_route, &[]);
+    retained.group_id = Some(vec![0x0a]);
+    retained.goal_until = Some(now - 50);
+    let mut current = required(&current_route, &[RELAY]);
+    current.group_id = Some(vec![0x0a]);
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(&account, &clock, vec![retained, current], &[&relay]);
+    host.tails.stand(&current_route, RELAY, now);
+
+    let (mut owner, _) = runner(&host, test_policy());
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Advanced);
+    let due = idle(owner.step().await).expect("the visit finishes and schedules backoff");
+    let state = account
+        .app
+        .recovery_epoch_gap_retry(ticket)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.visits, 1);
+    assert!(!state.in_progress);
+    assert_eq!(due, state.next_retry_at_seconds);
+    assert_eq!(relay.queries().len(), 1);
+}
+
+/// When every required source has stopped pursuing (e.g. broken without a live
+/// probe), an epoch-gap visit must finish with backoff and eventually park
+/// instead of staying frozen `in_progress = true` forever.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_finishes_and_parks_when_all_required_sources_stop_pursuing() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let now = clock.now();
+    let route = group(1);
+    account.goal(&route, now - 100);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+    let mut owned = required(&route, &[RELAY]);
+    owned.group_id = Some(vec![0x0a]);
+    let relay = stalling_relay([1; 32], now - 100).build();
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    host.tails.stand(&route, RELAY, now);
+    let policy = test_policy();
+    let (mut owner, _) = runner(&host, policy);
+
+    for _ in 0..48 {
+        if let Step::Idle { next_due } = owner.step().await {
+            let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+            if gap.parked_at_ms.is_some() {
+                break;
+            }
+            if let Some(at) = next_due {
+                clock.advance_to(at);
+            } else {
+                break;
+            }
+        }
+    }
+
+    let gap = account
+        .app
+        .recovery_epoch_gap(&[0x0a])
+        .unwrap()
+        .expect("parked epoch gap remains until resolved or dismissed");
+    assert_eq!(gap.ticket.id, ticket.id);
+    assert!(
+        gap.exhausted && gap.parked_at_ms.is_some(),
+        "an epoch gap whose required sources all broke must park instead of locking in_progress"
+    );
+    assert!(!gap.in_progress);
+    assert!(gap.visits >= u64::from(policy.unit.break_after_no_progress));
+}
+
+/// A `Retired` source that still owes servable debt outside its retired spans
+/// must remain pursued during an epoch-gap visit so the runner fetches that
+/// debt instead of finishing unanswered and parking early. Once that servable
+/// debt is covered (leaving only the retired span uncovered), the visit
+/// finishes cleanly without wedging `in_progress`.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_pursues_retired_source_with_servable_debt_then_finishes() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let now = clock.now();
+    let route = group(1);
+    account.goal(&route, now - 100);
+    // Retire `[now - 100, now - 50]` so the unit is `Retired` while
+    // `[now - 49, now]` remains servable uncovered debt.
+    account
+        .app
+        .settle_recovery_unit(
+            &route,
+            RELAY,
+            Outcome::Refused,
+            &test_policy().unit,
+            now - 50,
+        )
+        .unwrap();
+    assert_eq!(
+        account
+            .app
+            .retire_gone_recovery_units(&route, Some(&[RELAY.to_owned()]), now - 50)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_unit(&route, RELAY)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::RecoveryUnitState::Retired
+    );
+    assert!(
+        !account
+            .app
+            .recovery_unit_debt(&route, RELAY, now)
+            .unwrap()
+            .is_empty(),
+        "retired unit must still owe debt outside its retired span"
+    );
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+    let mut owned = required(&route, &[RELAY]);
+    owned.group_id = Some(vec![0x0a]);
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    host.tails.stand(&route, RELAY, now);
+
+    let (mut owner, _) = runner(&host, test_policy());
+    // Step 1 opens the visit and must run a fetch on the retired source's
+    // remaining servable debt instead of finishing unanswered immediately.
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Advanced);
+    assert_eq!(
+        relay.queries().len(),
+        1,
+        "runner must fetch servable debt outside the retired span"
+    );
+    // Step 2 sees no remaining servable debt and finishes the visit cleanly.
+    let due =
+        idle(owner.step().await).expect("visit finishes with backoff after servable debt drains");
+    let state = account
+        .app
+        .recovery_epoch_gap_retry(ticket)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.visits, 1);
+    assert!(!state.in_progress);
+    assert!(!state.exhausted);
+    assert_eq!(due, state.next_retry_at_seconds);
+}
+
+/// An old retained route whose ceiling ended before the progressive visit
+/// floor owes an empty interval on early visits and must not certify
+/// `answered` while the group's active relays are unreachable.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_empty_retained_route_interval_does_not_certify_outage_as_answered() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let now = clock.now();
+    let old_route = group(1);
+    let current_route = group(2);
+    // Retained route ended 8 days ago (before visit 1's 24h floor) and was
+    // already covered back then.
+    let eight_days = 8 * 24 * 3600;
+    account.goal(&old_route, now - eight_days - 100);
+    account.swept(
+        &old_route,
+        RELAY,
+        &[],
+        now - eight_days - 100,
+        now - eight_days,
+    );
+    account.goal(&current_route, now - 100);
+
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+    let mut retained = required(&old_route, &[RELAY]);
+    retained.group_id = Some(vec![0x0a]);
+    retained.goal_until = Some(now - eight_days);
+    let mut current = required(&current_route, &[RELAY]);
+    current.group_id = Some(vec![0x0a]);
+    // Relay is unreachable during the visit.
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    let host = TestHost::new(&account, &clock, vec![retained, current], &[&relay]);
+    host.tails.stand(&old_route, RELAY, now - eight_days);
+    host.tails.stand(&current_route, RELAY, now);
+
+    let (mut owner, _) = runner(&host, test_policy());
+    assert_eq!(ran(owner.step().await).outcome, Outcome::Unreachable);
+    // Even after the relay leaves the admission frontier during the transient
+    // outage, the empty interval on `old_route` must NOT certify `answered` or
+    // finish visit 1 while `current_route` is still pursued.
+    let _ = idle(owner.step().await);
+    let state = account
+        .app
+        .recovery_epoch_gap_retry(ticket)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.visits, 1);
+    assert!(
+        state.in_progress,
+        "empty retained-route interval must not finish an unanswered visit during an outage"
+    );
+    assert!(!state.exhausted);
+}
