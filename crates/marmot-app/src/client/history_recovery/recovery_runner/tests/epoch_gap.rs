@@ -1194,3 +1194,130 @@ async fn epoch_gap_empty_retained_route_interval_does_not_certify_outage_as_answ
     );
     assert!(!state.exhausted);
 }
+
+/// A group with an active unresolved epoch gap must never join a multi-`#h`
+/// quiet-sweep batch (neither as primary nor as a peer), while sibling quiet
+/// groups on the same relay still batch together in one REQ.
+#[tokio::test(start_paused = true)]
+async fn epoch_gap_group_is_excluded_from_quiet_sweep_batches() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let now = clock.now();
+    let floor = now - HOUR;
+
+    let gap_route = group(1);
+    let quiet_a = group(2);
+    let quiet_b = group(3);
+    for route in [&gap_route, &quiet_a, &quiet_b] {
+        account.goal(route, floor);
+    }
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+
+    let mut gap_owned = required(&gap_route, &[RELAY]);
+    gap_owned.group_id = Some(vec![0x0a]);
+    let mut quiet_a_owned = required(&quiet_a, &[RELAY]);
+    quiet_a_owned.group_id = Some(vec![0x0b]);
+    let mut quiet_b_owned = required(&quiet_b, &[RELAY]);
+    quiet_b_owned.group_id = Some(vec![0x0c]);
+
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![gap_owned, quiet_a_owned, quiet_b_owned],
+        &[&relay],
+    );
+    for route in [&gap_route, &quiet_a, &quiet_b] {
+        host.tails.stand(route, RELAY, now);
+    }
+
+    let (mut owner, _) = runner(&host, test_policy());
+
+    // Step 1 picks `gap_route` (lexicographically first at equal debt) and must
+    // sweep it alone via single-route `fetch_slice`, NOT in a multi-`#h` batch.
+    let first = ran(owner.step().await);
+    assert_eq!(first.key.route, gap_route);
+    assert_eq!(first.outcome, Outcome::Advanced);
+    assert_eq!(first.quanta, 1);
+    assert!(
+        relay.batch_queries().is_empty(),
+        "active epoch-gap group must not start a multi-#h batch"
+    );
+    assert_eq!(relay.queries().len(), 1);
+    assert_eq!(
+        relay.queries()[0].route,
+        SweepRoute::Group {
+            nostr_group_id: [1; 32]
+        }
+    );
+
+    // Step 2 batches the two sibling quiet groups (`quiet_a` + `quiet_b`) in
+    // one multi-`#h` REQ and never includes `gap_route`.
+    let second = ran(owner.step().await);
+    assert_eq!(second.outcome, Outcome::Advanced);
+    assert_eq!(second.quanta, 2);
+    let batches = relay.batch_queries();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].nostr_group_ids, vec![[2; 32], [3; 32]]);
+
+    // Now test the peer-exclusion direction: give `quiet_a` smaller debt so it
+    // is picked as primary ahead of `gap_route`, and verify `gap_route` is NOT
+    // pulled in as a batch peer while `quiet_b` IS batched with `quiet_a`.
+    let account2 = super::account();
+    account2
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    account2.goal(&gap_route, now - 2 * HOUR);
+    account2.goal(&quiet_a, floor);
+    account2.goal(&quiet_b, floor);
+    account2
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let mut gap_owned2 = required(&gap_route, &[RELAY]);
+    gap_owned2.group_id = Some(vec![0x0a]);
+    let mut quiet_a_owned2 = required(&quiet_a, &[RELAY]);
+    quiet_a_owned2.group_id = Some(vec![0x0b]);
+    let mut quiet_b_owned2 = required(&quiet_b, &[RELAY]);
+    quiet_b_owned2.group_id = Some(vec![0x0c]);
+    let relay2 = ModelRelay::new(RELAY, caps(500, false))
+        .with_group_batching()
+        .build();
+    let host2 = TestHost::new(
+        &account2,
+        &clock,
+        vec![gap_owned2, quiet_a_owned2, quiet_b_owned2],
+        &[&relay2],
+    );
+    for route in [&gap_route, &quiet_a, &quiet_b] {
+        host2.tails.stand(route, RELAY, now);
+    }
+    let (mut owner2, _) = runner(&host2, test_policy());
+    let batch_step = ran(owner2.step().await);
+    assert_eq!(batch_step.key.route, quiet_a);
+    assert_eq!(batch_step.outcome, Outcome::Advanced);
+    assert_eq!(batch_step.quanta, 2);
+    let batches2 = relay2.batch_queries();
+    assert_eq!(batches2.len(), 1);
+    assert_eq!(
+        batches2[0].nostr_group_ids,
+        vec![[2; 32], [3; 32]],
+        "active epoch-gap group must not be pulled into a sibling quiet batch as a peer"
+    );
+}
