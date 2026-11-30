@@ -344,8 +344,8 @@ fn joined_group(effects: &marmot_session::IngestEffects) -> GroupId {
 /// every leaf. An upgraded admin whose own leaf is still stale is told the
 /// group has an unsupported leaf, not which; once the leaf is refreshed the
 /// admin's activation goes out through the account runtime like any admin
-/// Commit, and the other member follows. A non-admin is only told it cannot
-/// decide.
+/// Commit, and the other member follows. A non-admin is told the same
+/// group-wide reason (mdk#3858).
 #[tokio::test]
 async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
@@ -378,7 +378,7 @@ async fn an_admin_turns_account_devices_on_once_every_leaf_advertises_it() {
     );
     assert_eq!(
         bob.account_devices_activation_refusal(&group_id).unwrap(),
-        Some(Refusal::NotAdmin)
+        Some(Refusal::UnsupportedLeaves)
     );
     assert_eq!(
         runtime

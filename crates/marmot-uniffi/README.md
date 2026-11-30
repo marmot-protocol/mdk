@@ -1557,14 +1557,16 @@ own when every founding device supports it. An existing group gets it only throu
 the user asks, which no member can ever undo. MDK never turns it on by itself.
 
 Before offering the action, call `account_devices_activation(account_ref, group_id_hex)`.
-Offer it only on `Eligible`. Otherwise say why: `NotAdmin`, `AlreadyEnabled`,
+Any member can call it to show what the group waits on. Offer the action only on
+`Eligible`. Otherwise say why: `NotAdmin` (every device is ready and the group waits
+only on an admin), `AlreadyEnabled`,
 `LegacyGroup`, `MembersNeedUpdate` (some device in the group runs a client without
 support; it becomes eligible as those clients update and refresh their leaves),
 `DevicesNeedReplacement` (some device's leaf carries data under the component's id
 that another client wrote; an update does not clear it, so that device has to replace
 its leaf or leave and be added again) or `DeviceLimitExceeded`. The answer is about the
-whole group and never names which members or devices hold it back; a non-admin only
-ever learns `NotAdmin`. It is advisory: `enable_account_devices` checks again and fails
+whole group and never names which members or devices hold it back; a non-admin sees
+the same reasons, and `NotAdmin` only once nothing else holds the group back. It is advisory: `enable_account_devices` checks again and fails
 with `MarmotKitError::AccountDevicesActivationRefused` and the same reason. When the
 group is still settling incoming changes, the call checks the current state, then
 waits for the group to settle and checks once more before committing. If that second
@@ -2058,6 +2060,8 @@ After pairing reaches `Linked`, read `chat_progress` on each `DeviceLinkChanged`
 `slot_id_hex`. On the approver, `remaining` counts eligible chats that still need an Add. On the new device,
 `on_new_device` is true and `remaining` counts expected chats that have yet to join locally. Show the joining banner while
 that count is positive. Zero means complete for the reported `total`. The total can change as the approver's chats change.
+`closed` counts the approver's chats that take no device of this account, which `total` leaves out, so the new device can
+say how many stayed behind; the approver lists them, each with its reason, through `chats_closed_to_linked_devices`.
 An absent entry means progress is unavailable, including before a complete report arrives, with older peers, after opt-out,
 or when the direct-add window expires. History import and chats known only to other siblings have their own lifecycles.
 

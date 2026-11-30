@@ -6,9 +6,14 @@
 //! the authoritative duplicate-presence check at actual Add preparation.
 
 use super::*;
-use crate::AppCreateGroupOptions;
 use crate::client::linked_device_chats::{LINK_CHAT_ADD_SECS, LINK_CHAT_ADDS_PER_PASS};
-use crate::tests::device_group::{commit_removal_decided_elsewhere, converge_device_group};
+use crate::tests::device_group::{
+    commit_removal_decided_elsewhere, converge_device_group, found_chat_without_account_devices,
+};
+use crate::{
+    AppAccountDevicesActivation, AppCreateGroupOptions, ChatClosedToLinkedDevices,
+    ChatClosedToLinkedDevicesReason, LinkChatProgress,
+};
 use cgka_traits::EpochId;
 
 /// `count` chats `device` makes on its own.
@@ -301,7 +306,13 @@ async fn the_approving_device_adds_a_new_device_to_its_chats() {
         assert_eq!(leaves_of(&phone, &laptop, chat, &group), 1);
     }
     assert_eq!(taken_from(&phone, &laptop), chats.len());
-    assert_eq!(phone.client.chats_closed_to_linked_devices().unwrap(), 0);
+    assert!(
+        phone
+            .client
+            .chats_closed_to_linked_devices()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A maintenance run can come between the laptop's first commit reaching
@@ -2266,6 +2277,7 @@ async fn a_sibling_fills_missing_chats_while_the_approver_is_offline() {
             on_new_device: true,
             total: 2,
             remaining: 0,
+            closed: 0,
         }]
     );
     assert_eq!(taken_from(&laptop, &tablet), chats.len());
@@ -3201,11 +3213,12 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
     assert_eq!(leaves_of(&phone, &laptop, &chat, &group), 0);
 }
 
-/// A chat whose relays a sibling Welcome cannot carry takes no same-account
-/// Add: the phone counts it, never takes a KeyPackage for it, and adds the
-/// laptop to its other chat.
+/// A chat whose relays a sibling Welcome cannot carry, or that does not
+/// require account-devices, takes no same-account Add: the phone lists each
+/// with its reason, never takes a KeyPackage for one, adds the laptop to its
+/// other chat, and tells the laptop how many stayed behind (mdk#3858).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chat_closed_to_linked_devices_is_counted_and_takes_no_key_package() {
+async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
     let open = phone
         .client
@@ -3232,19 +3245,51 @@ async fn a_chat_closed_to_linked_devices_is_counted_and_takes_no_key_package() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    assert_eq!(phone.client.chats_closed_to_linked_devices().unwrap(), 0);
+    let (_bob_dir, legacy) =
+        found_chat_without_account_devices(&mut phone.client, &relay, Vec::new()).await;
+    assert!(
+        phone
+            .client
+            .chats_closed_to_linked_devices()
+            .unwrap()
+            .is_empty()
+    );
     let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
-    assert_eq!(phone.client.chats_closed_to_linked_devices().unwrap(), 1);
+    let mut expected = vec![
+        ChatClosedToLinkedDevices {
+            group_id_hex: hex::encode(closed.as_slice()),
+            reason: ChatClosedToLinkedDevicesReason::ChatRelays,
+            activation: AppAccountDevicesActivation::AlreadyEnabled,
+        },
+        ChatClosedToLinkedDevices {
+            group_id_hex: hex::encode(legacy.as_slice()),
+            reason: ChatClosedToLinkedDevicesReason::AccountDevicesOff,
+            // Bob's device does not support it yet.
+            activation: AppAccountDevicesActivation::MembersNeedUpdate,
+        },
+    ];
+    expected.sort_by(|a, b| a.group_id_hex.cmp(&b.group_id_hex));
+    let listed = |phone: &mut Device| {
+        let mut listed = phone.client.chats_closed_to_linked_devices().unwrap();
+        listed.sort_by(|a, b| a.group_id_hex.cmp(&b.group_id_hex));
+        listed
+    };
+    assert_eq!(listed(&mut phone), expected);
     passes(&relay, &mut [&mut phone, &mut laptop], 5).await;
 
     let progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
     assert_eq!(progress.len(), 1);
-    assert_eq!((progress[0].total, progress[0].remaining), (1, 0));
+    let counts = |p: &LinkChatProgress| (p.total, p.remaining, p.closed);
+    assert_eq!(counts(&progress[0]), (1, 0, 2));
+    let progress = phone.op(DeviceLinkOp::Read).await.chat_progress;
+    assert_eq!(progress.len(), 1);
+    assert_eq!(counts(&progress[0]), (1, 0, 2));
     assert!(joined(&laptop, &open));
     assert!(!joined(&laptop, &closed));
+    assert!(!joined(&laptop, &legacy));
     assert_eq!(leaves_of(&phone, &laptop, &closed, &group), 0);
     assert_eq!(taken_from(&phone, &laptop), 1);
-    assert_eq!(phone.client.chats_closed_to_linked_devices().unwrap(), 1);
+    assert_eq!(listed(&mut phone), expected);
 }
 
 /// A chat the laptop was invited to before its link already holds it: the
@@ -3614,6 +3659,7 @@ async fn a_pass_adds_the_new_device_to_at_most_its_cap_of_chats() {
             on_new_device,
             total: chats.len() as u32,
             remaining,
+            closed: 0,
         }]
     };
     assert_eq!(

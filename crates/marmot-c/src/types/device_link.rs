@@ -4,13 +4,15 @@
 use std::ffi::c_char;
 
 use marmot_uniffi::conversions::{
-    DeviceGroupMoveSiblingFfi, DeviceGroupMoveStateFfi, DeviceGroupMoveViewFfi, DeviceLinkEmojiFfi,
-    DeviceLinkEndReasonFfi, DeviceLinkPromptFfi, DeviceLinkPromptStateFfi, DeviceLinkSnapshotFfi,
-    LinkChatProgressFfi, NewDeviceLinkStateFfi,
+    ChatClosedToLinkedDevicesFfi, ChatClosedToLinkedDevicesReasonFfi, DeviceGroupMoveSiblingFfi,
+    DeviceGroupMoveStateFfi, DeviceGroupMoveViewFfi, DeviceLinkEmojiFfi, DeviceLinkEndReasonFfi,
+    DeviceLinkPromptFfi, DeviceLinkPromptStateFfi, DeviceLinkSnapshotFfi, LinkChatProgressFfi,
+    NewDeviceLinkStateFfi,
 };
 
 use crate::macros::{c_enum, c_mirror};
 use crate::memory::{CFree, free_c_string, free_vec, owned_c_string, owned_vec};
+use crate::types::group::MarmotAccountDevicesActivation;
 
 c_enum! {
     /// Why a device link attempt ended.
@@ -245,11 +247,43 @@ c_mirror! {
 c_mirror! {
     /// Progress for one approved link. On the new device, remaining counts
     /// expected chats still to join. On its approver it counts missing Adds.
+    /// `closed` counts the approver's chats that take no device of this
+    /// account, which `total` leaves out: its
+    /// `marmot_chats_closed_to_linked_devices` list, less any that already
+    /// hold the new device.
     MarmotLinkChatProgress from LinkChatProgressFfi {
         str slot_id_hex,
         copy on_new_device: bool,
         copy total: u32,
         copy remaining: u32,
+        copy closed: u32,
+    }
+}
+
+c_enum! {
+    /// Why a chat takes no device of this account.
+    MarmotChatClosedToLinkedDevicesReason from ChatClosedToLinkedDevicesReasonFfi {
+        /// The chat does not require account-devices. An admin can turn it
+        /// on once `activation` no longer names a reason.
+        AccountDevicesOff,
+        /// The chat names no relays a sibling Welcome can carry.
+        ChatRelays,
+        /// The chat already holds this account's limit of devices; removing
+        /// a device frees one.
+        DeviceLimitReached,
+    }
+}
+
+c_mirror! {
+    /// One of this device's chats that takes no device of this account.
+    /// `activation` is the chat's `marmot_account_devices_activation`
+    /// answer: what an `ACCOUNT_DEVICES_OFF` chat waits on,
+    /// `ALREADY_ENABLED` for the others.
+    MarmotChatClosedToLinkedDevices from ChatClosedToLinkedDevicesFfi,
+    list(MarmotChatClosedToLinkedDevicesList, marmot_chat_closed_to_linked_devices_list_free) {
+        str group_id_hex,
+        copy reason: MarmotChatClosedToLinkedDevicesReason,
+        copy activation: MarmotAccountDevicesActivation,
     }
 }
 
@@ -386,6 +420,7 @@ mod tests {
                 on_new_device: true,
                 total: 42,
                 remaining: 1,
+                closed: 3,
             }],
         }));
         unsafe {
@@ -393,6 +428,7 @@ mod tests {
             assert_eq!((*snapshot).prompts_len, 10);
             assert_eq!((*snapshot).moves_len, 1);
             assert!((*snapshot).device_group_stalled);
+            assert_eq!((*(*snapshot).chat_progress).closed, 3);
             for (expected, prompt) in
                 std::slice::from_raw_parts((*snapshot).prompts, (*snapshot).prompts_len)
                     .iter()

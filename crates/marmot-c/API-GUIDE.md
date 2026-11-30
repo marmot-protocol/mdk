@@ -2136,9 +2136,13 @@ How many chats this device is in still hold a device this account no longer has,
 
 ### `marmot_chats_closed_to_linked_devices`
 
-How many chats this device is in can't take any device of this account: they don't require `marmot.group.account-devices.v1`, name no relays a sibling Welcome can carry, or already hold this account's limit of 20 leaves. Once a link this device approved is made, the new device is added to this device's other chats when its "add to all my chats" setting is on, for a week after the link; a chat admin can turn the component on in these, and removing a device frees its leaves. A chat that can take this account's devices but whose requirements the new device's KeyPackages don't meet is passed over and not counted, so zero does not mean the new device reaches every chat. Zero while device groups are off. Not evented: read it when showing the device list.
+List the chats this device is in that can't take any device of this account; blocks on the account worker without network I/O. Each `MarmotChatClosedToLinkedDevices` carries its `group_id_hex`, a `reason` (`ACCOUNT_DEVICES_OFF`, `CHAT_RELAYS` or `DEVICE_LIMIT_REACHED`) and the chat's `marmot_account_devices_activation` answer as `activation`, which says what an `ACCOUNT_DEVICES_OFF` chat waits on and is `ALREADY_ENABLED` for the others. Both devices' link progress counts these as `closed`. A chat that can take this account's devices but whose requirements the new device's KeyPackages don't meet is passed over and not listed, so an empty list does not mean the new device reaches every chat. Empty while device groups are off. Not evented: read it when showing the device list. Free the list with `marmot_chat_closed_to_linked_devices_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotchats_closed_to_linked_devices)
+
+### `marmot_chat_closed_to_linked_devices_list_free`
+
+Free a list returned by this library. NULL is a no-op.
 
 ### `marmot_recover_onboarding`
 

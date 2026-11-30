@@ -1024,6 +1024,8 @@ After pairing reaches `Linked`, read `chat_progress` on each `DeviceLinkChanged`
 `slot_id_hex`. On the approver, `remaining` counts eligible chats that still need an Add. On the new device,
 `on_new_device` is true and `remaining` counts expected chats that have yet to join locally. Show the joining banner while
 that count is positive. Zero means complete for the reported `total`. The total can change as the approver's chats change.
+`closed` counts the approver's chats that take no device of this account, which `total` leaves out, so the new device can
+say how many stayed behind; the approver lists them, each with its reason, through `chats_closed_to_linked_devices`.
 An absent entry means progress is unavailable, including before a complete report arrives, with older peers, after opt-out,
 or when the direct-add window expires. History import and chats known only to other siblings have their own lifecycles.
 

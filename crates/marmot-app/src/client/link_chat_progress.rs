@@ -30,6 +30,8 @@ struct InventoryPage {
     revision: u32,
     expires_at: u64,
     total: u32,
+    // The approver's chats closed to linked devices, left out of `total`.
+    closed: u32,
     page: u32,
     // Concatenated SHA-256 tokens, each scoped to this link's KeyPackageRef.
     chats: String,
@@ -98,6 +100,7 @@ impl AppClient {
         device: &NewDevice,
         expected: &[&GroupId],
         remaining: usize,
+        closed: usize,
     ) -> Result<(), AppError> {
         let slot = device.slot;
         let expires_at = device.expires_at;
@@ -117,6 +120,7 @@ impl AppClient {
             digest: Sha256::digest(tokens.as_flattened()).to_vec(),
             total: u32::try_from(tokens.len()).unwrap_or(u32::MAX),
             remaining: u32::try_from(remaining).unwrap_or(u32::MAX),
+            closed: u32::try_from(closed).unwrap_or(u32::MAX),
             expires_at,
         };
         // The worker owns this link. Only a changed scan (or the first one
@@ -170,6 +174,7 @@ impl AppClient {
             revision: cursor.revision,
             expires_at,
             total: cursor.report.total,
+            closed: cursor.report.closed,
             page: page as u32,
             chats: hex::encode(bytes),
         })?;
@@ -272,6 +277,7 @@ impl AppClient {
                 revision: page.revision,
                 page: page.page,
                 total: page.total,
+                closed: page.closed,
                 expires_at: page.expires_at,
                 tokens: &tokens,
                 message_id: message_id.as_slice(),
@@ -311,6 +317,7 @@ impl AppClient {
                     on_new_device: false,
                     total: report.total,
                     remaining: report.remaining,
+                    closed: report.closed,
                 });
             }
         }
@@ -343,6 +350,7 @@ impl AppClient {
             *cached = None;
             return Ok(None);
         };
+        let closed = report.closed;
         let total = report.total as usize;
         if total > MAX_CHATS || report.available_pages as usize != total.div_ceil(PAGE_SIZE).max(1)
         {
@@ -386,6 +394,7 @@ impl AppClient {
             on_new_device: true,
             total,
             remaining: total.saturating_sub(joined as u32),
+            closed,
         }))
     }
 }
@@ -396,7 +405,7 @@ mod tests {
 
     #[test]
     fn wire_inventory_rejects_duplicate_fields() {
-        let content = r#"{"v":1,"to":"ab","link":"cd","revision":1,"expires_at":1,"total":1,"total":0,"page":0,"chats":""}"#;
+        let content = r#"{"v":1,"to":"ab","link":"cd","revision":1,"expires_at":1,"total":1,"total":0,"closed":0,"page":0,"chats":""}"#;
         assert!(
             serde_json::from_str::<InventoryPage>(content)
                 .is_err_and(|error| error.to_string().contains("duplicate field"))

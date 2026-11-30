@@ -1832,7 +1832,10 @@ impl AccountManager {
         local_account_worker_response(response).await
     }
 
-    pub async fn chats_closed_to_linked_devices(&self, account_ref: &str) -> Result<u32, AppError> {
+    pub async fn chats_closed_to_linked_devices(
+        &self,
+        account_ref: &str,
+    ) -> Result<Vec<crate::ChatClosedToLinkedDevices>, AppError> {
         let (command, respond, response) = self.read_command(account_ref, ReadClass::R6).await?;
         command
             .send(AccountWorkerCommand::ChatsClosedToLinkedDevices { respond })

@@ -246,16 +246,18 @@ pub struct AppGroupRecord {
 
 /// Whether this device can turn on `marmot.group.account-devices.v1` in a
 /// group now, so its own devices can later add and remove each other there
-/// without an admin. A host asks before offering the action. Every answer is a
-/// fact about the whole group: it never says which members or devices hold
-/// it back.
+/// without an admin. A host asks before offering the action, or to show any
+/// member what the group waits on. Every answer is a fact about the whole
+/// group: it never says which members or devices hold it back.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppAccountDevicesActivation {
     /// This device's account is an admin and every device in the group is
     /// ready.
     Eligible,
-    /// Only an admin can turn it on.
+    /// Every device in the group is ready, and only an admin can turn it on.
+    /// A group that something else holds back gives that reason instead,
+    /// whoever asks.
     NotAdmin,
     /// The group already has it, for good.
     AlreadyEnabled,
