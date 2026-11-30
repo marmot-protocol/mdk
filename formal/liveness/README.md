@@ -35,9 +35,14 @@ either execution.
 
 In production scheduling (`group_recovery_due`, `has_retryable_rejoin_offers`, `recovery_owed_given`), `SF_vars(RepairJoiner)`
 applies to enabled repair transitions only. Bounded automatic rejoin episodes that exhaust their retry budget park
-(`Phase::Parked`), exhausted epoch-gap obligations park (`NeedsDeepRepair`), and manual rejoin offers on healthy live
-groups wait for explicit user confirmation (`confirm_group_rejoin` / `decline_group_rejoin`); `prepare_group_recovery`,
-`rejoin_retry`, and `epoch_gap::visit` already skip those states, so the scheduler stays quiescent while they hold.
+(`Phase::Parked`), exhausted Gen-3 epoch gaps park (`account_recovery_epoch_gaps.exhausted = 1` / `parked_at_ms`,
+projected as `NeedsDeepRepair`), and manual rejoin offers on healthy live groups wait for explicit user confirmation
+(`confirm_group_rejoin` / `decline_group_rejoin`); `prepare_group_recovery`, `rejoin_retry`, and `epoch_gap::advance`
+already skip those states, so the scheduler stays quiescent while they hold. A recipient `Phase::Challenge` blocked by
+an active device-group hold (`EPOCH_GAP_SELF_UPDATE_HOLD_MS = 24h`) defers both attempt reservation and expiry
+replacement until that finite hold lifts (sleeping cleanly until `hold_until` without spin-waking or burning attempts);
+once the hold releases or reaches its 24-hour cap, the next turn immediately resumes the Challenge or renews an expired
+one into a fresh `Phase::Request`, preserving finite-delay repair fairness.
 Every enabled repair step still wakes maintenance immediately—a newly `Unrecoverable` group without a recovery row,
 fresh evidence (`candidate_set_hash`, `native_epoch`) or a `local_state_token` change on a recipient row, stale-row
 cleanup, a retryable rejoin offer on a removed or unrecoverable non-disbanded group, or an explicit `retry_group_rejoin`

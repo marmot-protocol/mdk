@@ -1718,7 +1718,8 @@ mod tests {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT count(*) FROM account_recovery_obligations",
+                "SELECT (SELECT count(*) FROM account_recovery_obligations)
+                      + (SELECT count(*) FROM account_recovery_epoch_gaps)",
                 [],
                 |row| row.get(0),
             )

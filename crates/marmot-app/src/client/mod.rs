@@ -6837,7 +6837,8 @@ impl AppClient {
     pub fn acknowledge_group_catching_up(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
         self.ensure_group(group_id)?;
         let epoch = self.runtime.group_record(group_id)?.epoch;
-        if self.epoch_gap_open_since(group_id, epoch)?.is_none() {
+        let now_ms = recovery::wall_now_ms()?;
+        if !self.group_change_catching_up(group_id, epoch, now_ms)? {
             self.stale_commit_acknowledgements.remove(group_id);
             return Ok(false);
         }
@@ -6884,9 +6885,12 @@ impl AppClient {
     /// prove the device caught up. The evidence behind an epoch gap is
     /// undecryptable traffic anyone can mint, so the gate must never wedge a
     /// group: [`Self::acknowledge_group_catching_up`] accepts the fork risk for
-    /// the current epoch. Otherwise it lifts when recovery clears the gap or the
-    /// device leaves the stalled epoch. Dismissing the history notice accepts
-    /// missing history, not fork risk, so it does not lift the gate.
+    /// the current epoch while automatic recovery is still active. Otherwise
+    /// the gate lifts when recovery clears the gap, when automatic epoch-gap
+    /// recovery gives up (parks after exhausting its return visits or is
+    /// dismissed via `dismiss_history_notice`), when the gap has been open for
+    /// [`EPOCH_GAP_SELF_UPDATE_HOLD_MS`] (24 hours), or when the device leaves
+    /// the stalled epoch.
     ///
     /// **Undelivered commit (mdk#2255, mdk#2333).** A confirmed own commit is
     /// still owed to a group relay, or a group relay refused it for good. It
@@ -6911,8 +6915,9 @@ impl AppClient {
     /// Application messages and leave are not gated: neither commits.
     fn ensure_group_change_admitted(&mut self, group_id: &GroupId) -> Result<(), AppError> {
         let epoch = self.runtime.group_record(group_id)?.epoch;
-        let catching_up = self.epoch_gap_open_since(group_id, epoch)?.is_some();
-        let now_secs = recovery::wall_now_ms()? / 1_000;
+        let now_ms = recovery::wall_now_ms()?;
+        let catching_up = self.group_change_catching_up(group_id, epoch, now_ms)?;
+        let now_secs = now_ms / 1_000;
         // A refusal gates at once: it is final when it arrives, so a grace
         // buys nothing (mdk#2333). An owed commit gates once its grace ends.
         let undelivered = self
@@ -7125,6 +7130,27 @@ impl AppClient {
             since: undelivered.since.0,
         });
         Ok((delivery, window))
+    }
+
+    /// Whether unresolved epoch-gap recovery still gates a user-initiated group
+    /// change at `epoch` (`GroupCatchingUp`). Bounded by
+    /// [`EPOCH_GAP_SELF_UPDATE_HOLD_MS`] (24 hours) and lifted once automatic
+    /// epoch-gap recovery has given up (parked after exhausting visits or
+    /// retired via `dismiss_history_notice`).
+    fn group_change_catching_up(
+        &self,
+        group_id: &GroupId,
+        epoch: cgka_traits::EpochId,
+        now_ms: u64,
+    ) -> Result<bool, AppError> {
+        let app = self.app.account_storage(&self.state.label)?.app_storage();
+        let Some(since) = app.epoch_gap_recovery_open_since(group_id.as_slice(), epoch.0)? else {
+            return Ok(false);
+        };
+        if !self_update_waits_for_epoch_gap(since, now_ms) {
+            return Ok(false);
+        }
+        Ok(!app.epoch_gap_recovery_given_up(group_id.as_slice(), epoch.0)?)
     }
 
     /// When unresolved epoch-gap recovery first covered this group's `epoch`.

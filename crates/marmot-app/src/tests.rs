@@ -2228,18 +2228,40 @@ async fn recovery_warning_is_hidden_for_terminal_groups_but_not_repairable_group
         .expect("eligible fixture members");
     let storage = app.account_storage("alice").unwrap();
     let original = storage.get_group(&group_id).unwrap();
+    let mut unrecoverable = original.clone();
+    unrecoverable.unrecoverable = true;
+    storage.put_group(&unrecoverable).unwrap();
+    let request_id = [0x41; 32];
+    let future = crate::unix_now_seconds() + 3_600;
     storage
-        .app_storage()
-        .record_recovery_evidence(
-            &[storage_sqlite::StoredEpochStallEvidence {
-                group_id_hex: hex::encode(group_id.as_slice()),
-                stalled_epoch: original.epoch.0,
-                fruitless_completions: 3,
-                fruitless_reported: true,
-                last_arm_at_ms: 1,
-            }],
-            3,
-        )
+        .put_group_recovery(&storage_sqlite::GroupRecoveryRecord {
+            group_id: group_id.clone(),
+            request_id,
+            role: storage_sqlite::GroupRecoveryRole::Recipient,
+            peer: cgka_traits::MemberId::new(vec![1; 32]),
+            leaf_index: 0,
+            local_state_token: Some([2; 32]),
+            expires_at: future,
+            retry_at: future,
+            attempts: 32,
+            total_attempts: 32,
+            candidate_set_hash: None,
+            native_epoch: Some(original.epoch),
+            observed_epoch: None,
+            remote_rearmed: false,
+            commit_started_at: None,
+            phase: storage_sqlite::GroupRecoveryPhase::Parked,
+            message: cgka_traits::group_recovery::GroupRecoveryMessage {
+                group_id: group_id.clone(),
+                request_id,
+                expires_at: future,
+                body: cgka_traits::group_recovery::GroupRecoveryBody::Request {
+                    device_key_hash: [3; 32],
+                },
+            },
+            outbound: None,
+            commit_id: None,
+        })
         .unwrap();
     assert!(
         client
@@ -2279,7 +2301,7 @@ async fn recovery_warning_is_hidden_for_terminal_groups_but_not_repairable_group
 /// A current-epoch message from another device of this account proves the
 /// group is healthy, exactly like one from another account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sibling_device_message_clears_the_recovery_warning() {
+async fn sibling_device_message_clears_the_epoch_stall_run() {
     let dir = tempfile::tempdir().unwrap();
     AccountHome::open(dir.path())
         .create_account("alice")
@@ -2294,25 +2316,17 @@ async fn sibling_device_message_clears_the_recovery_warning() {
         .operation
         .expect("eligible fixture members");
     let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
-    app.account_storage("alice")
-        .unwrap()
-        .app_storage()
-        .record_recovery_evidence(
-            &[storage_sqlite::StoredEpochStallEvidence {
-                group_id_hex: hex::encode(group_id.as_slice()),
-                stalled_epoch: epoch.0,
-                fruitless_completions: 3,
-                fruitless_reported: true,
-                last_arm_at_ms: 1,
-            }],
-            3,
-        )
-        .unwrap();
+    let _ = client
+        .history_recovery
+        .test_state()
+        .epoch_stall
+        .observe_resource_refusal(group_id.clone(), epoch, 1);
     assert!(
         client
-            .group_recovery_status(&group_id)
-            .unwrap()
-            .automatic_recovery_failed
+            .history_recovery
+            .test_state()
+            .epoch_stall
+            .has_signalled_at(&group_id, epoch)
     );
 
     let effects = marmot_session::AccountDeviceEffects {
@@ -2332,9 +2346,10 @@ async fn sibling_device_message_clears_the_recovery_warning() {
     client.observe_recovery_health(&effects).unwrap();
     assert!(
         !client
-            .group_recovery_status(&group_id)
-            .unwrap()
-            .automatic_recovery_failed
+            .history_recovery
+            .test_state()
+            .epoch_stall
+            .has_signalled_at(&group_id, epoch)
     );
 }
 
@@ -20363,21 +20378,7 @@ async fn invite_recovery_failure_preserves_committed_effects_and_results() {
             .unwrap()
             .operation
             .expect("eligible fixture members");
-        let storage = app.account_storage("alice").unwrap().app_storage();
         let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
-        storage
-            .record_recovery_evidence(
-                &[storage_sqlite::StoredEpochStallEvidence {
-                    group_id_hex: hex::encode(group_id.as_slice()),
-                    stalled_epoch: epoch.0,
-                    fruitless_completions: 3,
-                    fruitless_reported: true,
-                    last_arm_at_ms: 1,
-                }],
-                3,
-            )
-            .unwrap();
-        assert!(storage.automatic_recovery_failed(&group_id).unwrap());
         client.pending_group_projection_updates.clear();
         let mut effects = a_refusal_riding_a_rolled_back_publish(&group_id);
         if !failed_publish {
@@ -20446,8 +20447,12 @@ async fn invite_recovery_failure_preserves_committed_effects_and_results() {
             "one-shot recovery evidence must be observed"
         );
         assert!(
-            !storage.automatic_recovery_failed(&group_id).unwrap(),
-            "committed health evidence must clear the warning"
+            !client
+                .history_recovery
+                .test_state()
+                .epoch_stall
+                .has_signalled_at(&group_id, epoch),
+            "committed health evidence must clear the in-memory stall state"
         );
         // Both boundaries persist the warning projection. A failed publish
         // also buffers the committed join before returning the primary error.
@@ -26714,6 +26719,136 @@ async fn group_changes_refuse_while_epoch_gap_recovery_holds_the_group() {
     assert!(!client.acknowledge_group_catching_up(&group_id).unwrap());
     client
         .update_group_profile(&group_id, Some("caught up"), None)
+        .await
+        .unwrap();
+}
+
+/// GroupCatchingUp is bounded: it lifts once automatic epoch-gap recovery
+/// gives up (parks after exhausting return visits or is dismissed) or once
+/// 24 hours pass since the gap opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_catching_up_lifts_when_parked_dismissed_or_past_hold_window() {
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let mut client = app.client("alice").await.unwrap();
+    let group_id = client
+        .create_group("bounded gate", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group_id.as_slice());
+    let epoch = client.runtime.group_record(&group_id).unwrap().epoch;
+    let account_storage = app.account_storage("alice").unwrap();
+    let storage = account_storage.app_storage();
+
+    // 1. Active gap gates commits and accepts acknowledgement.
+    let intent = storage_sqlite::StoredEpochBackfillIntent {
+        group_id_hex: group_hex.clone(),
+        stalled_epoch: epoch.0,
+    };
+    storage
+        .arm_epoch_backfill_intents(std::slice::from_ref(&intent))
+        .unwrap();
+    assert_group_catching_up(
+        client
+            .update_group_profile(&group_id, Some("blocked"), None)
+            .await,
+        &group_hex,
+        "active epoch gap must gate",
+    );
+
+    // 2. Once automatic epoch-gap recovery parks (gives up), the gate lifts.
+    let ticket = storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("armed gap")
+        .ticket;
+    crate::client::history_recovery::history_notices::park_recovery_for_test(
+        &account_storage,
+        ticket.id,
+    );
+    assert!(
+        !client.acknowledge_group_catching_up(&group_id).unwrap(),
+        "a parked gap must not require catching-up acknowledgement"
+    );
+    client
+        .update_group_profile(&group_id, Some("after park"), None)
+        .await
+        .unwrap();
+
+    // 3. Re-arm at the new epoch, park, dismiss the history notice: gate stays lifted.
+    let epoch2 = client.runtime.group_record(&group_id).unwrap().epoch;
+    storage
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: group_hex.clone(),
+            stalled_epoch: epoch2.0,
+        }])
+        .unwrap();
+    let ticket2 = storage
+        .recovery_epoch_gap(group_id.as_slice())
+        .unwrap()
+        .expect("second armed gap")
+        .ticket;
+    crate::client::history_recovery::history_notices::park_recovery_for_test(
+        &account_storage,
+        ticket2.id,
+    );
+    let notices = client.group_recovery_status(&group_id).unwrap();
+    assert!(!notices.history_notice_ids.is_empty());
+    assert!(
+        client
+            .dismiss_history_notice(&notices.history_notice_ids[0])
+            .unwrap()
+    );
+    assert!(!client.acknowledge_group_catching_up(&group_id).unwrap());
+    client
+        .update_group_profile(&group_id, Some("after dismiss"), None)
+        .await
+        .unwrap();
+
+    // 4. Re-arming at a higher epoch after dismissal resets `opened_at_ms` so
+    // a genuinely new gap weeks later still gets a full 24h hold window; then
+    // aging that active gap past 24h lifts the gate.
+    let weeks_ago_ms =
+        crate::client::epoch_stall_now_ms().saturating_sub(14 * 24 * 60 * 60 * 1_000);
+    storage
+        .execute_batch_for_test(&format!(
+            "UPDATE account_recovery_epoch_gaps SET opened_at_ms = {weeks_ago_ms}"
+        ))
+        .unwrap();
+    let epoch3 = client.runtime.group_record(&group_id).unwrap().epoch;
+    storage
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: group_hex.clone(),
+            stalled_epoch: epoch3.0,
+        }])
+        .unwrap();
+    assert_group_catching_up(
+        client
+            .update_group_profile(&group_id, Some("active again"), None)
+            .await,
+        &group_hex,
+        "fresh active gap after old dismissed gap must reset opened_at_ms and gate",
+    );
+    let expired_ms =
+        crate::client::epoch_stall_now_ms().saturating_sub(24 * 60 * 60 * 1_000 + 1_000);
+    storage
+        .execute_batch_for_test(&format!(
+            "UPDATE account_recovery_epoch_gaps SET opened_at_ms = {expired_ms}"
+        ))
+        .unwrap();
+    assert!(
+        !client.acknowledge_group_catching_up(&group_id).unwrap(),
+        "an active gap past the 24h cap must not require catching-up acknowledgement"
+    );
+    client
+        .update_group_profile(&group_id, Some("after 24h cap"), None)
         .await
         .unwrap();
 }

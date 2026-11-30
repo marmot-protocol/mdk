@@ -192,12 +192,21 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
         let fresh = SqliteAccountStorage::in_memory().unwrap();
         assert_eq!(schema(&conn), schema(&fresh.lock().unwrap()));
         assert!(fresh.was_created_empty().unwrap());
-        // The member-capability cache v0.10.4 kept is dropped (0121).
-        assert!(
-            !schema(&conn)
-                .iter()
-                .any(|row| row[1] == Value::Text("cgka_member_capabilities".into()))
-        );
+        // The member-capability cache v0.10.4 kept is dropped (0121), and the
+        // dead Gen-1/Gen-2 epoch-gap tables are dropped (0232).
+        for dropped in [
+            "cgka_member_capabilities",
+            "app_epoch_stall_evidence",
+            "app_group_recovery_failures",
+            "account_recovery_epoch_gap_retries",
+        ] {
+            assert!(
+                !schema(&conn)
+                    .iter()
+                    .any(|row| row[1] == Value::Text(dropped.into())),
+                "{dropped} must be dropped on upgrade"
+            );
+        }
 
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -209,10 +218,9 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
         for table in [
             "account_recovery_obligations",
             "account_recovery_scopes",
+            "account_recovery_epoch_gaps",
             "account_delivery_loss_evidence",
             "account_delivery_spill",
-            "app_epoch_stall_evidence",
-            "app_group_recovery_failures",
         ] {
             assert_eq!(count(&conn, table), 0, "{table} must start empty");
         }

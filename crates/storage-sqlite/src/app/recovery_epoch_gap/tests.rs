@@ -123,8 +123,7 @@ fn epoch_gap_visits_survive_reopen_and_fence_stale_or_duplicate_work() {
         gap(&app) == ticket,
         "same-epoch polling cannot create fresh authority"
     );
-    crate::app::account_recovery::arm_released_epoch_tx(&app.lock().unwrap(), &[0x0a], 1, 1001)
-        .unwrap();
+    arm_released_epoch_tx(&app.lock().unwrap(), &[0x0a], 1, 1001).unwrap();
     let revised = gap(&app);
     assert!(revised != ticket);
     assert_eq!(app.recovery_epoch_gap_retry(ticket).unwrap(), None);
@@ -145,6 +144,18 @@ fn epoch_gap_visits_survive_reopen_and_fence_stale_or_duplicate_work() {
     assert!(
         app.begin_recovery_epoch_gap_retry(ticket, &floors, 1030)
             .unwrap()
+    );
+    // A same-epoch or older released receipt arriving while a visit is already
+    // in flight must NOT bump `revision`, so the active visit can finish cleanly.
+    arm_released_epoch_tx(&app.lock().unwrap(), &[0x0a], 1, 1031).unwrap();
+    assert!(
+        gap(&app) == ticket,
+        "released receipt during an in-flight visit must not invalidate its revision"
+    );
+    arm_released_epoch_tx(&app.lock().unwrap(), &[0x0a], 0, 1032).unwrap();
+    assert!(
+        gap(&app) == ticket,
+        "lower-epoch released receipt during an in-flight visit must not invalidate its revision"
     );
     let mark = app.recovery_coverage_mark().unwrap();
     drop(app);
@@ -195,20 +206,26 @@ fn epoch_gap_visits_survive_reopen_and_fence_stale_or_duplicate_work() {
             .unwrap()
     );
 
-    crate::app::account_recovery::arm_released_epoch_tx(&app.lock().unwrap(), &[0x0a], 2, 1042)
-        .unwrap();
-    let revised = gap(&app);
-    assert!(revised != newer);
+    // Same-epoch released receipt must NOT un-park or bump the revision of an
+    // already-exhausted gap (no HistoryNotice park -> unpark -> re-park flicker).
+    arm_released_epoch_tx(&app.lock().unwrap(), &[0x0a], 2, 1042).unwrap();
     assert!(
-        !app.begin_recovery_epoch_gap_retry(revised, &floors, 9999)
+        gap(&app) == newer,
+        "same-epoch receipt must not revise or un-park an exhausted gap"
+    );
+    let notices_after_release = app.parked_group_recovery_obligations(&[0x0a]).unwrap();
+    assert_eq!(notices_after_release.len(), 1);
+    assert!(notices_after_release[0].ticket == newer);
+    assert!(
+        !app.begin_recovery_epoch_gap_retry(newer, &floors, 9999)
             .unwrap()
     );
     assert!(
-        app.recovery_epoch_gap_retry(revised)
+        app.recovery_epoch_gap_retry(newer)
             .unwrap()
             .unwrap()
             .exhausted,
-        "same-epoch receipt revisions cannot reset an exhausted budget"
+        "same-epoch receipt cannot reset an exhausted budget"
     );
     app.rearm_all_recovery_units().unwrap();
     let explicit = gap(&app);
@@ -238,4 +255,82 @@ fn epoch_gap_visits_survive_reopen_and_fence_stale_or_duplicate_work() {
         None,
         "epoch recovery deletes its visit state"
     );
+}
+
+#[test]
+fn scoped_epoch_gap_visit_preserves_best_effort_coverage_and_group_delete_purges_row() {
+    use cgka_traits::storage::GroupStorage;
+
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    let group = crate::base::test_support::gid(9);
+    store
+        .put_group(&crate::base::test_support::sample_group(
+            group.clone(),
+            4,
+            1,
+        ))
+        .unwrap();
+    let route = TransportReconciliationRoute::Group([9; 32]);
+    let required = "wss://required.example";
+    let best_effort = "wss://best-effort.example";
+    app.widen_recovery_coverage_goals(std::slice::from_ref(&route), 100, CopyFloorReason::Clamp)
+        .unwrap();
+    for relay in [required, best_effort] {
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: &route,
+                relay,
+                since_seconds: 100,
+                until_seconds: 1000,
+                proof: RecoveryCoverageProof::SweepSlice,
+            }],
+            1000,
+        )
+        .unwrap();
+    }
+    app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+        group_id_hex: hex::encode(group.as_slice()),
+        stalled_epoch: 4,
+    }])
+    .unwrap();
+    let gap = app
+        .recovery_epoch_gap(group.as_slice())
+        .unwrap()
+        .expect("Gen-3 epoch gap row");
+    let required_relays = vec![required.to_owned()];
+    assert!(
+        app.begin_recovery_epoch_gap_retry_scoped(
+            gap.ticket,
+            &[RecoveryEpochGapScope {
+                route: &route,
+                since_seconds: 800,
+                relays: &required_relays,
+            }],
+            1000,
+        )
+        .unwrap()
+    );
+    // Required relay lost [800, 1000] but kept older [100, 799].
+    assert!(
+        app.recovery_coverage_covers(&route, &[required.into()], 100, 799)
+            .unwrap(),
+        "proved history before the bounded visit floor must stay covered"
+    );
+    assert!(
+        !app.recovery_coverage_covers(&route, &[required.into()], 800, 1000)
+            .unwrap(),
+        "required relay must be uncovered inside the bounded visit window"
+    );
+    // Best-effort relay kept its full proved coverage untouched.
+    assert!(
+        app.recovery_coverage_covers(&route, &[best_effort.into()], 100, 1000)
+            .unwrap(),
+        "best-effort relay coverage must not be wiped by a required-only epoch-gap visit"
+    );
+
+    // Group deletion cleanly purges the Gen-3 epoch-gap row.
+    store.delete_group(&group).unwrap();
+    assert!(app.recovery_epoch_gap(group.as_slice()).unwrap().is_none());
+    assert!(app.pending_epoch_backfill_intents().unwrap().is_empty());
 }

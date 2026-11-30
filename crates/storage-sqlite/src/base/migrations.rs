@@ -448,6 +448,8 @@ mod migration_0229_unsealed_welcome;
 mod migration_0230_recovery_hot_path_indexes;
 #[path = "migrations/0231_link_chat_closed_count.rs"]
 mod migration_0231_link_chat_closed_count;
+#[path = "migrations/0232_epoch_gap_gen3.rs"]
+mod migration_0232_epoch_gap_gen3;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1688,6 +1690,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0231_link_chat_closed_count",
         suspend_foreign_keys: &[],
         apply: migration_0231_link_chat_closed_count::apply,
+    },
+    Migration {
+        version: 232,
+        name: "0232_epoch_gap_gen3",
+        suspend_foreign_keys: &[],
+        apply: migration_0232_epoch_gap_gen3::apply,
     },
 ];
 
@@ -4735,11 +4743,6 @@ mod tests {
             foreign_key(&conn, "account_recovery_obligations", "group_id"),
             Some(("cgka_groups".to_owned(), "CASCADE".to_owned())),
             "durable recovery intent must survive projection deletion but cascade with its protocol group"
-        );
-        assert_eq!(
-            foreign_key(&conn, "app_epoch_stall_evidence", "group_id"),
-            Some(("cgka_groups".to_owned(), "CASCADE".to_owned())),
-            "frozen-epoch evidence is bounded by its protocol group and cascades with it"
         );
 
         // An opened store enforces these declarations.

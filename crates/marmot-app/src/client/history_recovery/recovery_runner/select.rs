@@ -5,13 +5,15 @@
 //! and the runner's memory: the class (held open conversation windows, then
 //! open conversation windows and the inbox, then background held groups, then
 //! everything else, then best-effort relays), then units not yet served this
-//! round, then the smallest route debt, then the relay furthest behind on its
-//! route, then the least recently served. A class always goes before the next
-//! one. Within a class, every eligible unit runs once per round, so a large
-//! group is served every round and cannot starve small debts. A held group
-//! stays ahead of unfenced peers in its tier only until its fence clears,
-//! which bounds its debt. A re-check ([`super::recheck`]) runs only when no
-//! debt unit is eligible, least recently served first.
+//! round, then healthy relays (`unreachable_streak == 0`) ahead of degraded
+//! relays (`unreachable_streak > 0`), then the smallest route debt, then the
+//! relay furthest behind on its route, then the least recently served. A class
+//! always goes before the next one. Within a class, every eligible unit runs
+//! once per round, so a large group is served every round and cannot starve
+//! small debts. A held group stays ahead of unfenced peers in its tier only
+//! until its fence clears, which bounds its debt. A re-check
+//! ([`super::recheck`]) runs only when no debt unit is eligible, healthy
+//! relays first and least recently served first.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,8 +49,16 @@ pub(super) struct Candidate {
     /// The first owed second: where this relay stands on its route.
     pub(super) position: u64,
     pub(super) last_served_at: Option<u64>,
-    /// The earliest second it may run: its backoff or its relay's cooldown.
+    /// The earliest second the unit itself may run (its backoff or re-check
+    /// schedule, separate from its relay's cooldown).
     pub(super) due_at: u64,
+    /// Relay's current consecutive unreachable streak (`0` when healthy).
+    pub(super) relay_unreachable_streak: u32,
+    /// Relay's active cooldown `(since, until)` with `until > now`, if any.
+    pub(super) relay_cooldown: Option<(u64, u64)>,
+    /// Largest `observed_cap` seen on any current unit of this relay during
+    /// the survey, supplying relay-wide count-proof evidence without extra SQL.
+    pub(super) relay_observed_cap: Option<u32>,
     /// It waits for new evidence, not for time: a broken unit without a probe,
     /// a suspended group, or a relay staging holds back. Or for admission: a
     /// group it cannot drain, whose hold or wait ends at admission's own due
@@ -110,6 +120,13 @@ pub(super) struct Memory {
     recheck_holds: BTreeMap<UnitKey, (u64, u32)>,
     /// Re-checks served in the current explicit pass.
     rechecks_served: BTreeSet<UnitKey>,
+    /// Bounded reconnect probes for relays currently in a durable cooldown
+    /// spell `(cooldown_since_seconds, armed)`. At most one probe per
+    /// continuous outage spell (`cooldown_since`) bypasses an active cooldown:
+    /// a legitimate reconnect after an outage wakes immediately, while rapid
+    /// 5-second reconnect flaps cannot re-arm a spent probe or reset
+    /// exponential backoff before a recovery attempt actually answers.
+    reconnect_probes: BTreeMap<String, (u64, bool)>,
 }
 
 impl Memory {
@@ -126,12 +143,85 @@ impl Memory {
         self.best_effort.clear();
         self.uncomparable.clear();
         self.recheck_holds.clear();
+        self.reconnect_probes.clear();
     }
 
-    pub(super) fn relay_reconnected(&mut self, relay: &str) {
+    pub(super) fn relay_reconnected(&mut self, relay: &str, cooldown: Option<(u64, bool)>) {
         self.best_effort.retain(|key, _| key.relay != relay);
         self.uncomparable.remove(relay);
         self.recheck_holds.retain(|key, _| key.relay != relay);
+        match cooldown {
+            // Active cooldown: arm at most one probe per continuous outage
+            // spell (`spell_since`). A spell already armed or spent stays as is.
+            Some((spell_since, true)) => match self.reconnect_probes.get(relay).copied() {
+                Some((seen_since, _)) if seen_since == spell_since => {}
+                _ => {
+                    self.reconnect_probes
+                        .insert(relay.to_owned(), (spell_since, true));
+                }
+            },
+            // Expired cooldown whose outage spell has not yet answered: keep
+            // any spent marker for this spell so a subsequent failure and flap
+            // cannot re-arm a probe for the same spell.
+            Some((spell_since, false)) => {
+                if self
+                    .reconnect_probes
+                    .get(relay)
+                    .is_some_and(|&(seen_since, _)| seen_since != spell_since)
+                {
+                    self.reconnect_probes.remove(relay);
+                }
+            }
+            // No durable outage spell: clear any old marker.
+            None => {
+                self.reconnect_probes.remove(relay);
+            }
+        }
+    }
+
+    /// The outage spell's `cooldown_since` if `candidate` holds an armed
+    /// reconnect probe for its relay's active cooldown.
+    pub(super) fn probe_since(&self, candidate: &Candidate) -> Option<u64> {
+        candidate
+            .relay_cooldown
+            .map(|(since, _)| since)
+            .filter(|&since| {
+                matches!(
+                    self.reconnect_probes.get(&candidate.key.relay),
+                    Some(&(armed_since, true)) if armed_since == since
+                )
+            })
+    }
+
+    /// Effective cooldown due second for `candidate` (`0` when no cooldown is
+    /// active or an armed reconnect probe bypasses it).
+    pub(super) fn cooldown_due(&self, candidate: &Candidate) -> u64 {
+        match candidate.relay_cooldown {
+            Some(_) if self.probe_since(candidate).is_some() => 0,
+            Some((_, until)) => until,
+            None => 0,
+        }
+    }
+
+    /// Consume an armed reconnect probe as soon as its attempt begins so a
+    /// timeout (`Unanswered`), refusal, failure, or cancellation can never
+    /// spin on the same probe.
+    pub(super) fn spend_reconnect_probe(&mut self, relay: &str, probe_since: Option<u64>) {
+        if let Some(since) = probe_since {
+            self.reconnect_probes
+                .insert(relay.to_owned(), (since, false));
+        }
+    }
+
+    /// Clear any reconnect-probe marker once a recovery attempt actually
+    /// answered and cleared the relay's durable outage spell in storage.
+    pub(super) fn settle_reconnect_probe(&mut self, relay: &str, outcome: RecoveryUnitOutcome) {
+        if matches!(
+            outcome,
+            RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::NoProgress
+        ) {
+            self.reconnect_probes.remove(relay);
+        }
     }
 
     /// Whether the relay may compare.
@@ -235,23 +325,42 @@ pub(super) fn suspended(route: &RunnerRoute) -> bool {
     route.unrecoverable
 }
 
-/// When the relay's cooldown ends, if one is running at `now`.
-pub(super) fn cooldown_until(
+/// One relay's survey health read once per survey turn.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RelaySurveyHealth {
+    pub(super) unreachable_streak: u32,
+    /// Active cooldown `(since, until)` with `until > now`.
+    pub(super) cooldown: Option<(u64, u64)>,
+}
+
+impl RelaySurveyHealth {
+    /// Whether this relay's active cooldown blocks an attempt not authorized
+    /// by a matching reconnect probe.
+    pub(super) fn blocks_attempt(self, allow_cooldown_probe_since: Option<u64>) -> bool {
+        self.cooldown
+            .is_some_and(|(since, _)| allow_cooldown_probe_since != Some(since))
+    }
+}
+
+/// Read the relay's current unreachable streak and active cooldown at `now`.
+pub(super) fn relay_health(
     app: &SqliteAppStorage,
-    seen: &mut BTreeMap<String, Option<u64>>,
+    seen: &mut BTreeMap<String, RelaySurveyHealth>,
     relay: &str,
     now: u64,
-) -> StorageResult<Option<u64>> {
-    if let Some(until) = seen.get(relay) {
-        return Ok(*until);
+) -> StorageResult<RelaySurveyHealth> {
+    if let Some(health) = seen.get(relay) {
+        return Ok(*health);
     }
-    let until = app
+    let health = app
         .recovery_relay_health(relay)?
-        .and_then(|health| health.cooldown)
-        .map(|(_, until)| until)
-        .filter(|until| *until > now);
-    seen.insert(relay.to_owned(), until);
-    Ok(until)
+        .map(|health| RelaySurveyHealth {
+            unreachable_streak: health.unreachable_streak,
+            cooldown: health.cooldown.filter(|&(_, until)| until > now),
+        })
+        .unwrap_or_default();
+    seen.insert(relay.to_owned(), health);
+    Ok(health)
 }
 
 /// Per-unit endpoints for passive background work, by the MLS group its
@@ -276,7 +385,7 @@ pub(super) fn survey(
     let paused_until = app
         .recovery_account_paused_until(&policy.unit, now)?
         .filter(|until| *until > now);
-    let mut cooldowns = BTreeMap::new();
+    let mut relay_healths = BTreeMap::new();
     let mut admission = Admission::new(turn);
     let fenced = admission.fenced_routes()?;
     let mut current_windows = BackgroundWindows::new();
@@ -329,8 +438,19 @@ pub(super) fn survey(
     let mut candidates = Vec::new();
     let mut catching_up = BTreeSet::new();
     let mut unit_states = BTreeMap::new();
+    // Share observed caps only across units of the same route kind on the same
+    // relay (Inbox kind-1059 queries vs Group kind-445/#h queries) so a relay
+    // with per-kind query caps cannot cross-certify another kind's slices.
+    let mut relay_observed_caps = BTreeMap::<(String, bool), u32>::new();
     for ((route, key, best_effort, fetch_until, _), (debt, unit)) in units.into_iter().zip(debts) {
         if let Some(unit) = &unit {
+            if let Some(cap) = unit.observed_cap {
+                let is_inbox = matches!(route.route, TransportReconciliationRoute::Inbox);
+                relay_observed_caps
+                    .entry((key.relay.clone(), is_inbox))
+                    .and_modify(|max| *max = (*max).max(cap))
+                    .or_insert(cap);
+            }
             unit_states.insert(key.clone(), unit.clone());
         }
         let Some(first) = debt.first() else {
@@ -348,7 +468,7 @@ pub(super) fn survey(
                 (unit.next_attempt_at_seconds, parked, parked && !unit.probe)
             }
         };
-        let cooldown = cooldown_until(app, &mut cooldowns, &key.relay, now)?;
+        let health = relay_health(app, &mut relay_healths, &key.relay, now)?;
         // Nothing is fetched for a group admission cannot drain, and
         // staging holds a relay back until the group's laggard advances or
         // leaves the admission frontier.
@@ -367,10 +487,19 @@ pub(super) fn survey(
             owed_seconds,
             position: first.since_seconds,
             last_served_at: unit.as_ref().and_then(|unit| unit.last_served_at_seconds),
-            due_at: retry_at.max(cooldown.unwrap_or(0)),
+            due_at: retry_at,
+            relay_unreachable_streak: health.unreachable_streak,
+            relay_cooldown: health.cooldown,
+            relay_observed_cap: None,
             blocked: broken || suspended(route) || held_back,
             recheck: false,
         });
+    }
+    for candidate in &mut candidates {
+        let is_inbox = matches!(candidate.key.route, TransportReconciliationRoute::Inbox);
+        candidate.relay_observed_cap = relay_observed_caps
+            .get(&(candidate.key.relay.clone(), is_inbox))
+            .copied();
     }
     if let Some((_, previous)) = &mut windows {
         **previous = current_windows;
@@ -395,7 +524,7 @@ pub(super) fn survey(
             stalled,
             &mut admission,
             &unit_states,
-            &mut cooldowns,
+            &mut relay_healths,
         )?,
         paused_until,
         fenced: fenced.into_keys().collect(),
@@ -461,7 +590,10 @@ pub(super) fn pick(
             .local
             .get(&candidate.key)
             .map_or(0, |(until, _)| *until);
-        let due = candidate.due_at.max(held);
+        let due = candidate
+            .due_at
+            .max(memory.cooldown_due(&candidate))
+            .max(held);
         if due > now {
             next_due = Some(next_due.map_or(due, |next| next.min(due)));
             continue;
@@ -503,6 +635,7 @@ pub(super) fn pick(
         (
             class(candidate, hints),
             memory.served.contains(&candidate.key),
+            candidate.relay_unreachable_streak > 0,
             route_size
                 .get(&candidate.key.route)
                 .copied()
@@ -526,8 +659,9 @@ pub(super) fn pick(
     Pick::Unit(chosen)
 }
 
-/// Pick a due re-check, least recently served first, once no debt unit is
-/// eligible. `next_due` is the debt's; the re-checks' due times join it.
+/// Pick a due re-check, healthy relays first and least recently served first,
+/// once no debt unit is eligible. `next_due` is the debt's; the re-checks' due
+/// times join it.
 fn pick_recheck(
     rechecks: Vec<Candidate>,
     memory: &mut Memory,
@@ -547,7 +681,10 @@ fn pick_recheck(
             .recheck_holds
             .get(&candidate.key)
             .map_or(0, |(until, _)| *until);
-        let due = candidate.due_at.max(held);
+        let due = candidate
+            .due_at
+            .max(memory.cooldown_due(&candidate))
+            .max(held);
         if due > now {
             next_due = Some(next_due.map_or(due, |next| next.min(due)));
             continue;
@@ -555,7 +692,16 @@ fn pick_recheck(
         eligible.push(candidate);
     }
     let Some(chosen) = eligible.into_iter().min_by(|left, right| {
-        (left.last_served_at, &left.key).cmp(&(right.last_served_at, &right.key))
+        (
+            left.relay_unreachable_streak > 0,
+            left.last_served_at,
+            &left.key,
+        )
+            .cmp(&(
+                right.relay_unreachable_streak > 0,
+                right.last_served_at,
+                &right.key,
+            ))
     }) else {
         return Pick::Idle { next_due };
     };
@@ -600,6 +746,7 @@ pub(super) struct SweepPlan {
 /// plans with the caps the relay last published, so a document that fails
 /// to load does not sweep a relay as if it had none. `compares` is
 /// whether the relay may compare a group's debt; the inbox's always compares.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn begin(
     turn: &DebtTurn<'_>,
     key: &UnitKey,
@@ -608,6 +755,8 @@ pub(super) fn begin(
     compares: bool,
     policy: &RecoveryRunnerPolicy,
     fetch_until: Option<u64>,
+    relay_observed_cap: Option<u32>,
+    allow_cooldown_probe_since: Option<u64>,
 ) -> StorageResult<Option<SweepPlan>> {
     let app = turn.app;
     let now = turn.now;
@@ -632,7 +781,8 @@ pub(super) fn begin(
     if app
         .recovery_account_paused_until(&policy.unit, now)?
         .is_some_and(|until| until > now)
-        || cooldown_until(app, &mut BTreeMap::new(), &key.relay, now)?.is_some()
+        || relay_health(app, &mut BTreeMap::new(), &key.relay, now)?
+            .blocks_attempt(allow_cooldown_probe_since)
     {
         return Ok(None);
     }
@@ -707,6 +857,10 @@ pub(super) fn begin(
         let planned: Option<RecoveryRelayCaps> = caps.map(recovery_caps);
         app.begin_recovery_unit_attempt(&key.route, &key.relay, planned, now)?;
     }
+    let observed_cap = unit
+        .as_ref()
+        .and_then(|unit| unit.observed_cap)
+        .max(relay_observed_cap);
     Ok(Some(SweepPlan {
         key: key.clone(),
         route,
@@ -717,7 +871,7 @@ pub(super) fn begin(
             .and_then(|unit| unit.slice_width_seconds)
             .unwrap_or(policy.sweep.initial_delta),
         caps,
-        observed_cap: unit.as_ref().and_then(|unit| unit.observed_cap),
+        observed_cap,
         mark,
         compare,
         prior: unit,

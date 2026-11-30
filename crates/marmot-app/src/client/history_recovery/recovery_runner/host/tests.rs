@@ -2409,9 +2409,9 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
     crate::tests::make_group_terminal(&client, &left, false);
     let storage = app.account_storage("alice").unwrap().app_storage();
 
-    // What a 0.14.0 build leaves: each gap satisfied, the stalled group's
-    // stall evidence, and a conversion it never ran (the open above
-    // converted before these rows existed, so its marker is rewound).
+    // What migration 0232 leaves after reopening pre-conversion `state = 1`
+    // epoch gaps into `account_recovery_epoch_gaps`: each gap pending at
+    // revision 2 before the host drops the recovered and left groups' rows.
     let now = unix_now_seconds();
     let gaps = [
         (&stalled, stalled_epoch, [0x51_u8; 16]),
@@ -2422,48 +2422,28 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
     for (group, stalled_at, id) in &gaps {
         faults
             .execute(
-                "INSERT INTO account_recovery_obligations (id, demand_key, cause, group_id,
-                     stalled_epoch, created_at_ms, updated_at_ms, state)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?5, 1)",
+                "INSERT INTO account_recovery_epoch_gaps (
+                     group_id, id, revision, stalled_epoch, evidence_floor_epoch,
+                     opened_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, 2, ?3, ?3, ?4, ?4)",
                 rusqlite::params![
-                    id.as_slice(),
-                    format!("epoch:{}", hex::encode(group.as_slice())),
                     group.as_slice(),
+                    id.as_slice(),
                     i64::try_from(*stalled_at).unwrap(),
                     i64::try_from(now * 1000).unwrap(),
                 ],
             )
             .unwrap();
     }
-    faults
-        .execute(
-            "INSERT INTO app_epoch_stall_evidence (group_id, stalled_epoch,
-                 fruitless_completions, fruitless_reported, last_arm_at_ms, updated_at)
-             VALUES (?1, ?2, 0, 0, ?3, ?4)",
-            rusqlite::params![
-                stalled.as_slice(),
-                i64::try_from(stalled_epoch).unwrap(),
-                i64::try_from(now * 1000).unwrap(),
-                i64::try_from(now).unwrap(),
-            ],
-        )
-        .unwrap();
     // Every gap the runner begins a visit on.
     faults
         .execute_batch(
             "CREATE TABLE test_gap_visits (obligation_id BLOB NOT NULL);
-             CREATE TRIGGER test_log_gap_visit AFTER INSERT ON account_recovery_epoch_gap_retries
-             BEGIN INSERT INTO test_gap_visits VALUES (NEW.obligation_id); END;",
+             CREATE TRIGGER test_log_gap_visit AFTER UPDATE OF visits ON account_recovery_epoch_gaps
+             WHEN NEW.visits > OLD.visits
+             BEGIN INSERT INTO test_gap_visits VALUES (NEW.id); END;",
         )
         .unwrap();
-    assert!(
-        storage
-            .pending_recovery_demands()
-            .unwrap()
-            .iter()
-            .all(|demand| demand.cause != RecoveryCause::EpochGap),
-        "the runner never reads a satisfied gap"
-    );
     app.relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
@@ -2479,20 +2459,12 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
     let mut client = app.client("alice").await.unwrap();
     assert!(client.has_in_place_recovery_runner());
     assert!(!storage.recovery_conversion_pending().unwrap());
-    assert!(
-        client
-            .history_recovery
-            .state
-            .epoch_stall
-            .has_signalled_at(&stalled, cgka_traits::EpochId(stalled_epoch)),
-        "the restored evidence leaves no arm at the stalled epoch"
-    );
     let gap = storage
         .pending_recovery_demands()
         .unwrap()
         .into_iter()
         .find(|demand| demand.group_id.as_deref() == Some(stalled.as_slice()))
-        .expect("conversion reopened the stalled group's gap");
+        .expect("reopened stalled group gap survives open");
     assert_eq!(gap.eligibility, storage_sqlite::RecoveryEligibility::Ready);
     assert_eq!(gap.ticket.revision, 2);
 
@@ -2617,6 +2589,47 @@ async fn admission_learns_an_event_was_refused_for_its_groups_resources() {
     )
     .await;
     assert_eq!(admitted, Ok(Admitted::NoTrace));
+}
+
+/// `AppClient::note_connectivity_restored` wakes an idle spawned recovery
+/// runner promptly so overdue work runs after mobile suspend/resume, and once
+/// its survey finds nothing owed the runner returns to quiescence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connectivity_restored_wakes_idle_recovery_runner() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let mut client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
+    let mut runner = client.spawn_recovery_runner().await.unwrap();
+    let mut surveyed = client.routing.subscribe_recovery_runner_catching_up();
+
+    // Serve startup turns (admission planning + initial survey) until the
+    // runner publishes its first survey and reaches idle, so the wake assertion
+    // below cannot be satisfied by a pending startup turn.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while surveyed.borrow().is_none() {
+            tokio::select! {
+                turn = runner.next_turn() => turn.serve(&mut client).await,
+                changed = surveyed.changed() => {
+                    changed.expect("runner survey watch stays open");
+                }
+            }
+        }
+    })
+    .await
+    .expect("startup survey must complete before signaling connectivity");
+    tokio::task::yield_now().await;
+
+    // Signal connectivity restored and verify the idle runner wakes promptly.
+    client.note_connectivity_restored().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), runner.next_turn())
+        .await
+        .expect("ConnectivityRestored must wake an idle recovery runner")
+        .serve(&mut client)
+        .await;
+
+    runner.stop(&mut client).await;
 }
 
 /// Sleep into the next wall-clock second. The ledger's clock is wall-clock

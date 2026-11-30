@@ -202,12 +202,13 @@ pub enum AppError {
     /// "disbanding" for it tells the user something false.
     #[error("this device was removed from the group; outbound work is blocked")]
     GroupRemoved(String),
-    /// The group may have moved past this device's local epoch and recovery has
-    /// not caught it up yet. A commit authored now could fork the group
-    /// (mdk#2258). Retryable once recovery clears the gap or the local epoch
-    /// moves past it. Or, after the user accepts that risk,
-    /// `acknowledge_group_catching_up` and retry. Dismissing the group's
-    /// history notice does not release it.
+    /// The group may have moved past this device's local epoch and automatic
+    /// epoch-gap recovery is still actively trying to catch it up. A commit
+    /// authored now could fork the group (mdk#2258). Retryable once recovery
+    /// clears the gap, gives up (parks or is dismissed), reaches its 24-hour
+    /// cap, or the local epoch moves past it. Or, after the user accepts that
+    /// risk during the active catch-up window, call
+    /// `acknowledge_group_catching_up` and retry.
     #[error("group is still catching up on missed changes; try again once it has synced")]
     GroupCatchingUp(String),
     /// The group's last change has been owed to a group relay for over two

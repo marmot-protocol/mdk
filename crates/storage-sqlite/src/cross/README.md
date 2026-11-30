@@ -9,7 +9,7 @@ the list only shrinks.
 
 | Module | The crossing | Called from |
 | --- | --- | --- |
-| `routes.rs` | Deleting a route's recovery inventory, NIP-77 reconciliation state, and all route-keyed recovery ledger/unit/staging state (plus exclusive relays and group copy state on group deletion) when the engine deletes a route or group | `protocol/storage/transport_routes.rs`, `protocol/storage/groups.rs`, `cross/wipe.rs` |
+| `routes.rs` | Deleting a route's recovery inventory, NIP-77 reconciliation state, and all route-keyed recovery ledger/unit/staging state (plus exclusive relays, group copy state, and Gen-3 epoch-gap state on group deletion) when the engine deletes a route or group | `protocol/storage/transport_routes.rs`, `protocol/storage/groups.rs`, `cross/wipe.rs` |
 | `groups.rs` | Lifting the media-secret retirement barrier when a forgotten group rejoins | `protocol/storage/groups.rs` |
 | `handles.rs` | Constructing the app handle, sharing file-keyed notification revisions, and installing TEMP triggers on app tables for app and protocol mutations | `protocol/handle.rs` (`from_opened`), callers of `app_storage()` |
 | `release.rs` | Message release for replay: whether an app owns the messages, retiring seen-ring and inventory entries, un-covering their seconds in the coverage ledger, arming or invalidating the recovery ledger | `protocol/storage/messages.rs` |
@@ -33,8 +33,8 @@ traits protocol code implements for it.
 These are schema, which step 4 does not change. The foreign keys and triggers stay on `allow-list.txt`; the others are
 not table references the test can see.
 
-- **Foreign keys:** `account_recovery_obligations`, `app_epoch_stall_evidence` and `app_group_recovery_failures`
-  reference `cgka_groups` and are deleted in cascade with a group (migrations 0092, 0055 and 0067).
+- **Foreign keys:** `account_recovery_obligations` references `cgka_groups` and is deleted in cascade with a group
+  (migration 0092).
 - **Triggers:** migration 0072 creates the 17 chat-list key triggers. Twelve on the engine's leave and disband tables
   rewrite `chat_list_rows`; five on `account_groups` and `chat_list_rows` read those engine tables.
 - **One migration ledger:** both sides' migrations run in one strictly ordered registry (`base/migrations.rs`), and the

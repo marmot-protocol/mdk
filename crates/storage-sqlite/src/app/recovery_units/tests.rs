@@ -371,7 +371,8 @@ fn no_progress_backs_off_doubling_and_breaks_at_the_budget() {
 
 /// An unreachable relay costs the unit no budget and the unit retries after
 /// the relay delay; the third in a row cools the relay down, each further
-/// cooldown in the spell doubles, and a reconnect ends the spell.
+/// cooldown in the spell doubles, a bare reconnect preserves the spell, and a
+/// recovery answer ends it.
 #[test]
 fn unreachable_waits_and_cools_the_relay_after_three() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
@@ -400,6 +401,9 @@ fn unreachable_waits_and_cools_the_relay_after_three() {
         "the spell keeps its start"
     );
     assert_eq!(app.recovery_account_usage(NOW + 60).unwrap().attempts, 4);
+    // A bare reconnect notification reports the active cooldown spell without
+    // wiping unreachable_streak, cooldown_step, or the active cooldown until a
+    // recovery attempt actually answers.
     assert_eq!(
         app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 60)
             .unwrap(),
@@ -407,11 +411,49 @@ fn unreachable_waits_and_cools_the_relay_after_three() {
     );
     let reconnected = health(&app, RELAY);
     assert_eq!(
-        (reconnected.unreachable_streak, reconnected.cooldown),
-        (0, None)
+        (
+            reconnected.unreachable_streak,
+            reconnected.cooldown_step,
+            reconnected.cooldown
+        ),
+        (4, 2, Some((NOW, NOW + 180)))
+    );
+    // A second reconnect flap still sees the same active spell and does not
+    // reset backoff; an Unreachable probe continues doubling the cooldown.
+    assert_eq!(
+        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 65)
+            .unwrap(),
+        Some(NOW)
+    );
+    settle(
+        &app,
+        &route,
+        RELAY,
+        RecoveryUnitOutcome::Unreachable,
+        NOW + 65,
+    );
+    let doubled = health(&app, RELAY);
+    assert_eq!(
+        (
+            doubled.unreachable_streak,
+            doubled.cooldown_step,
+            doubled.cooldown
+        ),
+        (5, 3, Some((NOW, NOW + 65 + 240)))
+    );
+    // Once a probe actually answers, the streak, step, and cooldown all reset.
+    settle(&app, &route, RELAY, RecoveryUnitOutcome::Advanced, NOW + 70);
+    let answered = health(&app, RELAY);
+    assert_eq!(
+        (
+            answered.unreachable_streak,
+            answered.cooldown_step,
+            answered.cooldown
+        ),
+        (0, 0, None)
     );
     assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 60)
+        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 70)
             .unwrap(),
         None
     );
@@ -495,7 +537,8 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
             .unwrap(),
         None
     );
-    assert_eq!(health(&app, RELAY).unreachable_streak, 0);
+    // Unreachable streak stays intact until a recovery attempt actually answers.
+    assert_eq!(health(&app, RELAY).unreachable_streak, 1);
     let active_after = unit(&app, &active, RELAY);
     assert_eq!(
         (
@@ -543,11 +586,16 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
         unit(&app, &probing, RELAY).next_attempt_at_seconds,
         NOW + 90
     );
+    // The two additional unreachable outcomes raised the preserved streak
+    // from 1 -> 3, entering cooldown at NOW + 60; reconnecting at NOW + 65
+    // reports that active cooldown spell without wiping it while still
+    // clearing the units' short unreachable waits.
     assert_eq!(
         app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 65)
             .unwrap(),
-        None
+        Some(NOW + 60)
     );
+    assert_eq!(health(&app, RELAY).unreachable_streak, 3);
     let retired_after = unit(&app, &retired, RELAY);
     assert_eq!(
         (
@@ -635,13 +683,28 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     assert_eq!(pass(&app, &first, RELAY), due);
     assert_eq!(pass(&app, &second, OTHER), done(NOW + 3_600));
 
-    // So does one ended by a reconnect.
+    // A bare reconnect does not end a long cooldown or mark re-checks due
+    // prematurely; the probe answer that follows ends the spell and makes
+    // every pass on the relay due in that same transaction.
     finished(&app, &second, RELAY, NOW + 7_201);
     cool(&app, NOW + 7_201);
     assert_eq!(
         app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 10_802)
             .unwrap(),
-        Some(NOW + 7_201)
+        Some(NOW + 7_201),
+        "expired cooldown still reports its continuous outage spell until an answer clears it"
+    );
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        done(NOW + 7_201),
+        "bare reconnect alone must not end the spell before an answer"
+    );
+    settle(
+        &app,
+        &first,
+        RELAY,
+        RecoveryUnitOutcome::Advanced,
+        NOW + 10_802,
     );
     assert_eq!(pass(&app, &second, RELAY), due);
 }

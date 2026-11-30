@@ -2,7 +2,6 @@ use super::*;
 use crate::tests::run_composed_app_runtime_test;
 use cgka_traits::engine::SendIntent;
 use cgka_traits::ingest::{DeferralLineage, IngestOutcome};
-use cgka_traits::storage::MessageStorage;
 use cgka_traits::{GroupId, MessageId, Timestamp, TransportDelivery, TransportDeliveryPlane};
 use storage_sqlite::{RecoveryCause, RecoveryDemandTicket, SqliteAppStorage};
 use transport_nostr_peeler::NostrTransportEvent;
@@ -164,11 +163,11 @@ async fn retain_sample(
 }
 
 #[test]
-fn contested_gap_survives() {
-    run_composed_app_runtime_test("contested-gap", contested_gap_body);
+fn contested_fork_clears_superseded_epoch_gap_handoff() {
+    run_composed_app_runtime_test("contested-gap", contested_fork_clears_superseded_body);
 }
 
-async fn contested_gap_body() {
+async fn contested_fork_clears_superseded_body() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let (app, mut alice, mut bob, group) = pair(&dir, relay.clone()).await;
@@ -178,7 +177,7 @@ async fn contested_gap_body() {
     storage
         .arm_epoch_backfill_intents(&armed_backfill(&group, old_epoch))
         .unwrap();
-    let ticket = gap_ticket(&storage, &group, old_epoch);
+    let _ = gap_ticket(&storage, &group, old_epoch);
 
     // Hold both children of the old epoch in Alice's commit graph.
     alice
@@ -198,7 +197,7 @@ async fn contested_gap_body() {
         alice.runtime.group_record(&group).unwrap().epoch.0,
         old_epoch + 1
     );
-    let retained = retain_sample(
+    let _ = retain_sample(
         &mut bob,
         &mut alice,
         &relay,
@@ -208,88 +207,21 @@ async fn contested_gap_body() {
     .await;
 
     alice.queue_epoch_gap_handoffs();
+    assert!(alice.has_epoch_gap_handoff(&group));
     alice.finish_epoch_gap_handoff(&group).unwrap();
     assert!(
-        alice.has_pending_epoch_backfill(),
-        "a full contested sample cannot retire old demand"
+        !alice.has_epoch_gap_handoff(&group),
+        "leaving the stalled epoch onto a contested fork must clear the handoff"
     );
-    assert!(gap_ticket(&storage, &group, old_epoch) == ticket);
-
-    // Retire one retained delivery. The next assessment is below threshold.
-    account_storage.delete_message(&retained).unwrap();
-    alice.finish_epoch_gap_handoff(&group).unwrap();
-    assert!(!alice.has_pending_epoch_backfill());
+    assert!(
+        !alice.has_pending_epoch_backfill(),
+        "a contested fork at the new epoch must not leave the superseded older epoch gap armed"
+    );
     assert!(storage.pending_epoch_backfill_intents().unwrap().is_empty());
-}
-
-#[test]
-fn restored_gap_survives() {
-    run_composed_app_runtime_test("restored-gap", restored_gap_body);
-}
-
-async fn restored_gap_body() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let (app, mut alice, mut bob, group) = pair(&dir, relay.clone()).await;
-    let storage = app.account_storage("alice").unwrap().app_storage();
-    let old_epoch = alice.runtime.group_record(&group).unwrap().epoch.0;
-    storage
-        .arm_epoch_backfill_intents(&armed_backfill(&group, old_epoch))
-        .unwrap();
-    let ticket = gap_ticket(&storage, &group, old_epoch);
-
-    let cursor = relay.attempted_events().len();
-    self_update(&mut bob, &group).await;
-    let commit = group_events(&relay, cursor)
-        .next()
-        .expect("advancing commit");
-    receive(&mut alice, &commit).await;
-    alice.runtime.advance_convergence(&group).await.unwrap();
-    let current_epoch = alice.runtime.group_record(&group).unwrap().epoch.0;
-    assert_eq!(current_epoch, old_epoch + 1);
-    let _ = retain_sample(
-        &mut bob,
-        &mut alice,
-        &relay,
-        &group,
-        DeferralLineage::Uncontested,
-    )
-    .await;
-
-    // Older writers could persist the fired latch after the arm write failed.
-    app.record_epoch_stall_evidence(
-        "alice",
-        &[storage_sqlite::StoredEpochStallEvidence {
-            group_id_hex: hex::encode(group.as_slice()),
-            stalled_epoch: current_epoch,
-            fruitless_completions: 0,
-            fruitless_reported: false,
-            last_arm_at_ms: crate::client::sync::epoch_stall_now_ms(),
-        }],
-        alice
-            .history_recovery
-            .test_state()
-            .epoch_stall
-            .fruitless_completion_threshold(),
-    )
-    .unwrap();
-    drop(alice);
-    let mut alice = app.client("alice").await.unwrap();
-    let threshold = alice.history_recovery.test_state().epoch_stall.threshold();
-    let retained = alice
-        .runtime
-        .deferred_stall_evidence(&group, threshold)
-        .unwrap();
-    assert_eq!(retained.epoch.0, current_epoch);
-    assert_eq!(retained.rows.len(), threshold);
-    assert!(gap_ticket(&storage, &group, old_epoch) == ticket);
-    alice.queue_epoch_gap_handoffs();
-    alice.finish_epoch_gap_handoff(&group).unwrap();
     assert!(
-        alice.has_pending_epoch_backfill(),
-        "a restored latch is not a durable successor"
+        alice.pending_convergence_groups.contains(&group),
+        "the contested fork must still schedule local convergence"
     );
-    assert!(gap_ticket(&storage, &group, old_epoch) == ticket);
 }
 
 #[test]

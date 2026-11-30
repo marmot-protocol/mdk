@@ -2464,8 +2464,9 @@ async fn recovery_runner_cools_a_relay_after_three_unreachable_answers() {
     let (_, until) = health.cooldown.expect("the third answer cools the relay");
     assert_eq!(idle(runner.step().await), Some(until));
 
-    // A reconnect ends the cooldown and clears every unit's unreachable wait at
-    // once, so both units advance immediately without advancing the clock.
+    // A reconnect arms a bounded probe and clears each unit's short unreachable
+    // wait; the first unit's probe answer clears the durable cooldown so the
+    // second unit advances immediately without advancing the clock.
     relay.set_reachable(true);
     handle.relay_reconnected(RELAY);
     let resumed = [ran(runner.step().await), ran(runner.step().await)];
@@ -3132,6 +3133,9 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         position: 0,
         last_served_at: None,
         due_at: 0,
+        relay_unreachable_streak: 0,
+        relay_cooldown: None,
+        relay_observed_cap: None,
         blocked: false,
         recheck: false,
     };
@@ -5132,6 +5136,8 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
                 true,
                 &policy,
                 None,
+                None,
+                None,
             )
         })
         .await
@@ -5371,4 +5377,353 @@ async fn recovery_runner_repair_judges_a_retained_route_through_its_goal() {
         .await;
     assert!(matches!(end, super::RepairEnd::Covered));
     assert_eq!(account.covered_through(&route, RELAY), ceiling);
+}
+
+/// Mobile suspend/resume pauses monotonic timers while wall-clock time jumps
+/// forward. Capping `RecoveryRunner::run`'s idle sleep at 15 minutes ensures an
+/// overdue deadline wakes within 15 minutes of active runtime, while a runner
+/// with `next_due == None` stays quiescent.
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_caps_idle_sleep_at_fifteen_minutes_across_clock_jump() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    // Sweep-only relay (no NIP-77 re-check schedule) so `next_due` becomes
+    // `None` once the overdue probe finishes and covers its debt.
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, t0 - HOUR);
+    host.tails.stand(&route, RELAY, t0);
+
+    // Park the unit under a 4-hour timed probe so `next_due` is far ahead.
+    let mut policy = test_policy();
+    policy.unit.probe_base_seconds = 4 * HOUR;
+    policy.unit.probe_cap_seconds = 4 * HOUR;
+    account
+        .app
+        .settle_recovery_unit(&route, RELAY, Outcome::Refused, &policy.unit, t0)
+        .unwrap();
+
+    let (runner, handle) = runner(&host, policy);
+    let task = runner.spawn();
+    wait_until("initial idle survey", WAIT, || host.debt_turns() >= 1).await;
+    let turns_before_wake = host.debt_turns();
+    assert_eq!(relay.requests(), 0, "probe is 4 hours away");
+
+    // Simulate 4 hours of mobile OS suspend: wall clock jumps past the probe
+    // deadline while Tokio's monotonic timer only advances 15 minutes.
+    // The wake runs: survey (+1), begin (+2), settle, then post-settle idle survey (+3).
+    clock.advance(4 * HOUR);
+    let tail_at = clock.now();
+    host.tails.stand(&route, RELAY, tail_at);
+    tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
+    wait_until("capped sleep wakes overdue probe", WAIT, || {
+        relay.requests() > 0
+            && account.covered_through(&route, RELAY) >= tail_at - 1
+            && account.unit(&route, RELAY).state == RecoveryUnitState::Active
+            && host.debt_turns() >= turns_before_wake + 3
+    })
+    .await;
+    let quiescent_turns = host.debt_turns();
+
+    // Once debt is covered and nothing is scheduled (`next_due == None`), the
+    // runner stays completely quiescent across hours of monotonic time.
+    tokio::time::advance(Duration::from_secs(2 * HOUR)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.debt_turns(),
+        quiescent_turns,
+        "runner must remain quiescent when next_due is None"
+    );
+
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// Rapid 5-second SDK reconnect flaps must not wipe a relay's durable
+/// `unreachable_streak` or exponential cooldown before a recovery attempt
+/// actually answers: the first reconnect during a cooldown spell gets one
+/// bounded probe, and if it fails, further flaps during that spell are ignored
+/// until the doubled cooldown expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_flapping_reconnects_do_not_reset_cooldown_backoff() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, t0 - HOUR);
+    host.tails.stand(&route, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // Attempts 1..=3 fail despite 5s reconnect flaps; streak climbs to 3 and
+    // enters cooldown instead of resetting to 0 on every reconnect.
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    clock.advance(5);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    clock.advance(5);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+
+    let cooled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (spell_since, first_until) = cooled.cooldown.expect("third failure enters cooldown");
+    assert_eq!((cooled.unreachable_streak, cooled.cooldown_step), (3, 1));
+    assert_eq!(idle(runner.step().await), Some(first_until));
+
+    // First reconnect during this outage spell grants one bounded probe.
+    // Because the relay is still flapping/unreachable, the probe fails,
+    // doubles cooldown (step 1 -> 2), and spends the spell's probe allowance.
+    clock.advance(5);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    let doubled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (same_since, doubled_until) = doubled.cooldown.expect("cooldown stays active and doubles");
+    assert_eq!(same_since, spell_since);
+    assert_eq!((doubled.unreachable_streak, doubled.cooldown_step), (4, 2));
+    assert!(doubled_until > first_until);
+
+    // Subsequent 5s reconnect flaps during the same outage spell send zero
+    // requests and keep the exponential cooldown intact.
+    let requests_before_flaps = relay.requests();
+    for _ in 0..5 {
+        clock.advance(5);
+        handle.relay_reconnected(RELAY);
+        assert_eq!(idle(runner.step().await), Some(doubled_until));
+    }
+    assert_eq!(
+        relay.requests(),
+        requests_before_flaps,
+        "flapping reconnects must not bypass an active cooldown after the bounded probe failed"
+    );
+
+    // A reconnect arriving right after cooldown expiry (while the outage spell
+    // is still unanswered) must not erase the spent probe marker: if the
+    // ordinary retry then fails and extends cooldown under the same spell,
+    // subsequent 5s flaps must still be suppressed.
+    clock.advance_to(doubled_until);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    let tripled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (still_same_since, tripled_until) =
+        tripled.cooldown.expect("cooldown stays active and triples");
+    assert_eq!(still_same_since, spell_since);
+    assert_eq!((tripled.unreachable_streak, tripled.cooldown_step), (5, 3));
+    assert!(tripled_until > doubled_until);
+
+    let requests_before_post_expiry_flaps = relay.requests();
+    for _ in 0..3 {
+        clock.advance(5);
+        handle.relay_reconnected(RELAY);
+        assert_eq!(idle(runner.step().await), Some(tripled_until));
+    }
+    assert_eq!(
+        relay.requests(),
+        requests_before_post_expiry_flaps,
+        "expired cooldown must not forget the spent probe marker for the same outage spell"
+    );
+
+    // Once the extended cooldown expires and the relay stabilizes, an answer
+    // succeeds and clears the durable streak and cooldown.
+    clock.advance_to(tripled_until);
+    host.tails.stand(&route, RELAY, clock.now());
+    relay.set_reachable(true);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    let recovered = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    assert_eq!(
+        (
+            recovered.unreachable_streak,
+            recovered.cooldown_step,
+            recovered.cooldown
+        ),
+        (0, 0, None)
+    );
+}
+
+/// A reconnect probe that hangs until the quantum deadline (`Outcome::Unanswered`)
+/// must spend its one-per-spell probe allowance as soon as the attempt begins,
+/// so the runner returns to cooldown instead of spinning back-to-back quanta.
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_unanswered_reconnect_probe_is_spent_and_does_not_spin() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, t0 - HOUR);
+    host.tails.stand(&route, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // Enter cooldown via three unreachable attempts.
+    for _ in 0..3 {
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+        clock.advance(5);
+        handle.relay_reconnected(RELAY);
+    }
+    let cooled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (_, cooldown_until) = cooled.cooldown.expect("third failure enters cooldown");
+
+    // Reconnect arms the spell's one probe. Now the relay accepts the
+    // connection but hangs without answering until the quantum deadline.
+    relay.set_reachable(true);
+    relay.gate.hold_from(0);
+    clock.advance(5);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unanswered);
+
+    // The probe was spent on begin: the very next step must wait for cooldown
+    // instead of immediately running another 10-second quantum.
+    assert_eq!(idle(runner.step().await), Some(cooldown_until));
+}
+
+/// Relay-wide `observed_cap` evidence learned from one route on an unknown-cap
+/// relay proves sparse/1-event routes on the same relay on their first REQ
+/// without assuming an unobserved cap or requiring NIP-77.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_shares_relay_observed_cap_across_sparse_routes() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let dense = group(1);
+    let sparse = group(2);
+    let floor = t0 - HOUR;
+    let mut events = (0..12)
+        .map(|i| event([1; 32], floor + i * 200))
+        .collect::<Vec<_>>();
+    events.push(event([2; 32], floor + 600));
+    let relay = ModelRelay::new(
+        RELAY,
+        RelayCaps {
+            max_limit: None,
+            negentropy: false,
+        },
+    )
+    .with_events(events)
+    .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&dense, &[RELAY]), required(&sparse, &[RELAY])],
+        &[&relay],
+    );
+    // Give `dense` smaller debt than `sparse` so `dense` runs first and learns
+    // `observed_cap = 12` from real relay replies.
+    account.goal(&dense, floor);
+    account.goal(&sparse, floor - 10);
+    host.tails.stand(&dense, RELAY, t0);
+    host.tails.stand(&sparse, RELAY, t0);
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    let first = ran(runner.step().await);
+    assert_eq!(first.key.route, dense);
+    assert_eq!(first.outcome, Outcome::Advanced);
+    assert!(
+        account
+            .unit(&dense, RELAY)
+            .observed_cap
+            .is_some_and(|cap| cap >= 2),
+        "dense route must record observed_cap evidence >= 2"
+    );
+
+    // Now the 1-event sparse route inherits that relay-wide observed_cap and
+    // finishes cleanly without NIP-77 or breaking on SaturatedSecond.
+    let second = ran(runner.step().await);
+    assert_eq!(second.key.route, sparse);
+    assert_eq!(second.outcome, Outcome::Advanced);
+    assert_eq!(
+        account.unit(&sparse, RELAY).state,
+        RecoveryUnitState::Active
+    );
+    assert_eq!(account.covered_through(&sparse, RELAY), t0 - 1);
+}
+
+/// Within the same priority class, `select::pick` always chooses healthy relays
+/// (`unreachable_streak == 0`) ahead of degraded relays (`unreachable_streak > 0`),
+/// even when the degraded relay has smaller route debt or an earlier cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_select_prefers_healthy_relays_over_degraded_relays() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let small_route = group(1);
+    let large_route = group(2);
+    let degraded = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let healthy = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&small_route, &[RELAY]),
+            required(&large_route, &[OTHER_RELAY]),
+        ],
+        &[&degraded, &healthy],
+    );
+    // Give `small_route` (on `RELAY`) much smaller debt and an earlier position
+    // than `large_route` (on `OTHER_RELAY`), so `small_route` would normally
+    // win on route_size.
+    account.goal(&small_route, t0 - 60);
+    account.goal(&large_route, t0 - 2 * HOUR);
+    host.tails.stand(&small_route, RELAY, t0);
+    host.tails.stand(&large_route, OTHER_RELAY, t0);
+
+    // Seed `RELAY` with `unreachable_streak = 1` (degraded, but due now).
+    let policy = test_policy();
+    account
+        .app
+        .settle_recovery_unit(
+            &small_route,
+            RELAY,
+            Outcome::Unreachable,
+            &policy.unit,
+            t0 - RUNNER_UNREACHABLE_RETRY_SECS - 1,
+        )
+        .unwrap();
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .unwrap()
+            .unreachable_streak,
+        1
+    );
+    degraded.set_reachable(true);
+
+    let (mut runner, _handle) = runner(&host, policy);
+    let first = ran(runner.step().await);
+    assert_eq!(
+        first.key.relay, OTHER_RELAY,
+        "healthy relay must be picked ahead of degraded relay despite larger route debt"
+    );
+    assert_eq!(first.outcome, Outcome::Advanced);
+
+    // Once the healthy relay's unit is served, the degraded relay still gets
+    // served in the same round without starvation.
+    let second = ran(runner.step().await);
+    assert_eq!(second.key.relay, RELAY);
+    assert_eq!(second.outcome, Outcome::Advanced);
 }

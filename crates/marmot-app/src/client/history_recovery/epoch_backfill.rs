@@ -14,12 +14,6 @@ use crate::client::sync::{EpochBackfillRunOutcome, epoch_stall_now_ms};
 use crate::config::CursorPersistence;
 use crate::{AppError, SyncSummary};
 
-#[derive(PartialEq, Eq)]
-enum StallAssessment {
-    Complete,
-    Deferred,
-}
-
 impl AppClient {
     /// Feed one effects batch's epoch-gap recovery evidence to the stall
     /// detector: a resource refusal arms a replay, and an epoch passage or a
@@ -338,12 +332,12 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
         min_epoch: Option<cgka_traits::EpochId>,
-    ) -> Result<StallAssessment, AppError> {
+    ) -> Result<(), AppError> {
         if self.app.cursor_persistence() != CursorPersistence::Advance {
-            return Ok(StallAssessment::Complete);
+            return Ok(());
         }
         if self.runtime.group_record(group_id)?.is_terminal() {
-            return Ok(StallAssessment::Complete);
+            return Ok(());
         }
         let limit = self.history_recovery.state.epoch_stall.threshold();
         let evidence = match min_epoch {
@@ -354,7 +348,7 @@ impl AppClient {
         };
         // Retained rows supply the first arm at an epoch, never paced re-arms.
         if evidence.rows.is_empty() {
-            return Ok(StallAssessment::Complete);
+            return Ok(());
         }
         if self
             .history_recovery
@@ -362,12 +356,7 @@ impl AppClient {
             .epoch_stall
             .has_signalled_at(group_id, evidence.epoch)
         {
-            // Older versions could persist this latch after the arm write failed.
-            return Ok(if evidence.rows.len() >= limit {
-                StallAssessment::Deferred
-            } else {
-                StallAssessment::Complete
-            });
+            return Ok(());
         }
         let outcome = IngestOutcome::TransportDeferred {
             group_id: group_id.clone(),
@@ -380,11 +369,10 @@ impl AppClient {
                 .epoch_stall
                 .observe_group_epoch(group_id, evidence.epoch);
             self.pending_convergence_groups.insert(group_id.clone());
-            return Ok(if evidence.rows.len() >= limit {
-                StallAssessment::Deferred
-            } else {
-                StallAssessment::Complete
-            });
+            // A contested fork is local convergence work at `evidence.epoch`,
+            // not a reason to keep a superseded older `stalled_epoch` intent
+            // pinned in storage once the group has already left that epoch.
+            return Ok(());
         }
         let now = epoch_stall_now_ms();
         for row in evidence.rows {
@@ -400,7 +388,7 @@ impl AppClient {
                 );
             self.apply_backfill_decision(group_id, evidence.epoch.0, decision, trigger);
         }
-        Ok(StallAssessment::Complete)
+        Ok(())
     }
 
     /// Apply an epoch-stall backfill decision: arm the replay, and record an
@@ -426,7 +414,6 @@ impl AppClient {
     ) {
         if decision == BackfillDecision::Reassess {
             self.pending_convergence_groups.insert(group_id.clone());
-            self.persist_epoch_stall_evidence([group_id]);
         }
         if decision.arms_backfill() {
             let demand_ticket = |client: &Self| {
@@ -434,14 +421,15 @@ impl AppClient {
                     .app
                     .account_storage(&client.state.label)
                     .ok()
-                    .and_then(|storage| storage.app_storage().pending_recovery_demands().ok())
-                    .and_then(|demands| {
-                        demands.into_iter().find(|demand| {
-                            demand.cause == storage_sqlite::RecoveryCause::EpochGap
-                                && demand.group_id.as_deref() == Some(group_id.as_slice())
-                        })
+                    .and_then(|storage| {
+                        storage
+                            .app_storage()
+                            .recovery_epoch_gap(group_id.as_slice())
+                            .ok()
+                            .flatten()
                     })
-                    .map(|demand| demand.ticket)
+                    .filter(|gap| !gap.retired)
+                    .map(|gap| gap.ticket)
             };
             let before = demand_ticket(self);
             let buffered_before = self
@@ -493,10 +481,6 @@ impl AppClient {
                 };
                 self.record_epoch_stall_backfill_armed(group_id, stalled_epoch, trigger, &context);
             }
-            // The arm mark is what paces the next one, so it has to outlive the
-            // process: a device wedged for six hours must not buy a re-arm by
-            // being force-killed.
-            self.persist_epoch_stall_evidence(std::slice::from_ref(group_id));
         }
         if let BackfillDecision::ArmAndEscalate { arms } = decision {
             // The replay is armed above regardless: escalating reports that
@@ -586,14 +570,6 @@ impl AppClient {
             if self
                 .history_recovery
                 .state
-                .epoch_stall
-                .has_signalled_at(&group, cgka_traits::EpochId(arm.stalled_epoch))
-            {
-                self.persist_epoch_stall_evidence(std::iter::once(&group));
-            }
-            if self
-                .history_recovery
-                .state
                 .pending_epoch_handoffs
                 .contains_key(&group)
             {
@@ -605,109 +581,6 @@ impl AppClient {
             }
         }
         Ok(())
-    }
-
-    /// Write the detector's frozen-epoch evidence for `groups` to durable
-    /// storage.
-    ///
-    /// Best-effort like the durable arm marker beside it: losing a row costs
-    /// the affected group one more paced attempt after a restart, which is the
-    /// same cost the pre-persistence behavior paid every time. Failing the
-    /// replay over it would trade a delayed report for a lost one.
-    pub(crate) fn persist_epoch_stall_evidence<'groups>(
-        &mut self,
-        groups: impl IntoIterator<Item = &'groups cgka_traits::GroupId>,
-    ) {
-        let evidence = groups
-            .into_iter()
-            .filter_map(|group_id| {
-                if self
-                    .history_recovery
-                    .state
-                    .pending_recovery_arm_writes
-                    .contains_key(group_id)
-                {
-                    return None;
-                }
-                let evidence = self
-                    .history_recovery
-                    .state
-                    .epoch_stall
-                    .wedge_evidence(group_id)?;
-                if !self
-                    .history_recovery
-                    .state
-                    .epoch_stall
-                    .has_signalled_at(group_id, cgka_traits::EpochId(evidence.stalled_epoch))
-                {
-                    return None;
-                }
-                Some(storage_sqlite::StoredEpochStallEvidence {
-                    group_id_hex: hex::encode(group_id.as_slice()),
-                    stalled_epoch: evidence.stalled_epoch,
-                    fruitless_completions: evidence.fruitless_completions,
-                    fruitless_reported: evidence.fruitless_reported,
-                    last_arm_at_ms: evidence.last_arm_at_ms,
-                })
-            })
-            .collect::<Vec<_>>();
-        match self.app.record_epoch_stall_evidence(
-            &self.state.label,
-            &evidence,
-            self.history_recovery
-                .state
-                .epoch_stall
-                .fruitless_completion_threshold(),
-        ) {
-            Ok(changed) => {
-                for group_id in changed {
-                    self.mark_recovery_status_changed(&group_id);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(target: "marmot_app::epoch_stall", method = "persist_epoch_stall_evidence",
-                    error_kind = error.privacy_safe_kind(),
-                    "recovery evidence and warning remain pending persistence");
-            }
-        }
-    }
-
-    /// Rebuild the frozen-epoch evidence a previous process gathered.
-    pub(crate) fn restore_persisted_epoch_stall_evidence(
-        &mut self,
-        evidence: Vec<storage_sqlite::StoredEpochStallEvidence>,
-    ) {
-        let mut malformed = 0_u64;
-        let restored = evidence
-            .into_iter()
-            .filter_map(|entry| {
-                let Ok(group_id) = hex::decode(&entry.group_id_hex) else {
-                    malformed = malformed.saturating_add(1);
-                    return None;
-                };
-                Some((
-                    cgka_traits::GroupId::new(group_id),
-                    super::epoch_stall::EpochStallEvidence {
-                        stalled_epoch: entry.stalled_epoch,
-                        fruitless_completions: entry.fruitless_completions,
-                        fruitless_reported: entry.fruitless_reported,
-                        last_arm_at_ms: entry.last_arm_at_ms,
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
-        if malformed > 0 {
-            tracing::warn!(
-                target: "marmot_app::epoch_stall",
-                method = "restore_persisted_epoch_stall_evidence",
-                malformed,
-                "ignored malformed durable frozen-epoch recovery evidence"
-            );
-        }
-        self.history_recovery
-            .state
-            .epoch_stall
-            .restore_wedge_evidence(restored);
     }
 
     #[cfg(test)]
@@ -926,9 +799,7 @@ impl AppClient {
             .app_storage()
             .active_epoch_gap_evidence_floor(group.as_slice(), stalled_epoch)?
             .map(cgka_traits::EpochId);
-        if self.seed_group_stall_from_rows(group, min_epoch)? == StallAssessment::Deferred {
-            return Ok(());
-        }
+        self.seed_group_stall_from_rows(group, min_epoch)?;
         if self
             .history_recovery
             .state

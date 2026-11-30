@@ -49,10 +49,11 @@ impl SqliteAppStorage {
     /// The set is input-relative to unresolved demand keys, never a history log.
     pub fn parked_recovery_obligations(&self) -> StorageResult<Vec<ParkedRecoveryObligation>> {
         let conn = self.lock()?;
+        let mut notices = crate::app::recovery_epoch_gap::parked_epoch_gap_notices_tx(&conn, None)?;
         let rows = conn
             .prepare_cached(
                 "SELECT id,revision,cause,group_id,parked_at_ms FROM account_recovery_obligations
-                 WHERE state=0 AND eligibility=4 ORDER BY parked_at_ms,id",
+                 WHERE state=0 AND eligibility=4 AND cause!=1 ORDER BY parked_at_ms,id",
             )
             .storage()?
             .query_map([], |row| {
@@ -67,7 +68,9 @@ impl SqliteAppStorage {
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
-        parked(rows)
+        notices.extend(parked(rows)?);
+        notices.sort_by_key(|notice| (notice.parked_at_ms, notice.ticket.id));
+        Ok(notices)
     }
 
     /// Parked occurrences scoped to one group, oldest first. Account-wide
@@ -77,10 +80,12 @@ impl SqliteAppStorage {
         group_id: &[u8],
     ) -> StorageResult<Vec<ParkedRecoveryObligation>> {
         let conn = self.lock()?;
+        let mut notices =
+            crate::app::recovery_epoch_gap::parked_epoch_gap_notices_tx(&conn, Some(group_id))?;
         let rows = conn
             .prepare_cached(
                 "SELECT id,revision,cause,group_id,parked_at_ms FROM account_recovery_obligations
-                 WHERE state=0 AND eligibility=4 AND group_id=?1 ORDER BY parked_at_ms,id",
+                 WHERE state=0 AND eligibility=4 AND cause!=1 AND group_id=?1 ORDER BY parked_at_ms,id",
             )
             .storage()?
             .query_map([group_id], |row| {
@@ -95,20 +100,15 @@ impl SqliteAppStorage {
             .storage()?
             .collect::<Result<Vec<_>, _>>()
             .storage()?;
-        parked(rows)
+        notices.extend(parked(rows)?);
+        notices.sort_by_key(|notice| (notice.parked_at_ms, notice.ticket.id));
+        Ok(notices)
     }
 
     /// Retire exactly one parked occurrence because the user accepted that its
     /// history may be incomplete. In one transaction, and only while the
-    /// obligation still has this revision and is still parked, this records
-    /// `state = 2` with [`RETIRED_HISTORY_MAY_BE_INCOMPLETE`] and a new revision.
-    /// It never marks coverage.
-    ///
-    /// Only the obligations that stay under the recovery runner (epoch gap,
-    /// maintenance, known event) retire here. The account-open conversion
-    /// turns every other cause into ledger debt, whose dismissal is the
-    /// ledger's, so a row of such a cause the conversion has not reached yet
-    /// is refused rather than retired without its loss evidence.
+    /// occurrence still has this revision and is still parked, this records
+    /// retirement and a new revision. It never marks coverage.
     ///
     /// Returns false for an unknown, stale or no-longer-parked notice. A later
     /// new demand for the same key (a higher epoch, a new join or request)
@@ -123,11 +123,15 @@ impl SqliteAppStorage {
         let now = sqlite_integer(now_ms)?;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
+            if crate::app::recovery_epoch_gap::retire_parked_epoch_gap_tx(&conn, id, revision, now)?
+            {
+                return Ok(true);
+            }
             let retired = conn
                 .execute_cached(
                     "UPDATE account_recovery_obligations SET state=2,incomplete_reason=?3,urgency=0,
                          revision=revision+1,updated_at_ms=MAX(updated_at_ms,?4)
-                     WHERE id=?1 AND revision=?2 AND state=0 AND eligibility=4 AND cause IN (1,2,4)",
+                     WHERE id=?1 AND revision=?2 AND state=0 AND eligibility=4 AND cause IN (2,4)",
                     params![id.as_slice(), revision, RETIRED_HISTORY_MAY_BE_INCOMPLETE, now],
                 )
                 .storage()?;
@@ -205,7 +209,19 @@ mod tests {
         notice.ticket
     }
 
-    fn row(store: &SqliteAccountStorage, id: [u8; 16]) -> (i64, Option<i64>, i64) {
+    fn gap_row(store: &SqliteAccountStorage, id: [u8; 16]) -> (bool, i64) {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT retired, revision FROM account_recovery_epoch_gaps WHERE id=?1",
+                [id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn legacy_row(store: &SqliteAccountStorage, id: [u8; 16]) -> (i64, Option<i64>, i64) {
         store
             .lock()
             .unwrap()
@@ -257,14 +273,7 @@ mod tests {
             app.retire_parked_recovery_obligation(id, ticket.revision, 2_000)
                 .unwrap()
         );
-        assert_eq!(
-            row(&store, id),
-            (
-                2,
-                Some(RETIRED_HISTORY_MAY_BE_INCOMPLETE),
-                ticket.revision as i64 + 1
-            )
-        );
+        assert_eq!(gap_row(&store, id), (true, ticket.revision as i64 + 1));
         assert!(app.parked_recovery_obligations().unwrap().is_empty());
         assert!(app.pending_recovery_demands().unwrap().is_empty());
         assert!(
@@ -288,12 +297,12 @@ mod tests {
         .unwrap();
         let notice = app.parked_recovery_obligations().unwrap().remove(0);
         assert_eq!(notice.cause, RecoveryCause::QueueLoss);
-        let before = row(&store, notice.ticket.id);
+        let before = legacy_row(&store, notice.ticket.id);
         assert!(
             !app.retire_parked_recovery_obligation(notice.ticket.id, notice.ticket.revision, 2_000)
                 .unwrap()
         );
-        assert_eq!(row(&store, notice.ticket.id), before);
+        assert_eq!(legacy_row(&store, notice.ticket.id), before);
     }
 
     #[test]
@@ -319,7 +328,7 @@ mod tests {
         };
         let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let app = store.app_storage();
-        assert_eq!(row(&store, id).0, 2);
+        assert!(gap_row(&store, id).0);
         assert!(app.parked_recovery_obligations().unwrap().is_empty());
         assert!(app.pending_recovery_demands().unwrap().is_empty());
         assert!(
@@ -339,10 +348,10 @@ mod tests {
                 .unwrap()
         );
         arm(&store, 7);
-        assert_eq!(row(&store, id).0, 2);
+        assert!(gap_row(&store, id).0);
         assert!(app.pending_epoch_backfill_intents().unwrap().is_empty());
         arm(&store, 8);
-        assert_eq!(row(&store, id).0, 0);
+        assert!(!gap_row(&store, id).0);
         assert_eq!(app.pending_epoch_backfill_intents().unwrap().len(), 1);
         assert!(
             app.parked_group_recovery_obligations(gid(1).as_slice())

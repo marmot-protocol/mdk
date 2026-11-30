@@ -182,7 +182,7 @@ async fn a_recovery_notice_write_ends_the_kept_answer() {
 
     let before = Others::now(&client, &group);
     app.execute_batch_for_test(
-        "UPDATE account_recovery_obligations SET parked_at_ms = parked_at_ms + 1000
+        "UPDATE account_recovery_epoch_gaps SET parked_at_ms = parked_at_ms + 1000
          WHERE parked_at_ms IS NOT NULL",
     )
     .unwrap();

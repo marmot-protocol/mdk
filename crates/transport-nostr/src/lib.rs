@@ -4443,6 +4443,19 @@ impl MarmotRelayPlaneAccountAdapter {
         *self.incremental_activation.lock().await = None;
     }
 
+    /// Force the next group subscription sync to repack and re-issue only the
+    /// live batch families carrying `transport_group_ids`, leaving the inbox
+    /// and unrelated group batch families untouched.
+    #[doc(hidden)]
+    pub async fn mark_group_routes_for_reissue(&self, transport_group_ids: &[[u8; 32]]) {
+        self.relay_plane
+            .inner
+            .transport
+            .adapter
+            .mark_group_routes_for_reissue(&self.account_id, transport_group_ids)
+            .await;
+    }
+
     /// The account this adapter is bound to — the `MemberId` every subscription
     /// issued through it carries (activation and group sync reject any other
     /// id), and the key its registrations bucket under on the shared relay

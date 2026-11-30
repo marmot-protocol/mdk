@@ -30,43 +30,32 @@
 //! not no reset at all.
 //!
 //! At a frozen epoch, elapsed time can request reassessment but cannot buy
-//! another replay or count evidence. The recovery runner owns acquisition.
-//! The old owner's storage counted distinct paced local evaluations under
-//! qualified scope coverage; those samples were deleted with it (mdk#2660), so
-//! the detector only restores counts a previous process persisted. Reorgs do
-//! not erase same-epoch evidence, and authenticated recovery retires it.
+//! another replay. The recovery runner owns acquisition and durable retry
+//! pacing in `account_recovery_epoch_gaps`.
 //!
 //! Runs are bounded in wall-clock too. Nothing else ends a quiet group's run,
 //! so two arms more than [`EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS`] apart are
 //! two runs, not one — an unrelated stall weeks after a single arm starts fresh
 //! rather than landing as arm two of something long dead.
 //!
-//! Arm-run detection remains process-local. Qualified frozen-epoch counts and
-//! observation marks are durable, so restart neither erases evidence nor earns
-//! credit. A resource refusal arms an ordinary epoch gap whose visits the
-//! recovery runner paces; it cannot count a qualified completion or clear a
-//! visit's backoff.
+//! Arm-run detection remains process-local. A resource refusal arms an ordinary
+//! epoch gap whose visits the recovery runner paces; it cannot clear a visit's
+//! backoff.
 //! `sync_with_partial_progress` moves a one-shot escalation into either its
 //! success summary or its failure prefix before the managed runtime can rebuild
 //! the client. The compatibility `sync()` API instead leaves it stashed after
 //! an error so a caller retaining that client receives it on the next successful
 //! seam. A caller that discards such a client also discards the detector run;
 //! the opt-in `epoch_stall_backfill_escalated` audit row retains that event.
-//! Separately, confirmed fruitless replay evidence earns the app
-//! `automatic_recovery_failed` warning, persisted atomically with that evidence.
-//! The warning survives local epoch movement until authenticated peer recovery
-//! or a join clears it; arm-count escalation alone cannot set it.
 //!
 //! A discarded run is re-earned from zero rather than re-raised: escalating
 //! again costs a whole fresh run of [`EPOCH_STALL_ESCALATION_ARM_THRESHOLD`]
 //! arms, and only the first can land at the epoch the device already sits at,
 //! because an arm at an epoch already fired at is skipped until the pacing
-//! interval elapses. A group still reporting epoch advances therefore escalates
-//! again once the run refills — delayed, not lost — and a frozen group reports
-//! off its restored evidence instead.
+//! interval elapses.
 //!
 //! The policy is deliberately I/O-free so it can be unit-tested in isolation;
-//! the recovery action it triggers — a full-history transport replay — lives in
+//! the recovery action it triggers — an epoch-gap return visit — lives in
 //! the caller, which owns the runtime.
 
 use std::collections::{HashMap, HashSet};
@@ -134,8 +123,9 @@ pub(crate) const EPOCH_STALL_BACKFILL_THRESHOLD: usize = 8;
 ///
 /// The paced same-epoch re-arm a wedged group spends
 /// ([`EPOCH_STALL_WEDGE_REARM_INTERVAL_MS`]) is a different path and does keep
-/// its property: it deliberately does not count here, and what reports a wedged
-/// group instead is [`EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD`].
+/// its property: it deliberately does not count here; exhausted durable visits
+/// park the epoch gap in `account_recovery_epoch_gaps` and surface a
+/// `HistoryNotice`.
 pub(crate) const EPOCH_STALL_ESCALATION_ARM_THRESHOLD: u32 = 3;
 
 /// How long a group wedged at one stalled epoch must wait between paced
@@ -166,9 +156,8 @@ pub(crate) const EPOCH_STALL_ESCALATION_ARM_THRESHOLD: u32 = 3;
 /// group stays wedged.
 ///
 /// A paced re-arm deliberately does *not* count toward
-/// [`EPOCH_STALL_ESCALATION_ARM_THRESHOLD`]: what it is allowed to do is gather
-/// evidence, and only the relay-confirmed evidence in
-/// [`EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD`] escalates.
+/// [`EPOCH_STALL_ESCALATION_ARM_THRESHOLD`]: it only requests local
+/// reassessment while the recovery runner owns durable visit pacing.
 pub(crate) const EPOCH_STALL_WEDGE_REARM_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 
 /// How far apart two arms may be and still belong to the same unrecovered run.
@@ -190,14 +179,6 @@ pub(crate) const EPOCH_STALL_WEDGE_REARM_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 /// re-arms would age out the very run they are continuing. Enforced by the
 /// compile-time `const` assertion beside these constants.
 pub(crate) const EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
-
-/// Distinct paced local evaluations under still-qualified historical scope
-/// coverage and durable admission before reporting a blocked/unknown engine.
-/// EOSE, timer ticks, unreadable ciphertext and repeated observation IDs do not
-/// count. The storage samples that counted them were deleted with the old
-/// recovery owner (mdk#2660), so only restored evidence reaches this threshold;
-/// it changes neither branch choice nor recovery authority.
-pub(crate) const EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD: u32 = 3;
 
 /// The invariant the two wall-clock constants above are chosen under, checked
 /// at compile time rather than by a test: a wedged group's own paced re-arms
@@ -290,21 +271,11 @@ struct GroupStall {
     /// reports once rather than on every further arm. Process-local, like the
     /// `arms` it is paired with — a rebuilt client re-earns both.
     escalated: bool,
-    /// Whether this run already reported off *frozen-epoch* evidence at
-    /// `epoch`. The durable half of the report latch, and separate from
-    /// `escalated` for exactly that reason: `arms` is not persisted, so
-    /// rehydrating one shared latch would silence a fresh arm run the restart
-    /// had nothing to say about. Its lifetime is the shorter of the run and the
-    /// epoch, so both resets clear it.
-    fruitless_reported: bool,
     /// Wall-clock ms at the last arm of the current run, whether it counted
     /// toward `arms` or not. Paces a wedged group's re-arms
     /// ([`EPOCH_STALL_WEDGE_REARM_INTERVAL_MS`]) and bounds a run in time
     /// ([`EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS`]).
     last_arm_at_ms: Option<u64>,
-    /// Durable qualified local-observation count at this epoch, as a previous
-    /// process persisted it; nothing produces new samples (mdk#2660).
-    fruitless_completions: u32,
 }
 
 impl GroupStall {
@@ -316,9 +287,7 @@ impl GroupStall {
             armed_at_epoch: None,
             arms: 0,
             escalated: false,
-            fruitless_reported: false,
             last_arm_at_ms: None,
-            fruitless_completions: 0,
         }
     }
 
@@ -400,26 +369,12 @@ impl GroupStall {
         self.epoch = epoch;
         self.undecryptable.clear();
         self.fired_at_epoch = None;
-        // Relay-confirmed evidence about the epoch being left says nothing
-        // about the one being entered, and neither does having reported it.
-        self.fruitless_completions = 0;
-        self.fruitless_reported = false;
     }
 
     /// Start counting a fresh run.
-    ///
-    /// The frozen-epoch evidence goes with it. A run and a stalled epoch are
-    /// two different lifetimes and only one of them is an epoch change, so a run
-    /// can end while the group sits exactly where it was — the continuation
-    /// window expiring is precisely that case. Clearing the report latch there
-    /// without clearing the evidence behind it would let the very next
-    /// completion report off a run that had already ended. A fresh run re-earns
-    /// its evidence exactly as it re-earns its arms.
     fn end_run(&mut self) {
         self.arms = 0;
         self.escalated = false;
-        self.fruitless_reported = false;
-        self.fruitless_completions = 0;
         self.last_arm_at_ms = None;
     }
 
@@ -630,7 +585,6 @@ pub(crate) struct EpochStallDetector {
     threshold: usize,
     escalation_arm_threshold: u32,
     wedge_rearm_interval_ms: u64,
-    fruitless_completion_threshold: u32,
     groups: HashMap<GroupId, GroupStall>,
 }
 
@@ -640,7 +594,6 @@ impl EpochStallDetector {
             threshold,
             escalation_arm_threshold,
             wedge_rearm_interval_ms: EPOCH_STALL_WEDGE_REARM_INTERVAL_MS,
-            fruitless_completion_threshold: EPOCH_STALL_FRUITLESS_COMPLETION_THRESHOLD,
             groups: HashMap::new(),
         }
     }
@@ -669,13 +622,6 @@ impl EpochStallDetector {
     /// reason [`Self::threshold`] is reported on the arm row.
     pub(crate) fn escalation_arm_threshold(&self) -> u32 {
         self.escalation_arm_threshold
-    }
-
-    /// The confirmed-fruitless-completion count at which this detector reports a
-    /// group wedged at one epoch. Logged as the deciding threshold when that
-    /// rule is what escalated.
-    pub(crate) fn fruitless_completion_threshold(&self) -> u32 {
-        self.fruitless_completion_threshold
     }
 
     /// Record that an account-wide full-history replay was just triggered. One
@@ -920,74 +866,12 @@ impl EpochStallDetector {
     }
 
     /// Whether this detector has already signalled a backfill for `group` at
-    /// `epoch`, in this process or in the durable evidence a restart restored.
-    ///
-    /// The deferred-row seeding on open asks this so retained rows can supply
-    /// only a group's *first* arm. Rows a previous open already replayed are not
-    /// fresh traffic, so replaying them again must not refill the undecryptable
-    /// set and spend a paced re-arm, which past the run continuation window
-    /// would also end the run and zero its persisted fruitless completions.
+    /// `epoch` in this process.
     pub(crate) fn has_signalled_at(&self, group: &GroupId, epoch: EpochId) -> bool {
         self.groups
             .get(group)
             .is_some_and(|stall| stall.fired_at_epoch == Some(epoch))
     }
-
-    /// The durable frozen-epoch evidence for `group`, for the storage row that
-    /// carries it across a restart. `None` for a group with no stall history.
-    pub(crate) fn wedge_evidence(&self, group: &GroupId) -> Option<EpochStallEvidence> {
-        let stall = self.groups.get(group)?;
-        Some(EpochStallEvidence {
-            stalled_epoch: stall.epoch.0,
-            fruitless_completions: stall.fruitless_completions,
-            fruitless_reported: stall.fruitless_reported,
-            last_arm_at_ms: stall.last_arm_at_ms?,
-        })
-    }
-
-    /// Rebuild the frozen-epoch evidence a previous process gathered.
-    ///
-    /// Only the per-epoch evidence and the wall-clock arm mark survive: the arm
-    /// run itself stays process-local, as the module header describes. That
-    /// split is the whole point. Persisting the counter is what stops a restart
-    /// from erasing hours of confirmed relay verdicts, while persisting
-    /// `last_arm_at_ms` as wall-clock is what stops the restart from *becoming*
-    /// the re-arm clock — a force-killed daemon must not buy a re-arm it had
-    /// not waited for. `fruitless_reported` rides along so a restart cannot
-    /// re-report frozen-epoch evidence that already earned its report.
-    ///
-    /// A restored group starts with an empty undecryptable set, so it must
-    /// re-earn the stall threshold before it can spend a paced re-arm. An entry
-    /// whose `stalled_epoch` no longer matches is harmless: the first
-    /// observation at the real epoch resets the per-epoch evidence exactly as a
-    /// live epoch move does.
-    pub(crate) fn restore_wedge_evidence(
-        &mut self,
-        entries: impl IntoIterator<Item = (GroupId, EpochStallEvidence)>,
-    ) {
-        for (group_id, evidence) in entries {
-            let epoch = EpochId(evidence.stalled_epoch);
-            let stall = self
-                .groups
-                .entry(group_id)
-                .or_insert_with(|| GroupStall::new(epoch));
-            stall.epoch = epoch;
-            stall.armed_at_epoch = Some(epoch);
-            stall.fired_at_epoch = Some(epoch);
-            stall.last_arm_at_ms = Some(evidence.last_arm_at_ms);
-            stall.fruitless_completions = evidence.fruitless_completions;
-            stall.fruitless_reported = evidence.fruitless_reported;
-        }
-    }
-}
-
-/// The part of a group's stall state that survives a restart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EpochStallEvidence {
-    pub(crate) stalled_epoch: u64,
-    pub(crate) fruitless_completions: u32,
-    pub(crate) fruitless_reported: bool,
-    pub(crate) last_arm_at_ms: u64,
 }
 
 impl Default for EpochStallDetector {
@@ -1003,52 +887,9 @@ impl Default for EpochStallDetector {
 mod tests {
     use super::*;
 
-    fn restored_evidence(reported: bool) -> (EpochStallDetector, GroupId, EpochStallEvidence) {
+    #[test]
+    fn has_signalled_at_reports_live_arms_at_their_epoch_only() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-        let group = group(1);
-        let evidence = EpochStallEvidence {
-            stalled_epoch: 10,
-            fruitless_completions: if reported { 3 } else { 2 },
-            fruitless_reported: reported,
-            last_arm_at_ms: T0,
-        };
-        detector.restore_wedge_evidence([(group.clone(), evidence)]);
-        (detector, group, evidence)
-    }
-
-    #[test]
-    fn qualified_evidence_projection_survives_reorg_and_round_trips() {
-        for reported in [false, true] {
-            let (mut detector, group, evidence) = restored_evidence(reported);
-            for _ in 0..10 {
-                detector.observe_convergence_reorg(&group);
-            }
-            assert_eq!(detector.wedge_evidence(&group), Some(evidence));
-            let mut reopened = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
-            reopened.restore_wedge_evidence([(
-                group.clone(),
-                detector.wedge_evidence(&group).unwrap(),
-            )]);
-            assert_eq!(reopened.wedge_evidence(&group), Some(evidence));
-            assert_eq!(
-                reopened.observe_undecryptable(
-                    group.clone(),
-                    "new".into(),
-                    EpochId(10),
-                    T0 + 60_000
-                ),
-                BackfillDecision::Skip
-            );
-            assert_eq!(reopened.wedge_evidence(&group), Some(evidence));
-        }
-    }
-
-    #[test]
-    fn has_signalled_at_reports_restored_and_live_arms_at_their_epoch_only() {
-        let (mut detector, restored, _) = restored_evidence(false);
-        assert!(detector.has_signalled_at(&restored, EpochId(10)));
-        assert!(!detector.has_signalled_at(&restored, EpochId(11)));
-
         let fresh = group(2);
         assert!(!detector.has_signalled_at(&fresh, EpochId(4)));
         assert_eq!(
@@ -1058,66 +899,6 @@ mod tests {
         assert!(detector.has_signalled_at(&fresh, EpochId(4)));
         detector.observe_group_epoch(&fresh, EpochId(5));
         assert!(!detector.has_signalled_at(&fresh, EpochId(5)));
-    }
-
-    #[test]
-    fn qualified_evidence_projection_resets_on_epoch_change_or_expired_run() {
-        for transition in 0..3 {
-            let (mut detector, group, _) = restored_evidence(true);
-            match transition {
-                0 => detector.observe_group_epoch(&group, EpochId(11)),
-                1 => {
-                    let _ = detector.observe_undecryptable(
-                        group.clone(),
-                        "later".into(),
-                        EpochId(10),
-                        T0 + EPOCH_STALL_RUN_CONTINUATION_WINDOW_MS + 1,
-                    );
-                }
-                _ => {
-                    let _ = detector.observe_undecryptable(
-                        group.clone(),
-                        "corrected-clock".into(),
-                        EpochId(10),
-                        T0 - EPOCH_STALL_CLOCK_SKEW_ALLOWANCE_MS - 1,
-                    );
-                }
-            }
-            assert_eq!(
-                detector
-                    .wedge_evidence(&group)
-                    .map(|e| e.fruitless_completions)
-                    .unwrap_or_default(),
-                0
-            );
-            assert!(
-                !detector
-                    .wedge_evidence(&group)
-                    .is_some_and(|e| e.fruitless_reported)
-            );
-        }
-    }
-
-    #[test]
-    fn elapsed_time_and_unreadable_traffic_cannot_mint_qualified_samples() {
-        let (mut detector, group, evidence) = restored_evidence(false);
-        for index in 1..12 {
-            assert_eq!(
-                detector.observe_undecryptable(
-                    group.clone(),
-                    format!("minted-{index}"),
-                    EpochId(10),
-                    T0 + index * HOUR_MS
-                ),
-                BackfillDecision::Reassess
-            );
-            let current = detector.wedge_evidence(&group).unwrap();
-            assert_eq!(
-                current.fruitless_completions,
-                evidence.fruitless_completions
-            );
-            assert!(!current.fruitless_reported);
-        }
     }
 
     /// One fixed wall-clock instant, in ms.
@@ -1884,25 +1665,14 @@ mod tests {
         );
     }
 
-    /// The shape a restart leaves a cap-saturated group in. Its deferred-peel
-    /// cap is full, so the engine answers every further message with
-    /// `ResourceRefused` rather than deferring it — the undecryptable path is
-    /// never called at all, and the restored `fired_at_epoch` skips the refusal
-    /// path. Without a paced re-arm here that group never replays again, which
-    /// is the one shape the restored evidence exists to report on.
     #[test]
-    fn a_restored_refusal_only_group_still_earns_its_paced_rearm() {
+    fn a_refusal_only_group_still_earns_its_paced_rearm() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
         let g = group(0x01);
-        detector.restore_wedge_evidence([(
-            g.clone(),
-            EpochStallEvidence {
-                stalled_epoch: 10,
-                fruitless_completions: 1,
-                fruitless_reported: false,
-                last_arm_at_ms: T0,
-            },
-        )]);
+        assert_eq!(
+            detector.observe_resource_refusal(g.clone(), EpochId(10), T0),
+            BackfillDecision::Arm,
+        );
 
         assert_eq!(
             detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS - 1),
@@ -1912,7 +1682,7 @@ mod tests {
         assert_eq!(
             detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS),
             BackfillDecision::Reassess,
-            "a restored latch must not end this group's recovery for good",
+            "an existing latch must not end this group's reassessment for good",
         );
         assert_eq!(
             detector.observe_resource_refusal(g.clone(), EpochId(10), T0 + HOUR_MS + 1),
@@ -1929,15 +1699,10 @@ mod tests {
     fn paced_refused_rearms_never_escalate_by_themselves() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
         let g = group(0x01);
-        detector.restore_wedge_evidence([(
-            g.clone(),
-            EpochStallEvidence {
-                stalled_epoch: 10,
-                fruitless_completions: 0,
-                fruitless_reported: false,
-                last_arm_at_ms: T0,
-            },
-        )]);
+        assert_eq!(
+            detector.observe_resource_refusal(g.clone(), EpochId(10), T0),
+            BackfillDecision::Arm,
+        );
 
         for hour in 1..=10 {
             assert_eq!(
@@ -2050,71 +1815,24 @@ mod tests {
         );
     }
 
-    /// A restart must not suppress the arm-run rule.
-    ///
-    /// The report latch gates both escalation rules, but only the frozen-epoch
-    /// half of the state is durable: `arms` deliberately restarts at zero.
-    /// Rehydrating one shared latch therefore silenced a whole fresh arm run —
-    /// and a device limping one epoch per arm, which is the field shape the arm
-    /// run exists for, never clears it, because leaving an epoch it armed at
-    /// continues the run. The durable half is scoped to the frozen-epoch rule
-    /// instead.
-    #[test]
-    fn a_restart_does_not_suppress_a_fresh_arm_run() {
-        let mut detector = EpochStallDetector::new(1, 3);
-        let g = group(0x01);
-        detector.restore_wedge_evidence([(
-            g.clone(),
-            EpochStallEvidence {
-                stalled_epoch: 10,
-                fruitless_completions: 3,
-                fruitless_reported: true,
-                last_arm_at_ms: T0,
-            },
-        )]);
-
-        // The device limps: one epoch of progress per arm, three times over.
-        detector.observe_epoch_passage(&g, EpochId(10), EpochId(11));
-        let first =
-            detector.observe_undecryptable(g.clone(), "a".into(), EpochId(11), T0 + HOUR_MS);
-        detector.observe_epoch_passage(&g, EpochId(11), EpochId(12));
-        let second =
-            detector.observe_undecryptable(g.clone(), "b".into(), EpochId(12), T0 + 2 * HOUR_MS);
-        detector.observe_epoch_passage(&g, EpochId(12), EpochId(13));
-        let third =
-            detector.observe_undecryptable(g.clone(), "c".into(), EpochId(13), T0 + 3 * HOUR_MS);
-
-        assert_eq!(
-            (first, second, third),
-            (
-                BackfillDecision::Arm,
-                BackfillDecision::Arm,
-                BackfillDecision::ArmAndEscalate { arms: 3 },
-            ),
-            "a run earned entirely after the restart is a report the restart never made",
-        );
-    }
-
     /// A clock that ran ahead must not wedge the gate for good.
     ///
     /// A mark taken under a dead RTC, a hand-set date, or a saturating
     /// `unix_now_ms` sits in the future of every later correct reading, and a
-    /// plain saturating subtraction calls that zero elapsed forever. The mark is
-    /// durable, so restarting does not clear it either: the device would never
-    /// re-arm again.
+    /// plain saturating subtraction calls that zero elapsed forever.
     #[test]
     fn a_mark_from_a_clock_that_ran_ahead_does_not_wedge_the_pacing_gate() {
         let mut detector = EpochStallDetector::new(1, 3).with_wedge_rearm_interval_ms(HOUR_MS);
         let g = group(0x01);
-        detector.restore_wedge_evidence([(
-            g.clone(),
-            EpochStallEvidence {
-                stalled_epoch: 10,
-                fruitless_completions: 0,
-                fruitless_reported: false,
-                last_arm_at_ms: T0 + 365 * 24 * HOUR_MS,
-            },
-        )]);
+        assert_eq!(
+            detector.observe_undecryptable(
+                g.clone(),
+                "m0".into(),
+                EpochId(10),
+                T0 + 365 * 24 * HOUR_MS,
+            ),
+            BackfillDecision::Arm,
+        );
 
         assert_eq!(
             detector.observe_undecryptable(g.clone(), "m1".into(), EpochId(10), T0),

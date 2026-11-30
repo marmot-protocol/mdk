@@ -1240,8 +1240,11 @@ fn normalized_relays(relays: &[String]) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRecoveryStatus {
     pub group_id_hex: String,
-    /// Repeated relay-confirmed full-history replays recovered nothing.
-    /// Hosts may show "Unable to restore group synchronization"; this is not removal evidence.
+    /// Automatic rejoin for an unrecoverable group exhausted its attempts and
+    /// parked (`GroupRejoinStatus::Parked`). Hosts may show "Unable to restore
+    /// group synchronization"; this is not removal evidence. Parked epoch-gap
+    /// history warnings are reported via `history_may_be_incomplete` and
+    /// `history_notice_ids` (`HistoryNotice`).
     pub automatic_recovery_failed: bool,
     /// Lost invitations awaiting fresh material on this inviter device.
     pub pending_reinvites: u32,

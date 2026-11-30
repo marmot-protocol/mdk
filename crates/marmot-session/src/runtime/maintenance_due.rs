@@ -71,7 +71,7 @@ where
         {
             due.owed();
         }
-        let (recovery_at, coordinating) = self.group_recovery_due()?;
+        let (recovery_at, coordinating) = self.group_recovery_due(held)?;
         due.at_opt(recovery_at.map(Timestamp));
         if coordinating {
             due.owed();
