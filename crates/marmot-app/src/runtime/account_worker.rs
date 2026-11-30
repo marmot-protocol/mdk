@@ -474,7 +474,7 @@ pub(crate) enum AccountWorkerCommand {
     },
     AccountDevicesActivation {
         group_id: GroupId,
-        respond: ReadReply<Result<crate::AppAccountDevicesActivation, AppError>>,
+        respond: ReadReply<Result<crate::AppAccountDevicesReadiness, AppError>>,
     },
     EnableAccountDevices {
         group_id: GroupId,

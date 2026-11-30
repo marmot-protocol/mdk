@@ -299,20 +299,22 @@ impl AppClient {
                     }
                 }
             }
+            // A closed chat that already holds this device stayed behind for
+            // no one; one at the account's leaf limit is expected instead.
+            let mut closed_count = 0;
+            for chat in closed.iter().filter(|chat| !expected.contains(chat)) {
+                match self.chat_holds_device(&exchange.roster, &device, chat) {
+                    Ok(true) => {}
+                    Ok(false) => closed_count += 1,
+                    Err(error) => {
+                        complete = false;
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
             if complete
                 && let Err(error) = self
-                    .report_link_chats(
-                        &exchange,
-                        &device,
-                        &expected,
-                        remaining,
-                        // A chat already at the account's leaf limit can hold
-                        // this device: it is expected, not closed.
-                        closed
-                            .iter()
-                            .filter(|chat| !expected.contains(chat))
-                            .count(),
-                    )
+                    .report_link_chats(&exchange, &device, &expected, remaining, closed_count)
                     .await
             {
                 first_error.get_or_insert(error);
@@ -581,14 +583,7 @@ impl AppClient {
         if refusal.is_some_and(|r| r != SiblingAddRefusal::AccountLeaves) {
             return Ok(LinkMembership::Ineligible);
         }
-        let present = self
-            .runtime
-            .own_account_leaf_claims(chat, roster)?
-            .into_iter()
-            .any(|(key, claim)| {
-                claim == DeviceTagClaim::Device(device.slot) || key == device.tag_signature_key
-            });
-        Ok(if present {
+        Ok(if self.chat_holds_device(roster, device, chat)? {
             // A successful Add can itself fill the last account leaf.
             LinkMembership::Present
         } else if refusal.is_some() {
@@ -596,6 +591,23 @@ impl AppClient {
         } else {
             LinkMembership::Missing
         })
+    }
+
+    /// Whether `chat` already holds a leaf of `device`, by its tag or its tag
+    /// signature key.
+    fn chat_holds_device(
+        &self,
+        roster: &DeviceRosterV1,
+        device: &NewDevice,
+        chat: &GroupId,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .runtime
+            .own_account_leaf_claims(chat, roster)?
+            .into_iter()
+            .any(|(key, claim)| {
+                claim == DeviceTagClaim::Device(device.slot) || key == device.tag_signature_key
+            }))
     }
 
     /// [`Self::sibling_commit_chats`], in the order the chat list shows them.

@@ -244,6 +244,78 @@ pub struct AppGroupRecord {
     pub via_welcome_message_id_hex: Option<String>,
 }
 
+/// What turning on `marmot.group.account-devices.v1` in a group waits on,
+/// told to each member as the app-components disclosure rule allows: every
+/// member gets the group's reason, a member whose own account holds it back
+/// learns that, and only an active admin learns which accounts hold it back.
+/// Nobody learns which of an account's devices, or how many.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppAccountDevicesReadiness {
+    /// The group's reason, the same whoever asks.
+    pub activation: AppAccountDevicesActivation,
+    /// Why this account's own devices hold activation back, when they do, so
+    /// the user can update or replace them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_account: Option<AppAccountDevicesBlock>,
+    /// Each account that holds activation back, with one reason, so an admin
+    /// knows whom to ask. Empty unless this account is an active admin.
+    #[serde(default)]
+    pub blocking_accounts: Vec<AppAccountDevicesBlocker>,
+}
+
+/// One account that holds account-devices activation back.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppAccountDevicesBlocker {
+    pub account_id_hex: String,
+    pub block: AppAccountDevicesBlock,
+}
+
+/// Why one account's devices hold account-devices activation back: the first
+/// of these that applies to the account.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAccountDevicesBlock {
+    /// A device of the account runs a client that does not support it yet.
+    NeedsUpdate,
+    /// A device's leaf carries data under the component's id, which only a
+    /// replaced leaf clears.
+    NeedsReplacement,
+    /// The account has more devices in the group than the limit.
+    DeviceLimitExceeded,
+}
+
+impl AppAccountDevicesBlock {
+    /// The per-account form of an engine leaf reason; `None` for the reasons
+    /// that are about the group, not an account.
+    pub(crate) fn from_refusal(
+        refusal: cgka_traits::error::AccountDevicesActivationRefusal,
+    ) -> Option<Self> {
+        use cgka_traits::error::AccountDevicesActivationRefusal as Refusal;
+        match refusal {
+            Refusal::UnsupportedLeaves => Some(Self::NeedsUpdate),
+            Refusal::LeafCarriesData => Some(Self::NeedsReplacement),
+            Refusal::LeafLimitExceeded => Some(Self::DeviceLimitExceeded),
+            Refusal::NotAdmin | Refusal::AlreadyRequired | Refusal::LegacyProfile => None,
+        }
+    }
+}
+
+/// What a member may be told about the accounts that hold an activation
+/// back (app-components "Telling users what activation waits on"): its own
+/// account's reason when its account is one of them, and every blocking
+/// account only when it is an active admin.
+pub(crate) fn disclosed_blockers<T: Copy>(
+    blockers: Vec<(cgka_traits::MemberId, T)>,
+    own: &cgka_traits::MemberId,
+    is_admin: bool,
+) -> (Option<T>, Vec<(cgka_traits::MemberId, T)>) {
+    let own_account = blockers
+        .iter()
+        .find(|(account, _)| account == own)
+        .map(|(_, reason)| *reason);
+    (own_account, if is_admin { blockers } else { Vec::new() })
+}
+
 /// Whether this device can turn on `marmot.group.account-devices.v1` in a
 /// group now, so its own devices can later add and remove each other there
 /// without an admin. A host asks before offering the action, or to show any
@@ -391,6 +463,15 @@ pub struct AppGroupMlsState {
     /// messages, is blocked pending terminal convergence.
     #[serde(default)]
     pub disbanding: bool,
+    /// Some account's devices do not support disbanding yet, so it cannot be
+    /// turned on. Every member sees this.
+    #[serde(default)]
+    pub has_disbanding_blockers: bool,
+    /// This account's own devices are among them, so updating them helps.
+    #[serde(default)]
+    pub own_account_blocks_disbanding: bool,
+    /// The accounts whose devices do not support disbanding yet, so an admin
+    /// knows whom to ask. Empty unless this account is an active admin.
     #[serde(default)]
     pub disbanding_blockers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2087,6 +2168,34 @@ pub(crate) fn delete_moderation_grant(
 }
 
 #[cfg(test)]
+mod disclosed_blockers_tests {
+    use super::disclosed_blockers;
+    use cgka_traits::MemberId;
+
+    /// Every member learns whether its own account blocks, with its reason;
+    /// only an active admin gets the list of blocking accounts.
+    #[test]
+    fn only_an_admin_gets_the_blocking_accounts() {
+        let me = MemberId::new(vec![1; 32]);
+        let other = MemberId::new(vec![2; 32]);
+        let blockers = vec![(other.clone(), 'u'), (me.clone(), 'r')];
+
+        assert_eq!(
+            disclosed_blockers(blockers.clone(), &me, false),
+            (Some('r'), Vec::new())
+        );
+        assert_eq!(
+            disclosed_blockers(blockers.clone(), &me, true),
+            (Some('r'), blockers.clone())
+        );
+        assert_eq!(
+            disclosed_blockers(blockers[..1].to_vec(), &me, false),
+            (None, Vec::new())
+        );
+    }
+}
+
+#[cfg(test)]
 mod delete_moderation_grant_tests {
     use super::*;
     use cgka_traits::group::Member;
@@ -3230,6 +3339,8 @@ mod group_roster_api_tests {
             required_app_components: Vec::new(),
             disbanding_enabled: false,
             disbanding: false,
+            has_disbanding_blockers: false,
+            own_account_blocks_disbanding: false,
             disbanding_blockers: Vec::new(),
             disband_request: None,
         };

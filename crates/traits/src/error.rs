@@ -462,8 +462,10 @@ impl EngineError {
 }
 
 /// Why a group cannot turn on `marmot.group.account-devices.v1` now
-/// (account-devices-v1.md, "Activation in an existing group"). Each reason is
-/// a fact about the whole group, never about a particular member or device.
+/// (account-devices-v1.md, "Activation in an existing group"). As a refusal
+/// each reason is about the whole group. The engine's per-account read pairs
+/// the three leaf reasons with the accounts they apply to, never with a
+/// device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountDevicesActivationRefusal {

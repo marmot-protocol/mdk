@@ -2,10 +2,12 @@
 //! account-devices-v1.md, "Activation in an existing group").
 //!
 //! `SendIntent::EnableAccountDevices` is one admin Commit that requires 0x800d.
-//! Every refusal comes before anything is staged, with a typed, aggregate
-//! reason that `Engine::account_devices_activation_refusal` reports the same
-//! way to a host deciding whether to offer the action, or to show any member
-//! what the group waits on. The race with a
+//! Every refusal comes before anything is staged, with a typed reason for the
+//! whole group that `Engine::account_devices_activation_refusal` reports the
+//! same way to a host deciding whether to offer the action, or to show any
+//! member what the group waits on. `Engine::account_devices_activation_blockers`
+//! names each blocking account with one reason, for the host to show only to
+//! an admin. The race with a
 //! concurrent Add of a device that lacks support is covered by the
 //! `account-devices-activation-{wins-over,loses-to}-unsupported-invite`
 //! simulator vectors; here a pending standalone Add stays out of the
@@ -25,6 +27,14 @@ fn refusal(device: &Device, gid: &GroupId) -> Option<Refusal> {
     device
         .engine
         .account_devices_activation_refusal(gid)
+        .unwrap()
+}
+
+/// The accounts that hold activation back, as `device` reads them.
+fn blockers(device: &Device, gid: &GroupId) -> Vec<(MemberId, Refusal)> {
+    device
+        .engine
+        .account_devices_activation_blockers(gid)
         .unwrap()
 }
 
@@ -80,6 +90,8 @@ async fn an_admin_turns_account_devices_on_and_every_member_follows() {
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let again = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, again, Refusal::AlreadyRequired, epoch);
+    // No account's devices are the reason any more.
+    assert!(blockers(&alice, &gid).is_empty());
 }
 
 #[tokio::test]
@@ -102,9 +114,15 @@ async fn a_leaf_without_support_refuses_before_staging() {
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let result = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, result, Refusal::UnsupportedLeaves, epoch);
-    // Bob, not an admin, sees the same group-wide reason, naming no one.
+    // Bob, not an admin, sees the same group-wide reason.
     let result = bob.engine.send(enable(&gid)).await;
     assert_activation_refused(&bob, &gid, result, Refusal::UnsupportedLeaves, epoch);
+    // The per-account read names Bob's account alone; the host decides who
+    // may see it.
+    assert_eq!(
+        blockers(&alice, &gid),
+        [(bob.engine.self_id(), Refusal::UnsupportedLeaves)]
+    );
 
     // Nothing was left staged: the admin's next Commit goes through.
     let remove = alice
@@ -139,6 +157,10 @@ async fn a_leaf_carrying_account_devices_data_refuses_before_staging() {
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let result = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, result, Refusal::LeafCarriesData, epoch);
+    assert_eq!(
+        blockers(&alice, &gid),
+        [(carol.engine.self_id(), Refusal::LeafCarriesData)]
+    );
 }
 
 #[tokio::test]
@@ -146,11 +168,8 @@ async fn an_account_over_the_leaf_limit_refuses_before_staging() {
     let mut alice = device(b"alice", true);
     let mut carol = device(b"carol", true);
     let carol_kp = carol.engine.fresh_key_package().await.unwrap();
-    let bob_kp = device(b"bob", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let mut bob = device(b"bob", true);
+    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
     let members = [carol_kp, bob_kp.clone()]
         .into_iter()
         .chain((0..MAX_LEAVES_PER_ACCOUNT).map(|_| sibling_key_package(&bob_kp, b"bob")))
@@ -160,6 +179,10 @@ async fn an_account_over_the_leaf_limit_refuses_before_staging() {
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let result = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, result, Refusal::LeafLimitExceeded, epoch);
+    assert_eq!(
+        blockers(&alice, &gid),
+        [(bob.engine.self_id(), Refusal::LeafLimitExceeded)]
+    );
 }
 
 /// account-devices-v1.md, "Data": if the GroupContext carries an entry under
