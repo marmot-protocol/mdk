@@ -3216,7 +3216,8 @@ async fn a_link_whose_first_commit_a_branch_drops_is_added_to_no_chat() {
 /// A chat whose relays a sibling Welcome cannot carry, or that does not
 /// require account-devices, takes no same-account Add: the phone lists each
 /// with its reason, never takes a KeyPackage for one, adds the laptop to its
-/// other chat, and tells the laptop how many stayed behind (mdk#3858).
+/// other chat, and tells the laptop how many stayed behind, leaving out one
+/// that already holds it (mdk#3858).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
     let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
@@ -3290,6 +3291,25 @@ async fn chats_closed_to_linked_devices_are_listed_and_take_no_key_package() {
     assert_eq!(leaves_of(&phone, &laptop, &closed, &group), 0);
     assert_eq!(taken_from(&phone, &laptop), 1);
     assert_eq!(listed(&mut phone), expected);
+
+    // A chat without account-devices that the laptop's own KeyPackage took
+    // it into is closed too, but nothing stayed behind there: the laptop's
+    // count leaves it out.
+    let key_package =
+        crate::tests::canonical_membership::published_key_package(&mut laptop.client, &relay).await;
+    let (_carol_dir, holding) =
+        found_chat_without_account_devices(&mut phone.client, &relay, vec![key_package]).await;
+    deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+    laptop.client.sync().await.unwrap();
+    laptop.client.accept_group_invite(&holding).unwrap();
+    assert!(
+        listed(&mut phone)
+            .iter()
+            .any(|chat| chat.group_id_hex == hex::encode(holding.as_slice()))
+    );
+    passes(&relay, &mut [&mut phone, &mut laptop], 5).await;
+    let progress = laptop.op(DeviceLinkOp::Read).await.chat_progress;
+    assert_eq!(counts(&progress[0]), (1, 0, 2));
 }
 
 /// A chat the laptop was invited to before its link already holds it: the

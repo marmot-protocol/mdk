@@ -61,7 +61,7 @@ use crate::types::follow_availability::{
     MarmotFollowAvailabilityPage, MarmotFollowAvailabilityRefreshStatus,
 };
 use crate::types::group::{
-    MarmotAccountDevicesActivation, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
+    MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
     MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
     MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
     MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
@@ -1407,12 +1407,15 @@ c_cmd! {
     /// `marmot_group_mutation_result_free`.
     async fn marmot_enable_group_disbanding(account_ref: str, group_id_hex: str) -> rec(MarmotGroupMutationResult) = enable_group_disbanding;
 
-    /// Whether the account can turn on account-devices in the group now.
-    /// Ask before offering `marmot_enable_account_devices`, or to show any
-    /// member what the group waits on: `NOT_ADMIN` only once nothing else
-    /// holds it back. The answer is about the whole group, never which
-    /// members or devices hold it back.
-    async fn marmot_account_devices_activation(account_ref: str, group_id_hex: str) -> enum_ret(MarmotAccountDevicesActivation) = account_devices_activation;
+    /// What turning on account-devices in the group waits on. Ask before
+    /// offering `marmot_enable_account_devices`, or to show any member what
+    /// the group waits on. `activation` is the group's reason for every
+    /// member (`NOT_ADMIN` only once nothing else holds it back);
+    /// `own_account` is set when this account's own devices hold it back;
+    /// `blocking_accounts` names each blocking account, only for an active
+    /// admin. Never which of an account's devices, or how many. Free with
+    /// `marmot_account_devices_readiness_free`.
+    async fn marmot_account_devices_activation(account_ref: str, group_id_hex: str) -> rec(MarmotAccountDevicesReadiness) = account_devices_activation;
 
     /// Turn on account-devices in one admin Commit, only when the user asks;
     /// it can never be turned off. Returns

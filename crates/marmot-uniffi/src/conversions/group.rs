@@ -679,6 +679,68 @@ impl From<AppAccountDevicesActivation> for AccountDevicesActivationFfi {
     }
 }
 
+/// What turning on account-devices in a group waits on, as this account may
+/// be told: the group's reason for every member, this account's own reason
+/// when its devices hold it back, and every blocking account only for an
+/// active admin. Never which of an account's devices, or how many.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountDevicesReadinessFfi {
+    /// The group's reason, the same whoever asks.
+    pub activation: AccountDevicesActivationFfi,
+    /// Why this account's own devices hold activation back, when they do.
+    pub own_account: Option<AccountDevicesBlockFfi>,
+    /// Each account that holds activation back, with one reason, so an admin
+    /// knows whom to ask. Empty unless this account is an active admin.
+    pub blocking_accounts: Vec<AccountDevicesBlockerFfi>,
+}
+
+/// One account that holds account-devices activation back.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountDevicesBlockerFfi {
+    pub account_id_hex: String,
+    pub block: AccountDevicesBlockFfi,
+}
+
+/// Why one account's devices hold account-devices activation back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AccountDevicesBlockFfi {
+    /// A device of the account runs a client without support yet.
+    NeedsUpdate,
+    /// A device's leaf carries data under the component's id; that device has
+    /// to replace its leaf or rejoin.
+    NeedsReplacement,
+    /// The account has more devices in the group than the limit.
+    DeviceLimitExceeded,
+}
+
+impl From<marmot_app::AppAccountDevicesBlock> for AccountDevicesBlockFfi {
+    fn from(value: marmot_app::AppAccountDevicesBlock) -> Self {
+        use marmot_app::AppAccountDevicesBlock as Block;
+        match value {
+            Block::NeedsUpdate => Self::NeedsUpdate,
+            Block::NeedsReplacement => Self::NeedsReplacement,
+            Block::DeviceLimitExceeded => Self::DeviceLimitExceeded,
+        }
+    }
+}
+
+impl From<marmot_app::AppAccountDevicesReadiness> for AccountDevicesReadinessFfi {
+    fn from(value: marmot_app::AppAccountDevicesReadiness) -> Self {
+        Self {
+            activation: value.activation.into(),
+            own_account: value.own_account.map(Into::into),
+            blocking_accounts: value
+                .blocking_accounts
+                .into_iter()
+                .map(|blocker| AccountDevicesBlockerFfi {
+                    account_id_hex: blocker.account_id_hex,
+                    block: blocker.block.into(),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum AppProtocolProfileFfi {
     Legacy,
@@ -893,6 +955,15 @@ pub struct GroupManagementStateFfi {
     pub disbanding: bool,
     pub can_enable_disbanding: bool,
     pub can_disband: bool,
+    /// Some account's devices do not support disbanding yet. Every member
+    /// sees this.
+    #[uniffi(default = false)]
+    pub has_disbanding_blockers: bool,
+    /// This account's own devices are among them.
+    #[uniffi(default = false)]
+    pub own_account_blocks_disbanding: bool,
+    /// The accounts whose devices do not support disbanding yet. Empty unless
+    /// this account is an active admin.
     pub disbanding_blockers: Vec<String>,
     pub disband_request: Option<DisbandRequestFfi>,
     pub member_actions: Vec<GroupMemberActionStateFfi>,
@@ -1084,7 +1155,7 @@ pub(crate) fn group_management_state_ffi(
         unrecoverable: details.group.unrecoverable || details.mls_state.unrecoverable,
         disbanding: details.mls_state.disbanding,
         disbanding_enabled: details.mls_state.disbanding_enabled,
-        has_disbanding_blockers: !details.mls_state.disbanding_blockers.is_empty(),
+        has_disbanding_blockers: details.mls_state.has_disbanding_blockers,
         admin_leave_steps_down,
     };
     let capabilities = authority.capabilities();
@@ -1119,6 +1190,8 @@ pub(crate) fn group_management_state_ffi(
         disbanding: details.mls_state.disbanding,
         can_enable_disbanding: capabilities.can_enable_disbanding,
         can_disband: capabilities.can_disband,
+        has_disbanding_blockers: details.mls_state.has_disbanding_blockers,
+        own_account_blocks_disbanding: details.mls_state.own_account_blocks_disbanding,
         disbanding_blockers: details.mls_state.disbanding_blockers.clone(),
         disband_request: details.mls_state.disband_request.clone(),
         member_actions,
@@ -1221,6 +1294,15 @@ pub struct AppGroupMlsStateFfi {
     /// True while application messages and all other ordinary outbound group
     /// work are gated pending terminal convergence.
     pub disbanding: bool,
+    /// Some account's devices do not support disbanding yet, so it cannot be
+    /// turned on. Every member sees this.
+    #[uniffi(default = false)]
+    pub has_disbanding_blockers: bool,
+    /// This account's own devices are among them, so updating them helps.
+    #[uniffi(default = false)]
+    pub own_account_blocks_disbanding: bool,
+    /// The accounts whose devices do not support disbanding yet, so an admin
+    /// knows whom to ask. Empty unless this account is an active admin.
     pub disbanding_blockers: Vec<String>,
     pub disband_request: Option<DisbandRequestFfi>,
     /// Convergence stopped retrying a batch that kept failing. New input from
@@ -1242,6 +1324,8 @@ impl From<AppGroupMlsState> for AppGroupMlsStateFfi {
             required_app_components: value.required_app_components,
             disbanding_enabled: value.disbanding_enabled,
             disbanding: value.disbanding,
+            has_disbanding_blockers: value.has_disbanding_blockers,
+            own_account_blocks_disbanding: value.own_account_blocks_disbanding,
             disbanding_blockers: value.disbanding_blockers,
             disband_request: value.disband_request.map(Into::into),
             convergence_parked: value.convergence_parked,
@@ -1518,7 +1602,8 @@ mod group_state_tests {
             runtime
                 .account_devices_activation(self_id, &group)
                 .await
-                .unwrap(),
+                .unwrap()
+                .activation,
             AppAccountDevicesActivation::AlreadyEnabled,
         );
         let mut snapshot = runtime

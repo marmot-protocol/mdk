@@ -10,7 +10,7 @@ use cgka_traits::GroupId;
 
 use crate::Marmot;
 use crate::conversions::{
-    AccountDevicesActivationFfi, AppBlobEndpointFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
+    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
     AppGroupMlsStateFfi, AppGroupRecordFfi, AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi,
     DisbandRequestFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupConversationSnapshotFfi,
     GroupCreationResultFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupInviteResultFfi,
@@ -791,17 +791,19 @@ impl Marmot {
             .await
     }
 
-    /// Whether this account can turn on account-devices in the group now, so
-    /// its own devices can later add and remove each other there without an
-    /// admin. Ask before offering `enable_account_devices`, or to show any
-    /// member what the group waits on: `NotAdmin` only once nothing else
-    /// holds it back. The answer is about the whole group and never names the
-    /// members or devices that hold it back.
+    /// What turning on account-devices in the group waits on, so its own
+    /// devices can later add and remove each other there without an admin.
+    /// Ask before offering `enable_account_devices`, or to show any member
+    /// what the group waits on. `activation` is the group's reason for every
+    /// member (`NotAdmin` only once nothing else holds it back);
+    /// `own_account` says when this account's own devices hold it back; and
+    /// `blocking_accounts` names each blocking account, only for an active
+    /// admin. Never which of an account's devices, or how many.
     pub async fn account_devices_activation(
         &self,
         account_ref: String,
         group_id_hex: String,
-    ) -> Result<AccountDevicesActivationFfi, MarmotKitError> {
+    ) -> Result<AccountDevicesReadinessFfi, MarmotKitError> {
         let group_id = group_id_from_hex(&group_id_hex)?;
         Ok(self
             .runtime
@@ -2202,6 +2204,8 @@ mod tests {
             disbanding: authority.disbanding,
             can_enable_disbanding: capabilities.can_enable_disbanding,
             can_disband: capabilities.can_disband,
+            has_disbanding_blockers: false,
+            own_account_blocks_disbanding: false,
             disbanding_blockers: vec![],
             disband_request: None,
             member_actions: [(SELF_ID, true, self_admin), (OTHER_ID, false, other_admin)]

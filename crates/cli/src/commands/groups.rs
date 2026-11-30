@@ -1782,6 +1782,8 @@ fn disband_status_json(group: &AppGroupRecord, mls: Option<&AppGroupMlsState>) -
         "lifecycle_state": mls.map(|mls| json!(mls.lifecycle_state)).unwrap_or(Value::Null),
         "disbanding_enabled": mls.map(|mls| mls.disbanding_enabled),
         "disbanding": group.disbanding || mls.is_some_and(|mls| mls.disbanding),
+        "has_disbanding_blockers": mls.is_some_and(|mls| mls.has_disbanding_blockers),
+        "own_account_blocks_disbanding": mls.is_some_and(|mls| mls.own_account_blocks_disbanding),
         "disbanding_blockers": mls.map(|mls| mls.disbanding_blockers.clone()).unwrap_or_default(),
         "disband_request": request,
         "disbanded": group.disbanded
@@ -1829,7 +1831,7 @@ fn group_management_json(
         unrecoverable: group.unrecoverable || mls.unrecoverable,
         disbanding: mls.disbanding,
         disbanding_enabled: mls.disbanding_enabled,
-        has_disbanding_blockers: !mls.disbanding_blockers.is_empty(),
+        has_disbanding_blockers: mls.has_disbanding_blockers,
         admin_leave_steps_down,
     }
     .capabilities();
@@ -1875,8 +1877,10 @@ fn group_management_json(
             && ordinary_actions_enabled
             && stable
             && !mls.disbanding_enabled
-            && mls.disbanding_blockers.is_empty(),
+            && !mls.has_disbanding_blockers,
         "can_disband": is_self_admin && ordinary_actions_enabled && stable && mls.disbanding_enabled,
+        "has_disbanding_blockers": mls.has_disbanding_blockers,
+        "own_account_blocks_disbanding": mls.own_account_blocks_disbanding,
         "disbanding_blockers": mls.disbanding_blockers,
         // The durable local record is the source of intent; the MLS view is the
         // fallback. Same order as `disband_status_json` so the two inspection
@@ -1971,6 +1975,8 @@ pub(crate) fn group_mls_state_json(state: AppGroupMlsState) -> Value {
         "unrecoverable": state.unrecoverable,
         "disbanding_enabled": state.disbanding_enabled,
         "disbanding": state.disbanding,
+        "has_disbanding_blockers": state.has_disbanding_blockers,
+        "own_account_blocks_disbanding": state.own_account_blocks_disbanding,
         "disbanding_blockers": state.disbanding_blockers,
         "disband_request": state.disband_request,
     })
@@ -2396,9 +2402,12 @@ mod tests {
         assert_eq!(last["requires_self_demote_before_leave"], true);
         assert_eq!(last["can_enable_disbanding"], true);
         assert_eq!(last["can_disband"], false);
+        // The group-wide flag decides; only an admin also gets the list.
+        mls.has_disbanding_blockers = true;
         mls.disbanding_blockers = vec![peer.clone()];
         let blocked = group_management_json(&me, &group, &members, &mls, false);
         assert_eq!(blocked["can_enable_disbanding"], false);
+        assert_eq!(blocked["has_disbanding_blockers"], true);
         assert_eq!(blocked["disbanding_blockers"], json!([peer]));
         mls.disbanding_enabled = true;
         assert_eq!(

@@ -855,8 +855,10 @@ The C ABI mirrors the [shared reporting operations](../marmot-uniffi/README.md#g
 
 The C ABI mirrors the [shared flow](../marmot-uniffi/README.md#turning-on-account-devices). Call
 `marmot_account_devices_activation`, from any member, to show what the group waits on, and offer
-`marmot_enable_account_devices` only on `MARMOT_ACCOUNT_DEVICES_ACTIVATION_ELIGIBLE`. A refused activation returns
-`MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED`; the last-error detail names the aggregate reason.
+`marmot_enable_account_devices` only when its `activation` is `MARMOT_ACCOUNT_DEVICES_ACTIVATION_ELIGIBLE`. The
+returned `MarmotAccountDevicesReadiness` also says when this account's own devices hold activation back, and, for an
+active admin only, which accounts do; free it with `marmot_account_devices_readiness_free`. A refused activation
+returns `MARMOT_STATUS_ACCOUNT_DEVICES_ACTIVATION_REFUSED`; the last-error detail names the group reason.
 
 ## Audit v5 recording and delivery
 

@@ -1053,9 +1053,13 @@ Edit an own message's content. Returns `MARMOT_STATUS_INVALID_EDIT_TARGET` unles
 
 ### `marmot_account_devices_activation`
 
-Whether the account can turn on account-devices in the group now, written to `out`. Ask before offering `marmot_enable_account_devices`. The answer is about the whole group, never which members or devices hold it back.
+What turning on account-devices in the group waits on, written to `out`. Ask before offering `marmot_enable_account_devices`. `activation` is the group's reason for every member; `has_own_account`/`own_account` say when this account's own devices hold it back; `blocking_accounts` names each blocking account with one reason, only for an active admin. Never which of an account's devices, or how many. Free with `marmot_account_devices_readiness_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotaccount_devices_activation)
+
+### `marmot_account_devices_readiness_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
 
 ### `marmot_enable_account_devices`
 
@@ -2136,7 +2140,7 @@ How many chats this device is in still hold a device this account no longer has,
 
 ### `marmot_chats_closed_to_linked_devices`
 
-List the chats this device is in that can't take any device of this account; blocks on the account worker without network I/O. Each `MarmotChatClosedToLinkedDevices` carries its `group_id_hex`, a `reason` (`ACCOUNT_DEVICES_OFF`, `CHAT_RELAYS` or `DEVICE_LIMIT_REACHED`) and the chat's `marmot_account_devices_activation` answer as `activation`, which says what an `ACCOUNT_DEVICES_OFF` chat waits on and is `ALREADY_ENABLED` for the others. Both devices' link progress counts these as `closed`. A chat that can take this account's devices but whose requirements the new device's KeyPackages don't meet is passed over and not listed, so an empty list does not mean the new device reaches every chat. Empty while device groups are off. Not evented: read it when showing the device list. Free the list with `marmot_chat_closed_to_linked_devices_list_free`.
+List the chats this device is in that can't take any device of this account; blocks on the account worker without network I/O. Each `MarmotChatClosedToLinkedDevices` carries its `group_id_hex`, a `reason` (`ACCOUNT_DEVICES_OFF`, `CHAT_RELAYS` or `DEVICE_LIMIT_REACHED`) and the `activation` of the chat's `marmot_account_devices_activation` answer, which says what an `ACCOUNT_DEVICES_OFF` chat waits on and is `ALREADY_ENABLED` for the others. Both devices' link progress counts these as `closed`. A chat that can take this account's devices but whose requirements the new device's KeyPackages don't meet is passed over and not listed, so an empty list does not mean the new device reaches every chat. Empty while device groups are off. Not evented: read it when showing the device list. Free the list with `marmot_chat_closed_to_linked_devices_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotchats_closed_to_linked_devices)
 
