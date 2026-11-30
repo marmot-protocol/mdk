@@ -299,6 +299,7 @@ impl LiveCountFact {
 /// What the runner's fence reads from one look at the adapter (mdk#2660
 /// phase 4). Not `Debug`: it carries routes and relays.
 #[cfg_attr(not(test), allow(dead_code))]
+#[derive(PartialEq, Eq)]
 pub(crate) struct LiveCountRead {
     /// The look's place in the adapter's fence order: a plan built from these
     /// counts carries it, so it answers only the counts this look saw.
@@ -398,14 +399,7 @@ impl AppClient {
     pub(crate) async fn recovery_runner_live_counts(&self) -> LiveCountRead {
         let observation = self.adapter.replay_admission().await;
         let (_, facts, _) = observe_live_counts(&observation, self.app.vouches_for_relay_replies());
-        LiveCountRead {
-            ticket: observation.fence_ticket(),
-            counts: facts.iter().map(LiveCountFact::live_count).collect(),
-            held: observation
-                .fenced_routes()
-                .map(|route| TransportReconciliationRoute::Group(*route))
-                .collect(),
-        }
+        live_count_read(&observation, &facts)
     }
 
     /// Have the adapter hold each counted group's live frames until the
@@ -445,6 +439,20 @@ fn live_boundary_since(since: u64, count: &ReplayLiveCount) -> Option<u64> {
     count
         .oldest
         .map(|oldest| oldest.saturating_add(1).max(since))
+}
+
+fn live_count_read(
+    observation: &ReplayAdmissionStatus<'_>,
+    facts: &[LiveCountFact],
+) -> LiveCountRead {
+    LiveCountRead {
+        ticket: observation.fence_ticket(),
+        counts: facts.iter().map(LiveCountFact::live_count).collect(),
+        held: observation
+            .fenced_routes()
+            .map(|route| TransportReconciliationRoute::Group(*route))
+            .collect(),
+    }
 }
 
 /// The adapter's live-REQ generations, copied out of its guard: whether its
@@ -1177,31 +1185,48 @@ impl AppClient {
     }
 
     pub(crate) async fn record_native_coverage_at(&self, app: &SqliteAppStorage, now: u64) {
+        let _ = self.record_native_coverage_observing(app, now).await;
+    }
+
+    async fn record_native_coverage_observing(
+        &self,
+        app: &SqliteAppStorage,
+        now: u64,
+    ) -> Option<LiveCountRead> {
         let mut live = self.history_recovery.state.live_coverage.lock().await;
         live.tails = LiveTails::default();
         // Before the adapter: whatever this observation sees for the first
         // time began after this mark.
         let mark = match app.recovery_coverage_mark() {
             Ok(mark) => mark,
-            Err(error) => return log_failure("record_native_coverage", &error.into()),
+            Err(error) => {
+                log_failure("record_native_coverage", &error.into());
+                return None;
+            }
         };
         let lost = match live.mark {
             Some(previous) => match app.recovery_coverage_lost_since(previous) {
                 Ok(lost) => lost,
-                Err(error) => return log_failure("record_native_coverage", &error.into()),
+                Err(error) => {
+                    log_failure("record_native_coverage", &error.into());
+                    return None;
+                }
             },
             None => None,
         };
-        let (input_placed, facts, present) = {
+        let (input_placed, facts, present, mut live_read) = {
             let observation = self.adapter.replay_admission().await;
-            observe_live_counts(&observation, self.app.vouches_for_relay_replies())
+            let (input_placed, facts, present) =
+                observe_live_counts(&observation, self.app.vouches_for_relay_replies());
+            let live_read = live_count_read(&observation, &facts);
+            (input_placed, facts, present, live_read)
         };
         live.broken.retain(|key, _| present.contains_key(key));
         live.settled.retain(|key, _| present.contains_key(key));
         live.break_reached(&present, lost.as_deref());
         live.mark = Some(mark);
         if !input_placed || self.delivery_loss_blocks_cursor() {
-            return;
+            return Some(live_read);
         }
         let durable = live.durable(&facts);
         let slices = durable
@@ -1227,28 +1252,40 @@ impl AppClient {
                 }
             }
             Ok(false) => {
-                return tracing::debug!(target: TARGET, method = "record_native_coverage",
+                tracing::debug!(target: TARGET, method = "record_native_coverage",
                     slices = slices.len(), "un-cover log no longer reaches the observation's mark");
+                return Some(live_read);
             }
-            Err(error) => return log_failure("record_native_coverage", &error.into()),
+            Err(error) => {
+                log_failure("record_native_coverage", &error.into());
+                return Some(live_read);
+            }
         }
         // Loss imported while the adapter was read may have reached routes
         // of a generation this observation saw: the write left their seconds
         // out, and they get no tail either.
         match app.recovery_coverage_lost_since(mark) {
             Ok(lost) => live.break_reached(&present, lost.as_deref()),
-            Err(error) => return log_failure("record_native_coverage", &error.into()),
+            Err(error) => {
+                log_failure("record_native_coverage", &error.into());
+                return Some(live_read);
+            }
         }
         // The adapter may also have ended a generation while the ledger was
         // written (a `CLOSED` or reconnect it processed meanwhile): a tail
         // stands only on a generation it still reports streaming, with the
-        // count this observation saw.
-        let (input_placed, streaming, _) = {
+        // count this observation saw. Reuse this observation's `LiveCountRead`
+        // so `host.rs` does not acquire the adapter lock a third time.
+        let (input_placed, streaming, fresh_read) = {
             let observation = self.adapter.replay_admission().await;
-            observe_live_counts(&observation, self.app.vouches_for_relay_replies())
+            let (input_placed, streaming, _) =
+                observe_live_counts(&observation, self.app.vouches_for_relay_replies());
+            let fresh_read = live_count_read(&observation, &streaming);
+            (input_placed, streaming, fresh_read)
         };
+        live_read = fresh_read;
         if !input_placed || self.delivery_loss_blocks_cursor() {
-            return;
+            return Some(live_read);
         }
         let facts = facts
             .into_iter()
@@ -1264,9 +1301,13 @@ impl AppClient {
             .recovery_coverage_newest_released(facts.iter().flat_map(|fact| &fact.routes))
         {
             Ok(released) => released,
-            Err(error) => return log_failure("record_native_coverage", &error.into()),
+            Err(error) => {
+                log_failure("record_native_coverage", &error.into());
+                return Some(live_read);
+            }
         };
         live.tails = live.tails(&facts, &released);
+        Some(live_read)
     }
 
     /// The live tails now: observes the adapter as
@@ -1280,6 +1321,31 @@ impl AppClient {
             .await
             .tails
             .clone()
+    }
+
+    /// Update live coverage and return both the live tails and the live-count
+    /// snapshot captured during the recorder's last adapter observation (falling
+    /// back to a fresh read if the recorder returned early before observing),
+    /// avoiding an extra adapter lock acquisition in `debt_turn`.
+    pub(crate) async fn live_state(
+        &self,
+        app: &SqliteAppStorage,
+        now: u64,
+    ) -> (LiveTails, LiveCountRead) {
+        let live_read = self.record_native_coverage_observing(app, now).await;
+        let tails = self
+            .history_recovery
+            .state
+            .live_coverage
+            .lock()
+            .await
+            .tails
+            .clone();
+        let live_read = match live_read {
+            Some(read) => read,
+            None => self.recovery_runner_live_counts().await,
+        };
+        (tails, live_read)
     }
 }
 

@@ -1,10 +1,13 @@
 //! Linking a new device of this account, as each device's screen shows it.
 
 use marmot_app::{
-    DeviceGroupMoveSibling, DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkEmoji,
-    DeviceLinkEndReason, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
-    LinkChatProgress, NewDeviceLinkState,
+    ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkEmoji, DeviceLinkEndReason,
+    DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot, LinkChatProgress,
+    NewDeviceLinkState,
 };
+
+use crate::conversions::AccountDevicesActivationFfi;
 
 /// One emoji of the code.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -256,13 +259,18 @@ impl From<DeviceGroupMoveView> for DeviceGroupMoveViewFfi {
 }
 
 /// Eligible chats on the approving device. On the new device, remaining counts
-/// chats still to join. On the approver it counts Adds still owed.
+/// chats still to join. On the approver it counts Adds still owed. `closed`
+/// counts the approver's chats that take no device of this account, which
+/// `total` leaves out: its `chats_closed_to_linked_devices` list, less any
+/// that already hold the new device.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LinkChatProgressFfi {
     pub slot_id_hex: String,
     pub on_new_device: bool,
     pub total: u32,
     pub remaining: u32,
+    #[uniffi(default = 0)]
+    pub closed: u32,
 }
 
 impl From<LinkChatProgress> for LinkChatProgressFfi {
@@ -272,6 +280,50 @@ impl From<LinkChatProgress> for LinkChatProgressFfi {
             on_new_device: value.on_new_device,
             total: value.total,
             remaining: value.remaining,
+            closed: value.closed,
+        }
+    }
+}
+
+/// Why a chat takes no device of this account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ChatClosedToLinkedDevicesReasonFfi {
+    /// The chat does not require account-devices. An admin can turn it on
+    /// once `activation` no longer names a reason.
+    AccountDevicesOff,
+    /// The chat names no relays a sibling Welcome can carry.
+    ChatRelays,
+    /// The chat already holds this account's limit of devices; removing a
+    /// device frees one.
+    DeviceLimitReached,
+}
+
+impl From<ChatClosedToLinkedDevicesReason> for ChatClosedToLinkedDevicesReasonFfi {
+    fn from(value: ChatClosedToLinkedDevicesReason) -> Self {
+        match value {
+            ChatClosedToLinkedDevicesReason::AccountDevicesOff => Self::AccountDevicesOff,
+            ChatClosedToLinkedDevicesReason::ChatRelays => Self::ChatRelays,
+            ChatClosedToLinkedDevicesReason::DeviceLimitReached => Self::DeviceLimitReached,
+        }
+    }
+}
+
+/// One of this device's chats that takes no device of this account.
+/// `activation` is the chat's `account_devices_activation` answer: what an
+/// `AccountDevicesOff` chat waits on, `AlreadyEnabled` for the others.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ChatClosedToLinkedDevicesFfi {
+    pub group_id_hex: String,
+    pub reason: ChatClosedToLinkedDevicesReasonFfi,
+    pub activation: AccountDevicesActivationFfi,
+}
+
+impl From<ChatClosedToLinkedDevices> for ChatClosedToLinkedDevicesFfi {
+    fn from(value: ChatClosedToLinkedDevices) -> Self {
+        Self {
+            group_id_hex: value.group_id_hex,
+            reason: value.reason.into(),
+            activation: value.activation.into(),
         }
     }
 }

@@ -97,7 +97,8 @@ pub(super) fn plan_debt(
     let Some(caps) = recorded_caps(app, &key.relay)? else {
         return Ok(None);
     };
-    let inventory = app.transport_reconciliation_inventory(&key.route, now)?;
+    let inventory =
+        app.transport_reconciliation_inventory_in_range(&key.route, now, first.since, last.until)?;
     if first.since < inventory.since {
         return Ok(None);
     }
@@ -135,7 +136,8 @@ pub(super) fn plan_inbox(
     let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
         return Ok((caps, Vec::new()));
     };
-    let inventory = app.transport_reconciliation_inventory(&key.route, now)?;
+    let inventory =
+        app.transport_reconciliation_inventory_in_range(&key.route, now, first.since, last.until)?;
     let local = local_items(app, &key.route, &inventory.items, first.since, last.until)?;
     Ok((caps, local))
 }
@@ -214,6 +216,7 @@ fn verdict(end: CompareEnd, first_unproven: u64, sweeps_otherwise: bool) -> Swee
         CompareEnd::SaturatedWindow { second } => SweepEnd::SaturatedSecond { second },
         CompareEnd::RateLimited => SweepEnd::RateLimited,
         CompareEnd::Unreachable(kind) => SweepEnd::Unreachable(kind),
+        CompareEnd::LocalBusy => SweepEnd::LocalBusy,
         CompareEnd::SinkFailed => SweepEnd::SinkFailed,
     }
 }

@@ -38,6 +38,28 @@ class ClassifyCiChangesTests(unittest.TestCase):
         result = classify([".agents/skills/land-change/SKILL.md", ".claude/skills"])
         self.assertFalse(any(result.values()))
 
+    def test_c_api_guide_selects_only_c_lane(self) -> None:
+        result = classify(["crates/marmot-c/API-GUIDE.md", "README.md"])
+        self.assertEqual({lane for lane, enabled in result.items() if enabled}, {"run_c"})
+
+    def test_c_precheck_scope(self) -> None:
+        storage = "crates/storage-sqlite/src/shared.rs"
+        for flags, path, enabled in (
+            (["--c-precheck"], storage, False),
+            (["--c-precheck"], "", False),
+            (["--all"], storage, True),
+            (["--c-precheck"], ".cargo/config", True),
+            (["--c-precheck"], "crates/marmot-c/src/commands.rs", True),
+            (["--c-precheck"], "crates/marmot-uniffi/API-GUIDE.md", True),
+            (["--c-precheck"], "scripts/check_binding_docs.py", True),
+        ):
+            with self.subTest(flags=flags, path=path):
+                result = subprocess.run(
+                    ["python3", "scripts/classify_ci_changes.py", *flags],
+                    cwd=REPOSITORY_ROOT, input=f"{path}\0", text=True, check=True, capture_output=True,
+                )
+                self.assertIn(f"run_c={str(enabled).lower()}", result.stdout.splitlines())
+
     def test_non_markdown_agent_skill_file_fails_open_to_every_lane(self) -> None:
         result = classify([".agents/skills/review-local/scripts/launch.sh"])
         self.assertTrue(all(result.values()))
@@ -98,6 +120,41 @@ class ClassifyCiChangesTests(unittest.TestCase):
         self.assertTrue(result["run_full"])
         self.assertTrue(result["run_formal"])
         self.assertTrue(result["run_conformance"])
+
+    def test_formal_pairing_runs_only_formal_specialist(self) -> None:
+        for path in [
+            "formal/pairing/device_pairing_v1.spthy",
+            "formal/pairing/verify_pairing.py",
+            "formal/pairing/test_verify_pairing.py",
+        ]:
+            with self.subTest(path=path):
+                result = classify([path])
+                self.assertTrue(result["run_full"])
+                self.assertTrue(result["run_binaries"])
+                self.assertTrue(result["run_formal"])
+                self.assertFalse(result["run_c"])
+                self.assertFalse(result["run_conformance"])
+                self.assertFalse(result["run_ios"])
+                self.assertFalse(result["run_hermes"])
+                self.assertFalse(result["run_openclaw"])
+                self.assertFalse(result["run_installers"])
+
+    def test_marmot_pairing_crate_runs_formal_and_its_compiled_consumers(self) -> None:
+        for path in [
+            "crates/marmot-pairing/src/sas.rs",
+            "crates/marmot-pairing/testdata/pairing-v1.json",
+        ]:
+            with self.subTest(path=path):
+                result = classify([path])
+                self.assertTrue(result["run_full"])
+                self.assertTrue(result["run_binaries"])
+                self.assertTrue(result["run_c"])
+                self.assertTrue(result["run_conformance"])
+                self.assertTrue(result["run_formal"])
+                self.assertFalse(result["run_ios"])
+                self.assertFalse(result["run_hermes"])
+                self.assertFalse(result["run_openclaw"])
+                self.assertFalse(result["run_installers"])
 
     def test_tla_liveness_inputs_run_only_the_conformance_specialist(self) -> None:
         for path in [

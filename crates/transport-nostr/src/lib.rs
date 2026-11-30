@@ -44,7 +44,6 @@ use transport_nostr_peeler::NostrTransportEvent;
 
 mod delivery_spill;
 mod directory;
-mod directory_wire;
 mod known_limits;
 #[cfg(test)]
 pub(crate) mod publish_accounting_tests;
@@ -110,8 +109,8 @@ pub use transport_nostr_adapter::{
 pub const ACCOUNT_DELIVERY_BUFFER: usize = 1024;
 const DIRECTORY_EVENT_BUFFER: usize = 1024;
 pub(crate) const DIRECTORY_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
-const RELAY_PLANE_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-const RELAY_PLANE_TASK_ABORT_WAIT: Duration = Duration::from_millis(250);
+pub(crate) const RELAY_PLANE_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const RELAY_PLANE_TASK_ABORT_WAIT: Duration = Duration::from_millis(250);
 const RELAY_NOTIFICATION_RESTART_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const RELAY_NOTIFICATION_RESTART_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const RELAY_NOTIFICATION_RESTART_HEALTHY_RUNTIME: Duration = Duration::from_secs(5);
@@ -2867,6 +2866,10 @@ impl MarmotRelayPlane {
         if let Some(directory_client) = &self.inner.transport.directory_client {
             let _ = timeout(RELAY_PLANE_SHUTDOWN_WAIT, directory_client.shutdown()).await;
         }
+        self.inner
+            .directory
+            .shutdown(RELAY_PLANE_SHUTDOWN_WAIT)
+            .await;
         let managed_clients = {
             // Anonymous publish clients belong to their live account adapters
             // (which may still publish group messages or push triggers after
@@ -5234,6 +5237,15 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
     ) -> Option<cgka_traits::EventSizeClass> {
         // An unreadable payload is refused by `publish` itself.
         let event = NostrTransportEvent::from_transport_message(message).ok()?;
+        self.size_class_over_event_len(event_json_bytes(&event), target)
+            .await
+    }
+
+    async fn size_class_over_event_len(
+        &self,
+        event_len: usize,
+        target: &cgka_traits::TransportPublishTarget,
+    ) -> Option<cgka_traits::EventSizeClass> {
         // Judge the endpoints `publish` can reach, by the rule it applies to
         // each request, and refuse them by the limits it applies.
         let endpoints = self
@@ -5241,12 +5253,8 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
             .inner
             .relay_safety
             .reachable_publish_endpoints(target);
-        let (_, refused) = refuse_over_known_limits(
-            self.event_limits.as_deref(),
-            &endpoints,
-            event_json_bytes(&event),
-        )
-        .await;
+        let (_, refused) =
+            refuse_over_known_limits(self.event_limits.as_deref(), &endpoints, event_len).await;
         cgka_traits::EventSizeClass::from_rejected_targets(&endpoints, &refused)
     }
 }

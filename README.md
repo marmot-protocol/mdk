@@ -81,11 +81,16 @@ code pairing; ordinary chat data and credentials survive, while admission and me
 Apps embed MDK through the multi-account app runtime ([`marmot-app`](crates/marmot-app/README.md)), exposed as:
 
 - **MarmotKit** — UniFFI bindings for Swift (iOS, macOS) and Kotlin (Android). Start with the
-  [integration guide](crates/marmot-uniffi/README.md), then the [complete method reference](crates/marmot-uniffi/API-REFERENCE.md)
+  [integration guide](crates/marmot-uniffi/README.md), then the [method guide](crates/marmot-uniffi/API-GUIDE.md)
   and [distribution notes](crates/marmot-uniffi/DISTRIBUTION.md).
   Every constructor opens with [device groups](crates/marmot-uniffi/README.md#device-groups) on.
 - **Marmot C** — a C ABI over the same runtime, with ownership and blocking-call rules in the
-  [C guide](crates/marmot-c/README.md) and every symbol in its [reference](crates/marmot-c/API-REFERENCE.md).
+  [C guide](crates/marmot-c/README.md) and every symbol in its [API guide](crates/marmot-c/API-GUIDE.md).
+
+For unreleased signatures, download `binding-references-*` from the relevant
+[CI run](https://github.com/marmot-protocol/mdk/actions/workflows/ci.yml). Unpack it into `crates/`
+in a checkout of that run's commit so the source links work. Tagged C release bundles ship both
+references under `references/`. To generate both locally, install cbindgen 0.29.4 and run `just binding-docs-gate`.
 
 Each release ships a concise [release note](docs/release/) and a detailed [upgrade guide](docs/integration/README.md)
 with required changes, new defaults, and optional features. The latest is [0.18.0 → 0.19.0](docs/integration/0.19.0.md);
@@ -222,7 +227,8 @@ just ci                      # full local parity with GitHub CI (slow)
 
 Team pull requests run a ~1-minute static gate (there is no merge queue):
 verified commit signatures, formatting, static/contract gates (the tracing audit
-among them), `cargo-audit`, and advisory commit-trailer checks. External/fork
+among them), `cargo-audit`, and commit-trailer checks (advisory, except that a
+Rust crate change must record `just dependents-nextest`). External/fork
 pull requests, read-only org members, and `ci:full` / manual runs execute the
 full `ci.yml` matrix on GitHub-hosted runners: workspace clippy, WASM build,
 Android arm64-v8a cross-check, every workspace test with the `ci` nextest
@@ -275,6 +281,7 @@ just android-check                                                  # compile-ch
 just tamarin                                                        # formal models
 just flake-report                                                   # rank tests that failed an attempt in recent CI runs
 just flake-stress <package> '<filter>' [count]                      # rerun a filter with no retries to prove a flake fix
+just dependents-nextest [base]                                      # test changed crates and every crate depending on them
 just test-timing-ratchet                                            # fail when test files gain sleeps or sub-second timeouts
 just pr-trailers-check                                              # validate Local-Checks, Local-Review, and Release-Impact trailers
 just bisect-agent-contract                                          # run unit and synthetic-repo tests for the revert-only Bisect Agent

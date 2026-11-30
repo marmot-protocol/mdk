@@ -801,9 +801,14 @@ async fn send_during_secondary_retry(foreground: ForegroundSend) {
             .unwrap()
             .unwrap();
     }
+    // Fail the initial secondary relay attempt so the fanout schedules its
+    // normal persisted retry deadline (quorum-met secondary sends now finish
+    // in detached background tails instead of being cancelled into a retry).
     relay
-        .block_indexer_publish
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .unavailable_endpoints
+        .lock()
+        .unwrap()
+        .push("wss://index.example".to_owned());
     let first = runtime
         .submit_text(
             "alice",
@@ -830,15 +835,36 @@ async fn send_during_secondary_retry(foreground: ForegroundSend) {
     })
     .await
     .expect("initial publication must reach quorum with secondary ACK withheld");
-    // Consume the initial attempt's notification. The next notification proves
-    // the ordinary persisted retry deadline has actually elapsed and its ACK
-    // wait is in flight, reproducing the device overlap without policy overrides.
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        relay.indexer_publish_started.notified(),
-    )
+    // Wait until pass 1's secondary failure is recorded (inline or on the
+    // detached tail), then switch wss://index.example from unavailable to
+    // blocked so the scheduled secondary retry holds its ACK in flight.
+    let storage = app.account_storage("alice").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use cgka_traits::storage::OutboundFanoutStorage;
+        loop {
+            let recorded = storage
+                .list_outbound_fanouts()
+                .unwrap()
+                .iter()
+                .any(|fanout| {
+                    fanout.target_status(0)
+                        == Some(cgka_traits::FanoutTargetStatus::RetryableUnavailable)
+                });
+            if recorded {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("initial secondary relay failure must be persisted for retry");
+    relay.unavailable_endpoints.lock().unwrap().clear();
+    relay
+        .block_indexer_publish
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The notification proves the ordinary persisted retry deadline has
+    // elapsed and its ACK wait is in flight, reproducing the device overlap
+    // without policy overrides.
     tokio::time::timeout(
         Duration::from_secs(40),
         relay.indexer_publish_started.notified(),

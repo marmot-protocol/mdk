@@ -199,6 +199,37 @@ pub struct LinkChatProgress {
     pub on_new_device: bool,
     pub total: u32,
     pub remaining: u32,
+    /// How many of the approver's chats take no device of this account, so
+    /// the link leaves them out of `total`: the approver's
+    /// [`ChatClosedToLinkedDevices`] list, less any that already hold this
+    /// device, counted when it sent the inventory (mdk#3858).
+    pub closed: u32,
+}
+
+/// One of this device's chats that takes no device of this account, linked
+/// or not (mdk#3858).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChatClosedToLinkedDevices {
+    pub group_id_hex: String,
+    pub reason: ChatClosedToLinkedDevicesReason,
+    /// The chat's answer to whether account-devices can be turned on now,
+    /// as [`crate::AppClient::account_devices_activation`] gives it: what an
+    /// `AccountDevicesOff` chat waits on, `AlreadyEnabled` for the others.
+    pub activation: crate::AppAccountDevicesActivation,
+}
+
+/// Why a chat takes no device of this account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatClosedToLinkedDevicesReason {
+    /// The chat does not require `marmot.group.account-devices.v1`. An admin
+    /// can turn it on once `activation` no longer names a reason.
+    AccountDevicesOff,
+    /// The chat names no relays a sibling Welcome can carry.
+    ChatRelays,
+    /// The chat already holds this account's limit of leaves; removing a
+    /// device frees one.
+    DeviceLimitReached,
 }
 
 /// Linking as this device shows it: its own new-device session, if any, and

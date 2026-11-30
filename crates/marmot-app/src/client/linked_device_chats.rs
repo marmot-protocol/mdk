@@ -46,9 +46,10 @@
 //!   account accepted as an invitation (mdk#3556).
 //! - Before a chat takes a KeyPackage, the engine checks the Add against the
 //!   KeyPackage it would use, writing nothing. A chat that would refuse takes
-//!   none: one that takes no same-account Add at all is counted by
-//!   [`AppClient::chats_closed_to_linked_devices`]; one whose requirements
-//!   the device's KeyPackages don't meet is passed over.
+//!   none: one that takes no same-account Add at all is listed by
+//!   [`AppClient::chats_closed_to_linked_devices`], and the inventory the
+//!   new device gets counts them; one whose requirements the device's
+//!   KeyPackages don't meet is passed over.
 //! - It asks the new device for one KeyPackage per chat still owed (at most
 //!   100 a request), beyond the usual stock of 10, and adds at most
 //!   [`LINK_CHAT_ADDS_PER_PASS`] chats a pass.
@@ -64,7 +65,9 @@ use storage_sqlite::{ChatListQuery, DeviceLinkOutcome, ReceivedPrivateKeyPackage
 use super::AppClient;
 use super::device_group::{Exchange, device_slot};
 use super::private_key_packages::{ChatStockSupport, PrivateKeyPackageSelection};
-use crate::{AppError, unix_now_seconds};
+use crate::{
+    AppError, ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, unix_now_seconds,
+};
 
 const TRACE_TARGET: &str = "marmot_app::client::linked_device_chats";
 
@@ -154,8 +157,16 @@ impl AppClient {
         if new_devices.is_empty() {
             return Ok(());
         }
-        let (chats, scan_complete) = self.sibling_commit_chats_in_list_order()?;
+        let (chats, mut scan_complete) = self.sibling_commit_chats_in_list_order()?;
         let mut first_error: Option<AppError> = None;
+        let closed = match self.closed_chats(&chats) {
+            Ok(closed) => closed.into_iter().map(|(chat, _)| chat).collect(),
+            Err(error) => {
+                scan_complete = false;
+                first_error.get_or_insert(error);
+                Vec::new()
+            }
+        };
         // Chats whose acceptance this scan recorded: no device is added to
         // them before that acceptance is sent, after the scan.
         let mut awaiting_acceptance = HashSet::new();
@@ -290,7 +301,18 @@ impl AppClient {
             }
             if complete
                 && let Err(error) = self
-                    .report_link_chats(&exchange, &device, &expected, remaining)
+                    .report_link_chats(
+                        &exchange,
+                        &device,
+                        &expected,
+                        remaining,
+                        // A chat already at the account's leaf limit can hold
+                        // this device: it is expected, not closed.
+                        closed
+                            .iter()
+                            .filter(|chat| !expected.contains(chat))
+                            .count(),
+                    )
                     .await
             {
                 first_error.get_or_insert(error);
@@ -599,22 +621,57 @@ impl AppClient {
         Ok((chats, complete))
     }
 
-    /// How many chats this device is in take no same-account Add, so no
-    /// device of this account can be added to them: they don't require
-    /// `marmot.group.account-devices.v1`, name no relays a sibling Welcome
-    /// can carry, or already hold `max_leaves_per_account` leaves of this
-    /// account. A chat admin can turn the first on; removing a device frees
-    /// its leaves. Zero while device groups are off or this device trusts
-    /// none.
-    pub(crate) fn chats_closed_to_linked_devices(&mut self) -> Result<u32, AppError> {
+    /// The chats this device is in that take no same-account Add, so no
+    /// device of this account can be added to them, each with its reason
+    /// and what turning account-devices on waits on there: they don't
+    /// require `marmot.group.account-devices.v1`, name no relays a sibling
+    /// Welcome can carry, or already hold `max_leaves_per_account` leaves of
+    /// this account. A chat admin can turn the first on; removing a device
+    /// frees its leaves. Empty while device groups are off or this device
+    /// trusts none.
+    pub(crate) fn chats_closed_to_linked_devices(
+        &mut self,
+    ) -> Result<Vec<ChatClosedToLinkedDevices>, AppError> {
         if !self.app.device_groups_enabled() || self.trusted_device_roster()?.is_none() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        let mut closed = 0u32;
-        for chat in self.sibling_commit_chats() {
-            if self.runtime.chat_sibling_add_refusal(&chat)?.is_some() {
-                closed = closed.saturating_add(1);
-            }
+        self.closed_chats(&self.sibling_commit_chats())?
+            .into_iter()
+            .map(|(chat, reason)| {
+                Ok(ChatClosedToLinkedDevices {
+                    group_id_hex: hex::encode(chat.as_slice()),
+                    reason,
+                    activation: self
+                        .runtime
+                        .account_devices_activation_refusal(&chat)?
+                        .into(),
+                })
+            })
+            .collect()
+    }
+
+    /// The chats of `chats` that take no same-account Add, with the reason.
+    fn closed_chats(
+        &self,
+        chats: &[GroupId],
+    ) -> Result<Vec<(GroupId, ChatClosedToLinkedDevicesReason)>, AppError> {
+        use cgka_traits::error::SiblingAddRefusal;
+        let mut closed = Vec::new();
+        for chat in chats {
+            let reason = match self.runtime.chat_sibling_add_refusal(chat)? {
+                None => continue,
+                Some(SiblingAddRefusal::AccountDevicesNotRequired) => {
+                    ChatClosedToLinkedDevicesReason::AccountDevicesOff
+                }
+                Some(SiblingAddRefusal::ChatRelays) => ChatClosedToLinkedDevicesReason::ChatRelays,
+                Some(SiblingAddRefusal::AccountLeaves) => {
+                    ChatClosedToLinkedDevicesReason::DeviceLimitReached
+                }
+                // The chat read returns only the three above; the others are
+                // about one sibling or KeyPackage.
+                Some(_) => continue,
+            };
+            closed.push((chat.clone(), reason));
         }
         Ok(closed)
     }

@@ -39,7 +39,8 @@
 //! Each step first admits what staging may release ([`admission`]): per MLS
 //! group, and for the inbox, oldest first, up to its admission frontier. The
 //! same reads hold back a relay staging is full for, block every unit of a
-//! group admission cannot drain, and serve fenced groups first.
+//! group admission cannot drain, and prioritize fenced groups within their
+//! tier (behind open conversations and the inbox).
 //!
 //! Live tails are a query, never a stored value ([`tails`]): the select and
 //! begin turns each read them fresh, and nothing keeps an answer across an
@@ -232,7 +233,7 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
         T: Send + 'static;
 
     /// Run `turn` on the worker with the live tails and live counts read at
-    /// its start ([`AppClient::recovery_runner_live_tails`](crate::client::AppClient)).
+    /// its start ([`AppClient::recovery_runner_live_state`](crate::client::AppClient)).
     /// Preparation errors are returned without calling `turn`, through the
     /// same local-failure handling as its storage reads. `None` means stopped.
     async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>

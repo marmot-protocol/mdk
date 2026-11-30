@@ -115,22 +115,25 @@ pub(super) async fn chat_with_both(devices: &mut Devices) -> GroupId {
 async fn chat_without_account_devices(devices: &mut Devices) -> (tempfile::TempDir, GroupId) {
     let mut laptop_cursor = published_count(&devices.relay);
     let laptop_key_package = published_key_package(&mut devices.laptop, &devices.relay).await;
-    let (dir, chat) =
-        found_chat_without_account_devices(&mut devices.phone, &devices.relay, laptop_key_package)
-            .await;
+    let (dir, chat) = found_chat_without_account_devices(
+        &mut devices.phone,
+        &devices.relay,
+        vec![laptop_key_package],
+    )
+    .await;
     deliver_new(&mut devices.laptop, &devices.relay, &mut laptop_cursor).await;
     devices.laptop.sync().await.unwrap();
     devices.laptop.accept_group_invite(&chat).unwrap();
     (dir, chat)
 }
 
-/// The phone founds a chat with Bob and the device whose `key_package` it
+/// The phone founds a chat with Bob and the devices whose `key_packages` it
 /// adds. Bob's KeyPackage does not advertise account-devices, so the chat
 /// does not require it.
-async fn found_chat_without_account_devices(
+pub(in crate::tests) async fn found_chat_without_account_devices(
     phone: &mut AppClient,
     relay: &Arc<ScriptedPushRelayClient>,
-    key_package: cgka_traits::KeyPackage,
+    key_packages: Vec<cgka_traits::KeyPackage>,
 ) -> (tempfile::TempDir, GroupId) {
     let dir = tempfile::tempdir().unwrap();
     let bob = AccountHome::open(dir.path()).create_account("bob").unwrap();
@@ -153,7 +156,9 @@ async fn found_chat_without_account_devices(
         .create_group(cgka_traits::engine::CreateGroupRequest {
             name: "legacy".into(),
             description: String::new(),
-            members: vec![bob_key_package, key_package],
+            members: std::iter::once(bob_key_package)
+                .chain(key_packages)
+                .collect(),
             required_features: Vec::new(),
             app_components: vec![cgka_traits::app_components::AppComponentData {
                 component_id: NOSTR_ROUTING_COMPONENT_ID,
@@ -2313,7 +2318,7 @@ async fn a_leftover_read_by_an_older_key_of_its_slot_is_still_counted() {
         &older,
     );
     let (_bob_dir, leftover) =
-        found_chat_without_account_devices(&mut devices.phone, &devices.relay, forged).await;
+        found_chat_without_account_devices(&mut devices.phone, &devices.relay, vec![forged]).await;
     let Devices {
         _dirs,
         phone_app,

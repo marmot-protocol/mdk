@@ -55,6 +55,7 @@ pub(crate) use store::fail_deferred_peel_rows_in_terminal_group;
 #[cfg(feature = "test-conformance-snapshot")]
 pub(crate) use store::normalized_deferred_peel_lifecycle;
 pub(crate) use store::transition_staged_invite_welcomes;
+pub(crate) use store::welcome_local_id;
 
 use crate::convergence_input::{ClassifiedConvergenceInput, ConvergenceInputContext};
 use crate::engine::{Engine, ScheduledSelfRemoveAutoCommit};
@@ -66,6 +67,7 @@ use cgka_traits::engine_state::EpochState;
 use cgka_traits::error::{EngineError, PeelerError};
 use cgka_traits::ingest::{
     DeferralLineage, InboundResourceLimit, IngestOutcome, InputRejectionCategory, LocalIngestState,
+    PeeledMessage,
 };
 use cgka_traits::message::{
     DeferredMessageMetadata, MessageRecord, MessageState, StoredMessagePayload,
@@ -949,6 +951,7 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         msg: &TransportMessage,
         recorded: Result<Option<RecordedIngest>, EngineError>,
+        unsealed: Option<Result<PeeledMessage, PeelerError>>,
     ) -> Result<IngestOutcome, EngineError> {
         // Clear a marker left by cancellation/panic in an earlier ingest; only
         // the current call may suppress its own seen-cache insertion.
@@ -971,13 +974,24 @@ impl<S: StorageProvider> Engine<S> {
             None => {}
         }
 
-        let outcome = match &msg.envelope {
-            TransportEnvelope::Welcome { recipient } => {
-                self.ingest_welcome(msg, recipient.clone()).await?
+        let outcome = match (&msg.envelope, unsealed) {
+            (TransportEnvelope::Welcome { recipient }, None) => self.ingest_welcome(recipient),
+            (TransportEnvelope::Welcome { recipient }, Some(unsealed)) => {
+                match self.ingest_welcome(recipient) {
+                    IngestOutcome::InboxSealed => {
+                        self.ingest_welcome_unsealed(msg, unsealed).await?
+                    }
+                    ignored => ignored,
+                }
             }
-            TransportEnvelope::GroupMessage { transport_group_id } => {
+            (TransportEnvelope::GroupMessage { transport_group_id }, None) => {
                 self.ingest_group_message(msg, transport_group_id.clone())
                     .await?
+            }
+            (TransportEnvelope::GroupMessage { .. }, Some(_)) => {
+                return Err(EngineError::Peeler(PeelerError::Malformed(
+                    "unsealed result for a group message".into(),
+                )));
             }
         };
 
@@ -989,12 +1003,14 @@ impl<S: StorageProvider> Engine<S> {
         // seen-cache insertion is also what it reports to callers holding a
         // dedup index of their own.
         self.last_ingest_left_object_unpersisted = retryable_unpersisted;
+        // A sealed inbox delivery stays unseen until its unsealed result
+        // comes back.
         if !retryable_unpersisted
             && !matches!(
                 outcome,
                 IngestOutcome::LocalState {
                     state: cgka_traits::ingest::LocalIngestState::RejoinConfirmationRequired,
-                }
+                } | IngestOutcome::InboxSealed
             )
             && self.should_remember_ingested_message(&msg.id)?
         {
@@ -1010,6 +1026,7 @@ impl<S: StorageProvider> Engine<S> {
 
     pub(crate) async fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
+        self.resume_unfinished_staging_cleanup(&group_id)?;
         // Disband is an intent-persistence operation, not a Commit-preparation
         // operation. It remains acceptable while another staged Commit owns
         // the group and while Unrecoverable is paused.
@@ -1377,6 +1394,7 @@ impl<S: StorageProvider> Engine<S> {
         if !self.prepare_convergence_input_advance(group_id)? {
             return Ok(Vec::new());
         }
+        self.resume_unfinished_staging_cleanup(group_id)?;
 
         // This entry point belongs to background recovery even when output is
         // queued. Borrowing a send's four-row preflight allowance here makes
@@ -2296,7 +2314,10 @@ impl<S: StorageProvider> Engine<S> {
             .map_err(|e| EngineError::Backend(format!("load convergence policy: {e}")))?;
         let rewind = policy.convergence.max_rewind_commits;
         Ok((
-            group.epoch.0.saturating_sub(rewind),
+            crate::openmls_projection::effective_retained_anchor_epoch(
+                group,
+                group.epoch.0.saturating_sub(rewind),
+            ),
             group.epoch.0.saturating_add(rewind),
         ))
     }
@@ -2334,15 +2355,15 @@ impl<S: StorageProvider> Engine<S> {
                 skipped_non_resolvable += 1;
                 continue;
             };
-            // Beyond the future horizon: unreachable from the current tip, so
-            // not gating work (see the ceiling rationale above).
-            if projection.source_epoch.is_some_and(|epoch| epoch > ceiling) {
-                continue;
-            }
+            // Beyond the convergence horizon on either side: unreachable from
+            // the current copy's history or tip, so not gating work.
             let Some(source_epoch) = projection.source_epoch else {
                 skipped_non_resolvable += 1;
                 continue;
             };
+            if source_epoch < anchor || source_epoch > ceiling {
+                continue;
+            }
             let Some(input) = ClassifiedConvergenceInput::from_projection(
                 projection.kind,
                 source_epoch,
@@ -3036,7 +3057,9 @@ impl<S: StorageProvider> Engine<S> {
                 .map(Arc::clone);
             let before_enumeration = past_contexts
                 .as_ref()
-                .map(|_| ingest::PastPeelContextCache::replay_state(&self.storage, group_id))
+                .map(|_| {
+                    ingest::PastPeelContextCache::replay_state(self.storage.as_ref(), group_id)
+                })
                 .transpose()?
                 .flatten();
             let enumerated =
@@ -3046,7 +3069,7 @@ impl<S: StorageProvider> Engine<S> {
             self.quarantine_failed_rewinds();
             if let Some(contexts) = past_contexts {
                 let after_enumeration = if matches!(&enumerated, Ok(Some(_))) {
-                    ingest::PastPeelContextCache::replay_state(&self.storage, group_id)?
+                    ingest::PastPeelContextCache::replay_state(self.storage.as_ref(), group_id)?
                 } else {
                     None
                 };
@@ -3400,10 +3423,13 @@ impl<S: StorageProvider> Engine<S> {
         let policy = self
             .convergence_policy_for_group_ungated(group_id)
             .map_err(|error| EngineError::Backend(format!("load convergence policy: {error}")))?;
-        let floor = group
-            .epoch
-            .0
-            .saturating_sub(policy.convergence.max_rewind_commits);
+        let floor = crate::openmls_projection::effective_retained_anchor_epoch(
+            &group,
+            group
+                .epoch
+                .0
+                .saturating_sub(policy.convergence.max_rewind_commits),
+        );
         let contested = crate::openmls_projection::commit_edges_are_contested(
             self.stored_convergence_commit_edges(group_id)?
                 .into_iter()
@@ -3439,7 +3465,7 @@ impl<S: StorageProvider> Engine<S> {
             })?;
         let max_rewind_commits = policy.convergence.max_rewind_commits;
         crate::openmls_projection::candidate_branch_peel(
-            &self.storage,
+            self.storage.as_ref(),
             &self.rewinds,
             group_id,
             group.epoch.0.saturating_sub(max_rewind_commits),
@@ -3483,7 +3509,7 @@ impl<S: StorageProvider> Engine<S> {
         let max_rewind = policy.convergence.max_rewind_commits;
         let mut continuation = self.peel_replays.remove(group_id);
         let result = crate::openmls_projection::candidate_peel_slice(
-            &self.storage,
+            self.storage.as_ref(),
             &self.rewinds,
             group_id,
             group.epoch.0.saturating_sub(max_rewind),
@@ -3566,7 +3592,8 @@ impl<S: StorageProvider> Engine<S> {
                 self.release_cap_slot_if_row_left_peel_deferred(record, current);
                 Ok(!store::row_state_is_awaiting_retry(current))
             }
-            Ok(Outcome(IngestOutcome::GroupRecovery { .. })) => Err(EngineError::Peeler(
+            Ok(Outcome(IngestOutcome::GroupRecovery { .. }))
+            | Ok(Outcome(IngestOutcome::InboxSealed)) => Err(EngineError::Peeler(
                 PeelerError::Malformed("group retry returned account control".into()),
             )),
             Ok(Outcome(IngestOutcome::Processed)) => {
@@ -4914,42 +4941,18 @@ mod deferred_peel_accounting_tests {
         use cgka_traits::storage::MessageStorage;
         use cgka_traits::transport::{EncryptedPayload, Timestamp, TransportSource};
         struct OpaquePeeler;
-        #[async_trait::async_trait]
         impl TransportPeeler for OpaquePeeler {
-            async fn wrap_group_recovery(
-                &self,
-                _message: &cgka_traits::GroupRecoveryMessage,
-                _recipient: &cgka_traits::MemberId,
-            ) -> Result<cgka_traits::TransportMessage, cgka_traits::PeelerError> {
-                Err(cgka_traits::PeelerError::Malformed(
-                    "pass-through fixture has no authenticated account channel".into(),
-                ))
-            }
-
-            async fn peel_group_message(
+            fn peel_group_message(
                 &self,
                 _: &cgka_traits::peeler::PreparedGroupMessage<'_>,
                 _: &GroupContextSnapshot,
             ) -> Result<PeeledMessage, PeelerError> {
                 Err(PeelerError::DecryptFailed)
             }
-            async fn peel_welcome(
-                &self,
-                _: &TransportMessage,
-            ) -> Result<PeeledMessage, PeelerError> {
-                unreachable!()
-            }
-            async fn wrap_group_message(
+            fn wrap_group_message(
                 &self,
                 _: &EncryptedPayload,
                 _: &GroupContextSnapshot,
-            ) -> Result<TransportMessage, PeelerError> {
-                unreachable!()
-            }
-            async fn wrap_welcome(
-                &self,
-                _: &EncryptedPayload,
-                _: &MemberId,
             ) -> Result<TransportMessage, PeelerError> {
                 unreachable!()
             }

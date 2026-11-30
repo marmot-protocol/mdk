@@ -114,6 +114,11 @@ impl WelcomeRouteRetries {
             .is_some_and(|retry| retry.retry_at > now)
     }
 
+    /// The stored next route-retry timestamp for `recipient`, if paced.
+    fn retry_at(&self, recipient: &MemberId) -> Option<Timestamp> {
+        self.0.get(recipient).map(|retry| retry.retry_at)
+    }
+
     /// Forget every recipient no owed Welcome is addressed to.
     fn retain(&mut self, owed: &HashSet<MemberId>) {
         self.0.retain(|recipient, _| owed.contains(recipient));
@@ -200,6 +205,13 @@ where
             self.lock_welcome_route_retries()
                 .holds(&recipient, self.wall_clock.now())
         })
+    }
+
+    /// When maintenance next retries routing `message`, if its recipient is
+    /// paced by `welcome_route_retries`.
+    pub(super) fn welcome_route_retry_at(&self, message: &TransportMessage) -> Option<Timestamp> {
+        welcome_recipient(message)
+            .and_then(|recipient| self.lock_welcome_route_retries().retry_at(&recipient))
     }
 
     /// Forget the pacing of every recipient no owed Welcome is addressed to.

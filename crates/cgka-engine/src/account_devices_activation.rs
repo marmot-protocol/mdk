@@ -8,9 +8,10 @@
 //! client could have left there, the same Commit removes it ("Data").
 //!
 //! [`account_devices_activation_refusal`] is the one eligibility answer: the
-//! host's read before offering the action and the intent's check before
-//! staging both call it, on the state the Commit is prepared on. Its reasons
-//! are aggregate and never name the members or devices that block activation.
+//! host's read before offering the action, or before showing any member what
+//! the group waits on, and the intent's check before staging both call it, on
+//! the state the Commit is prepared on. Its reasons are aggregate and never
+//! name the members or devices that block activation (mdk#3858).
 //! The checks only name the reason for a refusal; the resulting-state rules
 //! that 2.1 enforces on every staged Commit stay the backstop
 //! ([`crate::app_components::validate_current_profile_invariants_for_staged_commit`]).
@@ -48,18 +49,15 @@ use openmls::prelude::BasicCredential;
 /// Why `self_id` cannot activate account-devices in `group` now, or `None`
 /// when it can.
 ///
-/// The admin check comes first, so a member that may not activate learns
-/// nothing else about the group's leaves. The leaf checks walk the ratchet
-/// tree, so one device's support never stands in for a sibling's; the first
-/// failing rule, in the order the reasons are listed, is reported.
+/// The group checks come first, so every member, admin or not, learns what
+/// the group waits on; `NotAdmin` is the answer only when nothing else holds
+/// activation back. The leaf checks walk the ratchet tree, so one device's
+/// support never stands in for a sibling's; the first failing rule is
+/// reported.
 pub(crate) fn account_devices_activation_refusal(
     group: &MlsGroup,
     self_id: &MemberId,
 ) -> Result<Option<AccountDevicesActivationRefusal>, EngineError> {
-    let account = crate::app_components::admin_pubkey_from_member_id(self_id)?;
-    if !crate::app_components::admins_of_group(group)?.contains(&account) {
-        return Ok(Some(AccountDevicesActivationRefusal::NotAdmin));
-    }
     if crate::account_identity_proof::protocol_profile_of_group(group)? == ProtocolProfile::Legacy {
         return Ok(Some(AccountDevicesActivationRefusal::LegacyProfile));
     }
@@ -84,6 +82,7 @@ pub(crate) fn account_devices_activation_refusal(
             .to_vec();
         *leaves_per_account.entry(identity).or_default() += 1;
     }
+    let account = crate::app_components::admin_pubkey_from_member_id(self_id)?;
     Ok(if unsupported {
         Some(AccountDevicesActivationRefusal::UnsupportedLeaves)
     } else if carries_data {
@@ -93,13 +92,16 @@ pub(crate) fn account_devices_activation_refusal(
         .any(|count| *count > MAX_LEAVES_PER_ACCOUNT)
     {
         Some(AccountDevicesActivationRefusal::LeafLimitExceeded)
+    } else if !crate::app_components::admins_of_group(group)?.contains(&account) {
+        Some(AccountDevicesActivationRefusal::NotAdmin)
     } else {
         None
     })
 }
 
-/// The error a refused activation returns: a non-admin gets the same answer
-/// as for any other admin action, every other reason the typed refusal.
+/// The error a refused activation returns: a non-admin in a group nothing
+/// else holds back gets the same answer as for any other admin action, every
+/// other reason the typed refusal.
 fn refusal_error(group_id: GroupId, reason: AccountDevicesActivationRefusal) -> EngineError {
     match reason {
         AccountDevicesActivationRefusal::NotAdmin => EngineError::NotGroupAdmin { group_id },
@@ -123,8 +125,9 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Why this device cannot turn on account-devices in `group_id` now, or
     /// `None` when it can. An advisory read for a host deciding whether to
-    /// offer the action; the intent repeats the check under the engine
-    /// mutation lock, so a roster change in between stays safe.
+    /// offer the action, or showing any member what the group waits on; the
+    /// intent repeats the check under the engine mutation lock, so a roster
+    /// change in between stays safe.
     pub fn account_devices_activation_refusal(
         &self,
         group_id: &GroupId,

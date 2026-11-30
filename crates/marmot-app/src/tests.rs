@@ -1261,7 +1261,7 @@ impl ScriptedPushRelayClient {
             .collect()
     }
 
-    fn attempted_event_ids(&self) -> Vec<String> {
+    pub(crate) fn attempted_event_ids(&self) -> Vec<String> {
         self.attempted_events
             .lock()
             .unwrap()
@@ -8364,7 +8364,11 @@ async fn unpublished_legacy_session_bundle_schedules_replacement_before_open() {
             &session_path,
             session_key,
             account_id.as_slice().to_vec(),
-            Box::new(NostrMlsPeeler::default().with_welcome_signer_arc(nostr_signer)),
+            Box::new(NostrMlsPeeler::default()),
+            Arc::new(NostrInboxSealer::new(
+                nostr_signer,
+                Arc::new(cgka_traits::SystemWallClock),
+            )),
         )
         .legacy_compatibility_profile()
         .account_identity_proof_signer(signer.as_proof_signer())
@@ -8427,7 +8431,11 @@ async fn fresh_key_package_with_components(
         session_path.to_path_buf(),
         session_key,
         account_id.as_slice().to_vec(),
-        Box::new(NostrMlsPeeler::default().with_welcome_signer_arc(signer.as_nostr_signer())),
+        Box::new(NostrMlsPeeler::default()),
+        Arc::new(NostrInboxSealer::new(
+            signer.as_nostr_signer(),
+            Arc::new(cgka_traits::SystemWallClock),
+        )),
     )
     .account_identity_proof_signer(signer.as_proof_signer())
     .feature_registry(app_feature_registry())
@@ -8624,6 +8632,15 @@ fn member_resolution_key_package_event(
     account: &AccountSummary,
     key_package: KeyPackage,
 ) -> NostrTransportEvent {
+    member_resolution_key_package_publication(account, key_package)
+        .to_event()
+        .unwrap()
+}
+
+fn member_resolution_key_package_publication(
+    account: &AccountSummary,
+    key_package: KeyPackage,
+) -> transport_nostr_adapter::NostrKeyPackagePublication {
     let metadata = cgka_engine::key_package::key_package_metadata(&key_package).unwrap();
     transport_nostr_adapter::NostrKeyPackagePublication {
         client_name: None,
@@ -8650,8 +8667,6 @@ fn member_resolution_key_package_event(
             .collect(),
         publish_endpoints: vec![TransportEndpoint("wss://shared.example".into())],
     }
-    .to_event()
-    .unwrap()
 }
 
 pub(crate) async fn member_resolution_fixture(
@@ -9943,14 +9958,18 @@ async fn member_key_package_resolution_refreshes_shared_directory_and_prewarm() 
         Some(old.clone())
     );
 
+    // Each rotation is published a second after the one it replaces. A
+    // same-second replacement keeps the lower event id as the slot's current
+    // publication, which would leave the rotation unobserved half the time.
     let refreshed = fresh_key_package_for_account(&app, recipient, false).await;
     {
         let mut events = fetcher.events.lock().unwrap();
         events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        events.push(member_resolution_key_package_event(
-            recipient,
-            refreshed.clone(),
-        ));
+        events.push(
+            member_resolution_key_package_publication(recipient, refreshed.clone())
+                .to_event_at(old_directory.created_at + 1)
+                .unwrap(),
+        );
     }
     let prewarm = app
         .directory()
@@ -9978,10 +9997,11 @@ async fn member_key_package_resolution_refreshes_shared_directory_and_prewarm() 
     {
         let mut events = fetcher.events.lock().unwrap();
         events.retain(|event| event.kind != KIND_MARMOT_KEY_PACKAGE);
-        events.push(member_resolution_key_package_event(
-            recipient,
-            latest.clone(),
-        ));
+        events.push(
+            member_resolution_key_package_publication(recipient, latest.clone())
+                .to_event_at(old_directory.created_at + 2)
+                .unwrap(),
+        );
     }
     fetcher.requests.lock().unwrap().clear();
     assert_eq!(
@@ -26402,6 +26422,109 @@ async fn the_app_due_read_holds_epoch_gaps_and_wakes_for_expiries() {
         .unwrap();
     let due = client.maintenance_due();
     assert!(due.at.is_some_and(|at| at.0 <= now + 120), "{due:?}");
+}
+
+/// A manual rejoin offer on a healthy live group (awaiting explicit user
+/// confirmation) and a parked `Unrecoverable` group must not keep app-level
+/// `maintenance_due().retry_while_owed` permanently armed every 15 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_unrecoverable_group_and_manual_rejoin_offer_do_not_keep_maintenance_owed() {
+    use cgka_traits::storage::{GroupStorage, WelcomeStorage};
+    use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+        .with_test_relay_client(relay.clone());
+    let mut client = app.client("alice").await.unwrap();
+    let group_id = client
+        .create_group("live-with-offer", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("no members to resolve");
+    // Run one maintenance pass so initial KeyPackage / component checks settle.
+    client.run_due_maintenance().await.unwrap();
+    assert!(
+        !client.maintenance_due().retry_while_owed,
+        "healthy account should be quiet after initial maintenance: {:?}",
+        client.maintenance_due()
+    );
+
+    // Store a manual rejoin offer for the healthy live group.
+    let storage = app.account_storage("alice").unwrap();
+    let offer_id = cgka_traits::MessageId::new(vec![0x42; 32]);
+    let welcome = cgka_traits::transport::TransportMessage {
+        id: offer_id.clone(),
+        envelope: cgka_traits::transport::TransportEnvelope::Welcome {
+            recipient: client.runtime.self_id(),
+        },
+        payload: vec![1, 2, 3],
+        timestamp: cgka_traits::transport::Timestamp(crate::unix_now_seconds()),
+        causal_deps: Vec::new(),
+        source: cgka_traits::transport::TransportSource("wss://relay.example".into()),
+    };
+    storage
+        .put_welcome(&PendingWelcome {
+            message_id: offer_id.clone(),
+            group_id: group_id.clone(),
+            welcome_bytes: serde_json::to_vec(&welcome).unwrap(),
+            rejoin: Some(RejoinWelcome {
+                epoch: cgka_traits::EpochId(5),
+                content_id: cgka_traits::MessageId::new(vec![0x43; 32]),
+                welcomer: cgka_traits::MemberId::new(vec![0x99; 32]),
+                local_state_token: vec![0x11; 32],
+            }),
+        })
+        .unwrap();
+    let due_manual_offer = client.maintenance_due();
+    assert!(
+        !due_manual_offer.retry_while_owed,
+        "manual rejoin offer on a live group must not keep maintenance owed: {due_manual_offer:?}"
+    );
+
+    // If the group is marked removed, the same offer becomes auto-retryable
+    // by `retry_rejoins_after_trusted_removal`, so maintenance MUST wake.
+    let mut record = storage.get_group(&group_id).unwrap();
+    record.removed = true;
+    storage.put_group(&record).unwrap();
+    assert!(
+        client.maintenance_due().retry_while_owed,
+        "rejoin offer for a removed group must wake maintenance"
+    );
+
+    // Clean up the offer and instead park an Unrecoverable group recovery.
+    storage.take_welcome(&offer_id).unwrap();
+    let mut record = storage.get_group(&group_id).unwrap();
+    record.removed = false;
+    record.unrecoverable = true;
+    storage.put_group(&record).unwrap();
+    // Reopen client so the engine hydrates the group as EpochState::Unrecoverable.
+    drop(client);
+    let mut client = app.client("alice").await.unwrap();
+    assert!(matches!(
+        client.runtime.epoch_state(&group_id),
+        Some(cgka_traits::EpochState::Unrecoverable { .. })
+    ));
+    client.run_due_maintenance().await.unwrap();
+    let mut recovery_row = storage
+        .list_group_recoveries()
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.role == storage_sqlite::GroupRecoveryRole::Recipient && row.group_id == group_id
+        })
+        .expect("maintenance created a recipient recovery row");
+    recovery_row.phase = storage_sqlite::GroupRecoveryPhase::Parked;
+    storage.put_group_recovery(&recovery_row).unwrap();
+    let due_parked = client.maintenance_due();
+    assert!(
+        !due_parked.retry_while_owed,
+        "parked Unrecoverable group must not keep app maintenance owed: {due_parked:?}"
+    );
 }
 
 /// mdk#2258: a device with unresolved epoch-gap recovery knows the group moved

@@ -894,3 +894,122 @@ fn report_backfill_skips_ordinary_history_with_bounded_query_work() {
         assert!(finished, "an empty candidate prefix completes in one tick");
     }
 }
+
+/// Recovery hot-path queries stay bounded and read-only as active units and
+/// reconciliation inventory grow sixteenfold.
+#[test]
+fn recovery_hot_path_queries_stay_bounded_and_read_only() {
+    use crate::{RecoveryRelayCaps, TransportReconciliationRoute};
+
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let route = TransportReconciliationRoute::Group([0x42; 32]);
+    let relay = "wss://hot-path.example";
+    let mut previous = None;
+    for count in [256i64, 4_096] {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute_batch("CREATE TEMP TABLE fixture_numbers(x INTEGER PRIMARY KEY);")
+                .unwrap();
+            conn.execute(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
+                 INSERT INTO fixture_numbers SELECT x FROM n",
+                [count],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO account_recovery_units (route_kind, route_id, relay, state, probe)
+                 SELECT 1, CAST(printf('%032x', x) AS BLOB), ?1, 0, 0
+                 FROM fixture_numbers",
+                [relay],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transport_reconciliation_route_state (route_kind, route_id, inventory_since)
+                 VALUES (1, ?1, 100)",
+                [&[0x42u8; 32][..]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO transport_reconciliation_items (route_kind, route_id, event_id, created_at)
+                 SELECT 1, ?1, CAST(printf('%032x', x) AS BLOB), 1000 + x
+                 FROM fixture_numbers",
+                [&[0x42u8; 32][..]],
+            )
+            .unwrap();
+            conn.execute_batch("DROP TABLE fixture_numbers;").unwrap();
+        }
+        let app = store.app_storage();
+        let changes_before = store.lock().unwrap().total_changes();
+        let (armed, probe_steps) = measure(&store, || app.arm_due_recovery_probes(10_000).unwrap());
+        assert_eq!(armed, 0);
+        let (pending, pending_steps) = measure(&store, || app.pending_recovery_probes().unwrap());
+        assert!(pending.is_empty());
+        let (parked, parked_steps) = measure(&store, || app.parked_recovery_routes().unwrap());
+        assert!(parked.is_empty());
+        let (inv, inv_steps) = measure(&store, || {
+            app.transport_reconciliation_inventory_in_range(&route, 10_000, 1_101, 1_105)
+                .unwrap()
+        });
+        assert_eq!(inv.items.len(), 5);
+        let routes = (0u8..64)
+            .map(|i| TransportReconciliationRoute::Group([i; 32]))
+            .collect::<Vec<_>>();
+        let (released, released_steps) = measure(&store, || {
+            app.recovery_coverage_newest_released(&routes).unwrap()
+        });
+        assert!(released.is_empty());
+        assert_eq!(
+            store.lock().unwrap().total_changes(),
+            changes_before,
+            "hot-path reads must not write"
+        );
+        let caps = RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        };
+        let (rearmed, caps_steps) = measure(&store, || {
+            app.record_recovery_relay_caps(relay, Some(caps), 10_000)
+                .unwrap()
+        });
+        assert_eq!(rearmed, 0);
+
+        let steps = (
+            probe_steps,
+            pending_steps,
+            parked_steps,
+            inv_steps,
+            released_steps,
+            caps_steps,
+        );
+        assert!(
+            probe_steps < 100,
+            "arm_due_recovery_probes used {probe_steps}"
+        );
+        assert!(
+            pending_steps < 100,
+            "pending_recovery_probes used {pending_steps}"
+        );
+        assert!(
+            parked_steps < 100,
+            "parked_recovery_routes used {parked_steps}"
+        );
+        assert!(
+            released_steps < 100,
+            "newest_released used {released_steps}"
+        );
+        if let Some(prev) = previous.replace(steps) {
+            assert_eq!(steps.0, prev.0, "arm_due_recovery_probes grew with rows");
+            assert_eq!(steps.1, prev.1, "pending_recovery_probes grew with rows");
+            assert_eq!(steps.2, prev.2, "parked_recovery_routes grew with rows");
+            assert!(
+                steps.3 <= prev.3 + 20,
+                "inventory_in_range grew from {} to {}",
+                prev.3,
+                steps.3
+            );
+            assert_eq!(steps.4, prev.4, "newest_released grew with rows");
+            assert_eq!(steps.5, prev.5, "record_recovery_relay_caps grew with rows");
+        }
+    }
+}

@@ -588,10 +588,10 @@ tags. MDK renames one tag of that design: a turn names the chat message that sta
   ordered by the first event's `seq`. `TimelineMessageRecord::agent_item` is the parsed latest version, with its
   `settles`; it is `None` for an item MDK cannot read, such as the old shape. A kind 1202 has no row.
 - **Late joiners.** A member added after an item began never gets its first event, only its later edits, and each
-  edit carries the whole item. Until the first event arrives (it may come in a sibling's history), the earliest edit
-  stands in for it: the row has the first event's id, sits at that edit's place, shows the highest version, and has
+  edit carries the whole item. Until the first event arrives (it may come in a sibling's history), the first edit
+  this device received stands in for it (not the one with the earliest `created_at`, which its sender chooses): the row has the first event's id, sits at that edit's place, shows the highest version, and has
   `agent_item_first_event_missing` set, so the app can say the item started earlier. An item in a thread stays in
-  it when its edits repeat `E`/`K`/`P`; without them it shows in the main timeline. Only the sender of that earliest
+  it when its edits repeat `E`/`K`/`P`; without them it shows in the main timeline. Only the sender of that
   edit can change or delete the row, and its retention and import source are that edit's. Once retention removes
   an item, an edit of it that arrives later does not show it again.
 - **Subagent threads.** A subagent is a thread hanging from its `task` item (marmot-agents D-121). Every item in it
@@ -1024,6 +1024,8 @@ After pairing reaches `Linked`, read `chat_progress` on each `DeviceLinkChanged`
 `slot_id_hex`. On the approver, `remaining` counts eligible chats that still need an Add. On the new device,
 `on_new_device` is true and `remaining` counts expected chats that have yet to join locally. Show the joining banner while
 that count is positive. Zero means complete for the reported `total`. The total can change as the approver's chats change.
+`closed` counts the approver's chats that take no device of this account, which `total` leaves out, so the new device can
+say how many stayed behind; the approver lists them, each with its reason, through `chats_closed_to_linked_devices`.
 An absent entry means progress is unavailable, including before a complete report arrives, with older peers, after opt-out,
 or when the direct-add window expires. History import and chats known only to other siblings have their own lifecycles.
 
@@ -1033,7 +1035,7 @@ link (`new_device`) and the prompts for sign-ins this device can link (`prompts`
 
 - On the new device, `start_device_link` asks a device already signed in to link this one. Its state goes from
   `WaitingForAnswer` to `Comparing`, with seven emoji and their English descriptions for screen readers, then
-  `WaitingForOtherDevice` after `confirm_device_link_match`, `Joining`, and `Linked`. `cancel_device_link` requests cancellation; see the [cancellation contract](../marmot-uniffi/API-REFERENCE.md#marmotcancel_device_link) for limits.
+  `WaitingForOtherDevice` after `confirm_device_link_match`, `Joining`, and `Linked`. `cancel_device_link` requests cancellation; see the [cancellation contract](../marmot-uniffi/API-GUIDE.md#marmotcancel_device_link) for limits.
 - On a device already signed in, a prompt shows the same code once that device checked the new device's KeyPackage.
   `link_device` takes the prompt id, the new device's label and its two settings, both on by default.
   `decline_device_link` is Not now. The prompt stays `Linking` until the new device's first change in the device

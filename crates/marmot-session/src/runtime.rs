@@ -20,8 +20,8 @@ use cgka_engine::RollbackPass;
 use cgka_traits::AppComponentId;
 use cgka_traits::app_components::{DeviceRosterV1, DeviceTagClaim};
 use cgka_traits::engine::{
-    CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, KeyPackage, SendIntent,
-    SupersededIntentReport,
+    CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason, KeyPackage, OutboundWelcome,
+    SealedWelcome, SendIntent, SupersededIntentReport,
 };
 use cgka_traits::engine_state::PendingStateRef;
 use cgka_traits::group::{Group, Member};
@@ -35,6 +35,7 @@ use cgka_traits::maintenance::{
     PostJoinHistoryFetchOutcome, RetainedKeyPackagePrivateMaterial, SendMaintenanceDisposition,
     TransportFanoutAttemptState, TransportFanoutTarget,
 };
+use cgka_traits::peeler::InboxSealer;
 use cgka_traits::storage::{DeviceGroupWelcomeExpectation, RosterTagKey};
 use cgka_traits::transport::{TransportEnvelope, TransportMessage};
 use cgka_traits::{
@@ -77,6 +78,13 @@ use crate::time::{
 mod device_roster;
 pub use device_roster::{DeviceRosterEdit, DeviceRosterEditBlocked, DeviceSelfReport};
 mod device_tag_key;
+mod fanout_tails;
+pub use fanout_tails::{CompletedOutboundFanoutTail, PreparedOutboundFanoutTail};
+use fanout_tails::{
+    DetachedFanoutTarget, DetachedPublishFuture, FanoutStep, OutboundPublishFuture,
+    SizeCheckFuture, apply_outbound_fanout_target_result, drain_ready_sending_now,
+    poll_fanout_steps,
+};
 mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
 mod own_slot;
@@ -117,6 +125,13 @@ const KEY_PACKAGE_SIGNING_BUILD: &str = env!("CARGO_PKG_VERSION");
 const MAINTENANCE_EOSE_TIMEOUT_SECS: u64 = 5 * 60;
 const MAINTENANCE_POST_EOSE_GRACE_SECS: u64 = 15;
 const MAINTENANCE_QUIET_SECS: u64 = 60;
+/// Maximum brand-new `SelfUpdate` commits generated in one
+/// [`AccountDeviceRuntime::run_due_maintenance_holding`] pass. When many
+/// obligations fall due together (for example after an upgrade or device
+/// suspend), leaving excess due obligations untouched lets the host's
+/// maintenance schedule pace them across subsequent passes instead of firing
+/// an unbounded burst of commits at once.
+const MAX_SELF_UPDATES_PER_PASS: usize = 2;
 const PERIODIC_MIN_SECS: u64 = 24 * 24 * 60 * 60;
 const PERIODIC_MAX_SECS: u64 = 36 * 24 * 60 * 60;
 const COMPONENT_MIGRATION_RECHECK: Duration = Duration::from_secs(10 * 60);
@@ -243,6 +258,40 @@ struct PendingFanoutContinuation {
     pending: PendingStateRef,
     kind: FanoutPendingKind,
     post_confirmation_welcomes: Vec<TransportMessage>,
+    /// Sealed Welcomes whose unsealed rows the first fanout write replaces,
+    /// in the same transaction.
+    bind: CommitWelcomeSeals,
+}
+
+#[derive(Default)]
+struct CommitWelcomeSeals {
+    sealed: Vec<SealedWelcome>,
+    audited: HashSet<cgka_traits::MessageId>,
+}
+
+struct QueuedSealRefusal {
+    refusal: InviteRefusal,
+    welcome_ids: Vec<cgka_traits::MessageId>,
+}
+
+#[derive(Default)]
+struct SealRollbackBatch {
+    output: AccountDeviceEffects,
+    queue: VecDeque<PublishWork>,
+}
+
+struct SealRollbackDelivery {
+    parked: Arc<std::sync::Mutex<SealRollbackBatch>>,
+    batch: SealRollbackBatch,
+}
+
+impl Drop for SealRollbackDelivery {
+    fn drop(&mut self) {
+        *self
+            .parked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = std::mem::take(&mut self.batch);
+    }
 }
 
 enum PreparedLegacyPublish {
@@ -733,6 +782,17 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     entropy: Arc<dyn EntropySource>,
     maintenance_timing: MaintenanceTiming,
     maintenance_paused: bool,
+    /// Commits noted before their Welcome seal. They stay here until returned
+    /// to a caller, durably staged for fanout, or rolled back. Maintenance
+    /// rolls back any commit left here when a call is dropped.
+    sealing_commits: Vec<PendingStateRef>,
+    queued_seal_refusals: HashMap<PendingStateRef, QueuedSealRefusal>,
+    /// A maintenance pass can be dropped after a rollback has returned its
+    /// effects. Retain them until a pass can deliver them to the host.
+    seal_rollback_batch: Option<Arc<std::sync::Mutex<SealRollbackBatch>>>,
+    /// The exact Welcome bytes shown to a caller at prepare time. Keep the
+    /// native rows unsealed until the first commit fanout is also durable.
+    prepared_welcome_seals: HashMap<PendingStateRef, CommitWelcomeSeals>,
     /// This runtime was asked to withdraw the device's slot for sign-out, so
     /// it publishes nothing more, whether or not a relay accepted. The next
     /// runtime for the account republishes.
@@ -767,6 +827,15 @@ pub struct AccountDeviceRuntime<A, R = StaticTransportRouting, K = NoopKeyPackag
     /// Waves prepared while detached, reserved and waiting for the host to
     /// take them (`take_prepared_welcome_tasks`).
     prepared_welcome_tasks: Vec<PreparedWelcomePublishTask>,
+    /// The publish handle detached secondary outbound-fanout tails run on
+    /// (`set_detached_outbound_fanout_tails`).
+    detached_fanout_tails_adapter: Option<Arc<dyn TransportAdapter>>,
+    /// In-flight secondary target indices owned by a detached tail per
+    /// frozen `OutboundFanout` message id (`fanout_tails`).
+    detached_outbound_fanout_tails: HashMap<cgka_traits::MessageId, Vec<usize>>,
+    /// Secondary outbound-fanout tails detached after quorum and waiting for
+    /// the host to take them (`take_prepared_outbound_fanout_tails`).
+    prepared_outbound_fanout_tails: Vec<PreparedOutboundFanoutTail>,
     /// Outbound Welcomes, staged or owed, that no attempt record holds yet,
     /// in the order this runtime met them. Maintenance publishes each once it
     /// is owed (see `welcome_delivery`).
@@ -860,6 +929,10 @@ where
             entropy: Arc::new(OsEntropy),
             maintenance_timing: MaintenanceTiming::default(),
             maintenance_paused: false,
+            sealing_commits: Vec::new(),
+            queued_seal_refusals: HashMap::new(),
+            seal_rollback_batch: None,
+            prepared_welcome_seals: HashMap::new(),
             key_package_slot_withdrawn: false,
             key_package_announcement_group: None,
             slot_superseded_through: None,
@@ -871,6 +944,9 @@ where
             pending_leaf_reconciliations: HashMap::new(),
             detached_welcome_adapter: None,
             prepared_welcome_tasks: Vec::new(),
+            detached_fanout_tails_adapter: None,
+            detached_outbound_fanout_tails: HashMap::new(),
+            prepared_outbound_fanout_tails: Vec::new(),
             watched_welcomes: Vec::new(),
             v5_prepared_welcomes: HashSet::new(),
             v5_withdrawn_welcomes: std::sync::Mutex::new(HashSet::new()),
@@ -902,6 +978,7 @@ where
         monotonic_clock: Arc<dyn MonotonicClock>,
         entropy: Arc<dyn EntropySource>,
     ) -> Self {
+        self.session.set_founding_welcome_clock(wall_clock.clone());
         self.wall_clock = wall_clock;
         self.monotonic_clock = monotonic_clock;
         self.entropy = entropy;
@@ -1353,7 +1430,11 @@ where
 
     /// `sealed` opened with this device's history key for `context`;
     /// `None` when it does not open or this device has no history key yet.
-    pub fn open_history(&self, context: &[u8], sealed: &[u8]) -> SessionResult<Option<Vec<u8>>> {
+    pub fn open_history(
+        &self,
+        context: &[u8],
+        sealed: &[u8],
+    ) -> SessionResult<Option<cgka_traits::SecretBytes>> {
         self.session.open_history(context, sealed)
     }
 
@@ -1386,7 +1467,7 @@ where
         entropy: &[u8; crate::RECOVERY_ENTROPY_LEN],
         context: &[u8],
         sealed: &[u8],
-    ) -> SessionResult<Option<Vec<u8>>> {
+    ) -> SessionResult<Option<cgka_traits::SecretBytes>> {
         self.session
             .open_with_recovery_key(entropy, context, sealed)
     }
@@ -1493,6 +1574,10 @@ where
     /// retries while it lasts (mdk#3265).
     pub fn has_rejoin_offers(&self) -> SessionResult<bool> {
         self.session.has_rejoin_offers()
+    }
+
+    pub fn has_retryable_rejoin_offers(&self) -> SessionResult<bool> {
+        self.session.has_retryable_rejoin_offers()
     }
 
     pub async fn retry_rejoins_after_trusted_removal(&mut self) -> SessionResult<bool> {
@@ -2983,6 +3068,24 @@ where
         self.sweep_expired_key_package_private_material()?;
         self.reconcile_confirmed_own_leaf_rotations(&[]);
         let mut output = AccountDeviceEffects::default();
+        if !self.sealing_commits.is_empty() {
+            self.seal_rollback_batch
+                .get_or_insert_with(Default::default);
+        }
+        let mut rollbacks = self
+            .seal_rollback_batch
+            .as_ref()
+            .map(|parked| SealRollbackDelivery {
+                parked: Arc::clone(parked),
+                batch: std::mem::take(
+                    &mut *parked.lock().unwrap_or_else(|error| error.into_inner()),
+                ),
+            });
+        if let Some(delivery) = &mut rollbacks {
+            let batch = &mut delivery.batch;
+            boxed(|| self.settle_dropped_seals(batch)).await;
+            boxed(|| self.publish_queue(&mut batch.output, &mut batch.queue, None)).await?;
+        }
         // Hydration recreates the publication edge for a surviving staged
         // evolution. Consume that edge before consulting the semantic
         // obligation below. Otherwise a successful retry can confirm the
@@ -3168,7 +3271,20 @@ where
         }
 
         let mut obligations = self.session.maintenance_obligations()?;
-        obligations.sort_by_key(|obligation| obligation.created_at);
+        obligations.sort_by_key(|obligation| {
+            let priority = match obligation.trigger {
+                MaintenanceTrigger::Manual => 0u8,
+                MaintenanceTrigger::PostJoin => 1,
+                MaintenanceTrigger::Periodic => 2,
+            };
+            (
+                obligation.attempt_count,
+                priority,
+                obligation.not_before.unwrap_or(obligation.created_at),
+                obligation.created_at,
+            )
+        });
+        let mut self_updates_started = 0usize;
         for mut obligation in obligations {
             if self
                 .pending_leaf_reconciliations
@@ -3493,6 +3609,11 @@ where
                 MaintenancePhase::Complete | MaintenancePhase::Failed => continue,
             }
 
+            if self_updates_started >= MAX_SELF_UPDATES_PER_PASS {
+                self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
+                continue;
+            }
+
             if self
                 .session
                 .has_pending_convergence_inputs(&obligation.group_id)?
@@ -3531,6 +3652,7 @@ where
             }
 
             let group_id = obligation.group_id.clone();
+            self_updates_started += 1;
             self.maintenance_activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3592,6 +3714,12 @@ where
                     self.put_maintenance_obligation_if_changed(&original_obligation, &obligation)?;
                 }
             }
+        }
+        if let Some(mut delivery) = rollbacks {
+            self.seal_rollback_batch = None;
+            let mut recovered = std::mem::take(&mut delivery.batch.output);
+            recovered.extend(output);
+            return Ok(recovered);
         }
         Ok(output)
     }
@@ -3918,9 +4046,11 @@ where
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        let sealer = Arc::clone(&self.session.sealer);
         let welcome_sizes = WelcomeSizes {
             adapter: &self.adapter,
             routing: &self.routing,
+            sealer: sealer.as_ref(),
         };
         let created = self
             .session
@@ -3945,9 +4075,11 @@ where
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        let sealer = Arc::clone(&self.session.sealer);
         let welcome_sizes = WelcomeSizes {
             adapter: &self.adapter,
             routing: &self.routing,
+            sealer: sealer.as_ref(),
         };
         let created = self
             .session
@@ -4094,8 +4226,10 @@ where
         intent: SendIntent,
         context: AuditEventContext,
     ) -> AccountResult<PreparedSessionSend> {
-        self.confirm_commit_without_publish_from(intent, context, SendOrigin::Automatic)
-            .await
+        let prepared = self
+            .confirm_commit_without_publish_from(intent, context, SendOrigin::Automatic)
+            .await?;
+        Ok(self.hand_off_prepared_send(prepared))
     }
 
     /// Accept a group change the host asked for without publishing it, as
@@ -4106,8 +4240,17 @@ where
         intent: SendIntent,
         context: AuditEventContext,
     ) -> AccountResult<PreparedSessionSend> {
-        self.confirm_commit_without_publish_from(intent, context, SendOrigin::Host)
-            .await
+        let prepared = self
+            .confirm_commit_without_publish_from(intent, context, SendOrigin::Host)
+            .await?;
+        Ok(self.hand_off_prepared_send(prepared))
+    }
+
+    fn hand_off_prepared_send(&mut self, prepared: PreparedSessionSend) -> PreparedSessionSend {
+        if let PreparedSessionSend::Commit(commit) = &prepared {
+            self.forget_sealing_commit(commit.pending);
+        }
+        prepared
     }
 
     async fn confirm_commit_without_publish_from(
@@ -4127,12 +4270,21 @@ where
         // devices) keep their own handling of a Welcome that cannot be sent.
         let invite = matches!(intent, SendIntent::Invite { .. });
         let session_effects = self.send_session_intent(intent, context, origin).await?;
-        let prepared = classify_prepared_session_send(session_effects)?;
+        let prepared = self.classify_prepared_session_send(session_effects).await?;
         let PreparedSessionSend::Commit(commit) = prepared else {
             return Ok(prepared);
         };
-        self.note_retained_welcomes(commit.welcomes());
         if invite && let Some((message_id, refusal)) = self.oversized_invite(&commit).await {
+            // This invite will never get a fanout. Retain its sealed ids for
+            // the refusal audit, then retire the rows with the commit.
+            if let Some(seals) = self.prepared_welcome_seals.remove(&commit.pending) {
+                match self.session.bind_sealed_welcomes(&seals.sealed, None) {
+                    Ok(()) => {
+                        self.note_retained_welcomes(commit.welcomes().iter(), Some(&seals.audited))
+                    }
+                    Err(error) => log_refused_welcome_bind(&error),
+                }
+            }
             let oversized = refusal.oversized;
             let mut output = self
                 .rollback_prepared_session_commit_refused(commit, Some(refusal))
@@ -4198,6 +4350,7 @@ where
             let welcome_sizes = WelcomeSizes {
                 adapter,
                 routing: &self.routing,
+                sealer: self.session.sealer.as_ref(),
             };
             let oversized_welcomes = welcome_sizes.oversized_welcomes(welcomes).await;
             let (_, size_class) = oversized_welcomes.first()?.clone();
@@ -4209,6 +4362,58 @@ where
                 oversized_welcomes: oversized_welcomes.into_iter().collect(),
             })
         })
+    }
+
+    /// Split a prepared send into its commit and its sealed Welcomes. Bind
+    /// them only when the first commit fanout is stored. A Welcome that
+    /// cannot be sealed rolls the commit back before any relay I/O.
+    async fn classify_prepared_session_send(
+        &mut self,
+        mut effects: SessionEffects,
+    ) -> AccountResult<PreparedSessionSend> {
+        let pending = effects.publish.iter().find_map(|work| match work {
+            PublishWork::GroupEvolution { pending, .. }
+            | PublishWork::GroupCreated { pending, .. } => Some(*pending),
+            _ => None,
+        });
+        let Some(pending) = pending else {
+            if !effects.queued.is_empty() {
+                return Ok(PreparedSessionSend::Queued(effects));
+            }
+            return Err(cgka_traits::EngineError::Backend(
+                "prepared send contained neither a pending MLS evolution nor a queued intent"
+                    .into(),
+            )
+            .into());
+        };
+        let welcomes = take_deferred_welcomes(&mut effects);
+        let sealed = match self.seal_commit_welcomes(pending, &welcomes).await {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                let commit = PreparedSessionCommit {
+                    effects,
+                    welcomes: Vec::new(),
+                    pending,
+                };
+                self.rollback_prepared_session_commit_refused(commit, None)
+                    .await?;
+                return Err(EngineError::Peeler(error).into());
+            }
+        };
+        let welcomes = sealed.iter().map(|seal| seal.message.clone()).collect();
+        if !sealed.is_empty() {
+            let audited = self.note_prepared_seals(&sealed);
+            // A prepared commit can be superseded before its caller returns.
+            self.prepared_welcome_seals
+                .retain(|pending, _| self.session.pending_group_id(*pending).is_ok());
+            self.prepared_welcome_seals
+                .insert(pending, CommitWelcomeSeals { sealed, audited });
+        }
+        Ok(PreparedSessionSend::Commit(PreparedSessionCommit {
+            effects,
+            welcomes,
+            pending,
+        }))
     }
 
     /// Roll back a prepared commit before that commit has any transport side
@@ -4243,6 +4448,7 @@ where
         output.absorb_session_effects(prepared_effects, &mut queue);
 
         let rollback = self.session.publish_failed(pending).await;
+        self.finish_unstaged_rollback(pending, &rollback);
         // A rollback can commit, retiring Welcomes, and fail after: record
         // what it retired either way.
         if let (Some(refusal), Some(unretired)) = (refusal, unretired) {
@@ -4297,7 +4503,7 @@ where
             _ => None,
         };
         let prepared = self
-            .confirm_commit_without_publish_with_audit_context(intent, context.clone())
+            .confirm_commit_without_publish_from(intent, context.clone(), SendOrigin::Automatic)
             .await?;
         let (session_effects, welcomes) = match prepared {
             PreparedSessionSend::Commit(prepared) => {
@@ -4930,6 +5136,9 @@ where
                 continue;
             }
             for index in fanout.outstanding_target_indexes() {
+                if self.outbound_fanout_target_detached(fanout.message_id(), index) {
+                    continue;
+                }
                 if let Some(delay_ms) = frozen_fanout_target_retry_delay_ms(&fanout, index, now_ms)
                 {
                     earliest = Some(earliest.map_or(delay_ms, |prior: u64| prior.min(delay_ms)));
@@ -6101,27 +6310,43 @@ where
 
     async fn publish_group_created(
         &mut self,
-        welcomes: Vec<TransportMessage>,
+        welcomes: Vec<OutboundWelcome>,
         pending: PendingStateRef,
         output: &mut AccountDeviceEffects,
         queue: &mut VecDeque<PublishWork>,
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
-        let mut welcomes = welcomes.into_iter();
-        let Some(first_welcome) = welcomes.next() else {
+        if welcomes.is_empty() {
             let effects = self.confirm_published_retrying(pending).await?;
             output
                 .pending
                 .push(PendingResolution::Confirmed { pending });
             output.absorb_session_effects(effects, queue);
             return Ok(());
+        }
+        let sealed = match self.seal_commit_welcomes(pending, &welcomes).await {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                // Legacy creation already staged the founding Add. No Welcome
+                // reached a relay, so roll back to the solo group.
+                self.rollback_unstaged_pending(Some(pending), output, queue)
+                    .await?;
+                return Err(EngineError::Peeler(error).into());
+            }
         };
+        let mut messages = sealed.iter().map(|sealed| sealed.message.clone());
+        let first_welcome = messages.next().expect("a nonempty create sealed a Welcome");
+        let post_confirmation_welcomes = messages.collect();
         Box::pin(self.publish_one_with_post_confirmation_welcomes(
             first_welcome,
             Some(PendingFanoutContinuation {
                 pending,
                 kind: FanoutPendingKind::CreateGroup,
-                post_confirmation_welcomes: welcomes.collect(),
+                post_confirmation_welcomes,
+                bind: CommitWelcomeSeals {
+                    sealed,
+                    ..Default::default()
+                },
             }),
             None,
             output,
@@ -6150,7 +6375,7 @@ where
     async fn publish_group_evolution(
         &mut self,
         commit: TransportMessage,
-        welcomes: Vec<TransportMessage>,
+        welcomes: Vec<OutboundWelcome>,
         pending: PendingStateRef,
         output: &mut AccountDeviceEffects,
         queue: &mut VecDeque<PublishWork>,
@@ -6182,29 +6407,60 @@ where
             return Ok(());
         }
 
-        // Welcomes of a drained or automatic commit first reach the runtime
-        // here; a host's reached it when its commit was accepted.
-        self.note_retained_welcomes(&welcomes);
+        if let Some(sealed) = self.prepared_welcome_seals.remove(&pending) {
+            self.note_sealing_commit(pending);
+            let kind = self.session.pending_fanout_kind(pending)?;
+            // The host owns delivery of these exact bytes after confirmation.
+            Box::pin(self.publish_one_with_post_confirmation_welcomes(
+                commit,
+                Some(PendingFanoutContinuation {
+                    pending,
+                    kind,
+                    post_confirmation_welcomes: Vec::new(),
+                    bind: sealed,
+                }),
+                None,
+                output,
+                queue,
+                context,
+            ))
+            .await?;
+            return Ok(());
+        }
+
+        // A Welcome that cannot be sealed rolls its commit back before any
+        // relay I/O, as a publish that reached no relay would.
+        let sealed = match self.seal_commit_welcomes(pending, &welcomes).await {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                self.rollback_unstaged_pending(Some(pending), output, queue)
+                    .await?;
+                return Err(EngineError::Peeler(error).into());
+            }
+        };
+        let welcomes: Vec<TransportMessage> =
+            sealed.iter().map(|sealed| sealed.message.clone()).collect();
         // A queued invite the drain prepared is judged as a direct invite
         // is, before its commit is published: one whose commit or Welcome
         // fits none of its relays is retired unsent (mdk#2334).
         if self.session.pending_is_queued_invite(pending)?
             && let Some(refusal) = self.oversized_invite_events(&commit, &welcomes).await
         {
-            let unretired =
-                self.unretired_welcomes(welcomes.iter().map(|welcome| welcome.id.clone()));
-            let effects = refuse_too_large(
-                &mut self.session,
+            self.note_sealing_commit(pending);
+            self.queued_seal_refusals.insert(
                 pending,
-                None,
-                refusal.oversized,
-                RollbackPass::Staging,
-            )
-            .await;
-            // Recorded even when the rollback fails after it committed.
-            let retired = self.retired_welcomes(unretired);
-            self.record_v5_welcomes_refused(&retired, &refusal);
-            let effects = effects?;
+                QueuedSealRefusal {
+                    refusal,
+                    welcome_ids: welcomes.iter().map(|welcome| welcome.id.clone()).collect(),
+                },
+            );
+            // Bind for the refusal audit if possible. A bind error does not
+            // undo the size verdict or let the queue stage the invite again.
+            match self.session.bind_sealed_welcomes(&sealed, None) {
+                Ok(()) => self.note_retained_welcomes(welcomes.iter(), None),
+                Err(error) => log_refused_welcome_bind(&error),
+            }
+            let effects = self.rollback_sealing_commit(pending).await?;
             output
                 .pending
                 .push(PendingResolution::RolledBack { pending });
@@ -6218,6 +6474,10 @@ where
                 pending,
                 kind: self.session.pending_fanout_kind(pending)?,
                 post_confirmation_welcomes: welcomes,
+                bind: CommitWelcomeSeals {
+                    sealed,
+                    ..Default::default()
+                },
             }),
             None,
             output,
@@ -6562,6 +6822,7 @@ where
                 pending,
                 kind: self.session.pending_fanout_kind(pending)?,
                 post_confirmation_welcomes: Vec::new(),
+                bind: CommitWelcomeSeals::default(),
             }),
             None => None,
         };
@@ -6586,13 +6847,14 @@ where
         context: Option<AuditEventContext>,
     ) -> AccountResult<PublishStatus> {
         let stage_started = application_message.as_ref().map(|_| Instant::now());
-        let (pending, pending_kind, post_confirmation_welcomes) = match continuation {
+        let (pending, pending_kind, post_confirmation_welcomes, bind) = match continuation {
             Some(continuation) => (
                 Some(continuation.pending),
                 Some(continuation.kind),
                 continuation.post_confirmation_welcomes,
+                continuation.bind,
             ),
-            None => (None, None, Vec::new()),
+            None => (None, None, Vec::new(), CommitWelcomeSeals::default()),
         };
         if matches!(message.envelope, TransportEnvelope::GroupMessage { .. }) || pending.is_some() {
             let target = match self.routing.publish_target(&message) {
@@ -6693,11 +6955,31 @@ where
                     .await?;
                 return Err(error.into());
             }
-            if let Err(error) = self.session.put_outbound_fanout(&fanout) {
+            // The first fanout write binds its sealed Welcomes in the same
+            // transaction, so a restart finds both or neither.
+            let frozen = if bind.sealed.is_empty() {
+                self.session.put_outbound_fanout(&fanout)
+            } else {
+                self.session
+                    .bind_sealed_welcomes(&bind.sealed, Some(&fanout))
+            };
+            if let Err(error) = frozen {
                 self.rollback_unstaged_pending(pending, output, queue)
                     .await?;
                 return Err(error.into());
             }
+            if let Some(pending) = pending {
+                self.forget_sealing_commit(pending);
+            }
+            // Welcomes of a create or commit first reach the runtime here,
+            // once their sealed rows exist.
+            if !bind.sealed.is_empty() {
+                self.note_retained_welcomes(
+                    bind.sealed.iter().map(|seal| &seal.message),
+                    Some(&bind.audited),
+                );
+            }
+            drop(bind);
             if let Some(started) = stage_started {
                 // Sum only local application-message preparation, before relay I/O.
                 output.local_accept_duration =
@@ -6723,13 +7005,116 @@ where
         queue: &mut VecDeque<PublishWork>,
     ) -> AccountResult<()> {
         if let Some(pending) = pending {
-            let effects = self.session.publish_failed(pending).await?;
+            let rollback = self.session.publish_failed(pending).await;
+            self.finish_unstaged_rollback(pending, &rollback);
+            let effects = rollback?;
             output
                 .pending
                 .push(PendingResolution::RolledBack { pending });
             output.absorb_session_effects(effects, queue);
         }
         Ok(())
+    }
+
+    /// Note the commit before asking the signer. A seal does not transfer
+    /// ownership: a later size check or a rollback can still wait before the
+    /// commit has a fanout.
+    async fn seal_commit_welcomes(
+        &mut self,
+        pending: PendingStateRef,
+        welcomes: &[OutboundWelcome],
+    ) -> Result<Vec<SealedWelcome>, cgka_traits::error::PeelerError> {
+        if !welcomes.is_empty() {
+            self.note_sealing_commit(pending);
+        }
+        self.session.seal_welcomes(welcomes).await
+    }
+
+    fn note_sealing_commit(&mut self, pending: PendingStateRef) {
+        if !self.sealing_commits.contains(&pending) {
+            self.sealing_commits.push(pending);
+        }
+    }
+
+    /// Drop the note [`Self::seal_commit_welcomes`] keeps for `pending`.
+    fn forget_sealing_commit(&mut self, pending: PendingStateRef) {
+        self.sealing_commits.retain(|noted| *noted != pending);
+    }
+
+    fn finish_unstaged_rollback(
+        &mut self,
+        pending: PendingStateRef,
+        rollback: &SessionResult<SessionEffects>,
+    ) {
+        if rollback.is_ok()
+            || rollback
+                .as_ref()
+                .is_err_and(|error| matches!(error.as_engine_error(), EngineError::UnknownPending))
+        {
+            self.forget_sealing_commit(pending);
+            self.prepared_welcome_seals.remove(&pending);
+            self.queued_seal_refusals.remove(&pending);
+        }
+    }
+
+    async fn rollback_sealing_commit(
+        &mut self,
+        pending: PendingStateRef,
+    ) -> SessionResult<SessionEffects> {
+        let rollback = if let Some(refused) = self.queued_seal_refusals.get(&pending) {
+            let unretired = self.unretired_welcomes(refused.welcome_ids.iter().cloned());
+            let oversized = refused.refusal.oversized;
+            let rollback = refuse_too_large(
+                &mut self.session,
+                pending,
+                None,
+                oversized,
+                RollbackPass::Staging,
+            )
+            .await;
+            let retired = self.retired_welcomes(unretired);
+            if !retired.is_empty() {
+                let refused = self
+                    .queued_seal_refusals
+                    .remove(&pending)
+                    .expect("known refusal");
+                self.record_v5_welcomes_refused(&retired, &refused.refusal);
+                self.queued_seal_refusals.insert(pending, refused);
+            }
+            rollback
+        } else {
+            self.session.publish_failed(pending).await
+        };
+        self.finish_unstaged_rollback(pending, &rollback);
+        rollback
+    }
+
+    /// Roll back commits whose call dropped before handing them off. A
+    /// failed or canceled rollback stays owed until the engine no longer
+    /// holds the commit.
+    async fn settle_dropped_seals(&mut self, batch: &mut SealRollbackBatch) {
+        for pending in self.sealing_commits.clone() {
+            match self.rollback_sealing_commit(pending).await {
+                Ok(effects) => {
+                    batch
+                        .output
+                        .pending
+                        .push(PendingResolution::RolledBack { pending });
+                    batch
+                        .output
+                        .absorb_session_effects(effects, &mut batch.queue);
+                }
+                Err(error) if matches!(error.as_engine_error(), EngineError::UnknownPending) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "settle_dropped_seals",
+                        error_kind = error.as_engine_error().privacy_safe_kind(),
+                        "dropped-seal rollback failed; retried next pass"
+                    );
+                }
+            }
+        }
     }
 
     /// Drive one frozen fanout's pass. `pass` says whether it runs inside the
@@ -6797,7 +7182,9 @@ where
             .outstanding_target_indexes()
             .into_iter()
             .filter(|&index| {
-                !yield_before_attempt && frozen_fanout_target_retry_due(&fanout, index, now_ms)
+                !yield_before_attempt
+                    && !self.outbound_fanout_target_detached(fanout.message_id(), index)
+                    && frozen_fanout_target_retry_due(&fanout, index, now_ms)
             })
             .collect::<Vec<_>>();
         let attempted_any = !due.is_empty();
@@ -6846,7 +7233,6 @@ where
             // already reached a relay. Per-endpoint requests keep each
             // endpoint's outcome independent while removing the
             // one-awaited-ack-at-a-time serialization.
-            let adapter = &self.adapter;
             let account_id = fanout.request().account_id.clone();
             let message = fanout.request().message.clone();
             let target = fanout.request().target.clone();
@@ -6856,147 +7242,172 @@ where
             // explicit foreground pressure may interrupt this secondary tail.
             let finish_retries = accepted >= ack_goal;
             let mut pass_accepted = Vec::new();
+            let detached_adapter = self.detached_fanout_tails_adapter.clone();
+            let adapter = &self.adapter;
             // A commit's target is first checked for size, then, once marked,
-            // sent; any other target is sent at once, marked above.
-            let step = |index: usize, checked: bool| {
+            // sent; any other target is sent at once, marked above. When
+            // detached tails are enabled, sends capture an `Arc<dyn TransportAdapter>`
+            // so in-flight secondary relays can be moved into a detached tail
+            // once quorum is met without cancelling their sockets.
+            let make_check = |index: usize| -> SizeCheckFuture<'_> {
                 let message = message.clone();
                 let target = publish_target_with_endpoints(&target, vec![endpoints[index].clone()]);
-                let account_id = account_id.clone();
                 async move {
-                    if !checked {
-                        let refusal = adapter
-                            .commit_size_refusals(&message, &target)
-                            .await
-                            .into_iter()
-                            .find(|failure| target.endpoints().contains(&failure.endpoint));
-                        return FanoutStep::Checked { index, refusal };
-                    }
-                    let attempt = TransportPublishRequest {
-                        account_id,
-                        message,
-                        target,
-                        required_acks: 1,
-                    };
-                    let result = if commit {
-                        adapter.publish_commit(attempt).await
-                    } else {
-                        adapter.publish(attempt).await
-                    };
-                    FanoutStep::Sent { index, result }
+                    adapter
+                        .commit_size_refusals(&message, &target)
+                        .await
+                        .into_iter()
+                        .find(|failure| target.endpoints().contains(&failure.endpoint))
+                }
+                .boxed()
+            };
+            let make_send = |index: usize| -> OutboundPublishFuture<'_> {
+                let attempt = TransportPublishRequest {
+                    account_id: account_id.clone(),
+                    message: message.clone(),
+                    target: publish_target_with_endpoints(&target, vec![endpoints[index].clone()]),
+                    required_acks: 1,
+                };
+                if let Some(detached_adapter) = detached_adapter.as_ref() {
+                    let detached_adapter = Arc::clone(detached_adapter);
+                    OutboundPublishFuture::Detached(
+                        async move {
+                            publish_fanout_attempt(&*detached_adapter, attempt, commit).await
+                        }
+                        .boxed(),
+                    )
+                } else {
+                    OutboundPublishFuture::Borrowed(
+                        async move { publish_fanout_attempt(adapter, attempt, commit).await }
+                            .boxed(),
+                    )
                 }
             };
-            let mut attempts = due
-                .iter()
-                .map(|&index| step(index, !commit))
-                .collect::<FuturesUnordered<_>>();
-            loop {
-                // Drain immediately ready receipts after reaching quorum, but
-                // do not hold confirmation or Welcomes behind a stalled relay.
-                // Unfinished attempts stay durable and scheduler-visible for
-                // exact-event retry, including after cancellation or restart.
-                let next = if accepted >= ack_goal && !finish_retries {
-                    attempts.next().now_or_never().flatten()
-                } else if let Some(signal) = &secondary_retry_yield {
-                    // Only relay futures are cancelled. No engine transaction or
-                    // confirmation future is dropped, and ready receipts win ties.
-                    let next = attempts.next().fuse();
-                    let requested = signal.clone().fuse();
-                    futures::pin_mut!(next, requested);
-                    futures::select_biased! {
-                        result = next => result,
-                        () = requested => None,
-                    }
+            let mut checking: Vec<(usize, SizeCheckFuture<'_>)> = Vec::new();
+            let mut sending: Vec<(usize, OutboundPublishFuture<'_>)> = Vec::new();
+            for &index in &due {
+                if commit {
+                    checking.push((index, make_check(index)));
                 } else {
-                    attempts.next().await
+                    sending.push((index, make_send(index)));
+                }
+            }
+            let mut ready: VecDeque<FanoutStep> = VecDeque::new();
+            loop {
+                if ready.is_empty() {
+                    // Drain immediately ready receipts after reaching quorum, but
+                    // do not hold confirmation or Welcomes behind a stalled relay.
+                    // Unfinished attempts either detach into a background tail (when
+                    // enabled and quorum is met) or stay durable for exact-event retry.
+                    if accepted >= ack_goal && !finish_retries {
+                        drain_ready_sending_now(&mut sending, &mut ready);
+                        if ready.is_empty() {
+                            break;
+                        }
+                    } else if checking.is_empty() && sending.is_empty() {
+                        break;
+                    } else if let Some(signal) = &secondary_retry_yield {
+                        // Only relay futures are yielded/cancelled. No engine
+                        // transaction or confirmation future is dropped, and
+                        // ready receipts win ties.
+                        let yielded = {
+                            let polled =
+                                poll_fanout_steps(&mut checking, &mut sending, &mut ready).fuse();
+                            let requested = signal.clone().fuse();
+                            futures::pin_mut!(polled, requested);
+                            futures::select_biased! {
+                                () = polled => false,
+                                () = requested => true,
+                            }
+                        };
+                        if yielded {
+                            drain_ready_sending_now(&mut sending, &mut ready);
+                            if ready.is_empty() {
+                                break;
+                            }
+                        }
+                    } else {
+                        poll_fanout_steps(&mut checking, &mut sending, &mut ready).await;
+                    }
+                }
+                let Some(step) = ready.pop_front() else {
+                    break;
                 };
-                let (index, result) = match next {
-                    None => break,
-                    Some(FanoutStep::Checked {
+                match step {
+                    FanoutStep::Checked {
                         index,
                         refusal: Some(failure),
-                    }) => {
+                    } => {
                         pass_failed.push(PublishRelayFailure {
                             relay_url: failure.endpoint.0.clone(),
                             reason: failure.reason.clone(),
                         });
                         fanout.record_refusal_before_attempt(index, failure, now_ms)?;
                         self.session.put_outbound_fanout(&fanout)?;
-                        continue;
                     }
-                    Some(FanoutStep::Checked {
+                    FanoutStep::Checked {
                         index,
                         refusal: None,
-                    }) => {
-                        // Past quorum, a send started now would be cancelled
-                        // before it could finish; the target stays unmarked
-                        // for the next pass. The attempt is dated now, not when
-                        // the pass began: a slow check must not move the
-                        // commit's first attempt, and with it the read-back
-                        // bound, earlier (mdk#2332).
+                    } => {
+                        // Past quorum, a send started now would be cancelled or
+                        // immediately detached before finishing; the target stays
+                        // unmarked for the next pass. The attempt is dated now,
+                        // not when the pass began: a slow check must not move the
+                        // commit's first attempt, and with it the read-back bound,
+                        // earlier (mdk#2332).
                         if accepted < ack_goal || finish_retries {
                             fanout.mark_attempt_started_at(index, self.wall_clock.now_ms())?;
                             self.session.put_outbound_fanout(&fanout)?;
-                            attempts.push(step(index, true));
-                        }
-                        continue;
-                    }
-                    Some(FanoutStep::Sent { index, result }) => (index, result),
-                };
-                let endpoint = endpoints[index].clone();
-                let failure = match result {
-                    Ok(report) => {
-                        fanout.record_published_message_id(report.message_id)?;
-                        if report
-                            .accepted
-                            .iter()
-                            .any(|receipt| receipt.endpoint == endpoint)
-                        {
-                            accepted += usize::from(fanout.mark_target_accepted(index)?);
-                            None
-                        } else {
-                            Some(
-                                report
-                                    .failed
-                                    .iter()
-                                    .find(|failure| failure.endpoint == endpoint)
-                                    .cloned()
-                                    .unwrap_or_else(|| ambiguous_endpoint_failure(endpoint)),
-                            )
+                            sending.push((index, make_send(index)));
                         }
                     }
-                    Err(error) => {
-                        if let Some(message_id) = error.publish_message_id() {
-                            fanout.record_published_message_id(message_id.clone())?;
+                    FanoutStep::Sent { index, result } => {
+                        let endpoint = endpoints[index].clone();
+                        let relay_url = endpoint.0.clone();
+                        let (newly_accepted, failure) = apply_outbound_fanout_target_result(
+                            &mut fanout,
+                            index,
+                            endpoint,
+                            result,
+                        )?;
+                        accepted += usize::from(newly_accepted);
+                        match failure {
+                            Some(failure) => pass_failed.push(failure),
+                            None => pass_accepted.push(relay_url),
                         }
-                        Some(
-                            error
-                                .publish_endpoint_failures()
-                                .iter()
-                                .find(|failure| failure.endpoint == endpoint)
-                                .cloned()
-                                .unwrap_or_else(|| ambiguous_endpoint_failure(endpoint)),
-                        )
+                        self.session
+                            .put_observed_outbound_fanout(&mut fanout, self.wall_clock.now_ms())?;
                     }
-                };
-                match failure {
-                    Some(failure) => {
-                        pass_failed.push(PublishRelayFailure {
-                            relay_url: failure.endpoint.0.clone(),
-                            reason: failure.reason.clone(),
-                        });
-                        fanout.record_target_failure(index, failure)?;
-                    }
-                    None => pass_accepted.push(endpoints[index].0.clone()),
                 }
-                self.session
-                    .put_observed_outbound_fanout(&mut fanout, self.wall_clock.now_ms())?;
             }
-            if !attempts.is_empty() {
-                // Cancelled publishes may have reached a relay. Back off their
-                // exact-event retries instead of immediately blocking the worker again.
+            let had_pending_work = !checking.is_empty() || !sending.is_empty();
+            // Still-pending size checks were never marked Attempting in this pass.
+            drop(checking);
+            let mut detached_sending: Vec<(usize, DetachedPublishFuture)> = Vec::new();
+            if !sending.is_empty() && accepted >= ack_goal && detached_adapter.is_some() {
+                detached_sending = sending
+                    .into_iter()
+                    .filter_map(|(index, future)| {
+                        future.into_detached().map(|detached| (index, detached))
+                    })
+                    .collect();
+            } else {
+                drop(sending);
+            }
+
+            if had_pending_work {
+                // Any due target still `Attempting` that was not handed off to a
+                // detached tail had its in-flight publish cancelled and may have
+                // reached a relay. Back off its exact-event retry instead of
+                // immediately blocking the worker again.
+                let mut recorded_cancelled = false;
                 for &index in &due {
-                    if fanout.target_status(index)
-                        == Some(cgka_traits::FanoutTargetStatus::Attempting)
+                    let handed_off = detached_sending
+                        .iter()
+                        .any(|(detached_index, _)| *detached_index == index);
+                    if !handed_off
+                        && fanout.target_status(index)
+                            == Some(cgka_traits::FanoutTargetStatus::Attempting)
                     {
                         let failure = ambiguous_endpoint_failure(endpoints[index].clone());
                         pass_failed.push(PublishRelayFailure {
@@ -7004,11 +7415,13 @@ where
                             reason: failure.reason.clone(),
                         });
                         fanout.record_target_failure(index, failure)?;
+                        recorded_cancelled = true;
                     }
                 }
-                self.session.put_outbound_fanout(&fanout)?;
+                if recorded_cancelled {
+                    self.session.put_outbound_fanout(&fanout)?;
+                }
             }
-            drop(attempts);
             let report = frozen_fanout_report(&fanout);
             // Record this artifact before confirmation releases any frozen
             // Welcome continuations, preserving transport chronology in the
@@ -7033,8 +7446,60 @@ where
                 },
             );
             output.reports.push(report);
-            self.resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
-                .await?;
+            let resolve_result = self
+                .resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
+                .await;
+            // Only detach remaining secondary sends once MLS is no longer
+            // pending (matching OutboundFanout.tla::DetachedOnlyAfterQuorum).
+            // If MLS resolution failed or stayed Pending, drop the in-flight
+            // futures and record ambiguous failures so those targets enter
+            // backoff rather than staying immediately due as `Attempting`.
+            if !detached_sending.is_empty() {
+                if resolve_result.is_ok()
+                    && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+                {
+                    let in_flight = detached_sending
+                        .into_iter()
+                        .filter_map(|(index, future)| {
+                            (fanout.target_status(index)
+                                == Some(cgka_traits::FanoutTargetStatus::Attempting))
+                            .then(|| DetachedFanoutTarget {
+                                index,
+                                endpoint: endpoints[index].clone(),
+                                held_attempt: fanout.take_held_attempt(index),
+                                future,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if !in_flight.is_empty() {
+                        self.queue_detached_outbound_fanout_tail(PreparedOutboundFanoutTail::new(
+                            fanout.message_id().clone(),
+                            fanout.group_id().cloned(),
+                            context.clone(),
+                            in_flight,
+                        ));
+                    }
+                } else {
+                    let dropped_indices: Vec<usize> =
+                        detached_sending.iter().map(|(index, _)| *index).collect();
+                    drop(detached_sending);
+                    let mut recorded_dropped = false;
+                    for index in dropped_indices {
+                        if fanout.target_status(index)
+                            == Some(cgka_traits::FanoutTargetStatus::Attempting)
+                        {
+                            let failure = ambiguous_endpoint_failure(endpoints[index].clone());
+                            if fanout.record_target_failure(index, failure).is_ok() {
+                                recorded_dropped = true;
+                            }
+                        }
+                    }
+                    if recorded_dropped {
+                        let _ = self.session.put_outbound_fanout(&fanout);
+                    }
+                }
+            }
+            resolve_result?;
         }
         boxed(|| {
             self.abandon_unsent_pending_commit(&mut fanout, output, queue, context.clone(), pass)
@@ -7119,7 +7584,11 @@ where
                     },
                 });
         }
-        if fanout_outcome.outstanding_targets > 0
+        let has_unreserved_outstanding = fanout
+            .outstanding_target_indexes()
+            .into_iter()
+            .any(|index| !self.outbound_fanout_target_detached(fanout.message_id(), index));
+        if has_unreserved_outstanding
             && let Some(group_id) = fanout.group_id()
             && !output.pending_convergence.contains(group_id)
         {
@@ -7130,23 +7599,7 @@ where
             output.pending_convergence.push(group_id.clone());
         }
         output.fanout.push(fanout_outcome.clone());
-        // A relay's refusal of a confirmed commit outlives its fanout: every
-        // pass merges it into the commit's refusal record, and the delete
-        // merges it first, in the same transaction (mdk#2333).
-        let refusal = commit_refusal_of(&fanout);
-        // The intent goes first: a crash before the fanout's retirement leaves
-        // a resolved fanout a later pass retires, never an unnamed intent.
-        let intent_retired = self.retire_drained_queued_intent(&fanout);
-        if intent_retired
-            && fanout_outcome.fanout_complete
-            && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
-            && !(fanout_outcome.accepted_targets > 0 && fanout.application_message().is_some())
-        {
-            self.session
-                .retire_outbound_fanout(&fanout, refusal.as_ref())?;
-        } else if let Some(refusal) = refusal {
-            self.session.merge_commit_refusal(&refusal)?;
-        }
+        self.retire_outbound_fanout_if_settled(&fanout, &fanout_outcome)?;
         Ok(status)
     }
 
@@ -8128,18 +8581,16 @@ fn publish_target_with_endpoints(
     }
 }
 
-/// One step of a frozen fanout pass for one target (mdk#2332): a commit's
-/// size check, then the send.
-enum FanoutStep {
-    /// The commit's size check, with the target's refusal if it has one.
-    Checked {
-        index: usize,
-        refusal: Option<TransportEndpointFailure>,
-    },
-    Sent {
-        index: usize,
-        result: Result<TransportPublishReport, TransportAdapterError>,
-    },
+async fn publish_fanout_attempt(
+    adapter: &dyn TransportAdapter,
+    attempt: TransportPublishRequest,
+    commit: bool,
+) -> Result<TransportPublishReport, TransportAdapterError> {
+    if commit {
+        adapter.publish_commit(attempt).await
+    } else {
+        adapter.publish(attempt).await
+    }
 }
 
 fn ambiguous_endpoint_failure(endpoint: TransportEndpoint) -> TransportEndpointFailure {
@@ -8717,6 +9168,7 @@ fn transport_retry_delay_ms(target: &TransportFanoutTarget, now_ms: u64) -> Opti
 struct WelcomeSizes<'a, A, R> {
     adapter: &'a A,
     routing: &'a R,
+    sealer: &'a dyn InboxSealer,
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -8728,13 +9180,23 @@ where
 {
     async fn oversized_welcome(
         &self,
-        welcomes: &[TransportMessage],
+        welcomes: &[OutboundWelcome],
     ) -> Option<cgka_traits::EventSizeClass> {
-        self.oversized_welcomes(welcomes)
-            .await
-            .into_iter()
-            .next()
-            .map(|(_, size_class)| size_class)
+        for welcome in welcomes {
+            // A Welcome without a route fails when it is published.
+            let Ok(target) = self.routing.inbox_target(&welcome.recipient) else {
+                continue;
+            };
+            let event_len = self.sealer.sealed_welcome_len(welcome);
+            if let Some(size_class) = self
+                .adapter
+                .size_class_over_event_len(event_len, &target)
+                .await
+            {
+                return Some(size_class);
+            }
+        }
+        None
     }
 }
 
@@ -8767,6 +9229,15 @@ where
     }
 }
 
+fn log_refused_welcome_bind(error: &SessionError) {
+    tracing::warn!(
+        target: TRACE_TARGET,
+        method = "log_refused_welcome_bind",
+        error_kind = error.as_engine_error().privacy_safe_kind(),
+        "refused invite Welcome could not be bound for audit"
+    );
+}
+
 fn refused_before_publishing(
     message_id: cgka_traits::MessageId,
     oversized: OversizedEvent,
@@ -8790,7 +9261,7 @@ fn refused_before_publishing(
 /// without waiting for recipient delivery. Empty Welcome vectors remain on the
 /// original work items so later publish still confirms the commit. Automatic
 /// work retains its Welcomes until its own commit is acknowledged.
-fn take_deferred_welcomes(effects: &mut SessionEffects) -> Vec<TransportMessage> {
+fn take_deferred_welcomes(effects: &mut SessionEffects) -> Vec<OutboundWelcome> {
     let mut welcomes = Vec::new();
     for work in &mut effects.publish {
         match work {
@@ -8799,8 +9270,7 @@ fn take_deferred_welcomes(effects: &mut SessionEffects) -> Vec<TransportMessage>
             }
             | PublishWork::GroupCreated {
                 welcomes: items, ..
-            }
-            | PublishWork::FoundingGroupCreated { welcomes: items } => {
+            } => {
                 welcomes.append(items);
             }
             _ => {}
@@ -8830,32 +9300,6 @@ fn supports_deferred_commit_publish(intent: &SendIntent) -> bool {
             | SendIntent::ImportDeviceGroupRejections { .. }
             | SendIntent::MarkDeviceGroupMoved { .. }
     )
-}
-
-fn classify_prepared_session_send(
-    mut effects: SessionEffects,
-) -> AccountResult<PreparedSessionSend> {
-    let pending = effects.publish.iter().find_map(|work| match work {
-        PublishWork::GroupEvolution { pending, .. } | PublishWork::GroupCreated { pending, .. } => {
-            Some(*pending)
-        }
-        _ => None,
-    });
-    let Some(pending) = pending else {
-        if !effects.queued.is_empty() {
-            return Ok(PreparedSessionSend::Queued(effects));
-        }
-        return Err(cgka_traits::EngineError::Backend(
-            "prepared send contained neither a pending MLS evolution nor a queued intent".into(),
-        )
-        .into());
-    };
-    let welcomes = take_deferred_welcomes(&mut effects);
-    Ok(PreparedSessionSend::Commit(PreparedSessionCommit {
-        effects,
-        welcomes,
-        pending,
-    }))
 }
 
 /// The welcome recipient carried in the message's transport envelope, if the
@@ -9893,31 +10337,6 @@ mod tests {
             combined.superseded_intents,
             vec![first_superseded, second_superseded]
         );
-    }
-
-    #[test]
-    fn prepared_send_preserves_a_durably_queued_invite() {
-        let queued = QueuedIntentRef {
-            group_id: GroupId::new(vec![7]),
-            intent_id: cgka_traits::MessageId::new(vec![9]),
-        };
-        let classified = classify_prepared_session_send(SessionEffects {
-            events: Vec::new(),
-            publish: Vec::new(),
-            queued: vec![queued.clone()],
-            pending_convergence: vec![queued.group_id.clone()],
-        })
-        .expect("queued acceptance is not a malformed prepared commit");
-
-        match classified {
-            PreparedSessionSend::Queued(effects) => {
-                assert_eq!(effects.queued, vec![queued]);
-                assert_eq!(effects.pending_convergence.len(), 1);
-            }
-            PreparedSessionSend::Commit(_) | PreparedSessionSend::Refused(_) => {
-                panic!("queued invite must not pretend to be staged")
-            }
-        }
     }
 
     #[test]

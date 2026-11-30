@@ -8,6 +8,7 @@
 //! maintenance back to back. The one time computed from the current time, the
 //! 10-minute component recheck, follows the same rule once it is overdue.
 use super::*;
+use crate::session::OutboundWelcomeStatus;
 
 /// The result of [`AccountDeviceRuntime::maintenance_due`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,11 +61,13 @@ where
         let now = self.wall_clock.now();
         self.key_package_due(now, &mut due)?;
         self.transport_fanouts_due(&mut due)?;
+        self.watched_welcomes_due(now, &mut due);
         // An unfinished search for unrecorded Welcome expiries is owed too,
         // retried on each pass until it reads (`welcome_delivery`).
-        if !self.watched_welcomes.is_empty()
-            || !self.pending_leaf_reconciliations.is_empty()
+        if !self.pending_leaf_reconciliations.is_empty()
             || self.welcome_expiries_unfinished()
+            || !self.sealing_commits.is_empty()
+            || self.seal_rollback_batch.is_some()
         {
             due.owed();
         }
@@ -80,9 +83,25 @@ where
                 MaintenancePhase::Complete | MaintenancePhase::Failed
             )
         };
+        let founding_welcomes_unfinished = self.session.founding_welcomes_unfinished();
+        let live_groups = if !self.maintenance_paused || founding_welcomes_unfinished {
+            self.session.live_group_ids()?
+        } else {
+            Vec::new()
+        };
+        if founding_welcomes_unfinished && !live_groups.is_empty() {
+            due.owed();
+        }
+        if self
+            .unread_welcome_groups
+            .iter()
+            .any(|group| self.session.engine.check_group_live(group).is_ok())
+        {
+            due.owed();
+        }
         if !self.maintenance_paused {
             let elapsed = self.monotonic_clock.elapsed();
-            for group_id in self.session.live_group_ids()? {
+            for group_id in live_groups {
                 let Some(state) = skips_group_this_tick(self.session.group_maintenance(&group_id))?
                 else {
                     continue;
@@ -284,6 +303,13 @@ where
     fn transport_fanouts_due(&self, due: &mut MaintenanceDue) -> AccountResult<()> {
         let mut confirmed = None::<Vec<cgka_traits::MessageId>>;
         for fanout in self.session.transport_fanouts()? {
+            // A detached Welcome wave owns its reserved fanout until it
+            // finishes or is abandoned (`finish_transport_fanout` skips it),
+            // so its unattempted targets must not wake maintenance every 15 s
+            // while the wave is still running.
+            if self.session.detached_welcome_publishes.contains(&fanout.id) {
+                continue;
+            }
             due.at_opt(fanout.bounded_until);
             // An unconfirmed evolution's relays wait for its confirmation.
             // The run re-derives a confirmation whose marker write failed,
@@ -313,5 +339,68 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Schedule each watched Welcome according to its actual readiness:
+    ///
+    /// - A Welcome held by an in-flight detached wave wakes when that wave
+    ///   completes.
+    /// - A Welcome held by a durable `TransportFanout` uses the fanout's
+    ///   backoff and expiry already recorded by [`Self::transport_fanouts_due`],
+    ///   plus its Welcome delivery deadline; only an interrupted delivery mark
+    ///   (accepted count already meets `required_acks`) stays immediately owed.
+    /// - An unheld `Owed` Welcome whose recipient is paced by
+    ///   `welcome_route_retries` wakes at `retry_at` (or its delivery deadline
+    ///   if sooner).
+    /// - A `Waiting` Welcome wakes at its delivery deadline (its commit fanout
+    ///   or hydration wakes it sooner when it becomes deliverable).
+    /// - An unheld unpaced `Owed` Welcome, a `Settled` Welcome awaiting
+    ///   notification/audit, an unheld `PastDeadline` Welcome ready to expire,
+    ///   or an unreadable status stays immediately owed.
+    fn watched_welcomes_due(&self, now: Timestamp, due: &mut MaintenanceDue) {
+        for id in &self.watched_welcomes {
+            let status = match self.session.outbound_welcome_status(id, now) {
+                Ok(status) => status,
+                Err(_) => {
+                    due.owed();
+                    continue;
+                }
+            };
+            match status {
+                OutboundWelcomeStatus::PastDeadline => {
+                    if !self.session.detached_welcome_publishes.contains(id) {
+                        due.owed();
+                    }
+                }
+                OutboundWelcomeStatus::Settled(_) => due.owed(),
+                OutboundWelcomeStatus::Waiting => {
+                    match self.session.sent_welcome_deliver_until(id) {
+                        Ok(deadline) => due.at_opt(deadline),
+                        Err(_) => due.owed(),
+                    }
+                }
+                OutboundWelcomeStatus::Owed { message, .. } => {
+                    if self.session.detached_welcome_publishes.contains(id) {
+                        continue;
+                    }
+                    match self.session.sent_welcome_deliver_until(id) {
+                        Ok(deadline) => due.at_opt(deadline),
+                        Err(_) => due.owed(),
+                    }
+                    match self.session.transport_fanout(id) {
+                        Ok(Some(fanout)) => {
+                            if accepted_fanout_targets(&fanout) >= fanout.required_acks.max(1) {
+                                due.owed();
+                            }
+                        }
+                        Ok(None) => match self.welcome_route_retry_at(&message) {
+                            Some(retry_at) => due.at(retry_at),
+                            None => due.owed(),
+                        },
+                        Err(_) => due.owed(),
+                    }
+                }
+            }
+        }
     }
 }

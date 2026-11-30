@@ -56,8 +56,8 @@ pub use app_event::{
     AppMessageRetentionDecision, EVENT_REF_TAG, GROUP_SYSTEM_TYPE_GROUP_DISBANDED,
     GROUP_SYSTEM_TYPE_TAG, MARMOT_APP_EVENT_KIND_AGENT_STREAM_START, MARMOT_APP_EVENT_KIND_CHAT,
     MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_GROUP_SYSTEM,
-    MARMOT_APP_EVENT_KIND_REACTION, MarmotAppEvent, MarmotAppEventError, QUOTE_REF_TAG,
-    canonical_event_id, group_system_canonical_id, group_system_event_material,
+    MARMOT_APP_EVENT_KIND_REACTION, MarmotAppEvent, MarmotAppEventError, MarmotAppEventJsonError,
+    QUOTE_REF_TAG, canonical_event_id, group_system_canonical_id, group_system_event_material,
 };
 pub use capabilities::{
     Capability, CapabilityRequirement, Feature, FeatureStatus, GroupCapabilities, RequirementLevel,
@@ -70,7 +70,7 @@ pub use convergence_pass::{
 pub use engine::{
     AutoPublish, CgkaEngine, CommitOrderingKey, CommitOrderingPriority, CreateGroupRequest,
     EncryptedMediaSecret, EpochPin, GroupEvent, GroupStateChange, KeyPackage, KeyPackageSource,
-    SendAcceptDisposition, SendIntent, SendResult, WelcomeMetadata,
+    OutboundWelcome, SealedWelcome, SendAcceptDisposition, SendIntent, SendResult, WelcomeMetadata,
 };
 pub use engine_state::{
     Disbanded, EpochState, GroupLifecycleState, InvalidTransition, Merging, PendingPublish,
@@ -102,7 +102,7 @@ pub use message::{
     MessageRecord, MessageState, OwnApplicationConvergenceStamp, OwnCommitConvergenceStamp,
     StoredMessagePayload,
 };
-pub use peeler::{GroupMessageMetadata, TransportPeeler};
+pub use peeler::{GroupMessageMetadata, InboxSealer, TransportPeeler};
 pub use polls::{
     MARMOT_APP_EVENT_KIND_POLL, MARMOT_APP_EVENT_KIND_POLL_RESPONSE, PollDefinition, PollError,
     PollOptionDefinition, PollOptionResult, PollProjection, PollType, PollVote, PollVotePage,

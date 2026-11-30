@@ -4,7 +4,8 @@
 //! `SendIntent::EnableAccountDevices` is one admin Commit that requires 0x800d.
 //! Every refusal comes before anything is staged, with a typed, aggregate
 //! reason that `Engine::account_devices_activation_refusal` reports the same
-//! way to a host deciding whether to offer the action. The race with a
+//! way to a host deciding whether to offer the action, or to show any member
+//! what the group waits on. The race with a
 //! concurrent Add of a device that lacks support is covered by the
 //! `account-devices-activation-{wins-over,loses-to}-unsupported-invite`
 //! simulator vectors; here a pending standalone Add stays out of the
@@ -84,8 +85,7 @@ async fn an_admin_turns_account_devices_on_and_every_member_follows() {
 #[tokio::test]
 async fn a_member_that_is_not_an_admin_cannot_turn_it_on() {
     let (alice, mut bob, gid) = eligible_group(true).await;
-    // Bob's answer says nothing about the group's leaves, only that he
-    // cannot decide.
+    // Nothing else holds the group back: it waits only on an admin.
     assert_eq!(refusal(&bob, &gid), Some(Refusal::NotAdmin));
     let epoch = bob.engine.epoch(&gid).unwrap().0;
     assert!(matches!(
@@ -98,12 +98,13 @@ async fn a_member_that_is_not_an_admin_cannot_turn_it_on() {
 
 #[tokio::test]
 async fn a_leaf_without_support_refuses_before_staging() {
-    let (mut alice, bob, gid) = eligible_group(false).await;
+    let (mut alice, mut bob, gid) = eligible_group(false).await;
     let epoch = alice.engine.epoch(&gid).unwrap().0;
     let result = alice.engine.send(enable(&gid)).await;
     assert_activation_refused(&alice, &gid, result, Refusal::UnsupportedLeaves, epoch);
-    // Bob, not an admin, still learns only that he cannot decide.
-    assert_eq!(refusal(&bob, &gid), Some(Refusal::NotAdmin));
+    // Bob, not an admin, sees the same group-wide reason, naming no one.
+    let result = bob.engine.send(enable(&gid)).await;
+    assert_activation_refused(&bob, &gid, result, Refusal::UnsupportedLeaves, epoch);
 
     // Nothing was left staged: the admin's next Commit goes through.
     let remove = alice
