@@ -366,20 +366,18 @@ struct CompletedState {
     outcomes: [AtomicU64; 5],
     buckets: [AtomicU64; APP_DURATION_BUCKET_BOUNDS_MS.len()],
     overflow: AtomicU64,
-    sum_ms: AtomicU64,
+    sum_us: AtomicU64,
 }
 impl CompletedState {
     fn record(&self, outcome: Outcome, duration: Duration) {
-        let duration_ms = millis(duration);
-        let bucket = APP_DURATION_BUCKET_BOUNDS_MS
-            .iter()
-            .position(|bound| duration_ms <= *bound)
-            .map_or(&self.overflow, |index| &self.buckets[index]);
+        let bucket =
+            duration_bucket_index(duration).map_or(&self.overflow, |index| &self.buckets[index]);
         bucket.fetch_add(1, Ordering::Relaxed);
+        let delta_us = duration_micros(duration);
         let _ = self
-            .sum_ms
+            .sum_us
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
-                Some(sum.saturating_add(duration_ms))
+                Some(sum.saturating_add(delta_us))
             });
         let index = match outcome {
             Outcome::Success => 0,
@@ -410,7 +408,7 @@ impl CompletedState {
         snapshot.duration_ms.sum_ms = snapshot
             .duration_ms
             .sum_ms
-            .saturating_add(self.sum_ms.load(Ordering::Relaxed));
+            .saturating_add(self.sum_us.load(Ordering::Relaxed) / 1_000);
     }
 }
 
@@ -647,13 +645,73 @@ mod tests {
             .into_iter()
             .find(|snapshot| snapshot.operation == operation)
             .unwrap();
-        assert_eq!(saturated.duration_ms.sum_ms, u64::MAX);
+        assert_eq!(saturated.duration_ms.sum_ms, u64::MAX / 1_000);
         assert_eq!(saturated.duration_ms.overflow_count, 1);
         assert_eq!(saturated.duration_ms.buckets[1].count, 5_001);
         assert_eq!(
             (saturated.started, saturated.completed, saturated.successes),
             (5_002, 5_002, 1_002)
         );
+    }
+
+    #[test]
+    fn completed_runtime_histograms_preserve_microsecond_sum_and_full_duration_buckets() {
+        let telemetry = AppPerformanceTelemetry::default();
+        let recorder = crate::PerformanceRecorder::from(&telemetry);
+        for _ in 0..1_000 {
+            recorder.record_runtime(
+                RuntimePerformanceOperation::ReadStatePublish,
+                Duration::from_micros(500),
+                Outcome::Success,
+            );
+        }
+        for _ in 0..4 {
+            recorder.record_runtime(
+                RuntimePerformanceOperation::ConversationOpen,
+                Duration::from_micros(1_500),
+                Outcome::Success,
+            );
+        }
+
+        let snapshots = telemetry.runtime.snapshot();
+        let publish = snapshots
+            .iter()
+            .find(|s| s.operation == RuntimePerformanceOperation::ReadStatePublish)
+            .unwrap();
+        assert_eq!(publish.duration_ms.sample_count(), 1_000);
+        assert_eq!(publish.duration_ms.sum_ms, 500);
+        assert_eq!(publish.duration_ms.buckets[0].upper_bound_ms, 1);
+        assert_eq!(publish.duration_ms.buckets[0].count, 1_000);
+
+        let open = snapshots
+            .iter()
+            .find(|s| s.operation == RuntimePerformanceOperation::ConversationOpen)
+            .unwrap();
+        assert_eq!(open.duration_ms.sample_count(), 4);
+        assert_eq!(open.duration_ms.sum_ms, 6);
+        assert_eq!(open.duration_ms.buckets[0].count, 0);
+        assert_eq!(open.duration_ms.buckets[1].upper_bound_ms, 2);
+        assert_eq!(open.duration_ms.buckets[1].count, 4);
+
+        // Merging observed and completed paths rounds each path's microsecond
+        // sum before adding them together.
+        let merged = OperationTelemetry::default();
+        merged
+            .observed
+            .lock()
+            .unwrap()
+            .finish(Outcome::Success, Duration::from_micros(1_500));
+        merged
+            .recorded
+            .record(Outcome::Success, Duration::from_micros(1_500));
+        let mut merged_snapshot = merged
+            .observed
+            .lock()
+            .unwrap()
+            .snapshot(RuntimePerformanceOperation::ConversationOpen);
+        merged.recorded.add_to(&mut merged_snapshot);
+        assert_eq!(merged_snapshot.duration_ms.sum_ms, 2);
+        assert_eq!(merged_snapshot.duration_ms.buckets[1].count, 2);
     }
 
     fn sample(t: &AppPerformanceTelemetry) -> RuntimePerformanceSnapshot {

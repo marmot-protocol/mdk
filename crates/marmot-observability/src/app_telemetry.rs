@@ -601,7 +601,7 @@ struct AppPerformanceOperationTelemetry {
 struct DurationHistogram {
     buckets: [u64; APP_DURATION_BUCKET_BOUNDS_MS.len()],
     overflow: u64,
-    sum_ms: u64,
+    sum_us: u64,
 }
 
 impl Default for DurationHistogram {
@@ -609,22 +609,28 @@ impl Default for DurationHistogram {
         Self {
             buckets: [0; APP_DURATION_BUCKET_BOUNDS_MS.len()],
             overflow: 0,
-            sum_ms: 0,
+            sum_us: 0,
         }
     }
 }
 
+fn duration_micros(duration: Duration) -> u64 {
+    duration.as_micros().min(u64::MAX as u128) as u64
+}
+
+fn duration_bucket_index(duration: Duration) -> Option<usize> {
+    APP_DURATION_BUCKET_BOUNDS_MS
+        .iter()
+        .position(|bound| duration <= Duration::from_millis(*bound))
+}
+
 impl DurationHistogram {
     fn record(&mut self, duration: Duration) {
-        let delta_ms = duration.as_millis().min(u64::MAX as u128) as u64;
-        self.sum_ms = self.sum_ms.saturating_add(delta_ms);
-        for (idx, bound) in APP_DURATION_BUCKET_BOUNDS_MS.iter().enumerate() {
-            if delta_ms <= *bound {
-                self.buckets[idx] += 1;
-                return;
-            }
+        self.sum_us = self.sum_us.saturating_add(duration_micros(duration));
+        match duration_bucket_index(duration) {
+            Some(idx) => self.buckets[idx] += 1,
+            None => self.overflow += 1,
         }
-        self.overflow += 1;
     }
 
     fn snapshot(&self) -> DurationHistogramSnapshot {
@@ -638,7 +644,7 @@ impl DurationHistogram {
                 })
                 .collect(),
             overflow_count: self.overflow,
-            sum_ms: self.sum_ms,
+            sum_ms: self.sum_us / 1_000,
         }
     }
 }
@@ -1512,9 +1518,43 @@ mod tests {
             true,
         );
         let saturated = telemetry.snapshot().app_start;
-        assert_eq!(saturated.duration_ms.sum_ms, u64::MAX);
+        assert_eq!(saturated.duration_ms.sum_ms, u64::MAX / 1_000);
         assert_eq!(saturated.duration_ms.overflow_count, 2);
         assert_eq!(saturated.duration_ms.sample_count(), 4);
+    }
+
+    #[test]
+    fn sub_millisecond_samples_preserve_microsecond_sum_and_full_duration_buckets() {
+        let telemetry = AppPerformanceTelemetry::default();
+        for _ in 0..1_000 {
+            telemetry.record(
+                AppPerformanceOperation::AppStart,
+                Duration::from_micros(500),
+                true,
+            );
+        }
+        for _ in 0..4 {
+            telemetry.record(
+                AppPerformanceOperation::AccountOpen,
+                Duration::from_micros(1_500),
+                true,
+            );
+        }
+
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.app_start.duration_ms.sample_count(), 1_000);
+        assert_eq!(snapshot.app_start.duration_ms.sum_ms, 500);
+        assert_eq!(snapshot.app_start.duration_ms.buckets[0].upper_bound_ms, 1);
+        assert_eq!(snapshot.app_start.duration_ms.buckets[0].count, 1_000);
+
+        assert_eq!(snapshot.account_open.duration_ms.sample_count(), 4);
+        assert_eq!(snapshot.account_open.duration_ms.sum_ms, 6);
+        assert_eq!(snapshot.account_open.duration_ms.buckets[0].count, 0);
+        assert_eq!(
+            snapshot.account_open.duration_ms.buckets[1].upper_bound_ms,
+            2
+        );
+        assert_eq!(snapshot.account_open.duration_ms.buckets[1].count, 4);
     }
 
     #[test]
