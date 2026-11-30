@@ -1166,6 +1166,9 @@ c_cmd! {
     /// `marmot_send_summary_free`.
     async fn marmot_delete_message(account_ref: str, group_id_hex: str, target_message_id: str) -> rec(MarmotSendSummary) = delete_message;
 
+    /// Clear this account's selection for an open poll. Free with `marmot_send_summary_free`.
+    async fn marmot_withdraw_poll_vote(account_ref: str, group_id_hex: str, poll_event_id: str) -> rec(MarmotSendSummary) = withdraw_poll_vote;
+
     /// Edit an own message's content. Returns
     /// `MARMOT_STATUS_INVALID_EDIT_TARGET` unless the target is an available
     /// chat message this account sent. Free with `marmot_send_summary_free`.

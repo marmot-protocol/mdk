@@ -1713,8 +1713,15 @@ groups, while unnamed two-member conversations are direct. Polls are neither ano
 
 The poll must already be a valid local timeline row in this group and remain open. Pass one option id for single choice
 or one through ten unique ids for multiple choice; use the ids from `TimelineMessageRecordFfi.poll`, not option labels.
-This is a replacement, not a delta or unvote. MDK revalidates the poll against the response event's actual timestamp at
-send time, and an accepted open poll remains votable after conversation reclassification. See [Polls](POLLS.md).
+To clear the last selection, use `withdraw_poll_vote`. MDK checks the deadline against the response event's timestamp
+at send time. See [Polls](POLLS.md).
+
+### `Marmot::withdraw_poll_vote`
+
+Clear this account's selection in an open single-choice or multiple-choice poll. Pass the poll event id from the same
+group's timeline. The call sends an encrypted response and rejects a closed poll. Once the withdrawal takes effect,
+the account is absent from `poll_votes` and can vote again while the poll remains open. See [Polls](POLLS.md) for
+mixed-version behavior.
 
 ### `Marmot::message_reactions`
 

@@ -3719,7 +3719,19 @@ impl MarmotAppRuntime {
         option_ids: Vec<String>,
     ) -> Result<SendSummary, AppError> {
         self.accounts
-            .cast_poll_vote(account_ref, group_id, poll_event_id, option_ids)
+            .send_poll_response(account_ref, group_id, poll_event_id, Some(option_ids))
+            .await
+    }
+
+    /// Clear this account's selection for an accepted open poll.
+    pub async fn withdraw_poll_vote(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        poll_event_id: String,
+    ) -> Result<SendSummary, AppError> {
+        self.accounts
+            .send_poll_response(account_ref, group_id, poll_event_id, None)
             .await
     }
 

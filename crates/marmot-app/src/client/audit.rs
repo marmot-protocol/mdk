@@ -190,6 +190,9 @@ impl AppClient {
             }
             AppMessageIntent::Custom { .. } => ("send_custom_event", None),
             AppMessageIntent::Poll { options, .. } => ("create_poll", Some(options.len() as u64)),
+            AppMessageIntent::PollResponse { option_ids, .. } if option_ids.is_empty() => {
+                ("withdraw_poll_vote", None)
+            }
             AppMessageIntent::PollResponse { option_ids, .. } => {
                 ("cast_poll_vote", Some(option_ids.len() as u64))
             }

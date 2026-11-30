@@ -2862,12 +2862,12 @@ impl AccountManager {
         .await
     }
 
-    pub(crate) async fn cast_poll_vote(
+    pub(crate) async fn send_poll_response(
         &self,
         account_ref: &str,
         group_id: &GroupId,
         poll_event_id: String,
-        option_ids: Vec<String>,
+        vote: Option<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
         let account = self.resolve(account_ref)?;
         let group_id_hex = hex::encode(group_id.as_slice());
@@ -2883,19 +2883,22 @@ impl AccountManager {
         if !poll.open {
             return Err(AppError::InvalidAppMessagePayload("poll is closed".into()));
         }
-        let option_ids_in_poll = poll
-            .options
-            .iter()
-            .map(|option| option.id.clone())
-            .collect::<Vec<_>>();
-        cgka_traits::validate_poll_selection(poll.poll_type, &option_ids_in_poll, &option_ids)
-            .map_err(|error| AppError::InvalidAppMessagePayload(error.to_string()))?;
+        if let Some(option_ids) = &vote {
+            let option_ids_in_poll = poll
+                .options
+                .into_iter()
+                .map(|option| option.id)
+                .collect::<Vec<_>>();
+            cgka_traits::validate_poll_selection(poll.poll_type, &option_ids_in_poll, option_ids)
+                .map_err(|error| AppError::InvalidAppMessagePayload(error.to_string()))?;
+        }
         self.send_app_event(
             &account.label,
             group_id,
             AppMessageIntent::PollResponse {
                 poll_event_id,
-                option_ids,
+                option_ids: vote.unwrap_or_default(),
+                revision: 0,
             },
         )
         .await

@@ -52,6 +52,7 @@ use cgka_traits::app_event::{
     MARMOT_APP_EVENT_KIND_GROUP_SYSTEM, MARMOT_APP_EVENT_KIND_REACTION, QUOTE_REF_TAG,
 };
 use cgka_traits::message::MessageState;
+use cgka_traits::polls::POLL_REVISION_TAG;
 use cgka_traits::storage::{StorageError, StorageResult};
 use cgka_traits::threads::{NIP22_COMMENT_KIND, is_nip22_comment};
 use cgka_traits::{
@@ -566,6 +567,7 @@ struct PollResponseCandidate {
     sender: String,
     tags: Vec<Vec<String>>,
     recorded_at: u64,
+    plaintext: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1877,6 +1879,38 @@ impl SqliteAppStorage {
             votes,
             has_more_after,
         })
+    }
+
+    /// Highest retained revision from this voter in the given second. Include
+    /// pending and invalidated sends so a retry cannot reuse an event id.
+    pub fn poll_response_revision_at(
+        &self,
+        group_id_hex: &str,
+        poll_event_id: &str,
+        voter: &str,
+        created_at: u64,
+    ) -> StorageResult<Option<i64>> {
+        let conn = self.lock()?;
+        conn.query_row_cached(
+            &format!(
+                "SELECT MAX({POLL_REVISION_SQL})
+                 FROM message_modifier_edges AS edges
+                 JOIN app_events ON app_events.group_id_hex = edges.group_id_hex
+                                AND app_events.message_id_hex = edges.modifier_message_id_hex
+                 WHERE edges.group_id_hex = ? AND edges.target_message_id_hex = ?
+                   AND edges.kind = {MARMOT_APP_EVENT_KIND_POLL_RESPONSE}
+                   AND app_events.sender = ? AND app_events.recorded_at = ?"
+            ),
+            params![
+                POLL_REVISION_TAG,
+                group_id_hex,
+                poll_event_id,
+                voter,
+                u64_to_i64(created_at)?
+            ],
+            |row| row.get(0),
+        )
+        .storage()
     }
 
     /// Resolve a single materialized-timeline row by `(group_id_hex,
@@ -5022,6 +5056,7 @@ fn poll_response_candidate_from_row(
         sender: row.get(2)?,
         tags: app_event_tags(row, 3)?,
         recorded_at: row.get::<_, i64>(4)?.try_into().unwrap_or_default(),
+        plaintext: row.get(5)?,
     })
 }
 
@@ -5162,8 +5197,17 @@ fn timeline_record_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<Timeline
 /// deterministic fallback through ordinary response deletion/retention.
 const MAX_POLL_RESPONSES_PER_AUTHOR: usize = 64;
 
+// Read the same second-tag revision as the wire parser. Bare responses and
+// damaged tags rank as revision zero; the full parser still decides validity.
+const POLL_REVISION_SQL: &str = "CASE WHEN json_valid(app_events.tags_json) THEN
+    CASE WHEN app_events.tags_json ->> '$[1][0]' = ?1
+          AND CAST(CAST(app_events.tags_json ->> '$[1][1]' AS INTEGER) AS TEXT)
+              = app_events.tags_json ->> '$[1][1]'
+    THEN MAX(0, CAST(app_events.tags_json ->> '$[1][1]' AS INTEGER)) ELSE 0 END
+    ELSE 0 END";
+
 /// Parse the visible polls in `messages` and resolve each voter's effective
-/// response: the latest valid one, ordered by `(recorded_at, message_id_hex)`.
+/// response in descending `(recorded_at, revision, message_id_hex)` order.
 /// Returns `(row index, definition, votes ordered by (voted_at, voter))`.
 fn effective_poll_votes(
     conn: &Connection,
@@ -5212,12 +5256,13 @@ fn effective_poll_votes(
                 .collect::<Vec<_>>()
                 .join(", ");
             let sql = format!(
-                "SELECT group_id_hex, message_id_hex, sender, tags_json, recorded_at
+                "SELECT group_id_hex, message_id_hex, sender, tags_json, recorded_at, plaintext
                  FROM (
                     SELECT app_events.*,
                            ROW_NUMBER() OVER (
                                PARTITION BY edges.target_message_id_hex, app_events.sender
-                               ORDER BY app_events.recorded_at DESC, app_events.message_id_hex DESC
+                               ORDER BY app_events.recorded_at DESC, {POLL_REVISION_SQL} DESC,
+                                        app_events.message_id_hex DESC
                            ) AS voter_rank
                     FROM message_modifier_edges AS edges
                     JOIN app_events
@@ -5243,9 +5288,11 @@ fn effective_poll_votes(
                       )
                       AND edges.target_message_id_hex IN ({placeholders})
                  )
-                 WHERE voter_rank <= ?"
+                 WHERE voter_rank <= ?
+                 ORDER BY voter_rank"
             );
-            let mut values = Vec::<rusqlite::types::Value>::with_capacity(chunk.len() + 2);
+            let mut values = Vec::<rusqlite::types::Value>::with_capacity(chunk.len() + 3);
+            values.push(rusqlite::types::Value::Text(POLL_REVISION_TAG.to_owned()));
             values.push(rusqlite::types::Value::Text(group.clone()));
             values.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
             values.push(rusqlite::types::Value::Integer(
@@ -5264,15 +5311,15 @@ fn effective_poll_votes(
         }
     }
 
-    let mut effective = HashMap::<(String, String, String), (u64, String, Vec<String>)>::new();
+    let mut effective = HashMap::new();
     for response in responses {
         let event = MarmotAppEvent {
-            id: response.message_id_hex.clone(),
-            pubkey: response.sender.clone(),
+            id: response.message_id_hex,
+            pubkey: response.sender,
             created_at: response.recorded_at,
             kind: MARMOT_APP_EVENT_KIND_POLL_RESPONSE,
-            tags: response.tags.clone(),
-            content: String::new(),
+            tags: response.tags,
+            content: response.plaintext,
         };
         let Ok((poll_id, selections)) = parse_poll_response(&event) else {
             continue;
@@ -5287,25 +5334,16 @@ fn effective_poll_votes(
         {
             continue;
         }
-        let key = (
-            response.group_id_hex.clone(),
-            poll_id,
-            response.sender.clone(),
-        );
-        let order = (response.recorded_at, response.message_id_hex.as_str());
-        let replace = effective
-            .get(&key)
-            .is_none_or(|current| order > (current.0, current.1.as_str()));
-        if replace {
-            effective.insert(
-                key,
-                (response.recorded_at, response.message_id_hex, selections),
-            );
-        }
+        effective
+            .entry((response.group_id_hex, poll_id, event.pubkey))
+            .or_insert((response.recorded_at, selections));
     }
 
     let mut effective_by_poll = HashMap::<(String, String), Vec<PollVote>>::new();
-    for ((group, poll_id, voter), (voted_at, _, option_ids)) in effective {
+    for ((group, poll_id, voter), (voted_at, option_ids)) in effective {
+        if option_ids.is_empty() {
+            continue;
+        }
         effective_by_poll
             .entry((group, poll_id))
             .or_default()

@@ -762,21 +762,36 @@ async fn cast_poll_vote_rejects_unknown_closed_and_invalid_selections_before_sen
         now.saturating_sub(1),
     );
     let error = runtime
-        .cast_poll_vote(&account.label, &group, closed_poll_id, vec!["0".into()])
+        .cast_poll_vote(
+            &account.label,
+            &group,
+            closed_poll_id.clone(),
+            vec!["0".into()],
+        )
         .await
         .unwrap_err();
     assert!(
         matches!(&error, AppError::InvalidAppMessagePayload(message) if message == "poll is closed"),
         "unexpected error: {error:?}"
     );
+    let error = runtime
+        .withdraw_poll_vote(&account.label, &group, closed_poll_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::InvalidAppMessagePayload(message) if message == "poll is closed")
+    );
 
     let open_poll_id = "44".repeat(32);
     record_poll(open_poll_id.clone(), now, now.saturating_add(60));
-    let error = runtime
-        .cast_poll_vote(&account.label, &group, open_poll_id, vec!["missing".into()])
-        .await
-        .unwrap_err();
-    assert!(matches!(error, AppError::InvalidAppMessagePayload(_)));
+    for options in [vec!["missing".into()], Vec::new()] {
+        let error = runtime
+            .cast_poll_vote(&account.label, &group, open_poll_id.clone(), options)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::InvalidAppMessagePayload(message)
+            if message == "poll response contains an invalid selection"));
+    }
 
     let sibling_poll_id = "66".repeat(32);
     record_poll(sibling_poll_id.clone(), now, now.saturating_add(60));
@@ -913,12 +928,29 @@ async fn polls_can_be_created_and_voted_in_direct_and_group_conversations() {
             .cast_poll_vote(
                 "alice",
                 &named_pair,
-                created_direct_poll_id,
+                created_direct_poll_id.clone(),
                 vec!["1".into()]
             )
             .await
             .is_err()
     );
+    runtime
+        .withdraw_poll_vote("alice", &direct, created_direct_poll_id.clone())
+        .await
+        .unwrap();
+    let cleared = runtime
+        .timeline_message(
+            "alice",
+            &hex::encode(direct.as_slice()),
+            &created_direct_poll_id,
+        )
+        .unwrap()
+        .unwrap()
+        .poll
+        .unwrap();
+    assert!(cleared.local_selection.is_empty());
+    assert_eq!(cleared.participants, 0);
+    assert_eq!(cleared.options[1].votes, 0);
     let named_pair_poll = runtime
         .create_poll(
             "alice",
