@@ -76,13 +76,6 @@ pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
 /// A relay cooldown that lasted longer than this makes a re-check of each of
 /// the relay's units due once the relay answers.
 pub(crate) const RUNNER_RECHECK_AFTER_COOLDOWN_SECS: u64 = 60 * 60;
-/// Maximum distinct relays a background runner serves concurrently. At most
-/// one quantum is ever in flight per relay URL, and actual relay I/O still
-/// shares the process-wide `RecoveryCreditPool`.
-pub(crate) const RUNNER_MAX_CONCURRENT_RELAY_LANES: usize = 3;
-/// Maximum quiet group routes combined into one multi-`#h` slice REQ on a
-/// relay. Well below strfry/wok `#h` tag filter caps (50 on live batches).
-pub(crate) const RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES: usize = 16;
 
 /// How much fetched history may wait in staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,10 +108,6 @@ pub(crate) struct RecoveryRunnerPolicy {
     /// joined group's history, the standing window) waits for an Advance
     /// process.
     pub(crate) fetches_unasked: bool,
-    /// Bounded distinct-relay concurrency in background mode (`>= 1`).
-    pub(crate) max_concurrent_relay_lanes: usize,
-    /// Maximum quiet group routes per multi-`#h` batched slice REQ (`>= 1`).
-    pub(crate) max_quiet_sweep_batch_routes: usize,
 }
 
 impl Default for RecoveryRunnerPolicy {
@@ -152,8 +141,6 @@ impl Default for RecoveryRunnerPolicy {
             sweep: SweepPolicy::default(),
             recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
             fetches_unasked: true,
-            max_concurrent_relay_lanes: RUNNER_MAX_CONCURRENT_RELAY_LANES,
-            max_quiet_sweep_batch_routes: RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES,
         }
     }
 }

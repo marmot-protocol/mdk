@@ -478,12 +478,11 @@ impl AppClient {
             fetches_unasked: self.app.cursor_persistence() == crate::CursorPersistence::Advance,
             ..RecoveryRunnerPolicy::default()
         };
-        let (runner, handle) = RecoveryRunner::waking_on_with_connectivity(
+        let (runner, handle) = RecoveryRunner::waking_on(
             Arc::new(host),
             policy,
             self.history_recovery.state.recovery_credits.clone(),
             self.routing.recovery_runner_wake(),
-            self.routing.recovery_runner_connectivity_restored(),
         );
         let refund = OpenAttemptRefund {
             open: runner.open_attempts(),

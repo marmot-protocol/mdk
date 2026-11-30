@@ -8917,11 +8917,6 @@ struct SharedAppRouting {
     /// recovery chokepoints. The account's recovery runner, if one runs,
     /// reads its debt again (mdk#2660 phase 4).
     recovery_runner_wake: tokio::sync::watch::Sender<u64>,
-    /// Incremented on a genuine `ConnectivityRestored` edge so the account's
-    /// recovery runner refreshes its per-spell reconnect-probe allowance
-    /// across relays without weakening flap resistance between unrelated
-    /// disconnects.
-    recovery_runner_connectivity_restored: Arc<std::sync::atomic::AtomicU64>,
     /// What replacements changed that the account's recovery runner has not
     /// settled yet. `None` until a runner tracks them, so nothing is kept
     /// while none runs.
@@ -9053,9 +9048,6 @@ impl AppTransportRouting {
                 state: RwLock::new(state),
                 version: std::sync::atomic::AtomicU64::new(next_routing_version()),
                 recovery_runner_wake: tokio::sync::watch::channel(0).0,
-                recovery_runner_connectivity_restored: Arc::new(std::sync::atomic::AtomicU64::new(
-                    0,
-                )),
                 route_changes: Mutex::default(),
                 recovery_runner_catching_up: tokio::sync::watch::channel(None).0,
             }),
@@ -9099,21 +9091,6 @@ impl AppTransportRouting {
     /// The sender a recovery runner wakes on.
     fn recovery_runner_wake(&self) -> tokio::sync::watch::Sender<u64> {
         self.inner.recovery_runner_wake.clone()
-    }
-
-    /// Generation counter incremented on `ConnectivityRestored` so the
-    /// recovery runner refreshes its per-spell reconnect-probe allowance.
-    fn recovery_runner_connectivity_restored(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        self.inner.recovery_runner_connectivity_restored.clone()
-    }
-
-    /// Signal a genuine `ConnectivityRestored` edge to the recovery runner and
-    /// wake it.
-    fn note_connectivity_restored(&self) {
-        self.inner
-            .recovery_runner_connectivity_restored
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.wake_recovery_runner();
     }
 
     /// Where a recovery runner leaves what its last survey found catching up.

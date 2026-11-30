@@ -499,12 +499,11 @@ impl AppClient {
     /// an immediate worker pass.
     pub(crate) fn note_connectivity_restored(&mut self) -> Result<usize, AppError> {
         let woken = self.wake_retained_sends(RetainedSendWake::All);
-        // Always wake the recovery runner on a connectivity-restored edge and
-        // refresh its per-spell reconnect-probe allowance so overdue probes,
-        // rechecks, or retries run promptly after mobile suspend/resume or an
-        // offline spell. When nothing is owed, the runner surveys once and
-        // returns to quiescence without network I/O.
-        self.routing.note_connectivity_restored();
+        // Always wake the recovery runner on a connectivity-restored edge so
+        // overdue probes, rechecks, or retries run promptly after mobile
+        // suspend/resume or an offline spell. When nothing is owed, the runner
+        // surveys once and returns to quiescence without network I/O.
+        self.wake_recovery_runner();
         let woken_targets = woken?;
         self.app.product_analytics.observe(
             crate::ProductFamily::Connectivity,

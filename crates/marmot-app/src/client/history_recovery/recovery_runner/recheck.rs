@@ -162,7 +162,6 @@ pub(super) fn survey(
             fetch_until: None,
             owed_seconds: to_check,
             position,
-            first_until: position,
             last_served_at: unit.and_then(|unit| unit.last_served_at_seconds),
             due_at: due,
             relay_unreachable_streak: health.unreachable_streak,
