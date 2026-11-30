@@ -10147,7 +10147,8 @@ fn start_daemon_on_relay(home: &std::path::Path, socket: &std::path::Path, relay
             relay_url,
         ]);
     if cfg!(feature = "test-policy-overrides") {
-        cmd.env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0");
+        cmd.env("WN_DEV_SETTLEMENT_QUIESCENCE_MS", "0")
+            .env("WN_DEV_DISCOVERY_INDEXERS", relay_url);
     }
     let start = cmd.output().expect("wn daemon start should run");
     assert!(
