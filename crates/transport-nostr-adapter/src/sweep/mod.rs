@@ -172,6 +172,34 @@ impl SliceQuery {
     }
 }
 
+/// One batched quiet-sweep REQ across multiple group routes (`#h: [h1, h2, ...]`)
+/// on the same relay for a shared `[since, until]` window, at most `limit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupBatchSliceQuery {
+    pub nostr_group_ids: Vec<[u8; 32]>,
+    pub since: u64,
+    pub until: u64,
+    pub limit: Option<u32>,
+}
+
+impl GroupBatchSliceQuery {
+    /// The single Nostr filter for this multi-`#h` kind-445 slice REQ.
+    pub fn filter(&self) -> Filter {
+        let filter = Filter::new()
+            .kind(Kind::from(GROUP_MESSAGE_KIND))
+            .custom_tags(
+                SingleLetterTag::from_char('h').expect("a valid single-letter tag"),
+                self.nostr_group_ids.iter().map(hex::encode),
+            )
+            .since(Timestamp::from_secs(self.since))
+            .until(Timestamp::from_secs(self.until));
+        match self.limit {
+            Some(limit) => filter.limit(limit as usize),
+            None => filter,
+        }
+    }
+}
+
 /// Why a relay could not be asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnreachableKind {
@@ -276,6 +304,19 @@ pub trait SweepRelay: Send + Sync {
 
     async fn fetch_slice(&self, query: SliceQuery) -> SliceReply;
 
+    /// Whether this relay supports multi-`#h` batched group slice queries
+    /// ([`Self::fetch_group_batch_slice`]). Single-route implementations
+    /// inherit `false` and fall back cleanly to per-route [`Self::fetch_slice`].
+    fn supports_group_batch_slice(&self) -> bool {
+        false
+    }
+
+    /// Fetch one shared `[since, until]` slice across multiple group routes
+    /// (`#h: [h1, h2, ...]`) in a single REQ. Returns `None` when unsupported.
+    async fn fetch_group_batch_slice(&self, _query: GroupBatchSliceQuery) -> Option<SliceReply> {
+        None
+    }
+
     /// Every event of `route` at `second`, for a second holding more events
     /// than one reply can.
     async fn fetch_second(&self, route: SweepRoute, second: u64, cap: Option<u32>) -> SecondReply;
@@ -312,6 +353,34 @@ pub enum SliceProof {
     BelowObserved { received: u32, observed: u32 },
     /// One second, through its NIP-77 id set.
     Negentropy,
+}
+
+/// Decide whether an answered slice reply of `received` raw EVENT frames
+/// proves completeness under `caps` and `observed_cap`.
+pub fn slice_count_proof(
+    caps: RelayCaps,
+    observed_cap: Option<u32>,
+    received: u32,
+    more: bool,
+) -> Option<SliceProof> {
+    if more {
+        return None;
+    }
+    if let Some(cap) = caps.max_limit {
+        return (received < cap).then_some(SliceProof::BelowCap { received, cap });
+    }
+    if received == 0 {
+        return Some(SliceProof::BelowObserved {
+            received,
+            observed: 0,
+        });
+    }
+    match observed_cap {
+        Some(observed) if received < observed => {
+            Some(SliceProof::BelowObserved { received, observed })
+        }
+        _ => None,
+    }
 }
 
 /// A slice this relay has proven complete for the sweep's route. With the
@@ -870,30 +939,20 @@ where
     }
 
     fn count_proof(&mut self, received: u32) -> Option<SliceProof> {
-        if let Some(cap) = self.caps.max_limit {
-            return (received < cap).then_some(SliceProof::BelowCap { received, cap });
+        if let Some(proof) = slice_count_proof(self.caps, self.cursor.observed_cap, received, false)
+        {
+            return Some(proof);
         }
-        if received == 0 {
-            return Some(SliceProof::BelowObserved {
-                received,
-                observed: 0,
-            });
+        // A relay with no published cap may have clamped this reply. It
+        // proves only that the cap is at least this large.
+        if self.caps.max_limit.is_none() {
+            self.cursor.observed_cap = Some(
+                self.cursor
+                    .observed_cap
+                    .map_or(received, |observed| observed.max(received)),
+            );
         }
-        match self.cursor.observed_cap {
-            Some(observed) if received < observed => {
-                Some(SliceProof::BelowObserved { received, observed })
-            }
-            // A relay with no published cap may have clamped this reply. It
-            // proves only that the cap is at least this large.
-            _ => {
-                self.cursor.observed_cap = Some(
-                    self.cursor
-                        .observed_cap
-                        .map_or(received, |observed| observed.max(received)),
-                );
-                None
-            }
-        }
+        None
     }
 
     fn grows(&self, received: u32) -> bool {

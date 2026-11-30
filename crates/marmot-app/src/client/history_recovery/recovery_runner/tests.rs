@@ -28,8 +28,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use transport_nostr_adapter::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
 use transport_nostr_adapter::sweep::{
-    ClosedReason, INTERRUPT_GRACE, RelayCaps, SecondReply, SliceQuery, SliceReply, SweepEnd,
-    SweepPolicy, SweepRange, SweepRelay, SweepRoute, UnreachableKind,
+    ClosedReason, GroupBatchSliceQuery, INTERRUPT_GRACE, RelayCaps, SecondReply, SliceQuery,
+    SliceReply, SweepEnd, SweepPolicy, SweepRange, SweepRelay, SweepRoute, UnreachableKind,
 };
 
 use super::admission::{Drained, LiveFence, Stalled, live_fences};
@@ -584,6 +584,14 @@ struct ModelRelay {
     refusing_inbox: bool,
     /// How many second fetches still find a listed id gone.
     withholding: AtomicUsize,
+    /// Opt-in multi-`#h` quiet-sweep batching support for batching tests.
+    group_batching: bool,
+    batch_queries: Mutex<Vec<GroupBatchSliceQuery>>,
+    /// Extra events (unrelated `#h`, tagless, etc.) appended to batched replies
+    /// before capping.
+    extra_batch_events: Mutex<Vec<Event>>,
+    /// Force `more: true` on the next batched reply.
+    force_batch_more: AtomicBool,
 }
 
 impl ModelRelay {
@@ -612,7 +620,21 @@ impl ModelRelay {
             fetched_ids: Mutex::new(Vec::new()),
             refusing_inbox: false,
             withholding: AtomicUsize::new(0),
+            group_batching: false,
+            batch_queries: Mutex::new(Vec::new()),
+            extra_batch_events: Mutex::new(Vec::new()),
+            force_batch_more: AtomicBool::new(false),
         }
+    }
+
+    fn with_group_batching(mut self) -> Self {
+        self.group_batching = true;
+        self
+    }
+
+    fn with_extra_batch_events(self, events: Vec<Event>) -> Self {
+        *self.extra_batch_events.lock().unwrap() = events;
+        self
     }
 
     /// Its next `fetches` second fetches each find an id it listed gone, as
@@ -686,6 +708,10 @@ impl ModelRelay {
 
     fn queries(&self) -> Vec<SliceQuery> {
         self.queries.lock().unwrap().clone()
+    }
+
+    fn batch_queries(&self) -> Vec<GroupBatchSliceQuery> {
+        self.batch_queries.lock().unwrap().clone()
     }
 
     fn seconds(&self) -> Vec<u64> {
@@ -782,6 +808,46 @@ impl ModelRelay {
             events: matching.into_iter().take(limit).collect(),
             received,
             more: false,
+        }
+    }
+
+    async fn fetch_group_batch_slice(
+        &self,
+        query: GroupBatchSliceQuery,
+        cut: &CancellationToken,
+    ) -> SliceReply {
+        let _flight = self.in_flight.enter();
+        self.batch_queries.lock().unwrap().push(query.clone());
+        match self.arrive(cut).await {
+            Some(ClosedOrUnreachable::Unreachable) => {
+                return SliceReply::Unreachable(UnreachableKind::TimedOut);
+            }
+            Some(ClosedOrUnreachable::RateLimited) => return SliceReply::Closed(rate_limited()),
+            None => {}
+        }
+        let mut matching = Vec::new();
+        for &group_id in &query.nostr_group_ids {
+            matching.extend(self.matching(
+                SweepRoute::Group {
+                    nostr_group_id: group_id,
+                },
+                query.since,
+                query.until,
+            ));
+        }
+        matching.extend(self.extra_batch_events.lock().unwrap().iter().cloned());
+        matching.sort_by_key(|event| (std::cmp::Reverse(event.created_at), event.id));
+        matching.dedup_by_key(|event| event.id);
+        let limit = query
+            .limit
+            .map_or(usize::MAX, |limit| limit as usize)
+            .min(self.cap);
+        let received = matching.len().min(limit);
+        let more = self.force_batch_more.swap(false, Ordering::SeqCst);
+        SliceReply::Answered {
+            events: matching.into_iter().take(limit).collect(),
+            received,
+            more,
         }
     }
 
@@ -913,6 +979,17 @@ impl SweepRelay for Swept {
         self.relay.fetch_slice(query, &self.cut).await
     }
 
+    fn supports_group_batch_slice(&self) -> bool {
+        self.relay.group_batching
+    }
+
+    async fn fetch_group_batch_slice(&self, query: GroupBatchSliceQuery) -> Option<SliceReply> {
+        if !self.relay.group_batching {
+            return None;
+        }
+        Some(self.relay.fetch_group_batch_slice(query, &self.cut).await)
+    }
+
     async fn fetch_second(&self, route: SweepRoute, second: u64, _cap: Option<u32>) -> SecondReply {
         self.relay.fetch_second(route, second, &self.cut).await
     }
@@ -1000,6 +1077,9 @@ struct TestHost {
     largest_admission_batch: AtomicUsize,
     /// How long a NIP-11 read takes.
     caps_latency: Mutex<Duration>,
+    /// Optional gate holding NIP-11 `relay_caps` reads deterministically.
+    caps_gate: Gate,
+    caps_calls: AtomicUsize,
     /// Every NIP-11 read is unknown, as a relay that serves no document.
     caps_unknown: AtomicBool,
     /// Worker turns still to fail, against `closed`.
@@ -1088,6 +1168,8 @@ impl TestHost {
             debt_turn_latency: Mutex::new(Duration::ZERO),
             largest_admission_batch: AtomicUsize::new(0),
             caps_latency: Mutex::new(Duration::ZERO),
+            caps_gate: Gate::new(),
+            caps_calls: AtomicUsize::new(0),
             caps_unknown: AtomicBool::new(false),
             failing_turns: AtomicUsize::new(0),
             failing_preparations: Mutex::default(),
@@ -1291,6 +1373,8 @@ impl RunnerHost for TestHost {
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
+        let index = self.caps_calls.fetch_add(1, Ordering::SeqCst);
+        self.caps_gate.pass(index).await;
         let latency = *self.caps_latency.lock().unwrap();
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
@@ -3131,6 +3215,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         fetch_until: None,
         owed_seconds,
         position: 0,
+        first_until: owed_seconds.saturating_sub(1),
         last_served_at: None,
         due_at: 0,
         relay_unreachable_streak: 0,
@@ -3175,12 +3260,21 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         window: BTreeSet::new(),
         catching_up: BTreeSet::new(),
         probe_due: None,
+        epoch_gap_groups: BTreeSet::new(),
     };
-    let select::Pick::Unit(first) =
-        select::pick(survey, &mut memory, &PriorityHints::default(), 0, true)
-    else {
+    let select::PickMany::Units(mut picked) = select::pick_many(
+        survey,
+        &mut memory,
+        &PriorityHints::default(),
+        0,
+        true,
+        &BTreeSet::new(),
+        1,
+        1,
+    ) else {
         panic!("a unit is due");
     };
+    let first = picked.pop().unwrap().primary;
     assert_eq!(first.key.route, busy);
 }
 
@@ -5726,4 +5820,776 @@ async fn recovery_runner_select_prefers_healthy_relays_over_degraded_relays() {
     let second = ran(runner.step().await);
     assert_eq!(second.key.relay, RELAY);
     assert_eq!(second.outcome, Outcome::Advanced);
+}
+
+/// A slow or stalled NIP-11 `relay_caps` HTTP fetch must not hold a scarce
+/// `RecoveryCreditPool` permit: while one account waits on `relay_caps`, all
+/// recovery credits remain available and another account completes its sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_nip11_caps_fetch_does_not_hold_recovery_credit() {
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let credits = recovery_credits::private_recovery_credit_pool_for_test();
+
+    let slow_account = account();
+    let slow_route = group(1);
+    slow_account.goal(&slow_route, t0 - HOUR);
+    let slow_relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    let slow_host = TestHost::new(
+        &slow_account,
+        &clock,
+        vec![required(&slow_route, &[RELAY])],
+        &[&slow_relay],
+    );
+    slow_host.tails.stand(&slow_route, RELAY, t0);
+    slow_host.caps_gate.hold_from(0);
+    let (mut slow_runner, _slow_handle) = runner_sharing(&slow_host, &credits);
+
+    let fast_account = account();
+    let fast_route = group(2);
+    fast_account.goal(&fast_route, t0 - HOUR);
+    let fast_relay = ModelRelay::new(OTHER_RELAY, caps(500, true)).build();
+    let fast_host = TestHost::new(
+        &fast_account,
+        &clock,
+        vec![required(&fast_route, &[OTHER_RELAY])],
+        &[&fast_relay],
+    );
+    fast_host.tails.stand(&fast_route, OTHER_RELAY, t0);
+    let (mut fast_runner, _fast_handle) = runner_sharing(&fast_host, &credits);
+
+    let slow_step = tokio::spawn(async move { ran(slow_runner.step().await).outcome });
+    wait_until("slow account stalled in NIP-11 relay_caps", WAIT, || {
+        slow_host.caps_gate.waiting() == 1
+    })
+    .await;
+
+    assert_eq!(
+        available_credits(&credits),
+        2,
+        "stalled NIP-11 fetch must consume zero RecoveryCreditPool permits"
+    );
+
+    // Hold one of the two credits externally so only one remains; the second
+    // account must acquire that single credit and finish while account 1 is
+    // still waiting in `relay_caps`.
+    let one_held = recovery_credits::acquire_recovery_credit(&credits).await;
+    assert_eq!(available_credits(&credits), 1);
+    assert_eq!(ran(fast_runner.step().await).outcome, Outcome::Advanced);
+    assert!(
+        fast_account
+            .debt(&fast_route, OTHER_RELAY, t0 - 1)
+            .is_empty()
+    );
+    assert_eq!(slow_host.caps_gate.waiting(), 1);
+    drop(one_held);
+
+    // Release NIP-11 fetch and confirm the first account finishes cleanly.
+    slow_host.caps_gate.open();
+    assert_eq!(slow_step.await.unwrap(), Outcome::Advanced);
+    assert!(slow_account.debt(&slow_route, RELAY, t0 - 1).is_empty());
+    assert_eq!(available_credits(&credits), 2);
+}
+
+/// Multiple quiet group routes on the same relay with overlapping owed windows
+/// certify together in ONE multi-`#h` REQ instead of N separate REQs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batches_quiet_group_routes_into_single_req() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let routes: Vec<Route> = (1..=5).map(group).collect();
+    let lone_event = event([2; 32], floor + 300);
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![lone_event.clone()])
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        routes.iter().map(|r| required(r, &[RELAY])).collect(),
+        &[&relay],
+    );
+    for route in &routes {
+        account.goal(route, floor);
+        host.tails.stand(route, RELAY, t0);
+    }
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let open = runner.open_attempts();
+    let summary = ran(runner.step().await);
+
+    assert_eq!(summary.outcome, Outcome::Advanced);
+    assert_eq!(summary.quanta, 5);
+    assert_eq!(summary.advanced, 5);
+    assert_eq!(
+        relay.requests(),
+        1,
+        "all 5 quiet group routes must certify in a single relay REQ"
+    );
+    assert!(relay.queries().is_empty(), "zero per-route REQs needed");
+    let batch_queries = relay.batch_queries();
+    assert_eq!(batch_queries.len(), 1);
+    assert_eq!(batch_queries[0].nostr_group_ids.len(), 5);
+    assert_eq!(batch_queries[0].since, floor);
+    assert_eq!(batch_queries[0].until, t0 - 1);
+    for route in &routes {
+        assert!(
+            account.debt(route, RELAY, t0 - 1).is_empty(),
+            "every batched route must be certified"
+        );
+    }
+    assert!(open.is_empty(), "all batched attempts settled cleanly");
+
+    // Next step admits the one staged event and reaches idle without extra REQs.
+    assert_eq!(idle(runner.step().await), None);
+    assert_eq!(relay.requests(), 1);
+    assert_eq!(account.admitted_events(), 1);
+}
+
+/// A saturated/capped (or `more`-hinted) batched reply NEVER falsely certifies
+/// coverage for any route in the batch and cleanly falls back to per-route
+/// sweeps, refunding un-settled peer attempts as `Unanswered`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_saturated_reply_never_certifies_and_falls_back_per_route() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let (g1, g2, g3, g4) = (group(1), group(2), group(3), group(4));
+    // Combined events across g1 (3) + g2 (3) + g3 (0) + g4 (0) = 6 >= cap(4),
+    // so the initial batch reply hits the cap and cannot prove completeness.
+    let mut events = vec![
+        event([1; 32], floor + 100),
+        event([1; 32], floor + 200),
+        event([1; 32], floor + 300),
+        event([2; 32], floor + 150),
+        event([2; 32], floor + 250),
+        event([2; 32], floor + 350),
+    ];
+    events.sort_by_key(|e| e.created_at);
+    let relay = ModelRelay::new(RELAY, caps(4, false))
+        .with_events(events)
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&g1, &[RELAY]),
+            required(&g2, &[RELAY]),
+            required(&g3, &[RELAY]),
+            required(&g4, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&g1, &g2, &g3, &g4] {
+        account.goal(route, floor);
+        host.tails.stand(route, RELAY, t0);
+    }
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let open = runner.open_attempts();
+
+    // Step 1: batch of [g1, g2, g3, g4] saturates at cap=4 -> certifies NOTHING
+    // from the batch, falls back to per-route sweep on g1 (3 < 4 -> proves g1),
+    // and refunds g2, g3, g4 as Unanswered without certifying them.
+    let step1 = ran(runner.step().await);
+    assert_eq!(step1.key.route, g1);
+    assert_eq!(step1.outcome, Outcome::Advanced);
+    assert_eq!(step1.quanta, 1);
+    assert_eq!(relay.batch_queries().len(), 1);
+    assert_eq!(
+        relay.queries().len(),
+        1,
+        "saturated batch must fall back to per-route fetch_slice for primary"
+    );
+    assert!(account.debt(&g1, RELAY, t0 - 1).is_empty());
+    for peer in [&g2, &g3, &g4] {
+        assert!(
+            !account.debt(peer, RELAY, t0 - 1).is_empty(),
+            "peer must NOT be falsely certified on a saturated batch reply"
+        );
+    }
+    assert!(open.is_empty(), "refunded peers leave zero open attempts");
+    // Refunded peers carry zero no-progress backoff.
+    for peer in [&g2, &g3, &g4] {
+        let unit = account.app.recovery_unit(peer, RELAY).unwrap().unwrap();
+        assert_eq!((unit.no_progress, unit.backoff_step), (0, 0));
+    }
+
+    // Step 2: saturation cooldown suppresses repeated doomed batch REQs on
+    // this relay, so g2 runs directly via a single per-route sweep without
+    // burning another batched REQ first.
+    let step2 = ran(runner.step().await);
+    assert_eq!(step2.key.route, g2);
+    assert_eq!(step2.outcome, Outcome::Advanced);
+    assert_eq!(
+        relay.batch_queries().len(),
+        1,
+        "saturation cooldown must suppress another doomed batched REQ"
+    );
+    assert_eq!(relay.queries().len(), 2);
+    assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
+
+    // Step 3: once the saturation cooldown expires on the same runner,
+    // batching resumes for [g3, g4] and NIP-67 `more: true` also refuses
+    // certification and falls back per-route to g3.
+    clock.advance(select::BATCH_SATURATION_COOLDOWN_SECS + 1);
+    relay.force_batch_more.store(true, Ordering::SeqCst);
+    let step3 = ran(runner.step().await);
+    assert_eq!(step3.key.route, g3);
+    assert_eq!(step3.outcome, Outcome::Advanced);
+    assert_eq!(relay.batch_queries().len(), 2);
+    assert_eq!(relay.queries().len(), 3);
+    assert!(account.debt(&g3, RELAY, t0 - 1).is_empty());
+    assert!(
+        !account.debt(&g4, RELAY, t0 - 1).is_empty(),
+        "`more: true` batch must NOT falsely certify g4"
+    );
+
+    // Step 4: g4 completes cleanly on its own.
+    let outcomes = run_until_idle(&mut runner, 5).await;
+    assert_eq!(outcomes, vec![Outcome::Advanced]);
+    assert!(account.debt(&g4, RELAY, t0 - 1).is_empty());
+    assert_eq!(account.admitted_events(), 6);
+    assert!(open.is_empty());
+}
+
+/// An uncover or released receipt arriving while a batched quiet-sweep REQ is
+/// in flight (past its pre-I/O `mark`) NEVER falsely certifies the uncovered
+/// seconds, while unaffected seconds/routes settle cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_mid_flight_uncover_and_released_receipt_never_falsely_certify() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let (g1, g2) = (group(1), group(2));
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_group_batching()
+        .build();
+    relay.gate.hold_from(0);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&g1, &[RELAY]), required(&g2, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&g1, floor);
+    account.goal(&g2, floor);
+    host.tails.stand(&g1, RELAY, t0);
+    host.tails.stand(&g2, RELAY, t0);
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let open = runner.open_attempts();
+    let stepping = tokio::spawn(async move {
+        let step = runner.step().await;
+        (runner, step)
+    });
+
+    wait_until("batched REQ in flight", WAIT, || relay.gate.waiting() == 1).await;
+    // While the batched REQ is in flight (after `begin_batch` captured `mark`):
+    // 1. Uncover g1's entire window.
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&g1),
+            floor,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    // 2. Record a released-receipt uncover on a single second of g2.
+    let receipt_second = floor + 600;
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&g2),
+            receipt_second,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+
+    relay.gate.open();
+    let (mut runner, step) = stepping.await.unwrap();
+    let summary = ran(step);
+    assert_eq!(relay.batch_queries().len(), 1);
+    assert_eq!(
+        summary.outcome,
+        Outcome::Unanswered,
+        "g1's taken-back proof must settle as Unanswered for immediate retry"
+    );
+    assert!(
+        !account.debt(&g1, RELAY, t0 - 1).is_empty(),
+        "g1 uncovered mid-batch must NOT be falsely certified"
+    );
+    let g2_debt = account.debt(&g2, RELAY, t0 - 1);
+    assert!(
+        !g2_debt.is_empty()
+            && g2_debt
+                .iter()
+                .any(|r| r.since_seconds <= receipt_second && receipt_second <= r.until_seconds),
+        "g2's mid-batch uncovered seconds must remain owed"
+    );
+    // g2's seconds strictly below `receipt_second` were genuinely proved.
+    assert!(
+        account.debt(&g2, RELAY, receipt_second - 1).is_empty(),
+        "g2's genuinely proved prefix below the mid-batch uncover may certify"
+    );
+    assert!(open.is_empty());
+
+    // Subsequent step(s) cleanly certify the remaining uncovered ranges.
+    let outcomes = run_until_idle(&mut runner, 5).await;
+    assert!(!outcomes.is_empty());
+    assert!(account.debt(&g1, RELAY, t0 - 1).is_empty());
+    assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
+}
+
+/// Mixed events in a batched reply are routed and staged strictly to their own
+/// matching `#h` group route; unrelated `#h` events and tagless events are
+/// safely ignored and never staged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_routes_mixed_events_strictly_by_h_tag() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let (g1, g2) = (group(1), group(2));
+
+    let e1a = event([1; 32], floor + 100);
+    let e1b = event([1; 32], floor + 200);
+    let e2a = event([2; 32], floor + 150);
+    let e2b = event([2; 32], floor + 250);
+    let unrelated = event([99; 32], floor + 175);
+    let tagless = Event::new(
+        EventId::from_byte_array([0xEE; 32]),
+        Keys::generate().public_key(),
+        Timestamp::from_secs(floor + 180),
+        Kind::from(GROUP_MESSAGE_KIND),
+        Vec::<Tag>::new(),
+        String::new(),
+        Signature::from_slice(&[0u8; 64]).unwrap(),
+    );
+
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![e1a.clone(), e1b.clone(), e2a.clone(), e2b.clone()])
+        .with_extra_batch_events(vec![unrelated.clone(), tagless.clone()])
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&g1, &[RELAY]), required(&g2, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&g1, floor);
+    account.goal(&g2, floor);
+    host.tails.stand(&g1, RELAY, t0);
+    host.tails.stand(&g2, RELAY, t0);
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let summary = ran(runner.step().await);
+    assert_eq!(summary.outcome, Outcome::Advanced);
+    assert_eq!(summary.quanta, 2);
+    assert_eq!(relay.batch_queries().len(), 1);
+    assert!(relay.queries().is_empty());
+
+    // Inspect staged rows BEFORE admission runs to prove strict per-#h routing.
+    let staged_g1 = account
+        .app
+        .staged_recovery_events(std::slice::from_ref(&g1), t0, 100)
+        .unwrap()
+        .events;
+    let staged_g2 = account
+        .app
+        .staged_recovery_events(std::slice::from_ref(&g2), t0, 100)
+        .unwrap()
+        .events;
+
+    let ids = |rows: &[storage_sqlite::StagedRecoveryEvent]| -> BTreeSet<[u8; 32]> {
+        rows.iter()
+            .map(|row| <[u8; 32]>::try_from(row.delivery.message.id.as_slice()).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        ids(&staged_g1),
+        BTreeSet::from([e1a.id.to_bytes(), e1b.id.to_bytes()]),
+        "g1 staging must contain strictly g1's events"
+    );
+    assert_eq!(
+        ids(&staged_g2),
+        BTreeSet::from([e2a.id.to_bytes(), e2b.id.to_bytes()]),
+        "g2 staging must contain strictly g2's events"
+    );
+    assert_eq!(
+        account.app.staged_recovery_total().unwrap().events,
+        4,
+        "unrelated and tagless events must be dropped and never staged"
+    );
+}
+
+/// Per-relay concurrency lanes in background mode isolate a stalled relay A so
+/// healthy relay B completes concurrently, while guaranteeing two units on the
+/// SAME relay A never execute concurrently and clean shutdown drains/refunds
+/// every open attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_per_relay_lanes_isolate_stalled_relay_and_serialize_same_relay() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let (a1, a2, b1) = (group(1), group(2), group(3));
+
+    let in_flight_a = Arc::new(InFlight::default());
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .sharing(&in_flight_a)
+        .interruptible(0)
+        .build();
+    relay_a.gate.hold_from(0);
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&a1, &[RELAY]),
+            required(&a2, &[RELAY]),
+            required(&b1, &[OTHER_RELAY]),
+        ],
+        &[&relay_a, &relay_b],
+    );
+    for (route, relay_url) in [(&a1, RELAY), (&a2, RELAY), (&b1, OTHER_RELAY)] {
+        account.goal(route, floor);
+        host.tails.stand(route, relay_url, t0);
+    }
+
+    let credits = recovery_credits::private_recovery_credit_pool_for_test();
+    let (runner, handle) = runner_sharing(&host, &credits);
+    let open = runner.open_attempts();
+    let task = runner.spawn();
+
+    // Relay A stalls on its first unit (`a1`), while healthy Relay B must
+    // complete `b1` concurrently without waiting on Relay A.
+    wait_until("relay A stalled on first unit", WAIT, || {
+        relay_a.gate.waiting() == 1
+    })
+    .await;
+    wait_until("healthy relay B finishes concurrently", WAIT, || {
+        account.debt(&b1, OTHER_RELAY, t0 - 1).is_empty()
+    })
+    .await;
+    assert_eq!(
+        relay_a.gate.waiting(),
+        1,
+        "relay A is still stalled while relay B finished"
+    );
+    assert_eq!(
+        in_flight_a.max(),
+        1,
+        "second unit a2 on relay A must NOT run concurrently with a1"
+    );
+
+    // Release Relay A: a1 finishes, then a2 runs sequentially (max concurrency
+    // on Relay A stays strictly 1).
+    relay_a.gate.open();
+    wait_until("both units on relay A finish", WAIT, || {
+        account.debt(&a1, RELAY, t0 - 1).is_empty() && account.debt(&a2, RELAY, t0 - 1).is_empty()
+    })
+    .await;
+    assert_eq!(
+        in_flight_a.max(),
+        1,
+        "two units on the same relay must never execute concurrently"
+    );
+
+    // Now stall Relay A again and verify clean shutdown cancels/drains the
+    // lane, settles/refunds its attempt, and releases all recovery credits.
+    let attempts_before = account
+        .app
+        .recovery_account_usage(clock.now())
+        .unwrap()
+        .attempts;
+    relay_a.gate.hold_from(relay_a.requests());
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&a1),
+            floor,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    handle.bump();
+    wait_until("relay A stalled again before shutdown", WAIT, || {
+        relay_a.gate.waiting() == 1
+    })
+    .await;
+
+    handle.shutdown();
+    task.await.unwrap();
+    assert!(
+        open.is_empty(),
+        "clean shutdown must settle/drain all in-flight lanes"
+    );
+    assert_eq!(
+        available_credits(&credits),
+        2,
+        "clean shutdown must release all recovery credits"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_account_usage(clock.now())
+            .unwrap()
+            .attempts,
+        attempts_before,
+        "cancelled in-flight lane must refund its preempted attempt"
+    );
+}
+
+/// `ConnectivityRestored` refreshes the one-probe-per-cooldown-spell allowance
+/// across relays, while duplicate reconnect flaps within the same outage spell
+/// without `ConnectivityRestored` remain strictly capped at 1 probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_connectivity_restored_refreshes_reconnect_probe_allowance() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, t0 - HOUR);
+    host.tails.stand(&route, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // Three unreachable attempts enter durable cooldown.
+    for attempt in 0..3 {
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+        if attempt < 2 {
+            clock.advance(5);
+            handle.relay_reconnected(RELAY);
+        }
+    }
+    let cooled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (spell_since, first_until) = cooled.cooldown.expect("third failure enters cooldown");
+    assert_eq!(idle(runner.step().await), Some(first_until));
+
+    // First reconnect during this spell spends the spell's 1-probe allowance.
+    clock.advance(5);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    let doubled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (same_since, doubled_until) = doubled.cooldown.expect("cooldown stays active");
+    assert_eq!(same_since, spell_since);
+
+    // Duplicate reconnects without `ConnectivityRestored` remain capped at 0 probes.
+    let requests_before_flaps = relay.requests();
+    for _ in 0..3 {
+        clock.advance(5);
+        handle.relay_reconnected(RELAY);
+        assert_eq!(idle(runner.step().await), Some(doubled_until));
+    }
+    assert_eq!(relay.requests(), requests_before_flaps);
+
+    // A genuine `ConnectivityRestored` refreshes the probe allowance so the
+    // next reconnect grants 1 fresh probe — and if it fails, further flaps
+    // without another `ConnectivityRestored` are again capped.
+    clock.advance(5);
+    handle.connectivity_restored();
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+    assert_eq!(relay.requests(), requests_before_flaps + 1);
+    let tripled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (_, tripled_until) = tripled.cooldown.expect("cooldown triples");
+
+    let requests_after_refresh_fail = relay.requests();
+    clock.advance(5);
+    handle.relay_reconnected(RELAY);
+    assert_eq!(idle(runner.step().await), Some(tripled_until));
+    assert_eq!(
+        relay.requests(),
+        requests_after_refresh_fail,
+        "flap after refreshed probe failed must stay capped until next ConnectivityRestored"
+    );
+
+    // Another `ConnectivityRestored` once the relay is reachable recovers
+    // immediately and clears the durable cooldown.
+    relay.set_reachable(true);
+    clock.advance(5);
+    handle.connectivity_restored();
+    handle.relay_reconnected(RELAY);
+    assert_eq!(ran(runner.step().await).outcome, Outcome::Advanced);
+    let recovered = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    assert_eq!(
+        (
+            recovered.unreachable_streak,
+            recovered.cooldown_step,
+            recovered.cooldown
+        ),
+        (0, 0, None)
+    );
+}
+
+/// A `rate-limited:` CLOSED on a batched REQ must settle `RateLimited`
+/// immediately without firing a second back-to-back per-route REQ, refunding
+/// every peer attempt as `Unanswered`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_rate_limited_closed_settles_without_immediate_fallback_req() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let (g1, g2, g3) = (group(1), group(2), group(3));
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .rate_limiting()
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&g1, &[RELAY]),
+            required(&g2, &[RELAY]),
+            required(&g3, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&g1, &g2, &g3] {
+        account.goal(route, floor);
+        host.tails.stand(route, RELAY, t0);
+    }
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let open = runner.open_attempts();
+    let summary = ran(runner.step().await);
+
+    assert_eq!(summary.outcome, Outcome::RateLimited);
+    assert_eq!(
+        relay.requests(),
+        1,
+        "rate-limited batched CLOSED must NOT fire a second immediate per-route REQ"
+    );
+    assert_eq!(relay.batch_queries().len(), 1);
+    assert!(relay.queries().is_empty());
+    assert!(open.is_empty());
+    for peer in [&g2, &g3] {
+        assert!(!account.debt(peer, RELAY, t0 - 1).is_empty());
+        let unit = account.app.recovery_unit(peer, RELAY).unwrap().unwrap();
+        assert_eq!((unit.no_progress, unit.backoff_step), (0, 0));
+    }
+}
+
+/// An unreachable batched REQ increments the relay's unreachable streak at most
+/// once per physical REQ and refunds every peer attempt as `Unanswered`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_peers() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let (g1, g2, g3) = (group(1), group(2), group(3));
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .unreachable()
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&g1, &[RELAY]),
+            required(&g2, &[RELAY]),
+            required(&g3, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&g1, &g2, &g3] {
+        account.goal(route, floor);
+        host.tails.stand(route, RELAY, t0);
+    }
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let open = runner.open_attempts();
+    let summary = ran(runner.step().await);
+
+    assert_eq!(summary.outcome, Outcome::Unreachable);
+    assert_eq!(relay.requests(), 1);
+    assert_eq!(relay.batch_queries().len(), 1);
+    assert!(relay.queries().is_empty());
+    assert!(open.is_empty());
+    assert_eq!(
+        account
+            .app
+            .recovery_relay_health(RELAY)
+            .unwrap()
+            .unwrap()
+            .unreachable_streak,
+        1,
+        "unreachable batched REQ must increment relay unreachable_streak only once"
+    );
+    for peer in [&g2, &g3] {
+        let unit = account.app.recovery_unit(peer, RELAY).unwrap().unwrap();
+        assert_eq!((unit.no_progress, unit.backoff_step), (0, 0));
+    }
+}
+
+/// If a relay reconnect already armed a cooldown probe before a subsequent
+/// `ConnectivityRestored` signal arrives, `ConnectivityRestored` must preserve
+/// that armed-but-unspent probe grant instead of clearing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_connectivity_restored_preserves_armed_reconnect_probe() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .unreachable()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, t0 - HOUR);
+    host.tails.stand(&route, RELAY, t0);
+    let (mut runner, handle) = runner(&host, test_policy());
+
+    // Enter durable cooldown.
+    for attempt in 0..3 {
+        assert_eq!(ran(runner.step().await).outcome, Outcome::Unreachable);
+        if attempt < 2 {
+            clock.advance(5);
+            handle.relay_reconnected(RELAY);
+        }
+    }
+    let cooled = account.app.recovery_relay_health(RELAY).unwrap().unwrap();
+    let (spell_since, _) = cooled.cooldown.expect("third failure enters cooldown");
+
+    // Reconnect records an armed probe (both storage's reconnect hook and
+    // runner memory, as happens when a reconnect is processed while lanes are
+    // occupied), then OS `ConnectivityRestored` fires before the probe runs.
+    clock.advance(5);
+    let _ = account
+        .app
+        .record_recovery_relay_reconnected(RELAY, &test_policy().unit, clock.now())
+        .unwrap();
+    runner
+        .memory
+        .relay_reconnected(RELAY, Some((spell_since, true)));
+    relay.set_reachable(true);
+    handle.connectivity_restored();
+
+    assert_eq!(
+        ran(runner.step().await).outcome,
+        Outcome::Advanced,
+        "ConnectivityRestored must preserve an already armed reconnect probe"
+    );
+    assert!(account.debt(&route, RELAY, t0 - 1).is_empty());
 }

@@ -49,6 +49,9 @@ pub(super) struct Candidate {
     pub(super) owed_seconds: u64,
     /// The first owed second: where this relay stands on its route.
     pub(super) position: u64,
+    /// The inclusive end of the first owed range, for quiet-sweep overlap
+    /// pre-filtering.
+    pub(super) first_until: u64,
     pub(super) last_served_at: Option<u64>,
     /// The earliest second the unit itself may run (its backoff or re-check
     /// schedule, separate from its relay's cooldown).
@@ -90,10 +93,22 @@ pub(super) struct Survey {
     /// unsuspended route requires falls due. Its unit is blocked until a debt
     /// turn arms it, so an idle runner wakes for it.
     pub(super) probe_due: Option<u64>,
+    /// Groups with an active unresolved epoch gap, excluded from multi-`#h`
+    /// quiet-sweep batching.
+    pub(super) epoch_gap_groups: BTreeSet<Vec<u8>>,
 }
 
-pub(super) enum Pick {
-    Unit(Candidate),
+/// One picked unit plus optional quiet-sweep batch peers on the same relay.
+#[derive(Clone)]
+pub(super) struct PickedWork {
+    pub(super) primary: Candidate,
+    /// Additional eligible group-route candidates on `primary.key.relay` with
+    /// overlapping owed windows, up to `max_quiet_sweep_batch_routes - 1`.
+    pub(super) batch_peers: Vec<Candidate>,
+}
+
+pub(super) enum PickMany {
+    Units(Vec<PickedWork>),
     Idle { next_due: Option<u64> },
 }
 
@@ -128,12 +143,46 @@ pub(super) struct Memory {
     /// 5-second reconnect flaps cannot re-arm a spent probe or reset
     /// exponential backoff before a recovery attempt actually answers.
     reconnect_probes: BTreeMap<String, (u64, bool)>,
+    /// Relays whose multi-`#h` quiet-sweep batch recently saturated or was
+    /// rejected, suppressing further batched REQs on that relay until the
+    /// cooldown expires so backlogged catch-up runs direct per-route sweeps.
+    batch_suppressed: BTreeMap<String, u64>,
 }
+
+/// Duration to suppress multi-`#h` batching on a relay after a batched REQ
+/// saturates or is rejected with a non-rate-limit `CLOSED`.
+pub(super) const BATCH_SATURATION_COOLDOWN_SECS: u64 = 10 * 60;
 
 impl Memory {
     pub(super) fn new_round(&mut self) {
         self.served.clear();
         self.rechecks_served.clear();
+    }
+
+    pub(super) fn mark_served(&mut self, key: UnitKey) {
+        self.served.insert(key);
+    }
+
+    /// Suppress multi-`#h` batching on `relay` until `until` after a batched
+    /// REQ saturated or was rejected.
+    pub(super) fn suppress_batch(&mut self, relay: &str, until: u64) {
+        let entry = self.batch_suppressed.entry(relay.to_owned()).or_insert(0);
+        *entry = (*entry).max(until);
+    }
+
+    /// Whether multi-`#h` batching is currently permitted on `relay`.
+    pub(super) fn batch_allowed(&self, relay: &str, now: u64) -> bool {
+        self.batch_suppressed
+            .get(relay)
+            .is_none_or(|&until| until <= now)
+    }
+
+    /// A genuine OS connectivity restoration refreshes spent per-spell
+    /// reconnect-probe allowances across relays while preserving any already
+    /// armed-but-unspent probe grants waiting behind occupied lanes.
+    pub(super) fn connectivity_restored(&mut self) {
+        self.reconnect_probes.retain(|_, (_, armed)| *armed);
+        self.batch_suppressed.clear();
     }
 
     /// An explicit repair re-armed every unit: what this runner holds back
@@ -145,12 +194,14 @@ impl Memory {
         self.uncomparable.clear();
         self.recheck_holds.clear_all();
         self.reconnect_probes.clear();
+        self.batch_suppressed.clear();
     }
 
     pub(super) fn relay_reconnected(&mut self, relay: &str, cooldown: Option<(u64, bool)>) {
         self.best_effort.retain(|key, _| key.relay != relay);
         self.uncomparable.remove(relay);
         self.recheck_holds.retain(|key| key.relay != relay);
+        self.batch_suppressed.remove(relay);
         match cooldown {
             // Active cooldown: arm at most one probe per continuous outage
             // spell (`spell_since`). A spell already armed or spent stays as is.
@@ -479,6 +530,7 @@ pub(super) fn survey(
             fetch_until,
             owed_seconds,
             position: first.since_seconds,
+            first_until: first.until_seconds,
             last_served_at: unit.as_ref().and_then(|unit| unit.last_served_at_seconds),
             due_at: retry_at,
             relay_unreachable_streak: health.unreachable_streak,
@@ -529,6 +581,7 @@ pub(super) fn survey(
             .collect(),
         catching_up,
         probe_due,
+        epoch_gap_groups: BTreeSet::new(),
     })
 }
 
@@ -553,26 +606,44 @@ fn class(candidate: &Candidate, hints: &PriorityHints) -> u8 {
     }
 }
 
-/// Pick the next unit from `survey`. `new_round` lets a class start a new
-/// round once each of its eligible units has been served; without it (an
-/// explicit pass) every eligible unit of every class is served once, and then
-/// the pick ends.
-pub(super) fn pick(
+fn is_epoch_gap(candidate: &Candidate, epoch_gap_groups: &BTreeSet<Vec<u8>>) -> bool {
+    candidate
+        .group_id
+        .as_ref()
+        .is_some_and(|group| epoch_gap_groups.contains(group))
+}
+
+/// Pick up to `max_lanes` units on distinct relays (excluding `excluded_relays`)
+/// from `survey`, attaching up to `max_batch_routes - 1` overlapping quiet
+/// group-route peers on each picked relay.
+///
+/// `new_round` lets a class start a new round once each of its eligible units
+/// has been served; without it (an explicit pass) every eligible unit of every
+/// class is served once, and then the pick ends. Re-checks run only when NO
+/// debt unit is eligible on any relay (including relays in `excluded_relays`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick_many(
     survey: Survey,
     memory: &mut Memory,
     hints: &PriorityHints,
     now: u64,
     new_round: bool,
-) -> Pick {
+    excluded_relays: &BTreeSet<String>,
+    max_lanes: usize,
+    max_batch_routes: usize,
+) -> PickMany {
     if let Some(until) = survey.paused_until {
-        return Pick::Idle {
+        return PickMany::Idle {
             next_due: Some(until),
         };
     }
+    let max_lanes = max_lanes.max(1);
+    let max_batch_routes = max_batch_routes.max(1);
     // A pending probe's unit is blocked until a debt turn arms it.
     let mut next_due = survey.probe_due;
-    let mut eligible = Vec::new();
+    let mut all_eligible = Vec::new();
     let rechecks = survey.rechecks;
+    let epoch_gap_groups = survey.epoch_gap_groups;
     for candidate in survey.candidates {
         let tried = candidate.best_effort
             && memory.best_effort.get(&candidate.key) == Some(&candidate.position);
@@ -588,77 +659,143 @@ pub(super) fn pick(
             next_due = Some(next_due.map_or(due, |next| next.min(due)));
             continue;
         }
-        eligible.push(candidate);
+        all_eligible.push(candidate);
     }
     if !new_round {
         // An explicit pass serves each unit once, whatever its class.
-        eligible.retain(|candidate| !memory.served.contains(&candidate.key));
+        all_eligible.retain(|candidate| !memory.served.contains(&candidate.key));
     }
-    if eligible.is_empty() {
-        return pick_recheck(rechecks, memory, now, new_round, next_due);
+    if all_eligible.is_empty() {
+        return pick_rechecks_many(
+            rechecks,
+            memory,
+            now,
+            new_round,
+            next_due,
+            excluded_relays,
+            max_lanes,
+        );
     }
-    if new_round {
-        // Rounds run within the first class that has an eligible unit: once
-        // each of its units has been served, the class starts a new round.
-        let first = eligible
-            .iter()
-            .map(|candidate| class(candidate, hints))
-            .min()
-            .expect("eligible is not empty");
-        eligible.retain(|candidate| class(candidate, hints) == first);
-        if eligible
-            .iter()
-            .all(|candidate| memory.served.contains(&candidate.key))
-        {
-            for candidate in &eligible {
-                memory.served.remove(&candidate.key);
-            }
-        }
-    }
-    let mut route_size: BTreeMap<&TransportReconciliationRoute, u64> = BTreeMap::new();
-    for candidate in eligible.iter().filter(|candidate| !candidate.best_effort) {
+
+    let mut route_size: BTreeMap<TransportReconciliationRoute, u64> = BTreeMap::new();
+    for candidate in all_eligible
+        .iter()
+        .filter(|candidate| !candidate.best_effort)
+    {
         let size = memory.size(candidate);
-        let entry = route_size.entry(&candidate.key.route).or_default();
+        let entry = route_size.entry(candidate.key.route.clone()).or_default();
         *entry = (*entry).max(size);
     }
-    let order = |candidate: &Candidate| {
-        (
-            class(candidate, hints),
-            memory.served.contains(&candidate.key),
-            candidate.relay_unreachable_streak > 0,
-            route_size
-                .get(&candidate.key.route)
-                .copied()
-                .unwrap_or_else(|| memory.size(candidate)),
-            candidate.position,
-            candidate.last_served_at,
-        )
-    };
-    let chosen = eligible
-        .iter()
-        .enumerate()
-        .min_by(|(_, left), (_, right)| {
-            order(left)
-                .cmp(&order(right))
-                .then_with(|| left.key.cmp(&right.key))
-        })
-        .map(|(index, _)| index)
-        .expect("eligible is not empty");
-    let chosen = eligible.swap_remove(chosen);
-    memory.served.insert(chosen.key.clone());
-    Pick::Unit(chosen)
+
+    let mut busy = excluded_relays.clone();
+    let mut picked = Vec::with_capacity(max_lanes);
+    while picked.len() < max_lanes {
+        let mut eligible: Vec<Candidate> = all_eligible
+            .iter()
+            .filter(|candidate| !busy.contains(&candidate.key.relay))
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            break;
+        }
+        if new_round {
+            // Rounds run within the first class that has an eligible unit: once
+            // each of its units has been served, the class starts a new round.
+            let first = eligible
+                .iter()
+                .map(|candidate| class(candidate, hints))
+                .min()
+                .expect("eligible is not empty");
+            eligible.retain(|candidate| class(candidate, hints) == first);
+            if eligible
+                .iter()
+                .all(|candidate| memory.served.contains(&candidate.key))
+            {
+                for candidate in &eligible {
+                    memory.served.remove(&candidate.key);
+                }
+            }
+        }
+        let order = |candidate: &Candidate| {
+            (
+                class(candidate, hints),
+                memory.served.contains(&candidate.key),
+                candidate.relay_unreachable_streak > 0,
+                route_size
+                    .get(&candidate.key.route)
+                    .copied()
+                    .unwrap_or_else(|| memory.size(candidate)),
+                candidate.position,
+                candidate.last_served_at,
+            )
+        };
+        let chosen = eligible
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| {
+                order(left)
+                    .cmp(&order(right))
+                    .then_with(|| left.key.cmp(&right.key))
+            })
+            .map(|(index, _)| index)
+            .expect("eligible is not empty");
+        let primary = eligible.swap_remove(chosen);
+        let primary_class = class(&primary, hints);
+        let mut batch_peers = Vec::new();
+        if max_batch_routes > 1
+            && !primary.best_effort
+            && matches!(primary.key.route, TransportReconciliationRoute::Group(_))
+            && !is_epoch_gap(&primary, &epoch_gap_groups)
+            && memory.batch_allowed(&primary.key.relay, now)
+        {
+            let mut peers: Vec<Candidate> = eligible
+                .into_iter()
+                .filter(|candidate| {
+                    candidate.key.relay == primary.key.relay
+                        && candidate.key.route != primary.key.route
+                        && !candidate.best_effort
+                        && matches!(candidate.key.route, TransportReconciliationRoute::Group(_))
+                        && class(candidate, hints) == primary_class
+                        && !is_epoch_gap(candidate, &epoch_gap_groups)
+                        && candidate.position <= primary.first_until
+                        && primary.position <= candidate.first_until
+                })
+                .collect();
+            peers.sort_by(|left, right| {
+                order(left)
+                    .cmp(&order(right))
+                    .then_with(|| left.key.cmp(&right.key))
+            });
+            peers.truncate(max_batch_routes - 1);
+            batch_peers = peers;
+        }
+        memory.served.insert(primary.key.clone());
+        busy.insert(primary.key.relay.clone());
+        picked.push(PickedWork {
+            primary,
+            batch_peers,
+        });
+    }
+    if picked.is_empty() {
+        PickMany::Idle { next_due }
+    } else {
+        PickMany::Units(picked)
+    }
 }
 
-/// Pick a due re-check, healthy relays first and least recently served first,
+/// Pick up to `max_lanes` due re-checks on distinct relays (excluding
+/// `excluded_relays`), healthy relays first and least recently served first,
 /// once no debt unit is eligible. `next_due` is the debt's; the re-checks' due
 /// times join it.
-fn pick_recheck(
+fn pick_rechecks_many(
     rechecks: Vec<Candidate>,
     memory: &mut Memory,
     now: u64,
     new_round: bool,
     mut next_due: Option<u64>,
-) -> Pick {
+    excluded_relays: &BTreeSet<String>,
+    max_lanes: usize,
+) -> PickMany {
     let mut eligible = Vec::new();
     for candidate in rechecks {
         if candidate.blocked
@@ -678,7 +815,7 @@ fn pick_recheck(
         }
         eligible.push(candidate);
     }
-    let Some(chosen) = eligible.into_iter().min_by(|left, right| {
+    eligible.sort_by(|left, right| {
         (
             left.relay_unreachable_streak > 0,
             left.last_served_at,
@@ -689,13 +826,29 @@ fn pick_recheck(
                 right.last_served_at,
                 &right.key,
             ))
-    }) else {
-        return Pick::Idle { next_due };
-    };
-    if !new_round {
-        memory.rechecks_served.insert(chosen.key.clone());
+    });
+    let mut busy = excluded_relays.clone();
+    let mut picked = Vec::with_capacity(max_lanes);
+    for chosen in eligible {
+        if picked.len() >= max_lanes {
+            break;
+        }
+        if !busy.insert(chosen.key.relay.clone()) {
+            continue;
+        }
+        if !new_round {
+            memory.rechecks_served.insert(chosen.key.clone());
+        }
+        picked.push(PickedWork {
+            primary: chosen,
+            batch_peers: Vec::new(),
+        });
     }
-    Pick::Unit(chosen)
+    if picked.is_empty() {
+        PickMany::Idle { next_due }
+    } else {
+        PickMany::Units(picked)
+    }
 }
 
 /// What one debt quantum will fetch, planned in the begin turn. Not `Debug`.
@@ -726,15 +879,25 @@ pub(super) struct SweepPlan {
     pub(super) prior: Option<RecoveryUnit>,
 }
 
-/// Plan the quantum on `key` and record the attempt, or `None` when it no
-/// longer owes anything or is no longer eligible. `caps` are the relay's
-/// NIP-11 caps as just read; known ones are recorded first, which re-arms
-/// the relay's units that were planned with other caps. An unknown read
-/// plans with the caps the relay last published, so a document that fails
-/// to load does not sweep a relay as if it had none. `compares` is
-/// whether the relay may compare a group's debt; the inbox's always compares.
+/// One route begun inside a quiet-sweep batch.
+pub(super) struct BegunBatchEntry {
+    pub(super) candidate: Candidate,
+    pub(super) plan: SweepPlan,
+}
+
+/// Result of beginning a debt quantum that may batch quiet group routes.
+pub(super) enum BegunBatch {
+    Single(Box<SweepPlan>),
+    Batch {
+        entries: Vec<BegunBatchEntry>,
+        query_since: u64,
+        query_until: u64,
+    },
+}
+
+/// Plan one unit without recording caps or charging an attempt yet.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn begin(
+fn plan_unit(
     turn: &DebtTurn<'_>,
     key: &UnitKey,
     best_effort: bool,
@@ -756,15 +919,6 @@ pub(super) fn begin(
     }) else {
         return Ok(None);
     };
-    if let Some(read) = caps {
-        let rearmed = app.record_recovery_relay_caps(&key.relay, Some(recovery_caps(read)), now)?;
-        super::audit::rearmed(
-            turn.audit,
-            RecoveryRunnerChange::CapsRearmed,
-            Some(&key.relay),
-            rearmed as u64,
-        );
-    }
     if app
         .recovery_account_paused_until(&policy.unit, now)?
         .is_some_and(|until| until > now)
@@ -839,10 +993,6 @@ pub(super) fn begin(
                 negentropy: caps.negentropy,
             }),
     };
-    if !best_effort {
-        let planned: Option<RecoveryRelayCaps> = caps.map(recovery_caps);
-        app.begin_recovery_unit_attempt(&key.route, &key.relay, planned, now)?;
-    }
     let observed_cap = unit
         .as_ref()
         .and_then(|unit| unit.observed_cap)
@@ -862,4 +1012,237 @@ pub(super) fn begin(
         compare,
         prior: unit,
     }))
+}
+
+/// Plan the quantum on `key` and record the attempt, or `None` when it no
+/// longer owes anything or is no longer eligible. `caps` are the relay's
+/// NIP-11 caps as just read; known ones are recorded first, which re-arms
+/// the relay's units that were planned with other caps. An unknown read
+/// plans with the caps the relay last published, so a document that fails
+/// to load does not sweep a relay as if it had none. `compares` is
+/// whether the relay may compare a group's debt; the inbox's always compares.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin(
+    turn: &DebtTurn<'_>,
+    key: &UnitKey,
+    best_effort: bool,
+    caps: Option<RelayCaps>,
+    compares: bool,
+    policy: &RecoveryRunnerPolicy,
+    fetch_until: Option<u64>,
+    relay_observed_cap: Option<u32>,
+    allow_cooldown_probe_since: Option<u64>,
+) -> StorageResult<Option<SweepPlan>> {
+    let app = turn.app;
+    let now = turn.now;
+    let has_route = turn.routes.iter().any(|route| {
+        route.route == key.route
+            && !suspended(route)
+            && route
+                .relays()
+                .any(|(relay, effort)| relay == key.relay && effort == best_effort)
+    });
+    if !has_route {
+        return Ok(None);
+    }
+    if let Some(read) = caps {
+        let rearmed = app.record_recovery_relay_caps(&key.relay, Some(recovery_caps(read)), now)?;
+        super::audit::rearmed(
+            turn.audit,
+            RecoveryRunnerChange::CapsRearmed,
+            Some(&key.relay),
+            rearmed as u64,
+        );
+    }
+    let Some(plan) = plan_unit(
+        turn,
+        key,
+        best_effort,
+        caps,
+        compares,
+        policy,
+        fetch_until,
+        relay_observed_cap,
+        allow_cooldown_probe_since,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !best_effort {
+        let planned: Option<RecoveryRelayCaps> = plan.caps.map(recovery_caps);
+        app.begin_recovery_unit_attempt(&key.route, &key.relay, planned, now)?;
+    }
+    Ok(Some(plan))
+}
+
+/// Atomically plan and begin `primary` plus any eligible overlapping quiet
+/// group-route `peers` on the same relay inside one SQLite transaction.
+///
+/// Peers that require NIP-77 comparison, no longer owe overlapping windows,
+/// are blocked/ineligible, or would exceed the remaining hourly attempt cap
+/// are skipped without charging attempts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn begin_batch(
+    turn: &DebtTurn<'_>,
+    primary: &Candidate,
+    peers: &[Candidate],
+    caps: Option<RelayCaps>,
+    compares: bool,
+    policy: &RecoveryRunnerPolicy,
+    allow_cooldown_probe_since: Option<u64>,
+) -> StorageResult<Option<BegunBatch>> {
+    let app = turn.app;
+    let now = turn.now;
+    let relay = primary.key.relay.as_str();
+    let (rearmed_caps, begun) = app.with_transaction(|| {
+        let has_primary_route = turn.routes.iter().any(|route| {
+            route.route == primary.key.route
+                && !suspended(route)
+                && route
+                    .relays()
+                    .any(|(r, effort)| r == relay && effort == primary.best_effort)
+        });
+        if !has_primary_route {
+            return Ok((None, None));
+        }
+        let rearmed = if let Some(read) = caps {
+            Some(app.record_recovery_relay_caps(relay, Some(recovery_caps(read)), now)?)
+        } else {
+            None
+        };
+        let Some(primary_plan) = plan_unit(
+            turn,
+            &primary.key,
+            primary.best_effort,
+            caps,
+            compares,
+            policy,
+            primary.fetch_until,
+            primary.relay_observed_cap,
+            allow_cooldown_probe_since,
+        )?
+        else {
+            return Ok((rearmed, None));
+        };
+        if primary_plan.best_effort
+            || primary_plan.compare.is_some()
+            || !matches!(primary_plan.route, SweepRoute::Group { .. })
+            || peers.is_empty()
+            || policy.max_quiet_sweep_batch_routes <= 1
+        {
+            if !primary_plan.best_effort {
+                let planned: Option<RecoveryRelayCaps> = primary_plan.caps.map(recovery_caps);
+                app.begin_recovery_unit_attempt(
+                    &primary_plan.key.route,
+                    &primary_plan.key.relay,
+                    planned,
+                    now,
+                )?;
+            }
+            return Ok((rearmed, Some(BegunBatch::Single(Box::new(primary_plan)))));
+        }
+
+        let usage = app.recovery_account_usage(now)?;
+        let extra_budget = policy
+            .unit
+            .max_attempts_per_hour
+            .saturating_sub(usage.attempts.saturating_add(1)) as usize;
+        let max_extra = extra_budget.min(policy.max_quiet_sweep_batch_routes.saturating_sub(1));
+
+        let first = primary_plan.ranges[0];
+        let mut q_since = first.since;
+        let mut q_delta = primary_plan.delta.max(1);
+        let mut max_since = first.since;
+        let mut max_first_until = first.until;
+        let mut q_until = max_first_until.min(q_since.saturating_add(q_delta - 1));
+
+        let mut entries = Vec::with_capacity(1 + peers.len().min(max_extra));
+        entries.push(BegunBatchEntry {
+            candidate: primary.clone(),
+            plan: primary_plan,
+        });
+
+        let mut seen_routes = BTreeSet::new();
+        seen_routes.insert(primary.key.route.clone());
+
+        for peer in peers {
+            if entries.len() > max_extra {
+                break;
+            }
+            if peer.best_effort
+                || peer.recheck
+                || peer.key.relay != relay
+                || !seen_routes.insert(peer.key.route.clone())
+            {
+                continue;
+            }
+            let Some(peer_plan) = plan_unit(
+                turn,
+                &peer.key,
+                false,
+                caps,
+                compares,
+                policy,
+                peer.fetch_until,
+                peer.relay_observed_cap,
+                allow_cooldown_probe_since,
+            )?
+            else {
+                continue;
+            };
+            // Skip any peer that wants NIP-77 comparison or is not a group route.
+            if peer_plan.compare.is_some() || !matches!(peer_plan.route, SweepRoute::Group { .. }) {
+                continue;
+            }
+            let peer_first = peer_plan.ranges[0];
+            let cand_since = q_since.min(peer_first.since);
+            let cand_delta = q_delta.min(peer_plan.delta.max(1));
+            let cand_max_since = max_since.max(peer_first.since);
+            let cand_max_until = max_first_until.max(peer_first.until);
+            let cand_until = cand_max_until.min(cand_since.saturating_add(cand_delta - 1));
+            // Every route in the batch must intersect the shared query window.
+            if cand_max_since > cand_until {
+                continue;
+            }
+            q_since = cand_since;
+            q_delta = cand_delta;
+            max_since = cand_max_since;
+            max_first_until = cand_max_until;
+            q_until = cand_until;
+            entries.push(BegunBatchEntry {
+                candidate: peer.clone(),
+                plan: peer_plan,
+            });
+        }
+
+        for entry in &entries {
+            let planned: Option<RecoveryRelayCaps> = entry.plan.caps.map(recovery_caps);
+            app.begin_recovery_unit_attempt(
+                &entry.plan.key.route,
+                &entry.plan.key.relay,
+                planned,
+                now,
+            )?;
+        }
+
+        let begun = if entries.len() == 1 {
+            BegunBatch::Single(Box::new(entries.pop().expect("single entry").plan))
+        } else {
+            BegunBatch::Batch {
+                entries,
+                query_since: q_since,
+                query_until: q_until,
+            }
+        };
+        Ok::<_, cgka_traits::storage::StorageError>((rearmed, Some(begun)))
+    })?;
+    if let Some(rearmed) = rearmed_caps {
+        super::audit::rearmed(
+            turn.audit,
+            RecoveryRunnerChange::CapsRearmed,
+            Some(relay),
+            rearmed as u64,
+        );
+    }
+    Ok(begun)
 }
