@@ -255,8 +255,11 @@ where
         }
         // The current publication's unacknowledged relays, at their backoff.
         if self.key_package_has_pending_fanout()? {
+            let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
             for target in &lifecycle.publication_targets {
-                if !current_endpoints.contains(&target.endpoint) {
+                if !current_endpoints.contains(&target.endpoint)
+                    || (replacement_due && super::is_stale_key_package_replay(target))
+                {
                     continue;
                 }
                 if target.state == TransportFanoutAttemptState::PolicyProhibited {

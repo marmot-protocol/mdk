@@ -2432,20 +2432,28 @@ where
         }
         let now = self.wall_clock.now();
         let current_endpoints = self.routing.key_package_endpoints();
-        // A withdrawn, superseded, or expired publication is replaced, not resent.
+        // Withdrawal, supersession, expiry and consumption all require replacement.
         Ok(self
             .session
             .key_package_lifecycle()?
             .is_some_and(|lifecycle| {
+                let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
                 !self.current_publication_superseded(&lifecycle)
                     && !lifecycle
                         .current_not_after
                         .is_some_and(|deadline| deadline <= now)
+                    && !lifecycle
+                        .last_consumed_key_package_ref
+                        .as_ref()
+                        .is_some_and(|consumed| {
+                            lifecycle.current_key_package_ref.as_ref() == Some(consumed)
+                        })
                     && lifecycle.generation_revision >= KEY_PACKAGE_GENERATION_REVISION
                     && lifecycle.authored_signed_event.is_some()
                     && lifecycle.publication_targets.iter().any(|target| {
                         current_endpoints.contains(&target.endpoint)
                             && target.state != TransportFanoutAttemptState::Accepted
+                            && !(replacement_due && is_stale_key_package_replay(target))
                     })
             }))
     }
@@ -2573,11 +2581,13 @@ where
                 reauthorize_fanout_target(target);
             }
         }
+        let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
         let endpoints = lifecycle
             .publication_targets
             .iter()
             .filter(|target| {
                 current_endpoints.contains(&target.endpoint)
+                    && !(replacement_due && is_stale_key_package_replay(target))
                     && key_package_target_retry_due(target, now)
             })
             .map(|target| target.endpoint.clone())
@@ -9422,16 +9432,24 @@ fn note_key_package_attempt(
             target.failure_code = None;
         } else {
             target.state = TransportFanoutAttemptState::AttemptedFailed;
-            target.failure_code = Some(
-                if failed.contains(&target.endpoint) {
-                    "transport_rejected"
-                } else {
-                    "publish_failed"
-                }
-                .into(),
-            );
+            // An empty read can still make a fresh package due for a relay
+            // that acknowledged the event before the failed replay.
+            if target.failure_code.as_deref() != Some(own_slot::STALE_KEY_PACKAGE_READBACK) {
+                target.failure_code = Some(
+                    if failed.contains(&target.endpoint) {
+                        "transport_rejected"
+                    } else {
+                        "publish_failed"
+                    }
+                    .into(),
+                );
+            }
         }
     }
+}
+
+fn is_stale_key_package_replay(target: &TransportFanoutTarget) -> bool {
+    target.failure_code.as_deref() == Some(own_slot::STALE_KEY_PACKAGE_READBACK)
 }
 
 fn key_package_target_retry_due(target: &TransportFanoutTarget, now: Timestamp) -> bool {

@@ -62,8 +62,10 @@
 //!   publishes a new KeyPackage there too, at most once a day and, with a
 //!   device group, only while its roster lists this device. Only a relay's
 //!   finished read shows it empty, even when no relay returned anything
-//!   else. An incomplete read still acts on what it found, and the check
-//!   runs again within the hour.
+//!   else. A finished read that finds the relay serving this device's
+//!   previous publication instead reopens fanout of the still-current
+//!   signed event to that relay. An incomplete read still acts on what it
+//!   found, and the check runs again within the hour.
 //! - **A KeyPackage this device did not make** (3.7b). Before it replaces a
 //!   foreign publication there, the device raises the compromise warning,
 //!   on this device only, for each valid current-profile KeyPackage of the
@@ -289,6 +291,7 @@ impl SignInNudges {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OwnKeyPackages {
     slot: Option<String>,
+    current: Option<(String, u64)>,
     events: BTreeSet<String>,
     targets: Vec<TransportEndpoint>,
     accepted: Vec<TransportEndpoint>,
@@ -506,6 +509,7 @@ impl AppClient {
             complete = read.complete,
             "checked the account's key packages for new sign-ins"
         );
+        let mut replaying = false;
         if let (Some(slot_hex), Some(own_read)) = (own.slot.as_deref(), read.own_slot.as_ref()) {
             let foreign = foreign_slot_publications(slot_hex, own_read, &own);
             if !foreign.is_empty() {
@@ -540,9 +544,29 @@ impl AppClient {
             }
         }
         report.refilling = self.refill_own_slot(&own, read.own_slot.as_ref(), roster.as_ref())?;
-        // A superseded or emptied slot makes the KeyPackage catch-up due
-        // without time passing (mdk#2923).
-        if report.foreign.replacing || report.refilling {
+        if !report.refilling
+            && let (Some(slot_hex), Some(own_read), Some((current_id, current_at))) = (
+                own.slot.as_deref(),
+                read.own_slot.as_ref(),
+                own.current.as_ref(),
+            )
+            && report.slots.get(slot_hex) == Some(&SlotOutcome::OwnSlot)
+            && self.listed_as_device(slot_hex, roster.as_ref())?
+        {
+            let stale = own_read
+                .current
+                .iter()
+                .filter(|publication| {
+                    own.events.contains(&publication.event_id)
+                        && (*current_at > publication.created_at
+                            || (*current_at == publication.created_at
+                                && current_id < &publication.event_id))
+                })
+                .flat_map(|publication| &publication.complete_endpoints);
+            let targets = matching_publication_targets(&own.accepted, stale);
+            replaying = self.runtime.replay_key_package_to_stale_relays(&targets)?;
+        }
+        if report.foreign.replacing || report.refilling || replaying {
             self.key_package_lifecycle_changed = true;
         }
         Ok(report)
@@ -565,7 +589,7 @@ impl AppClient {
         }
         Ok(self
             .runtime
-            .refill_emptied_slot(&emptied_targets(&own.targets, &own_read.empty))?)
+            .refill_emptied_slot(&matching_publication_targets(&own.targets, &own_read.empty))?)
     }
 
     /// Whether this device's device group lets it refill its slot: always
@@ -1081,6 +1105,10 @@ impl AppClient {
             // A Welcome join before this device's first publication records
             // its slot empty: there is no slot of its own to read yet.
             slot: Some(lifecycle.stable_slot_id).filter(|slot| !slot.is_empty()),
+            current: lifecycle
+                .authored_event_id
+                .zip(lifecycle.authored_event_created_at)
+                .map(|(id, created_at)| (hex::encode(id.as_slice()), created_at.0)),
             events,
             accepted: lifecycle
                 .publication_targets
@@ -1215,20 +1243,20 @@ fn key_packages_not_made_here(
         .collect()
 }
 
-/// Each of `targets`, the relays this device's current publication went to
-/// as its lifecycle names them, that the read found serving nothing in the
-/// slot (`empty`), however the read spelled it.
-fn emptied_targets(
+/// Match read endpoints to the relay spelling used in the lifecycle.
+fn matching_publication_targets<'a>(
     targets: &[TransportEndpoint],
-    empty: &[TransportEndpoint],
+    read_endpoints: impl IntoIterator<Item = &'a TransportEndpoint>,
 ) -> Vec<TransportEndpoint> {
-    let empty = empty
-        .iter()
+    let read_endpoints = read_endpoints
+        .into_iter()
         .map(|relay| transport_nostr::canonical_relay(relay.as_str()))
         .collect::<BTreeSet<_>>();
     targets
         .iter()
-        .filter(|target| empty.contains(&transport_nostr::canonical_relay(target.as_str())))
+        .filter(|target| {
+            read_endpoints.contains(&transport_nostr::canonical_relay(target.as_str()))
+        })
         .cloned()
         .collect()
 }
@@ -1569,7 +1597,7 @@ mod tests {
             endpoint("wss://kept.example"),
         ];
         assert_eq!(
-            emptied_targets(
+            matching_publication_targets(
                 &targets,
                 &[
                     endpoint("WSS://Relay.Example:443/"),
@@ -1578,7 +1606,7 @@ mod tests {
             ),
             [endpoint("wss://relay.example")]
         );
-        assert!(emptied_targets(&targets, &[]).is_empty());
+        assert!(matching_publication_targets(&targets, &[]).is_empty());
     }
 
     #[test]
