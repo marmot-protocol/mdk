@@ -4121,3 +4121,308 @@ async fn detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout(
         "terminally refused secondary target must not be retried"
     );
 }
+
+/// `RetryableUnavailable` targets back off exponentially (`5s -> 10s -> 20s ->
+/// ... -> 1h`) instead of spinning every 5 seconds forever, while a restored
+/// connectivity wake still schedules an immediate retry.
+#[tokio::test]
+async fn retryable_unavailable_backs_off_exponentially_to_one_hour() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("exponential unavailable backoff key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"exp-unavail-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "exp backoff".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let dead = TransportEndpoint("wss://dead-unavail.example".into());
+    let fast = TransportEndpoint("wss://fast-unavail.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![fast.clone(), dead.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    adapter.fail_endpoints_as(
+        vec![dead.clone()],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let mut now_secs = 200_000_u64;
+    let wall = Arc::new(TestWallClock::new(now_secs));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("backoff curve".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    // Attempts 1..=11: 5s, 10s, 20s, 40s, 80s, 160s, 320s, 640s, 1280s, 2560s, 3600s (1h cap).
+    let expected_delays_ms = [
+        5_000_u64,
+        10_000,
+        20_000,
+        40_000,
+        80_000,
+        160_000,
+        320_000,
+        640_000,
+        1_280_000,
+        2_560_000,
+        3_600_000,
+        3_600_000,
+    ];
+    for (step, &expected_ms) in expected_delays_ms.iter().enumerate() {
+        assert_eq!(
+            runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+            Some(expected_ms),
+            "attempt {} must back off for {} ms",
+            step + 1,
+            expected_ms
+        );
+        // Before the backoff elapses, resume must not send again.
+        let before = adapter.publishes().len();
+        wall.set(now_secs + expected_ms / 1_000 - 1);
+        runtime.resume_outbound_fanouts().await.unwrap();
+        assert_eq!(
+            adapter.publishes().len(),
+            before,
+            "attempt {} must not fire before {} ms",
+            step + 1,
+            expected_ms
+        );
+        // Once the backoff elapses, resume fires exactly one retry.
+        now_secs += expected_ms / 1_000;
+        wall.set(now_secs);
+        runtime.resume_outbound_fanouts().await.unwrap();
+        assert_eq!(
+            adapter.publishes().len(),
+            before + 1,
+            "attempt {} must fire at {} ms",
+            step + 1,
+            expected_ms
+        );
+    }
+
+    // Restored connectivity clears the stored attempt timestamp and wakes immediately.
+    let mut fanout = runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap()
+        .remove(0);
+    assert_eq!(fanout.wake_targets_for_restored_connectivity(), 1);
+    runtime.session().put_outbound_fanout(&fanout).unwrap();
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(0),
+        "connectivity restore must wake backed-off unavailable relay immediately"
+    );
+}
+
+/// Secondary catch-up relays on already-confirmed commits and already-accepted
+/// application messages expire after 24 hours so dead relays do not accumulate
+/// eternal fanout rows (preserving any explicit `CommitRefusal`). By contrast,
+/// an unconfirmed `Pending` commit (including `PossiblyExposed`) NEVER expires.
+#[tokio::test]
+async fn secondary_relays_expire_after_24h_on_confirmed_commit_and_accepted_app_message_while_pending_commit_never_expires()
+{
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("secondary ttl key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"sec-ttl-alice");
+    let sender = hex::encode(alice.self_id().as_slice());
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "secondary ttl".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let fast = TransportEndpoint("wss://ttl-fast.example".into());
+    let dead = TransportEndpoint("wss://ttl-dead.example".into());
+    let refused = TransportEndpoint("wss://ttl-refused.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![fast.clone(), dead.clone(), refused.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    adapter.fail_endpoints_as(
+        vec![dead.clone()],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    adapter.refuse_commits_as_too_large(vec![refused.clone()]);
+    let start_secs = 500_000_u64;
+    let wall = Arc::new(TestWallClock::new(start_secs));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing.clone(),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+
+    // Case A: Confirmed commit with 1 accepted, 1 dead (retryable), 1 refused (terminal).
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("confirmed with dead secondary".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    // Case B: Accepted application message with 1 accepted, 1 dead, 1 refused.
+    let app_effects = runtime
+        .send(SendIntent::AppMessage {
+            group_id: group.clone(),
+            payload: app_payload_for(&sender, b"app msg with dead secondary"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap();
+    runtime
+        .acknowledge_published_app_messages(&app_effects.published_app_messages)
+        .unwrap();
+    assert_eq!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Just before 24h: dead secondary is still reported as owed.
+    wall.set(start_secs + 24 * 60 * 60 - 60);
+    let (before_commits, _) = runtime.undelivered_commits_in(&group, None).unwrap();
+    assert_eq!(before_commits.len(), 1);
+    assert_eq!(before_commits[0].owed_endpoints, vec![dead.clone()]);
+    assert_eq!(before_commits[0].refused_endpoints.len(), 1);
+
+    // At 24h: undelivered_commits_in clears owed_endpoints (while keeping refusal),
+    // and resuming retires both the confirmed commit and accepted app message fanouts
+    // without another publish attempt to the dead relay.
+    wall.set(start_secs + 24 * 60 * 60);
+    let (at_ttl_commits, _) = runtime.undelivered_commits_in(&group, None).unwrap();
+    assert_eq!(at_ttl_commits.len(), 1);
+    assert!(
+        at_ttl_commits[0].owed_endpoints.is_empty(),
+        "expired secondary relay must stop being reported as owed at 24h"
+    );
+    assert_eq!(
+        at_ttl_commits[0].refused_endpoints.len(),
+        1,
+        "explicit CommitRefusal must remain until acknowledged"
+    );
+    let publishes_before = adapter.publishes().len();
+    let resumed = runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(
+        adapter.publishes().len(),
+        publishes_before,
+        "expired secondary targets must retire without sending again"
+    );
+    // Acknowledge the app message's final projection (as marmot-app does after
+    // every drain) so its settled fanout retires too.
+    runtime
+        .acknowledge_published_app_messages(&resumed.published_app_messages)
+        .unwrap();
+    assert!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .is_empty(),
+        "both confirmed commit and accepted app message fanouts must retire at 24h"
+    );
+    // Explicit refusal survived fanout retirement.
+    let (after_retire_commits, _) = runtime.undelivered_commits_in(&group, None).unwrap();
+    assert_eq!(after_retire_commits.len(), 1);
+    assert!(after_retire_commits[0].owed_endpoints.is_empty());
+    assert_eq!(after_retire_commits[0].refused_endpoints.len(), 1);
+
+    // Case C: Unconfirmed Pending commit with PossiblyExposed MUST NEVER expire,
+    // even past 24h and 72h.
+    runtime.acknowledge_commit_refusals(&group).unwrap();
+    adapter.refuse_commits_as_too_large(Vec::new());
+    adapter.fail_endpoints_as(
+        vec![fast.clone(), dead.clone(), refused.clone()],
+        TransportEndpointFailureKind::PossiblyExposed,
+    );
+    let pending_start = start_secs + 24 * 60 * 60 + 10;
+    wall.set(pending_start);
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("pending exposed commit".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    for jump_hours in [24_u64, 72] {
+        wall.set(pending_start + jump_hours * 60 * 60);
+        let before = adapter.publishes().len();
+        runtime.resume_outbound_fanouts().await.unwrap();
+        assert!(
+            adapter.publishes().len() > before,
+            "unconfirmed Pending commit must keep retrying at +{jump_hours}h"
+        );
+        let stored = runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(
+            matches!(stored[0].mls_state(), FanoutMlsState::Pending(_)),
+            "unconfirmed Pending commit must never be abandoned or retired at +{jump_hours}h"
+        );
+        assert!(
+            stored[0]
+                .target_statuses()
+                .iter()
+                .all(|status| *status != FanoutTargetStatus::Abandoned),
+            "no target on a Pending commit may ever be Abandoned"
+        );
+    }
+}

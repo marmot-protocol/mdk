@@ -1700,7 +1700,8 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
         .unwrap()
         .unwrap();
 
-    let teardown = runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::RelayPlane);
+    let workers =
+        runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::AccountWorkers);
     let before_attempts = relay.attempted_event_ids().len();
     let (entered, release) =
         relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
@@ -1716,10 +1717,16 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
     timeout(SETTLE, entered.notified())
         .await
         .expect("secondary relay publish reached the relay client");
-    // Give shutdown a turn to reach the relay-plane L3 gate.
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    // Wait deterministically for shutdown to enter `tokio::join!(accounts, relay_plane)`.
+    // While `workers` is stalled here, `relay_plane` is parked on the L3
+    // `welcome_waves_in_flight.ended_by(deadline)` gate; if the detached tail
+    // had not been counted, `relay_plane` would already have torn down and
+    // `teardown.wait_until_entered()` below would never fire.
+    timeout(SETTLE, workers.wait_until_entered())
+        .await
+        .expect("shutdown reaches the account-workers/relay-plane phase");
+    let teardown = runtime.stall_shutdown_for_test(crate::runtime::ShutdownTestPhase::RelayPlane);
+    workers.release();
     assert!(
         !teardown.was_entered(),
         "relay plane must stay up while the detached secondary fanout tail is in flight"
@@ -1743,4 +1750,66 @@ async fn a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail() {
         "both relays completed in one attempt each during graceful shutdown"
     );
     runtime.shutdown_and_close().await.unwrap();
+}
+
+/// End-to-end worker test: a maintenance retry of a stored Welcome fanout runs
+/// on a detached `WelcomeRuns` wave without blocking the account worker's
+/// command loop while the relay holds the retry publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maintenance_welcome_retry_runs_detached_without_blocking_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (alice, bob) = alice_and_bob(&dir).await;
+    let Alice { relay, runtime, .. } = alice;
+    relay.fail_publishes_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+    let group = runtime
+        .create_group(
+            "alice",
+            "maintenance detached welcome",
+            std::slice::from_ref(&bob.account_id_hex),
+            None,
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    timeout(SETTLE, drain(&runtime).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_of(&runtime, &group).await.len(), 1);
+
+    // Age the stored Welcome attempt past its backoff so maintenance retries it.
+    age_welcome_attempts(&dir);
+    relay.allow_all_publish_kinds();
+    let (held, release) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_NIP59_GIFT_WRAP);
+
+    // Maintenance must return promptly while the detached Welcome retry stays
+    // held on the relay.
+    timeout(SETTLE, runtime.run_due_maintenance("alice"))
+        .await
+        .expect("maintenance returns without waiting for the held Welcome retry")
+        .unwrap();
+    timeout(SETTLE, held.notified())
+        .await
+        .expect("detached maintenance Welcome retry reaches the relay");
+
+    // Another command on Alice's worker completes while the maintenance Welcome
+    // retry is still held on the relay.
+    timeout(
+        SETTLE,
+        runtime.create_group("alice", "unblocked while welcome retries", &[], None),
+    )
+    .await
+    .expect("worker commands stay responsive while maintenance Welcome retry runs detached")
+    .unwrap();
+
+    let drained = drain(&runtime).await;
+    release.notify_one();
+    timeout(SETTLE, drained).await.unwrap().unwrap();
+    assert!(
+        pending_of(&runtime, &group).await.is_empty(),
+        "detached maintenance Welcome retry settled bob's Welcome"
+    );
+    close(&runtime).await;
 }

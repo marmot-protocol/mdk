@@ -200,6 +200,34 @@ where
         context: Option<AuditEventContext>,
     ) -> AccountResult<()> {
         let prepared = self.prepare_welcome_publish(welcomes, group_id, context)?;
+        self.execute_prepared_welcome_publish(prepared, output)
+            .await
+    }
+
+    /// Like [`Self::publish_welcome_fanout`], for Welcomes spanning groups
+    /// (such as maintenance retries of stored Welcome fanouts): each Welcome
+    /// keeps its own group id on its wave metadata so a host can drop results
+    /// for a deleted group while the detached wave is in flight.
+    pub(super) async fn publish_welcome_fanout_with_groups(
+        &mut self,
+        welcomes: Vec<(Option<GroupId>, TransportMessage)>,
+        output: &mut AccountDeviceEffects,
+        context: Option<AuditEventContext>,
+    ) -> AccountResult<()> {
+        let (groups, welcomes): (Vec<_>, Vec<_>) = welcomes.into_iter().unzip();
+        let mut prepared = self.prepare_welcome_publish(welcomes, None, context)?;
+        for (metadata, group_id) in prepared.metadata.iter_mut().zip(groups) {
+            metadata.group_id = group_id;
+        }
+        self.execute_prepared_welcome_publish(prepared, output)
+            .await
+    }
+
+    async fn execute_prepared_welcome_publish(
+        &mut self,
+        prepared: PreparedWelcomePublish,
+        output: &mut AccountDeviceEffects,
+    ) -> AccountResult<()> {
         if !prepared.pending.is_empty()
             && let Some(adapter) = self.detached_welcome_adapter.clone()
         {
@@ -282,7 +310,7 @@ where
             let WelcomePublishMetadata {
                 recipient,
                 welcome_id,
-                group_id: _,
+                group_id: item_group_id,
                 mut effects,
             } = metadata;
             let completion = completion.expect("every Welcome publish completed");
@@ -321,7 +349,7 @@ where
                 effects.welcome_failures.push(self.welcome_delivery_failure(
                     welcome_id,
                     recipient,
-                    group_id.clone(),
+                    item_group_id.or_else(|| group_id.clone()),
                     &effects,
                     0,
                 ));
@@ -884,9 +912,10 @@ where
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
         self.read_welcome_store()?;
+        let prepared_before = self.prepared_welcome_tasks.len();
         self.drive_watched_welcomes(output).await?;
         // The owner starts detached waves only after maintenance returns.
-        if !self.prepared_welcome_tasks.is_empty() {
+        if self.prepared_welcome_tasks.len() > prepared_before {
             return Ok(());
         }
         if self.seal_owed_welcomes().await? {

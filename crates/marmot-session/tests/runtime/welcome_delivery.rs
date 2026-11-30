@@ -640,3 +640,180 @@ async fn a_pass_whose_bookkeeping_fails_records_the_relays_answers() {
     assert_eq!(finished["policy"], "unknown");
     assert_eq!(finished["retained_state"], "unknown");
 }
+
+/// An unmet Welcome keeps its `DurableTransportFanout` aligned to
+/// `deliver_until` instead of expiring after 24 hours, so `attempt_count` and
+/// hourly exponential backoff never reset daily. Legacy 24h-bounded rows are
+/// extended in place without resetting `attempt_count`. Once one inbox relay
+/// accepts and meets `required_acks`, `bounded_until` clamps to 24h so a dead
+/// secondary inbox relay stops retrying after 24h.
+#[tokio::test]
+async fn undelivered_welcome_keeps_attempt_count_and_hourly_backoff_past_24h() {
+    let dir = relaxed_storage_dir().unwrap();
+    let primary = TransportEndpoint("wss://carol-primary.example".into());
+    let secondary = TransportEndpoint("wss://carol-secondary.example".into());
+    let adapter = RecordingAdapter::default();
+    adapter.accept_only_endpoints(vec![TransportEndpoint("wss://group.example".into())]);
+    let (
+        OwedInviteWelcome {
+            mut runtime,
+            adapter,
+            wall,
+            welcome,
+            ..
+        },
+        _,
+    ) = invite_carol_through(dir.path(), adapter, vec![primary.clone(), secondary.clone()]).await;
+
+    let deliver_until = runtime
+        .session()
+        .sent_welcome_deliver_until(&welcome.id)
+        .unwrap()
+        .expect("invite Welcome carries a 7-day delivery deadline");
+    let fanout = runtime
+        .session()
+        .transport_fanout(&welcome.id)
+        .unwrap()
+        .expect("failed Welcome persisted its retry fanout");
+    assert_eq!(
+        fanout.bounded_until,
+        Some(deliver_until),
+        "unmet Welcome fanout stays alive through deliver_until"
+    );
+
+    // Drive enough failures to reach the 1h exponential backoff cap.
+    let mut now = 300_000_u64;
+    for _ in 0..8 {
+        now += 3_600;
+        wall.set(now);
+        runtime.run_due_maintenance().await.unwrap();
+    }
+    let before_24h = runtime
+        .session()
+        .transport_fanout(&welcome.id)
+        .unwrap()
+        .unwrap();
+    let attempts_before_24h = before_24h.targets[0].attempt_count;
+    assert!(attempts_before_24h >= 8);
+
+    // Simulate a legacy pre-consolidation row whose `bounded_until` was 24h.
+    let mut legacy = before_24h;
+    legacy.bounded_until = Some(Timestamp(300_000 + 24 * 60 * 60));
+    runtime.session().put_transport_fanout(&legacy).unwrap();
+
+    // Crossing 24h extends `bounded_until` to `deliver_until` without resetting
+    // `attempt_count` or dropping back to the initial 30s retry interval.
+    now = 300_000 + 24 * 60 * 60 + 3_600;
+    wall.set(now);
+    runtime.run_due_maintenance().await.unwrap();
+    let after_24h = runtime
+        .session()
+        .transport_fanout(&welcome.id)
+        .unwrap()
+        .expect("unmet Welcome fanout must survive past 24h");
+    assert_eq!(after_24h.bounded_until, Some(deliver_until));
+    assert_eq!(
+        after_24h.targets[0].attempt_count,
+        attempts_before_24h + 1,
+        "crossing 24h must preserve monotonic attempt_count"
+    );
+    // 30 minutes later is still inside the 1h cap (proving backoff did not reset).
+    let publishes_after_24h = welcome_publishes(&adapter).len();
+    wall.set(now + 1_800);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        welcome_publishes(&adapter).len(),
+        publishes_after_24h,
+        "backoff must stay at 1h past 24h instead of resetting to 30s"
+    );
+
+    // Now let `primary` accept while `secondary` stays dead: policy is met and
+    // `bounded_until` clamps to `now + 24h`.
+    adapter.accept_only_endpoints(vec![
+        TransportEndpoint("wss://group.example".into()),
+        primary.clone(),
+    ]);
+    let met_at = now + 3_600;
+    wall.set(met_at);
+    runtime.run_due_maintenance().await.unwrap();
+    assert!(
+        runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
+        "primary inbox acceptance settled the Welcome"
+    );
+    let clamped = runtime
+        .session()
+        .transport_fanout(&welcome.id)
+        .unwrap()
+        .expect("secondary catch-up record stays retained for 24h after policy met");
+    assert_eq!(
+        clamped.bounded_until,
+        Some(Timestamp(met_at + 24 * 60 * 60)),
+        "met Welcome clamps secondary catch-up retention to 24h"
+    );
+
+    // Once 24h elapses after meeting policy, maintenance drops the dead
+    // secondary catch-up record without another send.
+    let publishes_when_met = welcome_publishes(&adapter).len();
+    wall.set(met_at + 24 * 60 * 60);
+    runtime.run_due_maintenance().await.unwrap();
+    assert!(
+        runtime
+            .session()
+            .transport_fanout(&welcome.id)
+            .unwrap()
+            .is_none(),
+        "dead secondary inbox catch-up must retire after 24h"
+    );
+    assert_eq!(welcome_publishes(&adapter).len(), publishes_when_met);
+}
+
+/// With `set_detached_welcome_waves(true)`, maintenance retries of stored
+/// Welcome fanouts (`retry_confirmed_transport_fanouts`) prepare a detached
+/// wave instead of blocking maintenance on inline relay I/O, and finishing that
+/// wave settles the Welcome.
+#[tokio::test]
+async fn maintenance_welcome_retry_detaches_when_detached_welcome_waves_enabled() {
+    let dir = relaxed_storage_dir().unwrap();
+    let OwedInviteWelcome {
+        mut runtime,
+        adapter,
+        wall,
+        welcome,
+        ..
+    } = owed_invite_welcome(dir.path()).await;
+    assert_eq!(runtime.outstanding_welcome_deliveries().unwrap().len(), 1);
+
+    runtime.set_detached_welcome_waves(true);
+    adapter.accept_only_endpoints(vec![
+        TransportEndpoint("wss://group.example".into()),
+        TransportEndpoint("wss://carol-inbox.example".into()),
+    ]);
+    let publishes_before = welcome_publishes(&adapter).len();
+
+    wall.set(300_100);
+    runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        welcome_publishes(&adapter).len(),
+        publishes_before,
+        "maintenance must not run inline relay I/O when detached Welcome waves are enabled"
+    );
+    let tasks = runtime.take_prepared_welcome_tasks();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "maintenance must queue a detached Welcome wave for the due retry"
+    );
+    let task = tasks.into_iter().next().unwrap();
+    let completed = task.run().await;
+    runtime.finish_welcome_publish_task(completed).await.unwrap();
+
+    assert_eq!(welcome_publishes(&adapter).len(), publishes_before + 1);
+    assert!(
+        runtime.outstanding_welcome_deliveries().unwrap().is_empty(),
+        "finishing the detached maintenance Welcome wave settles the Welcome"
+    );
+    assert_eq!(
+        runtime.withdraw_welcome(&welcome.id).unwrap(),
+        WelcomeWithdrawal::AlreadyDelivered
+    );
+}

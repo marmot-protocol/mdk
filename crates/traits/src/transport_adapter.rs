@@ -920,6 +920,45 @@ impl OutboundFanout {
         Ok(abandoned)
     }
 
+    /// Expire secondary catch-up targets at `indices` once a confirmed commit
+    /// or already-accepted application message has outlived its bounded
+    /// secondary retention TTL.
+    ///
+    /// **Safety invariant:** Refuses without mutating any target if MLS is
+    /// still `Pending` (an unconfirmed commit must NEVER expire or abandon via
+    /// secondary TTL) or if quorum (`required_acks.max(1)`) has not been met.
+    /// Conservatively preserves exposure on any `Attempting` or exposed target.
+    pub fn abandon_secondary_targets(
+        &mut self,
+        indices: &[usize],
+    ) -> Result<usize, TransportAdapterError> {
+        if matches!(self.mls_state, FanoutMlsState::Pending(_))
+            || self.outcome().accepted_targets < self.request.required_acks.max(1)
+        {
+            return Err(TransportAdapterError::Other(
+                "only secondary targets on a quorum-met non-pending fanout can expire".into(),
+            ));
+        }
+        self.ensure_target_metadata_len();
+        for &index in indices {
+            let _ = self.target_status_mut(index)?;
+        }
+        let mut abandoned = 0;
+        for &index in indices {
+            let status = *self.target_status_mut(index)?;
+            if status.is_outstanding() {
+                self.held_attempts.end(index);
+                if status == FanoutTargetStatus::Attempting {
+                    self.target_possible_exposure[index] = true;
+                }
+                self.fold_stored_exposure(index);
+                self.target_statuses[index] = FanoutTargetStatus::Abandoned;
+                abandoned += 1;
+            }
+        }
+        Ok(abandoned)
+    }
+
     pub fn pending_post_confirmation_welcomes(&self) -> &[TransportMessage] {
         if self.post_confirmation_welcomes_pending {
             &self.post_confirmation_welcomes
@@ -1262,6 +1301,19 @@ impl OutboundFanout {
             && !self.possible_exposure()
     }
 
+    /// Whether storage admits expiring an outstanding secondary catch-up target
+    /// to `Abandoned`: only once quorum is already met and MLS is no longer
+    /// `Pending` (never on an unconfirmed commit).
+    fn secondary_abandonment_admitted(&self, previous: &Self, index: usize) -> bool {
+        previous
+            .target_status(index)
+            .is_some_and(FanoutTargetStatus::is_outstanding)
+            && !matches!(previous.mls_state, FanoutMlsState::Pending(_))
+            && !matches!(self.mls_state, FanoutMlsState::Pending(_))
+            && previous.outcome().accepted_targets >= previous.request.required_acks.max(1)
+            && self.outcome().accepted_targets >= self.request.required_acks.max(1)
+    }
+
     /// Each target that refused this confirmed commit for good (mdk#2333):
     /// `Failed` with a relay's final answer, or with MDK's size refusal. A
     /// target that failed the host-safety rule was never contacted and is not
@@ -1478,7 +1530,8 @@ impl OutboundFanout {
                             && self.size_refusal_ends_exposed_target(index))
                         || (*next == FanoutTargetStatus::Accepted && newly_acknowledged(index))
                         || (*next == FanoutTargetStatus::Abandoned
-                            && self.abandonment_admitted(previous, index))
+                            && (self.abandonment_admitted(previous, index)
+                                || self.secondary_abandonment_admitted(previous, index)))
                 });
         let exposure_advances = previous.target_possible_exposure.is_empty()
             || self
@@ -4158,14 +4211,31 @@ mod tests {
         assert!(!reloaded.possible_exposure());
         assert!(reloaded.outcome().fanout_complete);
 
-        // A stale token from attempt 1 must not attach after attempt 2 starts.
-        let mut stale_source: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
-        stale_source.mark_attempt_started_at(1, 1_500).unwrap();
-        let attempt2_token = stale_source.take_held_attempt(1).unwrap();
-        let mut still_attempt1: OutboundFanout = serde_json::from_slice(&bytes).unwrap();
+        // A stale token from attempt 1 must not attach after attempt 2 starts,
+        // and an attempt-2 token must not attach to an attempt-1 fanout.
+        let mut fresh_attempt1 =
+            OutboundFanout::stage(fanout_request(), None, None, 1_000).unwrap();
+        fresh_attempt1.mark_attempt_started_at(1, 1_000).unwrap();
+        let attempt1_token = fresh_attempt1
+            .take_held_attempt(1)
+            .expect("attempt 1 mints its ownership token");
+        let attempt1_bytes = serde_json::to_vec(&fresh_attempt1).unwrap();
+        let mut advanced_to_attempt2: OutboundFanout =
+            serde_json::from_slice(&attempt1_bytes).unwrap();
+        advanced_to_attempt2
+            .mark_attempt_started_at(1, 1_500)
+            .unwrap();
+        assert!(
+            !advanced_to_attempt2.reattach_held_attempt(attempt1_token),
+            "stale attempt-1 token must not attach after attempt 2 starts"
+        );
+        let attempt2_token = advanced_to_attempt2
+            .take_held_attempt(1)
+            .expect("attempt 2 mints its own ownership token");
+        let mut still_attempt1: OutboundFanout = serde_json::from_slice(&attempt1_bytes).unwrap();
         assert!(
             !still_attempt1.reattach_held_attempt(attempt2_token),
-            "mismatched attempt_count must not reattach"
+            "future attempt-2 token must not attach to attempt 1"
         );
 
         // Reattaching onto an already-exposed target must never clear exposure.
@@ -4194,5 +4264,85 @@ mod tests {
             Some(FanoutTargetStatus::PossiblyExposed)
         );
         assert!(reloaded2.possible_exposure());
+    }
+
+    #[test]
+    fn abandon_secondary_targets_only_permits_quorum_met_non_pending_fanouts() {
+        let mut request = fanout_request();
+        request.required_acks = 1;
+        let ep1 = request.target.endpoints()[1].clone();
+
+        // Pending commit (even with an accepted relay or exposure) must NEVER expire.
+        let pending = PendingStateRef::new(7);
+        let mut pending_commit =
+            OutboundFanout::stage(request.clone(), Some(pending), None, 1_000).unwrap();
+        pending_commit.mark_attempt_started_at(0, 1_000).unwrap();
+        pending_commit.mark_attempt_started_at(1, 1_000).unwrap();
+        pending_commit
+            .record_target_failure(
+                1,
+                TransportEndpointFailure {
+                    endpoint: ep1.clone(),
+                    reason: "timeout".into(),
+                    kind: TransportEndpointFailureKind::PossiblyExposed,
+                    rejection_category: None,
+                    pre_send: false,
+                    size_class: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            pending_commit.abandon_secondary_targets(&[0, 1]),
+            Err(TransportAdapterError::Other(msg)) if msg.contains("quorum-met non-pending")
+        ));
+        pending_commit.mark_target_accepted(0).unwrap();
+        assert!(matches!(
+            pending_commit.abandon_secondary_targets(&[1]),
+            Err(TransportAdapterError::Other(msg)) if msg.contains("quorum-met non-pending")
+        ));
+
+        // Once MLS confirms, an out-of-bounds index must leave every target unchanged.
+        let mut confirmed = pending_commit.clone();
+        confirmed.mark_mls_confirmed().unwrap();
+        let before_expire = confirmed.clone();
+        assert!(confirmed.abandon_secondary_targets(&[1, 99]).is_err());
+        assert_eq!(confirmed, before_expire);
+
+        // Once MLS confirms, secondary targets can expire while preserving exposure.
+        assert_eq!(confirmed.abandon_secondary_targets(&[1, 2]).unwrap(), 2);
+        assert_eq!(
+            confirmed.target_status(1),
+            Some(FanoutTargetStatus::Abandoned)
+        );
+        assert_eq!(
+            confirmed.target_status(2),
+            Some(FanoutTargetStatus::Abandoned)
+        );
+        assert!(
+            confirmed.target_may_hold_event(1),
+            "prior exposure on relay 1 must remain recorded after secondary expiry"
+        );
+        assert!(confirmed.outcome().fanout_complete);
+        assert!(confirmed.refused_targets().is_empty());
+        confirmed.validate_successor_of(&before_expire).unwrap();
+
+        // Unaccepted application message must NEVER expire secondary targets.
+        let mut app = OutboundFanout::stage(request, None, None, 1_000).unwrap();
+        app.mark_attempt_started_at(0, 1_000).unwrap();
+        assert!(matches!(
+            app.abandon_secondary_targets(&[0, 1, 2]),
+            Err(TransportAdapterError::Other(msg)) if msg.contains("quorum-met non-pending")
+        ));
+        // Accepted application message CAN expire remaining secondary targets.
+        app.mark_target_accepted(0).unwrap();
+        app.mark_attempt_started_at(1, 1_000).unwrap();
+        let before_app_expire = app.clone();
+        assert_eq!(app.abandon_secondary_targets(&[1, 2]).unwrap(), 2);
+        assert!(
+            app.target_may_hold_event(1),
+            "interrupted Attempting target retains conservative exposure on expiry"
+        );
+        assert!(app.outcome().fanout_complete);
+        app.validate_successor_of(&before_app_expire).unwrap();
     }
 }
