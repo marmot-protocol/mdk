@@ -518,6 +518,15 @@ where
                 target.failure_code = Some("transport_rejected".into());
             }
         }
+        let accepted_total = accepted_fanout_targets(&fanout);
+        if accepted_total >= fanout.required_acks.max(1) {
+            let secondary_until = Timestamp(now.0.saturating_add(TRANSPORT_FANOUT_RETENTION_SECS));
+            fanout.bounded_until = Some(
+                fanout
+                    .bounded_until
+                    .map_or(secondary_until, |existing| existing.min(secondary_until)),
+            );
+        }
         // The delivery counts are the whole attempt's. Its attempt is counted
         // already, unless the first pass's save, which counts it, failed. The
         // finished row covers only this pass's relays.
@@ -532,7 +541,6 @@ where
                 counts_attempt: first_pass_unsaved,
             },
         )?;
-        let accepted_total = accepted_fanout_targets(&fanout);
         self.settle_met_welcome(&fanout.exact_message, accepted_total, fanout.required_acks);
         self.record_v5_welcome_publish_finished(
             &pass.v5_welcome,

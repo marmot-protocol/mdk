@@ -50,20 +50,26 @@ safety_mutations = [
     ),
     (
         "concurrent-retry-while-detached",
-        "    /\\ ~tailOwned[r]\n    /\\ inFlight[r] = \"None\"",
-        "    /\\ inFlight[r] \\in {\"None\", \"Detached\"}",
+        "StartForegroundAttempt(r) ==\n    /\\ Live\n    /\\ ~tailOwned[r]\n    /\\ inFlight[r] = \"None\"",
+        "StartForegroundAttempt(r) ==\n    /\\ Live\n    /\\ inFlight[r] \\in {\"None\", \"Detached\"}",
         "NoConcurrentRetryWhileDetached",
     ),
     (
         "detach-before-quorum",
-        "    /\\ mls = \"Confirmed\"\n    /\\ \\E r \\in Relays : inFlight[r] = \"Foreground\"",
-        "    /\\ mls \\in {\"Pending\", \"Confirmed\"}\n    /\\ \\E r \\in Relays : inFlight[r] = \"Foreground\"",
+        "YieldConfirmedForegroundToDetached ==\n    /\\ Live\n    /\\ mls = \"Confirmed\"\n    /\\ \\E r \\in Relays : inFlight[r] = \"Foreground\"",
+        "YieldConfirmedForegroundToDetached ==\n    /\\ Live\n    /\\ mls \\in {\"Pending\", \"Confirmed\"}\n    /\\ \\E r \\in Relays : inFlight[r] = \"Foreground\"",
         "DetachedOnlyAfterQuorum",
     ),
     (
+        "expire-pending-commit",
+        "ExpireSecondaryTarget(r) ==\n    /\\ Live\n    /\\ mls = \"Confirmed\"",
+        "ExpireSecondaryTarget(r) ==\n    /\\ Live\n    /\\ mls \\in {\"Pending\", \"Confirmed\"}",
+        "AbandonedOnlyAfterQuorum",
+    ),
+    (
         "retire-while-tail-owned",
-        "        /\\ status[r] \\in {\"Accepted\", \"TerminalFailed\"}\n        /\\ ~tailOwned[r]\n        /\\ inFlight[r] = \"None\"",
-        "        /\\ status[r] \\in {\"Accepted\", \"TerminalFailed\", \"Attempting\"}",
+        "        /\\ status[r] \\in {\"Accepted\", \"TerminalFailed\", \"Abandoned\"}\n        /\\ ~tailOwned[r]\n        /\\ inFlight[r] = \"None\"",
+        "        /\\ status[r] \\in {\"Accepted\", \"TerminalFailed\", \"Abandoned\", \"Attempting\"}",
         "RetireOnlyWhenSettled",
     ),
 ]
@@ -110,6 +116,7 @@ stalled_tail_cfg = (
     "INVARIANT ConfirmRequiresQuorum\n"
     "INVARIANT NoConcurrentRetryWhileDetached\n"
     "INVARIANT DetachedOnlyAfterQuorum\n"
+    "INVARIANT AbandonedOnlyAfterQuorum\n"
     "INVARIANT RetireOnlyWhenSettled\n"
     "PROPERTY DetachedTailEventuallyReleases\n"
 )
@@ -124,10 +131,11 @@ cases.append(
 )
 
 # Liveness sensitivity mutant: refusing to retry durable `Attempting` targets
-# after abandonment/crash must violate SecondaryEventuallySettlesOrBounds
-# (exit 13, temporal property violation, while safety invariants still hold).
+# after abandonment/crash must violate SecondaryEventuallySettlesOrBounds and
+# ConfirmedFanoutEventuallyRetires (exit 13, temporal property violation, while
+# safety invariants still hold).
 recovery_old = '    /\\ status[r] \\in {"NotAttempted", "Attempting", "RetryableUnavailable", "PossiblyExposed"}'
-assert model.count(recovery_old) == 1
+assert model.count(recovery_old) == 2, model.count(recovery_old)
 no_recovery_model = model.replace(
     recovery_old,
     '    /\\ status[r] \\in {"NotAttempted", "RetryableUnavailable", "PossiblyExposed"}',
@@ -147,6 +155,7 @@ cases.append(
 for name, prop in [
     ("single-attempt-detached-completion", "NoSingleAttemptDetachedCompletion"),
     ("crash-during-detached-tail-recovery", "NoCrashDuringDetachedTailRecovery"),
+    ("secondary-ttl-expiry-retirement", "NoSecondaryTtlExpiryRetirement"),
 ]:
     cases.append(
         (

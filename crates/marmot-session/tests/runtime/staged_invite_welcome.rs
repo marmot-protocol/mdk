@@ -1161,9 +1161,10 @@ async fn no_lookup_is_taken_for_a_withdrawn_or_expired_welcome() {
     }
 }
 
-/// A Welcome stays watched while its stored fanout retries it, so if that
-/// fanout expires with the Welcome still owed, the next pass sends it again,
-/// as the startup pass would at the next open.
+/// A Welcome stays watched while its stored fanout retries it: an unmet
+/// Welcome keeps `bounded_until` aligned to `deliver_until` (not 24h), and if
+/// its stored fanout is missing while the Welcome is still owed, the next
+/// maintenance pass sends it again, as the startup pass would at the next open.
 #[tokio::test]
 async fn staged_invite_welcome_goes_out_again_after_its_fanout_expires() {
     let dir = relaxed_storage_dir().unwrap();
@@ -1181,6 +1182,17 @@ async fn staged_invite_welcome_goes_out_again_after_its_fanout_expires() {
         .transport_fanout(&welcome_id)
         .unwrap()
         .expect("the failed send stored its retry record");
+    let deliver_until = invite
+        .runtime
+        .session()
+        .sent_welcome_deliver_until(&welcome_id)
+        .unwrap()
+        .expect("an invite Welcome has a delivery deadline");
+    assert_eq!(
+        fanout.bounded_until,
+        Some(deliver_until),
+        "an unmet Welcome fanout stays bounded by deliver_until instead of expiring at 24h"
+    );
     invite.wall.set(300_200);
     invite.runtime.run_due_maintenance().await.unwrap();
     assert_eq!(
@@ -1189,8 +1201,15 @@ async fn staged_invite_welcome_goes_out_again_after_its_fanout_expires() {
         "the stored fanout retried it"
     );
 
+    // If the stored retry record disappears while the Welcome is still owed,
+    // the watcher still publishes it again.
+    invite
+        .runtime
+        .session()
+        .delete_transport_fanout(&welcome_id)
+        .unwrap();
     invite.adapter.error_for_endpoints(Vec::new());
-    invite.wall.set(fanout.bounded_until.unwrap().0);
+    invite.wall.set(300_000 + 24 * 60 * 60);
     invite.runtime.run_due_maintenance().await.unwrap();
     let sent = staged_welcome_publishes(&invite.adapter);
     assert_eq!(sent.len(), 3);

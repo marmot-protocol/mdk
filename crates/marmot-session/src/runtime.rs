@@ -143,12 +143,19 @@ const TRANSPORT_FANOUT_RETENTION_SECS: u64 = 24 * 60 * 60;
 const COMMIT_DELIVERY_SELF_UPDATE_HOLD_SECS: u64 = 60 * 60;
 const FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS: u64 = 30 * 1_000;
 const FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS: u64 = 60 * 60 * 1_000;
-/// A relay that proved it never accepted the event can be retried promptly:
-/// a connection never made, or a retryable answer (`rate-limited:`,
-/// `auth-required:`), even though the answer exposes the target (mdk#2332).
-/// Keep this aligned with the adapter's fixed reconnect interval so restoring
-/// connectivity does not leave a user send behind the ambiguity backoff.
-const FROZEN_FANOUT_UNAVAILABLE_RETRY_DELAY_MS: u64 = 5 * 1_000;
+/// A relay that proved it never accepted the event retries promptly on its
+/// first attempt (`5s`, aligned with the adapter's reconnect interval) and
+/// then backs off exponentially (`5s -> 10s -> 20s -> ... -> 1h`) so dead or
+/// retired relays cannot spin forever at 5-second intervals. Restored
+/// connectivity clears `target_last_attempt_at_ms` for an immediate wake.
+const FROZEN_FANOUT_UNAVAILABLE_RETRY_BASE_MS: u64 = 5 * 1_000;
+const FROZEN_FANOUT_UNAVAILABLE_RETRY_MAX_MS: u64 = 60 * 60 * 1_000;
+/// Maximum catch-up retention window for secondary relays on an
+/// already-confirmed commit or already-accepted application message, measured
+/// from first acceptance so commits that waited offline before confirming keep
+/// the full secondary catch-up window. Unconfirmed (`Pending`) commits NEVER
+/// expire under this TTL.
+const FROZEN_FANOUT_SECONDARY_RETENTION_MS: u64 = TRANSPORT_FANOUT_RETENTION_SECS * 1_000;
 /// How long after a pending commit's first send attempt it is only resent
 /// (mdk#2332). From then on, each retry of a relay that may hold it reads the
 /// commit back from that relay first; one that returns it acknowledges it. A
@@ -4855,12 +4862,26 @@ where
             // it, a refusal, without writing here (mdk#2333).
             fanout.end_size_refused_targets();
             let endpoints = fanout.request().target.endpoints();
-            let owed_endpoints = endpoints
-                .iter()
-                .zip(fanout.target_statuses())
-                .filter(|(_, status)| status.is_outstanding())
-                .map(|(endpoint, _)| endpoint.clone())
-                .collect::<Vec<_>>();
+            let now_ms = now.0.saturating_mul(1_000);
+            let secondary_deadline_ms = secondary_retention_deadline_ms(&fanout);
+            let secondary_expired =
+                secondary_deadline_ms.is_some_and(|deadline| now_ms >= deadline);
+            let owed_endpoints = if secondary_expired {
+                Vec::new()
+            } else {
+                endpoints
+                    .iter()
+                    .zip(fanout.target_statuses())
+                    .filter(|(_, status)| status.is_outstanding())
+                    .map(|(endpoint, _)| endpoint.clone())
+                    .collect::<Vec<_>>()
+            };
+            if !owed_endpoints.is_empty()
+                && let Some(deadline_ms) = secondary_deadline_ms
+            {
+                let expires_at = Timestamp(deadline_ms.div_ceil(1_000));
+                changes_at = Some(changes_at.map_or(expires_at, |prior| prior.min(expires_at)));
+            }
             // The stored record, and any refusal this fanout holds that a
             // pass has not merged yet.
             let refused_endpoints = match stored_refusals.remove(fanout.message_id()) {
@@ -5151,14 +5172,22 @@ where
 
                 continue;
             }
+            let mut has_unreserved_outstanding = false;
             for index in fanout.outstanding_target_indexes() {
                 if self.outbound_fanout_target_detached(fanout.message_id(), index) {
                     continue;
                 }
+                has_unreserved_outstanding = true;
                 if let Some(delay_ms) = frozen_fanout_target_retry_delay_ms(&fanout, index, now_ms)
                 {
                     earliest = Some(earliest.map_or(delay_ms, |prior: u64| prior.min(delay_ms)));
                 }
+            }
+            if has_unreserved_outstanding
+                && let Some(deadline_ms) = secondary_retention_deadline_ms(&fanout)
+            {
+                let ttl_delay = deadline_ms.saturating_sub(now_ms);
+                earliest = Some(earliest.map_or(ttl_delay, |prior: u64| prior.min(ttl_delay)));
             }
             // The first fanout still below its required acknowledgements, or
             // awaiting MLS confirmation, is the group-scoped ordering barrier,
@@ -6534,22 +6563,28 @@ where
     }
 
     async fn retry_confirmed_transport_fanouts(
-        &self,
+        &mut self,
         output: &mut AccountDeviceEffects,
     ) -> AccountResult<()> {
         let now = self.wall_clock.now();
+        let mut due_welcomes: Vec<(Option<GroupId>, TransportMessage)> = Vec::new();
         for fanout in self.session.transport_fanouts()? {
+            if self.session.detached_welcome_publishes.contains(&fanout.id) {
+                continue;
+            }
+            if matches!(
+                fanout.exact_message.envelope,
+                TransportEnvelope::Welcome { .. }
+            ) {
+                if let Some(due_welcome) = self.plan_maintenance_welcome_fanout(fanout, now)? {
+                    due_welcomes.push(due_welcome);
+                }
+                continue;
+            }
             if fanout
                 .bounded_until
                 .is_some_and(|bounded_until| bounded_until <= now)
             {
-                // A saved acceptance that meets a Welcome's policy is
-                // reconciled first; one that still cannot be keeps its record.
-                let accepted = accepted_fanout_targets(&fanout);
-                self.settle_met_welcome(&fanout.exact_message, accepted, fanout.required_acks);
-                if self.welcome_still_owes_met_policy(&fanout, accepted) {
-                    continue;
-                }
                 self.session.delete_transport_fanout(&fanout.id)?;
                 continue;
             }
@@ -6574,7 +6609,149 @@ where
             }
             self.finish_transport_fanout(&fanout.id, output).await?;
         }
+        if !due_welcomes.is_empty() {
+            self.publish_welcome_fanout_with_groups(due_welcomes, output, None)
+                .await?;
+        }
         Ok(())
+    }
+
+    /// Reconcile retention, live inbox routing, and due targets for one stored
+    /// Welcome `DurableTransportFanout` during maintenance. Returns
+    /// `Some((group_id, message))` when at least one target is due to retry
+    /// (routed through `publish_welcome_fanout_with_groups`).
+    fn plan_maintenance_welcome_fanout(
+        &self,
+        mut fanout: DurableTransportFanout,
+        now: Timestamp,
+    ) -> AccountResult<Option<(Option<GroupId>, TransportMessage)>> {
+        let accepted = accepted_fanout_targets(&fanout);
+        let met_policy = accepted >= fanout.required_acks.max(1);
+        match self.welcome_hold(&fanout.id, &fanout.exact_message.envelope)? {
+            Some(WelcomeHold::Withdrawn | WelcomeHold::Expired) => {
+                self.settle_met_welcome(&fanout.exact_message, accepted, fanout.required_acks);
+                if !self.welcome_still_owes_met_policy(&fanout, accepted) {
+                    self.session.delete_transport_fanout(&fanout.id)?;
+                }
+                return Ok(None);
+            }
+            Some(WelcomeHold::AwaitsCommit) => return Ok(None),
+            None => {}
+        }
+        if met_policy {
+            let secondary_expired = fanout.bounded_until.map_or_else(
+                || {
+                    now.0
+                        >= fanout
+                            .created_at
+                            .0
+                            .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS)
+                },
+                |bounded_until| bounded_until <= now,
+            );
+            if secondary_expired {
+                self.settle_met_welcome(&fanout.exact_message, accepted, fanout.required_acks);
+                if !self.welcome_still_owes_met_policy(&fanout, accepted) {
+                    self.session.delete_transport_fanout(&fanout.id)?;
+                }
+                return Ok(None);
+            }
+        } else {
+            if fanout
+                .bounded_until
+                .is_some_and(|bounded_until| bounded_until <= now)
+            {
+                // Legacy pre-consolidation Welcome fanout rows carried a 24h
+                // retention window even while the Welcome remained owed for up
+                // to 7 days, which reset `attempt_count` daily. Preserve
+                // attempt history by extending `bounded_until` to `deliver_until`.
+                if let Some(deliver_until) = self.session.sent_welcome_deliver_until(&fanout.id)?
+                    && deliver_until > now
+                {
+                    fanout.bounded_until = Some(deliver_until);
+                    self.session.put_transport_fanout(&fanout)?;
+                } else {
+                    self.session.delete_transport_fanout(&fanout.id)?;
+                    return Ok(None);
+                }
+            }
+            match self.routing.publish_target(&fanout.exact_message) {
+                Ok(current_target) => {
+                    let mut existing_by_endpoint = fanout
+                        .targets
+                        .iter()
+                        .cloned()
+                        .map(|target| (target.endpoint.clone(), target))
+                        .collect::<HashMap<_, _>>();
+                    let mut refreshed = Vec::with_capacity(current_target.endpoints().len());
+                    for endpoint in current_target.endpoints() {
+                        refreshed.push(existing_by_endpoint.remove(endpoint).unwrap_or_else(
+                            || TransportFanoutTarget {
+                                endpoint: endpoint.clone(),
+                                state: TransportFanoutAttemptState::Unattempted,
+                                attempt_count: 0,
+                                last_attempt_at: None,
+                                failure_code: None,
+                            },
+                        ));
+                    }
+                    for (_, target) in existing_by_endpoint {
+                        if target.state == TransportFanoutAttemptState::Accepted {
+                            refreshed.push(target);
+                        }
+                    }
+                    let new_required_acks = self.routing.required_acks(&current_target);
+                    if refreshed != fanout.targets
+                        || new_required_acks != fanout.required_acks
+                        || current_target != fanout.target
+                    {
+                        fanout.targets = refreshed;
+                        fanout.required_acks = new_required_acks;
+                        fanout.target = current_target;
+                        self.session.put_transport_fanout(&fanout)?;
+                    }
+                }
+                Err(crate::routing::TransportRoutingError::MissingInboxRoute(
+                    crate::routing::MissingInboxRouteCause::EmptyList
+                    | crate::routing::MissingInboxRouteCause::NoneUsable,
+                )) if accepted == 0 => {
+                    // Recipient explicitly has no usable inbox relays (e.g.
+                    // kind-10050 updated to empty). Drop the stale cached
+                    // fanout so `deliver_watched_welcomes` records
+                    // `no_eligible_route` and paces directory lookup.
+                    self.session.delete_transport_fanout(&fanout.id)?;
+                    return Ok(None);
+                }
+                Err(_) => {}
+            }
+        }
+        let has_due_target = fanout
+            .targets
+            .iter()
+            .any(|target| transport_fanout_target_retry_due(target, now));
+        if has_due_target {
+            let group_id = match fanout.group_id {
+                Some(group_id) => Some(group_id),
+                None => match self.session.stored_sent_welcome(&fanout.id) {
+                    Ok((group_id, _)) => Some(group_id),
+                    Err(crate::SessionError::Engine(cgka_traits::error::EngineError::Storage(
+                        error,
+                    ))) if !matches!(error, cgka_traits::StorageError::NotFound) => {
+                        return Err(crate::SessionError::Engine(
+                            cgka_traits::error::EngineError::Storage(error),
+                        )
+                        .into());
+                    }
+                    // Already-settled (`Processed` / `Failed`) or absent
+                    // Welcomes legitimately have no outbound `Sent` record.
+                    Err(_) => None,
+                },
+            };
+            Ok(Some((group_id, fanout.exact_message)))
+        } else {
+            self.settle_met_welcome(&fanout.exact_message, accepted, fanout.required_acks);
+            Ok(None)
+        }
     }
 
     /// Complete the endpoint snapshot for an already-persisted exact event.
@@ -7178,6 +7355,20 @@ where
         {
             self.resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
                 .await?;
+        }
+        // Bounded retention TTL for secondary catch-up relays on already-confirmed
+        // commits and already-accepted application messages. NEVER runs for
+        // unconfirmed (`Pending`) commits or targets owned by an in-flight
+        // detached tail.
+        if is_secondary_retention_expired(&fanout, now_ms) {
+            let expirable = fanout
+                .outstanding_target_indexes()
+                .into_iter()
+                .filter(|&index| !self.outbound_fanout_target_detached(fanout.message_id(), index))
+                .collect::<Vec<_>>();
+            if !expirable.is_empty() && fanout.abandon_secondary_targets(&expirable)? > 0 {
+                self.session.put_outbound_fanout(&fanout)?;
+            }
         }
         let endpoints = fanout.request().target.endpoints().to_vec();
         let secondary_retry_yield = (fanout.outcome().accepted_targets
@@ -8082,12 +8273,23 @@ where
                 evolution_confirmed: false,
                 possible_exposure: false,
                 created_at: self.wall_clock.now(),
-                bounded_until: Some(Timestamp(
-                    self.wall_clock
-                        .now()
-                        .0
-                        .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
-                )),
+                bounded_until: if matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
+                    deliver_until.or_else(|| {
+                        Some(Timestamp(
+                            self.wall_clock
+                                .now()
+                                .0
+                                .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
+                        ))
+                    })
+                } else {
+                    Some(Timestamp(
+                        self.wall_clock
+                            .now()
+                            .0
+                            .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
+                    ))
+                },
             }
         };
         // Exact signed bytes and the endpoint snapshot are durable before the
@@ -8453,13 +8655,31 @@ where
             &report,
             self.wall_clock.now(),
         );
-        self.put_pass_fanout(&fanout, &v5_welcome, Some(&report), &retry_endpoints)?;
         let accepted_total = fanout
             .targets
             .iter()
             .filter(|target| target.state == TransportFanoutAttemptState::Accepted)
             .count();
         let published = accepted_total >= required_acks.max(1);
+        if matches!(
+            fanout.exact_message.envelope,
+            TransportEnvelope::Welcome { .. }
+        ) && published
+            && accepted_before < required_acks.max(1)
+        {
+            let secondary_until = Timestamp(
+                self.wall_clock
+                    .now()
+                    .0
+                    .saturating_add(TRANSPORT_FANOUT_RETENTION_SECS),
+            );
+            fanout.bounded_until = Some(
+                fanout
+                    .bounded_until
+                    .map_or(secondary_until, |existing| existing.min(secondary_until)),
+            );
+        }
+        self.put_pass_fanout(&fanout, &v5_welcome, Some(&report), &retry_endpoints)?;
         // Whichever attempt meets a Welcome's policy marks it delivered; the
         // finished row then reports what the mark left stored.
         self.settle_met_welcome(&fanout.exact_message, accepted_total, required_acks);
@@ -8526,7 +8746,13 @@ where
             });
         }
         output.reports.push(report);
-        if !defers_remaining_fanout_until_confirmation {
+        if !defers_remaining_fanout_until_confirmation
+            && (self.detached_welcome_adapter.is_none()
+                || !matches!(
+                    fanout.exact_message.envelope,
+                    TransportEnvelope::Welcome { .. }
+                ))
+        {
             self.finish_transport_fanout(&message_id, output).await?;
         }
         Ok(PublishStatus {
@@ -8693,6 +8919,47 @@ fn is_group_commit(fanout: &OutboundFanout) -> bool {
     )
 }
 
+fn exponential_retry_delay_ms(base_ms: u64, max_ms: u64, attempt_count: u32) -> u64 {
+    let shift = attempt_count.saturating_sub(1).min(31);
+    base_ms
+        .saturating_mul(1_u64.checked_shl(shift).unwrap_or(u64::MAX))
+        .min(max_ms)
+}
+
+/// Whether `fanout` is eligible for bounded secondary-relay TTL expiration:
+/// MLS is no longer `Pending` and quorum (`required_acks.max(1)`) is already
+/// met. Unconfirmed (`Pending`) commits NEVER qualify.
+pub(super) fn is_secondary_retention_eligible(fanout: &OutboundFanout) -> bool {
+    !matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
+        && fanout.outcome().accepted_targets >= fanout.request().required_acks.max(1)
+}
+
+/// When `fanout`'s secondary catch-up relays expire (in Unix milliseconds),
+/// measured from first acceptance so a commit that waited offline before
+/// confirming still gets the full secondary catch-up window.
+pub(super) fn secondary_retention_deadline_ms(fanout: &OutboundFanout) -> Option<u64> {
+    if !is_secondary_retention_eligible(fanout) {
+        return None;
+    }
+    let first_accepted_ms = fanout
+        .first_acceptance_observation()
+        .map(|observation| observation.at_ms)
+        .or_else(|| {
+            (0..fanout.target_statuses().len())
+                .filter(|&index| {
+                    fanout.target_status(index) == Some(cgka_traits::FanoutTargetStatus::Accepted)
+                })
+                .filter_map(|index| fanout.target_last_attempt_at_ms(index))
+                .min()
+        })
+        .unwrap_or_else(|| fanout.created_at_ms());
+    Some(first_accepted_ms.saturating_add(FROZEN_FANOUT_SECONDARY_RETENTION_MS))
+}
+
+pub(super) fn is_secondary_retention_expired(fanout: &OutboundFanout, now_ms: u64) -> bool {
+    secondary_retention_deadline_ms(fanout).is_some_and(|deadline| now_ms >= deadline)
+}
+
 fn frozen_fanout_target_retry_due(fanout: &OutboundFanout, index: usize, now_ms: u64) -> bool {
     frozen_fanout_target_retry_delay_ms(fanout, index, now_ms) == Some(0)
 }
@@ -8712,18 +8979,33 @@ fn frozen_fanout_target_retry_delay_ms(
         ) => {
             // The delay follows the last recorded failure, not the status: a
             // relay's retryable answer exposes the target, yet retries as
-            // promptly as a connection never made (mdk#2332).
+            // promptly as a connection never made (mdk#2332). Below-quorum and
+            // unconfirmed (`Pending`) fanouts stay on the prompt 5s cadence so
+            // a relay recovery never stalls a user send behind exponential
+            // backoff; secondary catch-up targets on already-confirmed commits
+            // and accepted messages back off exponentially (`5s -> 10s -> ... -> 1h`)
+            // so dead secondary relays cannot spin forever.
             let retries_promptly = fanout.target_failure(index).map_or(
                 status == FanoutTargetStatus::RetryableUnavailable,
                 |failure| failure.kind == TransportEndpointFailureKind::RetryableUnavailable,
             );
+            let attempt_count = fanout.target_attempt_count(index);
             let delay_ms = if retries_promptly {
-                FROZEN_FANOUT_UNAVAILABLE_RETRY_DELAY_MS
+                if is_secondary_retention_eligible(fanout) {
+                    exponential_retry_delay_ms(
+                        FROZEN_FANOUT_UNAVAILABLE_RETRY_BASE_MS,
+                        FROZEN_FANOUT_UNAVAILABLE_RETRY_MAX_MS,
+                        attempt_count,
+                    )
+                } else {
+                    FROZEN_FANOUT_UNAVAILABLE_RETRY_BASE_MS
+                }
             } else {
-                let shift = fanout.target_attempt_count(index).saturating_sub(1).min(7);
-                FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS
-                    .saturating_mul(1_u64 << shift)
-                    .min(FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS)
+                exponential_retry_delay_ms(
+                    FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS,
+                    FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS,
+                    attempt_count,
+                )
             };
             fanout
                 .target_last_attempt_at_ms(index)
@@ -8809,12 +9091,21 @@ fn frozen_fanout_report(fanout: &OutboundFanout) -> TransportPublishReport {
             cgka_traits::FanoutTargetStatus::Failed
             | cgka_traits::FanoutTargetStatus::Abandoned => {
                 failed.push(fanout.target_failure(index).cloned().unwrap_or_else(|| {
+                    let possibly_exposed = fanout.target_may_hold_event(index);
                     TransportEndpointFailure {
                         pre_send: false,
                         size_class: None,
                         endpoint: endpoint.clone(),
-                        reason: "publish attempt failed before exposure".into(),
-                        kind: TransportEndpointFailureKind::NotExposed,
+                        reason: if possibly_exposed {
+                            "publish attempt ended after possible exposure".into()
+                        } else {
+                            "publish attempt failed before exposure".into()
+                        },
+                        kind: if possibly_exposed {
+                            TransportEndpointFailureKind::PossiblyExposed
+                        } else {
+                            TransportEndpointFailureKind::NotExposed
+                        },
                         rejection_category: None,
                     }
                 }));
@@ -9166,12 +9457,15 @@ fn transport_retry_delay_ms(target: &TransportFanoutTarget, now_ms: u64) -> Opti
     ) {
         return None;
     }
-    let shift = target.attempt_count.saturating_sub(1).min(7);
-    let backoff = 30_u64.saturating_mul(1_u64 << shift).min(60 * 60);
+    let backoff_ms = exponential_retry_delay_ms(
+        FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS,
+        FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS,
+        target.attempt_count,
+    );
     Some(target.last_attempt_at.map_or(0, |last| {
         last.0
-            .saturating_add(backoff)
             .saturating_mul(1_000)
+            .saturating_add(backoff_ms)
             .saturating_sub(now_ms)
     }))
 }

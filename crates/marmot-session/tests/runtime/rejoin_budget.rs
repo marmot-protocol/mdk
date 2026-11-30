@@ -103,14 +103,34 @@ async fn recovery_welcome_live_retry() {
         })
         .unwrap()
         .1;
-    let fanout = peers
+    let mut fanout = peers
         .coordinator
         .session()
         .transport_fanout(&welcome.id)
         .unwrap()
         .expect("failed Welcome publication retains its retry attempt");
+    let deliver_until = peers
+        .coordinator
+        .session()
+        .sent_welcome_deliver_until(&welcome.id)
+        .unwrap()
+        .expect("recovery Welcome has a delivery deadline");
+    assert_eq!(
+        fanout.bounded_until,
+        Some(deliver_until),
+        "unmet recovery Welcome fanout stays aligned to deliver_until instead of expiring at 24h"
+    );
+    // Simulate a legacy 24h-bounded retry record expiring before deliver_until:
+    // maintenance must extend it rather than stranding the owed Welcome.
+    let legacy_expiry = fanout.created_at.0 + 24 * 60 * 60;
+    fanout.bounded_until = Some(Timestamp(legacy_expiry));
+    peers
+        .coordinator
+        .session()
+        .put_transport_fanout(&fanout)
+        .unwrap();
     peers.adapter.error_for_endpoints(Vec::new());
-    peers.wall.set(fanout.bounded_until.unwrap().0);
+    peers.wall.set(legacy_expiry);
     peers.coordinator.run_due_maintenance().await.unwrap();
     let attempts = peers
         .adapter
