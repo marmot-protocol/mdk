@@ -2430,6 +2430,7 @@ where
             .session
             .key_package_lifecycle()?
             .is_some_and(|lifecycle| {
+                let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
                 !self.current_publication_superseded(&lifecycle)
                     && !lifecycle
                         .current_not_after
@@ -2445,6 +2446,7 @@ where
                     && lifecycle.publication_targets.iter().any(|target| {
                         current_endpoints.contains(&target.endpoint)
                             && target.state != TransportFanoutAttemptState::Accepted
+                            && !(replacement_due && is_stale_key_package_replay(target))
                     })
             }))
     }
@@ -2572,11 +2574,13 @@ where
                 reauthorize_fanout_target(target);
             }
         }
+        let replacement_due = self.current_key_package_replacement_due(&lifecycle, now);
         let endpoints = lifecycle
             .publication_targets
             .iter()
             .filter(|target| {
                 current_endpoints.contains(&target.endpoint)
+                    && !(replacement_due && is_stale_key_package_replay(target))
                     && key_package_target_retry_due(target, now)
             })
             .map(|target| target.endpoint.clone())
@@ -9151,6 +9155,10 @@ fn note_key_package_attempt(
             }
         }
     }
+}
+
+fn is_stale_key_package_replay(target: &TransportFanoutTarget) -> bool {
+    target.failure_code.as_deref() == Some(own_slot::STALE_KEY_PACKAGE_READBACK)
 }
 
 fn key_package_target_retry_due(target: &TransportFanoutTarget, now: Timestamp) -> bool {
