@@ -1132,7 +1132,7 @@ impl AccountManager {
         &self,
         account_ref: &str,
         group_id: &GroupId,
-    ) -> Result<crate::AppAccountDevicesActivation, AppError> {
+    ) -> Result<crate::AppAccountDevicesReadiness, AppError> {
         let (command, respond, response) = self.read_command(account_ref, ReadClass::R4).await?;
         command
             .send(AccountWorkerCommand::AccountDevicesActivation {

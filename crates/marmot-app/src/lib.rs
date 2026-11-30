@@ -295,7 +295,8 @@ pub use error::{
     AccountCatchUpFailure, AppError, FullHistoryRepairIncompleteReason, MissingKeyPackageReason,
 };
 pub use groups::{
-    AppAccountDevicesActivation, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandFailureReason,
+    AppAccountDevicesActivation, AppAccountDevicesBlock, AppAccountDevicesBlocker,
+    AppAccountDevicesReadiness, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandFailureReason,
     AppDisbandRequest, AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent,
     AppGroupConversationSnapshot, AppGroupEncryptedMediaComponent,
     AppGroupHydrationQuarantineReason, AppGroupImageComponent, AppGroupLifecycleState,

@@ -2619,13 +2619,13 @@ impl MarmotAppRuntime {
             .await
     }
 
-    /// Whether this account can turn on account-devices in `group_id` now.
-    /// Aggregate only: never which members or devices hold it back.
+    /// What turning on account-devices in `group_id` waits on, as this
+    /// account may be told; see [`crate::AppAccountDevicesReadiness`].
     pub async fn account_devices_activation(
         &self,
         account_ref: &str,
         group_id: &GroupId,
-    ) -> Result<crate::AppAccountDevicesActivation, AppError> {
+    ) -> Result<crate::AppAccountDevicesReadiness, AppError> {
         self.accounts
             .account_devices_activation(account_ref, group_id)
             .await

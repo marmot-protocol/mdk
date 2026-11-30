@@ -264,6 +264,38 @@ mod tests {
         assert_eq!(store.link_chat_reports("group", 10).unwrap()[0].closed, 3);
     }
 
+    /// Pages of one revision agree on the closed count, so a receiver drops
+    /// one that disagrees rather than mix two counts into one inventory.
+    #[test]
+    fn a_same_revision_page_with_another_closed_count_is_dropped() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let page = |page, closed, tokens: &'static [u8]| LinkChatPage {
+            link_ref: "link",
+            revision: 1,
+            page,
+            total: 2,
+            closed,
+            expires_at: 100,
+            tokens,
+            message_id: tokens,
+        };
+        store
+            .receive_link_chat_page("group", &page(0, 1, b"a"))
+            .unwrap();
+        store
+            .receive_link_chat_page("group", &page(1, 2, b"b"))
+            .unwrap();
+        let report = store
+            .received_link_chat_report("group", "link", 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!((report.closed, report.available_pages), (1, 1));
+        assert_eq!(
+            store.received_link_chat_tokens("group", "link", 1).unwrap(),
+            b"a"
+        );
+    }
+
     #[test]
     fn reordered_withdrawn_and_replayed_pages_preserve_the_latest_inventory() {
         let store = SqliteAccountStorage::in_memory().unwrap().app_storage();

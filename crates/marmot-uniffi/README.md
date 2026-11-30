@@ -1557,16 +1557,23 @@ own when every founding device supports it. An existing group gets it only throu
 the user asks, which no member can ever undo. MDK never turns it on by itself.
 
 Before offering the action, call `account_devices_activation(account_ref, group_id_hex)`.
-Any member can call it to show what the group waits on. Offer the action only on
-`Eligible`. Otherwise say why: `NotAdmin` (every device is ready and the group waits
+Any member can call it to show what the group waits on. Offer the action only when its
+`activation` is `Eligible`. Otherwise say why: `NotAdmin` (every device is ready and the group waits
 only on an admin), `AlreadyEnabled`,
 `LegacyGroup`, `MembersNeedUpdate` (some device in the group runs a client without
 support; it becomes eligible as those clients update and refresh their leaves),
 `DevicesNeedReplacement` (some device's leaf carries data under the component's id
 that another client wrote; an update does not clear it, so that device has to replace
-its leaf or leave and be added again) or `DeviceLimitExceeded`. The answer is about the
-whole group and never names which members or devices hold it back; a non-admin sees
-the same reasons, and `NotAdmin` only once nothing else holds the group back. It is advisory: `enable_account_devices` checks again and fails
+its leaf or leave and be added again) or `DeviceLimitExceeded`. `activation` is the same
+for every member, with `NotAdmin` only once nothing else holds the group back. When this
+account's own devices hold it back, `own_account` says why, so the user can update or
+replace them. An active admin also gets `blocking_accounts`: each account that holds it
+back with one reason (`NeedsUpdate`, `NeedsReplacement` or `DeviceLimitExceeded`), so the
+admin knows whom to ask. Other members get an empty list, and no answer says which of an
+account's devices hold it back, or how many. Disbanding follows the same rule:
+`AppGroupMlsStateFfi.has_disbanding_blockers` and `own_account_blocks_disbanding` are for
+every member, and `disbanding_blockers` lists accounts only for an active admin. It is
+advisory: `enable_account_devices` checks again and fails
 with `MarmotKitError::AccountDevicesActivationRefused` and the same reason. When the
 group is still settling incoming changes, the call checks the current state, then
 waits for the group to settle and checks once more before committing. If that second

@@ -212,9 +212,10 @@ pub struct LinkChatProgress {
 pub struct ChatClosedToLinkedDevices {
     pub group_id_hex: String,
     pub reason: ChatClosedToLinkedDevicesReason,
-    /// The chat's answer to whether account-devices can be turned on now,
-    /// as [`crate::AppClient::account_devices_activation`] gives it: what an
-    /// `AccountDevicesOff` chat waits on, `AlreadyEnabled` for the others.
+    /// The chat's reason for whether account-devices can be turned on now,
+    /// the `activation` of [`crate::AppClient::account_devices_activation`]:
+    /// what an `AccountDevicesOff` chat waits on, `AlreadyEnabled` for the
+    /// others.
     pub activation: crate::AppAccountDevicesActivation,
 }
 

@@ -2478,13 +2478,21 @@ impl AccountDeviceSession {
     }
 
     /// Why this device cannot turn on `marmot.group.account-devices.v1` in
-    /// `group_id` now, or `None` when it can. Aggregate: never which members
-    /// or devices block it.
+    /// `group_id` now, or `None` when it can. About the whole group: never
+    /// which members or devices block it.
     pub fn account_devices_activation_refusal(
         &self,
         group_id: &GroupId,
     ) -> Result<Option<AccountDevicesActivationRefusal>, EngineError> {
         self.engine.account_devices_activation_refusal(group_id)
+    }
+
+    /// See [`cgka_engine::engine::Engine::account_devices_activation_blockers`].
+    pub fn account_devices_activation_blockers(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<(MemberId, AccountDevicesActivationRefusal)>, EngineError> {
+        self.engine.account_devices_activation_blockers(group_id)
     }
 
     /// See [`cgka_engine::engine::Engine::sibling_add_refusal`].

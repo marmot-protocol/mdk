@@ -90,7 +90,8 @@ pub use commands::{
     parse_media_imeta_tag, verify_public_nostr_event_json,
 };
 pub use conversions::{
-    AccountDevicesActivationFfi, AppBlobEndpointFfi, AppGroupEncryptedMediaComponentFfi,
+    AccountDevicesActivationFfi, AccountDevicesBlockFfi, AccountDevicesBlockerFfi,
+    AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupEncryptedMediaComponentFfi,
     AppGroupMemberIdsFfi, AppPerformanceOperationSnapshotFfi, AppPerformanceSnapshotFfi,
     AuditDeliveryBacklogV5Ffi, AuditDeliveryFailureKindV5Ffi, AuditDeliveryFailureV5Ffi,
     AuditDeliveryStatusV5Ffi, AuditLogDeleteResultFfi, AuditLogFileFfi, AuditLogRetentionFfi,
