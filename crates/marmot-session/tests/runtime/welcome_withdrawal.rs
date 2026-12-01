@@ -1359,12 +1359,11 @@ async fn a_link_welcome_withdrawn_after_its_deadline_is_audited_as_expired() {
 }
 
 /// A device link's Welcome withdrawn after its deadline while a detached
-/// wave still holds it ends expired, its row and its audit row agreeing: the
-/// withdrawal stops the wave either way, and the deadline is why it was never
-/// delivered. The wave then finishes without sending it or reporting it
-/// pending.
+/// mdk#3802: withdrawing a Welcome past its deadline while a detached wave
+/// still holds it must NOT mark it expired prematurely, because the wave's
+/// in-flight attempt may still deliver or settle it; only withdrawal is recorded.
 #[tokio::test]
-async fn a_link_welcome_withdrawn_past_its_deadline_while_a_wave_holds_it_ends_expired() {
+async fn a_link_welcome_withdrawn_past_its_deadline_while_a_wave_holds_it_is_not_marked_expired() {
     let dir = relaxed_storage_dir().unwrap();
     let LinkWelcome {
         mut runtime,
@@ -1382,16 +1381,10 @@ async fn a_link_welcome_withdrawn_past_its_deadline_while_a_wave_holds_it_ends_e
         runtime.withdraw_welcome(&welcome.id).unwrap(),
         WelcomeWithdrawal::Withdrawn
     );
-    assert_eq!(
-        runtime
-            .session()
-            .expire_sent_welcome(&welcome.id, Timestamp(0))
-            .unwrap(),
-        Some(cgka_traits::message::WelcomeExpiry::Recorded)
+    assert!(
+        runtime.session().sent_welcome_withdrawn(&welcome.id).unwrap(),
+        "withdrawing a Welcome held by an in-flight detached wave must withdraw it"
     );
-    // With the clock set back before the deadline, only the wave's hold,
-    // which the mark updated, keeps it from asking a relay.
-    wall.set(300_000);
     let finished = runtime
         .finish_welcome_publish_task(task.run().await)
         .await
@@ -1409,5 +1402,5 @@ async fn a_link_welcome_withdrawn_past_its_deadline_while_a_wave_holds_it_ends_e
         .filter(|row| row["event"]["type"] == "welcome_withdrawn")
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["event"]["reason"], "expired");
+    assert_eq!(rows[0]["event"]["reason"], "withdrawn");
 }

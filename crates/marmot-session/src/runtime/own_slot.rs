@@ -323,28 +323,27 @@ where
             return Ok(false);
         }
         let now = self.wall_clock.now();
-        let Some(refresh_at) = self.make_refresh_due(now)? else {
-            return Ok(false);
-        };
+        let refresh_at = self.make_refresh_due(now)?;
         let deletion = KeyPackageEventDeletion {
             account_id: self.session.self_id().clone(),
             event_id: event_id.clone(),
             created_at: now,
             endpoints,
         };
-        let accepted = match self.key_packages.delete_key_package_event(&deletion).await {
-            Ok(receipt) => receipt.accepted.len(),
-            Err(error) => {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "delete_slot_publication",
-                    error_kind = "key_package_event_deletion",
-                    externally_exposed = error.externally_exposed,
-                    "could not ask the relays to delete a foreign key package publication"
-                );
-                0
-            }
-        };
+        let (accepted, externally_exposed) =
+            match self.key_packages.delete_key_package_event(&deletion).await {
+                Ok(receipt) => (receipt.accepted.len(), false),
+                Err(error) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "delete_slot_publication",
+                        error_kind = "key_package_event_deletion",
+                        externally_exposed = error.externally_exposed,
+                        "could not ask the relays to delete a foreign key package publication"
+                    );
+                    (0, error.externally_exposed)
+                }
+            };
         tracing::info!(
             target: TRACE_TARGET,
             method = "delete_slot_publication",
@@ -352,9 +351,12 @@ where
             accepted_count = accepted,
             "asked the relays to delete a foreign key package publication"
         );
-        if accepted == 0 {
-            // The slot holds what it held: no refill is owed.
-            self.restore_refresh(now, refresh_at)?;
+        if accepted == 0
+            && !externally_exposed
+            && let Some(previous) = refresh_at
+        {
+            // Nothing was exposed to any relay: the slot holds what it held.
+            self.restore_refresh(now, previous)?;
         }
         Ok(accepted > 0)
     }

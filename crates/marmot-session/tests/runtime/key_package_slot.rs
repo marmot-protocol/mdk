@@ -1559,3 +1559,515 @@ async fn empty_routes_do_not_announce_unsigned_or_stale_pending_replacement() {
         Some(unsigned_pending.key_package_ref)
     );
 }
+
+#[allow(clippy::type_complexity)]
+async fn unsettled_laptop_device_group(
+    dir: &tempfile::TempDir,
+    wall: &Arc<TestWallClock>,
+    kp_endpoints: &[&str],
+) -> (
+    std::path::PathBuf,
+    GroupId,
+    AccountDeviceRuntime<RecordingAdapter, StaticTransportRouting, RecordingKeyPackages>,
+    RecordingAdapter,
+    cgka_traits::app_components::DeviceSlotId,
+) {
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1, DeviceRosterOperationV1,
+        DeviceRosterUpdateV1, DeviceRosterV1, DeviceSlotId, NOSTR_ROUTING_COMPONENT_ID,
+        NostrRoutingV1, encode_device_roster_update_v1, encode_device_roster_v1,
+        encode_nostr_routing_v1,
+    };
+
+    let key = SqlCipherKey::new("device group runtime key").unwrap();
+    let phone_slot: DeviceSlotId = [0x11; 32];
+    let laptop_slot: DeviceSlotId = [0x22; 32];
+    let device_group = GroupId::new(vec![0xD8; 16]);
+    let device_group_route = [0x7c; 32];
+    let device_group_relay = "wss://device-group-due.example";
+    let mut supported = default_group_components();
+    supported.extend([
+        ACCOUNT_DEVICES_COMPONENT_ID,
+        DEVICE_ROSTER_COMPONENT_ID,
+        NOSTR_ROUTING_COMPONENT_ID,
+    ]);
+    let open_db = |name: &str| {
+        let path = dir.path().join(format!("{name}.sqlite"));
+        let session = AccountDeviceSession::open(
+            SessionConfig::new(
+                path.clone(),
+                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                pad32(b"alice"),
+                Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
+                Arc::new(nostr_sealer(b"alice")),
+            )
+            .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+                keys: deterministic_nostr_keys(b"alice"),
+            }))
+            .protocol_profile(ProtocolProfile::Current)
+            .supported_app_components(supported.clone()),
+        )
+        .unwrap();
+        (path, session)
+    };
+    let build_runtime = |session: AccountDeviceSession, endpoints: &[&str]| {
+        let adapter = RecordingAdapter::default();
+        let routing = StaticTransportRouting::new(vec![])
+            .key_package_endpoints(
+                endpoints
+                    .iter()
+                    .map(|e| TransportEndpoint((*e).into()))
+                    .collect(),
+            )
+            .with_group_route(
+                device_group.clone(),
+                device_group_route.to_vec(),
+                vec![TransportEndpoint(device_group_relay.into())],
+            );
+        let runtime = AccountDeviceRuntime::new(
+            session,
+            adapter.clone(),
+            routing,
+            RecordingKeyPackages::default(),
+        )
+        .with_maintenance_sources(
+            wall.clone(),
+            Arc::new(TestMonotonicClock::default()),
+            Arc::new(TestRandom::new(0)),
+        );
+        (runtime, adapter)
+    };
+
+    let (_phone_path, phone_session) = open_db("phone");
+    phone_session
+        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
+            hex::encode(phone_slot),
+        ))
+        .unwrap();
+    let (mut phone, _) = build_runtime(phone_session, &[]);
+
+    let (laptop_path, laptop_session) = open_db("laptop");
+    laptop_session
+        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
+            hex::encode(laptop_slot),
+        ))
+        .unwrap();
+    let (mut laptop, _) = build_runtime(laptop_session, &[KEY_ENDPOINT]);
+    let laptop_kp = laptop.publish_fresh_key_package().await.unwrap();
+    let event_id = slot_lifecycle(&laptop).authored_event_id.unwrap();
+    let laptop_kp = cgka_traits::engine::KeyPackage {
+        source: Some(cgka_traits::engine::KeyPackageSource { event_id }),
+        ..laptop_kp
+    };
+    let laptop_meta = cgka_engine::key_package::key_package_metadata(&laptop_kp).unwrap();
+    let laptop_kp_ref = hex::decode(&laptop_meta.key_package_ref_hex).unwrap();
+
+    let founding = DeviceRosterV1 {
+        leaf_tag_key: [0x33; 32].into(),
+        devices: [(
+            phone_slot,
+            DeviceEntryV1 {
+                linked_at: wall.now().0,
+                tag_signature_key: Some(phone.session().own_signature_key()),
+                ..DeviceEntryV1::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..DeviceRosterV1::default()
+    };
+    let add_laptop_entry = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+        laptop_slot,
+        DeviceEntryV1 {
+            linked_at: wall.now().0,
+            tag_signature_key: Some(laptop_meta.leaf_signature_key),
+            announced_key_package: Some(laptop_kp_ref.clone()),
+            ..DeviceEntryV1::default()
+        },
+    )])
+    .unwrap();
+    laptop
+        .session_mut()
+        .expect_device_group_welcome(&cgka_traits::storage::DeviceGroupWelcomeExpectation {
+            group_id: device_group.clone(),
+            sender_signature_key: phone.session().own_signature_key(),
+            key_package_ref: laptop_kp_ref,
+            expires_at: u64::MAX,
+        })
+        .unwrap();
+
+    let routing_component = encode_nostr_routing_v1(
+        &NostrRoutingV1::new(device_group_route, vec![device_group_relay.into()]).unwrap(),
+    )
+    .unwrap();
+    let created = phone
+        .session_mut()
+        .create_group_with_chosen_id_and_audit_context(
+            CreateGroupRequest {
+                name: "device group".into(),
+                description: String::new(),
+                members: vec![laptop_kp],
+                required_features: Vec::new(),
+                app_components: vec![
+                    AppComponentData {
+                        component_id: DEVICE_ROSTER_COMPONENT_ID,
+                        data: encode_device_roster_v1(&founding).unwrap(),
+                    },
+                    AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: routing_component,
+                    },
+                ],
+                initial_admins: Vec::new(),
+            },
+            device_group.clone(),
+            Some(encode_device_roster_update_v1(&add_laptop_entry).unwrap()),
+            Timestamp(u64::MAX),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let [PublishWork::FoundingGroupCreated { welcomes }] = &created.effects.publish[..] else {
+        panic!("expected founding group creation");
+    };
+    assert_eq!(
+        laptop
+            .session_mut()
+            .ingest(welcomes[0].clone())
+            .await
+            .unwrap()
+            .outcome,
+        cgka_traits::IngestOutcome::Processed
+    );
+    drop(laptop);
+
+    let (_laptop_path2, laptop_session) = open_db("laptop");
+    let (mut runtime, adapter) = build_runtime(laptop_session, kp_endpoints);
+    runtime.set_key_package_announcement_group(Some(device_group.clone()));
+    runtime
+        .set_device_tag_group(Some(device_group.clone()))
+        .unwrap();
+    (laptop_path, device_group, runtime, adapter, laptop_slot)
+}
+
+#[tokio::test]
+async fn key_package_refresh_overdue_reports_true_when_tag_key_unsettled_and_refs_cleared() {
+    let dir = relaxed_storage_dir().unwrap();
+    let wall = Arc::new(TestWallClock::new(unix_now()));
+    let (_path, device_group, mut runtime, _adapter, laptop_slot) =
+        unsettled_laptop_device_group(&dir, &wall, &[KEY_ENDPOINT]).await;
+
+    // Clear both pending_replacement and current_key_package_ref, plus
+    // authored_event_created_at, while the device's tag key is still unsettled.
+    let mut cleared = cgka_traits::KeyPackageLifecycleState::slot_only(hex::encode(laptop_slot));
+    cleared.authored_event_created_at = Some(Timestamp(wall.now().0));
+    runtime
+        .session()
+        .put_key_package_lifecycle(&cleared)
+        .unwrap();
+    assert!(
+        !runtime.key_package_refresh_overdue().unwrap(),
+        "within weekly refresh bound must not be overdue yet"
+    );
+
+    cleared.authored_event_created_at = None;
+    runtime
+        .session()
+        .put_key_package_lifecycle(&cleared)
+        .unwrap();
+    assert!(
+        runtime.key_package_refresh_overdue().unwrap(),
+        "unsettled tag key with cleared KP refs and no recent publication must report refresh overdue"
+    );
+
+    // Settling the device's tag key clears the tag-key overdue blocker when no KP ref is owed.
+    runtime.set_device_tag_key_holding(&[]).await.unwrap();
+    assert!(
+        !runtime.key_package_refresh_overdue().unwrap(),
+        "settled tag key with no staged/current ref is not held back by announcement {device_group:?}"
+    );
+}
+
+#[tokio::test]
+async fn maintenance_due_reports_tag_key_announcement_and_removed_slot_deadlines() {
+    use cgka_traits::app_components::{
+        DEVICE_ROSTER_COMPONENT_ID, DeviceRosterOperationV1, DeviceRosterUpdateV1,
+        RejectedSlotReasonV1, RejectedSlotV1, decode_device_roster_v1,
+        encode_device_roster_update_v1,
+    };
+
+    const REMOVED_RETENTION: u64 = 30 * DAY;
+
+    let dir = relaxed_storage_dir().unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let (laptop_path, device_group, mut runtime, _adapter, laptop_slot) =
+        unsettled_laptop_device_group(&dir, &wall, &[]).await;
+
+    // Push KeyPackage refresh/expiry far out so key_package_due is neither owed nor early.
+    let mut lifecycle = slot_lifecycle(&runtime);
+    let far_future = Timestamp(now + 40 * DAY);
+    lifecycle.refresh_at = Some(far_future);
+    lifecycle.current_not_after = Some(far_future);
+    runtime
+        .session()
+        .put_key_package_lifecycle(&lifecycle)
+        .unwrap();
+
+    // Populate `component_migration_checked_at` while holding `device_group` so
+    // the 10-minute component check does not dominate `retry_while_owed`.
+    runtime
+        .run_due_maintenance_holding(std::slice::from_ref(&device_group))
+        .await
+        .unwrap();
+
+    // 1. Unsettled tag key on `device_tag_group`.
+    let unheld = runtime.maintenance_due(&[]).unwrap();
+    assert!(
+        unheld.retry_while_owed,
+        "unsettled tag key must make maintenance owed: {unheld:?}"
+    );
+    let hold_until = Timestamp(now + 120);
+    let held = runtime
+        .maintenance_due(&[(device_group.clone(), hold_until)])
+        .unwrap();
+    assert!(!held.retry_while_owed);
+    assert_eq!(held.at, Some(hold_until));
+
+    runtime.pause_maintenance();
+    let paused = runtime.maintenance_due(&[]).unwrap();
+    assert!(!paused.retry_while_owed);
+    runtime.resume_maintenance();
+
+    // 2. Settle tag key, publish a tagged KeyPackage without announcing it yet,
+    //    then re-enable announcement_group so ONLY KP announcement is owed.
+    runtime.set_device_tag_key_holding(&[]).await.unwrap();
+    drop(runtime);
+    let key = SqlCipherKey::new("device group runtime key").unwrap();
+    let device_group_route = [0x7c; 32];
+    let device_group_relay = "wss://device-group-due.example";
+    let mut supported = default_group_components();
+    supported.extend([
+        cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID,
+        DEVICE_ROSTER_COMPONENT_ID,
+        cgka_traits::app_components::NOSTR_ROUTING_COMPONENT_ID,
+    ]);
+    let laptop_session = AccountDeviceSession::open(
+        SessionConfig::new(
+            laptop_path.clone(),
+            key,
+            pad32(b"alice"),
+            Box::new(transport_nostr_peeler::NostrMlsPeeler::default()),
+            Arc::new(nostr_sealer(b"alice")),
+        )
+        .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner {
+            keys: deterministic_nostr_keys(b"alice"),
+        }))
+        .protocol_profile(ProtocolProfile::Current)
+        .supported_app_components(supported),
+    )
+    .unwrap();
+    let mut runtime = AccountDeviceRuntime::new(
+        laptop_session,
+        RecordingAdapter::default(),
+        StaticTransportRouting::new(vec![])
+            .key_package_endpoints(vec![TransportEndpoint(KEY_ENDPOINT.into())])
+            .with_group_route(
+                device_group.clone(),
+                device_group_route.to_vec(),
+                vec![TransportEndpoint(device_group_relay.into())],
+            ),
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime
+        .set_device_tag_group(Some(device_group.clone()))
+        .unwrap();
+    runtime.set_key_package_announcement_group(None);
+    runtime.publish_fresh_key_package().await.unwrap();
+    let mut lifecycle = slot_lifecycle(&runtime);
+    lifecycle.refresh_at = Some(far_future);
+    lifecycle.current_not_after = Some(far_future);
+    runtime
+        .session()
+        .put_key_package_lifecycle(&lifecycle)
+        .unwrap();
+    runtime
+        .run_due_maintenance_holding(std::slice::from_ref(&device_group))
+        .await
+        .unwrap();
+    runtime.set_key_package_announcement_group(Some(device_group.clone()));
+    let unheld_announce = runtime.maintenance_due(&[]).unwrap();
+    assert!(
+        unheld_announce.retry_while_owed,
+        "unannounced KeyPackage on announcement group must make maintenance owed: {unheld_announce:?}"
+    );
+    let held_announce = runtime
+        .maintenance_due(&[(device_group.clone(), hold_until)])
+        .unwrap();
+    assert!(!held_announce.retry_while_owed);
+    assert_eq!(held_announce.at, Some(hold_until));
+
+    runtime.announce_key_package_holding(&[]).await.unwrap();
+    let idle = runtime.maintenance_due(&[]).unwrap();
+    assert!(
+        !idle.retry_while_owed,
+        "once tag key and KP announcement are settled, maintenance is idle: {idle:?}"
+    );
+    assert!(idle.at.is_some_and(|at| at.0 > now + 300));
+
+    // Changing device_self_report makes announcement owed again.
+    runtime.set_device_self_report(marmot_session::DeviceSelfReport {
+        client: "marmot-test".into(),
+        platform: "macos".into(),
+    });
+    assert!(runtime.maintenance_due(&[]).unwrap().retry_while_owed);
+    runtime.announce_key_package_holding(&[]).await.unwrap();
+    assert!(!runtime.maintenance_due(&[]).unwrap().retry_while_owed);
+
+    // 3. Rejected slots: old `not_me` must NOT add a deadline; `removed` adds
+    //    `rejected_at + 30d` (clamped by `held` when held past expiry). Use a
+    //    30-day boundary within the 10-minute component recheck window.
+    let not_me_slot = [0xC1; 32];
+    let removed_slot = [0x11; 32];
+    let current_roster = decode_device_roster_v1(
+        &runtime
+            .session()
+            .app_component(&device_group, DEVICE_ROSTER_COMPONENT_ID)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let phone_tag_key = current_roster.devices[&removed_slot]
+        .tag_signature_key
+        .clone()
+        .expect("phone tag key");
+    let removed_rejected_at = now - REMOVED_RETENTION + 100;
+    let removed_expiry = Timestamp(removed_rejected_at + REMOVED_RETENTION);
+    let unlink_update = DeviceRosterUpdateV1::new(vec![
+        DeviceRosterOperationV1::RemoveDevice(removed_slot),
+        DeviceRosterOperationV1::SetRejectedSlot(
+            removed_slot,
+            RejectedSlotV1 {
+                rejected_at: removed_rejected_at,
+                reason: RejectedSlotReasonV1::Removed,
+                tag_signature_key: Some(phone_tag_key.clone()),
+            },
+        ),
+    ])
+    .unwrap();
+    let _ = runtime
+        .send(SendIntent::UnlinkDevice {
+            group_id: device_group.clone(),
+            leaf_signature_key: phone_tag_key,
+            roster_update: encode_device_roster_update_v1(&unlink_update).unwrap(),
+        })
+        .await
+        .unwrap();
+    let not_me_update = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetRejectedSlot(
+        not_me_slot,
+        RejectedSlotV1 {
+            rejected_at: now - 40 * DAY,
+            reason: RejectedSlotReasonV1::NotMe,
+            tag_signature_key: None,
+        },
+    )])
+    .unwrap();
+    let _ = runtime
+        .send(SendIntent::UpdateAppComponents {
+            group_id: device_group.clone(),
+            updates: vec![AppComponentData {
+                component_id: DEVICE_ROSTER_COMPONENT_ID,
+                data: encode_device_roster_update_v1(&not_me_update).unwrap(),
+            }],
+        })
+        .await
+        .unwrap();
+    // Re-sync KP announcement & component check after UnlinkDevice commit rotated own leaf.
+    runtime.announce_key_package_holding(&[]).await.unwrap();
+    let _ = laptop_slot;
+
+    // `removed_expiry` (`now + 100`) is earlier than the 600s component check and `far_future`.
+    let expiry_due = runtime.maintenance_due(&[]).unwrap();
+    assert!(!expiry_due.retry_while_owed);
+    assert_eq!(
+        expiry_due.at,
+        Some(removed_expiry),
+        "removed slot must schedule 30-day expiry deadline: {expiry_due:?}"
+    );
+    let hold_past_expiry = Timestamp(removed_expiry.0 + 150);
+    let held_expiry = runtime
+        .maintenance_due(&[(device_group.clone(), hold_past_expiry)])
+        .unwrap();
+    assert_eq!(held_expiry.at, Some(hold_past_expiry));
+
+    // At expiry, maintenance runs and removes only `removed_slot` (leaving `not_me_slot`).
+    wall.set(removed_expiry.0);
+    assert_eq!(
+        runtime.maintenance_due(&[]).unwrap().at,
+        Some(removed_expiry)
+    );
+    runtime.run_due_maintenance().await.unwrap();
+    let roster_bytes = runtime
+        .session()
+        .app_component(&device_group, DEVICE_ROSTER_COMPONENT_ID)
+        .unwrap()
+        .unwrap();
+    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
+    assert!(!roster.rejected_slots.contains_key(&removed_slot));
+    assert!(roster.rejected_slots.contains_key(&not_me_slot));
+    drop(laptop_path);
+}
+
+#[tokio::test]
+async fn record_removed_slot_rejects_not_me_reason() {
+    use cgka_traits::app_components::{RejectedSlotReasonV1, RejectedSlotV1};
+
+    let dir = relaxed_storage_dir().unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let (_laptop_path, device_group, mut runtime, adapter, _laptop_slot) =
+        unsettled_laptop_device_group(&dir, &wall, &[]).await;
+    runtime.set_device_tag_key_holding(&[]).await.unwrap();
+    let publishes_before = adapter.publishes().len();
+
+    let slot = [0xD9; 32];
+    let not_me = RejectedSlotV1 {
+        reason: RejectedSlotReasonV1::NotMe,
+        rejected_at: now,
+        tag_signature_key: None,
+    };
+    let held_error = runtime
+        .record_removed_slot(
+            &device_group,
+            std::slice::from_ref(&device_group),
+            slot,
+            not_me.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            held_error,
+            AccountError::Engine(cgka_traits::EngineError::Other(_))
+        ),
+        "expected Engine(Other) rejection even when held, got {held_error:?}"
+    );
+    let error = runtime
+        .record_removed_slot(&device_group, &[], slot, not_me, Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AccountError::Engine(cgka_traits::EngineError::Other(_))
+        ),
+        "expected Engine(Other) rejection, got {error:?}"
+    );
+    assert_eq!(adapter.publishes().len(), publishes_before);
+}

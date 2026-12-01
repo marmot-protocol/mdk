@@ -1554,3 +1554,281 @@ async fn parked_recipient_rejoin_quiesces_maintenance_until_fresh_evidence() {
         "unrecoverable group with no recovery row yet must wake maintenance: {newly_unrecoverable_due:?}"
     );
 }
+
+#[tokio::test]
+async fn recovery_batch_skips_expired_and_unroutable_records_without_poisoning_siblings() {
+    use storage_sqlite::{GroupRecoveryPhase, GroupRecoveryRole};
+
+    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+
+    // Case A: an expired sibling Grant in the same prepared batch must not abort Bob's recovery.
+    {
+        let mut peers = recovery_peers(0).await;
+        exchange_recovery(&mut peers).await;
+        let path = peers._dir.path().join("alice.sqlite");
+        let now = peers.wall.now().0;
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let mut bob_row = storage
+            .list_group_recoveries()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.role == GroupRecoveryRole::Coordinator)
+            .expect("coordinator grant row");
+        bob_row.retry_at = now;
+        storage.put_group_recovery(&bob_row).unwrap();
+
+        let mut expired_sibling = bob_row.clone();
+        expired_sibling.request_id = [0x91; 32];
+        expired_sibling.leaf_index = bob_row.leaf_index.saturating_add(10);
+        expired_sibling.expires_at = now + 5;
+        expired_sibling.message.request_id = expired_sibling.request_id;
+        expired_sibling.message.expires_at = expired_sibling.expires_at;
+        expired_sibling.retry_at = now;
+        expired_sibling.phase = GroupRecoveryPhase::Grant;
+        expired_sibling.outbound = None;
+        storage.put_group_recovery(&expired_sibling).unwrap();
+        drop(storage);
+
+        peers.coordinator.prepare_group_recovery().unwrap();
+        // Advance past the sibling's expiry before staging the batch.
+        peers.wall.set(now + 6);
+        let mut effects = AccountDeviceEffects::default();
+        peers
+            .coordinator
+            .advance_group_recovery(&[], &mut effects)
+            .await
+            .unwrap();
+        assert_eq!(
+            effects.fanout.len(),
+            1,
+            "expired sibling in batch must be skipped rather than poisoning Bob's recovery"
+        );
+        assert!(peers.coordinator.session().epoch(&peers.group).unwrap() > peers.before);
+    }
+
+    // Case B: a sibling Grant with an unroutable outbound carrier must not error out Bob's recovery.
+    {
+        let mut peers = recovery_peers(0).await;
+        exchange_recovery(&mut peers).await;
+        let path = peers._dir.path().join("alice.sqlite");
+        let now = peers.wall.now().0;
+        let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        let mut bob_row = storage
+            .list_group_recoveries()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.role == GroupRecoveryRole::Coordinator)
+            .expect("coordinator grant row");
+        bob_row.retry_at = now;
+        storage.put_group_recovery(&bob_row).unwrap();
+
+        let mut unroutable = bob_row.clone();
+        unroutable.request_id = [0x92; 32];
+        unroutable.message.request_id = unroutable.request_id;
+        unroutable.leaf_index = bob_row.leaf_index.saturating_add(11);
+        unroutable.retry_at = now;
+        unroutable.phase = GroupRecoveryPhase::Grant;
+        let mut unroutable_outbound = bob_row.outbound.clone().expect("retained challenge outbound");
+        unroutable_outbound.id = cgka_traits::MessageId::new(vec![0x92; 32]);
+        unroutable_outbound.envelope = TransportEnvelope::Welcome {
+            recipient: MemberId::new(vec![0xEE; 32]),
+        };
+        unroutable.outbound = Some(unroutable_outbound);
+        storage.put_group_recovery(&unroutable).unwrap();
+        drop(storage);
+
+        peers.coordinator.prepare_group_recovery().unwrap();
+        let mut effects = AccountDeviceEffects::default();
+        peers
+            .coordinator
+            .advance_group_recovery(&[], &mut effects)
+            .await
+            .unwrap();
+        assert_eq!(
+            effects.fanout.len(),
+            1,
+            "unroutable sibling in batch must be skipped rather than failing Bob's recovery"
+        );
+        assert!(peers.coordinator.session().epoch(&peers.group).unwrap() > peers.before);
+    }
+}
+
+#[tokio::test]
+async fn recovery_staging_refusal_does_not_arm_commit_cooldown() {
+    use storage_sqlite::GroupRecoveryRole;
+
+    let mut peers = recovery_peers(0).await;
+    exchange_recovery(&mut peers).await;
+    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let path = peers._dir.path().join("alice.sqlite");
+    let now = peers.wall.now().0;
+
+    // Shorten this job's expiry on both coordinator and recipient so a fresh
+    // request after expiry tests whether `commit_started_at` locked out `bob`.
+    {
+        for db in ["alice.sqlite", "bob.sqlite"] {
+            let db_path = peers._dir.path().join(db);
+            let storage = SqliteAccountStorage::open_encrypted(&db_path, &key).unwrap();
+            let mut row = storage
+                .list_group_recoveries()
+                .unwrap()
+                .into_iter()
+                .next()
+                .expect("recovery row");
+            row.expires_at = now + 2;
+            row.message.expires_at = row.expires_at;
+            row.retry_at = now;
+            storage.put_group_recovery(&row).unwrap();
+        }
+    }
+    peers.coordinator.prepare_group_recovery().unwrap();
+
+    // Stage an unrelated pending SelfUpdate so RecoverMembers hits GroupRecoveryUnsettled.
+    let group_endpoint = TransportEndpoint("wss://recovery-group.example".into());
+    peers.adapter.fail_endpoints_as(
+        vec![group_endpoint],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    peers
+        .coordinator
+        .send(SendIntent::SelfUpdate {
+            group_id: peers.group.clone(),
+        })
+        .await
+        .unwrap();
+
+    let mut effects = AccountDeviceEffects::default();
+    peers
+        .coordinator
+        .advance_group_recovery(&[], &mut effects)
+        .await
+        .unwrap();
+    assert!(effects.fanout.is_empty());
+
+    let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let refused_row = storage
+        .list_group_recoveries()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.role == GroupRecoveryRole::Coordinator)
+        .expect("coordinator row");
+    assert_eq!(
+        refused_row.commit_started_at, None,
+        "GroupRecoveryUnsettled refusal must not persist commit_started_at cooldown"
+    );
+    drop(storage);
+
+    // Clear the pending SelfUpdate, advance 10s (past expiry, well under 600s cooldown),
+    // and verify Bob can immediately start a fresh recovery without being locked out 10 minutes.
+    peers.adapter.fail_endpoints_as(
+        Vec::new(),
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    peers.wall.set(now + 10);
+    peers.coordinator.resume_outbound_fanouts().await.unwrap();
+    peers
+        .recipient
+        .retry_group_rejoin(&peers.group)
+        .unwrap();
+    let challenge = issue_recovery_challenge(&mut peers).await;
+    let alice_id = peers.coordinator.self_id();
+    let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let has_new_challenge = storage
+        .list_group_recoveries()
+        .unwrap()
+        .into_iter()
+        .any(|r| r.role == GroupRecoveryRole::Coordinator && r.expires_at > now + 10);
+    assert!(
+        has_new_challenge && !challenge.payload.is_empty(),
+        "coordinator must accept fresh recovery request within 600s after transient refusal {alice_id:?}"
+    );
+}
+
+#[tokio::test]
+async fn receive_recovery_request_prunes_expired_coordinator_jobs_before_capacity_check() {
+    use storage_sqlite::{
+        GroupRecoveryPhase, GroupRecoveryRecord, GroupRecoveryRole,
+        MAX_GROUP_RECOVERY_COORDINATOR_JOBS_PER_GROUP,
+    };
+
+    let mut peers = recovery_peers(0).await;
+    let alice_id = peers.coordinator.self_id();
+    let bob_id = peers.recipient.self_id();
+    let mut selected = peers.recipient.prepare_group_recovery().unwrap();
+    if selected == vec![bob_id] {
+        peers
+            .recipient
+            .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
+            .await
+            .unwrap();
+        peers.wall.set(peers.wall.now().0 + 601);
+        peers.coordinator.prepare_group_recovery().unwrap();
+        selected = peers.recipient.prepare_group_recovery().unwrap();
+    }
+    assert_eq!(selected, vec![alice_id.clone()]);
+    peers
+        .recipient
+        .advance_group_recovery(&[], &mut AccountDeviceEffects::default())
+        .await
+        .unwrap();
+    let request = peers.bob_adapter.publishes().pop().unwrap().message;
+
+    // Fill coordinator per-group capacity with expired coordinator jobs before ingesting Request.
+    let key = SqlCipherKey::new("live recovery cancellation key").unwrap();
+    let path = peers._dir.path().join("alice.sqlite");
+    let now = peers.wall.now().0;
+    let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    for i in 0..MAX_GROUP_RECOVERY_COORDINATOR_JOBS_PER_GROUP {
+        let req_id = [0x60_u8.wrapping_add(i as u8); 32];
+        storage
+            .put_group_recovery(&GroupRecoveryRecord {
+                group_id: peers.group.clone(),
+                request_id: req_id,
+                role: GroupRecoveryRole::Coordinator,
+                peer: MemberId::new(vec![0x30_u8.wrapping_add(i as u8); 32]),
+                leaf_index: 100 + i as u32,
+                local_state_token: None,
+                expires_at: now.saturating_sub(10),
+                retry_at: now.saturating_sub(10),
+                attempts: 1,
+                total_attempts: 1,
+                candidate_set_hash: None,
+                native_epoch: None,
+                observed_epoch: None,
+                remote_rearmed: false,
+                commit_started_at: None,
+                phase: GroupRecoveryPhase::Challenge,
+                message: cgka_traits::GroupRecoveryMessage {
+                    group_id: peers.group.clone(),
+                    request_id: req_id,
+                    expires_at: now.saturating_sub(10),
+                    body: cgka_traits::GroupRecoveryBody::Request {
+                        device_key_hash: [0x11; 32],
+                    },
+                },
+                outbound: None,
+                commit_id: None,
+            })
+            .unwrap();
+    }
+    drop(storage);
+
+    let received = peers
+        .coordinator
+        .ingest_delivery(&recovery_inbox_delivery(alice_id, request))
+        .await
+        .unwrap();
+    assert!(!received.left_object_unpersisted);
+
+    let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let live_challenges = storage
+        .list_group_recoveries()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.role == GroupRecoveryRole::Coordinator && r.expires_at > now)
+        .count();
+    assert_eq!(
+        live_challenges, 1,
+        "expired coordinator jobs must be pruned before capacity check so valid Request succeeds"
+    );
+}
