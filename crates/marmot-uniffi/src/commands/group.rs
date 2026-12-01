@@ -4,6 +4,7 @@
 //! builders are co-located here because the group commands are their only
 //! callers.
 
+#[cfg(feature = "app-performance-telemetry")]
 use std::time::Instant;
 
 use cgka_traits::GroupId;
@@ -69,6 +70,10 @@ pub struct CreateGroupOptionsFfi {
     /// Zero preserves the compatibility behavior: disappearing messages are
     /// disabled and retention is not a founding capability requirement.
     pub disappearing_message_secs: u64,
+    /// Founding member references to grant admin rights in the initial Welcome.
+    /// The creator is always an admin.
+    #[uniffi(default = [])]
+    pub initial_admins: Vec<String>,
 }
 
 /// Founding options for a new direct conversation. They never change a
@@ -107,6 +112,7 @@ impl From<CreateGroupOptionsFfi> for marmot_app::AppCreateGroupOptions {
             description: options.description.unwrap_or_default(),
             initial_image: options.initial_image.map(Into::into),
             disappearing_message_secs: options.disappearing_message_secs,
+            initial_admins: options.initial_admins,
             ..Default::default()
         }
     }
@@ -175,6 +181,7 @@ pub(crate) async fn group_details_for(
     account_ref: &str,
     group_id: &GroupId,
 ) -> Result<GroupDetailsFfi, MarmotKitError> {
+    #[cfg(feature = "app-performance-telemetry")]
     let started_at = Instant::now();
     let result = async {
         let snapshot = kit
@@ -184,6 +191,7 @@ pub(crate) async fn group_details_for(
         group_details_from_conversation_snapshot_ffi(snapshot)
     }
     .await;
+    #[cfg(feature = "app-performance-telemetry")]
     kit.runtime
         .record_group_details_read(started_at.elapsed(), result.is_ok());
     result
@@ -194,6 +202,7 @@ pub(crate) async fn group_conversation_snapshot_for(
     account_ref: &str,
     group_id: &GroupId,
 ) -> Result<GroupConversationSnapshotFfi, MarmotKitError> {
+    #[cfg(feature = "app-performance-telemetry")]
     let started_at = Instant::now();
     let result = async {
         let snapshot = kit
@@ -209,6 +218,7 @@ pub(crate) async fn group_conversation_snapshot_for(
         ))
     }
     .await;
+    #[cfg(feature = "app-performance-telemetry")]
     kit.runtime
         .record_group_conversation_snapshot_read(started_at.elapsed(), result.is_ok());
     result
@@ -2107,6 +2117,7 @@ mod tests {
             .group_management_state(account_ref.clone(), group_id_hex.clone())
             .await
             .expect("individual management state");
+        #[cfg(feature = "app-performance-telemetry")]
         let before = kit.app_performance_snapshot();
         let snapshot = kit
             .group_conversation_snapshot(account_ref.clone(), group_id_hex.clone())
@@ -2140,19 +2151,22 @@ mod tests {
             .expect_err("unknown group must retain typed error mapping");
         assert!(matches!(unknown, MarmotKitError::UnknownGroup { .. }));
 
-        let after = kit.app_performance_snapshot();
-        assert_eq!(
-            after.group_conversation_snapshot_read.attempts,
-            before.group_conversation_snapshot_read.attempts + 2
-        );
-        assert_eq!(
-            after.group_conversation_snapshot_read.successes,
-            before.group_conversation_snapshot_read.successes + 1
-        );
-        assert_eq!(
-            after.group_conversation_snapshot_read.failures,
-            before.group_conversation_snapshot_read.failures + 1
-        );
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let after = kit.app_performance_snapshot();
+            assert_eq!(
+                after.group_conversation_snapshot_read.attempts,
+                before.group_conversation_snapshot_read.attempts + 2
+            );
+            assert_eq!(
+                after.group_conversation_snapshot_read.successes,
+                before.group_conversation_snapshot_read.successes + 1
+            );
+            assert_eq!(
+                after.group_conversation_snapshot_read.failures,
+                before.group_conversation_snapshot_read.failures + 1
+            );
+        }
 
         kit.runtime.shutdown().await;
         let stopped = kit

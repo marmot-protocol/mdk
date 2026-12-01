@@ -452,6 +452,8 @@ mod migration_0231_link_chat_closed_count;
 mod migration_0232_epoch_gap_gen3;
 #[path = "migrations/0233_drop_gen2_recovery_tables.rs"]
 mod migration_0233_drop_gen2_recovery_tables;
+#[path = "migrations/0234_chat_list_unread_mentions.rs"]
+mod migration_0234_chat_list_unread_mentions;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1704,6 +1706,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0233_drop_gen2_recovery_tables",
         suspend_foreign_keys: &[],
         apply: migration_0233_drop_gen2_recovery_tables::apply,
+    },
+    Migration {
+        version: 234,
+        name: "0234_chat_list_unread_mentions",
+        suspend_foreign_keys: &[],
+        apply: migration_0234_chat_list_unread_mentions::apply,
     },
 ];
 

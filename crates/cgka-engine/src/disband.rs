@@ -152,6 +152,10 @@ impl<S: StorageProvider> Engine<S> {
             .retain(|_, (queued_group, _)| queued_group != &group_id);
         self.queued_intent_by_pending
             .retain(|_, (queued_group, _)| queued_group != &group_id);
+        if !preserve_staged_publish {
+            self.host_change_by_pending
+                .retain(|_, (queued_group, _)| queued_group != &group_id);
+        }
         self.drop_self_remove_auto_commit_schedules_for_group(&group_id);
         self.schedule_pending_convergence_group(&group_id);
         Ok(SendResult::DisbandRequested { request })
@@ -550,21 +554,13 @@ impl<S: StorageProvider> Engine<S> {
         )?;
         self.release_retired_deferred_peel_rows(&retired_deferred_rows);
 
-        self.transport_group_id_index
-            .retain(|_, mapped_group| mapped_group != group_id);
+        self.clear_group_runtime_shadow_state(group_id);
         // A disbanded group must be unroutable across restarts too; the
         // durable delete shares the in-memory retain's best-effort policy
         // (the tombstone keeps inbound handling terminal either way).
         let _ = self
             .storage
             .delete_transport_group_routes_for_group(group_id);
-        self.route_backfill_pending.remove(group_id);
-        self.pending_convergence_groups.remove(group_id);
-        self.pending_confirmation_replays.remove(group_id);
-        self.invalidate_deferred_peel_candidate_cache(group_id);
-        self.engine_metrics.forget_group(group_id);
-        self.leaving_groups.remove(group_id);
-        self.drop_self_remove_auto_commit_schedules_for_group(group_id);
         self.epoch_manager.mark_disbanded(group_id, epoch)?;
         self.push_group_state_change(
             group_id,
@@ -620,4 +616,482 @@ pub(crate) fn deduplicated_roster(
         .filter(|member| seen.insert(member.id.clone()))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonicalization::ConvergenceStatus;
+    use crate::engine::ScheduledSelfRemoveAutoCommit;
+    use crate::engine::test_support::{PassthroughPeeler, SeedProofSigner, signing_key};
+    use crate::{Engine, EngineBuilder, ManualConvergenceClock};
+    use cgka_traits::engine::{
+        CgkaEngine, CreateGroupRequest, GroupEvent, GroupStateChange, SendIntent,
+    };
+    use cgka_traits::engine_state::{EpochState, PendingStateRef};
+    use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
+    use cgka_traits::storage::{LeaveRequest, MessageStorage};
+    use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+    use cgka_traits::types::MessageId;
+    use std::sync::Arc;
+    use storage_sqlite::SqliteAccountStorage;
+
+    fn test_engine(
+        seed: &[u8],
+    ) -> (
+        Engine<SqliteAccountStorage>,
+        SqliteAccountStorage,
+        Arc<ManualConvergenceClock>,
+    ) {
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let clock = Arc::new(ManualConvergenceClock::new(1_000, 10_000));
+        let key = signing_key(seed);
+        let engine = EngineBuilder::new(storage.clone())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(Arc::new(SeedProofSigner(key)))
+            .peeler(Box::new(PassthroughPeeler))
+            .convergence_clock(clock.clone())
+            .build()
+            .unwrap();
+        (engine, storage, clock)
+    }
+
+    async fn create_solo_current_group(
+        engine: &mut Engine<SqliteAccountStorage>,
+        name: &str,
+    ) -> GroupId {
+        let (group_id, created) = engine
+            .create_group(CreateGroupRequest {
+                name: name.into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
+        engine.drain_events();
+        group_id
+    }
+
+    fn seed_deferred_peel_row(
+        engine: &mut Engine<SqliteAccountStorage>,
+        storage: &SqliteAccountStorage,
+        group_id: &GroupId,
+        msg_id: MessageId,
+        payload_len: usize,
+    ) -> usize {
+        let raw = TransportMessage {
+            id: msg_id.clone(),
+            payload: vec![0xaa; payload_len],
+            timestamp: Timestamp(0),
+            causal_deps: vec![],
+            source: TransportSource("test".into()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+        };
+        let encoded = StoredMessagePayload::RawTransport(raw).encode().unwrap();
+        let encoded_len = encoded.len();
+        let record = MessageRecord {
+            id: msg_id.clone(),
+            group_id: group_id.clone(),
+            epoch: EpochId(9),
+            state: MessageState::PeelDeferred,
+            payload: encoded,
+            deferred_peel: None,
+        };
+        storage.put_message(&record).unwrap();
+        engine.ensure_peel_deferred_usage_initialized().unwrap();
+        engine.note_peel_deferred_row_persisted(group_id, &msg_id, encoded_len);
+        encoded_len
+    }
+
+    fn populate_shadow_state_for_group(
+        engine: &mut Engine<SqliteAccountStorage>,
+        storage: &SqliteAccountStorage,
+        group_id: &GroupId,
+        tag: u8,
+        deferred_bytes: usize,
+    ) -> usize {
+        // Ensure `mls_group_cache` is warm for the group.
+        let _ = engine.load_mls_group(group_id).unwrap();
+        engine.route_backfill_pending.insert(group_id.clone());
+        engine.pending_convergence_groups.insert(group_id.clone());
+        engine.pending_confirmation_replays.insert(group_id.clone());
+        engine.leaving_groups.insert(group_id.clone());
+        engine.leave_requests.insert(
+            group_id.clone(),
+            LeaveRequest {
+                group_id: group_id.clone(),
+                requested_at_ms: 42,
+                last_proposed_epoch: Some(EpochId(0)),
+                blocked: None,
+            },
+        );
+        engine.valid_proposal_groups.insert(group_id.clone());
+        let schedule_id = MessageId::new(vec![tag, 0x10]);
+        engine.scheduled_self_remove_auto_commits.insert(
+            schedule_id.clone(),
+            ScheduledSelfRemoveAutoCommit {
+                group_id: group_id.clone(),
+                proposal_id: schedule_id,
+                source_epoch: EpochId(0),
+                due_at_ms: 500,
+            },
+        );
+        let tracked_deferred_bytes = seed_deferred_peel_row(
+            engine,
+            storage,
+            group_id,
+            MessageId::new(vec![tag, 0x20]),
+            deferred_bytes,
+        );
+        engine.engine_metrics.note_applied_selection(
+            group_id,
+            ConvergenceStatus::Settled,
+            0,
+            1,
+            &format!("branch-{tag}"),
+            1_000,
+        );
+        let msg_key = MessageId::new(vec![tag, 0x30]);
+        let intent_id = MessageId::new(vec![tag, 0x31]);
+        engine
+            .queued_intent_by_message
+            .insert(msg_key, (group_id.clone(), intent_id.clone()));
+        let pending_ref = PendingStateRef::new(u64::from(tag) * 100 + 1);
+        engine
+            .queued_intent_by_pending
+            .insert(pending_ref, (group_id.clone(), intent_id));
+        engine.host_change_by_pending.insert(
+            PendingStateRef::new(u64::from(tag) * 100 + 2),
+            (group_id.clone(), "update_group_data"),
+        );
+        engine
+            .unfinished_staging_cleanups
+            .record(group_id.clone(), vec![]);
+        engine.canonical_replays.insert(
+            group_id.clone(),
+            crate::openmls_projection::CanonicalReplay::test_placeholder(storage, group_id),
+        );
+        engine.peel_replays.insert(
+            group_id.clone(),
+            crate::openmls_projection::PeelReplay::test_placeholder(storage, group_id),
+        );
+        tracked_deferred_bytes
+    }
+
+    #[tokio::test]
+    async fn disband_settlement_clears_group_runtime_shadow_state_without_touching_sibling_groups()
+    {
+        let (mut engine, storage, clock) = test_engine(b"disband-shadow-state");
+        let disbanded_group = create_solo_current_group(&mut engine, "disbanded").await;
+        let sibling_group = create_solo_current_group(&mut engine, "sibling").await;
+
+        engine
+            .send(SendIntent::Disband {
+                group_id: disbanded_group.clone(),
+            })
+            .await
+            .unwrap();
+        let prepared = engine.advance_convergence(&disbanded_group).await.unwrap();
+        let pending = match prepared.as_slice() {
+            [SendResult::GroupEvolution { pending, .. }] => *pending,
+            other => panic!("expected one prepared disband commit, got {other:?}"),
+        };
+        engine.confirm_published(pending).await.unwrap();
+        engine.drain_events();
+
+        // Populate every shadow map on both groups right before convergence settles the disband.
+        let disbanded_deferred_bytes =
+            populate_shadow_state_for_group(&mut engine, &storage, &disbanded_group, 1, 128);
+        let sibling_deferred_bytes =
+            populate_shadow_state_for_group(&mut engine, &storage, &sibling_group, 2, 256);
+        assert!(
+            engine
+                .unfinished_staging_cleanups
+                .pending_refs(&disbanded_group)
+                .is_some()
+        );
+        assert!(engine.canonical_replays.contains_key(&disbanded_group));
+        assert!(engine.peel_replays.contains_key(&disbanded_group));
+        assert!(
+            engine
+                .unfinished_staging_cleanups
+                .pending_refs(&sibling_group)
+                .is_some()
+        );
+        assert!(engine.canonical_replays.contains_key(&sibling_group));
+        assert!(engine.peel_replays.contains_key(&sibling_group));
+        assert_eq!(
+            engine.deferred_peel_account.tracked_bytes(),
+            disbanded_deferred_bytes + sibling_deferred_bytes
+        );
+
+        assert!(
+            engine
+                .advance_convergence(&disbanded_group)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        clock.advance_ms(1_000);
+        assert!(
+            engine
+                .advance_convergence(&disbanded_group)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            engine.epoch_state(&disbanded_group),
+            Some(EpochState::Disbanded(_))
+        ));
+
+        // Disband settlement event must still be delivered (events_buf not cleared).
+        let events = engine.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            GroupEvent::GroupStateChanged {
+                group_id,
+                change: GroupStateChange::GroupDisbanded,
+                ..
+            } if group_id == &disbanded_group
+        )));
+
+        // Deferred-peel account bytes for disbanded_group were retired before removing deferred_peel.
+        assert_eq!(
+            engine.deferred_peel_account.tracked_bytes(),
+            sibling_deferred_bytes,
+            "disband settlement must release deferred-peel account bytes before clearing deferred_peel"
+        );
+
+        // Every runtime shadow entry for disbanded_group must be cleared.
+        assert!(!engine.mls_group_cache.contains_group(&disbanded_group));
+        assert!(
+            !engine
+                .transport_group_id_index
+                .values()
+                .any(|mapped| mapped == &disbanded_group)
+        );
+        assert!(!engine.route_backfill_pending.contains(&disbanded_group));
+        assert!(!engine.pending_convergence_groups.contains(&disbanded_group));
+        assert!(
+            !engine
+                .pending_confirmation_replays
+                .contains(&disbanded_group)
+        );
+        assert!(
+            engine
+                .unfinished_staging_cleanups
+                .pending_refs(&disbanded_group)
+                .is_none()
+        );
+        assert!(!engine.leaving_groups.contains(&disbanded_group));
+        assert!(!engine.leave_requests.contains_key(&disbanded_group));
+        assert!(!engine.valid_proposal_groups.contains(&disbanded_group));
+        assert!(
+            !engine
+                .scheduled_self_remove_auto_commits
+                .values()
+                .any(|entry| entry.group_id == disbanded_group)
+        );
+        assert!(!engine.deferred_peel.contains_key(&disbanded_group));
+        assert!(!engine.canonical_replays.contains_key(&disbanded_group));
+        assert!(!engine.peel_replays.contains_key(&disbanded_group));
+        assert!(!engine.engine_metrics.has_group_state(&disbanded_group));
+        assert!(
+            !engine
+                .queued_intent_by_message
+                .values()
+                .any(|(group, _)| group == &disbanded_group)
+        );
+        assert!(
+            !engine
+                .queued_intent_by_pending
+                .values()
+                .any(|(group, _)| group == &disbanded_group)
+        );
+        assert!(
+            !engine
+                .host_change_by_pending
+                .values()
+                .any(|(group, _)| group == &disbanded_group)
+        );
+
+        // Sibling group's shadow state must remain untouched.
+        assert!(engine.mls_group_cache.contains_group(&sibling_group));
+        assert!(
+            engine
+                .transport_group_id_index
+                .values()
+                .any(|mapped| mapped == &sibling_group)
+        );
+        assert!(engine.route_backfill_pending.contains(&sibling_group));
+        assert!(engine.pending_convergence_groups.contains(&sibling_group));
+        assert!(engine.pending_confirmation_replays.contains(&sibling_group));
+        assert!(
+            engine
+                .unfinished_staging_cleanups
+                .pending_refs(&sibling_group)
+                .is_some()
+        );
+        assert!(engine.leaving_groups.contains(&sibling_group));
+        assert!(engine.leave_requests.contains_key(&sibling_group));
+        assert!(engine.valid_proposal_groups.contains(&sibling_group));
+        assert!(
+            engine
+                .scheduled_self_remove_auto_commits
+                .values()
+                .any(|entry| entry.group_id == sibling_group)
+        );
+        assert!(engine.deferred_peel.contains_key(&sibling_group));
+        assert!(engine.canonical_replays.contains_key(&sibling_group));
+        assert!(engine.peel_replays.contains_key(&sibling_group));
+        assert!(engine.engine_metrics.has_group_state(&sibling_group));
+        assert!(
+            engine
+                .queued_intent_by_message
+                .values()
+                .any(|(group, _)| group == &sibling_group)
+        );
+        assert!(
+            engine
+                .queued_intent_by_pending
+                .values()
+                .any(|(group, _)| group == &sibling_group)
+        );
+        assert!(
+            engine
+                .host_change_by_pending
+                .values()
+                .any(|(group, _)| group == &sibling_group)
+        );
+    }
+
+    #[tokio::test]
+    async fn disband_request_and_local_termination_clear_stale_shadow_entries() {
+        let (mut engine, _storage, _clock) = test_engine(b"disband-request-termination");
+        let group_unblocked = create_solo_current_group(&mut engine, "unblocked").await;
+        let group_staged = create_solo_current_group(&mut engine, "staged").await;
+        let group_terminated = create_solo_current_group(&mut engine, "terminated").await;
+        let sibling_group = create_solo_current_group(&mut engine, "sibling").await;
+
+        // 1. do_request_disband with !preserve_staged_publish clears host_change_by_pending
+        //    while keeping unfinished_staging_cleanups for prepare_pending_disband.
+        engine.host_change_by_pending.insert(
+            PendingStateRef::new(901),
+            (group_unblocked.clone(), "update_group_data"),
+        );
+        engine.host_change_by_pending.insert(
+            PendingStateRef::new(902),
+            (sibling_group.clone(), "update_group_data"),
+        );
+        engine
+            .unfinished_staging_cleanups
+            .record(group_unblocked.clone(), vec![]);
+        engine.do_request_disband(group_unblocked.clone()).unwrap();
+        assert!(
+            !engine
+                .host_change_by_pending
+                .values()
+                .any(|(group, _)| group == &group_unblocked),
+            "disband request must drop stale host_change_by_pending when no publish is preserved"
+        );
+        assert!(
+            engine
+                .unfinished_staging_cleanups
+                .pending_refs(&group_unblocked)
+                .is_some(),
+            "disband request must keep unfinished_staging_cleanups for prepare_pending_disband"
+        );
+        assert!(
+            engine
+                .host_change_by_pending
+                .values()
+                .any(|(group, _)| group == &sibling_group)
+        );
+
+        // 2. do_request_disband with preserve_staged_publish keeps the live staged PendingPublish's host change.
+        let staged = engine
+            .send_host_change_with_audit_context(
+                SendIntent::UpdateGroupData {
+                    group_id: group_staged.clone(),
+                    name: Some("in-flight".into()),
+                    description: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let staged_pending = match staged {
+            SendResult::GroupEvolution { pending, .. } => pending,
+            other => panic!("expected GroupEvolution, got {other:?}"),
+        };
+        assert!(engine.host_change_by_pending.contains_key(&staged_pending));
+        engine.do_request_disband(group_staged.clone()).unwrap();
+        assert!(
+            engine.host_change_by_pending.contains_key(&staged_pending),
+            "preserved staged publish must retain its host_change_by_pending entry"
+        );
+
+        // 3. finish_local_group_termination clears valid_proposal_groups and queue/host-change maps
+        //    while preserving transport routes and cached MLS group state for potential restoration.
+        let _ = engine.load_mls_group(&group_terminated).unwrap();
+        engine
+            .valid_proposal_groups
+            .insert(group_terminated.clone());
+        engine.valid_proposal_groups.insert(sibling_group.clone());
+        engine.queued_intent_by_message.insert(
+            MessageId::new(vec![0x71]),
+            (group_terminated.clone(), MessageId::new(vec![0x72])),
+        );
+        engine.queued_intent_by_pending.insert(
+            PendingStateRef::new(903),
+            (group_terminated.clone(), MessageId::new(vec![0x73])),
+        );
+        engine.host_change_by_pending.insert(
+            PendingStateRef::new(904),
+            (group_terminated.clone(), "update_group_data"),
+        );
+
+        engine
+            .discard_queued_outbound_intents_with_termination(&group_terminated, true)
+            .unwrap();
+
+        assert!(!engine.valid_proposal_groups.contains(&group_terminated));
+        assert!(
+            !engine
+                .queued_intent_by_message
+                .values()
+                .any(|(group, _)| group == &group_terminated)
+        );
+        assert!(
+            !engine
+                .queued_intent_by_pending
+                .values()
+                .any(|(group, _)| group == &group_terminated)
+        );
+        assert!(
+            !engine
+                .host_change_by_pending
+                .values()
+                .any(|(group, _)| group == &group_terminated)
+        );
+        assert!(engine.valid_proposal_groups.contains(&sibling_group));
+        assert!(
+            engine.mls_group_cache.contains_group(&group_terminated),
+            "terminated copy may still restore on a rival branch"
+        );
+        assert!(
+            engine
+                .transport_group_id_index
+                .values()
+                .any(|mapped| mapped == &group_terminated),
+            "terminated copy keeps its route index for rival-branch convergence"
+        );
+    }
 }

@@ -8,13 +8,15 @@
 //! includes the inactive interval before a later sign-in executes it.
 
 use super::*;
-use marmot_observability::Observation;
-use marmot_observability::PerformanceRecorder;
+#[cfg(feature = "app-performance-telemetry")]
+use marmot_observability::{Observation, PerformanceRecorder};
 
+#[cfg(feature = "app-performance-telemetry")]
 const OBSERVATION_LIMIT: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct LocalSubmissionQueue {
+    #[cfg(feature = "app-performance-telemetry")]
     observations: HashMap<(String, String, String), QueueObservation>,
     // Weak entries coordinate only live local operations. Dead entries are
     // pruned on lookup; sign-out/worker replacement cannot create a second
@@ -22,11 +24,13 @@ pub(super) struct LocalSubmissionQueue {
     gates: HashMap<String, std::sync::Weak<Mutex<()>>>,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 pub(super) struct QueueObservation {
     started: Instant,
     observation: Observation,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl QueueObservation {
     pub(super) fn finish(self, telemetry: &PerformanceRecorder) {
         telemetry.record(
@@ -51,6 +55,7 @@ impl LocalSubmissionQueue {
 
     /// Register only a newly committed admission. A repeated token cannot reset
     /// the first admission instant, even if the worker has already selected it.
+    #[cfg(feature = "app-performance-telemetry")]
     pub(super) fn admitted(
         &mut self,
         account: &str,
@@ -76,6 +81,7 @@ impl LocalSubmissionQueue {
         );
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     pub(super) fn take(
         &mut self,
         account: &str,
@@ -86,11 +92,13 @@ impl LocalSubmissionQueue {
             .remove(&(account.to_owned(), group.to_owned(), message.to_owned()))
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     pub(super) fn cancel_account(&mut self, account: &str) {
         self.observations
             .retain(|(owner, _, _), _| owner != account);
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     pub(super) fn clear(&mut self) {
         self.observations.clear();
     }

@@ -1289,3 +1289,53 @@ async fn a_withdrawn_welcome_named_by_id_stays_unsent() {
     assert!(effects.failures.is_empty());
     assert!(staged_welcome_publishes(&invite.adapter).is_empty());
 }
+
+#[tokio::test]
+async fn plan_welcome_route_lookups_does_not_prune_before_welcome_store_read() {
+    let dir = relaxed_storage_dir().unwrap();
+    let mut invite = retained_invite(dir.path()).await;
+    invite.route_carol(false);
+    invite.confirm_commit().await;
+
+    // Reopen so `welcome_store_read == false` and `watched_welcomes == []`.
+    invite.reopen(dir.path(), |cfg| cfg, Arc::new(MockSealer));
+
+    // Explicit delivery fails routing for `carol_id`, populating `welcome_route_retries`
+    // while `welcome_store_read` is still false.
+    invite
+        .runtime
+        .deliver_owed_welcomes_with_audit_context(
+            std::slice::from_ref(&invite.welcome.id),
+            invite.group_id.clone(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    // Planning lookups for another running recipient before maintenance reads the
+    // store must NOT prune `carol_id`'s retry state or start a spurious lookup.
+    let other_recipient = MemberId::new(vec![0x99; 32]);
+    let early_plan = invite
+        .runtime
+        .plan_welcome_route_lookups(4, &[other_recipient])
+        .unwrap();
+    assert!(
+        early_plan.start.is_empty(),
+        "unwatched recipient must not start before welcome store read: {early_plan:?}"
+    );
+
+    // Install Carol's route WITHOUT releasing lookup, then run maintenance at `now`.
+    // Because Carol's 10-minute backoff survived the early `plan_welcome_route_lookups`,
+    // maintenance must still hold Carol inside the 10-minute window.
+    invite.route_carol(true);
+    invite.runtime.run_due_maintenance().await.unwrap();
+    assert!(
+        staged_welcome_publishes(&invite.adapter).is_empty(),
+        "carol's 10-minute route backoff must survive pre-store-read lookup planning"
+    );
+
+    // Once maintenance has read the store (`carol` is now in `owed`), the preserved
+    // owed lookup surfaces on the next `plan_welcome_route_lookups`.
+    let plan = invite.runtime.plan_welcome_route_lookups(4, &[]).unwrap();
+    assert_eq!(plan.start, vec![invite.carol_id.clone()]);
+}

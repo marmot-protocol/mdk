@@ -4426,3 +4426,538 @@ async fn secondary_relays_expire_after_24h_on_confirmed_commit_and_accepted_app_
         );
     }
 }
+
+#[derive(Debug)]
+struct TestWallClockMs(AtomicU64);
+
+impl TestWallClockMs {
+    fn new(now_ms: u64) -> Self {
+        Self(AtomicU64::new(now_ms))
+    }
+
+    fn set_ms(&self, now_ms: u64) {
+        self.0.store(now_ms, Ordering::Relaxed);
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        self.0.fetch_add(delta_ms, Ordering::Relaxed);
+    }
+}
+
+impl WallClock for TestWallClockMs {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(Ordering::Relaxed) / 1_000)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+struct ClockAdvancingFailureAdapter {
+    inner: RecordingAdapter,
+    wall: Arc<TestWallClockMs>,
+    advance_per_publish_ms: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl TransportAdapter for ClockAdvancingFailureAdapter {
+    async fn activate_account(
+        &self,
+        activation: TransportAccountActivation,
+    ) -> Result<(), TransportAdapterError> {
+        self.inner.activate_account(activation).await
+    }
+
+    async fn sync_account_groups(
+        &self,
+        sync: TransportGroupSync,
+    ) -> Result<(), TransportAdapterError> {
+        self.inner.sync_account_groups(sync).await
+    }
+
+    async fn deactivate_account(&self, account_id: &MemberId) -> Result<(), TransportAdapterError> {
+        self.inner.deactivate_account(account_id).await
+    }
+
+    async fn publish(
+        &self,
+        request: TransportPublishRequest,
+    ) -> Result<TransportPublishReport, TransportAdapterError> {
+        let delta = self.advance_per_publish_ms.load(Ordering::Relaxed);
+        if delta > 0 {
+            self.wall.advance_ms(delta);
+        }
+        self.inner.publish(request).await
+    }
+
+    async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
+        self.inner.receive().await
+    }
+
+    async fn read_back(
+        &self,
+        account_id: &MemberId,
+        message: &TransportMessage,
+        endpoints: &[TransportEndpoint],
+    ) -> Vec<TransportReadBack> {
+        self.inner.read_back(account_id, message, endpoints).await
+    }
+
+    async fn commit_size_refusals(
+        &self,
+        message: &TransportMessage,
+        target: &TransportPublishTarget,
+    ) -> Vec<TransportEndpointFailure> {
+        self.inner.commit_size_refusals(message, target).await
+    }
+
+    async fn size_class_over_known_limits(
+        &self,
+        message: &TransportMessage,
+        target: &TransportPublishTarget,
+    ) -> Option<cgka_traits::EventSizeClass> {
+        self.inner
+            .size_class_over_known_limits(message, target)
+            .await
+    }
+
+    async fn size_class_over_event_len(
+        &self,
+        event_len: usize,
+        target: &TransportPublishTarget,
+    ) -> Option<cgka_traits::EventSizeClass> {
+        self.inner
+            .size_class_over_event_len(event_len, target)
+            .await
+    }
+
+    async fn publish_commit(
+        &self,
+        request: TransportPublishRequest,
+    ) -> Result<TransportPublishReport, TransportAdapterError> {
+        let delta = self.advance_per_publish_ms.load(Ordering::Relaxed);
+        if delta > 0 {
+            self.wall.advance_ms(delta);
+        }
+        self.inner.publish_commit(request).await
+    }
+}
+
+/// Offline connect/publish failures taking >= 5s on a below-quorum / `Pending`
+/// fanout must refresh the target's retry clock on failure so `outbound_fanout_retry_delay_ms`
+/// schedules a full 5s cooldown instead of `Some(0)` tight-spinning, while
+/// strictly preserving `first_attempt_at_ms`.
+#[tokio::test]
+async fn offline_slow_pending_fanout_failure_schedules_full_cooldown_without_spin() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("offline slow spin key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"offline-spin-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "offline spin".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let relay = TransportEndpoint("wss://offline-slow.example".into());
+    let routing = StaticTransportRouting::new(vec![]).with_group_route(
+        group.clone(),
+        group.as_slice().to_vec(),
+        vec![relay.clone()],
+    );
+    let recording = RecordingAdapter::default();
+    recording.fail_endpoints_as(
+        vec![relay],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let start_ms = 500_000_000_u64;
+    let wall = Arc::new(TestWallClockMs::new(start_ms));
+    let advance_per_publish_ms = Arc::new(AtomicU64::new(7_000));
+    let adapter = ClockAdvancingFailureAdapter {
+        inner: recording.clone(),
+        wall: wall.clone(),
+        advance_per_publish_ms: advance_per_publish_ms.clone(),
+    };
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter,
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("offline slow".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(recording.publishes().len(), 1);
+    assert_eq!(wall.now_ms(), start_ms + 7_000);
+
+    // Must schedule full 5_000ms cooldown from the failure completion timestamp, NOT Some(0)!
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(5_000)
+    );
+    let stored = runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].first_attempt_at_ms(),
+        Some(start_ms),
+        "first_attempt_at_ms must stay at original attempt start"
+    );
+
+    // Resuming just before +5_000ms must send zero retries.
+    wall.advance_ms(4_999);
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(1)
+    );
+    runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(recording.publishes().len(), 1);
+
+    // Advancing the final 1ms fires one retry, which again advances 7s and cools down 5s.
+    wall.advance_ms(1);
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(0)
+    );
+    runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(recording.publishes().len(), 2);
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(5_000)
+    );
+    assert_eq!(
+        runtime.session().outbound_fanouts_for_group(&group).unwrap()[0].first_attempt_at_ms(),
+        Some(start_ms)
+    );
+}
+
+/// Sub-second precision in `drive_outbound_fanout` and `undelivered_commits_in`:
+/// when a commit's attempt was recorded at a sub-second ms (`100_350ms`), its
+/// 5s retry must fire at `105_350ms` (with zero spin iterations when
+/// `outbound_fanout_retry_delay_ms` returns `Some(0)`), and secondary retention
+/// expiry must honor sub-second ms consistently across both methods.
+#[tokio::test]
+async fn subsecond_frozen_fanout_retry_fires_once_at_due_ms_without_spin() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("subsecond precision key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"subsec-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "subsecond".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let fast = TransportEndpoint("wss://subsec-fast.example".into());
+    let slow = TransportEndpoint("wss://subsec-slow.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![fast, slow.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    adapter.fail_endpoints_as(
+        vec![slow],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let start_ms = 500_000_350_u64;
+    let wall = Arc::new(TestWallClockMs::new(start_ms));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("subsecond".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let stored = runtime
+        .session()
+        .outbound_fanouts_for_group(&group)
+        .unwrap();
+    assert_eq!(stored[0].created_at_ms(), start_ms);
+    let before = adapter.publishes().len();
+
+    // 1ms before due (at 500_005_349ms): delay is Some(1), resume publishes nothing.
+    wall.set_ms(start_ms + 4_999);
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(1)
+    );
+    runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(adapter.publishes().len(), before);
+
+    // At exact due ms (500_005_350ms): delay is Some(0), resume MUST fire once immediately.
+    wall.set_ms(start_ms + 5_000);
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(0)
+    );
+    runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(
+        adapter.publishes().len(),
+        before + 1,
+        "retry must execute at exact due millisecond without spinning on truncated seconds"
+    );
+    assert_eq!(
+        runtime.outbound_fanout_retry_delay_ms(&group).unwrap(),
+        Some(10_000),
+        "second failure on confirmed secondary relay enters 10s backoff"
+    );
+
+    // At 24h sub-second retention boundary (`first_accepted_ms + 24h`), both
+    // undelivered_commits_in and drive_outbound_fanout see the exact ms expiry.
+    let first_accepted_ms = stored[0].first_acceptance_observation().unwrap().at_ms;
+    let ttl_ms = 24 * 60 * 60 * 1_000;
+    wall.set_ms(first_accepted_ms + ttl_ms - 1);
+    let (before_ttl, _) = runtime.undelivered_commits_in(&group, None).unwrap();
+    assert_eq!(before_ttl.len(), 1);
+    assert_eq!(before_ttl[0].owed_endpoints.len(), 1);
+
+    wall.set_ms(first_accepted_ms + ttl_ms);
+    let (at_ttl, _) = runtime.undelivered_commits_in(&group, None).unwrap();
+    assert!(
+        at_ttl.is_empty(),
+        "undelivered_commits_in must expire secondary target at exact sub-second TTL"
+    );
+    let publishes_at_ttl = adapter.publishes().len();
+    runtime.resume_outbound_fanouts().await.unwrap();
+    assert_eq!(adapter.publishes().len(), publishes_at_ttl);
+    assert!(
+        runtime
+            .session()
+            .outbound_fanouts_for_group(&group)
+            .unwrap()
+            .is_empty(),
+        "drive_outbound_fanout must retire expired secondary target at exact sub-second TTL"
+    );
+}
+
+/// #3867: while an in-flight detached secondary tail owns the only outstanding
+/// targets of a confirmed fanout, `has_pending_outbound_fanouts` must return
+/// `false`, matching `outbound_fanout_retry_delay_ms == Ok(None)`. Once the
+/// tail is abandoned, `has_pending_outbound_fanouts` becomes `true` again.
+#[tokio::test]
+async fn detached_fanout_tail_excludes_reserved_targets_from_has_pending_outbound_fanouts() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("detached tail pending check key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"tail-pend-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "tail pending".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let slow = TransportEndpoint("wss://tail-pend-slow.example".into());
+    let fast = TransportEndpoint("wss://tail-pend-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            group.clone(),
+            group.as_slice().to_vec(),
+            vec![slow.clone(), fast],
+        );
+    let adapter = RecordingAdapter::default();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() = Some((slow, gate.clone()));
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter,
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        wall,
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+
+    runtime
+        .send(SendIntent::UpdateGroupData {
+            group_id: group.clone(),
+            name: Some("tail pending updated".into()),
+            description: None,
+        })
+        .await
+        .unwrap();
+    let tail = runtime
+        .take_prepared_outbound_fanout_tails()
+        .into_iter()
+        .next()
+        .expect("slow secondary relay must detach");
+
+    assert_eq!(runtime.outbound_fanout_retry_delay_ms(&group).unwrap(), None);
+    assert!(
+        !runtime.has_pending_outbound_fanouts(&group).unwrap(),
+        "reserved detached tail targets must not keep has_pending_outbound_fanouts true"
+    );
+
+    // Abandoning the tail releases the reservation so durable Attempting is retryable again.
+    runtime.abandon_outbound_fanout_tail(tail.message_id(), tail.target_indexes());
+    assert!(
+        runtime.has_pending_outbound_fanouts(&group).unwrap(),
+        "abandoned tail leaves unreserved Attempting target pending"
+    );
+    gate.add_permits(1);
+    drop(tail);
+}
+
+/// `absorb_account_effects` must preserve `other.fanout` so maintenance passes
+/// return `OutboundFanoutOutcome` values to callers.
+#[tokio::test]
+async fn maintenance_effects_preserve_outbound_fanout_outcomes() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("maintenance fanout outcomes key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"maint-fanout-alice");
+    let created = alice
+        .create_group(CreateGroupRequest {
+            name: "maint fanout".into(),
+            description: String::new(),
+            members: vec![],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap();
+    let group = created.group_id;
+    let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+        panic!("expected group creation");
+    };
+    alice.confirm_published(pending).await.unwrap();
+
+    let relay = TransportEndpoint("wss://maint-fanout.example".into());
+    let routing = StaticTransportRouting::new(vec![]).with_group_route(
+        group.clone(),
+        group.as_slice().to_vec(),
+        vec![relay.clone()],
+    );
+    let adapter = RecordingAdapter::default();
+    adapter.fail_endpoints_as(
+        vec![relay],
+        TransportEndpointFailureKind::RetryableUnavailable,
+    );
+    let wall = Arc::new(TestWallClock::new(200_000));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_timing(MaintenanceTiming::immediate())
+    .with_maintenance_sources(
+        wall.clone(),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+
+    // Enroll a due jitter manual obligation so `run_due_maintenance` stages a
+    // self-update whose initial publish fails retryably (`PendingPublication`).
+    let obligation_id = cgka_traits::MessageId::new(vec![0x5A; 32]);
+    runtime
+        .session()
+        .put_maintenance_obligation(&cgka_traits::maintenance::MaintenanceObligation {
+            id: obligation_id.clone(),
+            group_id: group.clone(),
+            trigger: cgka_traits::MaintenanceTrigger::Manual,
+            phase: cgka_traits::MaintenancePhase::Jitter,
+            created_at: Timestamp(100_000),
+            operational_target_at: None,
+            overdue: false,
+            eose_deadline_at: None,
+            grace_until: None,
+            quiet_since: Some(Timestamp(100_000)),
+            own_leaf_baseline_hash: Some(runtime.session().own_leaf_hash(&group).unwrap()),
+            sampled_jitter_ms: 0,
+            not_before: Some(Timestamp(0)),
+            attempt_count: 0,
+            semantic_rearm_count: 0,
+            last_failure_code: None,
+        })
+        .unwrap();
+    let initial_maint = runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(initial_maint.fanout.len(), 1);
+    assert!(!initial_maint.fanout[0].mls_confirmed);
+    assert_eq!(
+        runtime
+            .session()
+            .maintenance_obligation(&obligation_id)
+            .unwrap()
+            .unwrap()
+            .phase,
+        cgka_traits::MaintenancePhase::PendingPublication
+    );
+
+    // Let the relay accept on the maintenance retry and run maintenance.
+    adapter.fail_endpoints_as(Vec::new(), TransportEndpointFailureKind::RetryableUnavailable);
+    wall.set(200_010);
+    let maint_effects = runtime.run_due_maintenance().await.unwrap();
+    assert_eq!(
+        maint_effects.fanout.len(),
+        1,
+        "maintenance must preserve resumed OutboundFanoutOutcome values"
+    );
+    assert!(maint_effects.fanout[0].mls_confirmed);
+    assert_eq!(maint_effects.fanout[0].accepted_targets, 1);
+}

@@ -2,6 +2,60 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.20.0 - 2026-12-01
+
+### Breaking changes
+
+- `StoredMessagePayload::OutboundWelcome` gains `expiry: Option<message::WelcomeExpiry>`, the durable expiry mark
+  of an owed outbound Welcome (mdk#3589), stored as payload variant 16; a Welcome without one keeps its bytes, and a
+  staged Welcome never carries one. `welcome_expiry` and `with_welcome_expiry` read and set it.
+- `OpenMlsContentFilter::NoOpenMlsMessage` lets a listing read only rows whose payload carries no OpenMLS message,
+  such as retained outbound Welcomes.
+- `RosterTagKeyStorage` gains `renew_roster_tag_keys`, which moves the sighting time of a slot's unexpired keys in one
+  step and keeps their order (mdk#3679).
+- `SendIntent::AppMessage` gains `only_to_members`: the member accounts the payload may reach. The engine checks the
+  group's member accounts when it encrypts, so a send queued while an Add merged is refused
+  (`EngineError::AppMessageNewMembers`, new) rather than sent to the new member. `None` keeps today's behavior.
+- `OutboundIntentStorage::retire_refused_queued_outbound_intent` (defaulting to a delete) retires a queued intent the
+  settled state refused, given the refusal's kind, so a host's storage can settle its own state in the same
+  transaction.
+- `MARMOT_APP_EVENT_KIND_AGENT_ACTIVITY` and `MARMOT_APP_EVENT_KIND_AGENT_OPERATION` become
+  `MARMOT_APP_EVENT_KIND_AGENT_ITEM` and `MARMOT_APP_EVENT_KIND_AGENT_REQUEST`, and the old shape's tag constants
+  (`AGENT_ACTIVITY_STATUS_TAG`, `AGENT_OPERATION_*_TAG`) are removed.
+- The account inbox leaves `TransportPeeler` for the new async `InboxSealer` (mdk#3498): `peel_welcome`,
+  `wrap_welcome`, `wrap_welcome_with_metadata` and `wrap_group_recovery` are gone, and the remaining group-message
+  methods are synchronous. `SendResult`'s and `AutoPublish`'s `welcomes` are unsealed `OutboundWelcome`s; a caller
+  seals each and returns it as a `SealedWelcome`. `CgkaEngine::ingest` answers `IngestOutcome::InboxSealed` for a
+  Welcome addressed to this client, finished by the new `ingest_unsealed`; `join_welcome` takes the unsealed
+  content. `StoredMessagePayload::UnsealedWelcome` (tag 17) holds a Welcome until it is bound or, for a founding
+  Welcome, its delivery deadline passes.
+  `WelcomeSizeCheck::oversized_welcome` takes `OutboundWelcome`s, and `TransportAdapter::size_class_over_event_len`
+  judges an event by its length.
+- Implement `EntropySource::fill_bytes` to supply entropy (mdk#3497). The default `next_u64` reads eight
+  little-endian bytes from that source.
+- `RosterTagKeyStorage` gains `hold_roster_tag_keys_as_removed`, which marks a slot's unexpired keys as held as
+  removed, unless one already is, without moving their sighting times or order: the engine calls it for a `removed`
+  record that keeps no key (marmot#520). `SendIntent::RecordRemovedSlot` now carries a record with no `tag_signature_key`.
+- `MarmotAppEventError::Json` now carries a closed `MarmotAppEventJsonError` category instead of a raw `String`,
+  `SecretBytes` is now a zeroizing newtype with redacted `Debug` output, `DeviceRosterV1::leaf_tag_key` is
+  `Zeroizing<[u8; 32]>` with redacted `Debug` output, and `GroupBlossomImageV1` implements `Drop` and
+  `ZeroizeOnDrop` to erase key material on drop (mdk#3796).
+
+### Added
+
+- `agent_events`: the tags of kinds 1201 and 1202 (marmot-agents D-076), `AGENT_EVENT_MAX_BYTES`, and the parsers
+  `AgentItem::from_tags` and `AgentRequest::from_tags` with the alert rule `AgentItem::alerts`.
+  An item's `v` and `seq` are at most `i64::MAX`.
+- `maintenance::WelcomeDeliveryRecord` and its `WelcomeDeliveryState`, `WelcomeDeliveryProblem`,
+  `WelcomeCancelReason` and `WelcomeRelayCounts` (mdk#1706): the sender's durable record of one outbound Welcome's
+  delivery.
+- An agent item in a subagent's thread carries NIP-22's tags (marmot-agents D-121): `validate_agent_item_tags` takes
+  one `e` beside an `E`, and `validate_agent_item_edit_tags` checks the item an edit carries, which has no `e`.
+  `agent_item_thread_parent`, `agent_item_reply_target` and `is_agent_own_thread_comment` (D-122) read them.
+- `OsEntropy` and `SystemWallClock` are available from `cgka_traits` for production random bytes and timestamps.
+- `WelcomeDeliveryProblem::InboxLookupFailed` (mdk#2261): no usable inbox relay was known for the recipient and the
+  latest lookup of their inbox relay list failed.
+
 ## 0.19.0 - 2026-11-22
 
 ### Breaking changes

@@ -1051,6 +1051,9 @@ struct TestHost {
     tails: TailSource,
     /// The live REQs' counts each debt turn reads.
     counts: Mutex<Vec<LiveCount>>,
+    /// Optional routes of groups with actual buffered live frames held behind
+    /// a fence (simulating `ReplayAdmissionStatus::held_frame_routes`).
+    held_frames: Mutex<Option<BTreeSet<Route>>>,
     admitted: AdmittedLog,
     /// Events the engine keeps no trace of.
     no_trace: Mutex<BTreeSet<Vec<u8>>>,
@@ -1150,6 +1153,7 @@ impl TestHost {
             routes: Mutex::new(routes),
             tails: TailSource::default(),
             counts: Mutex::default(),
+            held_frames: Mutex::default(),
             admitted: admitted.clone(),
             no_trace: Mutex::default(),
             refused: Mutex::default(),
@@ -1188,6 +1192,10 @@ impl TestHost {
 
     fn set_counts(&self, counts: Vec<LiveCount>) {
         *self.counts.lock().unwrap() = counts;
+    }
+
+    fn set_held_frames(&self, held_frames: Option<BTreeSet<Route>>) {
+        *self.held_frames.lock().unwrap() = held_frames;
     }
 
     /// Each fenced group's release point, as one debt turn reads it.
@@ -1331,6 +1339,7 @@ impl RunnerHost for TestHost {
         };
         let routes = self.routes.lock().unwrap().clone();
         let counts = self.counts.lock().unwrap().clone();
+        let held_frames = self.held_frames.lock().unwrap().clone();
         let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
         let answer = turn(&DebtTurn {
             app: &self.app,
@@ -1338,6 +1347,7 @@ impl RunnerHost for TestHost {
             now,
             tails: &*tails,
             live_counts: &counts,
+            live_held_frames: held_frames.as_ref(),
             inbox: INBOX_KEY,
             audit: &audit,
             audits: self.audits.load(Ordering::SeqCst),
@@ -3257,6 +3267,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         rechecks: Vec::new(),
         paused_until: None,
         fenced: BTreeSet::new(),
+        held_frames: None,
         window: BTreeSet::new(),
         catching_up: BTreeSet::new(),
         probe_due: None,
@@ -6859,4 +6870,136 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
     handle.shutdown();
     task.await.unwrap();
     worker.abort();
+}
+
+/// In a wake-collection (`CursorPersistence::Frozen`, `fetches_unasked = false`)
+/// process where a batched live REQ arms fences across many groups, the runner
+/// must fetch ONLY groups that actually have buffered live frames held behind
+/// a fence (plus any retained prior routes sharing that group's frontier),
+/// leaving quiet groups untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_live_frames() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let (g1, g1_retained, g2, g3) = (group(1), group(4), group(2), group(3));
+    let floor = t0 - HOUR;
+    let since = t0 - 30 * 60;
+    let oldest = t0 - 25 * 60;
+    let requested = t0 - 20 * 60;
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![event([1; 32], since + 60)])
+        .build();
+    for route in [&g1, &g1_retained, &g2, &g3] {
+        account.goal(route, floor);
+        account.live_boundary(route, RELAY, floor, since - 1);
+        account.live_boundary(route, RELAY, oldest + 1, requested - 1);
+    }
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            shared(&g1, &[RELAY]),
+            shared(&g1_retained, &[RELAY]),
+            required(&g2, &[RELAY]),
+            required(&g3, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&g1, &g1_retained, &g2, &g3] {
+        host.tails.stand(route, RELAY, requested);
+    }
+    // Single batched live REQ covering g1, g2, and g3 arms fences on all three.
+    host.set_counts(vec![LiveCount {
+        routes: vec![g1.clone(), g2.clone(), g3.clone()],
+        relay: RELAY.to_owned(),
+        since,
+        oldest_seen: Some(oldest),
+    }]);
+    let policy = RecoveryRunnerPolicy {
+        fetches_unasked: false,
+        ..test_policy()
+    };
+
+    // 1) When the adapter holds ZERO live frames behind the batched fence, a
+    // Frozen wake must issue zero recovery REQs.
+    host.set_held_frames(Some(BTreeSet::new()));
+    let (mut runner, _handle) = runner(&host, policy);
+    assert!(run_until_idle(&mut runner, 10).await.is_empty());
+    assert_eq!(relay.requests(), 0);
+
+    // 2) Once group 1 actually has a buffered live frame held behind the fence,
+    // ONLY group 1 (and its retained route sharing the group frontier) is
+    // fetched; quiet groups g2 and g3 remain untouched.
+    host.set_held_frames(Some(BTreeSet::from([g1.clone()])));
+    let outcomes = run_until_idle(&mut runner, 20).await;
+    assert!(!outcomes.is_empty());
+    assert!(account.debt(&g1, RELAY, requested - 1).is_empty());
+    assert!(account.debt(&g1_retained, RELAY, requested - 1).is_empty());
+    assert!(
+        !account.debt(&g2, RELAY, requested - 1).is_empty(),
+        "quiet group g2 must not be fetched during a Frozen wake"
+    );
+    assert!(
+        !account.debt(&g3, RELAY, requested - 1).is_empty(),
+        "quiet group g3 must not be fetched during a Frozen wake"
+    );
+}
+
+/// A wake-collection (`CursorPersistence::Frozen`, `fetches_unasked = false`)
+/// process must not open or advance background epoch-gap visits during short
+/// notification wakes, while an explicit repair remains allowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    account.goal(&route, t0 - DAY);
+    account.live_boundary(&route, RELAY, t0 - DAY, t0 - 1);
+    let mut owned = required(&route, &[RELAY]);
+    owned.group_id = Some(vec![0x0a]);
+    let relay = ModelRelay::new(RELAY, caps(500, false)).build();
+    let host = TestHost::new(&account, &clock, vec![owned], &[&relay]);
+    host.tails.stand(&route, RELAY, t0);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+
+    let policy = RecoveryRunnerPolicy {
+        fetches_unasked: false,
+        ..test_policy()
+    };
+    host.set_held_frames(Some(BTreeSet::new()));
+    let (mut runner, _handle) = runner(&host, policy);
+    assert!(run_until_idle(&mut runner, 10).await.is_empty());
+    assert_eq!(
+        relay.requests(),
+        0,
+        "Frozen wake must not open or sweep background epoch-gap visits"
+    );
+    let gaps = account.app.recovery_epoch_gaps().unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].visits, 0);
+    assert!(!gaps[0].in_progress);
+
+    // Explicit full-history repair under Frozen (`fetches_unasked = false`)
+    // remains allowed and opens/advances the epoch-gap visit.
+    let end = runner
+        .repair(&PassBound::within(Duration::from_secs(60)))
+        .await;
+    assert!(matches!(end, RepairEnd::Covered));
+    let gaps = account.app.recovery_epoch_gaps().unwrap();
+    assert!(
+        gaps[0].visits >= 1,
+        "explicit repair under Frozen must still advance epoch-gap visits"
+    );
 }

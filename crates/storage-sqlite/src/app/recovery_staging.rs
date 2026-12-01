@@ -99,6 +99,13 @@ pub struct RecoveryStagedUsage {
 
 type StagedRow = (i64, Vec<u8>, Vec<u8>, String, Vec<u8>, Vec<u8>, i64);
 
+fn second_in_sorted_ranges(ranges: &[RecoveryCoverageRange], second: u64) -> bool {
+    let idx = ranges.partition_point(|range| range.until_seconds < second);
+    ranges
+        .get(idx)
+        .is_some_and(|range| range.since_seconds <= second && second <= range.until_seconds)
+}
+
 impl SqliteAppStorage {
     /// Stage a proven slice: its unseen events and its coverage, written
     /// through the subtracting write, in one transaction.
@@ -107,6 +114,19 @@ impl SqliteAppStorage {
         slice: &RecoveryStagedSlice<'_>,
         now_seconds: u64,
     ) -> StorageResult<RecoveryStaged> {
+        let (staged, _) = self.stage_recovery_slice_counting_covered(slice, &[], now_seconds)?;
+        Ok(staged)
+    }
+
+    /// As [`Self::stage_recovery_slice`], additionally returning the exact count
+    /// of newly inserted (non-seen, non-duplicate) events whose `created_at`
+    /// falls inside sorted, disjoint `covered_ranges`.
+    pub fn stage_recovery_slice_counting_covered(
+        &self,
+        slice: &RecoveryStagedSlice<'_>,
+        covered_ranges: &[RecoveryCoverageRange],
+        now_seconds: u64,
+    ) -> StorageResult<(RecoveryStaged, usize)> {
         if slice.proof == RecoveryCoverageProof::LiveBoundary || slice.relay.is_empty() {
             return Err(invalid());
         }
@@ -135,11 +155,12 @@ impl SqliteAppStorage {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             let mut staged = 0;
+            let mut staged_in_covered = 0;
             for (event, created_at) in &encoded {
                 if already_seen(&conn, &event.event_id)? {
                     continue;
                 }
-                staged += conn
+                let inserted = conn
                     .execute_cached(
                         "INSERT OR IGNORE INTO account_recovery_staged
                          (event_id, route_kind, route_id, relay, created_at_seconds, payload,
@@ -159,10 +180,14 @@ impl SqliteAppStorage {
                         ],
                     )
                     .storage()?;
+                staged += inserted;
+                if inserted > 0 && second_in_sorted_ranges(covered_ranges, *created_at) {
+                    staged_in_covered += inserted;
+                }
             }
             charge_event_bytes_tx(&conn, slice.fetched_bytes, now_seconds)?;
             let covered = record_coverage_since_tx(&conn, &slices, now_seconds, slice.mark)?;
-            Ok(RecoveryStaged { staged, covered })
+            Ok((RecoveryStaged { staged, covered }, staged_in_covered))
         })
     }
 

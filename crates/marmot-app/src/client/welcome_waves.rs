@@ -406,7 +406,7 @@ impl AppClient {
                 let step = self.lane_step(crate::RuntimePerformanceOperation::RouteRefresh);
                 let in_flight = self.app.welcome_waves_in_flight.clone();
                 let register = async {
-                    let started = Instant::now();
+                    let started = PerformanceTimer::start();
                     let result = adapter
                         .sync_account_groups(sync)
                         .await

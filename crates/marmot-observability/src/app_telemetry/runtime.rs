@@ -5,6 +5,7 @@
 use super::*;
 
 // Only age tracking is capped; all starts, outcomes and active counts remain exact.
+#[cfg(feature = "app-performance-telemetry")]
 const TRACKED_STARTS: usize = 64;
 
 macro_rules! operations {
@@ -17,6 +18,7 @@ macro_rules! operations {
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $name),+ }
             }
+            #[cfg(feature = "app-performance-telemetry")]
             pub(crate) const fn metric_names(self) -> [&'static str; 11] {
                 match self { $(Self::$variant => [
                     concat!("app_runtime_", $name, "_started"),
@@ -270,6 +272,7 @@ pub struct RuntimePerformanceSnapshot {
     pub duration_ms: DurationHistogramSnapshot,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Debug, Default)]
 struct OperationState {
     started: u64,
@@ -296,6 +299,7 @@ pub enum Outcome {
 impl Outcome {
     /// What a finished result records: success, or the outcome its error converts into.
     /// `marmot-app` converts its own errors (`app_outcome`); recording never names them.
+    #[cfg(any(feature = "app-performance-telemetry", test, feature = "test-support"))]
     pub(crate) fn of<T, E>(result: &Result<T, E>) -> Self
     where
         for<'e> Self: From<&'e E>,
@@ -318,6 +322,7 @@ impl Outcome {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl OperationState {
     fn finish(&mut self, outcome: Outcome, duration: Duration) {
         self.completed += 1;
@@ -354,17 +359,20 @@ impl OperationState {
         }
     }
 }
+#[cfg(feature = "app-performance-telemetry")]
 fn millis(duration: Duration) -> u64 {
     duration.as_millis().min(u64::MAX as u128) as u64
 }
 
 // Each operation has a separate completed-only lock, independent of live-start
 // tracking. Counts, buckets and sums enter a snapshot as one complete sample.
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Debug, Default)]
 struct CompletedState {
     outcomes: [u64; 5],
     duration: DurationHistogram,
 }
+#[cfg(feature = "app-performance-telemetry")]
 impl CompletedState {
     fn record(&mut self, outcome: Outcome, duration: Duration) {
         let index = match outcome {
@@ -402,15 +410,18 @@ impl CompletedState {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Debug, Default)]
 struct OperationTelemetry {
     observed: Mutex<OperationState>,
     recorded: Mutex<CompletedState>,
 }
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeTelemetry(
     Arc<[OperationTelemetry; RuntimePerformanceOperation::ALL.len()]>,
 );
+#[cfg(feature = "app-performance-telemetry")]
 impl Default for RuntimeTelemetry {
     fn default() -> Self {
         // Build each operation's record in its heap slot. The whole array is
@@ -428,6 +439,7 @@ impl Default for RuntimeTelemetry {
         )
     }
 }
+#[cfg(feature = "app-performance-telemetry")]
 impl RuntimeTelemetry {
     fn operation(&self, operation: RuntimePerformanceOperation) -> &OperationTelemetry {
         &self.0[operation as usize]
@@ -463,6 +475,7 @@ impl RuntimeTelemetry {
 
 /// A cancellation-safe timing observation. Contains only a closed operation and
 /// monotonic start; never holds a client, database, account or user identifier.
+#[cfg(feature = "app-performance-telemetry")]
 pub struct Observation {
     telemetry: RuntimeTelemetry,
     operation: RuntimePerformanceOperation,
@@ -470,6 +483,7 @@ pub struct Observation {
     slot: Option<usize>,
     finished: bool,
 }
+#[cfg(feature = "app-performance-telemetry")]
 impl std::fmt::Debug for Observation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Observation")
@@ -477,6 +491,7 @@ impl std::fmt::Debug for Observation {
             .finish_non_exhaustive()
     }
 }
+#[cfg(feature = "app-performance-telemetry")]
 impl Observation {
     pub fn finish(mut self, outcome: Outcome) {
         self.complete(outcome);
@@ -505,17 +520,19 @@ impl Observation {
         self.finished = true;
     }
 }
+#[cfg(feature = "app-performance-telemetry")]
 impl Drop for Observation {
     fn drop(&mut self) {
         self.complete(Outcome::Cancelled);
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl AppPerformanceTelemetry {
     pub(crate) async fn measure_app<T, E>(
         &self,
         operation: RuntimePerformanceOperation,
-        work: impl std::future::Future<Output = Result<T, E>>,
+        work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E>
     where
         for<'e> Outcome: From<&'e E>,
@@ -567,7 +584,62 @@ impl AppPerformanceTelemetry {
     }
 }
 
-#[cfg(test)]
+/// A timing handle with no state in builds without app performance collection.
+#[cfg(not(feature = "app-performance-telemetry"))]
+#[derive(Debug)]
+pub struct Observation {
+    _private: (),
+}
+
+#[cfg(not(feature = "app-performance-telemetry"))]
+impl Drop for Observation {
+    #[inline]
+    fn drop(&mut self) {}
+}
+
+#[cfg(not(feature = "app-performance-telemetry"))]
+impl Observation {
+    #[inline]
+    pub fn finish(self, _outcome: Outcome) {}
+
+    #[inline]
+    pub fn finish_app<T, E>(self, _result: &Result<T, E>)
+    where
+        for<'e> Outcome: From<&'e E>,
+    {
+    }
+}
+
+#[cfg(not(feature = "app-performance-telemetry"))]
+impl AppPerformanceTelemetry {
+    #[inline]
+    pub(crate) async fn measure_app<T, E>(
+        &self,
+        _operation: RuntimePerformanceOperation,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E>
+    where
+        for<'e> Outcome: From<&'e E>,
+    {
+        work.await
+    }
+
+    #[inline]
+    pub(crate) fn observe(&self, _operation: RuntimePerformanceOperation) -> Observation {
+        Observation { _private: () }
+    }
+
+    #[inline]
+    pub(crate) fn record_runtime(
+        &self,
+        _operation: RuntimePerformanceOperation,
+        _duration: Duration,
+        _outcome: Outcome,
+    ) {
+    }
+}
+
+#[cfg(all(test, feature = "app-performance-telemetry"))]
 mod tests {
     use super::*;
     #[test]

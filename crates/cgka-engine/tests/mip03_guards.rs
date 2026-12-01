@@ -1783,7 +1783,7 @@ async fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
     }
 
     let mut empty_admin_policy = Vec::new();
-    encode_quic_varint(0, &mut empty_admin_policy);
+    encode_quic_varint(0, &mut empty_admin_policy).unwrap();
     let err = alice
         .send(SendIntent::UpdateAppComponents {
             group_id: group_id.clone(),
@@ -1876,7 +1876,7 @@ async fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance(
     assert!(initial.facts.is_admin);
     assert_eq!(initial.facts.admin_count, 2);
     let mut policy = Vec::new();
-    encode_quic_varint(32, &mut policy);
+    encode_quic_varint(32, &mut policy).unwrap();
     policy.extend_from_slice(bob_id.as_slice());
     for accept in [false, true] {
         let sent = alice

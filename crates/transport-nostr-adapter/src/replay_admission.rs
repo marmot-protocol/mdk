@@ -369,6 +369,27 @@ impl ReplayAdmissionStatus<'_> {
             .flat_map(|group| group.routes.values().flatten())
     }
 
+    /// The routes of every group that currently has at least one buffered live
+    /// frame held behind a fence, a route once per request that carries it.
+    /// Unlike [`Self::fenced_routes`], quiet groups that merely share a
+    /// batched live REQ's armed fence without any held frame are excluded.
+    pub fn held_frame_routes(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self._guard
+            .account_replay_coverage
+            .get(self.account_id)
+            .into_iter()
+            .flat_map(AccountReplayCoverage::held_frame_routes)
+    }
+
+    /// Monotonic counter incremented whenever a buffered live frame becomes
+    /// held behind a fence for this account.
+    pub fn fence_held_generation(&self) -> u64 {
+        self._guard
+            .account_replay_coverage
+            .get(self.account_id)
+            .map_or(0, |coverage| coverage.fence_held_generation)
+    }
+
     /// This iterator and its endpoint views allocate nothing.
     pub fn sources(&self) -> impl Iterator<Item = ReplayRequestView<'_>> {
         let state = &*self._guard;

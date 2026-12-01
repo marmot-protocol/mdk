@@ -316,6 +316,16 @@ impl SqliteAppStorage {
         floor_tx(&*self.lock()?, group_id)
     }
 
+    /// The lowest second clamped recovery work (goals, epoch-gap visits,
+    /// periodic re-checks) may reach on `route`: the rejoin floor recorded for
+    /// `route`, or `0` when no rejoin floors it.
+    pub fn recovery_route_copy_floor(
+        &self,
+        route: &TransportReconciliationRoute,
+    ) -> StorageResult<u64> {
+        copy_floor_tx(&*self.lock()?, route, CopyFloorReason::Clamp)
+    }
+
     /// Retire what lay before the group's current copy on each relay its
     /// `routes` carry that has not retired it yet: a relay that joined a route
     /// after the rejoin, or one that had left before the rejoin and returned.

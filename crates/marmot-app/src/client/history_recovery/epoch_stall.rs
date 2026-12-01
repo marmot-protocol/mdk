@@ -738,8 +738,10 @@ impl EpochStallDetector {
         // Below the observed epoch it is not a step the device is taking now,
         // and reporting it would make the next feed misread which epoch is
         // being left.
-        if from.next() > stall.epoch {
-            stall.observe_epoch(from.next());
+        if let Some(intermediate) = from.next()
+            && intermediate > stall.epoch
+        {
+            stall.observe_epoch(intermediate);
         }
         stall.observe_epoch(to);
     }

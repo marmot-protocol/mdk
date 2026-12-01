@@ -953,12 +953,11 @@ impl AccountDeviceSession {
         let result = self.engine.forget_group_local(group_id);
         if result.is_ok() {
             for id in forgotten {
-                *holds.get_mut(id).expect("reserved Welcome has a hold") =
-                    Some(WelcomeHold::Withdrawn);
+                *holds.entry(id.clone()).or_insert(None) = Some(WelcomeHold::Withdrawn);
             }
         }
         for id in &self.detached_welcome_publishes {
-            let hold = holds.get_mut(id).expect("reserved Welcome has a hold");
+            let hold = holds.entry(id.clone()).or_insert(None);
             if *hold != Some(WelcomeHold::Withdrawn) {
                 *hold = self.read_welcome_hold(id);
             }
@@ -1078,7 +1077,7 @@ impl AccountDeviceSession {
                 .detached_welcome_holds
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            let current = holds.get_mut(id).expect("reserved Welcome has a hold");
+            let current = holds.entry(id.clone()).or_insert(None);
             if *current != Some(WelcomeHold::Withdrawn) {
                 *current = hold;
             }
@@ -1118,7 +1117,7 @@ impl AccountDeviceSession {
             .unwrap_or_else(|error| error.into_inner());
         let result = operation(self);
         for id in &self.detached_welcome_publishes {
-            let hold = holds.get_mut(id).expect("reserved Welcome has a hold");
+            let hold = holds.entry(id.clone()).or_insert(None);
             if *hold != Some(WelcomeHold::Withdrawn) {
                 *hold = self.read_welcome_hold(id);
             }

@@ -42,16 +42,16 @@ COMPILERS=("$@")
 cd "$WORKSPACE_DIR"
 
 echo "==> Building marmot-c ($PROFILE)"
-if [[ "$PROFILE" == "release" ]]; then
-    cargo build --release -p marmot-c
-else
-    cargo build -p marmot-c
+FEATURE_ARGS=()
+CFLAGS=(-std=c11 -Wall -Wextra -Werror -I"$CRATE_DIR/include")
+if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
+    FEATURE_ARGS+=(--features app-performance-telemetry)
+    CFLAGS+=(-DMARMOT_SMOKE_APP_PERFORMANCE_TELEMETRY)
 fi
+cargo build --profile "$PROFILE" -p marmot-c ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-
-CFLAGS=(-std=c11 -Wall -Wextra -Werror -I"$CRATE_DIR/include")
 
 # Darwin has no libdl (dlopen lives in libSystem) and looks up shared
 # libraries through DYLD_LIBRARY_PATH.

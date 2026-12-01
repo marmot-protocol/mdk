@@ -314,7 +314,8 @@ impl Encoder {
             return Err(serialization("snapshot field exceeds format limit"));
         }
         let mut prefix = Vec::with_capacity(8);
-        cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, &mut prefix);
+        cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, &mut prefix)
+            .map_err(serialization)?;
         self.bytes(&prefix)?;
         self.bytes(bytes)
     }
@@ -537,7 +538,7 @@ mod tests {
         // snapshot captured before its removal carries it: the body sits
         // after the two empty option lists and before the convergence policy.
         let var = |bytes: &[u8], out: &mut Vec<u8>| {
-            cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, out);
+            cgka_traits::app_components::encode_quic_varint(bytes.len() as u64, out).unwrap();
             out.extend_from_slice(bytes);
         };
         let mut caps_body = Vec::new();
@@ -591,7 +592,7 @@ mod tests {
         let good = encode(&snapshot).unwrap().as_slice().to_vec();
         let mut layout = [SNAPSHOT_MAGIC.as_slice(), &SNAPSHOT_VERSION.to_be_bytes()].concat();
         let group = serialize(&snapshot.group).unwrap();
-        cgka_traits::app_components::encode_quic_varint(group.len() as u64, &mut layout);
+        cgka_traits::app_components::encode_quic_varint(group.len() as u64, &mut layout).unwrap();
         layout.extend_from_slice(&group);
         layout.extend_from_slice(&[0; 6]);
         assert_eq!(good, layout, "tail layout moved");

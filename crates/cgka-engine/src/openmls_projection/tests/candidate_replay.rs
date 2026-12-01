@@ -295,6 +295,7 @@ fn probe_path(
         &super::PrevalidatedOwnCommits::default(),
         &mut budget,
         ReplayProfilePolicy::default(),
+        &mut Vec::new(),
     )
     .unwrap()
 }
@@ -377,6 +378,66 @@ async fn a_proposal_sealed_on_a_rival_branch_does_not_fail_this_path() {
         super::CandidatePathProbeResult::RejectedProposal { message_id, .. }
             if message_id == hex::encode(proposal.id.as_slice())
     ));
+}
+
+#[tokio::test]
+async fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
+    let (mut alice, alice_storage) = build_client(b"strict-direct-alice");
+    let (mut bob, bob_storage) = build_client(b"strict-direct-bob");
+    let mut carol = build_client(b"strict-direct-carol").0;
+    let group_id = group_with(&mut alice, &mut [&mut bob]).await;
+
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let crypto = RustCrypto::default();
+    let alice_provider =
+        EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
+    let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
+    let mut alice_mls = MlsGroup::load(alice_provider.storage(), &mls_gid)
+        .unwrap()
+        .unwrap();
+    let binding = alice_storage
+        .account_device_signer(&alice.self_id())
+        .unwrap()
+        .unwrap();
+    let signer = SignatureKeyPair::read(
+        alice_storage.mls_storage(),
+        &binding.mls_signature_public_key,
+        DEFAULT_CIPHERSUITE.signature_algorithm(),
+    )
+    .unwrap();
+    let kp_in = alice.parse_key_package(&carol_kp).unwrap();
+    let (proposal, _) = alice_mls
+        .propose_add_member(&alice_provider, &signer, &kp_in)
+        .unwrap();
+    let payload = proposal.tls_serialize_detached().unwrap();
+    let msg = transport_message(
+        &payload,
+        TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+    );
+    let msg_hex = hex::encode(msg.id.as_slice());
+
+    let result = super::replay_openmls_messages_prevalidated_output(
+        &bob_storage,
+        &crate::snapshot_guard::Rewinds::default(),
+        &group_id,
+        std::slice::from_ref(&msg),
+        &super::PrevalidatedOwnCommits::default(),
+        ReplayProfilePolicy {
+            reject_legacy_group_additions: true,
+        },
+    );
+    assert!(
+        matches!(
+            result,
+            Err(super::OpenMlsProjectionError::RejectedProposal {
+                ref message_id,
+                category: cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal,
+            }) if message_id == &msg_hex
+        ),
+        "direct replay (rejected_proposals = None) must fail closed with RejectedProposal(UnsupportedProposal): {result:?}"
+    );
 }
 
 // --- Graph fixtures ------------------------------------------------------
@@ -1708,10 +1769,18 @@ async fn own_checkpoint_apply_parity() {
     assert_eq!(replay_state(&storage, &group_id).1, expected);
     assert!(
         observations.iter().any(|observation| matches!(
-            observation, super::OpenMlsReplayObservation::ApplicationProcessed { message_id, .. }
-                if *message_id == hex::encode(application.id.as_slice())
+            observation,
+            super::OpenMlsReplayObservation::ApplicationProcessed {
+                message_id,
+                retention,
+                ..
+            } if *message_id == hex::encode(application.id.as_slice())
+                && *retention == Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
+                    1_700_000_000,
+                    0,
+                ))
         )),
-        "checkpoint restores must preserve historical application observations"
+        "checkpoint restores must preserve historical application observations and source retention"
     );
     for message in [&first, &remote, &last] {
         assert_eq!(

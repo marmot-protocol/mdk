@@ -222,6 +222,7 @@ impl RunnerHost for AccountRunnerHost {
                         now,
                         tails: &*tails,
                         live_counts: &live.counts,
+                        live_held_frames: Some(&live.held_frames),
                         inbox: inbox.unwrap_or_default(),
                         audit: &audit,
                         audits: client.audit_v5_enabled(),

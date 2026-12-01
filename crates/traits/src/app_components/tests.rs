@@ -135,7 +135,7 @@ fn nostr_routing_enforces_relay_count_boundaries() {
 #[test]
 fn nostr_routing_rejects_oversized_relay_vector_before_reading_body() {
     let mut bytes = vec![0x42; 32];
-    encode_quic_varint(8_225, &mut bytes);
+    encode_quic_varint(8_225, &mut bytes).unwrap();
     assert_eq!(
         decode_nostr_routing_v1(&bytes),
         Err("Nostr relay vector exceeds maximum length".into())
@@ -180,7 +180,7 @@ fn group_profile_codec_preserves_utf8_bytes_without_unicode_normalization() {
 #[test]
 fn group_profile_codec_rejects_oversized_length_before_reading_body() {
     let mut bytes = Vec::new();
-    encode_quic_varint(257, &mut bytes);
+    encode_quic_varint(257, &mut bytes).unwrap();
     assert_eq!(
         decode_group_profile_v1(&bytes),
         Err("group profile name exceeds maximum length".into())
@@ -243,7 +243,7 @@ fn marmot_media_type_algorithm_matches_frozen_boundaries() {
 #[test]
 fn blossom_image_codec_rejects_oversized_length_before_reading_body() {
     let mut bytes = Vec::new();
-    encode_quic_varint(33, &mut bytes);
+    encode_quic_varint(33, &mut bytes).unwrap();
     assert_eq!(
         decode_group_blossom_image_v1(&bytes),
         Err("group image hash exceeds maximum length".into())
@@ -405,7 +405,8 @@ fn encrypted_media_policy_decode_rejects_oversized_top_level_vectors() {
     encode_quic_varint(
         (ENCRYPTED_MEDIA_LOCATOR_KINDS_VECTOR_MAX_LEN + 1) as u64,
         &mut oversized_allowed,
-    );
+    )
+    .unwrap();
     assert_eq!(
         decode_encrypted_media_policy_v1(&oversized_allowed),
         Err("encrypted media locator kinds exceeds maximum length".into())
@@ -420,7 +421,8 @@ fn encrypted_media_policy_decode_rejects_oversized_top_level_vectors() {
     encode_quic_varint(
         (ENCRYPTED_MEDIA_BLOB_ENDPOINTS_VECTOR_MAX_LEN + 1) as u64,
         &mut oversized_endpoints,
-    );
+    )
+    .unwrap();
     assert_eq!(
         decode_encrypted_media_policy_v1(&oversized_endpoints),
         Err("encrypted media default blob endpoints exceeds maximum length".into())
@@ -935,4 +937,55 @@ fn withdrawn_multi_device_join_id_is_not_protocol_owned() {
     // the engine treat its data like any unassigned id's; the application-range
     // boundary still keeps applications off it, as off every protocol id.
     assert!(!super::PROTOCOL_OWNED_APP_COMPONENT_IDS.contains(&0x800a));
+}
+
+#[test]
+fn group_avatar_contact_policy_rejects_non_https_schemes() {
+    for raw in [
+        "http://cdn.example.com/a.png",
+        "ftp://cdn.example.com/a.png",
+        "ws://cdn.example.com/a.png",
+        "wss://cdn.example.com/a.png",
+        "file:///etc/passwd",
+        "data:image/png;base64,AAAA",
+    ] {
+        assert_eq!(
+            reject_unsafe_group_avatar_contact_url(raw),
+            Err("group avatar URL scheme must be https".into()),
+            "{raw} must be rejected by contact policy"
+        );
+    }
+    assert!(reject_unsafe_group_avatar_contact_url("https://cdn.example.com/a.png").is_ok());
+}
+
+#[test]
+fn quic_varint_encode_rejects_out_of_range_values_without_mutating_output() {
+    for value in [
+        0,
+        63,
+        64,
+        16_383,
+        16_384,
+        1_073_741_823,
+        1_073_741_824,
+        MAX_QUIC_VARINT,
+    ] {
+        let mut encoded = Vec::new();
+        encode_quic_varint(value, &mut encoded).unwrap();
+        assert_eq!(
+            decode_quic_varint(&encoded).unwrap(),
+            (value, encoded.len())
+        );
+    }
+
+    let sentinel = vec![0xaa, 0xbb];
+    for overflow in [1u64 << 62, u64::MAX] {
+        let mut out = sentinel.clone();
+        let err = encode_quic_varint(overflow, &mut out).unwrap_err();
+        assert!(
+            err.contains("exceeds maximum"),
+            "unexpected error for {overflow}: {err}"
+        );
+        assert_eq!(out, sentinel, "error must leave output buffer unmodified");
+    }
 }

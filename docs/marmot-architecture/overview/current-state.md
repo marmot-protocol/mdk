@@ -1,7 +1,7 @@
 ---
 title: "Current State — Implementations & Spec"
 created: 2026-04-19
-updated: 2026-11-21
+updated: 2026-11-30
 tags: [marmot, overview, current-state, implementations]
 status: overview
 ---
@@ -393,6 +393,8 @@ carrying relay identity as the sole label. Wiring its periodic push into a long-
 first-party endpoint remains ops work; see [`../relay-observability.md`](../relay-observability.md). Each OTLP attempt
 now validates every resolved collector address and pins the client, with redirects and system proxies disabled. The existing
 explicit loopback-test endpoint contract remains local-only; see [Dial Safety](dial-safety.md).
+The separate [`app-performance-telemetry` feature](../telemetry.md#app-performance-telemetry) enables app metrics and
+timings in snapshots and makes them available to the opt-in OTLP exporter. It is off by default.
 Optional process-wide [SOCKS5 routing](../../../crates/marmot-app/README.md#socks5-routing) supports anonymous and
 username/password proxies for runtime relay clients, C NIP-46 sessions, and shared HTTP paths. HTTP retains validated
 IP pins; relay DNS runs at the proxy. Invalid configuration and proxy failures never select direct routing.

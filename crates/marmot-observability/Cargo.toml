@@ -10,6 +10,7 @@ description = "Marmot diagnostics exporters: relay-telemetry OTLP export, produc
 
 [features]
 default = []
+app-performance-telemetry = []
 product-analytics-export = []
 # Opt-in relay-telemetry OTLP exporter wire encoding and HTTP push. The
 # privacy-critical mapping and opt-in gate stay in the default build; this

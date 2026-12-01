@@ -1004,10 +1004,14 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   never as the relay's `Unreachable` verdict (`preempted_by_transport_stop`).
   A comparison or re-check quantum settles through the same table: its end maps to a sweep end (`compare::verdict`).
   A re-check settles the relay and the account budget but never its unit's retry state, records pass progress only
-  under the pass revision it began on (a request that makes the pass due mid-quantum wins), and never un-covers; it
-  runs only when no debt unit is eligible, on required relays whose recorded caps show NIP-77. Storage makes a relay's
+  under the pass revision it began on (a request that makes the pass due mid-quantum wins), never un-covers, clamps to
+  a rejoined route's copy floor (excluding `BeforeThisCopy` retired spans), and coalesces contiguous covered and
+  non-`BeforeThisCopy` retired spans into minimal comparison ranges while keeping late-finding attribution exact inside
+  staging; it runs only when no debt unit is eligible, on required relays whose recorded caps show NIP-77. Storage makes a relay's
   re-checks due in the same write that ends a cooldown longer than an hour; do not split that into a second write.
-  Each bounded admission batch checks due epoch-gap visits inside its existing planning turn. Merely pending
+  Each bounded admission batch checks due epoch-gap visits inside its existing planning turn when unasked work is
+  allowed (`RecoveryRunnerPolicy::allows_unasked`: always in `CursorPersistence::Advance`, and in
+  `CursorPersistence::Frozen` only during an explicit repair). Merely pending
   gap work adds no worker round trip; ready history continues draining within the caller's existing bound.
   Opening a visit yields to ordinary debt selection so unrelated staging cannot postpone its fetch. Updated
   frontiers still hold newer staging; nonempty or held staging alone never defers needed network work.
@@ -1036,8 +1040,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   whose proven slices an un-cover took back mid-fetch settles as unanswered: due again at once, holding its fence.
   Every debt turn first prunes the ledger to the retention floor (once per hour of floor movement per process), so a
   capture older than the window fences nothing. A wake-collection (`CursorPersistence::Frozen`) process's runner
-  admits and answers fences but fetches only for every route of a group whose live frames a fence holds (they share
-  its frontier), or for an explicit full-history repair (`fetches_unasked`). The runner reads live counts through its
+  admits and answers fences, skips background epoch-gap visits, and fetches only for every route of a group that
+  currently has a buffered live frame held behind a fence in the adapter (`ReplayAdmissionStatus::held_frame_routes`,
+  waking on `fence_held_generation` changes as well as `fence_ticket` changes; quiet groups sharing an armed batched
+  live REQ fence wait for `Advance`), or for an explicit full-history repair (`fetches_unasked`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
   for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
   answers `fence_live_frames` with that ticket after a successful debt turn.

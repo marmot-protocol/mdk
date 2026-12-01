@@ -5,6 +5,10 @@ use crate::{
     memory::{c_bool, optional_str, required_str, str_array},
 };
 use marmot_uniffi::conversions::*;
+
+const MAX_PROPERTY_RECORDS: usize = 32;
+const MAX_HOST_SCHEMAS: usize = 64;
+
 c_enum! {
     MarmotUsageDiagnosticsDecision from UsageDiagnosticsDecisionFfi {
         AcceptanceRequired, Declined, Granted
@@ -101,7 +105,12 @@ impl MarmotProductEvent {
         Ok(ProductEventFfi {
             name: unsafe { required_str(self.name) }?,
             properties: unsafe {
-                read_records(self.properties, self.properties_len, |v| v.to_ffi())
+                read_records(
+                    self.properties,
+                    self.properties_len,
+                    MAX_PROPERTY_RECORDS,
+                    |v| v.to_ffi(),
+                )
             }?,
         })
     }
@@ -167,7 +176,12 @@ impl MarmotProductEventSchema {
             name: unsafe { required_str(self.name) }?,
             mode: MarmotProductEventMode::from_c(self.mode)?.into(),
             properties: unsafe {
-                read_records(self.properties, self.properties_len, |v| v.to_ffi())
+                read_records(
+                    self.properties,
+                    self.properties_len,
+                    MAX_PROPERTY_RECORDS,
+                    |v| v.to_ffi(),
+                )
             }?,
         })
     }
@@ -190,7 +204,11 @@ impl MarmotProductAnalyticsRuntimeConfig {
             events_endpoint: unsafe { optional_str(self.events_endpoint) }?,
             app_key: unsafe { optional_str(self.app_key) }?,
             metadata: unsafe { self.metadata.to_ffi() }?,
-            registry: unsafe { read_records(self.registry, self.registry_len, |v| v.to_ffi()) }?,
+            registry: unsafe {
+                read_records(self.registry, self.registry_len, MAX_HOST_SCHEMAS, |v| {
+                    v.to_ffi()
+                })
+            }?,
             allow_loopback: c_bool(self.allow_loopback),
             operator: unsafe { required_str(self.operator) }?,
         })
@@ -199,12 +217,13 @@ impl MarmotProductAnalyticsRuntimeConfig {
 unsafe fn read_records<T, U>(
     ptr: *const T,
     len: usize,
+    limit: usize,
     f: impl Fn(&T) -> Result<U, MarmotStatus>,
 ) -> Result<Vec<U>, MarmotStatus> {
     if len == 0 {
         return Ok(Vec::new());
     }
-    if ptr.is_null() || len > 32 {
+    if ptr.is_null() || len > limit {
         return Err(MarmotStatus::InvalidArgument);
     }
     unsafe { std::slice::from_raw_parts(ptr, len) }
@@ -245,7 +264,64 @@ impl From<MarmotProductPropertyKind> for ProductPropertyKindFfi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::marmot_set_product_analytics_runtime_config;
     use crate::memory::CFree;
+
+    #[test]
+    fn product_analytics_c_accepts_64_host_schemas_and_rejects_65() {
+        let _guard = crate::memory::audit::test_lock();
+        keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        let relays = [c"wss://relay.example".as_ptr()];
+        let mut client = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                crate::marmot_client_new(
+                    root.as_ptr(),
+                    relays.as_ptr(),
+                    relays.len(),
+                    crate::deployment::OwnedDeployment::white_noise().as_ptr(),
+                    &mut client,
+                )
+            },
+            MarmotStatus::Ok
+        );
+
+        let mut config =
+            MarmotProductAnalyticsRuntimeConfig::from(ProductAnalyticsRuntimeConfigFfi {
+                events_endpoint: None,
+                app_key: None,
+                metadata: ProductAnalyticsMetadataFfi {
+                    app_version: "1.0".into(),
+                    os_family: "linux".into(),
+                    os_major_version: "1".into(),
+                    device_class: "desktop".into(),
+                    host_surface: "native".into(),
+                    environment: "development".into(),
+                    is_debug: true,
+                },
+                registry: (0..65)
+                    .map(|index| ProductEventSchemaFfi {
+                        name: format!("app_boundary_{index}"),
+                        mode: ProductEventModeFfi::Aggregate,
+                        properties: vec![],
+                    })
+                    .collect(),
+                allow_loopback: false,
+                operator: "fixture".into(),
+            });
+        config.registry_len = 64;
+        let at_limit = unsafe { marmot_set_product_analytics_runtime_config(client, &config) };
+        config.registry_len = 65;
+        let over_limit = unsafe { marmot_set_product_analytics_runtime_config(client, &config) };
+        unsafe {
+            config.free_in_place();
+            crate::marmot_client_free(client);
+        }
+        assert_eq!(at_limit, MarmotStatus::Ok);
+        assert_eq!(over_limit, MarmotStatus::InvalidArgument);
+    }
 
     #[test]
     fn product_records_preserve_every_config_field_and_free_nested_allocations() {
@@ -364,7 +440,9 @@ mod tests {
             (12, 23, 34, 45)
         );
         unsafe { marmot_usage_diagnostics_status_free(crate::memory::boxed(status)) };
-        let invalid = unsafe { read_records::<u8, u8>(std::ptr::null(), 1, |v| Ok(*v)) };
+        let invalid = unsafe {
+            read_records::<u8, u8>(std::ptr::null(), 1, MAX_PROPERTY_RECORDS, |v| Ok(*v))
+        };
         assert_eq!(invalid, Err(MarmotStatus::InvalidArgument));
         #[cfg(feature = "alloc-audit")]
         assert_eq!(crate::memory::audit::live_allocations(), start);

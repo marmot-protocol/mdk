@@ -11,10 +11,13 @@ mod sign_in_reads;
 mod welcome_route_lookups;
 mod welcome_runs;
 
+#[cfg(feature = "app-performance-telemetry")]
+pub(crate) use read_queue::UnitKind;
+#[cfg(feature = "app-performance-telemetry")]
 use read_queue::run_as_account_worker;
 pub(crate) use read_queue::{
-    HostCommandReceivers, QueuedCommand, ReadClass, ReadReply, UnitKind, WorkerCommands,
-    WorkerInbox, WorkerLane, WorkerReply, WorkerUnit, WorkerUnitGauge, observe_on_account_worker,
+    HostCommandReceivers, QueuedCommand, ReadClass, ReadReply, WorkerCommands, WorkerInbox,
+    WorkerLane, WorkerReply, WorkerUnit, WorkerUnitGauge, observe_on_account_worker,
 };
 #[cfg(test)]
 pub(crate) use read_queue::{TestWorkerReceiver, test_worker_channel, test_worker_queue};
@@ -54,6 +57,7 @@ use crate::client::{
     RetainedSendWake,
 };
 use crate::messages::AppMessageIntent;
+use crate::performance_timer::PerformanceTimer;
 use crate::{
     ACCOUNT_WORKER_RECONNECT_BASE_DELAY, ACCOUNT_WORKER_RECONNECT_JITTER_MAX_MS,
     ACCOUNT_WORKER_RECONNECT_MAX_DELAY, APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT, AccountCatchUpFailure,
@@ -76,7 +80,7 @@ pub(crate) struct ManagedAccountWorker {
     pub(crate) media_admission: Arc<Semaphore>,
     pub(crate) shutdown: oneshot::Sender<()>,
     /// Which long unit the worker is inside, for host-read telemetry.
-    pub(crate) unit: Arc<WorkerUnitGauge>,
+    pub(crate) unit: WorkerUnitGauge,
     /// The worker's published read state, A, which the account reads
     /// answer from (mdk#3273).
     pub(crate) read_state: ReadStateReader,
@@ -183,6 +187,7 @@ impl AccountStartupStage {
     }
 
     /// The runtime operation that carries this stage's spans.
+    #[cfg(feature = "app-performance-telemetry")]
     pub(crate) const fn operation(self) -> RuntimeOp {
         match self {
             Self::Spawned => RuntimeOp::AccountStartupSpawned,
@@ -207,6 +212,7 @@ impl AccountStartupStage {
 /// startup that made none for its whole wait (mdk#3145).
 #[derive(Clone, Debug)]
 pub(crate) struct AccountStartupProgress {
+    #[cfg(feature = "app-performance-telemetry")]
     telemetry: marmot_observability::PerformanceRecorder,
     state: Arc<Mutex<StartupStageState>>,
     account_open: Arc<AccountOpenProgress>,
@@ -235,6 +241,7 @@ impl AccountOpenProgress {
 #[derive(Debug)]
 struct StartupStageState {
     stage: AccountStartupStage,
+    #[cfg(feature = "app-performance-telemetry")]
     span: StageSpan,
     stage_entered: TokioInstant,
 }
@@ -243,6 +250,7 @@ struct StartupStageState {
 #[derive(Debug)]
 pub(crate) struct StartupStalled;
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Debug, Default)]
 struct StageSpan {
     observation: Option<Observation>,
@@ -251,6 +259,7 @@ struct StageSpan {
     expired: bool,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl StageSpan {
     fn end(&mut self, outcome: TelemetryOutcome) {
         if let Some(observation) = self.observation.take() {
@@ -263,6 +272,7 @@ impl StageSpan {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl Drop for StageSpan {
     fn drop(&mut self) {
         self.end(TelemetryOutcome::Cancelled);
@@ -273,18 +283,23 @@ impl AccountStartupProgress {
     /// Open the `Spawned` span of a worker about to be spawned for the
     /// account whose database opens report to `account_open`.
     pub(crate) fn new(
-        telemetry: marmot_observability::PerformanceRecorder,
+        telemetry: &marmot_observability::PerformanceRecorder,
         account_open: Arc<AccountOpenProgress>,
     ) -> Self {
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = telemetry;
         let stage = AccountStartupStage::Spawned;
+        #[cfg(feature = "app-performance-telemetry")]
         let span = StageSpan {
             observation: Some(telemetry.observe(stage.operation())),
             expired: false,
         };
         Self {
-            telemetry,
+            #[cfg(feature = "app-performance-telemetry")]
+            telemetry: telemetry.clone(),
             state: Arc::new(Mutex::new(StartupStageState {
                 stage,
+                #[cfg(feature = "app-performance-telemetry")]
                 span,
                 stage_entered: TokioInstant::now(),
             })),
@@ -293,17 +308,20 @@ impl AccountStartupProgress {
     }
 
     pub(crate) fn enter(&self, stage: AccountStartupStage) {
+        #[cfg(feature = "app-performance-telemetry")]
         let next = StageSpan {
             observation: Some(self.telemetry.observe(stage.operation())),
             expired: false,
         };
-        let mut previous = {
-            let mut state = self.state();
-            state.stage = stage;
-            state.stage_entered = TokioInstant::now();
-            std::mem::replace(&mut state.span, next)
-        };
-        previous.end(TelemetryOutcome::Success);
+        let mut state = self.state();
+        state.stage = stage;
+        state.stage_entered = TokioInstant::now();
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let mut previous = std::mem::replace(&mut state.span, next);
+            drop(state);
+            previous.end(TelemetryOutcome::Success);
+        }
     }
 
     fn last_progress(&self) -> TokioInstant {
@@ -335,16 +353,28 @@ impl AccountStartupProgress {
     /// End the current stage's span: the worker signalled ready, or its open
     /// failed.
     pub(crate) fn finish(&self, outcome: TelemetryOutcome) {
-        let mut span = std::mem::take(&mut self.state().span);
-        span.end(outcome);
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let mut span = std::mem::take(&mut self.state().span);
+            span.end(outcome);
+        }
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = outcome;
     }
 
     /// Mark the ready-wait expired in the current stage and name it. The span
     /// stays in flight for as long as the worker's open is in that stage.
     pub(crate) fn expire(&self) -> AccountStartupStage {
-        let mut state = self.state();
-        state.span.expired = true;
-        state.stage
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let mut state = self.state();
+            state.span.expired = true;
+            state.stage
+        }
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        {
+            self.state().stage
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, StartupStageState> {
@@ -366,7 +396,7 @@ pub(crate) struct AccountWorkerRuntime {
     /// stops, so the runtime deactivates the account (mdk#2628 D67).
     pub(crate) unlinked: oneshot::Sender<()>,
     /// The gauge the worker sets while it is inside a long unit.
-    pub(crate) unit: Arc<WorkerUnitGauge>,
+    pub(crate) unit: WorkerUnitGauge,
     /// The sending half of A, which the client's publisher takes.
     pub(crate) read_state: ReadStateSender,
     /// Where the worker publishes its inbox checks' state for
@@ -408,7 +438,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: oneshot::Sender<Result<(), AccountCatchUpFailure>>,
     },
     CreateGroup {
-        queued_at: Instant,
+        queued_at: PerformanceTimer,
         request: GroupCreationRequest,
         options: AppCreateGroupOptions,
         respond: oneshot::Sender<Result<crate::GroupMemberResult<CanonicalCreatedGroup>, AppError>>,
@@ -779,7 +809,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     SendMessageDraft {
-        enqueued_at: Instant,
+        enqueued_at: PerformanceTimer,
         queued: Option<Observation>,
         group_id: GroupId,
         revision: crate::MessageDraftRevision,
@@ -788,13 +818,13 @@ pub(crate) enum AccountWorkerCommand {
     },
     SendMessage {
         queued: Option<Observation>,
-        enqueued_at: Instant,
+        enqueued_at: PerformanceTimer,
         group_id: GroupId,
         payload: Vec<u8>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     SendAppEvent {
-        enqueued_at: Instant,
+        enqueued_at: PerformanceTimer,
         group_id: GroupId,
         intent: AppMessageIntent,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -1128,6 +1158,7 @@ fn handle_startup_sync_command(
     deferred.push(DeferredStartupCommand::Command(Box::new(queued)));
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 fn install_storage_telemetry(
     client: &AppClient,
     telemetry: &marmot_observability::PerformanceRecorder,
@@ -1181,11 +1212,13 @@ pub(crate) fn spawn_app_runtime_account_worker(
     startup_progress: AccountStartupProgress,
     shutdown: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
+    #[cfg(feature = "app-performance-telemetry")]
     let telemetry = runtime.shared.observer.performance().clone();
-    tokio::spawn(run_as_account_worker(
-        telemetry,
-        run_app_runtime_account_worker(runtime, commands, ready, startup_progress, shutdown),
-    ))
+    let worker =
+        run_app_runtime_account_worker(runtime, commands, ready, startup_progress, shutdown);
+    #[cfg(feature = "app-performance-telemetry")]
+    let worker = run_as_account_worker(telemetry, worker);
+    tokio::spawn(worker)
 }
 
 /// Stop the worker's recovery runner, if it runs one, while `client` is
@@ -1286,6 +1319,7 @@ async fn run_app_runtime_account_worker(
             return;
         }
     };
+    #[cfg(feature = "app-performance-telemetry")]
     install_storage_telemetry(&client, shared.observer.performance());
     client.runtime_telemetry = Some(shared.observer.performance().clone());
     client
@@ -1364,7 +1398,7 @@ async fn run_app_runtime_account_worker(
     // PublishKeyPackage command, remain on the ordinary startup FIFO.
     let mut setup_key_package_result = match setup_key_package_priority {
         Ok(SetupKeyPackagePriority::PublishExactDurableInitial) => {
-            let started_at = Instant::now();
+            let started_at = PerformanceTimer::start();
             let result = async {
                 let key_package = client.publish_setup_key_package().await?;
                 Ok(key_package.bytes().len())
@@ -2039,6 +2073,7 @@ async fn run_app_runtime_account_worker(
         if !client.has_pending_effect_projections()
             && let Some(turn) = recovery_runner.as_mut().and_then(SpawnedRunner::ready_turn)
         {
+            #[cfg(feature = "app-performance-telemetry")]
             let _turn_unit = unit.time(UnitKind::RunnerTurn);
             // A recovery turn can change what session maintenance owes, as
             // the runner-turn arm's can.
@@ -2844,10 +2879,12 @@ async fn run_app_runtime_account_worker(
                 // delivery has been claimed, finish ingest + incidental
                 // publish + projection as one uncancelled worker operation;
                 // commands remain queued until that durable sequence lands.
+                #[cfg(feature = "app-performance-telemetry")]
                 let delivery_started = matches!(&received, Ok(transport_nostr::AccountDeliveryReceive::Delivery(_)))
-                    .then(Instant::now);
+                    .then(PerformanceTimer::start);
                 // A delivery unit covers a received delivery or overflow, not
                 // a failed receive or the reconnect that follows a failure.
+                #[cfg(feature = "app-performance-telemetry")]
                 let delivery_unit = received
                     .is_ok()
                     .then(|| unit.time(UnitKind::Delivery))
@@ -2869,6 +2906,7 @@ async fn run_app_runtime_account_worker(
                     }
                     Err(err) => Err(err),
                 };
+                #[cfg(feature = "app-performance-telemetry")]
                 if result.is_err() && let Some(started) = delivery_started {
                     shared.observer.performance().record(
                         AppPerformanceOperation::InboundDeliveryProjection,
@@ -2891,6 +2929,7 @@ async fn run_app_runtime_account_worker(
                             &account_id_hex,
                             &account_label,
                         );
+                        #[cfg(feature = "app-performance-telemetry")]
                         if let Some(started) = delivery_started {
                             shared.observer.performance().record(
                                 AppPerformanceOperation::InboundDeliveryProjection,
@@ -2943,6 +2982,7 @@ async fn run_app_runtime_account_worker(
                         ).await;
                     }
                     Err(err) => {
+                        #[cfg(feature = "app-performance-telemetry")]
                         drop(delivery_unit);
                         publish_app_runtime_account_error(
                             Emit::Quiescent(&client),
@@ -3094,6 +3134,7 @@ async fn run_app_runtime_account_worker(
                             reopen.finish_app(&reopened_result);
                             match reopened_result {
                                 Ok(mut reopened) => {
+                                    #[cfg(feature = "app-performance-telemetry")]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());
                                     reopened.history_recovery.set_recovery_credits(shared.recovery_credit_pool());
@@ -3269,6 +3310,7 @@ async fn run_app_runtime_account_worker(
             // An idle worker waits for the runner's next turn here; the
             // loop's top serves one per pass while other work is ready.
             turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
+                #[cfg(feature = "app-performance-telemetry")]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
                 maintenance_due_dirty = true;
                 turn.serve(&mut client).await;
@@ -6268,9 +6310,13 @@ async fn handle_account_worker_command(
     let events = context.events;
     let account_id_hex = context.account_id_hex;
     let account_label = context.account_label;
-    // A command's wait on the worker ends here, before it runs.
-    let mut command = queued.take_up();
-    command.read_dispatched();
+    let command = queued.take_up();
+    #[cfg(feature = "app-performance-telemetry")]
+    let command = {
+        let mut command = command;
+        command.read_dispatched();
+        command
+    };
     if account_worker_command_future(client, command, context).await {
         // One publication seam covers all successful dispatch completions. Early
         // admission failures and cancelled commands retain their previous behavior.
@@ -6632,7 +6678,7 @@ fn account_worker_command_future<'a>(
                         .await
                 }
             };
-            let response_handoff_started_at = Instant::now();
+            let response_handoff_started_at = PerformanceTimer::start();
             let created = result
                 .as_ref()
                 .is_ok_and(|result| result.operation.is_some());
@@ -6702,7 +6748,7 @@ fn account_worker_command_future<'a>(
             media_type,
             respond,
         } => Box::pin(async move {
-            let started_at = Instant::now();
+            let started_at = PerformanceTimer::start();
             let result = client.stage_prepared_initial_group_image(&plaintext, &media_type);
             shared.observer.performance().record(
                 AppPerformanceOperation::GroupCreateImagePreprocess,
@@ -7935,7 +7981,7 @@ fn account_worker_command_future<'a>(
             }
             let telemetry = shared.observer.performance().clone();
             let execution = telemetry.observe(RuntimeOp::SendExecution);
-            let send_started_at = Instant::now();
+            let send_started_at = PerformanceTimer::start();
             telemetry.record(
                 AppPerformanceOperation::OutboundMessageQueueWait,
                 enqueued_at.elapsed(),
@@ -8008,7 +8054,7 @@ fn account_worker_command_future<'a>(
             respond,
         } => Box::pin(async move {
             let _unit = unit.enter(WorkerUnit::Send);
-            let send_started_at = Instant::now();
+            let send_started_at = PerformanceTimer::start();
             shared.observer.performance().record(
                 AppPerformanceOperation::OutboundMessageQueueWait,
                 enqueued_at.elapsed(),
@@ -8145,7 +8191,7 @@ fn account_worker_command_future<'a>(
             );
             let permit = reserve_media_http(media_http);
             drop(admission);
-            let preparation_started = Instant::now();
+            let preparation_started = PerformanceTimer::start();
             match client
                 .prepare_encrypted_media_download(&group_id, reference)
                 .await
@@ -8281,7 +8327,7 @@ fn account_worker_command_future<'a>(
             true
         }),
         AccountWorkerCommand::PublishSetupKeyPackage { respond } => Box::pin(async move {
-            let started_at = Instant::now();
+            let started_at = PerformanceTimer::start();
             let result = async {
                 let key_package = client.publish_setup_key_package().await?;
                 Ok(key_package.bytes().len())
@@ -8554,7 +8600,9 @@ async fn publish_next_local_submission(
 ) -> Option<Duration> {
     #[cfg(test)]
     tests::secondary_retry_scheduler_tests::record_drain(account_id_hex);
-    let (submission, queued) = {
+    #[cfg(feature = "app-performance-telemetry")]
+    let queued;
+    let submission = {
         // Account-local admission may be waiting on storage. Do not park this
         // executor thread or the worker's shutdown/read serving behind it.
         let gate = shared.local_submission_gate(account_id_hex);
@@ -8567,22 +8615,27 @@ async fn publish_next_local_submission(
         let Ok(storage) = app.account_storage(account_label) else {
             return read_failed;
         };
-        let submission = match storage.app_storage().next_local_submission() {
-            Ok(Some(submission)) => submission,
+        match storage.app_storage().next_local_submission() {
+            Ok(Some(submission)) => {
+                #[cfg(feature = "app-performance-telemetry")]
+                {
+                    queued = shared
+                        .local_submission_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take(
+                            account_id_hex,
+                            &submission.group_id_hex,
+                            &submission.message_id_hex,
+                        );
+                }
+                submission
+            }
             Ok(None) => return None,
             Err(_) => return read_failed,
-        };
-        let queued = shared
-            .local_submission_queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take(
-                account_id_hex,
-                &submission.group_id_hex,
-                &submission.message_id_hex,
-            );
-        (submission, queued)
+        }
     };
+    #[cfg(feature = "app-performance-telemetry")]
     if let Some(queued) = queued {
         queued.finish(shared.observer.performance());
     }
@@ -8591,7 +8644,7 @@ async fn publish_next_local_submission(
         .observer
         .performance()
         .observe(RuntimeOp::SendExecution);
-    let started = Instant::now();
+    let started = PerformanceTimer::start();
     client.send_telemetry = Some(shared.observer.performance().clone());
     let result = client
         .publish_local_submission(&submission, |update| {
@@ -8636,7 +8689,7 @@ async fn publish_next_local_submission(
 #[allow(clippy::too_many_arguments)]
 async fn send_message_on_worker(
     client: &mut AppClient,
-    enqueued_at: Instant,
+    enqueued_at: PerformanceTimer,
     queued: Option<Observation>,
     group_id: GroupId,
     payload: Vec<u8>,
@@ -8654,7 +8707,7 @@ async fn send_message_on_worker(
         .observer
         .performance()
         .observe(RuntimeOp::SendExecution);
-    let send_started_at = Instant::now();
+    let send_started_at = PerformanceTimer::start();
     shared.observer.performance().record(
         AppPerformanceOperation::OutboundMessageQueueWait,
         enqueued_at.elapsed(),
@@ -10906,7 +10959,7 @@ mod tests {
             .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
         let client = publishing_client(&app).await;
         let published = publish_before_unit(&client);
-        let (commands, host_rx) = WorkerCommands::host_channel(8, Arc::default());
+        let (commands, host_rx) = WorkerCommands::host_channel(8, WorkerUnitGauge::default());
         let (mut inbox, _own) = WorkerInbox::new_host(host_rx);
         let mut pending = VecDeque::new();
         let mut parked_receivers = Vec::new();
@@ -10951,7 +11004,7 @@ mod tests {
             let (group_respond, _group_rx) = oneshot::channel();
             commands
                 .try_send(AccountWorkerCommand::SendMessage {
-                    enqueued_at: Instant::now(),
+                    enqueued_at: PerformanceTimer::start(),
                     queued: None,
                     group_id: GroupId::new(vec![0x22; 16]),
                     payload: Vec::new(),
@@ -11834,7 +11887,7 @@ mod tests {
         drop(client);
 
         // Fill the startup channel before spawning the real worker.
-        let (commands, receiver) = WorkerCommands::host_channel(8, Arc::default());
+        let (commands, receiver) = WorkerCommands::host_channel(8, WorkerUnitGauge::default());
         let mut transfers = Vec::new();
         for _ in 0..MEDIA_HTTP_IN_FLIGHT_LIMIT {
             let (started, start) = oneshot::channel();
@@ -11880,14 +11933,14 @@ mod tests {
                 lifecycle: shared.lifecycle(),
                 shared: shared.clone(),
                 unlinked: oneshot::channel().0,
-                unit: Arc::default(),
+                unit: WorkerUnitGauge::default(),
                 read_state: read_state_tx,
                 relay_checks: tokio::sync::watch::channel(Default::default()).0,
                 tasks: tasks.clone(),
             },
             receiver,
             ready,
-            AccountStartupProgress::new(shared.observer.performance().clone(), Arc::default()),
+            AccountStartupProgress::new(shared.observer.performance(), Arc::default()),
             shutdown_rx,
         );
         let runtime = super::super::MarmotAppRuntime::new(app.clone());

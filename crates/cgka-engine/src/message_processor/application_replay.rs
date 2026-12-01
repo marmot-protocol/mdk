@@ -4,11 +4,14 @@
 //! that new tip remain retained but cannot open a pass by themselves. Drain
 //! them against the stable canonical state, independently of the send gate.
 
+use std::collections::BTreeMap;
+
 use super::{AdvanceConvergenceStatus, DeferredPeelExecution};
 use crate::engine::Engine;
 use crate::openmls_projection::{
-    OpenMlsContentKind, OpenMlsProjectionError, ReplayProfilePolicy,
-    process_current_openmls_application, project_mls_message,
+    OpenMlsContentKind, OpenMlsProjectionError, OpenMlsReplayObservation, ReplayProfilePolicy,
+    RetainedAnchorApplicationSource, attach_late_application_source_for_epoch,
+    process_current_openmls_application, project_mls_message, retained_anchor_application_source,
 };
 use cgka_traits::engine::{AppMessageInvalidationReason, GroupEvent};
 use cgka_traits::engine_state::EpochState;
@@ -220,6 +223,8 @@ impl<S: StorageProvider> Engine<S> {
             reject_legacy_group_additions: self.new_protocol_profile
                 == cgka_traits::group::ProtocolProfile::Current,
         };
+        let mut late_sources: BTreeMap<u64, Option<RetainedAnchorApplicationSource>> =
+            BTreeMap::new();
         for (index, message) in messages.into_iter().enumerate() {
             if index != 0 && execution.exhausted(self.monotonic.elapsed()) {
                 break;
@@ -237,43 +242,91 @@ impl<S: StorageProvider> Engine<S> {
                 } else {
                     None
                 };
-            // Ratchet consumption, disposition and durable app output share
-            // one commit. A kill before commit leaves the input retryable;
-            // a kill afterwards leaves the pending projection recoverable.
-            let (events, invalidated) = self
-                .storage
-                .with_transaction(|storage| {
-                    let observations = if horizon_reason.is_none() {
-                        process_current_openmls_application(storage, group_id, &message, profile)?
+            // Ratchet consumption, authenticated-late metadata lookup,
+            // disposition, and durable app output share one commit. Only rows
+            // whose authenticated observation still lacks source-epoch metadata
+            // read the retained anchor: unauthentic rows become
+            // `EpochInvalidated` without blocking later rows, while real
+            // storage or restore errors on authentic late rows roll back
+            // ratchet consumption cleanly.
+            let mut attempted_rewind = false;
+            let tx_result = self.storage.with_transaction(|storage| {
+                let mut observations = if horizon_reason.is_none() {
+                    process_current_openmls_application(storage, group_id, &message, profile)?
+                } else {
+                    Vec::new()
+                };
+                let needs_late_source = source_epoch < tip
+                    && observations.iter().any(|observation| {
+                        matches!(
+                            observation,
+                            OpenMlsReplayObservation::ApplicationProcessed {
+                                source_epoch: obs_epoch,
+                                retention: None,
+                                ..
+                            } if *obs_epoch == source_epoch
+                        )
+                    });
+                let mut fetched_source = None;
+                if needs_late_source {
+                    if let Some(cached) = late_sources.get(&source_epoch) {
+                        if let Some(source) = cached.as_ref() {
+                            attach_late_application_source_for_epoch(
+                                &mut observations,
+                                source_epoch,
+                                source,
+                            )?;
+                        }
                     } else {
-                        Vec::new()
-                    };
-                    let events = Self::application_replay_events(group_id, &observations)?;
-                    let invalidated =
-                        if events.is_empty() {
-                            Some(horizon_reason.unwrap_or(
-                                AppMessageInvalidationReason::UndecryptableInCanonicalState,
-                            ))
-                        } else {
-                            None
-                        };
-                    storage.update_message_state(
-                        &message.id,
-                        if invalidated.is_some() {
-                            MessageState::EpochInvalidated
-                        } else {
-                            MessageState::Processed
-                        },
-                    )?;
-                    for event in &events {
-                        storage.put_pending_application_event(event)?;
+                        attempted_rewind = true;
+                        let source = retained_anchor_application_source(
+                            storage,
+                            &self.rewinds,
+                            &self.crypto,
+                            group_id,
+                            EpochId(source_epoch),
+                        )
+                        .map_err(|error| OpenMlsProjectionError::Snapshot(error.to_string()))?;
+                        if let Some(source_ref) = source.as_ref() {
+                            attach_late_application_source_for_epoch(
+                                &mut observations,
+                                source_epoch,
+                                source_ref,
+                            )?;
+                        }
+                        fetched_source = Some(source);
                     }
-                    crate::test_crash_hooks::pause_if_requested(
-                        "canonical-application-before-commit",
-                    );
-                    Ok::<_, OpenMlsProjectionError>((events, invalidated))
-                })
-                .map_err(replay_error)?;
+                }
+                let events = Self::application_replay_events(group_id, &observations)?;
+                let invalidated = if events.is_empty() {
+                    Some(
+                        horizon_reason
+                            .unwrap_or(AppMessageInvalidationReason::UndecryptableInCanonicalState),
+                    )
+                } else {
+                    None
+                };
+                storage.update_message_state(
+                    &message.id,
+                    if invalidated.is_some() {
+                        MessageState::EpochInvalidated
+                    } else {
+                        MessageState::Processed
+                    },
+                )?;
+                for event in &events {
+                    storage.put_pending_application_event(event)?;
+                }
+                crate::test_crash_hooks::pause_if_requested("canonical-application-before-commit");
+                Ok::<_, OpenMlsProjectionError>((events, invalidated, fetched_source))
+            });
+            if attempted_rewind {
+                self.quarantine_failed_rewinds();
+            }
+            let (events, invalidated, fetched_source) = tx_result.map_err(replay_error)?;
+            if let Some(source) = fetched_source {
+                late_sources.insert(source_epoch, source);
+            }
             crate::test_crash_hooks::pause_if_requested("canonical-application-completed-durable");
             if invalidated.is_none() {
                 self.seen_message_ids.insert(message.id.clone());

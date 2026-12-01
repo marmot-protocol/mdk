@@ -963,3 +963,54 @@ async fn a_late_answer_after_a_failed_first_record_records_the_whole_attempt() {
         assert!(runtime.outstanding_welcome_deliveries().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn drop_gone_groups_filters_remaining_passes_before_starting_v5_audit() {
+    let dir = relaxed_storage_dir().unwrap();
+    let TwoInboxInvite {
+        mut runtime,
+        adapter,
+        audit,
+        ..
+    } = two_inbox_invite(dir.path()).await;
+    let group_id = runtime.session().live_group_ids().unwrap().remove(0);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *adapter.inner.endpoint_gate.lock().unwrap() =
+        Some((TransportEndpoint(SLOW_INBOX.into()), gate.clone()));
+
+    let task = the_wave(&mut runtime);
+    let welcome = task.message_ids()[0].clone();
+    let mut completed = tokio::time::timeout(Duration::from_secs(5), task.run())
+        .await
+        .expect("the wave returns at the fast relay's acceptance");
+
+    // Dropping the gone group before `take_remaining` must remove the remaining
+    // pass too AND must never have emitted a second `welcome_publish_started`.
+    let dropped = completed.drop_gone_groups(|g| g == &group_id);
+    assert!(dropped >= 1);
+    assert!(
+        completed.take_remaining().is_none(),
+        "dropped gone group must leave no remaining pass to schedule"
+    );
+
+    gate.add_permits(1);
+    runtime
+        .finish_welcome_publish_task(completed)
+        .await
+        .unwrap();
+
+    let rows = publish_rows(&audit, &welcome);
+    let started = rows
+        .iter()
+        .filter(|row| row["event"]["type"] == "welcome_publish_started")
+        .count();
+    let finished = rows
+        .iter()
+        .filter(|row| row["event"]["type"] == "welcome_publish_finished")
+        .count();
+    assert_eq!(
+        started, 1,
+        "dropped remaining pass must not emit welcome_publish_started: {rows:?}"
+    );
+    assert_eq!(finished, 1, "{rows:?}");
+}

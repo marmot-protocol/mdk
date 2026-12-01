@@ -62,6 +62,8 @@ mod phantom_own_commit_branch;
 mod queued_send_order;
 #[path = "distributed_convergence/refused_queued_intents.rs"]
 mod refused_queued_intents;
+#[path = "distributed_convergence/replay_source_epoch_retention.rs"]
+mod replay_source_epoch_retention;
 mod support;
 use support::proof_signer;
 use support::raw_inbox::{ingest_raw, join_raw, raw_unseal, seal_and_bind};
@@ -124,7 +126,7 @@ fn encode_admin_policy_for_test(admins: &[MemberId]) -> Vec<u8> {
         admin_bytes.extend_from_slice(&admin);
     }
     let mut out = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out);
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
     out.extend_from_slice(&admin_bytes);
     out
 }

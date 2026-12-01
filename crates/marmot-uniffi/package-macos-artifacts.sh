@@ -119,9 +119,12 @@ done
 }
 device_library_sha="$(shasum -a 256 "$XCFRAMEWORK/${device_artifact#MarmotKit.xcframework/}" | awk '{print $1}')"
 
-analytics_features='["otlp-export"]'
+features='"otlp-export"'
 if [[ "${PRODUCT_ANALYTICS_EXPORT:-}" == "1" || "${PRODUCT_ANALYTICS_EXPORT:-}" == "true" ]]; then
-  analytics_features='["otlp-export", "product-analytics-export"]'
+  features+=', "product-analytics-export"'
+fi
+if [[ "${APP_PERFORMANCE_TELEMETRY:-}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
+  features+=', "app-performance-telemetry"'
 fi
 profile_json="$(python3 "$TOOL_DIR/release-profile-json.py")"
 python3 -c 'import json,sys; json.loads(sys.argv[1])' "$profile_json"
@@ -138,7 +141,7 @@ cat > "$DIST_DIR/$manifest_name" <<EOF
   "cargo_lock_sha256": "$lock_sha",
   "rustc": "$rust_version",
   "cargo": "$cargo_version",
-  "features": $analytics_features,
+  "features": [$features],
   "macos_targets": ["aarch64-apple-darwin"],
   "macos_deployment_target": "$deployment_target",
   "rust_release_profile": $profile_json,

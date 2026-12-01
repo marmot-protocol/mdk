@@ -26,6 +26,26 @@ where
     R: TransportRoutingPolicy,
     K: KeyPackagePublisher,
 {
+    /// Earliest expiry timestamp across any `removed` slot records currently in
+    /// `group_id`'s hydrated roster (`None` when unloaded or none present).
+    pub(super) fn next_removed_slot_expiry_hydrated(
+        &self,
+        group_id: &GroupId,
+    ) -> Option<cgka_traits::Timestamp> {
+        let roster = self.merged_device_roster_hydrated(group_id)?;
+        roster
+            .rejected_slots
+            .values()
+            .filter(|rejected| rejected.reason == RejectedSlotReasonV1::Removed)
+            .filter_map(|rejected| {
+                rejected
+                    .rejected_at
+                    .checked_add(REMOVED_SLOT_RECORD_RETENTION_SECS)
+            })
+            .min()
+            .map(cgka_traits::Timestamp)
+    }
+
     /// Maintenance's step after its KeyPackage steps: drop, in one roster
     /// update, every `removed` record in the device group this device tags
     /// from whose `rejected_at` is at least

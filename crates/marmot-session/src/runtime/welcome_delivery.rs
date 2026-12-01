@@ -545,24 +545,25 @@ where
                 fanout.required_acks,
             );
         }
-        // An acceptance whose delivered mark did not land, or a record that
-        // cannot be read now, may still deliver it.
-        let may_deliver = match &fanout {
-            Ok(Some(fanout)) => accepted_fanout_targets(fanout) >= fanout.required_acks.max(1),
-            Ok(None) => false,
-            Err(_) => true,
-        };
+        // An acceptance whose delivered mark did not land, an in-flight detached
+        // wave, or a record that cannot be read now, may still deliver it.
+        let may_deliver = self.session.detached_welcome_publishes.contains(message_id)
+            || match &fanout {
+                Ok(Some(fanout)) => accepted_fanout_targets(fanout) >= fanout.required_acks.max(1),
+                Ok(None) => false,
+                Err(_) => true,
+            };
         // Read before the withdrawal hides it, from the stored rows, so a
         // group not loaded yet reads as its rows stand: one past its deadline
         // ends expired, not withdrawn.
         let now = self.wall_clock.now();
         let status = self.session.stored_outbound_welcome_status(message_id, now);
         // A Welcome past its deadline has expired, which is why it was never
-        // delivered: withdrawing it marks and records that expiry, once, even
-        // while a wave holds it, since the withdrawal stops that wave too,
-        // unless `may_deliver`. A record step that fails now is retried by
-        // the watcher or the next start; a mark that cannot be written fails
-        // the call.
+        // delivered: withdrawing it marks and records that expiry, once, unless
+        // `may_deliver` (an in-flight detached wave still holds it, a relay
+        // already accepted it, or its retry record could not be read). A record
+        // step that fails now is retried by the watcher or the next start; a
+        // mark that cannot be written fails the call.
         if matches!(status, Ok(OutboundWelcomeStatus::PastDeadline))
             && !may_deliver
             && self.session.expire_sent_welcome(message_id, now)?.is_some()
@@ -796,12 +797,18 @@ where
 
     /// [`Self::record_welcome_expiry`] for a Welcome this call just marked,
     /// leaving it for the next pass to record if that cannot be done now.
-    fn record_welcome_expiry_or_retry(&self, message_id: &cgka_traits::MessageId) {
+    pub(super) fn record_welcome_expiry_or_retry(&self, message_id: &cgka_traits::MessageId) {
         if !self.record_welcome_expiry(message_id) {
-            self.expiries_to_record
+            let mut retries = self
+                .expiries_to_record
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(message_id.clone());
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !retries.contains(message_id) {
+                if retries.len() >= welcome_audit::MAX_PREPARED_WELCOMES_REMEMBERED {
+                    retries.remove(0);
+                }
+                retries.push(message_id.clone());
+            }
         }
     }
 
@@ -998,7 +1005,10 @@ where
             }
         }
         self.watched_welcomes = watching;
-        if let Some(owed) = owed_recipients {
+        if let Some(owed) = owed_recipients
+            && self.welcome_store_read
+            && self.unread_welcome_groups.is_empty()
+        {
             self.retain_welcome_route_retries(&owed);
         }
         for (group_id, welcomes) in due {

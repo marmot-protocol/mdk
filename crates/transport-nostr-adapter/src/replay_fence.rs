@@ -145,6 +145,16 @@ impl GroupReplay {
 }
 
 impl AccountReplayCoverage {
+    /// Routes of groups that currently have at least one buffered live frame
+    /// held behind a fence (excluding quiet groups that merely share an armed
+    /// batched fence).
+    pub(super) fn held_frame_routes(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.groups
+            .values()
+            .filter(|group| group.events.values().any(|event| group.holds(event)))
+            .flat_map(|group| group.routes.values().flatten())
+    }
+
     /// Buffered events fences hold back: they are not pending admission.
     pub(super) fn fence_held_items(&self) -> usize {
         if !self.fencing {
@@ -552,6 +562,7 @@ impl AccountReplayCoverage {
                         });
                     }
                 }
+                self.fence_held_generation = self.fence_held_generation.wrapping_add(1);
             }
             self.retained_since = Some(self.retained_since.map_or(since, |floor| floor.min(since)));
         }
@@ -1898,5 +1909,50 @@ mod tests {
             "the frame that did not fit is lost"
         );
         assert_eq!(coverage.groups[&group_id(0)].events.len(), 3);
+    }
+
+    /// A batched live REQ's non-empty EOSE arms fences on every group it
+    /// routes, but `held_frame_routes` and `fence_held_generation` track only
+    /// groups that actually have a buffered live frame held behind a fence.
+    #[tokio::test]
+    async fn held_frame_routes_and_generation_track_only_groups_with_buffered_held_frames() {
+        let (mut coverage, id, _) = fenced_coverage(true);
+        let (tx, _rx) = mpsc::channel(8);
+        // Batched live REQ covers both group 0 and group 1; one stored event
+        // on group 0 before EOSE arms fences on both groups, holding only
+        // group 0's buffered frame while quiet group 1 holds nothing.
+        replay(&mut coverage, &id, &[(0, 150)], &tx);
+        assert_eq!(held_from(&coverage, 0), Some(SINCE));
+        assert_eq!(held_from(&coverage, 1), Some(SINCE));
+        let held_routes = |cov: &AccountReplayCoverage| -> Vec<[u8; 32]> {
+            let mut routes: Vec<[u8; 32]> = cov.held_frame_routes().copied().collect();
+            routes.sort_unstable();
+            routes.dedup();
+            routes
+        };
+        assert_eq!(
+            held_routes(&coverage),
+            vec![[0u8; 32]],
+            "quiet group 1 sharing an armed batched fence holds no live frames"
+        );
+
+        // Once a live frame arrives for group 1 and is held behind its armed
+        // fence, `fence_held_generation` advances and group 1 joins
+        // `held_frame_routes`.
+        let gen_before = coverage.fence_held_generation;
+        coverage
+            .stage_delivery(
+                delivery(1, 200, 10, &id, 1),
+                Some(RelayIndex(1)),
+                ReplayInput::Live,
+                &tx,
+            )
+            .unwrap();
+        assert_eq!(coverage.fence_held_generation, gen_before + 1);
+        assert_eq!(
+            held_routes(&coverage),
+            vec![[0u8; 32], [1u8; 32]],
+            "group 1 joins held_frame_routes only after a live frame is held for it"
+        );
     }
 }

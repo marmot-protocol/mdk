@@ -871,3 +871,115 @@ async fn a_message_behind_a_queued_group_change_applies_after_it() {
     assert_eq!(published.kinds, vec!["commit", "message"]);
     assert!(message_queued, "the message waits behind the queued change");
 }
+
+struct ZeroEntropy;
+
+impl cgka_traits::maintenance::EntropySource for ZeroEntropy {
+    fn fill_bytes(&self, dest: &mut [u8]) {
+        dest.fill(0);
+    }
+}
+
+async fn queue_identical(
+    carol: &mut Engine<SqliteAccountStorage>,
+    group_id: &GroupId,
+    payload: &[u8],
+) -> MessageId {
+    match carol
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: payload.to_vec(),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::Queued { intent_id, .. } => intent_id,
+        other => panic!("expected Queued, got {other:?}"),
+    }
+}
+
+async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
+    let (mut alice, _alice_storage) = build_client(b"alice");
+    let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let clock = ManualConvergenceClock::new(1_000, 10_000);
+    let mut carol = if use_zero_entropy {
+        EngineBuilder::new(carol_storage.clone())
+            .legacy_compatibility_profile()
+            .identity(pad32(b"carol"))
+            .account_identity_proof_signer(proof_signer(b"carol"))
+            .feature_registry(selfremove_registry())
+            .peeler(Box::new(MockPeeler))
+            .convergence_clock(Arc::new(clock))
+            .maintenance_sources(
+                Arc::new(cgka_engine::SystemWallClock),
+                Arc::new(ZeroEntropy),
+            )
+            .build()
+            .unwrap()
+    } else {
+        build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock)
+    };
+    let group_id =
+        create_reservation_test_group(&mut alice, &mut carol, "queue-id-collision").await;
+
+    // Hold a live `PendingPublish` on Carol so subsequent sends queue immediately in the same
+    // frozen convergence millisecond.
+    let _pending = match carol
+        .send(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::GroupEvolution { pending, .. } => pending,
+        other => panic!("expected GroupEvolution, got {other:?}"),
+    };
+
+    let payload = app_payload_for(&carol, "identical queued message");
+    let id_a = queue_identical(&mut carol, &group_id, &payload).await;
+    let id_b = queue_identical(&mut carol, &group_id, &payload).await;
+    assert_ne!(id_a, id_b);
+    assert_eq!(
+        carol_storage
+            .list_queued_outbound_intents(&group_id)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Simulate draining/deleting the first queued row while keeping the second alive in the
+    // exact same millisecond, then re-queue the identical intent.
+    carol_storage.delete_queued_outbound_intent(&id_a).unwrap();
+    let id_c = queue_identical(&mut carol, &group_id, &payload).await;
+    assert_ne!(
+        id_c, id_b,
+        "re-queued intent in the same ms must not collide with surviving row id_b (use_zero_entropy={use_zero_entropy})"
+    );
+    if !use_zero_entropy {
+        assert_ne!(
+            id_c, id_a,
+            "fresh entropy prevents reusing even drained id_a"
+        );
+    }
+    let surviving_ids: Vec<MessageId> = carol_storage
+        .list_queued_outbound_intents(&group_id)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(surviving_ids.len(), 2, "B must not be overwritten by C");
+    assert!(surviving_ids.contains(&id_b));
+    assert!(surviving_ids.contains(&id_c));
+}
+
+#[tokio::test]
+async fn requeuing_identical_intent_after_draining_first_in_same_ms_does_not_collide() {
+    assert_requeue_in_same_ms_is_collision_free(false).await;
+}
+
+#[tokio::test]
+async fn requeuing_identical_intent_with_constant_entropy_does_not_collide() {
+    assert_requeue_in_same_ms_is_collision_free(true).await;
+}

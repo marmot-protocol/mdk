@@ -357,6 +357,10 @@ pub(crate) struct LiveCountRead {
     /// The routes whose group's live frames the adapter holds now, waiting
     /// for the runner's answer or behind its fence: served first.
     pub(crate) held: BTreeSet<TransportReconciliationRoute>,
+    /// The routes of groups that currently have at least one buffered live
+    /// frame actually held behind a fence in the adapter (excluding quiet
+    /// groups that merely share a batched live REQ's armed fence).
+    pub(crate) held_frames: BTreeSet<TransportReconciliationRoute>,
 }
 
 /// The adapter's plan for `fences`, as of `ticket`. A fence holds only group
@@ -511,6 +515,10 @@ fn live_count_read(
         counts: facts.iter().map(LiveCountFact::live_count).collect(),
         held: observation
             .fenced_routes()
+            .map(|route| TransportReconciliationRoute::Group(*route))
+            .collect(),
+        held_frames: observation
+            .held_frame_routes()
             .map(|route| TransportReconciliationRoute::Group(*route))
             .collect(),
     }

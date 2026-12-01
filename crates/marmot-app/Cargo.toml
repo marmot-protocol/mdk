@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
+app-performance-telemetry = ["marmot-observability/app-performance-telemetry"]
 product-analytics-export = ["marmot-observability/product-analytics-export"]
 # Test-only convergence timing/rewind overrides. Never enable in app artifacts.
 # marmot-session forwards this to cgka-engine, which is a dev-dependency here.
@@ -71,9 +72,8 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# This crate's own tests drive a directly owned `AppClient`, so a
-# `-p marmot-app` run builds them too.
-marmot-app = { workspace = true, features = ["test-support"] }
+# This crate's own tests exercise `AppClient` and app performance telemetry.
+marmot-app = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
 # Production code names no engine item; tests reach into the engine directly.
 cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }

@@ -10,6 +10,7 @@ name = "marmot_c"
 crate-type = ["cdylib", "staticlib", "lib"]
 
 [features]
+app-performance-telemetry = ["marmot-uniffi/app-performance-telemetry"]
 otlp-export = ["marmot-uniffi/otlp-export"]
 product-analytics-export = ["marmot-uniffi/product-analytics-export"]
 default = []

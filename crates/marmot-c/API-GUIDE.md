@@ -593,6 +593,18 @@ The account's chat list rows. Free with `marmot_chat_list_row_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotchat_list)
 
+### `marmot_folder_unread_mentions`
+
+Free the returned group IDs with `marmot_string_list_free`.
+
+[Unread mentions for folder rules](../marmot-uniffi/API-GUIDE.md#marmotfolder_unread_mentions)
+
+### `marmot_folder_pending_sends`
+
+Free the returned group IDs with `marmot_string_list_free`.
+
+[Pending sends for folder rules](../marmot-uniffi/API-GUIDE.md#marmotfolder_pending_sends)
+
 ### `marmot_chat_notification_settings`
 
 The conversation's local mute state. Free with `marmot_chat_notification_settings_free`.

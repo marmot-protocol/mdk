@@ -32,6 +32,7 @@ def feature_set():
     return {
         "otlp_export": enabled("OTLP_EXPORT"),
         "product_analytics_export": enabled("PRODUCT_ANALYTICS_EXPORT"),
+        "app_performance_telemetry": os.environ.get("APP_PERFORMANCE_TELEMETRY") in {"1", "true"},
     }
 
 

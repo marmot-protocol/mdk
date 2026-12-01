@@ -50,12 +50,15 @@ cleanup, a retryable rejoin offer on a removed or unrecoverable non-disbanded gr
 
 Wake-collection runtimes opened with `CursorPersistence::Frozen` (iOS Notification Service Extension / notification
 actions) are intentionally ephemeral read/decrypt side-processes: they run with `MaintenancePasses::Frozen` (no
-`FreezePass`, `SettlePass`, cursor advancement, startup retained-send wakes, or Welcome retries) and keep user chats
+`FreezePass`, `SettlePass`, cursor advancement, startup retained-send wakes, or Welcome retries), keep user chats
 lazily hydrated until an inbound push, send, or query targets a group (`ensure_group_hydrated` rehydrates that group
-before any engine use, while `prepare_frozen_device_group` reconciles and names the hidden device group). The restart
-rehydration and fair-progress guarantees in `ConvergenceLifecycle.tla`, `DeviceLinking.tla`, and `OutboundFanout.tla`
+before any engine use, while `prepare_frozen_device_group` reconciles and names the hidden device group), and scope
+their `RecoveryRunner` (`fetches_unasked = false`) strictly to groups that currently hold a buffered live frame behind
+a fence while skipping background epoch-gap visits unless running an explicit repair. The restart rehydration and
+fair-progress guarantees in `ConvergenceLifecycle.tla`, `DeviceLinking.tla`, `OutboundFanout.tla`, and
+`InboundRecovery.tla` (`BeginGapVisit`/`FinishGapVisit`, `GapEventuallyResolvesOrParks`, and unasked recovery debt)
 belong to the `CursorPersistence::Advance` main app runtime, which still drains deferred hydration and runs full
-reconciliation, retained-send wakes, and Welcome retries on open and reconnect.
+reconciliation, epoch-gap visits, retained-send wakes, and Welcome retries on open and reconnect.
 
 ## Rust mirror
 

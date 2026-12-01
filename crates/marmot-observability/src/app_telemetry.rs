@@ -12,12 +12,18 @@ pub(crate) mod runtime;
 pub use runtime::{RuntimePerformanceOperation, RuntimePerformanceSnapshot};
 
 use std::collections::BTreeMap;
+#[cfg(feature = "app-performance-telemetry")]
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "app-performance-telemetry")]
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use transport_nostr_adapter::{DurationHistogramSnapshot, HistogramBucket};
+use transport_nostr_adapter::DurationHistogramSnapshot;
+#[cfg(feature = "app-performance-telemetry")]
+use transport_nostr_adapter::HistogramBucket;
 
+#[cfg(feature = "app-performance-telemetry")]
 const APP_DURATION_BUCKET_BOUNDS_MS: [u64; 27] = [
     1, 2, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 7500,
     10000, 15000, 20000, 30000, 60000, 120000, 300000,
@@ -494,20 +500,29 @@ pub struct AppPerformanceSnapshot {
 /// Reads the process-wide SQLCipher migration probe `(runs, skips)` that every snapshot carries.
 /// `marmot-app` hands it in before it counts the first probe, so a snapshot taken before then
 /// reports the zero the counters still hold.
+#[cfg(feature = "app-performance-telemetry")]
 static SQLCIPHER_PROBE_COUNTERS: OnceLock<fn() -> (u64, u64)> = OnceLock::new();
 
-/// Hands in the SQLCipher migration probe reader. Only the first call takes effect.
+/// Register the SQLCipher migration probe reader. Only the first call takes
+/// effect when app performance telemetry is enabled.
+#[inline]
 pub fn hand_in_sqlcipher_probe_counters(read: fn() -> (u64, u64)) {
+    #[cfg(feature = "app-performance-telemetry")]
     let _ = SQLCIPHER_PROBE_COUNTERS.set(read);
+    #[cfg(not(feature = "app-performance-telemetry"))]
+    let _ = read;
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct AppPerformanceTelemetry {
+    #[cfg(feature = "app-performance-telemetry")]
     runtime: runtime::RuntimeTelemetry,
     product: Option<crate::ProductAnalytics>,
+    #[cfg(feature = "app-performance-telemetry")]
     inner: Arc<Mutex<AppPerformanceTelemetryInner>>,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Clone, Debug, Default)]
 struct AppPerformanceTelemetryInner {
     app_start: AppPerformanceOperationTelemetry,
@@ -591,6 +606,7 @@ struct AppPerformanceTelemetryInner {
     host_foreground_local_ready: AppPerformanceOperationTelemetry,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Clone, Debug, Default)]
 struct AppPerformanceOperationTelemetry {
     attempts: u64,
@@ -600,6 +616,7 @@ struct AppPerformanceOperationTelemetry {
     duration_ms: DurationHistogram,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Clone, Debug)]
 struct DurationHistogram {
     buckets: [u64; APP_DURATION_BUCKET_BOUNDS_MS.len()],
@@ -607,6 +624,7 @@ struct DurationHistogram {
     sum_us: u64,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl Default for DurationHistogram {
     fn default() -> Self {
         Self {
@@ -617,16 +635,19 @@ impl Default for DurationHistogram {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 fn duration_micros(duration: Duration) -> u64 {
     duration.as_micros().min(u64::MAX as u128) as u64
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 fn duration_bucket_index(duration: Duration) -> Option<usize> {
     APP_DURATION_BUCKET_BOUNDS_MS
         .iter()
         .position(|bound| duration <= Duration::from_millis(*bound))
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl DurationHistogram {
     fn record(&mut self, duration: Duration) {
         self.sum_us = self.sum_us.saturating_add(duration_micros(duration));
@@ -652,6 +673,7 @@ impl DurationHistogram {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl AppPerformanceOperationTelemetry {
     fn record(&mut self, duration: Duration, success: bool) {
         self.attempts += 1;
@@ -701,7 +723,10 @@ impl AppPerformanceTelemetry {
     pub(crate) fn with_product_analytics(product: crate::ProductAnalytics) -> Self {
         Self {
             product: Some(product),
-            ..Self::default()
+            #[cfg(feature = "app-performance-telemetry")]
+            runtime: Default::default(),
+            #[cfg(feature = "app-performance-telemetry")]
+            inner: Default::default(),
         }
     }
     fn record_product(
@@ -712,6 +737,9 @@ impl AppPerformanceTelemetry {
     ) {
         use crate::{ProductFamily as F, ProductUnit as U};
         use AppPerformanceOperation::*;
+        if !cfg!(feature = "product-analytics-export") {
+            return;
+        }
         let Some(product) = &self.product else {
             return;
         };
@@ -761,6 +789,7 @@ impl AppPerformanceTelemetry {
         success: bool,
     ) {
         self.record_product(operation, duration, success);
+        #[cfg(feature = "app-performance-telemetry")]
         self.record_without_product(operation, duration, success);
     }
 
@@ -771,7 +800,9 @@ impl AppPerformanceTelemetry {
         success: bool,
         media_type: &str,
     ) {
-        if let Some(product) = &self.product {
+        if cfg!(feature = "product-analytics-export")
+            && let Some(product) = &self.product
+        {
             let name = match operation {
                 AppPerformanceOperation::MediaUpload => Some("upload"),
                 AppPerformanceOperation::MediaDownload => Some("download"),
@@ -782,9 +813,11 @@ impl AppPerformanceTelemetry {
                 product.observe_media(name, duration, success, media_type);
             }
         }
+        #[cfg(feature = "app-performance-telemetry")]
         self.record_without_product(operation, duration, success);
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     fn record_without_product(
         &self,
         operation: AppPerformanceOperation,
@@ -1092,7 +1125,9 @@ impl AppPerformanceTelemetry {
             AppPerformanceOperation::GroupAcceptInvite | AppPerformanceOperation::AccountOpen
         ) {
             self.record_product(operation, duration, failure.is_none());
-        } else if let Some(product) = &self.product {
+        } else if cfg!(feature = "product-analytics-export")
+            && let Some(product) = &self.product
+        {
             product.observe_sync(
                 if operation == AppPerformanceOperation::AccountCatchUp {
                     "foreground"
@@ -1103,6 +1138,17 @@ impl AppPerformanceTelemetry {
                 failure,
             );
         }
+        #[cfg(feature = "app-performance-telemetry")]
+        self.record_classified(operation, duration, failure);
+    }
+
+    #[cfg(feature = "app-performance-telemetry")]
+    fn record_classified(
+        &self,
+        operation: AppPerformanceOperation,
+        duration: Duration,
+        failure: Option<SyncFailureClassification>,
+    ) {
         debug_assert!(matches!(
             operation,
             AppPerformanceOperation::AccountOpen
@@ -1215,20 +1261,24 @@ impl AppPerformanceTelemetry {
         self.record_runtime(runtime_operation, duration, runtime_outcome);
     }
 
-    /// Return cumulative process-wide aggregates suitable for the opt-in
-    /// telemetry and host-FFI boundaries.
+    /// Return cumulative aggregates for the host and the opt-in exporter.
+    #[cfg(feature = "app-performance-telemetry")]
     pub fn snapshot(&self) -> AppPerformanceSnapshot {
         self.snapshot_with_sums(None)
     }
 
     /// Capture precise sums with the same reads as their public counts and buckets.
-    #[cfg(any(test, feature = "otlp-export"))]
+    #[cfg(all(
+        feature = "app-performance-telemetry",
+        any(test, feature = "otlp-export")
+    ))]
     pub(crate) fn snapshot_for_export(&self) -> (AppPerformanceSnapshot, DurationSums) {
         let mut sums = DurationSums::new();
         let snapshot = self.snapshot_with_sums(Some(&mut sums));
         (snapshot, sums)
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     fn snapshot_with_sums(&self, mut sums: Option<&mut DurationSums>) -> AppPerformanceSnapshot {
         let inner = self
             .inner
@@ -1334,6 +1384,12 @@ impl AppPerformanceTelemetry {
             host_foreground_local_ready => APP_HOST_FOREGROUND_LOCAL_READY_DURATION,
         }
     }
+
+    /// Return an empty snapshot. This build does not collect app performance metrics.
+    #[cfg(not(feature = "app-performance-telemetry"))]
+    pub fn snapshot(&self) -> AppPerformanceSnapshot {
+        AppPerformanceSnapshot::default()
+    }
 }
 
 /// Run a best-effort account-setup step under a hard time cap. A capped step
@@ -1342,15 +1398,19 @@ impl AppPerformanceTelemetry {
 /// [`AppPerformanceOperation::AccountSetupAdvisoryStep`] sample, so the cap
 /// value can be validated against the fleet rather than the one device it was
 /// tuned on.
-pub async fn bounded_advisory_step<F: std::future::Future>(
+pub async fn bounded_advisory_step<F: Future>(
     telemetry: &AppPerformanceTelemetry,
     cap: Duration,
     step: &'static str,
     future: F,
 ) -> Option<F::Output> {
+    #[cfg(not(feature = "app-performance-telemetry"))]
+    let _ = telemetry;
+    #[cfg(feature = "app-performance-telemetry")]
     let started = Instant::now();
     match tokio::time::timeout(cap, future).await {
         Ok(value) => {
+            #[cfg(feature = "app-performance-telemetry")]
             telemetry.record(
                 AppPerformanceOperation::AccountSetupAdvisoryStep,
                 started.elapsed(),
@@ -1366,6 +1426,7 @@ pub async fn bounded_advisory_step<F: std::future::Future>(
                 cap_ms = cap.as_millis() as u64,
                 "advisory account-setup step hit its time cap"
             );
+            #[cfg(feature = "app-performance-telemetry")]
             telemetry.record(
                 AppPerformanceOperation::AccountSetupAdvisoryStep,
                 started.elapsed(),
@@ -1376,7 +1437,27 @@ pub async fn bounded_advisory_step<F: std::future::Future>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "app-performance-telemetry")))]
+#[test]
+fn uninstrumented_build_reports_no_samples() {
+    let observer = crate::Observer::default();
+    let perf = observer.performance();
+    let duration = Duration::from_millis(40);
+    perf.record(AppPerformanceOperation::AppStart, duration, true);
+    perf.record_host_performance(
+        HostPerformanceOperation::SplashReady,
+        duration,
+        HostPerformanceOutcome::Success,
+    );
+    let operation = RuntimePerformanceOperation::WorkerMaintenance;
+    let span = perf.observe(operation);
+    assert!(perf.snapshot().runtime_operations.is_empty());
+    drop(span);
+    perf.record_runtime(operation, duration, runtime::Outcome::Success);
+    assert_eq!(perf.snapshot(), AppPerformanceSnapshot::default());
+}
+
+#[cfg(all(test, feature = "app-performance-telemetry"))]
 mod tests {
     use super::*;
 

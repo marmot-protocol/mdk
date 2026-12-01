@@ -176,6 +176,7 @@ def run_command(command, root, env, timeout):
 def build_commands():
     return [
         ["cargo", "build", "--release", "--locked", "-p", PACKAGE,
+         "--features", "app-performance-telemetry",
          "--bin", "cgka-conformance-campaign", "--bin", "cgka-conformance-node", "--message-format=json"],
         ["cargo", "test", "--release", "--locked", "-p", PACKAGE,
          "--no-run", "--message-format=json",

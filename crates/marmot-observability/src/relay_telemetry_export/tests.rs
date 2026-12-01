@@ -1,6 +1,7 @@
 use cgka_traits::TransportEndpoint;
 use transport_nostr_adapter::HistogramBucket;
 
+#[cfg(feature = "app-performance-telemetry")]
 use crate::app_telemetry::{
     AppPerformanceOperationSnapshot, AppPerformanceSnapshot, SyncErrorClass,
     SyncFailureClassification, SyncFailureCount, SyncFailureStage,
@@ -336,6 +337,29 @@ fn build_export_batch_includes_unlabeled_activation_group_sync_and_read_back_cou
     }
 }
 
+#[cfg(not(feature = "app-performance-telemetry"))]
+#[test]
+fn relay_batch_omits_app_performance() {
+    let rollup = RelayTelemetryRollup {
+        publish_attempts: 7,
+        ..Default::default()
+    };
+    let resolution = RelayLabelResolution::default();
+    let mut snapshot = AppPerformanceSnapshot::default();
+    snapshot.app_start.attempts = 5;
+    let batch = build_export_batch_with_app_performance(&rollup, &resolution, Some(&snapshot));
+    assert!(
+        !batch
+            .points
+            .iter()
+            .any(|point| point.name.starts_with("app_"))
+    );
+    assert!(batch.points.iter().any(|point| {
+        point.name == metric_names::PUBLISH_ATTEMPTS && point.value == ExportMetricValue::Counter(7)
+    }));
+}
+
+#[cfg(feature = "app-performance-telemetry")]
 #[test]
 fn build_export_batch_appends_unlabeled_app_performance_metrics() {
     let mut app_performance = AppPerformanceSnapshot {
@@ -1026,6 +1050,7 @@ fn late_cumulative_sources_start_at_zero_and_retain_their_baseline_when_absent()
     assert_eq!(reset.points[1].value, batch(0).points[1].value);
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[test]
 fn message_journey_metric_export() {
     use crate::app_telemetry::{
@@ -1136,6 +1161,7 @@ fn message_journey_metric_export() {
     assert_eq!(legacy.host_inbound_message_visible.attempts, 0);
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[test]
 fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels() {
     use crate::app_telemetry::{
@@ -1295,6 +1321,7 @@ async fn account_activation_counters_reach_the_export_batch() {
     assert_eq!(counter(metric_names::GROUP_SYNCS_FAILED), 0);
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[test]
 fn host_stages_use_registry() {
     use crate::app_telemetry::{
@@ -1414,6 +1441,7 @@ fn host_stages_use_registry() {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[tokio::test]
 async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
     use crate::app_telemetry::runtime::Outcome;
@@ -1478,6 +1506,7 @@ async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[tokio::test]
 async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots() {
     use crate::{AppPerformanceOperation, AppPerformanceTelemetry};

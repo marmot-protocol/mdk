@@ -871,19 +871,22 @@ fn plan(
     turn: &DebtTurn<'_>,
     policy: &RecoveryRunnerPolicy,
     held: &BTreeSet<GroupKey>,
+    allow_epoch_gap: bool,
 ) -> StorageResult<Batch> {
     // Retry selection shares this already-required worker turn. A merely
     // pending gap must not add another scheduling round trip to every batch.
     // A visit that actually reopens debt yields to its network selection.
-    let stalled = Stalled {
-        all: false,
-        groups: held.clone(),
-    };
-    if super::epoch_gap::advance(turn, policy, &stalled)?.started {
-        return Ok(Batch {
-            events: Vec::new(),
-            discarded: 0,
-        });
+    if allow_epoch_gap {
+        let stalled = Stalled {
+            all: false,
+            groups: held.clone(),
+        };
+        if super::epoch_gap::advance(turn, policy, &stalled)?.started {
+            return Ok(Batch {
+                events: Vec::new(),
+                discarded: 0,
+            });
+        }
     }
     let mut admission = Admission::new(turn);
     admission.reclaim_unlisted()?;
@@ -988,8 +991,11 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let held = self.admission.held_at(now);
             let planned = held.clone();
             let policy = self.policy;
+            let allow_epoch_gap = self.policy.allows_unasked(pass);
             let batch = match self
-                .debt_turn(pass, move |turn| plan(turn, &policy, &planned))
+                .debt_turn(pass, move |turn| {
+                    plan(turn, &policy, &planned, allow_epoch_gap)
+                })
                 .await
             {
                 None => return Err(Step::Stopped),

@@ -191,6 +191,10 @@ pub(crate) struct DebtTurn<'a> {
     pub(crate) tails: &'a dyn LiveTailRead,
     /// The open live REQs' counts, for the fence.
     pub(crate) live_counts: &'a [LiveCount],
+    /// Routes of groups that currently have at least one buffered live frame
+    /// held behind a fence in the transport adapter (`None` when the host has
+    /// no adapter frame visibility, e.g., unit-test hosts).
+    pub(crate) live_held_frames: Option<&'a BTreeSet<TransportReconciliationRoute>>,
     /// As [`WorkerTurn::audit`]. The host may still fail the turn after its
     /// closure returns (its fence read), and the runner then runs it again,
     /// so a row is written where what it records is committed or stored,
@@ -1566,12 +1570,6 @@ impl<H: RunnerHost> LaneContext<H> {
                     open.begun(&plan.compare.key, AttemptKind::Recheck);
                 }
                 Ok(plan?.map(|plan| {
-                    let ranges = plan
-                        .compare
-                        .ranges
-                        .iter()
-                        .map(|planned| planned.range)
-                        .collect::<Vec<_>>();
                     let fetch_audit = turn
                         .routes
                         .iter()
@@ -1584,7 +1582,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 true,
                                 marmot_forensics::RecoveryRunnerPurpose::Recheck,
                                 false,
-                                &ranges,
+                                &plan.compare.ranges,
                             )
                         });
                     (plan, fetch_audit)
@@ -2095,6 +2093,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let suspended = Arc::clone(&self.suspended);
         let races = Arc::clone(&self.unwritten_races);
         let background = pass.is_none();
+        let allow_unasked = self.policy.allows_unasked(pass);
         let mut windows = std::mem::take(&mut self.windows);
         let (mut survey, epoch_gap_due, windows) = match self
             .debt_turn(pass, move |turn| {
@@ -2113,7 +2112,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     // does records every route it finds suspended.
                     *suspended = None;
                 }
-                let visits = epoch_gap::advance(turn, &policy, &stalled)?;
+                // A wake-collection (`CursorPersistence::Frozen`) process must
+                // not reopen multi-day epoch-gap visits during short push
+                // wakes unless running an explicit full-history repair.
+                let visits = if allow_unasked {
+                    epoch_gap::advance(turn, &policy, &stalled)?
+                } else {
+                    epoch_gap::Advanced::default()
+                };
                 let mut survey = select::survey(
                     turn,
                     &policy,
@@ -2150,18 +2156,26 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             return Err(step);
         }
         let mut hints = self.hints.borrow().clone();
+        let mut wake_held = hints.held.clone();
+        if let Some(held_frames) = survey.held_frames.take() {
+            wake_held.extend(held_frames);
+        } else {
+            wake_held.extend(survey.fenced.iter().cloned());
+        }
         hints.held.append(&mut survey.fenced);
         hints.window.append(&mut survey.window);
-        // A wake-collection process fetches only what its live input waits
-        // on: the units of every route of a group whose frames a fence holds.
-        // Other debt waits for an Advance process or an explicit repair.
-        if !self.policy.fetches_unasked && pass.is_none_or(|bound| bound.repair_until.is_none()) {
+        // A wake-collection (`CursorPersistence::Frozen`) process fetches only
+        // what its live input actually waits on: the units of every route of a
+        // group with a buffered live frame held behind a fence (or explicit
+        // caller hints). Quiet groups that merely share a batched live REQ's
+        // armed fence wait for an Advance process or an explicit repair.
+        if !allow_unasked {
             survey
                 .candidates
-                .retain(|candidate| hints.held.contains(&candidate.key.route));
+                .retain(|candidate| wake_held.contains(&candidate.key.route));
             survey
                 .rechecks
-                .retain(|candidate| hints.held.contains(&candidate.key.route));
+                .retain(|candidate| wake_held.contains(&candidate.key.route));
         }
         Ok((survey, hints, admission_due, now))
     }

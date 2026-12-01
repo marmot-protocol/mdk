@@ -61,6 +61,9 @@ fi
 if [[ "${PRODUCT_ANALYTICS_EXPORT:-0}" == "1" || "${PRODUCT_ANALYTICS_EXPORT:-}" == "true" ]]; then
   FEATURE_ARGS+=(--features product-analytics-export)
 fi
+if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
+  FEATURE_ARGS+=(--features app-performance-telemetry)
+fi
 cargo build --release --locked -p "$CRATE_NAME" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 # Darwin has no libdl: dlopen lives in libSystem.

@@ -154,6 +154,9 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let change = (record.group_id.clone(), record.recipient.clone());
         if !changes.contains(&change) {
+            if changes.len() >= super::welcome_audit::MAX_PREPARED_WELCOMES_REMEMBERED {
+                changes.remove(0);
+            }
             changes.push(change);
         }
     }

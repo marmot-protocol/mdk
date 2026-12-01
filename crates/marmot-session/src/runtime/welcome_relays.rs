@@ -322,6 +322,14 @@ impl<'a> RemainingWelcomeSends<'a> {
             .collect()
     }
 
+    /// Drop any remaining relay pass belonging to a group `gone` names.
+    pub(super) fn drop_gone_groups(&mut self, gone: impl Fn(&GroupId) -> bool) -> usize {
+        let before = self.passes.len();
+        self.passes
+            .retain(|(_, pass)| !pass.group_id.as_ref().is_some_and(&gone));
+        before - self.passes.len()
+    }
+
     /// Record each pass's started row: its relays now answer to it.
     pub(super) fn start(&mut self) {
         for (_, pass) in &mut self.passes {

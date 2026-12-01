@@ -2,6 +2,143 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.20.0 - 2026-12-01
+
+### Breaking changes
+
+- Schema migration `0233_drop_gen2_recovery_tables` drops the retired Gen-2 recovery tables
+  (`account_recovery_scopes`, `account_recovery_obligations`, `account_recovery_state`,
+  `account_recovery_comparison`, `account_recovery_conversion_counts`,
+  `account_recovery_conversion`) and performs a one-shot cleanup of pre-PR-#3877 leaked
+  group-route and orphaned-group recovery rows. Before dropping the tables, unconverted
+  pre-0.15 databases preserve live delivery-loss evidence and pending explicit history repairs
+  into Gen-3 state, while legacy Gen-2 parked/dismissed/known-event/maintenance obligations
+  (including parked known-event notices) are retired. Older binaries refuse schema 233;
+  downgrade is not supported.
+- Removed the Gen-2 recovery-obligation storage and conversion APIs (`convert_recovery_obligations`,
+  `recovery_conversion_pending`, `RecoveryConversionInput`, `RecoveryConversionReport`,
+  `RecoveryConversionRoute`, `RecoveryConvertedObligations`, and legacy Gen-2 obligation/scope
+  CRUD methods), replacing conversion with direct `import_recovery_loss_to_ledger`
+  (`RecoveryLossImportInput`, `RecoveryLossImportRoute`).
+- Schema migration 0227 gates the stored-message payload tag 16, which carries an owed outbound Welcome's expiry mark
+  (mdk#3589). The migration changes no table; older binaries refuse schema 227, because they cannot decode that tag
+  and would read a Welcome marked expired as withdrawn. Downgrade is not supported.
+- `SqliteAppStorage::recovery_coverage_newest_released` takes the routes to read and returns each one's newest
+  released second, from one look at the ledger. Callers that passed a `since` keep only a second at or after it.
+- Account migration 0226 rebuilds `local_message_submissions` to admit state 4, a token send refused because the group
+  gained a member account its member list leaves out, and indexes refused sends. It fences older binaries, which
+  would send a retained member-limited send without its list. Older binaries refuse schema 226; downgrade is
+  unsupported. `SqliteAppStorage::refuse_local_submission`, `invalidate_refused_local_sends_for_group` and
+  `groups_with_refused_live_local_sends` are new, and retiring a queued application message refused for a new member
+  settles its local send in the same transaction.
+- Migration 0219 adds `message_timeline.timeline_order_seq`, rebuilds the canonical order index with it before the
+  message id, and drops kind-1202 timeline rows. `TimelineMessageRecord` gains `agent_item` and
+  `timeline_order_seq`, and `TimelineUpdateTrigger::AgentActivity`/`AgentOperation` become `AgentItem`.
+- Account migration 0225 adds `cgka_welcome_delivery_ledger`, one record per outbound Welcome's delivery
+  (mdk#1706). Older binaries refuse schema 225; downgrade is unsupported.
+- Migration 0221 adds `agent_item_expired_targets`: the retention sweep records each agent item whose row it removed,
+  so an edit of it that arrives later does not show it again. A sweep from before the migration is not recorded, so
+  on a nightly build's database a late edit of an item removed then can still show it.
+- Account migration 0223 adds the invitation standing (`pending_confirmation`, `welcomer_account_id_hex`,
+  `via_welcome_message_id_hex`) to `local_group_deletion_frontiers`. Older binaries refuse schema 223; downgrade is
+  unsupported.
+- Schema migration `0232_epoch_gap_gen3` introduces `account_recovery_epoch_gaps`, migrates
+  `account_recovery_obligations` rows with `cause = 1` joined with `account_recovery_epoch_gap_retries`,
+  deletes `cause = 1` rows from `account_recovery_obligations`, and drops
+  `account_recovery_epoch_gap_retries`, `app_epoch_stall_evidence`, and
+  `app_group_recovery_failures`. Older binaries refuse schema 232; downgrade is not supported.
+- Removed the dead Gen-1 recovery-health storage APIs (`StoredEpochStallEvidence`,
+  `record_epoch_stall_evidence`, `epoch_stall_evidence`, `clear_recovery_failure`,
+  `automatic_recovery_failed`).
+- `StorageOpenProgress` is now `#[non_exhaustive]` and adds `StorageOpenProgress::MigrationBatchFinished`, which
+  reports the number of ledger entries committed by the fresh-account baseline. Exhaustive matches outside
+  `storage-sqlite` need a wildcard arm (and may handle `MigrationBatchFinished`).
+- Schema migration 0229 gates the stored-message payload tag 17, which carries a Welcome the engine staged before the
+  session sealed it (mdk#3498). The migration changes no table; older binaries refuse schema 229, because they cannot
+  decode that tag. Downgrade is not supported.
+- `MoveRejectedSlot` drops `tag_signature_key`: a move's carried `removed` records go into the destination with no
+  key (marmot#520). Facts captured before keep reading; the stored key is ignored.
+- Account SQLite schema advances to migration `0230_recovery_hot_path_indexes` (adding partial indexes `account_recovery_units_pending_probes`, `account_recovery_units_broken`, and `account_recovery_units_saturated` on `account_recovery_units`); databases upgraded to schema 230 cannot be opened by older binaries.
+- `SqliteStorageOptions::cipher_compatibility` and `SqlCipherHardening::cipher_compatibility` (`1..=4`) are now
+  enforced after `PRAGMA key` with no silent format fallback, and unsupported values outside `1..=4` are rejected before
+  keying. Default `cipher_compatibility = 4` databases are unaffected; callers that previously created a database with a
+  non-default value (such as `3`) produced a SQLCipher v4 file on disk and must reopen it with
+  `cipher_compatibility = 4` (or migrate/rekey it offline).
+- `SqliteAppStorage::record_recovery_relay_reconnected` no longer clears durable relay `unreachable_streak`, `cooldown_step`, or active cooldowns on bare reconnect notifications, and now returns the ongoing outage spell's start timestamp (`cooldown_since_seconds`) instead of an ended spell. Callers that previously relied on bare reconnects clearing cooldowns must migrate to granting at most one bounded reconnect probe per returned outage spell and letting a real relay answer (`settle_recovery_unit` / `relay_answered_tx`) clear durable cooldown state and schedule long-cooldown re-checks.
+
+### Added
+
+- `SqliteAppStorage::recovery_recheck_owed_seconds`, which reads covered and retired re-check seconds for a batch of
+  `(route, relay, since, until)` units under one connection lock instead of per-unit queries.
+- `SqliteAppStorage::with_transaction` so multi-step app storage writes commit or roll back
+  atomically on the shared account connection.
+- `recovery_unit_debts` reads many units' debts, each with its unit state, and `staged_recovery_first_seconds`
+  reads the oldest staged second in many ranges, each under one connection lock.
+- `renew_roster_tag_keys` updates `last_seen_at` for a slot's unexpired roster tag keys in one statement and leaves
+  `seen_seq` alone (mdk#3679).
+- Kind-1009 edits apply to kind-1201 agent items: the highest `v` replaces the row's content and tags, an older
+  version is ignored, and the row is not marked edited. Agent items have no edit history.
+- A kind-1201 agent item with an `E` tag is placed in that thread, under the parent its `e` names or else the root,
+  and `reply_to_message_id_hex` is that parent unless the item names a `started_by`. An edit keeps the thread tags
+  of the item's first event, whatever thread tags it carries.
+- An agent item whose first event this device does not hold, such as one sent before the member joined, gets a row
+  from its edits: the earliest readable edit stands in for the first event, at its place, and the highest version
+  shows. `TimelineMessageRecord::agent_item_first_event_missing` says so. The first event, if it arrives, takes the
+  row back to its own place. If the id turns out to name an event that is no item, such as another edit, the row
+  goes, and the replies quoting it lose the quote in the same change, as `ReplyPreviewChanged`. A nightly build from
+  before this change stored such edits without a row: the item shows once another event of it arrives or the chat's
+  timeline is rebuilt.
+- A history import reports the rows it removed, such as an item whose only edit it deleted, as `Remove` changes, so
+  an open timeline drops them.
+- An agent's own words in a thread under one of its agent items (a kind 1111 with `E`, `K` 1201 and `P` its sender)
+  never count as unread, in the projection, its rebuild and the retention sweep.
+- `delete_local_group_data` keeps the deleted row's invitation standing on the group's deletion frontier, and
+  `SqliteAppStorage::local_group_deletion_invitation` returns it as `LocalGroupDeletionInvitation` (mdk#3555). A
+  frontier written before schema 223, or by a delete that found no row, returns `None`.
+- Account migration 0224 adds `evidence_floor_epoch` to `account_recovery_obligations` and
+  `SqliteAppStorage::active_epoch_gap_evidence_floor` so active epoch-gap handoffs keep their original arrival-epoch
+  floor across multi-step partial advances and restarts while parked gaps retire cleanly (and explicit unparks reset
+  the floor to `stalled_epoch`). Older binaries refuse schema 224; downgrade is unsupported.
+- Native Gen-3 epoch-gap storage types and scoped visit APIs (`RecoveryEpochGap`,
+  `RecoveryEpochGapScope`, `recovery_epoch_gaps`, `recovery_epoch_gap`,
+  `begin_recovery_epoch_gap_retry_scoped`) that uncover only the caller-specified required relays
+  from a bounded floor without touching best-effort relays.
+- `hold_roster_tag_keys_as_removed` sets `held_as_removed` on a slot's unexpired roster tag keys unless one already
+  has it, and leaves `last_seen_at` and `seen_seq` alone (marmot#520).
+- Added read-only, range-bounded `SqliteAppStorage::transport_reconciliation_inventory_since` and `SqliteAppStorage::transport_reconciliation_inventory_in_range`.
+- Expose pinned message retention in reply previews.
+
+### Changed
+
+- A new account database applies its schema through migration 227 in one transaction from a checked-in baseline,
+  then replays only later migrations. Opening a fresh account no longer replays every migration, which took seconds.
+  Databases with any recorded migration are unchanged.
+- Made `recovery_account_usage`, `recovery_account_paused_until`, and non-due `arm_due_recovery_probes` strictly read-only, and added an empty-table fast path to `recovery_coverage_newest_released`.
+
+### Fixed
+
+- A chat's `activity_sort_at` is its latest message, read position or retained floor, and falls back to
+  `conversation_created_at` only when it has none. A chat a linked device or a restore stored after it began, with
+  older history imported, no longer sorts at the time this device stored it (mdk#3580). Migration 0220 re-sorts the
+  rows the old rule anchored at creation.
+- Migration 0222 adds `small_state_broadcast_devices`: the roster devices, slot and `linked_at`, that this device's
+  last small-state broadcast was made for. `begin_small_state_broadcast` takes them and `SmallStateBroadcast` returns
+  them as `devices`, so `SmallStateSchedule` and `SmallStateBroadcast` are no longer `Copy` (mdk#3556).
+- Releasing a receipt for a group with an already-exhausted epoch gap preserves its parked state
+  instead of un-parking and re-parking its `HistoryNotice`.
+- Group deletion and local wipe (`delete_group_tx`, `forget_group_local_data`) purge
+  `account_recovery_epoch_gaps` alongside other group recovery state.
+- Purged all route-keyed recovery tables (including `account_recovery_staged`, `account_recovery_coverage*`, `account_recovery_units*`, `account_delivery_loss_evidence_routes`, and `account_recovery_copy_*`) and exclusive `account_recovery_relays` rows on route deletion, terminal `delete_local_group_data`, `delete_group`, and `forget_group_local_data`.
+- Pruned empty retired `account_recovery_units` rows and aged unreferenced `account_recovery_relays` rows in `prune_recovery_coverage`.
+- An agent item whose first event this device lacks is shown from the first edit of it this device received, not the
+  one with the earliest `created_at`. Any member can send such an edit and choose its timestamp, so a backdated one
+  could take the item from its agent.
+- Hardened SQLCipher open pragma ordering (`cipher_compatibility` after `PRAGMA key`, `busy_timeout` before keying),
+  key-package eviction watermark dominance, malformed directory profile resilience, lowercase hex canonicalization of
+  `group_id_hex` across migration `0228` and all read/write boundaries, immediate WAL write transactions, media-catalog
+  paging and busy retries, compaction recovery and close classification, secret zeroization, saturating SQLite integer
+  updates, chunked stale-component deletion, secure message pruning, and atomic multi-statement OpenMLS deletes.
+
 ## 0.19.0 - 2026-11-22
 
 ### Breaking changes

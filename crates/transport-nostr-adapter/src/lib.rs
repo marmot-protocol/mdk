@@ -3600,6 +3600,11 @@ struct AccountReplayCoverage {
     fence_ticket: u64,
     /// The ticket of the last owner plan applied: an older plan is stale.
     fence_plan_ticket: u64,
+    /// Monotonic counter bumped whenever a buffered live frame becomes held
+    /// behind an armed or owner fence, so a wake-collection runner
+    /// (`CursorPersistence::Frozen`) wakes even if the fence ticket itself did
+    /// not move.
+    fence_held_generation: u64,
     /// History copies a replaced coverage dropped because this one's REQs
     /// ask for them again, owed until they come (see `replay_fence`).
     replayed: HashMap<[u8; 32], replay_fence::ReplayedCopy>,
@@ -4716,6 +4721,7 @@ impl AccountReplayCoverage {
         } else {
             group.live.insert(id)
         };
+        let mut newly_held = false;
         if claimed {
             match group.events.entry(id) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -4729,8 +4735,12 @@ impl AccountReplayCoverage {
                     });
                     self.buffered_items += 1;
                     self.buffered_bytes += bytes;
+                    newly_held = fenced;
                 }
             }
+        }
+        if newly_held {
+            self.fence_held_generation = self.fence_held_generation.wrapping_add(1);
         }
         self.wake_replay();
         Ok(())

@@ -176,7 +176,15 @@ jobs:
           shared-key: wn-agent-${{ matrix.rust_target }}
 
       - name: Build wn-agent
-        run: cargo build --locked --release -p agent-connector --bin wn-agent --features otlp-export,product-analytics-export --target "${{ matrix.rust_target }}"
+        env:
+          APP_PERFORMANCE_TELEMETRY: "1"
+        run: |
+          features=otlp-export,product-analytics-export
+          # Older pinned sources collected app metrics without a Cargo feature.
+          if [[ "$APP_PERFORMANCE_TELEMETRY" == "1" ]] && grep -q '^app-performance-telemetry[[:space:]]*=' crates/agent-connector/Cargo.toml; then
+            features+=,app-performance-telemetry
+          fi
+          cargo build --locked --release -p agent-connector --bin wn-agent --features "$features" --target "${{ matrix.rust_target }}"
 
       - name: Smoke test wn-agent
         if: matrix.target != 'darwin-x86_64'
