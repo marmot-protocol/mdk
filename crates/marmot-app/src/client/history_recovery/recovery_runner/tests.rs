@@ -3262,7 +3262,9 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         probe_due: None,
         epoch_gap_groups: BTreeSet::new(),
     };
-    let select::PickMany::Units(mut picked) = select::pick_many(
+    let select::PickMany::Units {
+        units: mut picked, ..
+    } = select::pick_many(
         survey,
         &mut memory,
         &PriorityHints::default(),
@@ -3271,7 +3273,8 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         &BTreeSet::new(),
         1,
         1,
-    ) else {
+    )
+    else {
         panic!("a unit is due");
     };
     let first = picked.pop().unwrap().primary;
@@ -5218,19 +5221,32 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
         PassReport::default()
     );
     // A unit picked before its group froze does not begin.
-    let key = unit_key(&route, RELAY);
+    let candidate = Candidate {
+        key: unit_key(&route, RELAY),
+        group_id: None,
+        best_effort: false,
+        fetch_until: None,
+        owed_seconds: 1,
+        position: t0 - 1,
+        first_until: t0 - 1,
+        last_served_at: None,
+        due_at: 0,
+        relay_unreachable_streak: 0,
+        relay_cooldown: None,
+        relay_observed_cap: None,
+        blocked: false,
+        recheck: false,
+    };
     let policy = test_policy();
     assert!(
         host.debt_turn(move |turn| {
-            select::begin(
+            select::begin_batch(
                 turn,
-                &key,
-                false,
+                &candidate,
+                &[],
                 Some(caps(500, true)),
                 true,
                 &policy,
-                None,
-                None,
                 None,
             )
         })
@@ -6592,4 +6608,255 @@ async fn recovery_runner_connectivity_restored_preserves_armed_reconnect_probe()
         "ConnectivityRestored must preserve an already armed reconnect probe"
     );
     assert!(account.debt(&route, RELAY, t0 - 1).is_empty());
+}
+
+/// While a slow relay occupies one background lane (`lanes.len() < max_lanes`),
+/// another relay whose backoff expires before the slow lane finishes must wake
+/// on `next_due` and start concurrently instead of waiting for the slow lane.
+#[tokio::test(start_paused = true)]
+async fn recovery_runner_partial_lane_fill_wakes_due_relay_while_slow_lane_is_in_flight() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let g1 = group(1);
+    let g2 = group(2);
+    let relay_a = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&g1, &[RELAY]), required(&g2, &[OTHER_RELAY])],
+        &[&relay_a, &relay_b],
+    );
+    account.goal(&g1, floor);
+    account.goal(&g2, floor);
+    host.tails.stand(&g1, RELAY, t0);
+    host.tails.stand(&g2, OTHER_RELAY, t0);
+
+    let mut policy = test_policy();
+    policy.max_concurrent_relay_lanes = 3;
+    policy.quantum = Duration::from_secs(600);
+    let delay = policy.unit.unreachable_retry_seconds;
+
+    // Put Relay B on a finite unreachable retry backoff (`t0 + delay`) while
+    // Relay A is held at its gate, then make Relay B reachable.
+    relay_a.gate.hold_from(0);
+    account
+        .app
+        .begin_recovery_unit_attempt(&g2, OTHER_RELAY, None, t0)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(&g2, OTHER_RELAY, Outcome::Unreachable, &policy.unit, t0)
+        .unwrap();
+    let due_b = account.unit(&g2, OTHER_RELAY).next_attempt_at_seconds;
+    assert_eq!(due_b, t0 + delay);
+    relay_b.set_reachable(true);
+
+    let credits = recovery_credits::private_recovery_credit_pool_for_test();
+    let (runner, handle) = RecoveryRunner::new(Arc::clone(&host), policy, Arc::clone(&credits));
+    let task = runner.spawn();
+
+    // Relay A enters lane 1 and stalls at its gate; Relay B is not due yet.
+    for _ in 0..32 {
+        if relay_a.gate.waiting() == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        relay_a.gate.waiting(),
+        1,
+        "relay A should be stalled in lane 1"
+    );
+    assert_eq!(
+        relay_b.requests(),
+        0,
+        "relay B must not run before its due time"
+    );
+
+    // Advance virtual time and test clock past Relay B's due time while Relay A
+    // remains stalled in lane 1.
+    clock.advance(delay);
+    tokio::time::advance(Duration::from_secs(delay + 1)).await;
+    for _ in 0..64 {
+        if account.debt(&g2, OTHER_RELAY, t0 - 1).is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        relay_a.gate.waiting(),
+        1,
+        "relay A must still be stalled when relay B wakes"
+    );
+    assert!(
+        account.debt(&g2, OTHER_RELAY, t0 - 1).is_empty(),
+        "relay B must wake at next_due and complete in lane 2 while relay A is still in flight"
+    );
+
+    relay_a.gate.open();
+    handle.shutdown();
+    task.await.unwrap();
+}
+
+/// Concurrent per-relay lanes must not deadlock when sharing a capacity-1
+/// bounded worker-turn channel (`mpsc::channel(1)`) while `wake` triggers
+/// `plan_background_lanes` and a foreground pass arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channel() {
+    type QueuedJob = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
+    struct BoundedTurnHost {
+        inner: Arc<TestHost>,
+        turns: mpsc::Sender<QueuedJob>,
+    }
+
+    #[async_trait]
+    impl RunnerHost for BoundedTurnHost {
+        async fn turn<T, F>(&self, turn: F) -> Option<T>
+        where
+            F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            let (tx, rx) = oneshot::channel();
+            let inner = Arc::clone(&self.inner);
+            self.turns
+                .send(Box::pin(async move {
+                    if let Some(value) = inner.turn(turn).await {
+                        let _ = tx.send(value);
+                    }
+                }))
+                .await
+                .ok()?;
+            rx.await.ok()
+        }
+
+        async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+        where
+            F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            let (tx, rx) = oneshot::channel();
+            let inner = Arc::clone(&self.inner);
+            self.turns
+                .send(Box::pin(async move {
+                    if let Some(value) = inner.debt_turn(turn).await {
+                        let _ = tx.send(value);
+                    }
+                }))
+                .await
+                .ok()?;
+            rx.await.ok()
+        }
+
+        async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
+            self.inner.relay_caps(relay).await
+        }
+
+        fn sweep_relay(
+            &self,
+            relay: &str,
+            caps: Option<RelayCaps>,
+            request_timeout: Duration,
+        ) -> Option<Box<dyn SweepRelay>> {
+            self.inner.sweep_relay(relay, caps, request_timeout)
+        }
+
+        fn compare_relay(
+            &self,
+            relay: &str,
+            caps: RelayCaps,
+            request_timeout: Duration,
+        ) -> Option<Box<dyn CompareRelay>> {
+            self.inner.compare_relay(relay, caps, request_timeout)
+        }
+
+        async fn deliveries(&self, relay: &str, event: Event) -> Option<Vec<TransportDelivery>> {
+            self.inner.deliveries(relay, event).await
+        }
+
+        async fn admit_staged(
+            &self,
+            deliveries: Vec<TransportDelivery>,
+        ) -> Option<Vec<Result<Admitted, &'static str>>> {
+            self.inner.admit_staged(deliveries).await
+        }
+
+        fn now_seconds(&self) -> u64 {
+            self.inner.now_seconds()
+        }
+
+        fn surveyed(&self, catching_up: BTreeSet<TransportReconciliationRoute>) {
+            self.inner.surveyed(catching_up);
+        }
+    }
+
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let g1 = group(1);
+    let g2 = group(2);
+    let relay_a = ModelRelay::new(RELAY, caps(500, false)).build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false)).build();
+    let inner = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&g1, &[RELAY]), required(&g2, &[OTHER_RELAY])],
+        &[&relay_a, &relay_b],
+    );
+    account.goal(&g1, floor);
+    account.goal(&g2, floor);
+    inner.tails.stand(&g1, RELAY, t0);
+    inner.tails.stand(&g2, OTHER_RELAY, t0);
+
+    // Deliberately use capacity 1 (worst-case FIFO contention) so any unpolled
+    // in-task lane holding a turn-channel permit deadlocks immediately.
+    let (turns_tx, mut turns_rx) = mpsc::channel::<QueuedJob>(1);
+    let worker = tokio::spawn(async move {
+        while let Some(job) = turns_rx.recv().await {
+            job.await;
+        }
+    });
+    let host = Arc::new(BoundedTurnHost {
+        inner: Arc::clone(&inner),
+        turns: turns_tx,
+    });
+    let mut policy = test_policy();
+    policy.max_concurrent_relay_lanes = 3;
+    let credits = recovery_credits::private_recovery_credit_pool_for_test();
+    let (runner, handle) = RecoveryRunner::new(host, policy, credits);
+    let task = runner.spawn();
+
+    // Repeatedly bump while both lanes are active to force `plan_background_lanes`
+    // to submit turns concurrently with the two active lanes on the cap-1 channel.
+    for _ in 0..8 {
+        handle.bump();
+        tokio::task::yield_now().await;
+    }
+    wait_until(
+        "both relays drain without deadlocking on cap-1 turns",
+        WAIT,
+        || {
+            account.debt(&g1, RELAY, t0 - 1).is_empty()
+                && account.debt(&g2, OTHER_RELAY, t0 - 1).is_empty()
+        },
+    )
+    .await;
+
+    // A foreground pass must also drain cleanly and return without timing out.
+    let report = tokio::time::timeout(WAIT, handle.run_pass(Duration::from_secs(5)))
+        .await
+        .expect("foreground pass must not deadlock")
+        .expect("runner stays alive for pass");
+    assert_eq!(report.quanta, 0);
+
+    handle.shutdown();
+    task.await.unwrap();
+    worker.abort();
 }

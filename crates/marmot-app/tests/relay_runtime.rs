@@ -13720,6 +13720,20 @@ async fn app_runtime_sign_out_keeps_external_signer_registration() {
     runtime.shutdown().await;
 }
 
+/// [`mock_relay`] over nostr-sdk's local relay, which drops an address's
+/// versions only up to a NIP-09 deletion's `created_at`. The default relay
+/// compares that deletion with its own clock instead, so it refuses a slot's
+/// next version received in the deletion's second, though it is dated after
+/// the deletion (mdk#3893).
+async fn nip09_relay() -> (TestRelay, String) {
+    let relay = nostr_sdk::local_relay::LocalRelay::builder()
+        .max_filter_limit(500)
+        .build();
+    relay.run().await.unwrap();
+    let upstream = relay.url().await.to_string();
+    limited_relay::serve_relay_info(relay, &upstream, Some(500)).await
+}
+
 /// The events `author` has of `kind` on the relay at `url`.
 async fn relay_events_of(url: &str, author: &str, kind: Kind) -> Vec<nostr::prelude::Event> {
     let client = NostrSdkClient::builder().build();
@@ -13762,7 +13776,7 @@ async fn signing_out_one_device_deletes_only_its_own_key_package_slot() {
     // mdk#1697: each device of an account publishes into its own slot, and
     // signing one out deletes that slot and nothing else
     // (`foundation/key-packages.md`, "Stopping publication").
-    let (_relay, url) = mock_relay().await;
+    let (_relay, url) = nip09_relay().await;
     let config = || MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();

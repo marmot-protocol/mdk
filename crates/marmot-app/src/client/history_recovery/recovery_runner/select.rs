@@ -108,8 +108,16 @@ pub(super) struct PickedWork {
 }
 
 pub(super) enum PickMany {
-    Units(Vec<PickedWork>),
-    Idle { next_due: Option<u64> },
+    Units {
+        units: Vec<PickedWork>,
+        /// Earliest due second among remaining ineligible candidates/probes so
+        /// partial lane fills (`units.len() < max_lanes`) still schedule a wake
+        /// for cooling or backed-off relays while slow lanes stay in flight.
+        next_due: Option<u64>,
+    },
+    Idle {
+        next_due: Option<u64>,
+    },
 }
 
 /// What the runner keeps in memory between steps. A restart forgets it,
@@ -779,7 +787,10 @@ pub(super) fn pick_many(
     if picked.is_empty() {
         PickMany::Idle { next_due }
     } else {
-        PickMany::Units(picked)
+        PickMany::Units {
+            units: picked,
+            next_due,
+        }
     }
 }
 
@@ -847,7 +858,10 @@ fn pick_rechecks_many(
     if picked.is_empty() {
         PickMany::Idle { next_due }
     } else {
-        PickMany::Units(picked)
+        PickMany::Units {
+            units: picked,
+            next_due,
+        }
     }
 }
 
@@ -1014,70 +1028,11 @@ fn plan_unit(
     }))
 }
 
-/// Plan the quantum on `key` and record the attempt, or `None` when it no
-/// longer owes anything or is no longer eligible. `caps` are the relay's
-/// NIP-11 caps as just read; known ones are recorded first, which re-arms
-/// the relay's units that were planned with other caps. An unknown read
-/// plans with the caps the relay last published, so a document that fails
-/// to load does not sweep a relay as if it had none. `compares` is
-/// whether the relay may compare a group's debt; the inbox's always compares.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn begin(
-    turn: &DebtTurn<'_>,
-    key: &UnitKey,
-    best_effort: bool,
-    caps: Option<RelayCaps>,
-    compares: bool,
-    policy: &RecoveryRunnerPolicy,
-    fetch_until: Option<u64>,
-    relay_observed_cap: Option<u32>,
-    allow_cooldown_probe_since: Option<u64>,
-) -> StorageResult<Option<SweepPlan>> {
-    let app = turn.app;
-    let now = turn.now;
-    let has_route = turn.routes.iter().any(|route| {
-        route.route == key.route
-            && !suspended(route)
-            && route
-                .relays()
-                .any(|(relay, effort)| relay == key.relay && effort == best_effort)
-    });
-    if !has_route {
-        return Ok(None);
-    }
-    if let Some(read) = caps {
-        let rearmed = app.record_recovery_relay_caps(&key.relay, Some(recovery_caps(read)), now)?;
-        super::audit::rearmed(
-            turn.audit,
-            RecoveryRunnerChange::CapsRearmed,
-            Some(&key.relay),
-            rearmed as u64,
-        );
-    }
-    let Some(plan) = plan_unit(
-        turn,
-        key,
-        best_effort,
-        caps,
-        compares,
-        policy,
-        fetch_until,
-        relay_observed_cap,
-        allow_cooldown_probe_since,
-    )?
-    else {
-        return Ok(None);
-    };
-    if !best_effort {
-        let planned: Option<RecoveryRelayCaps> = plan.caps.map(recovery_caps);
-        app.begin_recovery_unit_attempt(&key.route, &key.relay, planned, now)?;
-    }
-    Ok(Some(plan))
-}
-
 /// Atomically plan and begin `primary` plus any eligible overlapping quiet
 /// group-route `peers` on the same relay inside one SQLite transaction.
 ///
+/// When `peers` is empty (or `primary` is best-effort, inbox, NIP-77 compared,
+/// or batching is disabled), begins `primary` alone as [`BegunBatch::Single`].
 /// Peers that require NIP-77 comparison, no longer owe overlapping windows,
 /// are blocked/ineligible, or would exceed the remaining hourly attempt cap
 /// are skipped without charging attempts.

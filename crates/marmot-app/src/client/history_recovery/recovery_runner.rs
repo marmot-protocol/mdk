@@ -67,7 +67,6 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -75,14 +74,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cgka_traits::TransportDelivery;
 use cgka_traits::storage::{StorageError, StorageResult};
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use marmot_forensics::{AuditEventKind, RecoveryRunnerCap, RecoveryRunnerChange};
 use nostr::prelude::Event;
 use storage_sqlite::{
     RecoveryRelayCaps, RecoveryUnitOutcome, SqliteAppStorage, TransportReconciliationRoute,
 };
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::compare::CompareRelay;
@@ -263,6 +261,15 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     /// The relay's NIP-11 caps (`MarmotApp::relay_caps`); `None` when unknown.
     /// An unknown read is never evidence of a change.
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps>;
+
+    /// Whether `relay` supports multi-`#h` quiet-sweep batching
+    /// (`SweepRelay::supports_group_batch_slice`) without constructing a full
+    /// `SweepRelay` handle. Hosts whose relays always support batching override
+    /// this to avoid a throwaway allocation before `begin_batch`.
+    fn supports_group_batch_slice(&self, relay: &str) -> bool {
+        self.sweep_relay(relay, None, Duration::ZERO)
+            .is_some_and(|relay| relay.supports_group_batch_slice())
+    }
 
     /// A sweep relay over the account's relay client (`SdkSweepRelay`), for
     /// an endpoint already in its pool; `None` when it is not there.
@@ -564,9 +571,11 @@ impl RecoveryRunnerHandle {
     }
 
     /// Have the spawned task run one explicit pass ([`RecoveryRunner::run_pass`])
-    /// once its current step ends, within what is left then of `budget`, and
-    /// wait for its report. `None` once the runner has stopped. Never await
-    /// this on the account worker: the pass runs worker turns.
+    /// within what is left of `budget`, and wait for its report. Any active
+    /// background relay lanes are preemptively cancelled and drained (settling
+    /// preempted attempts as `Unanswered`) before the pass begins. `None` once
+    /// the runner has stopped. Never await this on the account worker: the pass
+    /// runs worker turns.
     pub(crate) async fn run_pass(&self, budget: Duration) -> Option<PassReport> {
         let (reply, report) = oneshot::channel();
         let bound = PassBound::within(budget);
@@ -578,9 +587,11 @@ impl RecoveryRunnerHandle {
     }
 
     /// Have the spawned task serve one explicit repair
-    /// ([`RecoveryRunner::repair`]) once its current step ends, and wait for
-    /// how it ended. `None` once the runner has stopped. Never await this on
-    /// the account worker: the repair runs worker turns.
+    /// ([`RecoveryRunner::repair`]) and wait for how it ended. Any active
+    /// background relay lanes are preemptively cancelled and drained (settling
+    /// preempted attempts as `Unanswered`) before the repair begins. `None`
+    /// once the runner has stopped. Never await this on the account worker: the
+    /// repair runs worker turns.
     pub(crate) async fn repair(&self, bound: PassBound) -> Option<RepairEnd> {
         let (reply, end) = oneshot::channel();
         self.passes
@@ -735,11 +746,8 @@ struct LaneContext<H> {
     races: Arc<Mutex<audit::Races>>,
 }
 
-type LaneFuture = Pin<Box<dyn Future<Output = LaneOutcome> + Send>>;
-
 enum PlanBackground {
-    Spawned,
-    Idle { next_due: Option<u64> },
+    Continue { next_due: Option<u64> },
     Stopped,
 }
 
@@ -825,140 +833,10 @@ impl<H: RunnerHost> LaneContext<H> {
         let outcome = if req.work.primary.recheck {
             self.run_recheck(req, caps).await
         } else {
-            let can_batch = !req.work.batch_peers.is_empty()
-                && self.policy.max_quiet_sweep_batch_routes > 1
-                && self
-                    .host
-                    .sweep_relay(&relay_url, caps, self.policy.request_timeout)
-                    .is_some_and(|relay| relay.supports_group_batch_slice());
-            if can_batch {
-                self.run_batch_debt(req, caps).await
-            } else {
-                self.run_single_debt(req, caps).await
-            }
+            self.run_debt(req, caps).await
         };
         drop(credit);
         outcome
-    }
-
-    async fn run_single_debt(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
-        let policy = self.policy;
-        let candidate = req.work.primary;
-        let key = candidate.key.clone();
-        let best_effort = candidate.best_effort;
-        let compares = req.compares;
-        let probe_since = req.probe_since;
-        let fenced = req.fenced;
-        let open = self.open.clone();
-        let repair = req
-            .pass
-            .as_ref()
-            .is_some_and(|bound| bound.repair_until.is_some());
-        let fetch_until = candidate.fetch_until;
-        let relay_observed_cap = candidate.relay_observed_cap;
-
-        let (plan, fetch_audit) =
-            match host_debt_turn(&*self.host, req.pass.as_ref(), move |turn| {
-                let plan = select::begin(
-                    turn,
-                    &key,
-                    best_effort,
-                    caps,
-                    compares,
-                    &policy,
-                    fetch_until,
-                    relay_observed_cap,
-                    probe_since,
-                );
-                // A best-effort relay is charged nothing.
-                if let Ok(Some(plan)) = &plan
-                    && !plan.best_effort
-                {
-                    open.begun(&plan.key, AttemptKind::Debt);
-                }
-                Ok(plan?.map(|plan| {
-                    let fetch_audit = turn
-                        .routes
-                        .iter()
-                        .find(|route| turn.audits && route.route == key.route)
-                        .and_then(|route| {
-                            audit::FetchAudit::new(
-                                route,
-                                &key.relay,
-                                best_effort,
-                                plan.compare.is_some(),
-                                audit::debt_purpose(turn, route, repair, fenced),
-                                !best_effort && audit::probing(plan.prior.as_ref()),
-                                &plan.ranges,
-                            )
-                        });
-                    (plan, fetch_audit)
-                }))
-            })
-            .await
-            {
-                None => {
-                    return LaneOutcome::stopped(
-                        candidate.key.relay,
-                        probe_since,
-                        req.connectivity_gen,
-                    );
-                }
-                Some(Ok(Some(begun))) => begun,
-                Some(Ok(None)) => {
-                    return LaneOutcome::raced(candidate, probe_since, req.connectivity_gen);
-                }
-                Some(Err(error)) => {
-                    log_failure("begin", error);
-                    if self.open.contains(&candidate.key)
-                        && self.refund_open_attempt(&candidate.key).await.is_none()
-                    {
-                        return LaneOutcome::stopped(
-                            candidate.key.relay,
-                            probe_since,
-                            req.connectivity_gen,
-                        );
-                    }
-                    let outcome = RecoveryUnitOutcome::LocalFailure;
-                    let summary = QuantumSummary {
-                        key: candidate.key.clone(),
-                        best_effort,
-                        outcome,
-                        recheck: false,
-                        quanta: 1,
-                        advanced: 0,
-                    };
-                    return LaneOutcome {
-                        relay: candidate.key.relay.clone(),
-                        probe_since,
-                        connectivity_gen: req.connectivity_gen,
-                        probe_spent: false,
-                        would_not_compare: false,
-                        batch_saturated: false,
-                        result: LaneResult::Ran {
-                            primary: summary,
-                            settled: vec![SettledUnit {
-                                candidate,
-                                report: None,
-                                outcome,
-                                recheck_moved: false,
-                                mark_served: false,
-                            }],
-                        },
-                    };
-                }
-            };
-
-        self.execute_single_debt_plan(
-            candidate,
-            plan,
-            fetch_audit,
-            req.pass.as_ref(),
-            &req.cancel,
-            probe_since,
-            req.connectivity_gen,
-        )
-        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1108,10 +986,17 @@ impl<H: RunnerHost> LaneContext<H> {
         }
     }
 
-    async fn run_batch_debt(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
+    async fn run_debt(&self, req: LaneRequest, caps: Option<RelayCaps>) -> LaneOutcome {
         let policy = self.policy;
         let primary = req.work.primary;
-        let peers = req.work.batch_peers;
+        let peers = if !req.work.batch_peers.is_empty()
+            && policy.max_quiet_sweep_batch_routes > 1
+            && self.host.supports_group_batch_slice(&primary.key.relay)
+        {
+            req.work.batch_peers
+        } else {
+            Vec::new()
+        };
         let compares = req.compares;
         let probe_since = req.probe_since;
         let fenced = req.fenced;
@@ -2074,7 +1959,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
     async fn drain_lanes(
         &mut self,
-        lanes: &mut FuturesUnordered<LaneFuture>,
+        lanes: &mut JoinSet<LaneOutcome>,
         in_flight_relays: &mut BTreeSet<String>,
         lane_cancel: &CancellationToken,
     ) {
@@ -2082,13 +1967,21 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             return;
         }
         lane_cancel.cancel();
-        while let Some(outcome) = lanes.next().await {
-            self.finish_background_lane(outcome, in_flight_relays);
+        while let Some(joined) = lanes.join_next().await {
+            if let Ok(outcome) = joined {
+                self.finish_background_lane(outcome, in_flight_relays);
+            }
         }
+        in_flight_relays.clear();
     }
 
     async fn run(mut self) {
-        let mut lanes: FuturesUnordered<LaneFuture> = FuturesUnordered::new();
+        // Spawn per-relay lanes on a `JoinSet` rather than polling them in-task
+        // inside `FuturesUnordered`: lanes keep making forward progress while
+        // the runner loop awaits `plan_background_lanes` (preventing FIFO
+        // deadlock on bounded `RunnerHost` turn channels), and `JoinSet::drop`
+        // aborts any remaining tasks if the runner task itself is aborted.
+        let mut lanes: JoinSet<LaneOutcome> = JoinSet::new();
         let mut in_flight_relays: BTreeSet<String> = BTreeSet::new();
         let mut lane_cancel = self.cancel.child_token();
         let max_lanes = self.policy.max_concurrent_relay_lanes.max(1);
@@ -2115,8 +2008,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     .await
                 {
                     PlanBackground::Stopped => break,
-                    PlanBackground::Spawned => None,
-                    PlanBackground::Idle { next_due } => {
+                    PlanBackground::Continue { next_due } => {
                         self.retry_reconnects_by_excluding(&in_flight_relays, next_due)
                     }
                 }
@@ -2136,9 +2028,24 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => break,
-                Some(outcome) = lanes.next(), if !lanes.is_empty() => {
-                    if self.finish_background_lane(outcome, &mut in_flight_relays) {
-                        break;
+                Some(joined) = lanes.join_next(), if !lanes.is_empty() => {
+                    match joined {
+                        Ok(outcome) => {
+                            if self.finish_background_lane(outcome, &mut in_flight_relays) {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: TARGET,
+                                method = "run",
+                                panicked = error.is_panic(),
+                                "recovery relay lane task ended abnormally"
+                            );
+                            if lanes.is_empty() {
+                                in_flight_relays.clear();
+                            }
+                        }
                     }
                 }
                 Some(request) = self.passes.recv() => {
@@ -2261,7 +2168,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
     async fn plan_background_lanes(
         &mut self,
-        lanes: &mut FuturesUnordered<LaneFuture>,
+        lanes: &mut JoinSet<LaneOutcome>,
         in_flight_relays: &mut BTreeSet<String>,
         lane_cancel: &CancellationToken,
     ) -> PlanBackground {
@@ -2281,14 +2188,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         {
             return match step {
                 Step::Stopped => PlanBackground::Stopped,
-                Step::Idle { next_due } => PlanBackground::Idle { next_due },
+                Step::Idle { next_due } => PlanBackground::Continue { next_due },
                 Step::Ran(_) | Step::Raced => unreachable!("reconnects only return Stopped/Idle"),
             };
         }
         let (survey, hints, admission_due, now) = match self.survey_for_pick(None).await {
             Ok(prepared) => prepared,
             Err(Step::Stopped) => return PlanBackground::Stopped,
-            Err(Step::Idle { next_due }) => return PlanBackground::Idle { next_due },
+            Err(Step::Idle { next_due }) => return PlanBackground::Continue { next_due },
             Err(Step::Ran(_) | Step::Raced) => {
                 unreachable!("survey_for_pick only returns Stopped/Idle on early exit")
             }
@@ -2299,9 +2206,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             .max(1)
             .saturating_sub(lanes.len());
         if available_slots == 0 {
-            return PlanBackground::Spawned;
+            return PlanBackground::Continue { next_due: None };
         }
-        let picked = match select::pick_many(
+        let (picked, next_due) = match select::pick_many(
             survey,
             &mut self.memory,
             &hints,
@@ -2311,12 +2218,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             available_slots,
             self.policy.max_quiet_sweep_batch_routes,
         ) {
-            PickMany::Units(units) => units,
+            PickMany::Units { units, next_due } => (units, sooner(next_due, admission_due)),
             PickMany::Idle { next_due } => {
                 if lanes.is_empty() {
                     self.windows.clear();
                 }
-                return PlanBackground::Idle {
+                return PlanBackground::Continue {
                     next_due: sooner(next_due, admission_due),
                 };
             }
@@ -2328,9 +2235,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             in_flight_relays.insert(relay);
             let ctx = self.lane_context();
             let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
-            lanes.push(Box::pin(ctx.execute(req)));
+            lanes.spawn(ctx.execute(req));
         }
-        PlanBackground::Spawned
+        PlanBackground::Continue { next_due }
     }
 
     /// One caller's explicit request on the spawned task.
@@ -2424,7 +2331,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             1,
             self.policy.max_quiet_sweep_batch_routes,
         ) {
-            PickMany::Units(mut units) => units.pop().expect("pick_many returned non-empty"),
+            PickMany::Units { mut units, .. } => units.pop().expect("pick_many returned non-empty"),
             PickMany::Idle { next_due } => {
                 return Step::Idle {
                     next_due: sooner(next_due, admission_due),
@@ -2489,7 +2396,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn take_reconnects_with_lanes(
         &mut self,
         pass: Option<&PassBound>,
-        mut active: Option<(&mut FuturesUnordered<LaneFuture>, &mut BTreeSet<String>)>,
+        mut active: Option<(&mut JoinSet<LaneOutcome>, &mut BTreeSet<String>)>,
     ) -> Option<Step> {
         let mut relays = match active.as_ref() {
             Some((_, in_flight_relays)) => {
@@ -2519,8 +2426,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                         tokio::select! {
                             biased;
                             () = self.cancel.cancelled() => break Err(Step::Stopped),
-                            Some(outcome) = lanes.next(), if !lanes.is_empty() => {
-                                if self.finish_background_lane(outcome, in_flight_relays) {
+                            Some(joined) = lanes.join_next(), if !lanes.is_empty() => {
+                                if let Ok(outcome) = joined
+                                    && self.finish_background_lane(outcome, in_flight_relays)
+                                {
                                     break Err(Step::Stopped);
                                 }
                             }
