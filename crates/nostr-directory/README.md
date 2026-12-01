@@ -43,6 +43,8 @@ Over-budget published member routes remain account-local and do not renew prewar
 `resolve_member_key_packages` and composition prewarm retain their atomic readiness contract.
 The outbox hop skips relays that completed the same relay-list query during discovery.
 A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
+Within one member lookup, later reads can reuse a relay connection that completed an earlier read.
+Each read still sends fresh queries and checks its own coverage.
 
 `refresh_follow_availability` checks at most 100 direct follows, four at a time, with a 10-second target deadline and
 a five-minute overall deadline. Each target uses at most two relay fetch calls: relay-list discovery when no safe

@@ -661,12 +661,9 @@ impl<S: StorageProvider> Engine<S> {
             .sender_ratchet_configuration(default_sender_ratchet_configuration())
             .build();
 
-        // `MlsGroup::new` persists the OpenMLS group as a sequence of value
-        // writes. Keep that logical store in one backend transaction so a
-        // crash or write fault cannot leave a partial, undiscoverable group.
-        let mut mls_group = self.storage.with_transaction(|storage| {
+        let create_initial = |storage: &S| {
             let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
-            let group = match &chosen {
+            let mls_group = match &chosen {
                 Some(ChosenGroup { group_id, .. }) => MlsGroup::new_with_group_id(
                     &provider,
                     &self.identity.signer,
@@ -682,124 +679,134 @@ impl<S: StorageProvider> Engine<S> {
                 ),
             }
             .map_err(|e| EngineError::Backend(format!("group new: {e:?}")))?;
-            crate::app_components::validate_current_profile_group_invariants(&group)?;
-            Ok::<MlsGroup, EngineError>(group)
-        })?;
-        let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, self.storage.mls_storage());
-        let group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
-        let new_group_guard =
-            NewGroupCleanupGuard::arm(Arc::clone(&self.storage), group_id.clone());
+            crate::app_components::validate_current_profile_group_invariants(&mls_group)?;
+            Ok::<_, EngineError>(mls_group)
+        };
 
         let mut siblings = Vec::new();
         let mut sibling_plan = None;
-        for (sibling, parsed) in sibling_candidates {
-            siblings.push(sibling);
-            // These candidates are optional. Reuse authoritative later-Add
-            // admission against the creator-only parent before any Add is
-            // staged, retaining only candidates it can admit together. A stale
-            // package or unavailable device group cannot poison the ordinary
-            // founders or the other eligible siblings.
-            match self.checked_sibling_welcome_plan(&mls_group, &siblings) {
-                Ok(Ok(plan)) => {
-                    sibling_plan = Some(plan);
-                    parsed_kps.push(parsed);
-                }
-                _ => {
-                    siblings.pop();
+        let stage_founding_add = |storage: &S, mut mls_group: MlsGroup| {
+            let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            let group_id = GroupId::new(mls_group.group_id().as_slice().to_vec());
+            let new_group_guard =
+                NewGroupCleanupGuard::arm(Arc::clone(&self.storage), group_id.clone());
+            for (sibling, parsed) in sibling_candidates {
+                siblings.push(sibling);
+                // These candidates are optional. Reuse authoritative later-Add
+                // admission against the creator-only parent before any Add is
+                // staged, retaining only candidates it can admit together. A stale
+                // package or unavailable device group cannot poison the ordinary
+                // founders or the other eligible siblings.
+                match self.checked_sibling_welcome_plan(&mls_group, &siblings) {
+                    Ok(Ok(plan)) => {
+                        sibling_plan = Some(plan);
+                        parsed_kps.push(parsed);
+                    }
+                    _ => {
+                        siblings.pop();
+                    }
                 }
             }
-        }
 
-        // Admin-leaf coupling at creation (mdk#737): every admin key MUST
-        // correspond to a member of the initial group (creator + invitees).
-        // `req.initial_admins` is independent of `req.members`, so without this
-        // a group could be created with a phantom/pre-provisioned admin that
-        // becomes active the instant a matching leaf appears — with no
-        // `AdminAdded` commit other members observe, bypassing the audit trail
-        // every commit seam enforces. Runs the SAME coupling validator those
-        // seams use, resolved against the PROJECTED initial member accounts (no
-        // post-merge MlsGroup exists yet). Placed before `add_members` so an
-        // invalid admin set produces no membership/commit side effects.
-        let mut projected_member_accounts = std::collections::BTreeSet::new();
-        projected_member_accounts.insert(creator_pubkey);
-        for parsed in &parsed_kps {
-            let member_id = member_id_of_key_package(parsed)?;
-            projected_member_accounts.insert(crate::app_components::admin_pubkey_from_member_id(
-                &member_id,
-            )?);
-        }
-        crate::app_components::reject_admins_without_member_accounts(
-            &admin_set_for_coupling,
-            &projected_member_accounts,
-            &group_id,
-        )?;
+            // Admin-leaf coupling at creation (mdk#737): every admin key MUST
+            // correspond to a member of the initial group (creator + invitees).
+            // `req.initial_admins` is independent of `req.members`, so without this
+            // a group could be created with a phantom/pre-provisioned admin that
+            // becomes active the instant a matching leaf appears — with no
+            // `AdminAdded` commit other members observe, bypassing the audit trail
+            // every commit seam enforces. Runs the SAME coupling validator those
+            // seams use, resolved against the PROJECTED initial member accounts (no
+            // post-merge MlsGroup exists yet). Placed before `add_members` so an
+            // invalid admin set produces no membership/commit side effects.
+            let mut projected_member_accounts = std::collections::BTreeSet::new();
+            projected_member_accounts.insert(creator_pubkey);
+            for parsed in &parsed_kps {
+                let member_id = member_id_of_key_package(parsed)?;
+                projected_member_accounts.insert(
+                    crate::app_components::admin_pubkey_from_member_id(&member_id)?,
+                );
+            }
+            crate::app_components::reject_admins_without_member_accounts(
+                &admin_set_for_coupling,
+                &projected_member_accounts,
+                &group_id,
+            )?;
 
-        // 3. Add members to produce a staged commit + welcome (skipped for
-        //    solo creation). Publish-before-apply keeps the staged commit
-        //    attached to `mls_group`; merge happens in `do_confirm_published`.
-        //    Welcome bytes are independently serializable from the OpenMLS
-        //    return value; they do not require a merged group.
-        let welcome_bytes: Option<Vec<u8>> = if parsed_kps.is_empty() {
-            None
-        } else {
-            let welcome_out = match founding_roster_update {
-                // Built from the Add and the roster update only, as a link's
-                // Commit is, and authorized as every own device-group Commit.
-                Some(roster_update) => {
-                    let roster_proposal =
-                        Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
-                            DEVICE_ROSTER_COMPONENT_ID,
-                            roster_update.to_vec(),
-                        )));
-                    let (_commit_out, welcome_out) = self
-                        .stage_exact_commit_with_app_data_updates(
-                            &mut mls_group,
-                            &provider,
-                            Vec::new(),
-                            parsed_kps.clone(),
-                            vec![roster_proposal],
-                            "found_device_group",
+            // Stage the Add (unless solo) and serialize its Welcome before merging.
+            let welcome_bytes: Option<Vec<u8>> = if parsed_kps.is_empty() {
+                None
+            } else {
+                let welcome_out = match founding_roster_update {
+                    // Built from the Add and the roster update only, as a link's
+                    // Commit is, and authorized as every own device-group Commit.
+                    Some(roster_update) => {
+                        let roster_proposal =
+                            Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                                DEVICE_ROSTER_COMPONENT_ID,
+                                roster_update.to_vec(),
+                            )));
+                        let (_commit_out, welcome_out) = self
+                            .stage_exact_commit_with_app_data_updates(
+                                &mut mls_group,
+                                &provider,
+                                Vec::new(),
+                                parsed_kps.clone(),
+                                vec![roster_proposal],
+                                "found_device_group",
+                            )?;
+                        let staged = mls_group.pending_commit().ok_or_else(|| {
+                            EngineError::Backend("founding add produced no pending commit".into())
+                        })?;
+                        crate::commit_class::authorize_own_staged_commit(
+                            &mls_group,
+                            &group_id,
+                            self.identity.self_id(),
+                            staged,
                         )?;
-                    let staged = mls_group.pending_commit().ok_or_else(|| {
-                        EngineError::Backend("founding add produced no pending commit".into())
-                    })?;
-                    crate::commit_class::authorize_own_staged_commit(
-                        &mls_group,
-                        &group_id,
-                        self.identity.self_id(),
-                        staged,
-                    )?;
-                    welcome_out.ok_or_else(|| {
-                        EngineError::Backend("founding add produced no Welcome".into())
-                    })?
-                }
-                None => {
-                    let (_commit_out, welcome_out, _group_info) = mls_group
-                        .add_members(&provider, &self.identity.signer, &parsed_kps)
-                        .map_err(|e| EngineError::Backend(format!("add_members: {e:?}")))?;
-                    welcome_out
-                }
+                        welcome_out.ok_or_else(|| {
+                            EngineError::Backend("founding add produced no Welcome".into())
+                        })?
+                    }
+                    None => {
+                        let (_commit_out, welcome_out, _group_info) = mls_group
+                            .add_members(&provider, &self.identity.signer, &parsed_kps)
+                            .map_err(|e| EngineError::Backend(format!("add_members: {e:?}")))?;
+                        welcome_out
+                    }
+                };
+                let own_leaf_index = mls_group.own_leaf_index();
+                let staged = mls_group.pending_commit().ok_or_else(|| {
+                    EngineError::Backend("founding add produced no pending commit".into())
+                })?;
+                crate::app_components::validate_current_profile_invariants_for_staged_commit(
+                    &mls_group,
+                    staged,
+                    own_leaf_index,
+                )?;
+                crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
+                    staged,
+                    &mls_group,
+                    self.identity.self_id(),
+                    self.ciphersuite,
+                )?;
+                let bytes = welcome_out
+                    .tls_serialize_detached()
+                    .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+                Some(bytes)
             };
-            let own_leaf_index = mls_group.own_leaf_index();
-            let staged = mls_group.pending_commit().ok_or_else(|| {
-                EngineError::Backend("founding add produced no pending commit".into())
-            })?;
-            crate::app_components::validate_current_profile_invariants_for_staged_commit(
-                &mls_group,
-                staged,
-                own_leaf_index,
-            )?;
-            crate::account_identity_proof::validate_staged_commit_account_identity_proofs(
-                staged,
-                &mls_group,
-                self.identity.self_id(),
-                self.ciphersuite,
-            )?;
-            let bytes = welcome_out
-                .tls_serialize_detached()
-                .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-            Some(bytes)
+            Ok::<_, EngineError>((mls_group, group_id, welcome_bytes, new_group_guard))
         };
+        let (mut mls_group, group_id, welcome_bytes, new_group_guard) = if chosen.is_some() {
+            // Reserve a caller-chosen ID before arming cleanup by ID. If
+            // staging fails, another creator cannot claim the rollback gap.
+            let mls_group = self.storage.with_transaction(create_initial)?;
+            stage_founding_add(self.storage.as_ref(), mls_group)
+        } else {
+            // Initial state and staging for a fresh random ID can share a
+            // commit. The asynchronous Welcome size check stays outside it.
+            self.storage
+                .with_transaction(|storage| stage_founding_add(storage, create_initial(storage)?))
+        }?;
 
         // 4. Build the Marmot-side group record with the PROJECTED
         //    post-merge member set.

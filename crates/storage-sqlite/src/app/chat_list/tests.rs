@@ -462,6 +462,38 @@ fn created_group_projection_and_chat_list_row_commit_atomically() {
     );
 }
 
+#[test]
+fn first_row_keeps_preview() {
+    let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+    store
+        .record_app_event(&chat("history", REMOTE, 42, "Already received"))
+        .unwrap();
+    assert!(store.chat_list_row(GROUP).unwrap().is_none());
+
+    let row = store
+        .save_account_projection_delta_and_refresh_chat_list_row(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                groups: vec![group()],
+                ..Default::default()
+            },
+            256,
+            MAX_FUTURE_SKEW_SECS,
+            &[],
+            &[],
+            LOCAL,
+            GROUP,
+            &no_mentions,
+        )
+        .unwrap()
+        .expect("created chat-list row");
+
+    assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "history");
+    assert_eq!(row.activity_sort_at, 42);
+    assert_eq!(row.unread_count, 0);
+    assert_eq!(store.chat_list_row(GROUP).unwrap(), Some(row));
+}
+
 /// Operational mdk#1487 benchmark for the post-canonical app-local tail.
 ///
 /// Run with an optimized build so the recorded distribution reflects

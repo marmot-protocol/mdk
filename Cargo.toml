@@ -102,6 +102,7 @@ openssl = { version = "0.10", features = ["vendored"] }
 bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 async-wsocket = "0.17"
+tokio-happy-eyeballs = "0.1.0"
 tokio-socks = "0.5.2"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 zeroize = "1"

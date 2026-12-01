@@ -976,13 +976,21 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.directory_freshness(),
             None,
         );
-        let (records, freshness, complete_negative) = if direct_selection
+        let (selection, complete_negative) = if direct_selection
             .as_ref()
             .is_ok_and(|selection| !selection.value.is_empty())
         {
-            (outcome.records, self.directory_freshness(), false)
+            (
+                select_key_packages_from_records(
+                    account_id_hex,
+                    &outcome.records,
+                    self.directory_freshness(),
+                    None,
+                ),
+                false,
+            )
         } else {
-            let recovered = self
+            let mut recovered = self
                 .recover_key_package_records(KeyPackageRecoveryRequest {
                     account: account_id_hex,
                     searched: &source_relays,
@@ -1007,12 +1015,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             self.journal_key_package_records(account_id_hex, &recovered.records)
                 .await?;
             (
-                recovered.records,
-                recovered.freshness,
+                recovered.select_raw(account_id_hex, None),
                 used_safe_nip65 && !coverage_truncated && recovered.cache_evidence.is_some(),
             )
         };
-        let selection = select_key_packages_from_records(account_id_hex, &records, freshness, None);
         let checked_at = self.directory_freshness().now;
         match selection {
             Ok(selection) if !selection.value.is_empty() => {

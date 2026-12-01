@@ -24,7 +24,7 @@ use crate::ids::parse_account_id_hex;
 use crate::published_records::{
     AccountKeyPackageSlots, KEY_PACKAGE_READ_PAGE, account_key_package_slots_from_records,
     fresh_or_cached_key_package, fresh_relay_list_status_from_records, key_package_queries,
-    merge_relay_list_status, relay_list_queries, select_key_packages_from_records,
+    merge_relay_list_status, relay_list_queries,
 };
 use crate::records::{
     CachedIdentityProjection, CurrentFollowList, FetchedFollowList, MAX_CACHED_IDENTITY_PAGE_SIZE,
@@ -616,7 +616,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .as_ref()
             .and_then(|entry| entry.key_package.as_ref())
             .map(crate::published_records::KeyPackageRecoveryTarget::from_cached);
-        let records = self
+        let mut records = self
             .recover_key_package_records(super::key_package_recovery::KeyPackageRecoveryRequest {
                 account: account_id_hex,
                 searched: &source_relays,
@@ -640,12 +640,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     .is_none_or(|cached| evidence.allows_cached(cached))
             })
         });
-        let selection = select_key_packages_from_records(
-            account_id_hex,
-            &records.records,
-            records.freshness,
-            None,
-        )?;
+        let selection = records.select_raw(account_id_hex, None)?;
         let from_cache = selection.value.is_empty();
         let mut fetched = fresh_or_cached_key_package(account_id_hex, selection, cached_entry)?;
         // Without a fresh selection, only a successful cache fallback reaches this point.

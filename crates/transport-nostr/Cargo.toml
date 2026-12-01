@@ -15,6 +15,7 @@ test-support = ["transport-nostr-adapter/test-support"]
 
 [dependencies]
 async-trait.workspace = true
+async-wsocket.workspace = true
 cgka-traits.workspace = true
 futures.workspace = true
 hex.workspace = true

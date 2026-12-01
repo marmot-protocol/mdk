@@ -10254,6 +10254,221 @@ async fn member_key_package_set_batches_shared_relay_and_rediscovers_after_prewa
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_keeps_batch_evidence() {
+    let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+    let account = &accounts[0];
+    let id = account.account_id_hex.as_str();
+    let old = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == id)
+        .unwrap()
+        .clone();
+    let signed = nostr_sdk::prelude::EventBuilder::new(
+        nostr_sdk::prelude::Kind::from(KIND_MARMOT_KEY_PACKAGE as u16),
+        "not-base64",
+    )
+    .tags(
+        old.tags
+            .iter()
+            .map(|tag| nostr_sdk::prelude::Tag::parse(tag.clone()).unwrap()),
+    )
+    .custom_created_at(nostr_sdk::prelude::Timestamp::from_secs(old.created_at + 1))
+    .finalize(
+        &app.account_home()
+            .load_signing_keys(&account.label)
+            .unwrap(),
+    )
+    .unwrap();
+    let newer = NostrTransportEvent::from_nostr_event(&signed).unwrap();
+    fetcher
+        .events_only_in_multi_author
+        .lock()
+        .unwrap()
+        .insert(newer.id.clone());
+    fetcher.events.lock().unwrap().push(newer);
+
+    let directory = app.directory();
+    let result = directory
+        .resolve_member_key_packages(&[id, &accounts[1].account_id_hex])
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(DirectoryError::InvalidKeyPackageEvent(_)
+                | DirectoryError::DirectoryLookupIncomplete(_))
+        ),
+        "{result:?}"
+    );
+    assert!(fetcher.requests.lock().unwrap().iter().any(|request| {
+        request
+            .queries
+            .iter()
+            .any(|query| query.kind == KIND_MARMOT_KEY_PACKAGE && query.authors == [id])
+    }));
+    // The next lookup never sees the replacement. Only durable evidence can
+    // stop it from accepting the replayed package.
+    let result = directory.resolve_member_key_packages(&[id]).await;
+    assert!(
+        matches!(result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_respects_inflight_delete() {
+    let (_directory, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+    let id = accounts[0].account_id_hex.as_str();
+    let old = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == id)
+        .unwrap()
+        .clone();
+    let (entered, release) = fetcher.hold_fetches();
+    let directory = app.directory();
+    let members = [id, accounts[1].account_id_hex.as_str()];
+    let (result, ()) = tokio::join!(directory.resolve_member_key_packages(&members), async {
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        app.shared_storage()
+            .unwrap()
+            .put_public_key_package_barrier(&storage_sqlite::PublicKeyPackageBarrierRecord {
+                account_id_hex: id.to_owned(),
+                key_package_id: String::new(),
+                event_id_hex: "ab".repeat(32),
+                deleted_event_id: Some(old.id),
+                event_created_at: old.created_at + 1,
+                observed_at: old.created_at + 1,
+                kind: storage_sqlite::PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+        release.notify_one();
+    });
+    assert!(
+        matches!(&result, Err(DirectoryError::MissingKeyPackage { account, .. }) | Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == id),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn commit_respects_late_delete() {
+    use nostr_directory::{
+        Directory, DirectoryAccount, DirectoryCache, DirectoryConfig, DirectoryObserver,
+        DirectoryResources, DirectoryState, ObservedFamily, ObservedUnit,
+    };
+    use storage_sqlite::{PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord};
+
+    #[derive(Clone)]
+    struct ProjectionResources {
+        app: MarmotApp,
+        first: String,
+        deletion: PublicKeyPackageBarrierRecord,
+    }
+
+    impl DirectoryResources for ProjectionResources {
+        fn local_accounts(&self) -> Result<Vec<DirectoryAccount>, DirectoryError> {
+            self.app.local_accounts()
+        }
+
+        fn account_id_for_label(&self, label: &str) -> Result<String, DirectoryError> {
+            self.app.account_id_for_label(label)
+        }
+
+        fn current_caches(&self) -> Result<Vec<DirectoryCache>, DirectoryError> {
+            self.app.current_caches()
+        }
+
+        fn cache_for_account(
+            &self,
+            account: &DirectoryAccount,
+        ) -> Result<DirectoryCache, DirectoryError> {
+            self.app.cache_for_account(account)
+        }
+
+        fn shared_storage(&self) -> Result<SqliteSharedStorage, DirectoryError> {
+            DirectoryResources::shared_storage(&self.app)
+        }
+
+        fn directory_entry_changed(&self, account: &str) {
+            if account == self.first {
+                self.shared_storage()
+                    .unwrap()
+                    .put_public_key_package_barrier(&self.deletion)
+                    .unwrap();
+            }
+        }
+
+        fn account_key_package_published(&self, account: &str) {
+            self.app.account_key_package_published(account);
+        }
+    }
+
+    impl DirectoryObserver for ProjectionResources {
+        type Observation = <MarmotApp as DirectoryObserver>::Observation;
+
+        fn begin(
+            &self,
+            family: ObservedFamily,
+            operation: &'static str,
+            unit: ObservedUnit,
+        ) -> Option<Self::Observation> {
+            self.app.begin(family, operation, unit)
+        }
+    }
+
+    let (_root, app, accounts, fetcher) = member_resolution_fixture(2, false).await;
+    let first = &accounts[0].account_id_hex;
+    let second = &accounts[1].account_id_hex;
+    let old = fetcher
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|event| event.kind == KIND_MARMOT_KEY_PACKAGE && event.pubkey == *second)
+        .unwrap()
+        .clone();
+    let directory = Directory::new(
+        ProjectionResources {
+            app: app.clone(),
+            first: first.clone(),
+            deletion: PublicKeyPackageBarrierRecord {
+                account_id_hex: second.clone(),
+                key_package_id: String::new(),
+                event_id_hex: "ab".repeat(32),
+                deleted_event_id: Some(old.id),
+                event_created_at: old.created_at + 1,
+                observed_at: old.created_at + 1,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            },
+        },
+        DirectoryConfig {
+            directory_relays: vec![TransportEndpoint("wss://directory.example".into())],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        },
+        app.relay_plane.clone(),
+        DirectoryState::default(),
+    );
+    let result = directory
+        .resolve_member_key_packages(&[first, second])
+        .await;
+    assert!(
+        matches!(&result, Err(DirectoryError::DirectoryLookupIncomplete(account)) if account == second),
+        "package deleted while saving the previous member was returned: {:?}",
+        result.as_ref().map(Vec::len)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_key_package_prewarm_does_not_renew_routes_after_incomplete_discovery() {
     for incomplete in ["wss://directory.example", "wss://shared.example"] {
         let (_directory, app, accounts, fetcher) = member_resolution_fixture(1, false).await;

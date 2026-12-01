@@ -265,13 +265,13 @@ impl<R: DirectoryResources> Directory<R> {
             })
             .await?;
         let lost = recovered
-            .select(account_id_hex, Some(requirements), None)?
+            .select(account_id_hex, None)?
             .into_iter()
             .map(|fetched| fetched.key_package_event_id)
             .collect::<Vec<_>>();
         recovered
             .records
             .retain(|record| !lost.contains(&record.event.id));
-        recovered.select(account_id_hex, Some(requirements), None)
+        recovered.select(account_id_hex, None)
     }
 }

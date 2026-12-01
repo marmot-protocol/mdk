@@ -12,6 +12,7 @@ struct Resources {
     cache: DirectoryCache,
     shared: SqliteSharedStorage,
     changed: Option<ChangeCallback>,
+    opening_shared: Option<ChangeCallback>,
 }
 
 impl DirectoryResources for Resources {
@@ -37,6 +38,13 @@ impl DirectoryResources for Resources {
 
     fn shared_storage(&self) -> Result<SqliteSharedStorage, DirectoryError> {
         std::thread::yield_now();
+        let callback = self
+            .opening_shared
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take());
+        if let Some(callback) = callback {
+            callback();
+        }
         Ok(self.shared.clone())
     }
 
@@ -112,6 +120,7 @@ async fn concurrent_profile_and_relay_writes_preserve_both_components() {
         cache: cache.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let config = DirectoryConfig {
         directory_relays: vec![],
@@ -239,6 +248,7 @@ async fn change_callback_observes_full_write_and_preserves_a_reentrant_update() 
         cache: cache.clone(),
         shared: shared.clone(),
         changed: Some(changed.clone()),
+        opening_shared: None,
     };
     let config = DirectoryConfig {
         directory_relays: vec![],
@@ -374,6 +384,7 @@ async fn directory_ingress_authenticates_before_writing_either_store() {
         cache: cache.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
@@ -528,6 +539,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         cache: cache.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
@@ -892,6 +904,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
         cache: cache_a.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let plane = MarmotRelayPlane::full_history();
     let config = DirectoryConfig {
@@ -1040,6 +1053,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
         };
         let (newer_id, newer_record) = make_signed_kp(newer_kp, "live-slot-2", now - 250);
         let (_older_id, older_record) = make_signed_kp(older_kp, "live-slot-1", now - 350);
+        check_late_package_evidence(&newer_record, directory.directory_freshness());
         directory
             .ingest_directory_relay_event(newer_record)
             .unwrap();
@@ -1216,5 +1230,275 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
 
     cache_a.close().unwrap();
     shared.close().unwrap();
+    plane.shutdown().await;
+}
+
+fn check_late_package_evidence(record: &RelayEventRecord, freshness: DirectoryFreshness) {
+    use crate::published_records::{
+        KeyPackageChecks, KeyPackageJournalFence, KeyPackageValidation, has_recovery_package,
+        select_fenced_or_reject,
+    };
+    use storage_sqlite::{PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord};
+
+    fn select(
+        record: &RelayEventRecord,
+        freshness: DirectoryFreshness,
+        checks: KeyPackageChecks<'_, '_>,
+        fence: Option<&KeyPackageJournalFence>,
+    ) -> Result<crate::KeyPackageSelection, DirectoryError> {
+        let records = std::slice::from_ref(record);
+        select_fenced_or_reject(
+            &record.event.pubkey,
+            records,
+            freshness,
+            checks,
+            fence.map(|fence| fence.over(records)),
+        )
+        .map_err(|(error, _)| error)
+    }
+    let account = record.event.pubkey.as_str();
+    let mut memo = KeyPackageValidation::new(None);
+    assert!(has_recovery_package(
+        account,
+        std::slice::from_ref(record),
+        freshness,
+        &mut memo,
+        None
+    ));
+
+    let mut changed = record.clone();
+    changed.event.content.clear();
+    assert!(matches!(
+        select(
+            &changed,
+            freshness,
+            KeyPackageChecks::Final(&mut memo),
+            None
+        ),
+        Err(DirectoryError::InvalidKeyPackageEvent(_))
+    ));
+
+    let journal = SqliteSharedStorage::in_memory().unwrap();
+    journal
+        .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+            account_id_hex: account.to_owned(),
+            key_package_id: String::new(),
+            kind: PublicKeyPackageBarrierKind::Deletion,
+            event_id_hex: "cc".repeat(32),
+            deleted_event_id: Some(record.event.id.clone()),
+            event_created_at: freshness.now,
+            observed_at: freshness.now,
+        })
+        .unwrap();
+    let fence =
+        KeyPackageJournalFence::new(journal.key_package_evidence_snapshot(account).unwrap());
+    assert!(
+        select(
+            record,
+            freshness,
+            KeyPackageChecks::Final(&mut memo),
+            Some(&fence)
+        )
+        .unwrap()
+        .value
+        .is_empty()
+    );
+
+    let mut rerouted = record.clone();
+    rerouted.endpoints = vec![cgka_traits::TransportEndpoint(
+        "wss://changed.example".into(),
+    )];
+    let final_selection = select(
+        &rerouted,
+        freshness,
+        KeyPackageChecks::Final(&mut memo),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        final_selection.value[0].source_relays,
+        ["wss://changed.example"]
+    );
+}
+
+#[tokio::test]
+async fn reply_keeps_late_deletion() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let key = storage_sqlite::SqlCipherKey::raw([0x31; 32]);
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let first = Keys::generate();
+    let second = Keys::generate();
+    let now = crate::unix_now_seconds();
+    let clock = Arc::new(AtomicU64::new(now));
+    let advance = clock.clone();
+    let opening_shared = Box::new(move || advance.store(now + 1, Ordering::SeqCst));
+    let resources = Resources {
+        account: DirectoryAccount {
+            account_id_hex: first.public_key().to_hex(),
+            label: "fixture".into(),
+            local_signing: true,
+            active_signing: true,
+        },
+        cache: DirectoryCache::open(temp.path().join("directory.sqlite3"), &key).unwrap(),
+        shared: shared.clone(),
+        changed: None,
+        opening_shared: Some(Arc::new(Mutex::new(Some(opening_shared)))),
+    };
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        resources,
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: Some(clock),
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+    let target_event = "cc".repeat(32);
+    let deletion = |keys: &Keys, created_at| RelayEventRecord {
+        endpoints: vec![],
+        event: NostrTransportEvent::from_nostr_event(
+            &EventBuilder::new(Kind::EventDeletion, "")
+                .tags([Tag::parse(["e", &target_event]).unwrap()])
+                .custom_created_at(Timestamp::from_secs(created_at))
+                .finalize(keys)
+                .unwrap(),
+        )
+        .unwrap(),
+    };
+    let early = [deletion(&first, now)];
+    let later = [deletion(&second, now + 61)];
+    directory
+        .journal_key_package_reply(
+            [
+                (early[0].event.pubkey.as_str(), early.as_slice()),
+                (later[0].event.pubkey.as_str(), later.as_slice()),
+            ]
+            .into_iter(),
+        )
+        .await
+        .unwrap();
+
+    let snapshot = shared
+        .key_package_evidence_snapshot(&later[0].event.pubkey)
+        .unwrap();
+    let [barrier] = snapshot.barriers.as_slice() else {
+        panic!("expected one exact deletion: {snapshot:?}");
+    };
+    assert_eq!(
+        barrier.deleted_event_id.as_deref(),
+        Some(target_event.as_str())
+    );
+    assert_eq!(barrier.event_id_hex, later[0].event.id);
+    plane.shutdown().await;
+}
+
+#[tokio::test]
+async fn projection_ignores_eviction() {
+    use cgka_traits::engine::KeyPackage;
+    use storage_sqlite::{PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x38; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let account = "aa".repeat(32);
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: account.clone(),
+                label: "fixture".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared: shared.clone(),
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let now = crate::unix_now_seconds();
+    let deletion = |index| PublicKeyPackageBarrierRecord {
+        account_id_hex: account.clone(),
+        key_package_id: String::new(),
+        event_id_hex: format!("{:064x}", index + 1000),
+        deleted_event_id: Some(format!("{index:064x}")),
+        event_created_at: now,
+        observed_at: now,
+        kind: PublicKeyPackageBarrierKind::Deletion,
+    };
+    // Cross the per-account barrier cap so a targetless ExactDeletion marker remains.
+    let barriers: Vec<_> = (0..=500).map(deletion).collect();
+    shared
+        .put_key_package_evidence(&[(&[][..], &barriers)])
+        .unwrap();
+
+    let event_id = "bb".repeat(32);
+    let lists = relay_lists(now - 1);
+    let mut selected = vec![FetchedKeyPackage {
+        account_id_hex: account.clone(),
+        key_package: KeyPackage::new(vec![0xbb; 32]),
+        key_package_id: "fresh-device".into(),
+        key_package_ref_hex: "cc".repeat(32),
+        key_package_event_id: event_id.clone(),
+        created_at: now - 1,
+        source_relays: lists.nip65.relays.clone(),
+        relay_lists: lists.clone(),
+    }];
+    directory
+        .project_member_key_packages(&account, &lists, &mut selected)
+        .unwrap();
+    assert_eq!(
+        selected
+            .first()
+            .map(|package| &package.key_package_event_id),
+        Some(&event_id)
+    );
+    assert!(
+        cache
+            .entry(&account)
+            .unwrap()
+            .unwrap()
+            .key_package
+            .is_none()
+    );
+
+    // A deletion that still names the event must fence the network result too.
+    shared
+        .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+            deleted_event_id: Some(event_id),
+            observed_at: now + 1,
+            ..deletion(501)
+        })
+        .unwrap();
+    directory
+        .project_member_key_packages(&account, &lists, &mut selected)
+        .unwrap();
+    assert!(selected.is_empty());
     plane.shutdown().await;
 }
