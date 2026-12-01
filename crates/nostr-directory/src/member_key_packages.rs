@@ -1513,17 +1513,27 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     .or_default()
                     .push(record);
             }
+            // A bounded batch cannot prove per-member coverage. Commit all
+            // its replacement and deletion evidence before any follow-up read.
+            if needs_single_author {
+                self.journal_key_package_reply(indices.iter().filter_map(|&index| {
+                    let account_id = targets[index].account_id_hex.as_str();
+                    records_by_author
+                        .get(account_id)
+                        .map(|records| (account_id, records.as_slice()))
+                }))
+                .await?;
+                for index in indices {
+                    let records = records_by_author
+                        .remove(&targets[index].account_id_hex)
+                        .unwrap_or_default();
+                    fallback_records.insert(index, (endpoints.clone(), records));
+                }
+                continue;
+            }
             for index in indices {
                 let account_id = &targets[index].account_id_hex;
                 let account_records = records_by_author.remove(account_id).unwrap_or_default();
-                // A bounded batch cannot prove per-member coverage. Keep its
-                // replacement and deletion evidence before the single-author read.
-                if needs_single_author {
-                    self.journal_key_package_records(account_id, &account_records)
-                        .await?;
-                    fallback_records.insert(index, (endpoints.clone(), account_records));
-                    continue;
-                }
                 let fence = self
                     .key_package_journal_fence(account_id, &account_records)
                     .await?;

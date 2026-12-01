@@ -38,6 +38,11 @@ enum DeletionEvidenceScope {
     ScopedTarget,
 }
 
+type JournalEntries = (
+    Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
+    Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
+);
+
 fn deletion_barriers(
     record: &RelayEventRecord,
     evidence_scope: DeletionEvidenceScope,
@@ -117,12 +122,48 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         records: &[RelayEventRecord],
     ) -> Result<(), DirectoryError> {
-        self.journal_key_package_records_with_scope(
+        self.journal_evidence([Self::key_package_journal_entries(
             account_id_hex,
             records,
             DeletionEvidenceScope::KeyPackageQuery,
-        )
+            self.directory_freshness(),
+        )])
         .await
+    }
+
+    pub(super) async fn journal_key_package_reply<'a>(
+        &self,
+        authors: impl Clone + Iterator<Item = (&'a str, &'a [RelayEventRecord])>,
+    ) -> Result<(), DirectoryError> {
+        let freshness = self.directory_freshness();
+        // A future event may become eligible while an earlier author is
+        // writing. Keep per-author clock checks for such replies; otherwise
+        // use the same cutoff for the whole reply, even if the clock steps.
+        if authors
+            .clone()
+            .flat_map(|(_, records)| records)
+            .any(|record| {
+                matches!(record.event.kind, KIND_MARMOT_KEY_PACKAGE | 5)
+                    && !freshness.accepts(record)
+            })
+        {
+            for (account, records) in authors {
+                self.journal_key_package_records(account, records).await?;
+            }
+            return Ok(());
+        }
+        let evidence = authors
+            .map(|(account, records)| {
+                Self::key_package_journal_entries(
+                    account,
+                    records,
+                    DeletionEvidenceScope::KeyPackageQuery,
+                    freshness,
+                )
+            })
+            .filter(|(replacements, barriers)| !replacements.is_empty() || !barriers.is_empty())
+            .collect::<Vec<_>>();
+        self.journal_evidence(evidence).await
     }
 
     pub(super) async fn journal_scoped_deletion_records(
@@ -130,28 +171,33 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         records: &[RelayEventRecord],
     ) -> Result<(), DirectoryError> {
-        self.journal_key_package_records_with_scope(
+        self.journal_evidence([Self::key_package_journal_entries(
             account_id_hex,
             records,
             DeletionEvidenceScope::ScopedTarget,
-        )
+            self.directory_freshness(),
+        )])
         .await
     }
 
-    async fn journal_key_package_records_with_scope(
+    async fn journal_evidence(
         &self,
-        account_id_hex: &str,
-        records: &[RelayEventRecord],
-        evidence_scope: DeletionEvidenceScope,
+        evidence: impl AsRef<[JournalEntries]> + Send + 'static,
     ) -> Result<(), DirectoryError> {
-        let (replacements, barriers) =
-            self.key_package_journal_entries(account_id_hex, records, evidence_scope);
-        if replacements.is_empty() && barriers.is_empty() {
+        if evidence
+            .as_ref()
+            .iter()
+            .all(|(replacements, barriers)| replacements.is_empty() && barriers.is_empty())
+        {
             return Ok(());
         }
         let directory = self.clone();
         blocking_directory_task(move || {
-            directory.put_key_package_journal_entries(replacements, barriers)
+            directory
+                .resources
+                .shared_storage()?
+                .put_key_package_evidence(evidence.as_ref())?;
+            Ok(())
         })
         .await
     }
@@ -164,51 +210,28 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         records: &[RelayEventRecord],
     ) -> Result<PublicKeyPackageEvidenceSnapshot, DirectoryError> {
-        let (replacements, barriers) = self.key_package_journal_entries(
+        let (replacements, barriers) = Self::key_package_journal_entries(
             account_id_hex,
             records,
             DeletionEvidenceScope::KeyPackageQuery,
+            self.directory_freshness(),
         );
         let directory = self.clone();
         let account = account_id_hex.to_owned();
         blocking_directory_task(move || {
-            directory.put_key_package_journal_entries(replacements, barriers)?;
-            Ok(directory
-                .resources
-                .shared_storage()?
-                .key_package_evidence_snapshot(&account)?)
+            let shared = directory.resources.shared_storage()?;
+            shared.put_key_package_evidence(&[(replacements, barriers)])?;
+            Ok(shared.key_package_evidence_snapshot(&account)?)
         })
         .await
     }
 
-    fn put_key_package_journal_entries(
-        &self,
-        replacements: Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
-        barriers: Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
-    ) -> Result<(), DirectoryError> {
-        if replacements.is_empty() && barriers.is_empty() {
-            return Ok(());
-        }
-        let shared = self.resources.shared_storage()?;
-        for replacement in replacements {
-            shared.put_public_key_package_replacement(&replacement)?;
-        }
-        for barrier in barriers {
-            shared.put_public_key_package_barrier(&barrier)?;
-        }
-        Ok(())
-    }
-
     fn key_package_journal_entries(
-        &self,
         account_id_hex: &str,
         records: &[RelayEventRecord],
         evidence_scope: DeletionEvidenceScope,
-    ) -> (
-        Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
-        Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
-    ) {
-        let freshness = self.directory_freshness();
+        freshness: DirectoryFreshness,
+    ) -> JournalEntries {
         let replacements = records
             .iter()
             .filter(|record| {

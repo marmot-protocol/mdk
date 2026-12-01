@@ -12,6 +12,7 @@ struct Resources {
     cache: DirectoryCache,
     shared: SqliteSharedStorage,
     changed: Option<ChangeCallback>,
+    opening_shared: Option<ChangeCallback>,
 }
 
 impl DirectoryResources for Resources {
@@ -37,6 +38,13 @@ impl DirectoryResources for Resources {
 
     fn shared_storage(&self) -> Result<SqliteSharedStorage, DirectoryError> {
         std::thread::yield_now();
+        let callback = self
+            .opening_shared
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take());
+        if let Some(callback) = callback {
+            callback();
+        }
         Ok(self.shared.clone())
     }
 
@@ -112,6 +120,7 @@ async fn concurrent_profile_and_relay_writes_preserve_both_components() {
         cache: cache.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let config = DirectoryConfig {
         directory_relays: vec![],
@@ -239,6 +248,7 @@ async fn change_callback_observes_full_write_and_preserves_a_reentrant_update() 
         cache: cache.clone(),
         shared: shared.clone(),
         changed: Some(changed.clone()),
+        opening_shared: None,
     };
     let config = DirectoryConfig {
         directory_relays: vec![],
@@ -374,6 +384,7 @@ async fn directory_ingress_authenticates_before_writing_either_store() {
         cache: cache.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
@@ -528,6 +539,7 @@ async fn live_kind_3_recency_guards_search_graph_and_survives_reopen() {
         cache: cache.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let plane = MarmotRelayPlane::full_history();
     let directory = Directory::new(
@@ -892,6 +904,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
         cache: cache_a.clone(),
         shared: shared.clone(),
         changed: None,
+        opening_shared: None,
     };
     let plane = MarmotRelayPlane::full_history();
     let config = DirectoryConfig {
@@ -1216,5 +1229,86 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
 
     cache_a.close().unwrap();
     shared.close().unwrap();
+    plane.shutdown().await;
+}
+
+#[tokio::test]
+async fn reply_keeps_late_deletion() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let key = storage_sqlite::SqlCipherKey::raw([0x31; 32]);
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let first = Keys::generate();
+    let second = Keys::generate();
+    let now = crate::unix_now_seconds();
+    let clock = Arc::new(AtomicU64::new(now));
+    let advance = clock.clone();
+    let opening_shared = Box::new(move || advance.store(now + 1, Ordering::SeqCst));
+    let resources = Resources {
+        account: DirectoryAccount {
+            account_id_hex: first.public_key().to_hex(),
+            label: "fixture".into(),
+            local_signing: true,
+            active_signing: true,
+        },
+        cache: DirectoryCache::open(temp.path().join("directory.sqlite3"), &key).unwrap(),
+        shared: shared.clone(),
+        changed: None,
+        opening_shared: Some(Arc::new(Mutex::new(Some(opening_shared)))),
+    };
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        resources,
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: Some(clock),
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+    let target_event = "cc".repeat(32);
+    let deletion = |keys: &Keys, created_at| RelayEventRecord {
+        endpoints: vec![],
+        event: NostrTransportEvent::from_nostr_event(
+            &EventBuilder::new(Kind::EventDeletion, "")
+                .tags([Tag::parse(["e", &target_event]).unwrap()])
+                .custom_created_at(Timestamp::from_secs(created_at))
+                .finalize(keys)
+                .unwrap(),
+        )
+        .unwrap(),
+    };
+    let early = [deletion(&first, now)];
+    let later = [deletion(&second, now + 61)];
+    directory
+        .journal_key_package_reply(
+            [
+                (early[0].event.pubkey.as_str(), early.as_slice()),
+                (later[0].event.pubkey.as_str(), later.as_slice()),
+            ]
+            .into_iter(),
+        )
+        .await
+        .unwrap();
+
+    let snapshot = shared
+        .key_package_evidence_snapshot(&later[0].event.pubkey)
+        .unwrap();
+    let [barrier] = snapshot.barriers.as_slice() else {
+        panic!("expected one exact deletion: {snapshot:?}");
+    };
+    assert_eq!(
+        barrier.deleted_event_id.as_deref(),
+        Some(target_event.as_str())
+    );
+    assert_eq!(barrier.event_id_hex, later[0].event.id);
     plane.shutdown().await;
 }
