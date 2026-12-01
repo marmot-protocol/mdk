@@ -53,11 +53,14 @@ pub(super) fn spawn_detached_publish(
     }
     let mut task = AbortOnDrop(tokio::spawn(send));
     async move {
-        (&mut task.0).await.unwrap_or_else(|_| {
-            Err(TransportAdapterError::Publish(
+        match (&mut task.0).await {
+            Ok(result) => result,
+            // Fail the poller as an inline send's panic would.
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(TransportAdapterError::Publish(
                 "detached relay send ended without a result".to_owned(),
-            ))
-        })
+            )),
+        }
     }
     .boxed()
 }
