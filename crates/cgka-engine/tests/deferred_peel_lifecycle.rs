@@ -2631,6 +2631,98 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     }
 }
 
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test]
+async fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row_on_convergence() {
+    let client = build_gated_client(
+        b"carol",
+        UnavailableEpochGatePeeler::default(),
+        Arc::new(SystemMonotonicClock::default()),
+    );
+    let (mut alice, mut carol, storage, peeler, group_id, commit2, commit3) =
+        carol_behind_two_epochs_with(client).await;
+    let original_payload = app_payload_for(&alice, "recovered via convergence replay alone");
+    let original = send_app(
+        &mut alice,
+        &group_id,
+        "recovered via convergence replay alone",
+    )
+    .await;
+    let original_content = content_id(&original);
+    assert!(matches!(
+        carol.ingest(original.clone()).await.unwrap(),
+        IngestOutcome::TransportDeferred { .. }
+    ));
+    assert_eq!(
+        storage.get_message(&original.id).unwrap().state,
+        MessageState::PeelDeferred
+    );
+
+    // Reach Alice's epoch first, leaving only the deferred peel sweep to resolve `original`.
+    carol.ingest(commit2).await.unwrap();
+    for _ in 0..8 {
+        carol.advance_convergence(&group_id).await.unwrap();
+    }
+    assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
+
+    // Ingest `commit3` while peeler is still healthy (`Buffered` -> `Retryable`), drain prior
+    // wakeups, then inject a transient peeler failure right before `advance_convergence` sweeps.
+    carol.ingest(commit3).await.unwrap();
+    let _ = carol.drain_pending_convergence_groups();
+    peeler.unavailable.store(true, Ordering::SeqCst);
+    let mut observed_transient_err = false;
+    for _ in 0..8 {
+        match carol.advance_convergence(&group_id).await {
+            Ok(_) => {}
+            Err(cgka_traits::error::EngineError::Peeler(PeelerError::Backend(detail)))
+                if detail == "injected peeler unavailable" =>
+            {
+                observed_transient_err = true;
+                break;
+            }
+            Err(other) => panic!("unexpected convergence error: {other:?}"),
+        }
+    }
+    assert!(
+        observed_transient_err,
+        "expected deferred-peel sweep to hit transient peeler error once commit3 unlocked epoch 3"
+    );
+    assert_eq!(
+        carol.epoch(&group_id).unwrap(),
+        alice.epoch(&group_id).unwrap()
+    );
+    assert_eq!(
+        storage.get_message(&original.id).unwrap().state,
+        MessageState::Retryable
+    );
+    assert!(
+        carol.drain_pending_convergence_groups().contains(&group_id),
+        "transient sweep error must schedule the group for confirmation/convergence replay"
+    );
+
+    // Recover the peeler and run `advance_convergence` without any unrelated local publish.
+    peeler.unavailable.store(false, Ordering::SeqCst);
+    carol.advance_convergence(&group_id).await.unwrap();
+    let events = carol.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            GroupEvent::MessageReceived {
+                group_id: id,
+                message_id,
+                payload,
+                ..
+            } if id == &group_id && message_id == &original_content && payload == &original_payload
+        )),
+        "convergence replay must deliver the Retryable row once the peeler recovers: {events:?}"
+    );
+    assert_eq!(
+        storage.get_message(&original.id).unwrap().state,
+        MessageState::Processed
+    );
+    assert!(storage.has_processed_transport_id(&original.id).unwrap());
+}
+
 /// Carol follows alice to epoch 3, retaining the anchors of the epochs she
 /// left, then alice moves on to epoch 4 without her and sends `backlog`
 /// application messages carol cannot read under any state she holds.

@@ -1274,7 +1274,7 @@ fn encode_var_bytes(
     if bytes.len() > MAX_STORED_MESSAGE_FIELD_LEN {
         return Err(invalid(format!("{label} exceeds storage format limit")));
     }
-    crate::app_components::encode_quic_varint(bytes.len() as u64, out);
+    crate::app_components::encode_quic_varint(bytes.len() as u64, out).map_err(invalid)?;
     out.extend_from_slice(bytes);
     Ok(())
 }

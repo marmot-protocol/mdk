@@ -124,7 +124,7 @@ fn encode_admin_policy_for_test(admins: &[MemberId]) -> Vec<u8> {
         admin_bytes.extend_from_slice(&admin);
     }
     let mut out = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out);
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
     out.extend_from_slice(&admin_bytes);
     out
 }

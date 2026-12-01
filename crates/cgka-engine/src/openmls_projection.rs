@@ -1002,6 +1002,26 @@ fn replay_openmls_messages_prevalidated_output<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
+    replay_openmls_messages_prevalidated_output_inner(
+        storage,
+        rewinds,
+        group_id,
+        messages,
+        own_commits,
+        profile_policy,
+        None,
+    )
+}
+
+fn replay_openmls_messages_prevalidated_output_inner<S: StorageProvider>(
+    storage: &S,
+    rewinds: &Rewinds,
+    group_id: &GroupId,
+    messages: &[TransportMessage],
+    own_commits: &PrevalidatedOwnCommits,
+    profile_policy: ReplayProfilePolicy,
+    rejected_proposals: Option<&mut Vec<DroppedMessage>>,
+) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     use crate::snapshot_guard::SnapshotRollbackGuard;
     // A probe restores its starting state before its savepoint commits, which
     // also joins all temporary OpenMLS writes into one durable commit.
@@ -1014,8 +1034,15 @@ fn replay_openmls_messages_prevalidated_output<S: StorageProvider>(
         RewindSite::Replay,
         &replay_snapshot_suffix(group_id, messages),
         |storage| {
-            replay_openmls_messages_window(storage, group_id, messages, own_commits, profile_policy)
-                .map_err(ReplayWindowError)
+            replay_openmls_messages_window(
+                storage,
+                group_id,
+                messages,
+                own_commits,
+                profile_policy,
+                rejected_proposals,
+            )
+            .map_err(ReplayWindowError)
         },
     )
     .map_err(|ReplayWindowError(error)| error)?;
@@ -1042,6 +1069,7 @@ fn replay_openmls_messages_window<S: StorageProvider>(
     messages: &[TransportMessage],
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
+    rejected_proposals: Option<&mut Vec<DroppedMessage>>,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     let result = process_openmls_messages_inner(
         storage,
@@ -1050,6 +1078,7 @@ fn replay_openmls_messages_window<S: StorageProvider>(
         own_commits,
         profile_policy,
         None,
+        rejected_proposals,
     );
     #[cfg(test)]
     candidate_branch_peel_halt_tests::panic_after_replay_if_requested();
@@ -1078,8 +1107,14 @@ fn replay_openmls_messages_probe<S: StorageProvider>(
         &replay_snapshot_suffix(group_id, messages),
     )
     .map_err(|e| OpenMlsProjectionError::Snapshot(format!("{e:?}")))?;
-    let result =
-        replay_openmls_messages_window(storage, group_id, messages, own_commits, profile_policy);
+    let result = replay_openmls_messages_window(
+        storage,
+        group_id,
+        messages,
+        own_commits,
+        profile_policy,
+        None,
+    );
     guard
         .commit()
         .map_err(|e| OpenMlsProjectionError::Snapshot(format!("{e:?}")))?;
@@ -1102,9 +1137,11 @@ pub fn materialize_openmls_candidate_paths<S: StorageProvider>(
         &PrevalidatedOwnCommits::default(),
         &mut ReplayBudget::unlimited(),
         ReplayProfilePolicy::default(),
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
@@ -1113,6 +1150,7 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     budget: &mut ReplayBudget,
     profile_policy: ReplayProfilePolicy,
+    mut rejected_proposals: Option<&mut Vec<DroppedMessage>>,
 ) -> Result<Vec<OpenMlsMaterializedCandidate>, OpenMlsProjectionError> {
     let mut candidates = Vec::with_capacity(paths.len());
     for path in paths {
@@ -1126,13 +1164,14 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
         #[cfg(test)]
         #[allow(clippy::disallowed_methods)]
         let probe_started = std::time::Instant::now();
-        let replay = replay_openmls_messages_prevalidated_output(
+        let replay = replay_openmls_messages_prevalidated_output_inner(
             storage,
             rewinds,
             group_id,
             &path.messages,
             own_commits,
             profile_policy,
+            rejected_proposals.as_deref_mut(),
         );
         #[cfg(test)]
         budget
@@ -1250,6 +1289,7 @@ fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
         &batch.batch.candidate_paths,
         &batch.batch.pending_messages,
     )?;
+    let mut rejected_proposals = Vec::new();
     let materialized = materialize_openmls_candidate_paths_budgeted(
         storage,
         rewinds,
@@ -1258,8 +1298,16 @@ fn canonicalize_openmls_batch_prevalidated<S: StorageProvider>(
         own_commits,
         replay_budget,
         profile_policy,
+        Some(&mut rejected_proposals),
     )?;
-    canonicalize_openmls_batch_with_materialized(group_id, batch, materialized, admit_app_witnesses)
+    let mut result = canonicalize_openmls_batch_with_materialized(
+        group_id,
+        batch,
+        materialized,
+        admit_app_witnesses,
+    )?;
+    append_dropped_messages(&mut result, rejected_proposals);
+    Ok(result)
 }
 
 /// Canonicalization core over already-materialized candidates. Split out of
@@ -1443,6 +1491,7 @@ pub(crate) fn process_current_openmls_application<S: StorageProvider>(
             sibling_context: None,
             known_departures: None,
         }),
+        None,
     )?
     .observations)
 }
@@ -1942,6 +1991,31 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
     })
 }
 
+fn strict_cutover_legacy_add_drop(message_id: String) -> DroppedMessage {
+    DroppedMessage {
+        message_id,
+        kind: MessageKind::Proposal,
+        reason: DroppedMessageReason::UnsupportedPolicy,
+        rejection_category: Some(
+            cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal,
+        ),
+    }
+}
+
+fn push_unique_dropped_message(drops: &mut Vec<DroppedMessage>, dropped: DroppedMessage) {
+    if let Some(existing) = drops
+        .iter_mut()
+        .find(|existing| existing.message_id == dropped.message_id)
+    {
+        if existing.rejection_category.is_none() && dropped.rejection_category.is_some() {
+            existing.reason = dropped.reason;
+            existing.rejection_category = dropped.rejection_category;
+        }
+        return;
+    }
+    drops.push(dropped);
+}
+
 fn append_dropped_messages(
     result: &mut CanonicalizationResult,
     dropped_messages: Vec<DroppedMessage>,
@@ -1955,17 +2029,13 @@ fn append_dropped_messages(
         {
             continue;
         }
-        if let Some(existing) = result
-            .dropped_messages
-            .iter_mut()
-            .find(|existing| existing.message_id == dropped.message_id)
-        {
-            if existing.rejection_category.is_none() {
-                existing.rejection_category = dropped.rejection_category;
-            }
-            continue;
+        if dropped.kind == MessageKind::Proposal {
+            result.deferred_messages.retain(|deferred| {
+                !(deferred.kind == MessageKind::Proposal
+                    && deferred.message_id == dropped.message_id)
+            });
         }
-        result.dropped_messages.push(dropped);
+        push_unique_dropped_message(&mut result.dropped_messages, dropped);
     }
     result.dropped_messages.sort();
 }
@@ -2790,6 +2860,7 @@ fn capture_candidate_tip_context<S: StorageProvider>(
 ) -> Result<Option<CandidateTipState>, OpenMlsProjectionError> {
     // The BFS owns semantic rejection. A new backend failure during this
     // later replay says nothing about the path's validity and must propagate.
+    let mut rejected_proposals = Vec::new();
     if let Err(error) = process_openmls_messages_inner(
         storage,
         group_id,
@@ -2797,6 +2868,7 @@ fn capture_candidate_tip_context<S: StorageProvider>(
         own_commits,
         profile_policy,
         None,
+        Some(&mut rejected_proposals),
     ) {
         return match error {
             error @ (OpenMlsProjectionError::Storage(_) | OpenMlsProjectionError::Snapshot(_)) => {
@@ -2931,6 +3003,7 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
                     own_commits,
                     budget,
                     profile_policy,
+                    &mut invalid_commit_drops,
                 )? {
                     CandidatePathProbeResult::Materialized(Some(candidate)) => {
                         materialized_commit_ids.insert(commit.message.id.to_string());
@@ -2988,6 +3061,28 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
         }
 
         frontier = next_frontier;
+    }
+
+    if seen_paths.len() == 1 {
+        let epoch_proposals = unscreened_legacy_proposals_at_epoch(
+            storage,
+            group_id,
+            &pending_proposals,
+            starting_epoch,
+            profile_policy,
+        )?;
+        if !epoch_proposals.is_empty() {
+            screen_standalone_legacy_add_proposals_at_epoch(
+                storage,
+                &Rewinds::default(),
+                group_id,
+                epoch_proposals,
+                own_commits,
+                profile_policy,
+                budget,
+                &mut invalid_commit_drops,
+            )?;
+        }
     }
 
     for message_id in replay_rejected_commit_ids.difference(&materialized_commit_ids) {
@@ -3057,6 +3152,87 @@ fn pending_proposal_messages(
     Ok(proposals)
 }
 
+// Screen standalone proposals inside a gated convergence pass or rewind window (see clippy.toml).
+#[allow(clippy::disallowed_methods)]
+fn unscreened_legacy_proposals_at_epoch<S: StorageProvider>(
+    storage: &S,
+    group_id: &GroupId,
+    pending_proposals: &[TransportMessage],
+    starting_epoch: u64,
+    profile_policy: ReplayProfilePolicy,
+) -> Result<Vec<TransportMessage>, OpenMlsProjectionError> {
+    if !profile_policy.reject_legacy_group_additions || pending_proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+    if storage
+        .get_group(group_id)
+        .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
+        .protocol_profile
+        != ProtocolProfile::Legacy
+    {
+        return Ok(Vec::new());
+    }
+    let mut epoch_proposals = Vec::new();
+    for proposal in pending_proposals {
+        if project_mls_message(&proposal.payload)?.source_epoch == Some(starting_epoch) {
+            epoch_proposals.push(proposal.clone());
+        }
+    }
+    Ok(epoch_proposals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn screen_standalone_legacy_add_proposals_at_epoch<S: StorageProvider>(
+    storage: &S,
+    rewinds: &Rewinds,
+    group_id: &GroupId,
+    mut epoch_proposals: Vec<TransportMessage>,
+    own_commits: &PrevalidatedOwnCommits,
+    profile_policy: ReplayProfilePolicy,
+    budget: &mut ReplayBudget,
+    rejected_proposals: &mut Vec<DroppedMessage>,
+) -> Result<(), OpenMlsProjectionError> {
+    if epoch_proposals.is_empty() {
+        return Ok(());
+    }
+    epoch_proposals.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
+    budget.consume()?;
+    let mut collected = Vec::new();
+    crate::snapshot_guard::SnapshotRollbackGuard::contained(
+        storage,
+        rewinds,
+        group_id,
+        RewindSite::Replay,
+        &replay_snapshot_suffix(group_id, &epoch_proposals),
+        |storage| {
+            for proposal in &epoch_proposals {
+                match process_openmls_messages_inner(
+                    storage,
+                    group_id,
+                    std::slice::from_ref(proposal),
+                    own_commits,
+                    profile_policy,
+                    None,
+                    Some(&mut collected),
+                ) {
+                    Ok(_) => {}
+                    Err(
+                        error @ (OpenMlsProjectionError::Storage(_)
+                        | OpenMlsProjectionError::Snapshot(_)),
+                    ) => return Err(ReplayWindowError(error)),
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        },
+    )
+    .map_err(|ReplayWindowError(error)| error)?;
+    for dropped in collected {
+        push_unique_dropped_message(rejected_proposals, dropped);
+    }
+    Ok(())
+}
+
 // See `build_stored_openmls_candidate_paths` — same shared-context argument set.
 #[allow(clippy::too_many_arguments)]
 fn probe_candidate_path<S: StorageProvider>(
@@ -3069,6 +3245,7 @@ fn probe_candidate_path<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     budget: &mut ReplayBudget,
     profile_policy: ReplayProfilePolicy,
+    rejected_proposals: &mut Vec<DroppedMessage>,
 ) -> Result<CandidatePathProbeResult, OpenMlsProjectionError> {
     let path = OpenMlsCandidatePath {
         branch_id: branch_id_for_path_digests(digests),
@@ -3083,6 +3260,7 @@ fn probe_candidate_path<S: StorageProvider>(
         own_commits,
         budget,
         profile_policy,
+        Some(rejected_proposals),
     ) {
         Ok(mut candidates) => Ok(CandidatePathProbeResult::Materialized(candidates.pop())),
         Err(OpenMlsProjectionError::RejectedProposal {
@@ -3676,6 +3854,7 @@ fn apply_openmls_canonicalization_result_inner<S: StorageProvider>(
             own_commits,
             profile_policy,
             Some(acceptance),
+            None,
         )?;
         persist_openmls_canonicalization_dispositions(storage, result)?;
         Ok(OpenMlsApplyOutput {
@@ -4284,6 +4463,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
     own_commits: &PrevalidatedOwnCommits,
     profile_policy: ReplayProfilePolicy,
     accepted: Option<ReplayAcceptance<'_>>,
+    mut rejected_proposals: Option<&mut Vec<DroppedMessage>>,
 ) -> Result<OpenMlsReplayOutput, OpenMlsProjectionError> {
     let retention = accepted.and_then(|accepted| accepted.retain_anchors);
     let retain_replayed_anchors = retention.map(|retention| retention.max_rewind);
@@ -4578,11 +4758,24 @@ fn process_openmls_messages_inner<S: StorageProvider>(
         match processed.into_content() {
             ProcessedMessageContent::ProposalMessage(queued) => {
                 if reject_legacy_group_additions && matches!(queued.proposal(), Proposal::Add(_)) {
-                    observations.push(OpenMlsReplayObservation::Ignored {
+                    if accepted.is_none()
+                        && let Some(rejected) = rejected_proposals.as_deref_mut()
+                    {
+                        push_unique_dropped_message(
+                            rejected,
+                            strict_cutover_legacy_add_drop(message_id.clone()),
+                        );
+                        observations.push(OpenMlsReplayObservation::Ignored {
+                            message_id,
+                            kind: projection.kind,
+                        });
+                        continue;
+                    }
+                    return Err(OpenMlsProjectionError::RejectedProposal {
                         message_id,
-                        kind: projection.kind,
+                        category:
+                            cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal,
                     });
-                    continue;
                 }
                 if let Err(rejection) =
                     crate::app_components::authorize_standalone_proposal(&mls_group, &queued)

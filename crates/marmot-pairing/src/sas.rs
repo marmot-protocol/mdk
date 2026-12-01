@@ -291,6 +291,6 @@ pub(crate) fn mac_info(binding: &SessionBinding, sender: MacSender, item: MacIte
 }
 
 fn put_var_bytes(bytes: &[u8], out: &mut Vec<u8>) {
-    encode_quic_varint(bytes.len() as u64, out);
+    encode_quic_varint(bytes.len() as u64, out).expect("SAS field length fits in QUIC varint");
     out.extend_from_slice(bytes);
 }

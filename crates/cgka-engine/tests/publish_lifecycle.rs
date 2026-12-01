@@ -693,7 +693,7 @@ async fn demoted_disband_request_fails_durably_and_is_acknowledged_once() {
     assert!(!alice.acknowledge_disband_failure(&gid).unwrap());
     // A real co-admin's signed policy change removes authority, not membership.
     let mut admins = Vec::new();
-    encode_quic_varint(bob.self_id().as_slice().len() as u64, &mut admins);
+    encode_quic_varint(bob.self_id().as_slice().len() as u64, &mut admins).unwrap();
     admins.extend_from_slice(bob.self_id().as_slice());
     let (demotion, pending) = evolution(
         bob.send(SendIntent::UpdateAppComponents {

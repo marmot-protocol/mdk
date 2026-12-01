@@ -1263,7 +1263,7 @@ mod tests {
         let (devices_len, _) = super::super::codec::decode_quic_varint(&encoded[32..]).unwrap();
         let over_limit = usize::try_from(devices_len).unwrap() + 1;
         let mut oversized = vec![0x33; 32];
-        super::super::codec::encode_quic_varint(over_limit as u64, &mut oversized);
+        super::super::codec::encode_quic_varint(over_limit as u64, &mut oversized).unwrap();
         oversized.resize(oversized.len() + over_limit + 3, 0);
         let error = decode_device_roster_v1(&oversized).unwrap_err();
         assert!(

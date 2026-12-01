@@ -2159,7 +2159,8 @@ pub(crate) fn encode_admin_policy(admins: &[[u8; 32]]) -> Result<Vec<u8>, Engine
         admin_bytes.extend_from_slice(admin);
     }
     let mut out = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out);
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out)
+        .map_err(EngineError::Serialize)?;
     out.extend_from_slice(&admin_bytes);
     Ok(out)
 }

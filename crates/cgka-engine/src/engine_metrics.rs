@@ -551,6 +551,12 @@ impl EngineMetrics {
         self.last_pass_completed_at_ms.remove(group_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_group_state(&self, group_id: &GroupId) -> bool {
+        self.last_applied.contains_key(group_id)
+            || self.last_pass_completed_at_ms.contains_key(group_id)
+    }
+
     /// Aggregate, privacy-safe snapshot for diagnostics and quiescence tuning.
     pub fn snapshot(&self) -> EngineMetricsSnapshot {
         EngineMetricsSnapshot {

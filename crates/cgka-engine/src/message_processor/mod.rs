@@ -554,6 +554,11 @@ impl DeferredPeelAccountState {
                 .saturating_add(current_bytes);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3665,6 +3670,8 @@ impl<S: StorageProvider> Engine<S> {
             Err(e) => {
                 self.update_stored_message_state(&record.id, MessageState::Retryable)?;
                 self.note_peel_deferred_row_retired(record);
+                self.pending_confirmation_replays.insert(group_id.clone());
+                self.schedule_pending_convergence_group(group_id);
                 Err(e)
             }
         }
@@ -3852,7 +3859,7 @@ impl<S: StorageProvider> Engine<S> {
     /// capacity-sensitive ingest. State-filtered reads avoid decoding unrelated
     /// history, and the result is maintained incrementally for the rest of the
     /// engine incarnation.
-    fn ensure_peel_deferred_usage_initialized(&mut self) -> Result<(), EngineError> {
+    pub(crate) fn ensure_peel_deferred_usage_initialized(&mut self) -> Result<(), EngineError> {
         if self.deferred_peel_account.counted {
             return Ok(());
         }
@@ -4326,6 +4333,13 @@ impl<S: StorageProvider> Engine<S> {
         self.leave_requests.remove(group_id);
         self.leaving_groups.remove(group_id);
         self.pending_confirmation_replays.remove(group_id);
+        self.valid_proposal_groups.remove(group_id);
+        self.queued_intent_by_message
+            .retain(|_, (queued_group, _)| queued_group != group_id);
+        self.queued_intent_by_pending
+            .retain(|_, (queued_group, _)| queued_group != group_id);
+        self.host_change_by_pending
+            .retain(|_, (queued_group, _)| queued_group != group_id);
         self.release_retired_deferred_peel_rows(&retired);
         if !disbanded && (announce_transition || newly_removed || !queued.is_empty()) {
             self.events_buf
@@ -4402,22 +4416,32 @@ impl<S: StorageProvider> Engine<S> {
             return Err(EngineError::GroupRecoveryUnsettled { group_id });
         }
         let created_at_ms = self.convergence_now_ms();
-        let existing_count = self.storage.list_queued_outbound_intents(&group_id)?.len();
+        let existing = self.storage.list_queued_outbound_intents(&group_id)?;
         // Refuse before serializing or writing anything. The caller persists
         // the prepared row, so a refusal leaves nothing to compensate.
-        if existing_count >= MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP {
+        if existing.len() >= MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP {
             return Err(EngineError::QueuedOutboundAtCapacity { group_id });
         }
         let intent_bytes =
             serde_json::to_vec(&intent).map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let mut hasher = Sha256::new();
-        hasher.update(b"marmot-queued-outbound-intent/v1");
-        hasher.update(group_id.as_slice());
-        hasher.update(self.identity.self_id().as_slice());
-        hasher.update(created_at_ms.to_be_bytes());
-        hasher.update((existing_count as u64).to_be_bytes());
-        hasher.update(&intent_bytes);
-        let intent_id = MessageId::new(hasher.finalize().to_vec());
+        let mut nonce = [0u8; 16];
+        self.entropy.fill_bytes(&mut nonce);
+        let mut disambiguator = 0u64;
+        let intent_id = loop {
+            let mut hasher = Sha256::new();
+            hasher.update(b"marmot-queued-outbound-intent/v2");
+            hasher.update(group_id.as_slice());
+            hasher.update(self.identity.self_id().as_slice());
+            hasher.update(created_at_ms.to_be_bytes());
+            hasher.update(nonce);
+            hasher.update(disambiguator.to_be_bytes());
+            hasher.update(&intent_bytes);
+            let candidate = MessageId::new(hasher.finalize().to_vec());
+            if !existing.iter().any(|queued| queued.id == candidate) {
+                break candidate;
+            }
+            disambiguator += 1;
+        };
         Ok(QueuedOutboundIntent {
             id: intent_id,
             group_id,

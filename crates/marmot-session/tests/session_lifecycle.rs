@@ -1097,7 +1097,7 @@ fn admin_policy(admins: &[MemberId]) -> Vec<u8> {
     admins.sort();
     let admin_bytes = admins.concat();
     let mut out = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out);
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
     out.extend_from_slice(&admin_bytes);
     out
 }

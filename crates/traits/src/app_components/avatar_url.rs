@@ -117,6 +117,9 @@ pub fn validate_and_normalize_group_avatar_url(raw: &str) -> Result<String, Stri
 /// may be valid group state while still being unsafe for this client to contact.
 pub fn reject_unsafe_group_avatar_contact_url(raw: &str) -> Result<(), String> {
     let url = Url::parse(raw).map_err(|e| format!("group avatar URL is invalid: {e}"))?;
+    if url.scheme() != "https" {
+        return Err("group avatar URL scheme must be https".into());
+    }
     let host = url.host().ok_or("group avatar URL must include a host")?;
     if is_loopback_host(host.clone()) {
         return Err("group avatar URL must not point at localhost".into());

@@ -69,6 +69,19 @@ impl MlsGroupCache {
             .remove(group_id);
     }
 
+    #[cfg(test)]
+    pub(crate) fn contains_group(&self, group_id: &GroupId) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(group_id)
+            || self
+                .taken
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(group_id)
+    }
+
     fn store(&self, group_id: &GroupId, generation: u64, group: MlsGroup) {
         let mut entries = self
             .entries
