@@ -100,12 +100,7 @@ impl SqliteAccountStorage {
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?;
-            for id in &ids {
-                crate::cross::release::retire_transport_receipts(
-                    &conn,
-                    &MessageId::new(id.clone()),
-                )?;
-            }
+            crate::cross::release::retire_released_transport_receipts(&conn)?;
             // Every release above is retired, but only one that was stall
             // evidence arms its group's epoch gap: the engine judged the rest
             // (traffic that may predate this copy's Welcome, mdk#3536) unable

@@ -33,6 +33,48 @@ pub(crate) fn retire_transport_receipts(
     crate::app::account_recovery::delete_inventory_tx(conn, "event_id = ?1", params![id.as_slice()])
 }
 
+/// Retire the entire engine release journal in the caller's transaction.
+/// Inventory seconds shared by several released events are uncovered once.
+pub(crate) fn retire_released_transport_receipts(conn: &rusqlite::Connection) -> StorageResult<()> {
+    conn.execute_cached(
+        "DELETE FROM seen_events WHERE event_id IN (
+            SELECT lower(hex(id)) FROM cgka_released_transport_receipts)",
+        [],
+    )
+    .storage()?;
+    let placed = conn
+        .prepare_cached(
+            "SELECT DISTINCT items.route_kind, items.route_id, items.created_at
+         FROM cgka_released_transport_receipts AS released
+         JOIN transport_reconciliation_items AS items ON items.event_id = released.id",
+        )
+        .storage()?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    for (kind, id, second) in placed {
+        crate::app::recovery_coverage::uncover_second_tx(
+            conn,
+            &crate::app::recovery_coverage::route_from(kind, &id)?,
+            crate::i64_to_u64(second)?,
+        )?;
+    }
+    conn.execute_cached(
+        "DELETE FROM transport_reconciliation_items WHERE event_id IN (
+            SELECT id FROM cgka_released_transport_receipts)",
+        [],
+    )
+    .storage()?;
+    Ok(())
+}
+
 /// Arms the recovery ledger for a group's released epoch.
 pub(crate) fn arm_released_epoch(
     conn: &rusqlite::Connection,

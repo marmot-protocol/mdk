@@ -53,6 +53,9 @@ fn create_on_connection(
         .storage()?;
     if let Some((resulting_epoch, existing_blob)) = existing {
         if resulting_epoch == epoch_to_i64(checkpoint.resulting_epoch)? {
+            if existing_blob.as_slice() == blob.as_slice() {
+                return Ok(());
+            }
             // Existing checkpoints can remain as untagged legacy JSON after
             // upgrade. Canonicalize their decoded state before comparing so
             // an exact retry stays idempotent across storage formats.

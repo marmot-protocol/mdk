@@ -15,7 +15,8 @@ macro_rules! disband_tombstone_exists_sql {
     () => {
         "EXISTS (
                 SELECT 1 FROM cgka_disband_tombstones AS tomb
-                WHERE lower(hex(tomb.group_id)) = lower(row.group_id_hex)
+                WHERE tomb.group_id = unhex(row.group_id_hex)
+                  AND lower(hex(tomb.group_id)) = lower(row.group_id_hex)
             )"
     };
 }
@@ -25,13 +26,15 @@ pub(crate) use disband_tombstone_exists_sql;
 pub(crate) const CHAT_LIST_PAGE_ENGINE_COLUMNS: &str = "leave_request.record AS page_leave_record,
             disband_request.record AS page_disband_record,
             EXISTS(SELECT 1 FROM cgka_disband_candidates
-                WHERE lower(hex(group_id)) = lower(row.group_id_hex)) AS page_candidate";
+                WHERE group_id = unhex(row.group_id_hex)
+                  AND lower(hex(group_id)) = lower(row.group_id_hex)) AS page_candidate";
 
 /// Chat-list filter leaf: the engine holds a leave request for the row's group.
 /// A predicate on the unaliased `chat_list_rows` table.
 pub(crate) const CHAT_LIST_FILTER_PENDING_LEAVE_SQL: &str =
     "EXISTS(SELECT 1 FROM cgka_leave_requests
-                WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))";
+                WHERE group_id = unhex(chat_list_rows.group_id_hex)
+                  AND lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))";
 
 /// Chat-list filter leaf matching `ChatListRow::disbanding`: an inbound disband
 /// candidate, or a local request whose JSON status is pending (an unreadable
@@ -39,9 +42,11 @@ pub(crate) const CHAT_LIST_FILTER_PENDING_LEAVE_SQL: &str =
 /// `chat_list_rows` table.
 pub(crate) const CHAT_LIST_FILTER_DISBANDING_SQL: &str =
     "(EXISTS(SELECT 1 FROM cgka_disband_candidates
-                WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
+                WHERE group_id = unhex(chat_list_rows.group_id_hex)
+                  AND lower(hex(group_id)) = lower(chat_list_rows.group_id_hex))
             OR EXISTS(SELECT 1 FROM cgka_disband_requests
-                WHERE lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
+                WHERE group_id = unhex(chat_list_rows.group_id_hex)
+                  AND lower(hex(group_id)) = lower(chat_list_rows.group_id_hex)
                   AND CASE WHEN json_valid(CAST(record AS TEXT))
                       THEN COALESCE(json_extract(CAST(record AS TEXT), '$.status') = 'pending', 1)
                       ELSE 1 END))";
@@ -49,9 +54,11 @@ pub(crate) const CHAT_LIST_FILTER_DISBANDING_SQL: &str =
 /// The joins `CHAT_LIST_PAGE_ENGINE_COLUMNS` reads.
 pub(crate) const CHAT_LIST_PAGE_ENGINE_JOINS: &str =
     "LEFT JOIN cgka_leave_requests AS leave_request
-            ON lower(hex(leave_request.group_id)) = lower(row.group_id_hex)
+            ON leave_request.group_id = unhex(row.group_id_hex)
+            AND lower(hex(leave_request.group_id)) = lower(row.group_id_hex)
          LEFT JOIN cgka_disband_requests AS disband_request
-            ON lower(hex(disband_request.group_id)) = lower(row.group_id_hex)";
+            ON disband_request.group_id = unhex(row.group_id_hex)
+            AND lower(hex(disband_request.group_id)) = lower(row.group_id_hex)";
 
 /// Origin commits of live timeline rows whose engine message is in state `?1`.
 pub(crate) const BRANCH_WITHDRAWAL_ORIGINS_SQL: &str = "SELECT DISTINCT app_events.origin_commit_id
@@ -106,3 +113,94 @@ pub(crate) const MESSAGE_NEWER_THAN_FRONTIER_SQL: &str = "SELECT EXISTS(
 pub(crate) const DELIVERY_ALREADY_SEEN_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM seen_events WHERE event_id=?1)
             AND NOT EXISTS(SELECT 1 FROM cgka_released_transport_receipts WHERE id=?2)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chat-list engine lookups preserve case-insensitive hex matching while
+    /// searching each engine table's primary key (mdk#3807).
+    #[test]
+    fn chat_list_engine_lookups_search_primary_keys_with_mixed_case_hex() {
+        let store = crate::SqliteAccountStorage::in_memory().unwrap();
+        let conn = store.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES(x'abcdef', 0, x'00');
+             INSERT INTO account_groups(group_id_hex, endpoint, updated_at) VALUES('aBcDeF', 'fixture', 0);
+             INSERT INTO chat_list_rows(group_id_hex, updated_at) VALUES('aBcDeF', 0);
+             INSERT INTO cgka_disband_tombstones VALUES(x'abcdef', x'01');
+             INSERT INTO cgka_disband_candidates VALUES(x'abcdef', x'01', x'02');
+             INSERT INTO cgka_leave_requests VALUES(x'abcdef', x'03');
+             INSERT INTO cgka_disband_requests VALUES(x'abcdef', x'04');"
+        ).unwrap();
+        let page = format!(
+            "SELECT {}, {} FROM chat_list_rows AS row {}",
+            disband_tombstone_exists_sql!(),
+            CHAT_LIST_PAGE_ENGINE_COLUMNS,
+            CHAT_LIST_PAGE_ENGINE_JOINS
+        );
+        let filter = format!(
+            "SELECT {}, {} FROM chat_list_rows",
+            CHAT_LIST_FILTER_PENDING_LEAVE_SQL, CHAT_LIST_FILTER_DISBANDING_SQL
+        );
+        for (sql, tables) in [
+            (
+                &page,
+                vec![
+                    "tomb",
+                    "cgka_disband_candidates",
+                    "leave_request",
+                    "disband_request",
+                ],
+            ),
+            (
+                &filter,
+                vec![
+                    "cgka_disband_candidates",
+                    "cgka_leave_requests",
+                    "cgka_disband_requests",
+                ],
+            ),
+        ] {
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            for table in tables {
+                assert!(
+                    plan.iter()
+                        .any(|line| line.starts_with(&format!("SEARCH {table} "))
+                            && line.contains("group_id=?")),
+                    "{table}: {plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.starts_with(&format!("SCAN {table}"))),
+                    "{table}: {plan:?}"
+                );
+            }
+        }
+        assert_eq!(
+            conn.query_row(&page, [], |row| Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, bool>(3)?
+            )))
+            .unwrap(),
+            (true, vec![3], vec![4], true)
+        );
+        assert_eq!(
+            conn.query_row(&filter, [], |row| Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, bool>(1)?
+            )))
+            .unwrap(),
+            (true, true)
+        );
+    }
+}

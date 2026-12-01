@@ -36,8 +36,8 @@ impl SqliteAccountStorage {
     pub(crate) fn from_opened(opened: OpenedAccount) -> StorageResult<Self> {
         let notification_revision =
             crate::cross::handles::notification_counter(&*opened.connection.lock()?)?;
+        let openmls = SqliteOpenMlsStorage::new(opened.connection.clone())?;
         let group_writes = crate::cross::group_writes::install(&opened.connection)?;
-        let openmls = SqliteOpenMlsStorage::new(opened.connection.clone());
         Ok(Self {
             connection: opened.connection,
             notification_revision,
