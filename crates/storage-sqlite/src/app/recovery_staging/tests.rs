@@ -620,3 +620,72 @@ fn staged_items_are_the_routes_from_every_relay_in_range() {
         "one look finds each range's oldest as its own listing does"
     );
 }
+
+#[test]
+fn stage_recovery_slice_counting_covered_counts_only_newly_inserted_covered_events() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let route = group(1);
+    let mark = app.recovery_coverage_mark().unwrap();
+
+    // Pre-mark event 1 as seen (`already_seen` skip) and pre-stage event 2 from
+    // another relay (`INSERT OR IGNORE -> 0` duplicate skip).
+    mark_seen(&app, 1);
+    stage(
+        &app,
+        &route,
+        "wss://other.example",
+        &[delivery_at(2, 12)],
+        range(10, 20),
+        mark,
+    );
+
+    let covered_ranges = [range(10, 20), range(30, 40)];
+    let events = [
+        delivery_at(1, 11), // in covered_ranges, already seen -> 0
+        delivery_at(2, 12), // in covered_ranges, already staged -> 0
+        delivery_at(3, 15), // in covered_ranges, newly inserted -> +1
+        delivery_at(3, 15), // in covered_ranges, duplicate within same slice -> 0
+        delivery_at(4, 25), // outside covered_ranges (retired hole), newly inserted -> staged only
+        delivery_at(5, 35), // in covered_ranges, newly inserted -> +1
+    ];
+    let (staged, in_covered) = app
+        .stage_recovery_slice_counting_covered(
+            &RecoveryStagedSlice {
+                route: &route,
+                relay: RELAY,
+                events: &events,
+                fetched_bytes: 0,
+                covered: &[range(10, 40)],
+                proof: RecoveryCoverageProof::Recheck,
+                mark,
+            },
+            &covered_ranges,
+            100,
+        )
+        .unwrap();
+    assert!(staged.covered);
+    assert_eq!(staged.staged, 3);
+    assert_eq!(in_covered, 2);
+
+    // Mixed batch where the only covered-second event is an already-staged
+    // duplicate and only the retired-hole event is newly inserted -> 0 covered.
+    let (staged_only_hole, in_covered_only_hole) = app
+        .stage_recovery_slice_counting_covered(
+            &RecoveryStagedSlice {
+                route: &route,
+                relay: RELAY,
+                events: &[delivery_at(2, 12), delivery_at(6, 26)],
+                fetched_bytes: 0,
+                covered: &[range(10, 40)],
+                proof: RecoveryCoverageProof::Recheck,
+                mark,
+            },
+            &covered_ranges,
+            101,
+        )
+        .unwrap();
+    assert!(staged_only_hole.covered);
+    assert_eq!(staged_only_hole.staged, 1);
+    assert_eq!(in_covered_only_hole, 0);
+}

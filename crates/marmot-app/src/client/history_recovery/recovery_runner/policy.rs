@@ -159,6 +159,14 @@ impl Default for RecoveryRunnerPolicy {
 }
 
 impl RecoveryRunnerPolicy {
+    /// Whether this pass may fetch unasked background debt and advance
+    /// background epoch-gap visits: always true for `CursorPersistence::Advance`
+    /// (`fetches_unasked = true`), and true in `CursorPersistence::Frozen` only
+    /// during an explicit full-history repair (`repair_until.is_some()`).
+    pub(super) fn allows_unasked(&self, pass: Option<&super::PassBound>) -> bool {
+        self.fetches_unasked || pass.is_some_and(|bound| bound.repair_until.is_some())
+    }
+
     /// The in-memory hold after `failures` local failures in a row.
     pub(crate) fn local_failure_backoff_seconds(&self, failures: u32) -> u64 {
         let doubled = 1u64
