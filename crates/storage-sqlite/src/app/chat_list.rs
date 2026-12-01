@@ -1243,14 +1243,16 @@ fn refresh_chat_list_row_for_messages_tx(
     {
         rebuild_chat_list_row_for_group_tx(tx, local_account_id_hex, group, mention_classifier)?;
     } else {
+        let read_state = read_state_tx(tx, group_id_hex)?;
         let unread = reconcile_unread_messages_tx(
             tx,
             local_account_id_hex,
             &group.group_id_hex,
             message_ids_hex,
+            read_state.as_ref(),
             mention_classifier,
         )?;
-        write_chat_list_row_for_group_tx(tx, &group, unread)?;
+        write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
     }
     chat_list_row_tx(tx, group_id_hex)
 }
@@ -1754,7 +1756,7 @@ fn rebuild_chat_list_row_for_group_tx(
         read_state.as_ref(),
         mention_classifier,
     )?;
-    write_chat_list_row_for_group_tx(tx, &group, unread)?;
+    write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
     tx.execute_cached(
         "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
         params![group.group_id_hex],
@@ -1773,16 +1775,29 @@ fn write_chat_list_row_for_group_tx(
     tx: &Connection,
     group: &AccountGroupRow,
     unread: UnreadSummary,
+    read_state: Option<&ConversationReadState>,
 ) -> StorageResult<()> {
-    let latest = latest_chat_list_activity_tx(tx, &group.group_id_hex)?;
+    // Account projection can lag the timeline, so a newly inserted group
+    // alone does not prove that there is no activity. Check under the same
+    // transaction before skipping the preview queries for an unopened chat.
+    let (latest, accepted_activity_insert_order) = if read_state.is_none()
+        && !projection_has_rows_tx(
+            tx,
+            "SELECT EXISTS(SELECT 1 FROM message_timeline WHERE group_id_hex = ?1)",
+            params![group.group_id_hex],
+        )? {
+        (None, 0)
+    } else {
+        (
+            latest_chat_list_activity_tx(tx, &group.group_id_hex)?,
+            latest_accepted_activity_insert_order_tx(tx, &group.group_id_hex)?.unwrap_or(0),
+        )
+    };
     let latest_message = latest.as_ref().map(|latest| &latest.preview);
     let latest_tags_json = latest_message
         .map(|message| serde_json::to_string(&message.tags))
         .transpose()
         .map_err(|err| StorageError::Serialization(err.to_string()))?;
-    let accepted_activity_insert_order =
-        latest_accepted_activity_insert_order_tx(tx, &group.group_id_hex)?.unwrap_or(0);
-    let read_state = read_state_tx(tx, &group.group_id_hex)?;
     // The chat's latest activity, 0 when it has none. Creation orders only a
     // chat with no activity: a device that stores a chat after it began (a
     // sibling's copy, a restore) anchors creation after the history it then
@@ -1955,6 +1970,7 @@ fn reconcile_unread_messages_tx(
     local_account_id_hex: &str,
     group_id_hex: &str,
     message_ids_hex: &[String],
+    read_state: Option<&ConversationReadState>,
     mention_classifier: &MentionClassifier<'_>,
 ) -> StorageResult<UnreadSummary> {
     let (stored_count, stored_mention_count): (i64, i64) = tx
@@ -1965,7 +1981,6 @@ fn reconcile_unread_messages_tx(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .storage()?;
-    let read_state = read_state_tx(tx, group_id_hex)?;
     let mut count_delta = 0i64;
     let mut mention_delta = 0i64;
     let mut seen = HashSet::with_capacity(message_ids_hex.len());
@@ -1987,7 +2002,7 @@ fn reconcile_unread_messages_tx(
             local_account_id_hex,
             group_id_hex,
             message_id_hex,
-            read_state.as_ref(),
+            read_state,
             mention_classifier,
         )?;
         match (old_mentions, current) {

@@ -1264,21 +1264,26 @@ impl SqliteAppStorage {
                     .storage()?;
                 }
 
-                delete_stale_group_components(&conn, group_id_hex, &group.components)?;
+                // These child tables cannot contain rows before their parent.
+                if !group_was_new {
+                    delete_stale_group_components(&conn, group_id_hex, &group.components)?;
+                }
                 for component in &group.components {
                     upsert_group_component(&conn, group_id_hex, component, now_i64)?;
                 }
-                replace_direct_conversation_members_tx(
-                    &conn,
-                    group_id_hex,
-                    group.direct_member_ids_hex.as_deref(),
-                    persist_direct_conversation_members(group),
-                )?;
-                crate::app::chat_presentation::replace_members_tx(
-                    &conn,
-                    group_id_hex,
-                    group.presentation_member_ids_hex.as_deref().unwrap_or(&[]),
-                )?;
+                let direct = persist_direct_conversation_members(group);
+                if !group_was_new || direct {
+                    replace_direct_conversation_members_tx(
+                        &conn,
+                        group_id_hex,
+                        group.direct_member_ids_hex.as_deref(),
+                        direct,
+                    )?;
+                }
+                let members = group.presentation_member_ids_hex.as_deref().unwrap_or(&[]);
+                if !group_was_new || members.len() == 2 {
+                    crate::app::chat_presentation::replace_members_tx(&conn, group_id_hex, members)?;
+                }
             }
             for message_id in application_event_ids_to_ack {
                 crate::cross::projection::acknowledge_outbox(&conn, message_id)?;
