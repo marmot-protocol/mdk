@@ -30,6 +30,38 @@ use std::task::Poll;
 pub(super) type DetachedPublishFuture =
     BoxFuture<'static, Result<TransportPublishReport, TransportAdapterError>>;
 
+/// Run a send that may be detached as a task of its own from its start.
+///
+/// Once quorum is met, a still-pending send moves into a
+/// [`PreparedOutboundFanoutTail`] that the host adopts only after the current
+/// worker unit. As a plain future it would go unpolled until then while still
+/// queued for whatever the adapter was waiting on. A fair lock handed to it
+/// on release would then stay taken, and every later publish, including the
+/// rest of that unit, would wait behind it for good (mdk#3234). A task is
+/// always polled, so it takes and releases what it is handed. Dropping the
+/// returned future still cancels the send.
+pub(super) fn spawn_detached_publish(
+    send: impl Future<Output = Result<TransportPublishReport, TransportAdapterError>> + Send + 'static,
+) -> DetachedPublishFuture {
+    struct AbortOnDrop(
+        tokio::task::JoinHandle<Result<TransportPublishReport, TransportAdapterError>>,
+    );
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(tokio::spawn(send));
+    async move {
+        (&mut task.0).await.unwrap_or_else(|_| {
+            Err(TransportAdapterError::Publish(
+                "detached relay send ended without a result".to_owned(),
+            ))
+        })
+    }
+    .boxed()
+}
+
 pub(super) type SizeCheckFuture<'a> = BoxFuture<'a, Option<TransportEndpointFailure>>;
 
 pub(super) enum OutboundPublishFuture<'a> {

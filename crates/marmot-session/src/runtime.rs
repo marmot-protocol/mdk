@@ -84,7 +84,7 @@ pub use fanout_tails::{CompletedOutboundFanoutTail, PreparedOutboundFanoutTail};
 use fanout_tails::{
     DetachedFanoutTarget, DetachedPublishFuture, FanoutStep, OutboundPublishFuture,
     SizeCheckFuture, apply_outbound_fanout_target_result, drain_ready_sending_now,
-    poll_fanout_steps,
+    poll_fanout_steps, spawn_detached_publish,
 };
 mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
@@ -7672,12 +7672,9 @@ where
                 };
                 if let Some(detached_adapter) = detached_adapter.as_ref() {
                     let detached_adapter = Arc::clone(detached_adapter);
-                    OutboundPublishFuture::Detached(
-                        async move {
-                            publish_fanout_attempt(&*detached_adapter, attempt, commit).await
-                        }
-                        .boxed(),
-                    )
+                    OutboundPublishFuture::Detached(spawn_detached_publish(async move {
+                        publish_fanout_attempt(&*detached_adapter, attempt, commit).await
+                    }))
                 } else {
                     OutboundPublishFuture::Borrowed(
                         async move { publish_fanout_attempt(adapter, attempt, commit).await }
