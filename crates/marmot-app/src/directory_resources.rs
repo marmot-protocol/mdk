@@ -436,6 +436,16 @@ impl MarmotApp {
         &self,
         accounts: &[AccountSummary],
     ) -> Result<(), AppError> {
+        // Every cache open runs this first, so holding one lock from the
+        // marker check to the marker write means no cache opens before the
+        // cleanup finishes. Without it, a caller that saw no marker could
+        // delete a cache another caller had just opened (mdk#3895). The lock
+        // is process-wide because two `MarmotApp`s can share a root; the root
+        // lease covers other processes.
+        static CLEANUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _cleanup = CLEANUP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let marker_path = self.root.join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
         if marker_path.exists() {
             return Ok(());
