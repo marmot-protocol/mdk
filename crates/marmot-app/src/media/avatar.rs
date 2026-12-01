@@ -50,7 +50,14 @@ async fn fetch_inner(
 ) -> Result<AvatarImage, AppError> {
     match selected {
         SelectedAvatar::RemoteImage { url, .. } => {
-            let bytes = super::download_profile_image(url.clone(), MAX_AVATAR_BYTES as u64).await?;
+            // The account's transport: two accounts' avatar fetches never
+            // share a connection or a TLS session (mdk#3805).
+            let bytes = super::blossom::fetch_profile_image_with_transport(
+                url,
+                MAX_AVATAR_BYTES as u64,
+                transport,
+            )
+            .await?;
             validate(bytes, None)
         }
         SelectedAvatar::EncryptedGroupImage { image, .. } => {

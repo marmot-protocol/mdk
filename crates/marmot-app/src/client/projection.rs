@@ -163,12 +163,7 @@ impl AppClient {
     }
 
     pub(crate) fn state_group_record(&self, group_id: &GroupId) -> Option<AppGroupRecord> {
-        let group_id_hex = hex::encode(group_id.as_slice());
-        self.state
-            .groups
-            .iter()
-            .find(|group| group.group_id_hex == group_id_hex)
-            .cloned()
+        self.state.groups.get(group_id).cloned()
     }
 
     pub(crate) fn has_local_group_deletion_frontier(
@@ -322,8 +317,7 @@ impl AppClient {
         let subscriptions = self
             .state
             .groups
-            .iter()
-            .find(|group| group.group_id_hex == group_id_hex)
+            .get_hex(&group_id_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?
             .transport_subscriptions(group_id)?;
         self.routing.replace_group_routes(group_id, subscriptions);
@@ -511,12 +505,7 @@ impl AppClient {
                 replaced_at: route.replaced_at,
             })
             .collect::<Vec<_>>();
-        let Some(group) = self
-            .state
-            .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_id_hex)
-        else {
+        let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) else {
             return Ok(false);
         };
         group.adopt_prior_nostr_routes(routes);
@@ -646,12 +635,7 @@ impl AppClient {
                 changed = true;
                 continue;
             }
-            let Some(projected_group) = self
-                .state
-                .groups
-                .iter_mut()
-                .find(|group| group.group_id_hex == group_id_hex)
-            else {
+            let Some(projected_group) = self.state.groups.get_hex_mut(&group_id_hex) else {
                 continue;
             };
             let mut dirty = false;
@@ -823,6 +807,7 @@ impl AppClient {
                 nostr_routing: previous.nostr_routing,
                 profile: previous.profile,
                 admin_policy: previous.admin_policy,
+                admin_policy_incomplete: false,
                 message_retention: previous.message_retention,
                 opaque_components: previous
                     .unknown_components
@@ -875,11 +860,16 @@ impl AppClient {
                 })
             })
             .collect();
+        let (admin_policy, admin_policy_incomplete) = match self.runtime.admin_pubkeys(group_id) {
+            Ok(admins) => (AppGroupAdminPolicyComponent::new(admins), false),
+            Err(_) => (AppGroupAdminPolicyComponent::new(Vec::new()), true),
+        };
         Ok(EventGroupProjection {
             nostr_routing: parse_routing_component(take(NOSTR_ROUTING_COMPONENT_ID))?,
             group_metadata,
             profile: parse_profile_component(take(GROUP_PROFILE_COMPONENT_ID)),
-            admin_policy: self.admin_policy_for_group(group_id),
+            admin_policy,
+            admin_policy_incomplete,
             message_retention: parse_retention_component(take(
                 GROUP_MESSAGE_RETENTION_COMPONENT_ID,
             )),
@@ -895,6 +885,7 @@ impl AppClient {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn admin_policy_for_group(
         &self,
         group_id: &GroupId,

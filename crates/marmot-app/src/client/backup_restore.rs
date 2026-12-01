@@ -488,6 +488,7 @@ impl AppClient {
     fn publish_backup_restore(&mut self) {
         let restore = &mut self.backup_restore;
         restore.status.revision = restore.status.revision.wrapping_add(1);
+        self.mark_read_state_dirty();
         self.publish_read_state();
         let restore = &self.backup_restore;
         restore.updates.send_replace(restore.status.clone());
@@ -507,11 +508,7 @@ impl AppClient {
     /// device is in the selected tree. A failed read is never permission.
     fn restore_chat_is_member(&mut self, chat: &GroupId) -> bool {
         let hex = hex::encode(chat.as_slice());
-        if !self
-            .state
-            .groups
-            .iter()
-            .any(|group| group.group_id_hex == hex)
+        if self.state.groups.get_hex(&hex).is_none()
             || self.skips_quarantined_group_reads(chat)
             || self.is_device_group(chat).ok() != Some(false)
         {
@@ -849,12 +846,7 @@ impl AppClient {
         for (chat, entry) in chats.into_iter().zip(&head.index.chats) {
             if self.restore_chat_is_member(&chat) {
                 members.insert(chat);
-            } else if self
-                .state
-                .groups
-                .iter()
-                .any(|group| group.group_id_hex == entry.chat)
-            {
+            } else if self.state.groups.get_hex(&entry.chat).is_some() {
                 // Unknown catalog-only chats are outside this history-only
                 // operation. A held candidate we cannot read/admit is a skip,
                 // never a silently successful empty restore.

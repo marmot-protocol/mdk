@@ -3107,6 +3107,7 @@ dependencies = [
  "rand 0.8.6",
  "reqwest",
  "rusqlite",
+ "rustls",
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
@@ -3125,6 +3126,7 @@ dependencies = [
  "transport-nostr-peeler",
  "unicode-segmentation",
  "url",
+ "webpki-roots 1.0.10",
  "zeroize",
 ]
 

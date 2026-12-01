@@ -369,7 +369,9 @@ impl StagedSyncError {
 /// Durable membership and push state are independently reconciled on reopen.
 #[derive(Clone)]
 pub(crate) struct PendingAppliedEffects {
-    effects: marmot_session::AccountDeviceEffects,
+    /// Shared, so a retry's copies of the queued batch never copy the
+    /// effects (mdk#3805).
+    effects: std::sync::Arc<marmot_session::AccountDeviceEffects>,
     received_at: u64,
     source_message_id_hex: String,
     source_delivery_id: Option<cgka_traits::MessageId>,
@@ -403,6 +405,35 @@ struct EffectProjectionProgress {
     /// Quarantined groups whose events in this batch wait for recovery
     /// (`AppClient::defer_quarantined_group_projection`).
     deferred_groups: Vec<GroupId>,
+    /// Groups a recorded message owes a plaintext-retention prune, run once
+    /// per group when the batch's events are projected (mdk#3805).
+    retention_prunes: Vec<GroupId>,
+}
+
+/// Whether `event` is an application message for a group the mirror holds.
+/// Such a message cannot change the group's context components, admin policy
+/// or roster, so its projection keeps the mirrored record: neither the
+/// component reload nor the record copies run for it (mdk#3805). A group
+/// first seen through a message, and every other event, project as before.
+/// A group whose last component projection failed is not plain until one
+/// succeeds (`AppClient::stale_projection_groups`).
+fn plain_message_on_mirrored_group(
+    event: &cgka_traits::engine::GroupEvent,
+    groups: &crate::group_mirror::GroupMirror,
+    stale: &HashSet<GroupId>,
+) -> bool {
+    matches!(
+        event,
+        cgka_traits::engine::GroupEvent::MessageReceived { group_id, .. }
+            if groups.contains(group_id) && !stale.contains(group_id)
+    )
+}
+
+/// Owe `group_id` one plaintext-retention prune at its batch's end.
+fn owe_retention_prune(retention_prunes: &mut Vec<GroupId>, group_id: &GroupId) {
+    if !retention_prunes.contains(group_id) {
+        retention_prunes.push(group_id.clone());
+    }
 }
 
 /// Retained-batch failures before the held receives are reported, and again
@@ -557,7 +588,7 @@ impl AppClient {
                 }
             }
         }
-        let mut woken_targets = 0;
+        let mut woken = Vec::new();
         for mut fanout in self.runtime.outbound_fanouts()? {
             // A send that met quorum but still awaits MLS confirmation remains
             // a group barrier, so its clock must not hold the group either.
@@ -567,16 +598,29 @@ impl AppClient {
             {
                 continue;
             }
-            let woken = fanout.wake_targets_for_restored_connectivity();
-            if woken == 0 {
-                continue;
+            let targets = fanout.wake_targets_for_restored_connectivity();
+            if targets > 0 {
+                woken.push((fanout, targets));
             }
-            let group_id = fanout.group_id().cloned();
-            self.runtime.put_outbound_fanout(&fanout)?;
-            if let Some(group_id) = group_id {
-                self.pending_convergence_groups.insert(group_id);
+        }
+        if woken.is_empty() {
+            return Ok(0);
+        }
+        // Every woken fanout is written in one transaction rather than one
+        // commit each (mdk#3805); convergence is scheduled only once they
+        // are all saved.
+        cgka_traits::StorageProvider::with_transaction(&self.engine_storage, |_| {
+            for (fanout, _) in &woken {
+                self.runtime.put_outbound_fanout(fanout)?;
             }
-            woken_targets += woken;
+            Ok::<_, AppError>(())
+        })?;
+        let mut woken_targets = 0;
+        for (fanout, targets) in woken {
+            if let Some(group_id) = fanout.group_id() {
+                self.pending_convergence_groups.insert(group_id.clone());
+            }
+            woken_targets += targets;
         }
         Ok(woken_targets)
     }
@@ -1709,18 +1753,30 @@ impl AppClient {
                     continue;
                 }
                 let before = self.state.groups.len();
-                let previous_group =
-                    event_group_id(event).and_then(|group_id| self.state_group_record(group_id));
+                let plain_message = plain_message_on_mirrored_group(
+                    event,
+                    &self.state.groups,
+                    &self.stale_projection_groups,
+                );
+                let previous_group = event_group_id(event)
+                    .filter(|_| !plain_message)
+                    .and_then(|group_id| self.state_group_record(group_id));
                 // Best-effort projection: a quarantined group is not live, so its
                 // routing/metadata components may be unavailable. Skip projection
                 // rather than propagate — the event must still reach subscribers.
                 let group_metadata = event_group_id(event)
                     .and_then(|group_id| self.runtime.group_record(group_id).ok());
-                let group_projection = event_group_id(event).and_then(|group_id| {
-                    self.event_group_projection_best_effort(group_id, group_metadata.as_ref())
-                });
+                let group_projection =
+                    event_group_id(event)
+                        .filter(|_| !plain_message)
+                        .and_then(|group_id| {
+                            self.event_group_projection_best_effort(
+                                group_id,
+                                group_metadata.as_ref(),
+                            )
+                        });
                 let projection_started = Instant::now();
-                if let Some(message) = observe_event(
+                let observed_message = observe_event(
                     &mut self.state,
                     &display_names,
                     &mut event_summary,
@@ -1730,13 +1786,34 @@ impl AppClient {
                     source_received_at,
                     None,
                     self.app.allow_loopback_blob_endpoints(),
-                ) && let Err(error) = self.project_received_message(
-                    message,
-                    event_sender_leaf(event),
-                    event_encrypted_media_secret(event),
-                    group_metadata.as_ref(),
-                    &mut event_summary,
-                ) {
+                );
+                // A mirrored group whose projection failed (or whose admin
+                // policy lookup was incomplete, including on initial join)
+                // keeps taking the full projection, its messages included,
+                // until one succeeds and refreshes its record (mdk#3805).
+                if !plain_message
+                    && let Some(group_id) = event_group_id(event)
+                    && self.state.groups.contains(group_id)
+                {
+                    if group_projection
+                        .as_ref()
+                        .is_some_and(|projection| !projection.admin_policy_incomplete)
+                    {
+                        self.stale_projection_groups.remove(group_id);
+                    } else {
+                        self.stale_projection_groups.insert(group_id.clone());
+                    }
+                }
+                if let Some(message) = observed_message
+                    && let Err(error) = self.project_received_message_unpruned(
+                        message,
+                        event_sender_leaf(event),
+                        event_encrypted_media_secret(event),
+                        group_metadata.as_ref(),
+                        &mut event_summary,
+                        &mut progress.retention_prunes,
+                    )
+                {
                     self.record_v5_event_projection_failure(
                         std::slice::from_ref(event),
                         &error,
@@ -1756,8 +1833,9 @@ impl AppClient {
                     }
                     _ => {}
                 }
-                let updated_group =
-                    event_group_id(event).and_then(|group_id| self.state_group_record(group_id));
+                let updated_group = event_group_id(event)
+                    .filter(|_| !plain_message)
+                    .and_then(|group_id| self.state_group_record(group_id));
                 if previous_group != updated_group
                     && let Some(group_id) = event_group_id(event)
                 {
@@ -1796,6 +1874,10 @@ impl AppClient {
                 }
                 if self.state.groups.len() != before {
                     progress.routes_dirty = true;
+                    // A group gone from the mirror owes no projection repair.
+                    let groups = &self.state.groups;
+                    self.stale_projection_groups
+                        .retain(|group_id| groups.contains(group_id));
                 }
                 summary.merge(event_summary);
                 event_progress.projected = true;
@@ -1812,6 +1894,13 @@ impl AppClient {
                 self.prepare_pending_application_event_ack(event);
             }
             event_progress.completed = true;
+        }
+        // Each group the batch recorded messages for prunes its expired
+        // plaintext once, after the last of them (mdk#3805). A failed prune
+        // keeps the rest owed to the batch's retry.
+        while let Some(group_id) = progress.retention_prunes.last().cloned() {
+            self.prune_plaintext_retention_for_group(&group_id)?;
+            progress.retention_prunes.pop();
         }
         if !progress.terminal_frontiers_cleared {
             self.clear_terminal_local_group_deletion_frontiers(effects)?;
@@ -1908,6 +1997,56 @@ impl AppClient {
         self.retain_effect_projection(effects, "", unix_now_seconds(), false);
     }
 
+    /// Open the worker's read-state unit for a batch that can move more
+    /// than its groups' entries (mdk#3805): anything but application messages
+    /// for mirrored groups whose projection holds. A batch of those leaves
+    /// the account answers as they were, and each message marks its group.
+    pub(crate) fn note_effects_for_read_state(
+        &self,
+        effects: &marmot_session::AccountDeviceEffects,
+    ) {
+        let marmot_session::AccountDeviceEffects {
+            local_accept_duration: _,
+            publish_duration: _,
+            events,
+            queued,
+            pending_convergence,
+            reports,
+            fanout,
+            failures,
+            unresolved_publishes,
+            unresolved_app_messages,
+            failed_app_messages,
+            published_app_messages,
+            welcome_failures,
+            superseded_intents,
+            pending,
+            ..
+        } = effects;
+        let plain = queued.is_empty()
+            && pending_convergence.is_empty()
+            && reports.is_empty()
+            && fanout.is_empty()
+            && failures.is_empty()
+            && unresolved_publishes.is_empty()
+            && unresolved_app_messages.is_empty()
+            && failed_app_messages.is_empty()
+            && published_app_messages.is_empty()
+            && welcome_failures.is_empty()
+            && superseded_intents.is_empty()
+            && pending.is_empty()
+            && events.iter().all(|event| {
+                plain_message_on_mirrored_group(
+                    event,
+                    &self.state.groups,
+                    &self.stale_projection_groups,
+                )
+            });
+        if !plain {
+            self.open_read_state_unit();
+        }
+    }
+
     fn retain_effect_projection(
         &mut self,
         effects: &marmot_session::AccountDeviceEffects,
@@ -1915,6 +2054,7 @@ impl AppClient {
         received_at: u64,
         drained: bool,
     ) {
+        self.note_effects_for_read_state(effects);
         self.observe_recovery_evidence(effects);
         self.remember_pending_convergence_groups(effects);
         self.remember_published_reports(effects);
@@ -1940,7 +2080,7 @@ impl AppClient {
         }
         self.pending_applied_effects
             .push_back(PendingAppliedEffects {
-                effects: effects.clone(),
+                effects: std::sync::Arc::new(effects.clone()),
                 received_at,
                 source_message_id_hex: source_message_id_hex.to_owned(),
                 source_delivery_id: None,
@@ -2050,9 +2190,9 @@ impl AppClient {
             summary
                 .projection_updates
                 .append(&mut pending.leading_updates);
-            let mut projected_effects = pending.effects.clone();
-            if pending.native_only {
-                projected_effects.events.retain(|event| {
+            let projected_effects = if pending.native_only {
+                let mut native = (*pending.effects).clone();
+                native.events.retain(|event| {
                     matches!(
                         event,
                         cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated { .. }
@@ -2060,7 +2200,10 @@ impl AppClient {
                             | cgka_traits::engine::GroupEvent::GroupMemberLeavesRemoved { .. }
                     )
                 });
-            }
+                std::sync::Arc::new(native)
+            } else {
+                std::sync::Arc::clone(&pending.effects)
+            };
             let has_outbox_events = projected_effects.events.iter().any(|event| {
                 matches!(
                     event,
@@ -2310,8 +2453,7 @@ impl AppClient {
                     kept_progress.push(progress);
                 }
             }
-            pending
-                .effects
+            std::sync::Arc::make_mut(&mut pending.effects)
                 .events
                 .retain(|event| event_group_id(event) != Some(group_id));
             pending.progress.events = kept_progress;
@@ -2319,8 +2461,7 @@ impl AppClient {
             if let Some(frontiers) = &mut pending.progress.frontiers {
                 frontiers.remove(&hex::encode(group_id.as_slice()));
             }
-            pending
-                .effects
+            std::sync::Arc::make_mut(&mut pending.effects)
                 .superseded_intents
                 .retain(|report| &report.group_id != group_id);
             let retained_summary = &mut pending.uncommitted_summary;
@@ -2340,8 +2481,7 @@ impl AppClient {
             pending
                 .leading_updates
                 .retain(|update| update.group_id_hex != hex::encode(group_id.as_slice()));
-            pending
-                .effects
+            std::sync::Arc::make_mut(&mut pending.effects)
                 .published_app_messages
                 .retain(|report| &report.group_id != group_id);
             let failed_cursor = pending.failed_message_cursor;
@@ -2360,8 +2500,7 @@ impl AppClient {
                 .take(failed_cursor)
                 .filter(|report| &report.group_id != group_id)
                 .count();
-            pending
-                .effects
+            std::sync::Arc::make_mut(&mut pending.effects)
                 .failed_app_messages
                 .retain(|report| &report.group_id != group_id);
             !pending.effects.events.is_empty()
@@ -3612,7 +3751,7 @@ impl AppClient {
                 client
                     .pending_applied_effects
                     .push_back(PendingAppliedEffects {
-                        effects: effects.effects.clone(),
+                        effects: std::sync::Arc::new(effects.effects.clone()),
                         received_at: source_received_at,
                         source_message_id_hex: source_message_id_hex.clone(),
                         source_delivery_id: None,
@@ -4413,6 +4552,8 @@ impl AppClient {
         Ok(true)
     }
 
+    /// Record `message` and prune its group's expired plaintext.
+    #[cfg(test)]
     fn project_received_message(
         &mut self,
         message: crate::ReceivedMessage,
@@ -4420,6 +4561,32 @@ impl AppClient {
         carried_media_secret: Option<&cgka_traits::EncryptedMediaSecret>,
         group_metadata: Option<&cgka_traits::Group>,
         summary: &mut SyncSummary,
+    ) -> Result<(), AppError> {
+        let mut retention_prunes = Vec::new();
+        self.project_received_message_unpruned(
+            message,
+            sender_leaf,
+            carried_media_secret,
+            group_metadata,
+            summary,
+            &mut retention_prunes,
+        )?;
+        for group_id in retention_prunes {
+            self.prune_plaintext_retention_for_group(&group_id)?;
+        }
+        Ok(())
+    }
+
+    /// Record `message`, leaving the prune of its group's expired plaintext
+    /// owed in `retention_prunes`, its batch's.
+    fn project_received_message_unpruned(
+        &mut self,
+        message: crate::ReceivedMessage,
+        sender_leaf: Option<u32>,
+        carried_media_secret: Option<&cgka_traits::EncryptedMediaSecret>,
+        group_metadata: Option<&cgka_traits::Group>,
+        summary: &mut SyncSummary,
+        retention_prunes: &mut Vec<GroupId>,
     ) -> Result<(), AppError> {
         if notifications::is_push_gossip_kind(message.kind) {
             let ingest_result = group_metadata
@@ -4567,7 +4734,10 @@ impl AppClient {
             )?
         };
         summary.projection_updates.push(projection_update);
-        self.prune_plaintext_retention_for_group(&message.group_id)?;
+        // A recorded message moves no account answer; its group's entry is
+        // checked again at the next publish (mdk#3805).
+        self.mark_read_state_groups_dirty([&message.group_id]);
+        owe_retention_prune(retention_prunes, &message.group_id);
         Ok(())
     }
 
@@ -5006,12 +5176,7 @@ impl AppClient {
                 };
                 self.app
                     .set_group_self_membership(&self.state.label, &group_id_hex, membership)?;
-                if let Some(group) = self
-                    .state
-                    .groups
-                    .iter_mut()
-                    .find(|group| group.group_id_hex == group_id_hex)
-                {
+                if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
                     group.self_membership = membership;
                 }
                 self.mark_group_projection_dirty(group_id);
@@ -5172,12 +5337,7 @@ impl AppClient {
             })?;
         summary.projection_updates.extend(readded);
         if restored {
-            if let Some(group) = self
-                .state
-                .groups
-                .iter_mut()
-                .find(|group| group.group_id_hex == group_id_hex)
-            {
+            if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
                 group.archived = false;
             }
             self.finish_membership_restoration(group_id);
@@ -5226,12 +5386,7 @@ impl AppClient {
     /// Keep the worker's next save consistent with the durable membership write.
     fn finish_membership_restoration(&mut self, group_id: &GroupId) {
         let group_id_hex = hex::encode(group_id.as_slice());
-        if let Some(group) = self
-            .state
-            .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_id_hex)
-        {
+        if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
             group.self_membership = SelfMembership::Member;
         }
         self.mark_group_projection_dirty(group_id);
@@ -5365,8 +5520,14 @@ impl AppClient {
                     continue;
                 }
                 let before = self.state.groups.len();
-                let previous_group =
-                    event_group_id(event).and_then(|group_id| self.state_group_record(group_id));
+                let plain_message = plain_message_on_mirrored_group(
+                    event,
+                    &self.state.groups,
+                    &self.stale_projection_groups,
+                );
+                let previous_group = event_group_id(event)
+                    .filter(|_| !plain_message)
+                    .and_then(|group_id| self.state_group_record(group_id));
                 let group_metadata = event_group_id(event)
                     .and_then(|group_id| self.runtime.group_record(group_id).ok());
                 // A Welcome and terminal commit can be released together before
@@ -5383,7 +5544,7 @@ impl AppClient {
                             .is_none(),
                         None => false,
                     };
-                let group_projection = if terminal_without_projection {
+                let group_projection = if terminal_without_projection || plain_message {
                     None
                 } else if let Some(group_id) = event_group_id(event)
                     && self.skips_quarantined_group_reads(group_id)
@@ -5399,7 +5560,7 @@ impl AppClient {
                         })
                         .transpose()?
                 };
-                if let Some(message) = observe_event(
+                let observed_message = observe_event(
                     &mut self.state,
                     &display_names,
                     &mut event_summary,
@@ -5409,13 +5570,32 @@ impl AppClient {
                     source_received_at,
                     event_outer_transport_at,
                     self.app.allow_loopback_blob_endpoints(),
-                ) {
-                    self.project_received_message(
+                );
+                // A mirrored group whose projection failed (or whose admin
+                // policy lookup was incomplete, including on initial join)
+                // keeps taking the full projection, its messages included,
+                // until one succeeds and refreshes its record (mdk#3805).
+                if !plain_message
+                    && let Some(group_id) = event_group_id(event)
+                    && self.state.groups.contains(group_id)
+                {
+                    if group_projection
+                        .as_ref()
+                        .is_some_and(|projection| !projection.admin_policy_incomplete)
+                    {
+                        self.stale_projection_groups.remove(group_id);
+                    } else {
+                        self.stale_projection_groups.insert(group_id.clone());
+                    }
+                }
+                if let Some(message) = observed_message {
+                    self.project_received_message_unpruned(
                         message,
                         event_sender_leaf(event),
                         event_encrypted_media_secret(event),
                         group_metadata.as_ref(),
                         &mut event_summary,
+                        &mut progress.retention_prunes,
                     )?;
                 }
                 match event {
@@ -5430,8 +5610,9 @@ impl AppClient {
                     }
                     _ => {}
                 }
-                let updated_group =
-                    event_group_id(event).and_then(|group_id| self.state_group_record(group_id));
+                let updated_group = event_group_id(event)
+                    .filter(|_| !plain_message)
+                    .and_then(|group_id| self.state_group_record(group_id));
                 if previous_group != updated_group
                     && let Some(group_id) = event_group_id(event)
                 {
@@ -5456,6 +5637,10 @@ impl AppClient {
                 )?;
                 if self.state.groups.len() != before {
                     progress.routes_dirty = true;
+                    // A group gone from the mirror owes no projection repair.
+                    let groups = &self.state.groups;
+                    self.stale_projection_groups
+                        .retain(|group_id| groups.contains(group_id));
                 }
                 summary.merge(event_summary);
                 event_progress.projected = true;
@@ -5479,6 +5664,13 @@ impl AppClient {
                 }
             }
             event_progress.completed = true;
+        }
+        // Each group the batch recorded messages for prunes its expired
+        // plaintext once, after the last of them (mdk#3805). A failed prune
+        // keeps the rest owed to the batch's retry.
+        while let Some(group_id) = progress.retention_prunes.last().cloned() {
+            self.prune_plaintext_retention_for_group(&group_id)?;
+            progress.retention_prunes.pop();
         }
         if !progress.terminal_frontiers_cleared {
             self.clear_terminal_local_group_deletion_frontiers(effects)?;
@@ -8760,5 +8952,193 @@ mod ingest_product_outcome_tests {
         assert_eq!(ignored(Category::NotAddressedToThisDevice), Some("absent"));
         assert_eq!(ignored(Category::Duplicate), Some("duplicate"));
         assert_eq!(ignored(Category::OwnEcho), Some("duplicate"));
+    }
+}
+
+#[cfg(test)]
+mod idle_checkpoint_tests {
+    /// An idle sync prefix (no delivery, nothing pending) still checks for a
+    /// commit another connection made: the chat list a foreign archive changed
+    /// is rebuilt, never served stale (mdk#3805 review).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_sync_checkpoint_still_sees_a_foreign_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(std::sync::Arc::new(
+                crate::tests::ScriptedPushRelayClient::default(),
+            ));
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group("archived elsewhere", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let probe = {
+            let path = app.account_storage_path("alice");
+            let keys = app.account_home().load_signing_keys("alice").unwrap();
+            let key = app
+                .sqlcipher_key("alice", &keys, &path, crate::SqlcipherDatabaseKind::Session)
+                .unwrap();
+            storage_sqlite::expect_uncounted_writes_for_test(&path);
+            let connection = rusqlite::Connection::open(path).unwrap();
+            storage_sqlite::open_hardened_sqlcipher(
+                &connection,
+                &key,
+                storage_sqlite::SqlCipherHardening::cipher_only(),
+            )
+            .unwrap();
+            connection
+        };
+        async fn idle_checkpoint(app: &crate::MarmotApp, client: &mut crate::AppClient) -> bool {
+            {
+                let mut staleness = app.chat_list_projection_stale.lock().unwrap();
+                let generation = staleness.generation("alice");
+                staleness.record_rebuilt("alice", generation);
+            }
+            assert!(
+                client
+                    .checkpoint_sync_prefix(&mut crate::SyncSummary::default(), false, 0)
+                    .await
+                    .is_ok()
+            );
+            app.chat_list_projection_stale
+                .lock()
+                .unwrap()
+                .is_stale("alice")
+        }
+        // Settle what the open and the create left pending.
+        client
+            .save_state_with_pending_local_group_deletion_frontier_clears()
+            .unwrap();
+        idle_checkpoint(&app, &mut client).await;
+        assert!(
+            !idle_checkpoint(&app, &mut client).await,
+            "nothing changed: the list stays warm"
+        );
+
+        probe
+            .execute(
+                "UPDATE account_groups SET archived = 1 WHERE group_id_hex = ?1",
+                [hex::encode(group.as_slice())],
+            )
+            .unwrap();
+        assert!(
+            idle_checkpoint(&app, &mut client).await,
+            "the foreign archive invalidates the chat list"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stale_projection_tests {
+    use cgka_traits::engine::GroupEvent;
+    use cgka_traits::types::MemberId;
+
+    fn drained(events: Vec<GroupEvent>) -> marmot_session::AccountDeviceEffects {
+        marmot_session::AccountDeviceEffects {
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// A projection that fails leaves the mirrored record as it was, so the
+    /// group's messages take the full projection until one succeeds, which
+    /// refreshes the record (mdk#3805 review): the fast path for plain
+    /// messages never keeps a stale record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_projection_heals_on_the_next_message() {
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(std::sync::Arc::new(
+                crate::tests::ScriptedPushRelayClient::default(),
+            ));
+        let mut client = app.client("alice").await.unwrap();
+        let group = client
+            .create_group("current", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        // A refresh that never landed left the mirrored name behind.
+        client.state.groups.get_mut(&group).unwrap().profile.name = "behind".into();
+        let epoch = client.runtime.group_record(&group).unwrap().epoch;
+
+        client.force_event_group_projection_unavailable = true;
+        client.enqueue_effect_projection(
+            &drained(vec![GroupEvent::EpochChanged {
+                group_id: group.clone(),
+                from: epoch,
+                to: epoch,
+            }]),
+            "",
+            crate::unix_now_seconds(),
+            true,
+        );
+        client
+            .retry_applied_effect_projections(&mut super::SyncSummary::default())
+            .await
+            .unwrap();
+        assert!(client.stale_projection_groups.contains(&group));
+        assert!(!super::plain_message_on_mirrored_group(
+            &GroupEvent::MessageReceived {
+                authority: None,
+                group_id: group.clone(),
+                message_id: cgka_traits::MessageId::new(vec![1; 32]),
+                sender: MemberId::new(vec![2; 32]),
+                sender_leaf_index: None,
+                epoch,
+                payload: Vec::new(),
+                retention: None,
+                encrypted_media_secret: None,
+            },
+            &client.state.groups,
+            &client.stale_projection_groups,
+        ));
+
+        client.force_event_group_projection_unavailable = false;
+        let sender_hex = app.account_home().account("alice").unwrap().account_id_hex;
+        let payload = crate::messages::encode_inner_event(
+            &crate::messages::build_inner_event(
+                &crate::messages::AppMessageIntent::Chat {
+                    content: "heals".to_owned(),
+                },
+                &sender_hex,
+                crate::unix_now_seconds(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        client.enqueue_effect_projection(
+            &drained(vec![GroupEvent::MessageReceived {
+                authority: None,
+                group_id: group.clone(),
+                message_id: cgka_traits::MessageId::new(vec![3; 32]),
+                sender: MemberId::new(hex::decode(&sender_hex).unwrap()),
+                sender_leaf_index: None,
+                epoch,
+                payload,
+                retention: None,
+                encrypted_media_secret: None,
+            }]),
+            "",
+            crate::unix_now_seconds(),
+            true,
+        );
+        client
+            .retry_applied_effect_projections(&mut super::SyncSummary::default())
+            .await
+            .unwrap();
+        assert!(client.stale_projection_groups.is_empty());
+        assert_eq!(
+            client.state.groups.get(&group).unwrap().profile.name,
+            "current"
+        );
     }
 }

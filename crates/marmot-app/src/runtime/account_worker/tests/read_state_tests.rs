@@ -518,3 +518,160 @@ async fn a_backup_restore_watch_wakes_once_the_status_reads_its_change() {
         lags[lags.len() - 1]
     );
 }
+
+/// The live worker reads nothing for a turn that only wakes it, and a plain
+/// message from a peer rebuilds its read state with the account answers
+/// kept (mdk#3805): the publisher's counts, read from the lane with no turn
+/// of the worker, move as each says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message() {
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, &url);
+    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.publish_key_package(&bob.label).await.unwrap();
+    let group = runtime
+        .create_group_with_options(
+            &alice.label,
+            "marked reads",
+            std::slice::from_ref(&bob.account_id_hex),
+            AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    timeout(SETTLE, async {
+        loop {
+            runtime.catch_up_accounts().await.unwrap();
+            if app
+                .group(&bob.label, &hex::encode(&group))
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob joins");
+    // Read from the lane's reader: asking the worker would be a turn, and so
+    // a publish, of its own.
+    let counts = runtime
+        .accounts()
+        .worker_lane(&alice.label)
+        .await
+        .unwrap()
+        .read_state
+        .counts();
+
+    // Wait for alice's in-flight Welcome wave and the new group's initial
+    // recovery-runner survey to settle into A, so neither lands concurrently
+    // with the idle wake or Bob's plain message under load.
+    runtime.drain_in_flight_work().await.unwrap();
+    {
+        let group_route = storage_sqlite::TransportReconciliationRoute::Group(
+            hex::decode(
+                &app.group(&alice.label, &hex::encode(&group))
+                    .unwrap()
+                    .expect("alice has the group")
+                    .nostr_routing
+                    .nostr_group_id_hex,
+            )
+            .unwrap()
+            .try_into()
+            .expect("32-byte nostr group id"),
+        );
+        let canonical_relay = transport_nostr::canonical_relay(&url);
+        let alice_storage = app.account_storage(&alice.label).unwrap();
+        timeout(
+            SETTLE,
+            counts.until(|counts| {
+                let storage = alice_storage.app_storage();
+                storage
+                    .recovery_coverage_goal(&group_route)
+                    .unwrap()
+                    .is_some()
+                    && !storage
+                        .recovery_coverage_ranges(&group_route, &canonical_relay)
+                        .unwrap()
+                        .is_empty()
+                    && counts.recovery_surveyed_idle()
+            }),
+        )
+        .await
+        .expect("alice's recovery runner settled the new group");
+    }
+
+    // A device-group wake for another account changes nothing here: once
+    // the worker is idle (its recovery runner, say, done with the new group),
+    // the publish after such a turn, which the worker tags, reads nothing.
+    // Only tagged turns count, so without the wakes this times out.
+    timeout(SETTLE, async {
+        loop {
+            let (skipped, read) = (counts.wake_skipped(), counts.wake_read());
+            app.device_group_wakes.sign_in_nudged(&"ff".repeat(32));
+            counts
+                .until(|counts| counts.wake_skipped() > skipped || counts.wake_read() > read)
+                .await;
+            if counts.wake_skipped() > skipped {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("an idle wake publishes without reading");
+
+    // Bob's message reaches alice's worker: a group-scoped build, the
+    // account answers kept.
+    let (clean, full) = (counts.delivery_account_clean(), counts.delivery_full());
+    runtime
+        .send_message(&bob.label, &group, b"scoped".to_vec())
+        .await
+        .unwrap();
+    timeout(
+        SETTLE,
+        counts.until(|_| {
+            app.messages(&alice.label)
+                .unwrap()
+                .iter()
+                .any(|message| message.plaintext == "scoped")
+        }),
+    )
+    .await
+    .expect("alice receives the message");
+    // The delivery's own publishes keep the account answers (the turn's
+    // recheck lands at the loop top that follows it).
+    timeout(
+        SETTLE,
+        counts.until(|counts| {
+            counts.delivery_account_clean() > clean || counts.delivery_full() > full
+        }),
+    )
+    .await
+    .expect("the message's publish kept the account answers");
+    assert!(
+        counts.delivery_account_clean() > clean && counts.delivery_full() == full,
+        "the plain message delivery publish must keep account answers (clean {} -> {}, full {} -> {})",
+        clean,
+        counts.delivery_account_clean(),
+        full,
+        counts.delivery_full(),
+    );
+    runtime.shutdown().await;
+}

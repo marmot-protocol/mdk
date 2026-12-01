@@ -8318,7 +8318,10 @@ impl AccountManager {
             .map_err(|_| {
                 AppError::BlockingTask("account worker cleanup still in progress".into())
             })?;
-        let written = write(&account)?;
+        // The write never stalls an async worker (mdk#3805), and still
+        // completes in the poll that returns it: a caller cannot be dropped
+        // between its commit and the events it then sends.
+        let written = run_blocking_in_place(|| write(&account))?;
         Ok(Some((account, written)))
     }
 
@@ -10623,6 +10626,20 @@ async fn account_worker_response_with_wait<T>(
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(AppError::TransportClosed),
         Err(_) => Err(AppError::AccountWorkerResponseTimedOut),
+    }
+}
+
+/// Run blocking storage work from async code without stalling a Tokio
+/// worker: on a multi-thread runtime its other tasks move to another thread
+/// first (`block_in_place`); a current-thread runtime has none to move, so the
+/// work runs inline, as it did before (mdk#3805). Unlike
+/// [`blocking_app_task`], it finishes inside the caller's poll.
+pub(crate) fn run_blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }
 

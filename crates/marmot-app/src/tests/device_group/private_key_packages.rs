@@ -2095,8 +2095,7 @@ async fn a_queued_sibling_add_the_drain_refuses_spends_its_key_package() {
             .laptop
             .state
             .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == chat_hex)
+            .get_hex_mut(&chat_hex)
             .unwrap()
             .welcomer_account_id_hex = welcomer;
     };

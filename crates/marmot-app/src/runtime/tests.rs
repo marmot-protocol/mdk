@@ -234,7 +234,7 @@ mod live_notifications {
         let (_root, app, account, group) = fixture();
         let barrier = app.account_home().create_account("barrier").unwrap();
         let mut barrier_state = app.load_state("barrier").unwrap();
-        barrier_state.groups = app.groups("alice").unwrap();
+        barrier_state.groups = app.groups("alice").unwrap().into();
         app.save_state(&barrier_state).unwrap();
         let group_hex = hex::encode(group.as_slice());
         let runtime = app.runtime();
@@ -476,7 +476,7 @@ mod live_notifications {
         let (_root, app, account, group) = fixture();
         let barrier = app.account_home().create_account("barrier").unwrap();
         let mut state = app.load_state("barrier").unwrap();
-        state.groups = app.groups("alice").unwrap();
+        state.groups = app.groups("alice").unwrap().into();
         app.save_state(&state).unwrap();
         let runtime = app.runtime();
         let mut subscription = runtime.subscribe_notifications().unwrap();
@@ -515,7 +515,7 @@ mod live_notifications {
         let (_root, app, account, group) = fixture();
         let barrier = app.account_home().create_account("barrier").unwrap();
         let mut state = app.load_state("barrier").unwrap();
-        state.groups = app.groups("alice").unwrap();
+        state.groups = app.groups("alice").unwrap().into();
         app.save_state(&state).unwrap();
         let runtime = app.runtime();
         let mut subscription = runtime.subscribe_notifications().unwrap();
@@ -6887,5 +6887,69 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
         !app.account_storages.lock().unwrap().contains_key("alice"),
         "abandoned reconnect open must not repopulate evicted account storage cache"
     );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Subscription opens must participate in the account-open teardown fence so
+/// an account marked tearing down is rejected without repopulating evicted
+/// `account_storages` (mdk#3805).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app =
+        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    app.drop_account_caches("alice");
+    assert!(!app.account_storages.lock().unwrap().contains_key("alice"));
+
+    runtime
+        .accounts
+        .set_account_tearing_down(&alice.account_id_hex, true);
+
+    let msg_err = match runtime
+        .subscribe_messages("alice", AppMessageQuery::default())
+        .await
+    {
+        Ok(_) => panic!("subscribe_messages must refuse an account tearing down"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            msg_err,
+            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+        ),
+        "expected UnknownAccount from subscribe_messages, got {msg_err:?}"
+    );
+    assert!(
+        !app.account_storages.lock().unwrap().contains_key("alice"),
+        "rejected subscribe_messages must not repopulate account_storages"
+    );
+
+    let timeline_err = match runtime
+        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+        .await
+    {
+        Ok(_) => panic!("subscribe_timeline_messages must refuse an account tearing down"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            timeline_err,
+            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+        ),
+        "expected UnknownAccount from subscribe_timeline_messages, got {timeline_err:?}"
+    );
+    assert!(
+        !app.account_storages.lock().unwrap().contains_key("alice"),
+        "rejected subscribe_timeline_messages must not repopulate account_storages"
+    );
+
+    runtime
+        .accounts
+        .set_account_tearing_down(&alice.account_id_hex, false);
     runtime.shutdown_and_close().await.unwrap();
 }

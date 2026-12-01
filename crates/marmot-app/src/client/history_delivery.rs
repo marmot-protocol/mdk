@@ -787,12 +787,7 @@ impl AppClient {
             let ParkedBundle::Blossom { servers, .. } = &parked.bundle else {
                 continue;
             };
-            if !self
-                .state
-                .groups
-                .iter()
-                .any(|group| group.group_id_hex == parked.group_id_hex)
-            {
+            if self.state.groups.get_hex(&parked.group_id_hex).is_none() {
                 continue;
             }
             let servers = servers.clone();
@@ -1022,12 +1017,7 @@ impl AppClient {
             return Ok(());
         };
         for group_id_hex in storage.parked_history_delivery_chats()? {
-            if !self
-                .state
-                .groups
-                .iter()
-                .any(|group| group.group_id_hex == group_id_hex)
-            {
+            if self.state.groups.get_hex(&group_id_hex).is_none() {
                 continue;
             }
             for parked in storage.parked_history_deliveries(&group_id_hex)? {

@@ -238,14 +238,14 @@ async fn pinned_media_client_ignores_configured_proxy() {
     );
     let proxy_url = spawn_http_response(http_ok_response(b"proxy-used"));
     let client = build_pinned_media_http_client_with_proxy_for_test(
-        Some(("profile-image.test".into(), vec![origin_addr])),
+        Some(("localhost".into(), vec![origin_addr])),
         &proxy_url,
     )
     .expect("build pinned client with a configured proxy");
 
     let response = client
         .get(format!(
-            "http://profile-image.test:{}/avatar.png",
+            "http://localhost:{}/avatar.png",
             origin_addr.port()
         ))
         .send()
