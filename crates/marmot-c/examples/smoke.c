@@ -300,6 +300,7 @@ int main(int argc, char **argv) {
     MarmotAppPerformanceSnapshot *performance = NULL;
     st = marmot_app_performance_snapshot(client, &performance);
     check(st == MARMOT_STATUS_OK && performance != NULL, "runtime performance snapshot");
+#ifdef MARMOT_SMOKE_APP_PERFORMANCE_TELEMETRY
     bool found_timing = false;
     if (performance != NULL) {
         for (uintptr_t i = 0; i < sizeof(host_stages) / sizeof(host_stages[0]); i++) {
@@ -324,6 +325,17 @@ int main(int argc, char **argv) {
         }
     }
     check(found_timing, "runtime timing array, outcome and histogram cross C ABI");
+#else
+    if (performance != NULL) {
+        check(performance->runtime_operations == NULL && performance->runtime_operations_len == 0,
+            "no runtime timings without telemetry");
+        const MarmotAppPerformanceOperationSnapshot *start = &performance->app_start;
+        check(start->attempts == 0 && start->successes == 0 && start->failures == 0 &&
+            start->duration_ms.buckets == NULL && start->duration_ms.buckets_len == 0 &&
+            start->duration_ms.overflow_count == 0 &&
+            start->duration_ms.sum_ms == 0, "empty app startup samples without telemetry");
+    }
+#endif
     marmot_app_performance_snapshot_free(performance);
 
     bool stopping = true;

@@ -1,7 +1,7 @@
 ---
 title: "Telemetry, Logging, and Tracing Inventory"
 created: 2026-06-10
-updated: 2026-11-16
+updated: 2026-11-30
 tags: [marmot, architecture, telemetry, logging, tracing, privacy]
 status: current
 ---
@@ -21,8 +21,8 @@ runtime. It complements the policy docs:
 | --- | --- | --- | --- |
 | Structured tracing/logging | Code uses `tracing` macros with explicit `target` and `method` fields. The app/CLI does not install a global tracing subscriber in the current source, so host apps or tests decide whether these events are collected. | No, unless a host installs and exports a subscriber. | [`overview/observability.md`](./overview/observability.md), [`tracing_audit.rs`](../../crates/cgka-conformance-simulator/tests/tracing_audit.rs) |
 | Device-local relay telemetry | Always collected by the shared Nostr relay plane while it runs: lifecycle counters, delivery-spread histograms, sync timing, and redacted relay health. | No. Exposed locally via `MarmotApp::relay_telemetry`, runtime `relay_plane().relay_telemetry()`, and `wn relay-stats`. | [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs), [`telemetry.rs`](../../crates/transport-nostr-adapter/src/telemetry.rs) |
-| Device-local app performance telemetry | Always available inside `RuntimeSharedServices` while the runtime exists: aggregate duration histograms plus attempts/success/failure counters for startup, directory subscription sync, local account open, transport activation, subscription registration, sync/catch-up, host splash/foreground readiness, one-sided outbound message send, group invite/admin/read/accept operations, and media upload/download. Process-wide SQLCipher interrupted-migration probe run/skip counters (mdk#1439) are merged into the snapshot from `sqlcipher.rs`. Exposed locally via `MarmotAppRuntime::app_performance_snapshot()` and the MarmotKit `appPerformanceSnapshot()` binding. | No by itself. Local getters return the aggregate snapshot to the host process only. Included in the OTLP export batch only after the same opt-in export gate passes. | [`app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`runtime.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
-| Opt-in telemetry export | Implemented and off by default. Requires opt-in settings to be persisted, plus runtime endpoint, bearer token, and resource metadata. OTLP wire encoding and HTTP push are behind the `otlp-export` feature. Exports relay metrics and app-performance metrics in one batch. | Yes, only after the export gate passes. Relay metrics may carry only `relay`; account sync/catch-up failure counters carry only the closed `failure_stage` and `error_class` attributes. Other app-performance metrics are unlabeled population metrics. | [`relay_telemetry_export.rs`](../../crates/marmot-observability/src/relay_telemetry_export.rs), [`export_config.rs`](../../crates/marmot-observability/src/export_config.rs) |
+| Device-local app performance telemetry | The default-off `app-performance-telemetry` feature enables aggregate app and host counters, duration histograms, and runtime timings, including maintenance spans. Without it, the snapshot API returns zero counters, empty histograms, and no runtime series. | No by itself. The opt-in OTLP batch includes app metrics only in builds that enable app performance telemetry. | [`app_telemetry.rs`](../../crates/marmot-observability/src/app_telemetry.rs), [`runtime.rs`](../../crates/marmot-app/src/runtime/mod.rs) |
+| Opt-in telemetry export | Requires `otlp-export`, persisted opt-in settings, a runtime endpoint, a bearer token, and resource metadata. Exports relay metrics, plus app metrics when `app-performance-telemetry` is enabled. | Yes, only after the export gate passes. Relay metrics may carry only `relay`; account sync/catch-up failure counters carry only the closed `failure_stage` and `error_class` attributes. Other app-performance metrics are unlabeled population metrics. | [`relay_telemetry_export.rs`](../../crates/marmot-observability/src/relay_telemetry_export.rs), [`export_config.rs`](../../crates/marmot-observability/src/export_config.rs) |
 | Agent connector reconciliation telemetry | Always collected while `wn-agent` runs: process-local cumulative counters for the shared inbound catch-up driver and the invite-policy worker (passes, outcomes, accounts/candidate rows considered), plus one privacy-safe `tracing` event per scheduled pass carrying a `source` label, duration, result, and aggregate counts (mdk#1380). | No. Counters are process-local; tracing events follow the no-ids/no-urls/no-content rules. | [`reconcile_telemetry.rs`](../../crates/agent-connector/src/reconcile_telemetry.rs), [`event_projection.rs`](../../crates/agent-connector/src/event_projection.rs), [`invite_policy.rs`](../../crates/agent-connector/src/invite_policy.rs) |
 | Engine convergence/outbound telemetry | Implemented inside `cgka-engine` as aggregate post-settle reorg, convergence-pass, foreground deferred-peel, outbound-phase, and queued-intent counters/histograms. Exposed locally by `Engine::engine_metrics()`. The full `EngineMetricsSnapshot` is device-local only. The relay-plane/export structs accept only an optional `EngineReorgMetrics` projection, and the periodic runtime exporter passes `None`. | No via the runtime exporter today. | [`engine_metrics.rs`](../../crates/cgka-engine/src/engine_metrics.rs), [`transport-nostr/src/lib.rs`](../../crates/transport-nostr/src/lib.rs) |
 | Product analytics | Stock Aptabase via the opt-in usage and diagnostics collector; approved finite observations and memory-only queues. No crash SDK is added. | Yes, with the product export feature, configuration, and combined consent. | [Usage and diagnostics](usage-diagnostics.md) |
@@ -213,11 +213,19 @@ member, relay, fingerprint, branch, or payload identifiers and never feed conver
 
 ### App performance telemetry
 
-`AppPerformanceTelemetry` lives in `RuntimeSharedServices` and exposes an `AppPerformanceSnapshot`. Hosts read the
-snapshot in-process through `MarmotAppRuntime::app_performance_snapshot()`; the MarmotKit
-`appPerformanceSnapshot()` binding carries the same aggregate fields across UniFFI for debug surfaces and support
-dumps. Neither path adds collection — both return the counters and histograms the runtime already keeps. Each
-operation has the same shape:
+Build with `--features app-performance-telemetry` to collect app performance metrics and timings. The feature is
+available on `marmot-app`, `marmot-uniffi`, `marmot-c`, `wn-cli`, and `agent-connector`. For the Apple, Android, and C
+binding build scripts, set `APP_PERFORMANCE_TELEMETRY=1`. Neither `otlp-export` nor `product-analytics-export` enables
+app performance telemetry, and local app performance collection does not require either exporter.
+
+Normal workspace builds leave app performance telemetry off unless a selected package enables it. Cargo can unify
+features across packages built together. Tests that assert on collected samples and the app-stack campaign enable it
+explicitly.
+
+Hosts read the aggregate snapshot through `MarmotAppRuntime::app_performance_snapshot()`, the MarmotKit
+`appPerformanceSnapshot()` binding, or `marmot_app_performance_snapshot` in C. The Rust and binding APIs keep the same
+shape with or without the feature. Without it, host performance recording adds no samples. With it, the snapshot
+includes the SQLCipher interrupted-migration probe counts from `sqlcipher.rs`. Each operation has the same shape:
 
 | Field | Meaning | Sensitivity |
 | --- | --- | --- |
@@ -468,16 +476,16 @@ Runtime behavior:
 
 - `MarmotAppRuntime::start()` reads persisted settings, combines them with runtime config and service endpoints, then
   configures the exporter after directory sync and account reconciliation.
-- The runtime exporter snapshots `AppPerformanceTelemetry` on every push and appends those population-level points to
-  the relay batch. Engine reorg metrics are still passed as `None` by the periodic loop.
+- When `app-performance-telemetry` is enabled, the runtime exporter snapshots `AppPerformanceTelemetry` on every push
+  and appends those app metrics to the relay batch. The periodic loop passes `None` for engine reorg metrics.
 - Changing settings while the runtime is running restarts the exporter with the new config.
 - Changing runtime config while the runtime is running restarts the exporter with the current persisted settings.
 - Runtime shutdown aborts the exporter task.
 
 ## What leaves the device in opt-in telemetry export
 
-The export batch is `RelayTelemetryExportBatch`, a flat list of `ExportMetricPoint`s. Despite the historical type name,
-the batch now carries both relay metrics and app-performance metrics. Each point has:
+`RelayTelemetryExportBatch` is a flat list of `ExportMetricPoint`s. A build with only `otlp-export` sends relay metrics
+without any app performance series. Each point has:
 
 | Field | Meaning |
 | --- | --- |
@@ -805,11 +813,12 @@ Focused checks for this surface:
 ```sh
 cargo test -p transport-nostr-adapter
 cargo test -p marmot-app
-cargo test -p marmot-app --features otlp-export
+cargo test -p marmot-observability --features otlp-export --lib
+cargo test -p marmot-app --features otlp-export,app-performance-telemetry --test relay_telemetry_otlp
 just tracing-audit    # the tracing audit, built without the simulator crate
 ```
 
-The repo-level `just check` and `just test` recipes include the `otlp-export` feature set through the shared
+The repo-level `just check` and `just test` recipes include both exporters and app performance telemetry through the
 `diagnostics-features` variable.
 
 
@@ -817,5 +826,5 @@ The repo-level `just check` and `just test` recipes include the `otlp-export` fe
 
 The [runtime latency measurements](runtime-latency-telemetry.md) define conversation-open,
 first-authority, send, worker, storage and host-render boundaries, cancellation accounting,
-fixed operation names and native integration requirements. These aggregates share the existing
-opt-in OTLP exporter and are also available from the app performance snapshot.
+fixed operation names and native integration requirements. With `app-performance-telemetry`, hosts can read these
+aggregates from the app performance snapshot, and the opt-in OTLP exporter can send them.

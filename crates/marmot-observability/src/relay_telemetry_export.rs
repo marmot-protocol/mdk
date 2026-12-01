@@ -30,9 +30,9 @@
 
 use transport_nostr_adapter::{DurationHistogramSnapshot, RelayIndex, RelayLabelResolution};
 
-use crate::app_telemetry::{
-    AppPerformanceOperationSnapshot, AppPerformanceSnapshot, SyncFailureClassification,
-};
+#[cfg(feature = "app-performance-telemetry")]
+use crate::app_telemetry::AppPerformanceOperationSnapshot;
+use crate::app_telemetry::{AppPerformanceSnapshot, SyncFailureClassification};
 use crate::export_config::RelayTelemetryExportConfig;
 use transport_nostr::{EngineReorgMetrics, MarmotRelayPlane, RelayTelemetryRollup};
 
@@ -1080,21 +1080,27 @@ pub fn build_export_batch(
 
 /// Map relay and app-performance rollups into one privacy-safe export batch.
 ///
-/// App-performance points are population-level only: no relay label and no
-/// account, group, message, URL, or payload-derived label.
+/// App-performance points require `app-performance-telemetry` and carry no
+/// relay label or account, group, message, URL, or payload-derived label.
 pub fn build_export_batch_with_app_performance(
     rollup: &RelayTelemetryRollup,
     resolution: &RelayLabelResolution,
     app_performance: Option<&AppPerformanceSnapshot>,
 ) -> RelayTelemetryExportBatch {
-    let mut batch = build_export_batch(rollup, resolution);
+    let batch = build_export_batch(rollup, resolution);
+    #[cfg(not(feature = "app-performance-telemetry"))]
+    let _ = app_performance;
+    #[cfg(feature = "app-performance-telemetry")]
     if let Some(app_performance) = app_performance {
+        let mut batch = batch;
         append_app_performance_points(&mut batch.points, app_performance);
+        return batch;
     }
     batch
 }
 
 /// Append the fixed app-performance schema as unlabeled aggregate points.
+#[cfg(feature = "app-performance-telemetry")]
 fn append_app_performance_points(
     points: &mut Vec<ExportMetricPoint>,
     app_performance: &AppPerformanceSnapshot,
@@ -1785,6 +1791,7 @@ fn append_app_performance_points(
 
 /// Encode one aggregate operation without allowing the caller to supply any
 /// label name or value.
+#[cfg(feature = "app-performance-telemetry")]
 fn append_app_operation_points(
     points: &mut Vec<ExportMetricPoint>,
     operation: &AppPerformanceOperationSnapshot,
@@ -2434,6 +2441,7 @@ mod otlp {
             }
         }
 
+        #[cfg(feature = "app-performance-telemetry")]
         fn app_start_attempts(request: &ExportMetricsServiceRequest) -> i64 {
             let point = request.resource_metrics[0].scope_metrics[0]
                 .metrics
@@ -2534,8 +2542,15 @@ mod otlp {
                         .unwrap(),
                     &string_key_value("service.instance.id", &diagnostic_id)
                 );
-                assert_eq!(app_start_attempts(&request), expected as i64);
                 let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+                #[cfg(feature = "app-performance-telemetry")]
+                assert_eq!(app_start_attempts(&request), expected as i64);
+                #[cfg(not(feature = "app-performance-telemetry"))]
+                assert!(
+                    metrics
+                        .iter()
+                        .all(|metric| !metric.name.starts_with("app_"))
+                );
                 let relay_names = [
                     metric_names::FIRST_EVENT_LATENCY,
                     metric_names::EOSE_LATENCY,
@@ -2769,25 +2784,29 @@ mod otlp {
                     tx.send(false).unwrap();
                 }
                 let performance = crate::AppPerformanceTelemetry::default();
-                let mut worker = if stop == "plain" {
+                let worker = if stop == "plain" {
                     tokio::spawn(exporter.run(rx))
                 } else {
                     tokio::spawn(exporter.run_with_app_performance(rx, performance.clone()))
                 };
+                #[cfg(feature = "app-performance-telemetry")]
+                let mut worker = worker;
                 let first =
                     tokio::time::timeout(std::time::Duration::from_secs(10), requests.recv())
                         .await
                         .unwrap()
                         .unwrap();
-                if stop == "plain" {
+                if stop == "plain" || !cfg!(feature = "app-performance-telemetry") {
                     assert!(
                         first.resource_metrics[0].scope_metrics[0]
                             .metrics
                             .iter()
                             .all(|metric| !metric.name.starts_with("app_")),
-                        "the public plain worker adds no app-performance source"
+                        "relay-only export adds no app-performance source"
                     );
-                } else {
+                }
+                #[cfg(feature = "app-performance-telemetry")]
+                if stop != "plain" {
                     assert_eq!(app_start_attempts(&first), 0);
                     performance.record(
                         crate::AppPerformanceOperation::AppStart,
@@ -3253,14 +3272,21 @@ impl RelayTelemetryExporter {
         self.run_loop(&mut shutdown, None).await;
     }
 
-    /// Poll-and-push relay and app-performance telemetry on the configured
-    /// interval until `shutdown` flips to `true`.
+    /// Poll-and-push until `shutdown` flips to `true`. App performance joins
+    /// the relay series only with `app-performance-telemetry`.
     pub async fn run_with_app_performance(
         self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
         app_performance: AppPerformanceTelemetry,
     ) {
-        self.run_loop(&mut shutdown, Some(app_performance)).await;
+        #[cfg(feature = "app-performance-telemetry")]
+        let source = Some(app_performance);
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let source = {
+            let _ = app_performance;
+            None
+        };
+        self.run_loop(&mut shutdown, source).await;
     }
 
     async fn run_loop(

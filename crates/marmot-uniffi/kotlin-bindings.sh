@@ -60,6 +60,10 @@ if [[ "${PRODUCT_ANALYTICS_EXPORT:-0}" == "1" || "${PRODUCT_ANALYTICS_EXPORT:-}"
   FEATURE_ARGS+=(--features product-analytics-export)
   BINDGEN_FEATURES="${BINDGEN_FEATURES},product-analytics-export"
 fi
+if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
+  FEATURE_ARGS+=(--features app-performance-telemetry)
+  BINDGEN_FEATURES="${BINDGEN_FEATURES},app-performance-telemetry"
+fi
 
 ANDROID_API="${ANDROID_API:-26}"
 ANDROID_ABIS="${ANDROID_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"

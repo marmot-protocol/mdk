@@ -520,10 +520,12 @@ impl From<HostPerformanceOutcomeFfi> for marmot_app::HostPerformanceOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "app-performance-telemetry")]
     use std::time::Duration;
 
     use super::*;
 
+    #[cfg(feature = "app-performance-telemetry")]
     #[test]
     fn conversation_host_outcomes_and_runtime_snapshots_cross_bindings() {
         let telemetry = marmot_app::AppPerformanceTelemetry::default();
@@ -626,33 +628,37 @@ mod tests {
         ] {
             assert_eq!(Native::from(host), expected);
         }
-        let telemetry = marmot_app::AppPerformanceTelemetry::default();
-        let stages = [
-            (HostPerformanceOperationFfi::MediaApply, "host_media_apply"),
-            (
-                HostPerformanceOperationFfi::LinuxVaultOpen,
-                "host_linux_vault_open",
-            ),
-        ];
-        for (index, (operation, _)) in stages.into_iter().enumerate() {
-            telemetry.record_host_performance(
-                operation.into(),
-                Duration::from_millis(index as u64 + 1),
-                marmot_app::HostPerformanceOutcome::Failure,
-            );
-        }
-        let snapshot: AppPerformanceSnapshotFfi = telemetry.snapshot().into();
-        for (index, (_, name)) in stages.into_iter().enumerate() {
-            let stage = snapshot
-                .runtime_operations
-                .iter()
-                .find(|s| s.operation == name)
-                .unwrap();
-            assert_eq!((stage.started, stage.completed, stage.failures), (1, 1, 1));
-            assert_eq!(stage.duration_ms.sum_ms, index as u64 + 1);
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let telemetry = marmot_app::AppPerformanceTelemetry::default();
+            let stages = [
+                (HostPerformanceOperationFfi::MediaApply, "host_media_apply"),
+                (
+                    HostPerformanceOperationFfi::LinuxVaultOpen,
+                    "host_linux_vault_open",
+                ),
+            ];
+            for (index, (operation, _)) in stages.into_iter().enumerate() {
+                telemetry.record_host_performance(
+                    operation.into(),
+                    Duration::from_millis(index as u64 + 1),
+                    marmot_app::HostPerformanceOutcome::Failure,
+                );
+            }
+            let snapshot: AppPerformanceSnapshotFfi = telemetry.snapshot().into();
+            for (index, (_, name)) in stages.into_iter().enumerate() {
+                let stage = snapshot
+                    .runtime_operations
+                    .iter()
+                    .find(|s| s.operation == name)
+                    .unwrap();
+                assert_eq!((stage.started, stage.completed, stage.failures), (1, 1, 1));
+                assert_eq!(stage.duration_ms.sum_ms, index as u64 + 1);
+            }
         }
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     #[test]
     fn message_journey_host_metrics() {
         let telemetry = marmot_app::AppPerformanceTelemetry::default();
@@ -688,6 +694,7 @@ mod tests {
         assert_eq!(snapshot.host_outbound_message_visible.failures, 0);
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     #[test]
     fn app_performance_snapshot_ffi_mirrors_counts_and_histogram_buckets() {
         let telemetry = marmot_app::AppPerformanceTelemetry::default();

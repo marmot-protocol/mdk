@@ -16,6 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "app-performance-telemetry")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -52,7 +53,9 @@ const SQLCIPHER_V2_VERDICT_CACHE_CAPACITY: usize = 256;
 /// Aggregate, privacy-safe counters for the opt-in app-performance export:
 /// every run is a raw-key recovery probe and every skip uses a cached verdict.
 /// Passphrase KDFs run only while upgrading old databases. Counts only, no keys.
+#[cfg(feature = "app-performance-telemetry")]
 static SQLCIPHER_MIGRATION_PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "app-performance-telemetry")]
 static SQLCIPHER_MIGRATION_PROBE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Process-local cache of probe verdicts: database file -> salt whose derived
@@ -74,6 +77,7 @@ static SQLCIPHER_V2_VERDICTS: LazyLock<Mutex<SqlcipherV2VerdictCache>> =
 
 /// Aggregate probe run/skip counts since process start
 /// `(runs, skips)`, exported via the app-performance telemetry snapshot.
+#[cfg(feature = "app-performance-telemetry")]
 pub(crate) fn sqlcipher_migration_probe_counters() -> (u64, u64) {
     (
         SQLCIPHER_MIGRATION_PROBE_RUNS.load(Ordering::Relaxed),
@@ -83,6 +87,7 @@ pub(crate) fn sqlcipher_migration_probe_counters() -> (u64, u64) {
 
 /// Counts one probe run or skip. The app-performance recorder gets the reader first, so no
 /// snapshot misses a count.
+#[cfg(feature = "app-performance-telemetry")]
 fn count_sqlcipher_migration_probe(counter: &AtomicU64) {
     marmot_observability::hand_in_sqlcipher_probe_counters(sqlcipher_migration_probe_counters);
     counter.fetch_add(1, Ordering::Relaxed);
@@ -247,6 +252,7 @@ impl MarmotApp {
             if !sqlcipher_raw_marker_path(db_path).exists()
                 && sqlcipher_v2_verdict_cached(db_path, &salt)
             {
+                #[cfg(feature = "app-performance-telemetry")]
                 count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
             } else {
                 if !probe_raw_sqlcipher(db_path, &raw_key)? {
@@ -338,6 +344,7 @@ impl MarmotApp {
                     && !sqlcipher_raw_marker_path(db_path).exists()
                     && sqlcipher_v2_verdict_cached(db_path, &salt)
                 {
+                    #[cfg(feature = "app-performance-telemetry")]
                     count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
                 } else {
                     let observation = self.product_analytics.begin(
@@ -616,6 +623,7 @@ fn probe_raw_sqlcipher(db_path: &Path, key: &SqlCipherKey) -> Result<bool, AppEr
     check_raw_sqlcipher_marker(db_path)?;
     fs_private::ensure_private_db_files(db_path)?;
     let conn = Connection::open(db_path)?;
+    #[cfg(feature = "app-performance-telemetry")]
     count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_RUNS);
     #[cfg(test)]
     record_probe_attempt_for_test(db_path);

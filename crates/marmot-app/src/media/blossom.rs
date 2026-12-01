@@ -19,6 +19,7 @@ use super::host_safety::{
     is_loopback_host, parse_profile_image_fetch_url, parse_profile_image_redirect_url,
     reject_non_public_ip, validate_blossom_fetch_url,
 };
+use crate::performance_timer::PerformanceTimer;
 use crate::{AppError, unix_now_seconds};
 use marmot_observability::AppPerformanceOperation;
 use marmot_observability::PerformanceRecorder;
@@ -1509,7 +1510,7 @@ where
         if let Some(resume) = resume {
             resume.before_network().await?;
         }
-        let host_setup_started = Instant::now();
+        let host_setup_started = PerformanceTimer::start();
         let setup = async {
             match resume {
                 Some(resume) => {
@@ -1579,7 +1580,7 @@ where
                 .header(reqwest::header::RANGE, format!("bytes={}-", part.received))
                 .header(reqwest::header::IF_RANGE, &part.identity.etag);
         }
-        let response_headers_started = Instant::now();
+        let response_headers_started = PerformanceTimer::start();
         let send = async {
             match resume {
                 Some(resume) => resume.with_permission(request.send()).await,
@@ -2035,7 +2036,7 @@ async fn read_limited_blossom_body_until(
     }
     let mut body = Vec::new();
     let mut response = response;
-    let first_byte_started = Instant::now();
+    let first_byte_started = PerformanceTimer::start();
     let mut body_started = None;
     loop {
         let next_result = if body.is_empty()
@@ -2099,7 +2100,7 @@ async fn read_limited_blossom_body_until(
                 first_byte_started,
                 true,
             );
-            body_started = Some(Instant::now());
+            body_started = Some(PerformanceTimer::start());
         }
         let next_len = body
             .len()
@@ -2111,7 +2112,7 @@ async fn read_limited_blossom_body_until(
                 record_download_phase(
                     telemetry,
                     AppPerformanceOperation::MediaDownloadBodyTransfer,
-                    body_started.unwrap_or_else(Instant::now),
+                    body_started.unwrap_or_else(PerformanceTimer::start),
                     false,
                 );
                 return Err(error.into());
@@ -2121,7 +2122,7 @@ async fn read_limited_blossom_body_until(
             record_download_phase(
                 telemetry,
                 AppPerformanceOperation::MediaDownloadBodyTransfer,
-                body_started.unwrap_or_else(Instant::now),
+                body_started.unwrap_or_else(PerformanceTimer::start),
                 false,
             );
             return Err(AttachmentDownloadFailure::Stop(AppError::BlobStore(
@@ -2137,7 +2138,7 @@ async fn read_limited_blossom_body_until(
 fn record_download_phase(
     telemetry: Option<&PerformanceRecorder>,
     operation: AppPerformanceOperation,
-    started_at: Instant,
+    started_at: PerformanceTimer,
     success: bool,
 ) {
     if let Some(telemetry) = telemetry {

@@ -17,8 +17,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(feature = "app-performance-telemetry")]
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(feature = "app-performance-telemetry")]
+use std::time::Duration;
 
 use marmot_observability::{Observation, Outcome as TelemetryOutcome, PerformanceRecorder};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
@@ -28,6 +30,8 @@ use crate::RuntimePerformanceOperation as RuntimeOp;
 use crate::client::read_state::ReadStateReader;
 #[cfg(test)]
 use crate::client::read_state::read_state_channel;
+#[cfg(feature = "app-performance-telemetry")]
+use crate::performance_timer::PerformanceTimer;
 
 /// The read classes of the read-path plan (mdk#3273, "Which reads, and what
 /// they need"), sorted by what a read needs from the writer.
@@ -53,6 +57,7 @@ pub(crate) enum ReadClass {
     R9,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl ReadClass {
     const fn operation(self) -> RuntimeOp {
         match self {
@@ -86,6 +91,7 @@ pub(crate) enum WorkerUnit {
     Maintenance,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl WorkerUnit {
     /// In discriminant order, so `ALL[n - 1]` is the unit stored as `n`.
     const ALL: [Self; 8] = [
@@ -139,6 +145,7 @@ impl WorkerUnit {
     }
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 tokio::task_local! {
     /// The recorder of the account worker whose task this is.
     static ACCOUNT_WORKER: PerformanceRecorder;
@@ -146,7 +153,8 @@ tokio::task_local! {
 
 /// Run `worker` as an account worker's task, whose waits
 /// [`observe_on_account_worker`] observes.
-pub(crate) async fn run_as_account_worker<F: std::future::Future>(
+#[cfg(feature = "app-performance-telemetry")]
+pub(super) async fn run_as_account_worker<F: Future>(
     telemetry: PerformanceRecorder,
     worker: F,
 ) -> F::Output {
@@ -158,9 +166,17 @@ pub(crate) async fn run_as_account_worker<F: std::future::Future>(
 /// starts, a lane's or a host call's. Tokio does not carry the scope into
 /// spawned tasks.
 pub(crate) fn observe_on_account_worker(operation: RuntimeOp) -> Option<Observation> {
-    ACCOUNT_WORKER
-        .try_with(|telemetry| telemetry.observe(operation))
-        .ok()
+    #[cfg(feature = "app-performance-telemetry")]
+    {
+        ACCOUNT_WORKER
+            .try_with(|telemetry| telemetry.observe(operation))
+            .ok()
+    }
+    #[cfg(not(feature = "app-performance-telemetry"))]
+    {
+        let _ = operation;
+        None
+    }
 }
 
 /// The engine's cooperative budgets for one unit of work
@@ -168,12 +184,15 @@ pub(crate) fn observe_on_account_worker(operation: RuntimeOp) -> Option<Observat
 /// `BACKGROUND_CONVERGENCE_BUDGET_MS`), which the over-budget counts judge
 /// against. marmot-app reaches the engine only through the session, so the
 /// values are restated here and a test keeps them equal.
+#[cfg(feature = "app-performance-telemetry")]
 const FOREGROUND_UNIT_BUDGET: Duration = Duration::from_millis(250);
+#[cfg(feature = "app-performance-telemetry")]
 const BACKGROUND_UNIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// Every kind of worker unit with a duration series: the gauge's long units,
 /// and the short ones it does not show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "app-performance-telemetry")]
 pub(crate) enum UnitKind {
     StartupSync,
     CatchUp,
@@ -190,6 +209,7 @@ pub(crate) enum UnitKind {
     RunnerTurn,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 impl UnitKind {
     /// The kind's duration series and its over-budget count.
     const fn operations(self) -> (RuntimeOp, RuntimeOp) {
@@ -249,25 +269,25 @@ impl UnitKind {
 
 /// One unit's span: how long the worker stays in it. It ends when dropped,
 /// and a unit that outlasted its kind's budget is counted over budget too.
-pub(crate) struct UnitTiming {
-    telemetry: PerformanceRecorder,
+#[cfg(feature = "app-performance-telemetry")]
+pub(crate) struct UnitTiming<'a> {
+    telemetry: &'a PerformanceRecorder,
     kind: UnitKind,
     observation: Option<Observation>,
-    started: Instant,
+    started: PerformanceTimer,
 }
 
-impl UnitTiming {
-    fn start(telemetry: &PerformanceRecorder, kind: UnitKind) -> Self {
+#[cfg(feature = "app-performance-telemetry")]
+impl<'a> UnitTiming<'a> {
+    fn start(telemetry: &'a PerformanceRecorder, kind: UnitKind) -> Self {
         Self {
-            telemetry: telemetry.clone(),
+            telemetry,
             kind,
             observation: Some(telemetry.observe(kind.operations().0)),
-            started: Instant::now(),
+            started: PerformanceTimer::start(),
         }
     }
-}
 
-impl UnitTiming {
     /// End the unit's span after `elapsed` in it. A span ends once.
     fn end(&mut self, elapsed: Duration) {
         let Some(observation) = self.observation.take() else {
@@ -284,7 +304,8 @@ impl UnitTiming {
     }
 }
 
-impl Drop for UnitTiming {
+#[cfg(feature = "app-performance-telemetry")]
+impl Drop for UnitTiming<'_> {
     fn drop(&mut self) {
         self.end(self.started.elapsed());
     }
@@ -294,53 +315,73 @@ impl Drop for UnitTiming {
 /// a host read or mutation samples it once, when it is enqueued. One relaxed
 /// atomic per unit and per command, so the worker's hot paths pay nothing per
 /// delivery. A gauge built with a recorder also times each unit.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct WorkerUnitGauge {
+    #[cfg(feature = "app-performance-telemetry")]
+    state: Arc<WorkerUnitGaugeState>,
+}
+
+#[cfg(feature = "app-performance-telemetry")]
+#[derive(Debug, Default)]
+struct WorkerUnitGaugeState {
     unit: AtomicU8,
     telemetry: Option<PerformanceRecorder>,
 }
 
 impl WorkerUnitGauge {
     /// A gauge that times the units its worker enters into `telemetry`.
+    #[cfg(feature = "app-performance-telemetry")]
     pub(crate) fn recording(telemetry: PerformanceRecorder) -> Self {
         Self {
-            unit: AtomicU8::default(),
-            telemetry: Some(telemetry),
+            state: Arc::new(WorkerUnitGaugeState {
+                unit: AtomicU8::default(),
+                telemetry: Some(telemetry),
+            }),
         }
     }
 
     /// Be inside `unit` until the guard drops, which restores the unit it
     /// interrupted and ends the unit's span.
     pub(crate) fn enter(&self, unit: WorkerUnit) -> WorkerUnitGuard<'_> {
-        let previous = self.unit.swap(unit as u8, Ordering::Relaxed);
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = unit;
         WorkerUnitGuard {
+            #[cfg(feature = "app-performance-telemetry")]
             gauge: self,
-            previous,
+            #[cfg(feature = "app-performance-telemetry")]
+            previous: self.state.unit.swap(unit as u8, Ordering::Relaxed),
+            #[cfg(feature = "app-performance-telemetry")]
             _timing: self.time(unit.kind()),
+            #[cfg(not(feature = "app-performance-telemetry"))]
+            _gauge: std::marker::PhantomData,
         }
     }
 
     /// Time one short unit the gauge does not show, until the timing drops.
-    pub(crate) fn time(&self, kind: UnitKind) -> Option<UnitTiming> {
-        self.telemetry
+    #[cfg(feature = "app-performance-telemetry")]
+    pub(crate) fn time(&self, kind: UnitKind) -> Option<UnitTiming<'_>> {
+        self.state
+            .telemetry
             .as_ref()
             .map(|telemetry| UnitTiming::start(telemetry, kind))
     }
 
+    #[cfg(feature = "app-performance-telemetry")]
     fn current(&self) -> Option<WorkerUnit> {
-        let unit = usize::from(self.unit.load(Ordering::Relaxed));
+        let unit = usize::from(self.state.unit.load(Ordering::Relaxed));
         WorkerUnit::ALL.get(unit.checked_sub(1)?).copied()
     }
 
     /// The wait of a host mutation enqueued now: none for a read, which
     /// carries its own, or for a catch-up, which `catch_up_requested` and
     /// `catch_up_coalesced` already time, or while no long unit runs.
+    #[cfg(feature = "app-performance-telemetry")]
     fn mutation_wait(&self, command: &AccountWorkerCommand) -> QueueWait {
-        let Some(telemetry) = &self.telemetry else {
-            return QueueWait(None);
+        let Some(telemetry) = &self.state.telemetry else {
+            return QueueWait::default();
         };
         if command.is_host_read() || matches!(command, AccountWorkerCommand::CatchUp { .. }) {
-            return QueueWait(None);
+            return QueueWait::default();
         }
         QueueWait(
             self.current()
@@ -350,14 +391,23 @@ impl WorkerUnitGauge {
 }
 
 pub(crate) struct WorkerUnitGuard<'a> {
+    #[cfg(feature = "app-performance-telemetry")]
     gauge: &'a WorkerUnitGauge,
+    #[cfg(feature = "app-performance-telemetry")]
     previous: u8,
-    _timing: Option<UnitTiming>,
+    #[cfg(feature = "app-performance-telemetry")]
+    _timing: Option<UnitTiming<'a>>,
+    #[cfg(not(feature = "app-performance-telemetry"))]
+    _gauge: std::marker::PhantomData<&'a WorkerUnitGauge>,
 }
 
 impl Drop for WorkerUnitGuard<'_> {
     fn drop(&mut self) {
-        self.gauge.unit.store(self.previous, Ordering::Relaxed);
+        #[cfg(feature = "app-performance-telemetry")]
+        self.gauge
+            .state
+            .unit
+            .store(self.previous, Ordering::Relaxed);
     }
 }
 
@@ -374,11 +424,13 @@ pub(crate) struct QueuedCommand {
 
 /// The wait half of a [`QueuedCommand`], apart from its command while the
 /// worker decides whether to serve it or keep it.
-pub(crate) struct QueueWait(Option<Observation>);
+#[derive(Default)]
+pub(crate) struct QueueWait(#[cfg(feature = "app-performance-telemetry")] Option<Observation>);
 
 impl QueueWait {
     /// The worker takes the command up: its wait ends here.
     pub(crate) fn take_up(self) {
+        #[cfg(feature = "app-performance-telemetry")]
         if let Some(wait) = self.0 {
             wait.finish(TelemetryOutcome::Success);
         }
@@ -390,7 +442,7 @@ impl QueuedCommand {
     pub(crate) fn unobserved(command: AccountWorkerCommand) -> Self {
         Self {
             command,
-            wait: QueueWait(None),
+            wait: QueueWait::default(),
             seq: 0,
         }
     }
@@ -794,7 +846,8 @@ enum WorkerCommandsInner {
 #[derive(Clone)]
 pub(crate) struct WorkerCommands {
     inner: WorkerCommandsInner,
-    gauge: Option<Arc<WorkerUnitGauge>>,
+    #[cfg(feature = "app-performance-telemetry")]
+    gauge: Option<WorkerUnitGauge>,
 }
 
 impl std::fmt::Debug for WorkerCommands {
@@ -808,12 +861,15 @@ impl WorkerCommands {
     /// account-wide lanes), whose mutations sample `gauge` when enqueued.
     pub(crate) fn host_channel(
         buffer: usize,
-        gauge: Arc<WorkerUnitGauge>,
+        gauge: WorkerUnitGauge,
     ) -> (Self, HostCommandReceivers) {
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = gauge;
         let queue = SharedHostQueue::new(buffer);
         (
             Self {
                 inner: WorkerCommandsInner::Split(SplitHostSender(queue.clone())),
+                #[cfg(feature = "app-performance-telemetry")]
                 gauge: Some(gauge),
             },
             HostCommandReceivers { queue },
@@ -821,11 +877,8 @@ impl WorkerCommands {
     }
 
     /// A single-channel observed sender, used by unit tests.
-    #[cfg(test)]
-    pub(crate) fn observed(
-        sender: mpsc::Sender<QueuedCommand>,
-        gauge: Arc<WorkerUnitGauge>,
-    ) -> Self {
+    #[cfg(all(test, feature = "app-performance-telemetry"))]
+    fn observed(sender: mpsc::Sender<QueuedCommand>, gauge: WorkerUnitGauge) -> Self {
         Self {
             inner: WorkerCommandsInner::Single(sender),
             gauge: Some(gauge),
@@ -836,14 +889,21 @@ impl WorkerCommands {
     pub(crate) fn unobserved(sender: mpsc::Sender<QueuedCommand>) -> Self {
         Self {
             inner: WorkerCommandsInner::Single(sender),
+            #[cfg(feature = "app-performance-telemetry")]
             gauge: None,
         }
     }
 
     fn mutation_wait(&self, command: &AccountWorkerCommand) -> QueueWait {
+        #[cfg(feature = "app-performance-telemetry")]
         match &self.gauge {
             Some(gauge) => gauge.mutation_wait(command),
-            None => QueueWait(None),
+            None => QueueWait::default(),
+        }
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        {
+            let _ = command;
+            QueueWait::default()
         }
     }
 
@@ -1037,7 +1097,8 @@ impl TestWorkerReceiver {
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerLane {
     pub(crate) commands: WorkerCommands,
-    unit: Arc<WorkerUnitGauge>,
+    #[cfg(feature = "app-performance-telemetry")]
+    unit: WorkerUnitGauge,
     /// The worker's published read state, A, which the account reads answer
     /// from without a queue wait (mdk#3273).
     pub(crate) read_state: ReadStateReader,
@@ -1046,11 +1107,14 @@ pub(crate) struct WorkerLane {
 impl WorkerLane {
     pub(crate) fn new(
         commands: WorkerCommands,
-        unit: Arc<WorkerUnitGauge>,
+        unit: WorkerUnitGauge,
         read_state: ReadStateReader,
     ) -> Self {
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = unit;
         Self {
             commands,
+            #[cfg(feature = "app-performance-telemetry")]
             unit,
             read_state,
         }
@@ -1064,6 +1128,9 @@ impl WorkerLane {
         class: ReadClass,
     ) -> (ReadReply<T>, oneshot::Receiver<T>) {
         let (reply, response) = oneshot::channel();
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = (telemetry, class);
+        #[cfg(feature = "app-performance-telemetry")]
         let wait = ReadWait {
             class: telemetry.observe(class.operation()),
             behind: self
@@ -1074,6 +1141,7 @@ impl WorkerLane {
         (
             ReadReply {
                 reply,
+                #[cfg(feature = "app-performance-telemetry")]
                 wait: Some(wait),
             },
             response,
@@ -1086,7 +1154,7 @@ impl WorkerLane {
 #[cfg(test)]
 impl From<WorkerCommands> for WorkerLane {
     fn from(commands: WorkerCommands) -> Self {
-        Self::new(commands, Arc::default(), read_state_channel().1)
+        Self::new(commands, WorkerUnitGauge::default(), read_state_channel().1)
     }
 }
 
@@ -1096,9 +1164,11 @@ impl From<WorkerCommands> for WorkerLane {
 #[derive(Debug)]
 pub(crate) struct ReadReply<T> {
     reply: oneshot::Sender<T>,
+    #[cfg(feature = "app-performance-telemetry")]
     wait: Option<ReadWait>,
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[derive(Debug)]
 struct ReadWait {
     class: Observation,
@@ -1110,22 +1180,34 @@ impl<T> ReadReply<T> {
     #[cfg(test)]
     pub(crate) fn unobserved() -> (Self, oneshot::Receiver<T>) {
         let (reply, response) = oneshot::channel();
-        (Self { reply, wait: None }, response)
+        (
+            Self {
+                reply,
+                #[cfg(feature = "app-performance-telemetry")]
+                wait: None,
+            },
+            response,
+        )
     }
 
     /// The worker takes the read up: its wait ends here, as cancelled when
     /// the caller has already gone.
+    #[inline]
     pub(crate) fn dispatched(&mut self) {
-        let outcome = if self.reply.is_closed() {
-            TelemetryOutcome::Cancelled
-        } else {
-            TelemetryOutcome::Success
-        };
-        self.finish_wait(outcome);
+        self.finish_wait(TelemetryOutcome::Success);
     }
 
-    fn finish_wait(&mut self, outcome: TelemetryOutcome) {
+    #[inline]
+    fn finish_wait(&mut self, outcome_if_open: TelemetryOutcome) {
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = outcome_if_open;
+        #[cfg(feature = "app-performance-telemetry")]
         if let Some(wait) = self.wait.take() {
+            let outcome = if self.reply.is_closed() {
+                TelemetryOutcome::Cancelled
+            } else {
+                outcome_if_open
+            };
             wait.class.finish(outcome);
             if let Some(behind) = wait.behind {
                 behind.finish(outcome);
@@ -1162,12 +1244,7 @@ impl<T> ReadReply<T> {
     /// Answer without running the read, because the worker cannot serve it
     /// now: its wait ends as not ready, or cancelled if the caller has gone.
     pub(crate) fn send_not_ready(mut self, value: T) -> Result<(), T> {
-        let outcome = if self.reply.is_closed() {
-            TelemetryOutcome::Cancelled
-        } else {
-            TelemetryOutcome::NotReady
-        };
-        self.finish_wait(outcome);
+        self.finish_wait(TelemetryOutcome::NotReady);
         self.reply.send(value)
     }
 
@@ -1204,6 +1281,7 @@ macro_rules! host_reads {
     ($($variant:ident),+ $(,)?) => {
         impl AccountWorkerCommand {
             /// End a host read's queue wait as the worker takes it up.
+            #[cfg(feature = "app-performance-telemetry")]
             pub(super) fn read_dispatched(&mut self) {
                 match self {
                     $(Self::$variant { respond, .. } => respond.dispatched(),)+
@@ -1212,6 +1290,7 @@ macro_rules! host_reads {
             }
 
             /// Whether this is a host read, which carries its own wait.
+            #[cfg(feature = "app-performance-telemetry")]
             fn is_host_read(&self) -> bool {
                 matches!(self, $(Self::$variant { .. })|+)
             }
@@ -1427,7 +1506,12 @@ mod tests {
         let gauge = WorkerUnitGauge::recording(telemetry.clone());
         let unit = gauge.enter(WorkerUnit::Repair);
         assert_eq!(sample(&telemetry, RuntimeOp::WorkerUnitRepair).in_flight, 1);
+        let nested = gauge.enter(WorkerUnit::Maintenance);
+        assert_eq!(gauge.current(), Some(WorkerUnit::Maintenance));
+        drop(nested);
+        assert_eq!(gauge.current(), Some(WorkerUnit::Repair));
         drop(unit);
+        assert_eq!(gauge.current(), None);
         let ended = sample(&telemetry, RuntimeOp::WorkerUnitRepair);
         assert_eq!((ended.in_flight, ended.successes), (0, 1));
     }
@@ -1440,7 +1524,7 @@ mod tests {
     #[tokio::test]
     async fn a_mutation_sent_inside_a_unit_waits_until_taken_up() {
         let telemetry = PerformanceRecorder::default();
-        let gauge = Arc::new(WorkerUnitGauge::recording(telemetry.clone()));
+        let gauge = WorkerUnitGauge::recording(telemetry.clone());
         let (sender, mut receiver) = mpsc::channel(8);
         let commands = WorkerCommands::observed(sender.clone(), gauge.clone());
         let in_flight = || sample(&telemetry, RuntimeOp::MutationQueueBehindSend).in_flight;
@@ -1496,7 +1580,7 @@ mod tests {
     /// polls concurrently with arrival (mdk#3801).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn split_host_inbox_never_reverses_group_command_before_account_command() {
-        let (commands, host_rx) = WorkerCommands::host_channel(8, Arc::default());
+        let (commands, host_rx) = WorkerCommands::host_channel(8, WorkerUnitGauge::default());
         let (mut inbox, _own) = WorkerInbox::new_host(host_rx);
         let group = cgka_traits::GroupId::new(vec![0x11; 16]);
         let rounds = 100_000usize;

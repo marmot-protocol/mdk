@@ -1,5 +1,6 @@
 //! Durable chat-list and chat read-state commands.
 
+#[cfg(feature = "app-performance-telemetry")]
 use std::time::Instant;
 
 use crate::conversions::{
@@ -42,12 +43,14 @@ impl Marmot {
         group_id_hex: String,
     ) -> Result<Option<ChatListRowFfi>, MarmotKitError> {
         let group_id_hex = hex::encode(group_id_from_hex(&group_id_hex)?.as_slice());
+        #[cfg(feature = "app-performance-telemetry")]
         let started_at = Instant::now();
         let result = self
             .runtime
             .chat_list_row(&account_ref, &group_id_hex)
             .map(|row| row.map(Into::into))
             .map_err(MarmotKitError::from);
+        #[cfg(feature = "app-performance-telemetry")]
         self.runtime
             .record_chat_list_row_read(started_at.elapsed(), result.is_ok());
         result
@@ -83,6 +86,7 @@ impl Marmot {
         account_ref: String,
         peer_account_id: String,
     ) -> Result<Option<ExistingDirectConversationFfi>, MarmotKitError> {
+        #[cfg(feature = "app-performance-telemetry")]
         let started_at = Instant::now();
         let result = self
             .runtime
@@ -90,9 +94,7 @@ impl Marmot {
             .await
             .map(|found| found.map(Into::into))
             .map_err(MarmotKitError::from);
-        // Telemetry is recorded before the result is returned. The proof lives
-        // in `existing_direct_conversation_lookup_is_keyed_and_independent_of_unrelated_chats`
-        // in this module, next to this wrapper — not in a separate commands suite.
+        #[cfg(feature = "app-performance-telemetry")]
         self.runtime
             .record_existing_direct_conversation_read(started_at.elapsed(), result.is_ok());
         result
@@ -799,25 +801,25 @@ mod tests {
                 .all(|row| row.group_id_hex != group_ids[0])
         );
 
+        #[cfg(feature = "app-performance-telemetry")]
         let before = kit.app_performance_snapshot();
         let row = kit
             .chat_list_row(account_ref.clone(), target.clone())
             .expect("read target row")
             .expect("target projection exists");
-        let after = kit.app_performance_snapshot();
-        assert_eq!(
-            after.chat_list_row_read.attempts,
-            before.chat_list_row_read.attempts + 1
-        );
-        assert_eq!(
-            after.chat_list_row_read.successes,
-            before.chat_list_row_read.successes + 1
-        );
-        assert_eq!(
-            after.chat_list_row_read.attempts - before.chat_list_row_read.attempts,
-            1,
-            "single-row read must record one sample regardless of chat count"
-        );
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let after = kit.app_performance_snapshot();
+            assert_eq!(
+                after.chat_list_row_read.attempts - before.chat_list_row_read.attempts,
+                1,
+                "single-row read must record one sample regardless of chat count"
+            );
+            assert_eq!(
+                after.chat_list_row_read.successes,
+                before.chat_list_row_read.successes + 1
+            );
+        }
 
         let full_list = kit
             .chat_list(account_ref.clone(), true)
@@ -1038,27 +1040,27 @@ mod tests {
             .normalize_member_ref(peer_ref.clone())
             .expect("peer npub")
             .npub;
+        #[cfg(feature = "app-performance-telemetry")]
         let before = kit.app_performance_snapshot();
         let found = kit
             .existing_direct_conversation(account_ref.clone(), peer_npub)
             .await
             .expect("lookup existing direct")
             .expect("reusable direct exists");
-        let after = kit.app_performance_snapshot();
-        assert_eq!(
-            after.existing_direct_conversation_read.attempts,
-            before.existing_direct_conversation_read.attempts + 1
-        );
-        assert_eq!(
-            after.existing_direct_conversation_read.successes,
-            before.existing_direct_conversation_read.successes + 1
-        );
-        assert_eq!(
-            after.existing_direct_conversation_read.attempts
-                - before.existing_direct_conversation_read.attempts,
-            1,
-            "lookup must record one sample regardless of unrelated chat count"
-        );
+        #[cfg(feature = "app-performance-telemetry")]
+        {
+            let after = kit.app_performance_snapshot();
+            assert_eq!(
+                after.existing_direct_conversation_read.attempts
+                    - before.existing_direct_conversation_read.attempts,
+                1,
+                "lookup must record one sample regardless of unrelated chat count"
+            );
+            assert_eq!(
+                after.existing_direct_conversation_read.successes,
+                before.existing_direct_conversation_read.successes + 1
+            );
+        }
         assert!(found.reusable);
         assert_eq!(
             found.group_id_hex, expected_group_id,

@@ -76,6 +76,7 @@ pub use runtime::RuntimeBlockListSubscription;
 pub use user_blocks::{BlockListSnapshot, BlockedUser};
 mod app_outcome;
 mod network_proxy;
+mod performance_timer;
 mod usage_diagnostics;
 pub use usage_diagnostics::configure_product_analytics_from_environment;
 mod audit_log;

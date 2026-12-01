@@ -1569,6 +1569,7 @@ fn consent_preserves_lifecycle_without_replaying_preconsent_activity() {
     assert!(c.lock().session.is_none());
 }
 
+#[cfg(feature = "app-performance-telemetry")]
 #[test]
 fn non_media_measurements_do_not_depend_on_optional_product_analytics() {
     use crate::app_telemetry::{AppPerformanceOperation, AppPerformanceTelemetry};

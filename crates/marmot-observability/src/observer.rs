@@ -42,11 +42,14 @@ pub struct Observer {
 impl Observer {
     /// A runtime's handle: the app's collector, shared, and a performance recorder of its own.
     pub fn sharing(product: &ProductRecorder) -> Self {
+        let performance = if cfg!(feature = "product-analytics-export") {
+            AppPerformanceTelemetry::with_product_analytics(product.0.clone())
+        } else {
+            AppPerformanceTelemetry::default()
+        };
         Self {
             product: product.clone(),
-            performance: PerformanceRecorder(AppPerformanceTelemetry::with_product_analytics(
-                product.0.clone(),
-            )),
+            performance: PerformanceRecorder(performance),
         }
     }
 
@@ -227,6 +230,7 @@ impl PerformanceRecorder {
             .record_classified_result(operation, duration, failure);
     }
 
+    #[inline]
     pub fn record_runtime(
         &self,
         operation: RuntimePerformanceOperation,
@@ -236,6 +240,7 @@ impl PerformanceRecorder {
         self.0.record_runtime(operation, duration, outcome);
     }
 
+    #[inline]
     pub fn observe(&self, operation: RuntimePerformanceOperation) -> Observation {
         self.0.observe(operation)
     }
@@ -243,7 +248,7 @@ impl PerformanceRecorder {
     pub async fn measure_app<T, E>(
         &self,
         operation: RuntimePerformanceOperation,
-        work: impl std::future::Future<Output = Result<T, E>>,
+        work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E>
     where
         for<'e> Outcome: From<&'e E>,
@@ -279,7 +284,10 @@ mod tests {
             Duration::from_millis(10),
             true,
         );
-        assert_eq!(first.performance().snapshot().app_start.attempts, 1);
+        assert_eq!(
+            first.performance().snapshot().app_start.attempts,
+            u64::from(cfg!(feature = "app-performance-telemetry")),
+        );
         assert_eq!(second.performance().snapshot().app_start.attempts, 0);
         first.product().observe(
             ProductFamily::Maintenance,

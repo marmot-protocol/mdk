@@ -42,6 +42,8 @@ APPLE_SLICES = {
     "aarch64-apple-darwin": "apple_static_archive",
 }
 FEATURES = ["otlp-export", "product-analytics-export"]
+if os.environ.get("APP_PERFORMANCE_TELEMETRY", "1") in {"1", "true"}:
+    FEATURES.append("app-performance-telemetry")
 BASELINE_PROFILE = {"lto": False, "codegen_units": 16}
 CANDIDATE_PROFILE = {"lto": "thin", "codegen_units": 1}
 ANDROID_API = os.environ.get("ANDROID_API", "26")

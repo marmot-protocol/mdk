@@ -228,7 +228,7 @@ async fn overdue_secondary_groups_service_durable_send(deferred_count: usize) {
     let (respond, direct_response) = oneshot::channel();
     commands
         .try_send(AccountWorkerCommand::SendMessage {
-            enqueued_at: Instant::now(),
+            enqueued_at: PerformanceTimer::start(),
             queued: None,
             group_id: groups[0].clone(),
             payload: b"direct and durable overlap".to_vec(),

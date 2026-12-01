@@ -75,6 +75,10 @@ if [[ "${PRODUCT_ANALYTICS_EXPORT:-0}" == "1" || "${PRODUCT_ANALYTICS_EXPORT:-}"
   FEATURE_ARGS+=(--features product-analytics-export)
   BINDGEN_FEATURES="${BINDGEN_FEATURES},product-analytics-export"
 fi
+if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
+  FEATURE_ARGS+=(--features app-performance-telemetry)
+  BINDGEN_FEATURES="${BINDGEN_FEATURES},app-performance-telemetry"
+fi
 
 # Run from the workspace root so cargo resolves the right Cargo.toml no
 # matter where this script was invoked from (e.g. the macOS repo's

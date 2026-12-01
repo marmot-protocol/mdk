@@ -34,5 +34,6 @@ nostr-relay-builder.workspace = true
 tempfile.workspace = true
 
 [features]
+app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
 otlp-export = ["marmot-app/otlp-export"]
 product-analytics-export = ["marmot-app/product-analytics-export"]

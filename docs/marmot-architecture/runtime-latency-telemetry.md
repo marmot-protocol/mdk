@@ -1,7 +1,7 @@
 ---
 title: "Conversation readiness and runtime latency telemetry"
 created: 2026-09-18
-updated: 2026-11-24
+updated: 2026-11-30
 status: implementation
 tags: [marmot, runtime, telemetry, performance]
 ---
@@ -14,11 +14,12 @@ change catch-up/reconnect policy, retry sends, or alter readiness deadlines.
 
 ## Accounting and export
 
-`AppPerformanceSnapshot.runtime_operations` and its UniFFI/C mirrors contain one entry for
-every closed `RuntimePerformanceOperation`, including zeroes before first use. No operation
-accepts arbitrary names or identifiers. OTLP emits `app_runtime_<operation>_<suffix>` with no
-per-operation attributes, account/group/message identifiers, relay labels, payloads or SQL.
-The existing resource metadata and revocable diagnostics consent still apply.
+With `app-performance-telemetry` enabled, `AppPerformanceSnapshot.runtime_operations` and its UniFFI and C mirrors
+contain one entry for every closed `RuntimePerformanceOperation`, including zeroes before first use. Without the feature,
+the list is empty. No operation accepts arbitrary names or identifiers. With both `app-performance-telemetry` and
+`otlp-export`, the exporter sends `app_runtime_<operation>_<suffix>` without per-operation attributes, account, group,
+or message identifiers, relay labels, payloads, or SQL. The existing resource metadata and revocable diagnostics
+consent still apply.
 
 Each operation has these suffixes:
 

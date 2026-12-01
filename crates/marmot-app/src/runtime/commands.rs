@@ -20,6 +20,7 @@ use super::{
 };
 use crate::client::read_state::{ReadAnswer, ReadState, reissue};
 use crate::messages::AppMessageIntent;
+use crate::performance_timer::PerformanceTimer;
 use crate::{
     AppBlobEndpoint, AppCreateGroupOptions, AppDisbandRequest, AppError,
     AppGroupConversationSnapshot, AppGroupMemberRecord, AppGroupMlsState, AppGroupRecord,
@@ -319,7 +320,7 @@ impl AccountManager {
     /// Each load is one `account_profile_load` sample.
     async fn member_profiles(&self) -> Result<std::collections::HashMap<String, String>, AppError> {
         let app = self.app.clone();
-        let started_at = Instant::now();
+        let started_at = PerformanceTimer::start();
         let profiles = crate::blocking_app_task(move || app.profiles_by_id()).await;
         self.shared.observer.performance().record(
             AppPerformanceOperation::AccountProfileLoad,
@@ -385,7 +386,7 @@ impl AccountManager {
         }
         let post_mutation = self.clone();
         let handle = tokio::spawn(async move {
-            let catch_up_started_at = Instant::now();
+            let catch_up_started_at = PerformanceTimer::start();
             let catch_up = post_mutation.catch_up_account_commands(vec![command]).await;
             post_mutation.shared.observer.performance().record(
                 AppPerformanceOperation::GroupInvitePostMutationCatchUp,
@@ -530,7 +531,7 @@ impl AccountManager {
         account_ref: &str,
         members: &[String],
     ) -> Result<crate::MemberKeyPackagePrewarmSummary, AppError> {
-        let started_at = Instant::now();
+        let started_at = PerformanceTimer::start();
         self.shared.lifecycle().ensure_running()?;
         self.resolve(account_ref)?;
         let member_refs = members.iter().map(String::as_str).collect::<Vec<_>>();
@@ -602,7 +603,7 @@ impl AccountManager {
         let (respond, response) = oneshot::channel();
         command
             .send(AccountWorkerCommand::CreateGroup {
-                queued_at: Instant::now(),
+                queued_at: PerformanceTimer::start(),
                 request: GroupCreationRequest::Direct {
                     peer_account_id_hex: peer_account_id_hex.clone(),
                 },
@@ -637,7 +638,7 @@ impl AccountManager {
             let (respond, response) = oneshot::channel();
             command
                 .send(AccountWorkerCommand::CreateGroup {
-                    queued_at: Instant::now(),
+                    queued_at: PerformanceTimer::start(),
                     request,
                     options,
                     respond,
@@ -858,7 +859,7 @@ impl AccountManager {
         let (respond, response) = oneshot::channel();
         command
             .send(AccountWorkerCommand::CreateGroup {
-                queued_at: Instant::now(),
+                queued_at: PerformanceTimer::start(),
                 request: GroupCreationRequest::Group {
                     name: name.to_owned(),
                     members: members.to_vec(),
@@ -987,7 +988,7 @@ impl AccountManager {
         account_ref: &str,
         group_id: &GroupId,
     ) -> Result<AppGroupMlsState, AppError> {
-        let started_at = Instant::now();
+        let started_at = PerformanceTimer::start();
         let result = async {
             let lane = self.worker_lane(account_ref).await?;
             self.group_mls_state_from(&lane, Admission::Queue, group_id)
@@ -2597,7 +2598,7 @@ impl AccountManager {
     ) -> Result<SendSummary, AppError> {
         let telemetry = self.shared.observer.performance().clone();
         let caller = telemetry.observe(RuntimeOp::DraftSendCaller);
-        let enqueued_at = Instant::now();
+        let enqueued_at = PerformanceTimer::start();
         let result = async {
             let acquire = telemetry.observe(RuntimeOp::SendWorkerAcquire);
             let command = self.worker_commands(account_ref).await;
@@ -2640,7 +2641,7 @@ impl AccountManager {
     ) -> Result<SendSummary, AppError> {
         let telemetry = self.shared.observer.performance().clone();
         let caller = telemetry.observe(RuntimeOp::DirectSendCaller);
-        let enqueued_at = Instant::now();
+        let enqueued_at = PerformanceTimer::start();
         let result = async {
             let acquire = telemetry.observe(RuntimeOp::SendWorkerAcquire);
             let command = self.worker_commands(account_ref).await;
@@ -2796,7 +2797,7 @@ impl AccountManager {
         group_id: &GroupId,
         intent: AppMessageIntent,
     ) -> Result<SendSummary, AppError> {
-        let enqueued_at = Instant::now();
+        let enqueued_at = PerformanceTimer::start();
         let result = async {
             let command = self.worker_commands(account_ref).await?;
             let (respond, response) = oneshot::channel();
