@@ -62,6 +62,8 @@ mod phantom_own_commit_branch;
 mod queued_send_order;
 #[path = "distributed_convergence/refused_queued_intents.rs"]
 mod refused_queued_intents;
+#[path = "distributed_convergence/replay_source_epoch_retention.rs"]
+mod replay_source_epoch_retention;
 mod support;
 use support::proof_signer;
 use support::raw_inbox::{ingest_raw, join_raw, raw_unseal, seal_and_bind};

@@ -599,6 +599,7 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                     work.paths
                         .as_mut()
                         .map(|paths| &mut paths.invalid_commit_drops),
+                    super::LateApplicationEnrichment::Skip,
                 )?);
             work.next_path += 1;
         }

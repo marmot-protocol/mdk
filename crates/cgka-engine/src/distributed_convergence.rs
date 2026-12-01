@@ -2687,7 +2687,7 @@ impl<S: StorageProvider> Engine<S> {
                 sender: MemberId::new(sender.clone()),
                 sender_leaf_index: *sender_leaf_index,
                 payload: payload.clone(),
-                retention: Some(*retention),
+                retention: *retention,
                 authority: *authority,
                 encrypted_media_secret: encrypted_media_secret.clone(),
             });
