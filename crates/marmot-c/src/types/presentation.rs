@@ -1,7 +1,9 @@
 //! Selected-presentation mirrors. Match the generated header to the native library;
 //! the C3 preview/action fields extend the presented-row layout.
 use super::avatar::MarmotAvatarAsset;
-use super::chat_list::{MarmotChatListAttachmentKind, MarmotChatListAvatar, MarmotChatListRow};
+use super::chat_list::{
+    MarmotAgentSessionTitle, MarmotChatListAttachmentKind, MarmotChatListAvatar, MarmotChatListRow,
+};
 use crate::macros::{c_enum, c_mirror};
 use crate::memory::{CFree, free_c_string, owned_c_string};
 use marmot_uniffi::conversions::*;
@@ -106,6 +108,7 @@ c_mirror! { MarmotConversationPresentation from ConversationPresentationFfi {
     copy avatar_source: MarmotPresentationSource,
     opt_str peer_id,
     copy resolution: MarmotPresentationResolution,
+    opt_rec agent_session: MarmotAgentSessionTitle,
 } }
 c_mirror! { MarmotPresentationVersion from PresentationVersionFfi {
     bytes account_store_epoch/account_store_epoch_len,
@@ -235,6 +238,7 @@ mod tests {
         ];
         for (expected, (title, avatar)) in variants.into_iter().enumerate() {
             let presentation = ConversationPresentationFfi {
+                agent_session: None,
                 title,
                 avatar,
                 title_source: PresentationSourceFfi::Group,
@@ -430,6 +434,7 @@ mod tests {
     }
     fn row() -> ChatListRowFfi {
         ChatListRowFfi {
+            agent_session: None,
             group_id_hex: "fixture".into(),
             pinned: false,
             pinned_position: None,

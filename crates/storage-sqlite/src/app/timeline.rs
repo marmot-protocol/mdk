@@ -2278,6 +2278,9 @@ fn secure_prune_selected_app_events_tx(
         group_id_hex,
         mention_classifier,
     )?;
+    // The pruned events may have held the session title, or the edit that
+    // gave it its current version.
+    crate::app::chat_list::refresh_agent_session_tx(tx, group_id_hex)?;
 
     Ok(SecurePruneAppEventsResult {
         pruned_messages: pruned.saturating_add(pruned_controls),
@@ -2777,6 +2780,37 @@ fn upsert_message_modifier_edges_tx(tx: &Connection, event: &StoredAppEvent) -> 
         .storage()?;
     }
     Ok(())
+}
+
+/// When an agent item took the version its row shows: the time of the edit
+/// that supplied it, by the same resolution the projection applies, or `None`
+/// when no edit applies and the row is the item's first event (or, for an item
+/// whose first event this device does not hold, the edit standing in for it).
+pub(crate) fn agent_item_version_at_tx(
+    tx: &Connection,
+    group_id_hex: &str,
+    message_id_hex: &str,
+) -> StorageResult<Option<u64>> {
+    let edits = app_events_targeting_message_tx(
+        tx,
+        group_id_hex,
+        MARMOT_APP_EVENT_KIND_EDIT,
+        message_id_hex,
+    )?;
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let deleted = deleted_reaction_ids_for_target_tx(tx, group_id_hex, &edits)?;
+    let row = match raw_app_event_tx(tx, group_id_hex, message_id_hex)? {
+        Some(event) => timeline_row_from_app_event(&event),
+        None => match edits::held_agent_item_row(message_id_hex, edits.iter(), &deleted) {
+            Some(row) => row,
+            None => return Ok(None),
+        },
+    };
+    Ok(edits::resolve(&row, edits.iter(), &deleted)
+        .last()
+        .map(|accepted| accepted.version.edited_at))
 }
 
 fn apply_targeted_modifiers_tx(tx: &Connection, row: &mut TimelineRow) -> StorageResult<()> {

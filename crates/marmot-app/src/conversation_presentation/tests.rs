@@ -39,6 +39,7 @@ fn setup() -> (tempfile::TempDir, MarmotApp, ChatPresentationInput) {
     app.ensure_account_state("alice").unwrap();
     let store = app.account_storage("alice").unwrap();
     let input = ChatPresentationInput {
+        agent_session: None,
         group_id_hex: "11".repeat(16),
         source_version: store.app_storage().chat_presentation_version().unwrap(),
         row_epoch: vec![1; 16],
@@ -363,6 +364,24 @@ fn conversation_header_reuses_custom_name_and_encrypted_avatar_precedence() {
         result.header.selected.avatar,
         SelectedAvatar::EncryptedGroupImage { .. }
     ));
+}
+
+#[test]
+fn conversation_header_carries_the_agent_session_title_and_keeps_its_avatar() {
+    let (_dir, app, mut input) = setup();
+    let empty = page(vec![]);
+    let without = project(&app, &input, &empty);
+    assert!(without.header.selected.agent_session.is_none());
+    input.agent_session = Some(crate::AgentSessionTitle {
+        title: "Fix the build".into(),
+        started_at: 7,
+        agent_pubkey_hex: "ee".repeat(32),
+    });
+    let with = project(&app, &input, &empty);
+    assert_eq!(with.header.selected.agent_session, input.agent_session);
+    assert!(with.header.selected.title == without.header.selected.title);
+    assert!(with.header.selected.avatar == without.header.selected.avatar);
+    assert!(with.header.avatar_asset == without.header.avatar_asset);
 }
 
 #[test]

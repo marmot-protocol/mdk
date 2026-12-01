@@ -799,7 +799,9 @@ fn pinned_chat_query_work() {
                 // Includes the bounded source join and two output columns for
                 // pinned preview retention. System provenance still skips its
                 // separate authenticated-event probe for ordinary/empty rows.
-                count * 192,
+                // Three agent-session columns add a few steps per row; the
+                // block check is skipped for rows without a title.
+                count * 200,
                 || app.chat_list_rows(crate::ChatListQuery::default()).unwrap(),
             );
             assert_eq!(rows.len(), count as usize);

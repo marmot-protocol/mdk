@@ -1,3 +1,5 @@
+mod agent_session;
+pub(crate) use agent_session::refresh_agent_session_tx;
 mod attention;
 mod pages;
 mod query;
@@ -322,6 +324,18 @@ pub struct ChatListMessagePreview {
     pub media_json: Option<String>,
 }
 
+/// The title of a group's latest agent session (mdk#3892): display-only, kept
+/// out of group state, taken from the usable `session` agent item whose shown
+/// version is newest.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentSessionTitle {
+    pub title: String,
+    /// The session item's timeline time, in Unix seconds.
+    pub started_at: u64,
+    /// The agent that sent the session item, as lowercase hex.
+    pub agent_pubkey_hex: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatListRow {
     pub group_id_hex: String,
@@ -350,6 +364,12 @@ pub struct ChatListRow {
     pub group_name: String,
     pub avatar_url: Option<String>,
     pub avatar: Option<ChatListAvatar>,
+    /// The title of the group's newest session item that is not deleted or
+    /// invalidated, latest edit version, across every agent sender. `None`
+    /// when there is none or its title is blank. It never affects activity
+    /// order, unread state or the last-message preview.
+    #[serde(default)]
+    pub agent_session: Option<AgentSessionTitle>,
     pub last_message: Option<ChatListMessagePreview>,
     pub unread_count: u64,
     pub has_unread: bool,
@@ -826,6 +846,40 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Fill the agent session title on rows built at the projection version
+    /// before [`AGENT_SESSION_PROJECTION_VERSION`], which added only that, so an
+    /// upgrade fills them without rebuilding every row. The chat-list window,
+    /// the presentation worker and conversation reads call this: none of them
+    /// runs [`Self::ensure_chat_list_rows`]. A current or older projection is
+    /// left alone; an older one waits for that full rebuild. Costs one read
+    /// once the rows are current.
+    pub fn ensure_chat_list_agent_sessions(&self) -> StorageResult<()> {
+        let previous = AGENT_SESSION_PROJECTION_VERSION - 1;
+        if chat_list_projection_version_tx(&*self.lock()?)? != previous {
+            return Ok(());
+        }
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if chat_list_projection_version_tx(&conn)? != previous {
+                return Ok(());
+            }
+            let groups = {
+                let mut statement = conn
+                    .prepare_cached("SELECT group_id_hex FROM chat_list_rows")
+                    .storage()?;
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .storage()?
+                    .collect::<Result<Vec<_>, _>>()
+                    .storage()?
+            };
+            for group_id_hex in &groups {
+                agent_session::refresh_agent_session_tx(&conn, group_id_hex)?;
+            }
+            set_chat_list_projection_version_tx(&conn, AGENT_SESSION_PROJECTION_VERSION)
+        })
+    }
+
     pub fn refresh_chat_list_rows(
         &self,
         local_account_id_hex: &str,
@@ -878,13 +932,15 @@ impl SqliteAppStorage {
 
     /// Refresh and classify a selected body change in one transaction. Comparing the
     /// stored preview avoids treating older edits or invalidations as content-only updates.
+    /// The third value is whether the agent session title is all that changed on
+    /// the row: its last message, activity and unread state are as they were.
     pub fn refresh_chat_list_row_for_messages_with_content_change(
         &self,
         local_account_id_hex: &str,
         group_id_hex: &str,
         message_ids_hex: &[String],
         mention_classifier: &MentionClassifier<'_>,
-    ) -> StorageResult<(Option<ChatListRow>, bool)> {
+    ) -> StorageResult<(Option<ChatListRow>, bool, bool)> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
         self.connection.with_transaction(|| {
@@ -900,15 +956,22 @@ impl SqliteAppStorage {
                 ],
                 |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
             ).optional().storage()?;
+            let shown_before = agent_session::row_activity_and_session_tx(&conn, group_id_hex)?;
             let row = refresh_chat_list_row_for_messages_tx(
                 &conn, local_account_id_hex, group_id_hex, message_ids_hex, mention_classifier,
             )?;
+            let shown_after = agent_session::row_activity_and_session_tx(&conn, group_id_hex)?;
+            let only_agent_session_changed = matches!(
+                (shown_before, shown_after),
+                (Some((activity_before, session_before)), Some((activity_after, session_after)))
+                    if activity_before == activity_after && session_before != session_after
+            );
             let changed = before.is_some_and(|(id, body, at, activity)| {
                 row.as_ref().is_some_and(|r| Some(r.activity_sort_at) == u64::try_from(activity).ok() &&
                     r.last_message.as_ref().is_some_and(|m| is_chat_text(m.kind) && !m.deleted &&
                         m.message_id_hex == id && Some(m.timeline_at) == u64::try_from(at).ok() && m.plaintext != body))
             });
-            Ok((row, changed))
+            Ok((row, changed, only_agent_session_changed))
         })
     }
 
@@ -1256,6 +1319,11 @@ fn refresh_chat_list_row_for_messages_tx(
             mention_classifier,
         )?;
         write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
+        agent_session::refresh_agent_session_for_messages_tx(
+            tx,
+            &group.group_id_hex,
+            message_ids_hex,
+        )?;
     }
     chat_list_row_tx(tx, group_id_hex)
 }
@@ -1293,9 +1361,13 @@ fn dirty_unread_messages_are_covered_tx(
 /// projects kind-1210 group-system rows into preview, activity, and unread state
 /// (#822). Version 3 materializes per-message unread membership so incremental
 /// refreshes do not rescan the unread window. Version 5 counts NIP-22 thread
-/// messages as chat activity. The persisted column keeps its legacy `mention_counts_version` name
+/// messages as chat activity. Version 6 adds the latest agent session title. The persisted column keeps its legacy `mention_counts_version` name
 /// for schema compatibility, but now gates the complete derived-row contract.
-const CHAT_LIST_PROJECTION_VERSION: i64 = 5;
+const CHAT_LIST_PROJECTION_VERSION: i64 = 6;
+
+/// The projection version that added the agent session title and nothing
+/// else; see [`SqliteAppStorage::ensure_chat_list_agent_sessions`].
+const AGENT_SESSION_PROJECTION_VERSION: i64 = 6;
 
 const CHAT_LIST_GROUP_ACTIVITY_TYPES: [&str; 5] = [
     GROUP_SYSTEM_TYPE_MEMBER_ADDED,
@@ -1760,6 +1832,7 @@ fn rebuild_chat_list_row_for_group_tx(
         mention_classifier,
     )?;
     write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
+    agent_session::refresh_agent_session_tx(tx, &group.group_id_hex)?;
     tx.execute_cached(
         "DELETE FROM chat_list_unread_dirty_messages WHERE group_id_hex = ?1",
         params![group.group_id_hex],
@@ -2909,6 +2982,10 @@ macro_rules! chat_list_columns {
                 AND system_source.recorded_at = row.last_message_timeline_at
             ) ELSE 0 END AS authenticated_group_system,
             row.last_message_deletion_source AS deletion_source,
+            CASE WHEN row.agent_session_title IS NULL
+                   OR row.agent_session_agent_hex IN (SELECT public_key FROM user_blocks) THEN NULL
+                 ELSE row.agent_session_title END AS agent_session_title,
+            row.agent_session_at, row.agent_session_agent_hex,
             preview_source.retention_seconds, preview_source.retention_expires_at,"
         )
     };
@@ -3056,6 +3133,7 @@ fn chat_list_row_from_row(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Res
             image_upload_key_hex,
             media_type,
         }),
+        agent_session: agent_session_from_row(row)?,
         last_message,
         unread_count,
         has_unread: unread_count > 0 || manually_marked_unread,
@@ -3078,6 +3156,20 @@ fn chat_list_row_from_row(row: &rusqlite::Row<'_>, now_ms: i64) -> rusqlite::Res
         // `cgka_leave_requests` after the row is decoded.
         leave_requested_at_ms: None,
         leave_blocked: false,
+    })
+}
+
+fn agent_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<AgentSessionTitle>> {
+    let title: Option<String> = row.get("agent_session_title")?;
+    let at: Option<i64> = row.get("agent_session_at")?;
+    let agent: Option<String> = row.get("agent_session_agent_hex")?;
+    Ok(match (title, at, agent) {
+        (Some(title), Some(at), Some(agent_pubkey_hex)) => Some(AgentSessionTitle {
+            title,
+            started_at: at.try_into().unwrap_or_default(),
+            agent_pubkey_hex,
+        }),
+        _ => None,
     })
 }
 

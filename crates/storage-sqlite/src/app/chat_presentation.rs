@@ -66,6 +66,12 @@ pub struct ConversationPresentation {
     pub avatar_source: PresentationSource,
     pub peer_id: Option<String>,
     pub resolution: PresentationResolution,
+    /// The group's latest agent session title (mdk#3892), the value its chat-list
+    /// row carries. Never stored with the cached presentation: it changes with
+    /// agent items rather than with profile or group evidence, so each read
+    /// takes it from the chat-list row.
+    #[serde(skip)]
+    pub agent_session: Option<crate::AgentSessionTitle>,
 }
 impl std::fmt::Debug for ConversationPresentation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -113,6 +119,8 @@ pub struct ChatPresentationInput {
     pub avatar: Option<ChatListAvatar>,
     /// The group's description, searchable with the title.
     pub group_description: String,
+    /// The row's latest agent session title.
+    pub agent_session: Option<crate::AgentSessionTitle>,
     /// Not captured: preparation sets the eligible peer's profile names
     /// (display name, name) from its cached profile, so a direct chat is
     /// found by them even when a group name is its title. Empty without a peer.
@@ -643,7 +651,8 @@ impl SqliteAppStorage {
             let Some((Some(bytes), dirty)) = selections.remove(&row.group_id_hex) else {
                 return Ok(None);
             };
-            let presentation = decode_retained(&bytes, dirty)?.presentation;
+            let mut presentation = decode_retained(&bytes, dirty)?.presentation;
+            presentation.agent_session.clone_from(&row.agent_session);
             let avatar_asset = crate::app::avatar_cache::access::target_presentation(
                 &tx,
                 &row.group_id_hex,
@@ -685,7 +694,10 @@ pub(crate) fn presentation_input_tx(
                 a.image_media_type,
                 (SELECT component_data_hex FROM account_group_app_components c
                  WHERE c.group_id_hex = a.group_id_hex AND c.component_id = ?2),
-                r.presentation_row_epoch, a.self_membership, a.profile_description
+                r.presentation_row_epoch, a.self_membership, a.profile_description,
+                CASE WHEN r.agent_session_agent_hex IN (SELECT public_key FROM user_blocks)
+                     THEN NULL ELSE r.agent_session_title END,
+                r.agent_session_at, r.agent_session_agent_hex
          FROM chat_list_rows r JOIN account_groups a ON a.group_id_hex = r.group_id_hex
          CROSS JOIN chat_presentation_meta m WHERE r.group_id_hex = ?1 AND m.id = 1",
             params![group.as_ref(), GROUP_AVATAR_URL_COMPONENT_ID],
@@ -721,6 +733,20 @@ pub(crate) fn presentation_input_tx(
                     avatar_url: crate::app::chat_list::decoded_avatar_url(component.as_deref()),
                     avatar,
                     group_description: row.get(12)?,
+                    agent_session: match (
+                        row.get::<_, Option<String>>(13)?,
+                        row.get::<_, Option<i64>>(14)?,
+                        row.get::<_, Option<String>>(15)?,
+                    ) {
+                        (Some(title), Some(at), Some(agent_pubkey_hex)) => {
+                            Some(crate::AgentSessionTitle {
+                                title,
+                                started_at: at.try_into().unwrap_or_default(),
+                                agent_pubkey_hex,
+                            })
+                        }
+                        _ => None,
+                    },
                     search_peer_names: Vec::new(),
                 })
             },

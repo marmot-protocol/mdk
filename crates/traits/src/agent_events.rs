@@ -53,6 +53,10 @@ pub const AGENT_ITEM_ID_TAG: &str = "item_id";
 pub const AGENT_ITEM_SEQ_TAG: &str = "seq";
 /// The item type and its own fields, as JSON: `{"type": "tool", "body": {...}}`.
 pub const AGENT_ITEM_FIELDS_TAG: &str = "fields";
+/// The `type` of an agent item that carries a session's own title.
+pub const AGENT_ITEM_TYPE_SESSION: &str = "session";
+/// Longest session title MDK exposes, in characters.
+pub const AGENT_SESSION_TITLE_MAX_CHARS: usize = 200;
 /// The harness's session, when there is one.
 pub const AGENT_ITEM_SESSION_TAG: &str = "session";
 /// The turn the item belongs to, when there is one. The agent's words, a chat
@@ -195,6 +199,26 @@ impl AgentItem {
             started_by_message_id_hex,
             settles,
         })
+    }
+
+    /// The session's own title: the string `title` in the body of a `session`
+    /// item. Display-only, not the item-level `title` tag. Whitespace runs
+    /// (newlines included) collapse to one space, so the result is one trimmed
+    /// line, cut at [`AGENT_SESSION_TITLE_MAX_CHARS`] characters. `None` for any
+    /// other item type, or when `body.title` is missing, not a string or blank.
+    pub fn session_title(&self) -> Option<String> {
+        if self.item_type != AGENT_ITEM_TYPE_SESSION {
+            return None;
+        }
+        let fields: Value = serde_json::from_str(&self.fields_json).ok()?;
+        let title = fields.get("body")?.get("title")?.as_str()?;
+        let line = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let capped = line
+            .chars()
+            .take(AGENT_SESSION_TITLE_MAX_CHARS)
+            .collect::<String>();
+        let capped = capped.trim_end();
+        (!capped.is_empty()).then(|| capped.to_owned())
     }
 
     /// Whether this version alerts people (D-024): an approval or a question
@@ -405,6 +429,53 @@ mod tests {
 
     fn id(byte: char) -> String {
         byte.to_string().repeat(64)
+    }
+
+    fn session_item(fields: &str) -> AgentItem {
+        let mut tags = item_tags("session", "running");
+        for t in &mut tags {
+            if t[0] == "fields" {
+                t[1] = fields.to_owned();
+            }
+        }
+        AgentItem::from_tags(&tags).unwrap()
+    }
+
+    #[test]
+    fn session_title_reads_the_body_title_trimmed_and_on_one_line() {
+        let title = |fields: &str| session_item(fields).session_title();
+        assert_eq!(
+            title(r#"{"type":"session","body":{"title":"  Fix login redirect "}}"#).as_deref(),
+            Some("Fix login redirect")
+        );
+        assert_eq!(
+            title(r#"{"type":"session","body":{"title":"Plan\n the\ttrip"}}"#).as_deref(),
+            Some("Plan the trip")
+        );
+        for none in [
+            r#"{"type":"session","body":{}}"#,
+            r#"{"type":"session"}"#,
+            r#"{"type":"session","body":{"title":"  \n "}}"#,
+            r#"{"type":"session","body":{"title":""}}"#,
+            r#"{"type":"session","body":{"title":7}}"#,
+            r#"{"type":"session","body":{"title":null}}"#,
+            r#"{"type":"session","body":"Title"}"#,
+        ] {
+            assert_eq!(title(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn session_title_is_capped_and_only_read_from_session_items() {
+        let long = "é".repeat(AGENT_SESSION_TITLE_MAX_CHARS + 50);
+        let capped = session_item(&format!(
+            r#"{{"type":"session","body":{{"title":"{long}"}}}}"#
+        ))
+        .session_title()
+        .unwrap();
+        assert_eq!(capped.chars().count(), AGENT_SESSION_TITLE_MAX_CHARS);
+        let tool = session_item(r#"{"type":"tool","body":{"title":"Not a session"}}"#);
+        assert_eq!(tool.session_title(), None);
     }
 
     fn item_tags(item_type: &str, state: &str) -> Vec<Vec<String>> {
