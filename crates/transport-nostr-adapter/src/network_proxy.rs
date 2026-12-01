@@ -1,5 +1,6 @@
 //! Shared process proxy policy for MDK's SDK and HTTP consumers.
 
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -9,6 +10,7 @@ use async_wsocket::Message;
 use futures::{Sink, SinkExt, StreamExt};
 use nostr_sdk::prelude::{Client, ClientBuilder, Error, Url};
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_socks::tcp::Socks5Stream;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -148,8 +150,66 @@ impl std::fmt::Debug for NativeRelayTransport {
     }
 }
 
+struct RelayTcp {
+    tcp: TcpStream,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    quickack: bool,
+}
+
+impl AsyncRead for RelayTcp {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.tcp).poll_read(cx, buf);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if this.quickack && matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            // QUICKACK is transient. Rearm before TLS or WebSocket buffering hides the read.
+            if let Err(error) = socket2::SockRef::from(&this.tcp).set_tcp_quickack(true) {
+                this.quickack = false;
+                tracing::debug!(%error, "disabling TCP_QUICKACK on relay socket");
+            }
+        }
+        result
+    }
+}
+
+impl AsyncWrite for RelayTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tcp).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.tcp.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
 impl NativeRelayTransport {
-    async fn dial(&self, url: &Url, proxy: Option<SocketAddr>) -> Result<TcpStream, Error> {
+    async fn dial(&self, url: &Url, proxy: Option<SocketAddr>) -> Result<RelayTcp, Error> {
         let host = url.host_str().ok_or_else(|| {
             Error::transport(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -201,7 +261,12 @@ impl NativeRelayTransport {
         };
         // A short Nostr CLOSE must not hold up the next REQ on this socket.
         tcp.set_nodelay(true).map_err(Error::transport)?;
-        Ok(tcp)
+        Ok(RelayTcp {
+            tcp,
+            // A SOCKS hop only controls ACKs to the proxy, not to the relay.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            quickack: self.authenticated.is_none() && proxy.is_none(),
+        })
     }
 }
 
@@ -353,7 +418,7 @@ mod tests {
         };
         let local = Url::parse(&format!("ws://{address}")).unwrap();
         let stream = transport.dial(&local, None).await.unwrap();
-        assert!(stream.nodelay().unwrap());
+        assert!(stream.tcp.nodelay().unwrap());
         drop(stream);
         drop(listener.accept().await.unwrap());
 
@@ -402,9 +467,37 @@ mod tests {
             .await
             .unwrap();
             let stream = stream.unwrap();
-            assert_eq!(stream.peer_addr().unwrap(), address);
-            assert!(stream.nodelay().unwrap());
+            assert_eq!(stream.tcp.peer_addr().unwrap(), address);
+            assert!(stream.tcp.nodelay().unwrap());
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn direct_reads_rearm_quickack() {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+            let transport = NativeRelayTransport {
+                authenticated: None,
+            };
+            let mut stream = transport.dial(&url, None).await.unwrap();
+            let (mut relay, _) = listener.accept().await.unwrap();
+            for byte in [1, 2] {
+                relay.write_all(&[byte]).await.unwrap();
+                let mut pending = [0];
+                assert_eq!(stream.tcp.peek(&mut pending).await.unwrap(), 1);
+                assert_eq!(pending, [byte]);
+                socket2::SockRef::from(&stream.tcp)
+                    .set_tcp_quickack(false)
+                    .unwrap();
+                assert!(!socket2::SockRef::from(&stream.tcp).tcp_quickack().unwrap());
+                assert_eq!(stream.read_u8().await.unwrap(), byte);
+                assert!(socket2::SockRef::from(&stream.tcp).tcp_quickack().unwrap());
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
