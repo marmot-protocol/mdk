@@ -50,6 +50,7 @@ use crate::messages::{
     AppMessageIntent, build_inner_event, build_inner_event_with_media_reply, encode_inner_event,
 };
 use crate::notifications;
+use crate::performance_timer::PerformanceTimer;
 use crate::{
     AccountState, AppBlobEndpoint, AppCreateGroupOptions, AppDisbandRequest, AppError,
     AppGroupAdminPolicyComponent, AppGroupAvatarUrlComponent, AppGroupEncryptedMediaComponent,
@@ -2660,7 +2661,7 @@ impl AppClient {
             .runtime
             .create_key_package_requirements(&request)
             .map_err(marmot_session::SessionError::from)?;
-        let key_package_started_at = Instant::now();
+        let key_package_started_at = PerformanceTimer::start();
         let resolution = self.lane_step(crate::RuntimePerformanceOperation::KeyPackageResolution);
         let key_packages = self
             .app
@@ -2865,7 +2866,7 @@ impl AppClient {
             &nostr_routing.relays,
         );
         let has_founding_siblings = !siblings.is_empty();
-        let mls_started_at = Instant::now();
+        let mls_started_at = PerformanceTimer::start();
         let prepared = self
             .runtime
             .prepare_create_group_with_siblings_and_audit_context(
@@ -2934,7 +2935,7 @@ impl AppClient {
         // Welcome bytes and destinations. Derive only the in-memory ids used
         // by the post-response fanout driver here. The app convenience index
         // is populated later by delivery failure or reconciliation.
-        let welcome_index_started_at = Instant::now();
+        let welcome_index_started_at = PerformanceTimer::start();
         let founding_welcome_intents =
             Self::founding_welcome_delivery_intent_ids(&prepared.effects);
         let welcome_index_prepared = founding_welcome_intents.is_ok();
@@ -2962,7 +2963,7 @@ impl AppClient {
         // compatibility API can still return the group id and the worker can
         // drive the engine-retained Welcome. The detailed API converts the
         // missing row into a typed, non-retryable creation result.
-        let local_projection_started_at = Instant::now();
+        let local_projection_started_at = PerformanceTimer::start();
         let local_projection = if cfg!(feature = "test-policy-overrides")
             && self.app.config.dev_fail_create_local_projection
         {
@@ -3373,7 +3374,7 @@ impl AppClient {
             );
         }
 
-        let key_package_started_at = Instant::now();
+        let key_package_started_at = PerformanceTimer::start();
         let requirements = self
             .runtime
             .invite_key_package_requirements(group_id)
@@ -3421,7 +3422,7 @@ impl AppClient {
                 .retain(|admin| selected_accounts.contains(hex::encode(admin.as_slice()).as_str()));
         }
 
-        let routing_refresh_started_at = Instant::now();
+        let routing_refresh_started_at = PerformanceTimer::start();
         let routing_refresh = self.refresh_routing();
         record_app_performance(
             telemetry,
@@ -3450,7 +3451,7 @@ impl AppClient {
             ),
         );
 
-        let pre_send_sync_started_at = Instant::now();
+        let pre_send_sync_started_at = PerformanceTimer::start();
         let pre_send_sync = self.sync_runtime_groups().await;
         record_app_performance(
             telemetry,
@@ -3480,7 +3481,7 @@ impl AppClient {
             None => None,
         };
 
-        let engine_publish_started_at = Instant::now();
+        let engine_publish_started_at = PerformanceTimer::start();
         let commit = self
             .runtime
             .confirm_host_change_without_publish_with_audit_context(
@@ -3623,7 +3624,7 @@ impl AppClient {
         // The account worker sends the owed snapshot.
         self.push_registration_share_queued |= push_snapshot.is_some();
 
-        let local_refresh_started_at = Instant::now();
+        let local_refresh_started_at = PerformanceTimer::start();
         let local_refresh = (|| {
             if cfg!(feature = "test-policy-overrides")
                 && self.app.config.dev_fail_invite_local_refresh
@@ -3649,7 +3650,7 @@ impl AppClient {
 
         let summary = send_summary_from_effects(&effects);
 
-        let notification_started_at = Instant::now();
+        let notification_started_at = PerformanceTimer::start();
         self.publish_notification_trigger_best_effort(
             group_id,
             notifications::NotificationTrigger::GroupInvite,

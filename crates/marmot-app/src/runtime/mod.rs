@@ -30,6 +30,7 @@ use crate::directory_resources::directory_account;
 use crate::ids::{account_id_hex_from_ref, normalize_group_id_hex_app};
 use crate::messages::AppMessageIntent;
 use crate::notifications;
+use crate::performance_timer::PerformanceTimer;
 use crate::{
     ACCOUNT_SETUP_ADVISORY_WAIT, APP_RUNTIME_ACCOUNT_READY_WAIT, APP_RUNTIME_ACCOUNT_SHUTDOWN_WAIT,
     APP_RUNTIME_LOCAL_WORKER_RESPONSE_WAIT, APP_RUNTIME_LONG_WORKER_RESPONSE_WAIT,
@@ -842,10 +843,12 @@ impl RuntimeSharedServices {
                 crate::RelayTelemetryExporter::new(&self.relay_plane, config, permit)
             {
                 let shutdown = self.lifecycle.subscribe_shutdown();
-                let app_performance_telemetry =
-                    AppPerformanceTelemetry::clone(self.observer.performance());
-                let handle = executor
-                    .spawn(exporter.run_with_app_performance(shutdown, app_performance_telemetry));
+                #[cfg(feature = "app-performance-telemetry")]
+                let handle = executor.spawn(
+                    exporter.run_with_app_performance(shutdown, self.app_performance_telemetry()),
+                );
+                #[cfg(not(feature = "app-performance-telemetry"))]
+                let handle = executor.spawn(exporter.run(shutdown));
                 *self
                     .relay_telemetry_exporter
                     .lock()
@@ -2080,7 +2083,7 @@ impl MarmotAppRuntime {
         let directory_sync = self.ensure_directory_sync_worker().await;
         let telemetry = self.shared.observer.performance().clone();
         let handle = tokio::spawn(async move {
-            let started_at = Instant::now();
+            let started_at = PerformanceTimer::start();
             let result = directory_sync.request_rebuild_and_wait().await;
             telemetry.record(
                 AppPerformanceOperation::DirectorySubscriptionSync,
@@ -2589,7 +2592,7 @@ impl MarmotAppRuntime {
         account_ref: &str,
         group_id: &GroupId,
     ) -> Result<AppGroupRoster, AppError> {
-        let started_at = Instant::now();
+        let started_at = PerformanceTimer::start();
         let result = self.accounts.group_roster(account_ref, group_id).await;
         self.shared.observer.performance().record(
             AppPerformanceOperation::GroupRosterRead,
@@ -4102,6 +4105,9 @@ impl MarmotAppRuntime {
 
     /// Read the process-wide app-performance snapshot for debug/diagnostics
     /// surfaces and on-demand support dumps.
+    ///
+    /// Without `app-performance-telemetry`, counters are zero, histograms
+    /// and runtime series are empty, and host recordings do not populate this snapshot.
     ///
     /// Read-only and privacy-safe by construction: cumulative counters and
     /// fixed-bucket millisecond histograms per reviewed operation. No account,
@@ -7036,6 +7042,7 @@ impl MarmotAppRuntime {
         self.accounts
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::Runtime)
             .await;
+        #[cfg(feature = "app-performance-telemetry")]
         self.shared
             .local_submission_queue
             .lock()
@@ -7178,6 +7185,7 @@ impl MarmotAppRuntime {
         self.accounts
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::App)
             .await;
+        #[cfg(feature = "app-performance-telemetry")]
         self.shared
             .local_submission_queue
             .lock()
@@ -7781,6 +7789,7 @@ impl AccountManager {
                     // Secret cleanup may fail after the live-directory rename.
                     // Cancel only a confirmed removal, including that case;
                     // pre-commit and ambiguous failures retain live-row timing.
+                    #[cfg(feature = "app-performance-telemetry")]
                     self.shared
                         .local_submission_queue
                         .lock()
@@ -7924,6 +7933,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .reset_incomplete_setup_preserving_credential(&account.label);
+                #[cfg(feature = "app-performance-telemetry")]
                 if removed.is_ok()
                     || matches!(
                         self.app.account_home().account(&account.label),
@@ -8306,7 +8316,7 @@ impl AccountManager {
         target_account_id: Option<&str>,
     ) -> Result<WorkerReconcileReport, AppError> {
         self.app.presentation_signals.catalog_changed();
-        let started_at = Instant::now();
+        let started_at = PerformanceTimer::start();
         let result = async {
             self.shared.lifecycle().ensure_running()?;
             self.setup.reconcile_locked(self).await;
@@ -8436,13 +8446,15 @@ impl AccountManager {
                     let account_id = account.account_id_hex.clone();
                     let (ready_tx, ready_rx) = oneshot::channel();
                     let startup_progress = AccountStartupProgress::new(
-                        self.shared.observer.performance().clone(),
+                        self.shared.observer.performance(),
                         self.app.account_open_progress(&account.label),
                     );
                     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-                    let unit = Arc::new(WorkerUnitGauge::recording(
-                        self.shared.observer.performance().clone(),
-                    ));
+                    #[cfg(feature = "app-performance-telemetry")]
+                    let unit =
+                        WorkerUnitGauge::recording(self.shared.observer.performance().clone());
+                    #[cfg(not(feature = "app-performance-telemetry"))]
+                    let unit = WorkerUnitGauge::default();
                     let (commands, command_rx) = WorkerCommands::host_channel(8, unit.clone());
                     let tasks = account_worker::WorkerTaskScope::new();
                     let (read_state_tx, read_state) = read_state_channel();
@@ -10413,6 +10425,7 @@ impl AccountManager {
 
     pub async fn shutdown(&self) {
         self.shared.lifecycle().begin_shutdown();
+        #[cfg(feature = "app-performance-telemetry")]
         self.shared
             .local_submission_queue
             .lock()

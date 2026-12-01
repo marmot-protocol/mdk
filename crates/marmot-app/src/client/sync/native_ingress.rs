@@ -10,6 +10,7 @@ use transport_nostr_adapter::ReplayBatchTake;
 use crate::AppError;
 use crate::client::delivery_spill::ACCOUNT_DELIVERY_SPILL_LIMITS;
 use crate::client::{AppClient, AppPerformanceOperation};
+use crate::performance_timer::PerformanceTimer;
 
 /// Native frames one worker turn admits before commands and live input run.
 pub(crate) const MAX_NATIVE_ADMISSION_PER_TURN: usize = 4;
@@ -88,7 +89,10 @@ impl AppClient {
         &mut self,
         unit: Option<&crate::runtime::account_worker::WorkerUnitGauge>,
     ) -> Result<bool, AppError> {
+        #[cfg(not(feature = "app-performance-telemetry"))]
+        let _ = unit;
         let mut progressed = false;
+        #[cfg(feature = "app-performance-telemetry")]
         let mut _delivery_unit = None;
         let mut inventory = super::InventoryBatch::default();
         for _ in 0..MAX_NATIVE_ADMISSION_PER_TURN {
@@ -98,6 +102,7 @@ impl AppClient {
             {
                 break;
             }
+            #[cfg(feature = "app-performance-telemetry")]
             if !progressed {
                 _delivery_unit = unit
                     .and_then(|unit| unit.time(crate::runtime::account_worker::UnitKind::Delivery));
@@ -229,7 +234,7 @@ impl AppClient {
         };
         let timestamp = delivery.message.timestamp.0;
         let result = async {
-            let started = std::time::Instant::now();
+            let started = PerformanceTimer::start();
             let admitted = self
                 .admit_recovered_delivery(delivery, super::InventoryWrite::NativeTurn)
                 .await;

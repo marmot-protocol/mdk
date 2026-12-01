@@ -122,6 +122,12 @@ adapter (per-relay raw)  ->  relay plane (aggregate across accounts)  ->  export
   list of points each carrying at most a single `relay` label — there is
   structurally no field for any other identifier.
 
+`otlp-export` alone sends relay metrics. To include app performance counters and timings, also build with
+`app-performance-telemetry`. The app feature is off by default and independent of `product-analytics-export`.
+It enables local collection even when no exporter is built. Without it, Rust, UniFFI, and C app performance snapshots
+keep the same fields but contain zero counters, empty histograms, and no runtime series. See the
+[telemetry inventory](telemetry.md#app-performance-telemetry) for the binding build switch.
+
 Export mechanism: clients roam and are not scrapeable servers, so this is **push**, not pull — Prometheus `remote_write`
 to a first-party receiver, or OTLP to a collector, behind an IP-stripping proxy. Cardinality is bounded by the number of
 distinct relays (hundreds), which is fine as a single label dimension. The metrics stack applies the k-anonymity gate at

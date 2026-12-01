@@ -145,9 +145,17 @@ jobs:
       # target directory rather than from a restorable (poisonable) cache.
 
       - name: Install cbindgen
-        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5 # v6
         with:
           tool: cbindgen@0.29.4
+
+      - name: Select app performance telemetry for the bundle
+        shell: bash
+        run: |
+          # Older pinned sources already collect app metrics without the feature.
+          if grep -q '^app-performance-telemetry[[:space:]]*=' crates/marmot-c/Cargo.toml; then
+            echo 'APP_PERFORMANCE_TELEMETRY=1' >> "$GITHUB_ENV"
+          fi
 
       - name: Build C bindings
         shell: bash
@@ -158,8 +166,21 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y valgrind
-          ./crates/marmot-c/c-smoke.sh gcc clang
+          sudo apt-get install -y dbus gnome-keyring valgrind
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          mkdir -m 700 "$smoke_dir/runtime"
+          XDG_DATA_HOME="$smoke_dir" XDG_RUNTIME_DIR="$smoke_dir/runtime" \
+            dbus-run-session -- bash -ec '
+              printf %s mdk-c-smoke | gnome-keyring-daemon --unlock --components=secrets
+              ./crates/marmot-c/c-smoke.sh gcc clang
+            ' | tee "$smoke_dir/results"
+          if grep -Fq 'smoke: SKIP:' "$smoke_dir/results"; then
+            echo 'C release smoke did not reach the runtime assertions' >&2
+            exit 1
+          fi
+          cmp target/release/libmarmot_c.so crates/marmot-c/output/lib/libmarmot_c.so
+          cmp target/release/libmarmot_c.a crates/marmot-c/output/lib/libmarmot_c.a
 
       - name: Package bundle
         shell: bash

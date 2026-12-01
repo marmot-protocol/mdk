@@ -807,6 +807,8 @@ jobs:
 
       - name: Compile and run debug C smoke test (gcc)
         if: needs.changes.outputs.ci_mode != 'fast'
+        env:
+          APP_PERFORMANCE_TELEMETRY: "1"
         run: ./crates/marmot-c/c-smoke.sh --debug gcc
 
       - name: Upload runner diagnostics
@@ -1176,17 +1178,29 @@ jobs:
         with:
           version: "0.13.4"
 
-      - name: Test consent and both diagnostic exporters
+      - name: Test exporters without app performance telemetry
         run: |
-          cargo test -p marmot-observability --features otlp-export,product-analytics-export --lib --locked -- --include-ignored
-          cargo test -p marmot-app --features otlp-export,product-analytics-export --lib product_analytics:: --locked
-          cargo test -p marmot-app --features otlp-export,product-analytics-export --lib usage_diagnostics:: --locked
-          cargo test -p marmot-app --features otlp-export,product-analytics-export --lib backend_maintenance_collects --locked
-          cargo test -p marmot-app --features otlp-export,product-analytics-export --lib runtimes_from_one_app_share --locked
-          cargo test -p marmot-app --features otlp-export,product-analytics-export --lib observed_operations:: --locked
-          cargo test -p marmot-app --features otlp-export,product-analytics-export --test relay_telemetry_otlp --locked
-          cargo test -p marmot-c --features otlp-export,product-analytics-export,alloc-audit product_analytics --locked
-          cargo test -p agent-connector --features otlp-export,product-analytics-export usage_diagnostics:: --locked
+          cargo test -p marmot-observability --features otlp-export --lib --locked
+          cargo test -p marmot-observability --features product-analytics-export --lib observer::tests::recording_views_preserve_operation_samples_and_share_revocation --locked
+          MARMOT_EXPECT_APP_PERFORMANCE_TELEMETRY_OFF=1 cargo test -p marmot-uniffi --features otlp-export --lib commands::telemetry::tests --locked
+
+      - name: Test consent and diagnostic exporters with app performance telemetry
+        run: |
+          features=otlp-export,product-analytics-export,app-performance-telemetry
+          cargo test -p marmot-observability --features "$features" --lib --locked -- --include-ignored
+          cargo test -p marmot-app --features "$features" --lib product_analytics:: --locked
+          cargo test -p marmot-app --features "$features" --lib usage_diagnostics:: --locked
+          cargo test -p marmot-app --features "$features" --lib backend_maintenance_collects --locked
+          cargo test -p marmot-app --features "$features" --lib runtimes_from_one_app_share --locked
+          cargo test -p marmot-app --features "$features" --lib observed_operations:: --locked
+          cargo test -p marmot-app --features "$features" --test relay_telemetry_otlp --locked
+          cargo test -p marmot-uniffi --features "$features" --lib --locked -- telemetry::tests \
+            chat_list_row_matches_full_list_and_stays_independent_of_chat_count \
+            existing_direct_conversation_lookup_is_keyed_and_independent_of_unrelated_chats \
+            group_conversation_snapshot_round_trips_shape_and_errors \
+            conversation_native_window_round_trip_commands_drafts_and_close
+          cargo test -p marmot-c --features "$features,alloc-audit" product_analytics --locked
+          cargo test -p agent-connector --features "$features" usage_diagnostics:: --locked
 
       - name: Upload runner diagnostics
         if: always()

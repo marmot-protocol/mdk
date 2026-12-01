@@ -20,6 +20,7 @@ use crate::groups::{
 };
 use crate::media::media_imeta_tags_are_valid;
 use crate::notifications;
+use crate::performance_timer::PerformanceTimer;
 use crate::{
     AccountState, AppError, AppMessageProjection, ClassifiedSyncFailure, SDK_DRAIN_WAIT,
     SDK_FIRST_SYNC_WAIT, SelfMembership, SyncFailure, SyncSummary,
@@ -1272,7 +1273,7 @@ impl AppClient {
             .await
             .map_err(|error| (SyncFailureStage::TransportActivation, error))?;
 
-        let registration_started = Instant::now();
+        let registration_started = PerformanceTimer::start();
         let registration = self.sync_runtime_groups().await;
         if let Some(telemetry) = telemetry {
             telemetry.record(

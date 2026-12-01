@@ -3,6 +3,7 @@
 //! module tree lets them reach its transaction and background task registry.
 use super::generated_setup_tasks::GeneratedSetupGate;
 use super::*;
+use crate::performance_timer::PerformanceTimer;
 
 const GENERATED_SETUP_BACKGROUND_MAX_ATTEMPTS: usize = 3;
 const GENERATED_SETUP_BACKGROUND_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
@@ -223,7 +224,7 @@ impl MarmotAppRuntime {
                     GeneratedIdentity::Continue(&account.account_id_hex)
                 });
             let result = async {
-                let identity_started = Instant::now();
+                let identity_started = PerformanceTimer::start();
                 let identity_result = self
                     .accounts
                     .create_nostr_account_from_setup(&effective_request, generated);
@@ -245,7 +246,7 @@ impl MarmotAppRuntime {
                         &serde_json::to_vec(&context)?,
                     )?;
                 }
-                let storage_started = Instant::now();
+                let storage_started = PerformanceTimer::start();
                 let storage_result = self.accounts.app.account_storage(&account.label);
                 self.shared.observer.performance().record(
                     AppPerformanceOperation::AccountSetupStorageLocal,
@@ -261,7 +262,7 @@ impl MarmotAppRuntime {
                     .map(|state| state.phase)
                     .ok_or(AppError::AccountSetupRetryRequired)?;
 
-                let profile_started = Instant::now();
+                let profile_started = PerformanceTimer::start();
                 let profile_result = (|| {
                     let cached = self
                         .accounts
@@ -355,7 +356,7 @@ impl MarmotAppRuntime {
                     .account_relay_list_status(&account.label)?;
                 let readiness = self.account_setup_readiness(&account.label)?;
                 if matches!(handoff, GeneratedSetupHandoff::Background) {
-                    let handoff_started_at = Instant::now();
+                    let handoff_started_at = PerformanceTimer::start();
                     let handoff_result = if phase == AccountSetupPhase::LocalStateCreated {
                         self.accounts
                             .retry_and_reconcile_for_account(&account.account_id_hex)

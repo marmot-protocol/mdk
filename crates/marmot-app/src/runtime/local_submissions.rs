@@ -646,9 +646,8 @@ impl MarmotAppRuntime {
         // The task outlives cancellation of the host's wait. Wakeup and
         // projection publication belong inside the same owned task.
         blocking_app_task(move || {
-            // This blocking task owns only its account's admission gate. The
-            // worker cannot select a commit before timing registration; other
-            // accounts never wait for this database. Global map locks stay short.
+            // This blocking task holds only its account's admission gate.
+            // The worker cannot select a commit before any timing registration.
             let gate = shared.local_submission_gate(&account.account_id_hex);
             let admission = gate.blocking_lock();
             shared.lifecycle().ensure_running()?;
@@ -661,6 +660,7 @@ impl MarmotAppRuntime {
                 edit_of_client_token,
                 crate::unix_now_seconds(),
             )?;
+            #[cfg(feature = "app-performance-telemetry")]
             if update.is_some() {
                 let mut queue = shared
                     .local_submission_queue

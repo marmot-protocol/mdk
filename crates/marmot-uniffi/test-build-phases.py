@@ -112,6 +112,7 @@ class BuildPhases(unittest.TestCase):
         fixtures["write_ar"](archive, [("obj.o", fixtures["macho64"](True, b"__TEXT"))])
         self.crate = self.root / "crates/marmot-uniffi"
         self.crate.mkdir(parents=True)
+        (self.crate / "Cargo.toml").write_text("[features]\n")
         for folder in ["apple-privacy", "kotlin-support", "swift-support"]:
             shutil.copytree(TOOLS / folder, self.crate / folder)
         (self.crate / "marmotkit-release-profile.env").write_text("fixture profile\n")
@@ -155,6 +156,26 @@ class BuildPhases(unittest.TestCase):
 
     def commands(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_app_performance_telemetry_switch_reaches_cargo(self):
+        phases = [
+            ("xcframework.sh", "generate"),
+            ("xcframework.sh", "native", TARGETS[0]),
+            ("xcframework-macos.sh", "all"),
+            ("kotlin-bindings.sh", "generate"),
+            ("kotlin-bindings.sh", "native"),
+        ]
+        for enabled in ("0", "1"):
+            for script, *args in phases:
+                with self.subTest(script=script, args=args, enabled=enabled):
+                    self.log.unlink(missing_ok=True)
+                    self.run_phase(script, *args, APP_PERFORMANCE_TELEMETRY=enabled, ANDROID_ABIS="arm64-v8a")
+                    commands = [c["args"] for c in self.commands() if c["tool"] == "cargo"]
+                    self.assertTrue(commands)
+                    for command in commands:
+                        features = {feature for i, arg in enumerate(command) if arg == "--features"
+                            for feature in command[i + 1].split(",")}
+                        self.assertEqual("app-performance-telemetry" in features, enabled == "1", command)
 
     def test_swift_generation_needs_no_native_target(self):
         self.run_phase("xcframework.sh", "generate")
@@ -355,12 +376,14 @@ class BuildPhases(unittest.TestCase):
         return paths
 
     def test_android_manifest_uses_observed_build_provenance(self):
+        self.env["APP_PERFORMANCE_TELEMETRY"] = "1"
         paths = self.record_inputs(["kotlin", "arm64-v8a", "armeabi-v7a", "x86", "x86_64"])
         recorded = json.loads(paths[0].read_text())
         expected_profile_hash = hashlib.sha256(
             (TOOLS / "marmotkit-release-profile.env").read_bytes()
         ).hexdigest()
         self.assertEqual(recorded["release_profile_sha256"], expected_profile_hash)
+        self.assertIs(recorded["feature_set"]["app_performance_telemetry"], True)
         self.provenance("verify", "android", "--artifact-root", self.crate / "output/android", *paths)
         native = json.loads(paths[1].read_text())
         library = self.crate / "output/android/jniLibs/arm64-v8a/libmarmot_uniffi.so"
@@ -430,16 +453,22 @@ class BuildPhases(unittest.TestCase):
         ]
         for ref, build_only, ancestry_failure, success in cases:
             with self.subTest(ref=ref, build_only=build_only, ancestry_failure=ancestry_failure):
+                outputs = self.root / "outputs"
+                outputs.unlink(missing_ok=True)
                 result = subprocess.run(["bash", "-c", script], cwd=self.root,
                     env=self.env | dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=ref,
                         BUILD_ONLY=build_only, REQUESTED_SHA="a" * 40, BUILDER_SHA="b" * 40,
-                        GITHUB_OUTPUT=str(self.root / "outputs"),
+                        APP_PERFORMANCE_TELEMETRY="1", GITHUB_OUTPUT=str(outputs),
                         BUILD_TEST_ANCESTRY_FAILURE=ancestry_failure), capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                if success:
+                    values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                    self.assertEqual(values["app_performance_telemetry"], "0")
 
     def test_rc_and_promoted_identity_validate_workspace_and_ancestry(self):
         # The same identity script, as rc-releases.yml and promote-release.yml call it.
         self.shim(self.bin / "git")
+        (self.crate / "Cargo.toml").write_text("[features]\napp-performance-telemetry = []\n")
         script = release_identity_script()
         cases = [
             ("0.20.0-dev", "0.20.0-rc.1", "refs/heads/master", "false", "0", True, "true"),
@@ -463,11 +492,12 @@ class BuildPhases(unittest.TestCase):
                     env=self.env | dict(GITHUB_EVENT_NAME="schedule", GITHUB_REF=ref,
                         BUILD_ONLY=build_only, REQUESTED_SHA="a" * 40, BUILDER_SHA="b" * 40,
                         BUILDER_DIR=str(TOOLS.parents[1]),
-                        RELEASE_VERSION=rel_ver, GITHUB_OUTPUT=str(outputs),
+                        RELEASE_VERSION=rel_ver, APP_PERFORMANCE_TELEMETRY="1", GITHUB_OUTPUT=str(outputs),
                         BUILD_TEST_ANCESTRY_FAILURE=ancestry_failure), capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
                 if success:
                     values = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+                    self.assertEqual(values["app_performance_telemetry"], "1")
                     self.assertEqual(values["release_tag"], f"marmotkit-v{rel_ver}")
                     self.assertEqual(values["binary_name"], f"MarmotKitFFI-{rel_ver}.xcframework.zip")
                     self.assertEqual(
