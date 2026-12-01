@@ -5,6 +5,9 @@
 //! are no fields for account, group, message, relay, URL, pubkey, payload, or
 //! key material.
 
+/// Exact app/runtime duration totals carried only inside the collector/exporter boundary.
+pub(crate) type DurationSums = BTreeMap<&'static str, u64>;
+
 pub(crate) mod runtime;
 pub use runtime::{RuntimePerformanceOperation, RuntimePerformanceSnapshot};
 
@@ -1215,107 +1218,120 @@ impl AppPerformanceTelemetry {
     /// Return cumulative process-wide aggregates suitable for the opt-in
     /// telemetry and host-FFI boundaries.
     pub fn snapshot(&self) -> AppPerformanceSnapshot {
+        self.snapshot_with_sums(None)
+    }
+
+    /// Capture precise sums with the same reads as their public counts and buckets.
+    #[cfg(any(test, feature = "otlp-export"))]
+    pub(crate) fn snapshot_for_export(&self) -> (AppPerformanceSnapshot, DurationSums) {
+        let mut sums = DurationSums::new();
+        let snapshot = self.snapshot_with_sums(Some(&mut sums));
+        (snapshot, sums)
+    }
+
+    fn snapshot_with_sums(&self, mut sums: Option<&mut DurationSums>) -> AppPerformanceSnapshot {
         let inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (sqlcipher_migration_probe_runs, sqlcipher_migration_probe_skips) =
             SQLCIPHER_PROBE_COUNTERS.get().map_or((0, 0), |read| read());
-        AppPerformanceSnapshot {
-            runtime_operations: self.runtime.snapshot(),
-            app_start: inner.app_start.snapshot(),
-            directory_subscription_sync: inner.directory_subscription_sync.snapshot(),
-            account_reconcile: inner.account_reconcile.snapshot(),
-            account_open: inner.account_open.snapshot(),
-            account_worker_readiness: inner.account_worker_readiness.snapshot(),
-            account_session_open: inner.account_session_open.snapshot(),
-            account_group_hydration: inner.account_group_hydration.snapshot(),
-            account_profile_load: inner.account_profile_load.snapshot(),
-            account_transport_activation: inner.account_transport_activation.snapshot(),
-            account_subscription_registration: inner.account_subscription_registration.snapshot(),
-            account_catch_up: inner.account_catch_up.snapshot(),
-            account_sync: inner.account_sync.snapshot(),
-            account_setup_advisory_step: inner.account_setup_advisory_step.snapshot(),
-            account_bootstrap_relay_and_follow_publish: inner
-                .account_bootstrap_relay_and_follow_publish
-                .snapshot(),
-            account_default_profile_publish: inner.account_default_profile_publish.snapshot(),
-            account_initial_key_package_publish: inner
-                .account_initial_key_package_publish
-                .snapshot(),
-            account_initial_sync_overlap: inner.account_initial_sync_overlap.snapshot(),
-            account_setup_identity_local: inner.account_setup_identity_local.snapshot(),
-            account_setup_storage_local: inner.account_setup_storage_local.snapshot(),
-            account_setup_profile_local: inner.account_setup_profile_local.snapshot(),
-            account_setup_key_package_local: inner.account_setup_key_package_local.snapshot(),
-            account_setup_local_ready_handoff: inner.account_setup_local_ready_handoff.snapshot(),
-            account_setup_network_ready: inner.account_setup_network_ready.snapshot(),
-            sqlcipher_migration_probe_runs,
-            sqlcipher_migration_probe_skips,
-            inbound_delivery_projection: inner.inbound_delivery_projection.snapshot(),
-            outbound_message_send: inner.outbound_message_send.snapshot(),
-            outbound_message_queue_wait: inner.outbound_message_queue_wait.snapshot(),
-            outbound_message_local_projection: inner.outbound_message_local_projection.snapshot(),
-            outbound_message_local_accept: inner.outbound_message_local_accept.snapshot(),
-            outbound_message_publish: inner.outbound_message_publish.snapshot(),
-            outbound_message_response: inner.outbound_message_response.snapshot(),
-            host_outbound_message_visible: inner.host_outbound_message_visible.snapshot(),
-            host_inbound_message_visible: inner.host_inbound_message_visible.snapshot(),
-
-            group_create_queue_wait: inner.group_create_queue_wait.snapshot(),
-            group_create_key_package_lookup: inner.group_create_key_package_lookup.snapshot(),
-            group_member_key_package_prewarm: inner.group_member_key_package_prewarm.snapshot(),
-            group_create_key_package_cache_reuse: inner
-                .group_create_key_package_cache_reuse
-                .snapshot(),
-            group_create_key_package_network_resolution: inner
-                .group_create_key_package_network_resolution
-                .snapshot(),
-            group_create_image_preprocess: inner.group_create_image_preprocess.snapshot(),
-            group_create_image_upload: inner.group_create_image_upload.snapshot(),
-            group_create_mls_prepare_persist: inner.group_create_mls_prepare_persist.snapshot(),
-            group_create_pending_welcome_index: inner.group_create_pending_welcome_index.snapshot(),
-            group_create_welcome_publish: inner.group_create_welcome_publish.snapshot(),
-            group_create_local_projection_save: inner.group_create_local_projection_save.snapshot(),
-            group_create_response_handoff: inner.group_create_response_handoff.snapshot(),
-            group_create_subscription_refresh: inner.group_create_subscription_refresh.snapshot(),
-            group_create_post_mutation_catch_up: inner
-                .group_create_post_mutation_catch_up
-                .snapshot(),
-            group_create_total_caller_latency: inner.group_create_total_caller_latency.snapshot(),
-            group_invite_members: inner.group_invite_members.snapshot(),
-            group_invite_key_package_lookup: inner.group_invite_key_package_lookup.snapshot(),
-            group_invite_routing_refresh: inner.group_invite_routing_refresh.snapshot(),
-            group_invite_pre_send_sync: inner.group_invite_pre_send_sync.snapshot(),
-            group_invite_engine_publish: inner.group_invite_engine_publish.snapshot(),
-            group_invite_local_refresh: inner.group_invite_local_refresh.snapshot(),
-            group_invite_notification_trigger: inner.group_invite_notification_trigger.snapshot(),
-            group_invite_welcome_publish: inner.group_invite_welcome_publish.snapshot(),
-            group_invite_post_mutation_catch_up: inner
-                .group_invite_post_mutation_catch_up
-                .snapshot(),
-            group_promote_admin: inner.group_promote_admin.snapshot(),
-            group_details_read: inner.group_details_read.snapshot(),
-            group_conversation_snapshot_read: inner.group_conversation_snapshot_read.snapshot(),
-            chat_list_row_read: inner.chat_list_row_read.snapshot(),
-            existing_direct_conversation_read: inner.existing_direct_conversation_read.snapshot(),
-            group_mls_state_read: inner.group_mls_state_read.snapshot(),
-            group_roster_read: inner.group_roster_read.snapshot(),
-            group_accept_invite: inner.group_accept_invite.snapshot(),
-            media_upload: inner.media_upload.snapshot(),
-            media_download: inner.media_download.snapshot(),
-            media_download_queue_wait: inner.media_download_queue_wait.snapshot(),
-            media_download_preparation: inner.media_download_preparation.snapshot(),
-            media_download_host_setup: inner.media_download_host_setup.snapshot(),
-            media_download_response_headers: inner.media_download_response_headers.snapshot(),
-            media_download_first_byte: inner.media_download_first_byte.snapshot(),
-            media_download_body_transfer: inner.media_download_body_transfer.snapshot(),
-            media_download_locator_failover: inner.media_download_locator_failover.snapshot(),
-            media_download_ciphertext_verify: inner.media_download_ciphertext_verify.snapshot(),
-            media_download_decrypt: inner.media_download_decrypt.snapshot(),
-            media_download_plaintext_verify: inner.media_download_plaintext_verify.snapshot(),
-            host_splash_ready: inner.host_splash_ready.snapshot(),
-            host_foreground_local_ready: inner.host_foreground_local_ready.snapshot(),
+        let runtime_operations = self.runtime.snapshot_with_sums(sums.as_deref_mut());
+        // Keep each public operation and its precise export sum in the same capture.
+        macro_rules! snapshot {
+            ($($field:ident => $metric:ident),* $(,)?) => {
+                AppPerformanceSnapshot {
+                    runtime_operations,
+                    sqlcipher_migration_probe_runs,
+                    sqlcipher_migration_probe_skips,
+                    $($field: {
+                        if let Some(sums) = sums.as_deref_mut() {
+                            sums.insert(crate::metric_names::$metric, inner.$field.duration_ms.sum_us);
+                        }
+                        inner.$field.snapshot()
+                    },)*
+                }
+            };
+        }
+        snapshot! {
+            app_start => APP_START_DURATION,
+            directory_subscription_sync => APP_DIRECTORY_SUBSCRIPTION_SYNC_DURATION,
+            account_reconcile => APP_ACCOUNT_RECONCILE_DURATION,
+            account_open => APP_ACCOUNT_OPEN_DURATION,
+            account_worker_readiness => APP_ACCOUNT_WORKER_READINESS_DURATION,
+            account_session_open => APP_ACCOUNT_SESSION_OPEN_DURATION,
+            account_group_hydration => APP_ACCOUNT_GROUP_HYDRATION_DURATION,
+            account_profile_load => APP_ACCOUNT_PROFILE_LOAD_DURATION,
+            account_transport_activation => APP_ACCOUNT_TRANSPORT_ACTIVATION_DURATION,
+            account_subscription_registration => APP_ACCOUNT_SUBSCRIPTION_REGISTRATION_DURATION,
+            account_catch_up => APP_ACCOUNT_CATCH_UP_DURATION,
+            account_sync => APP_ACCOUNT_SYNC_DURATION,
+            account_setup_advisory_step => APP_ACCOUNT_SETUP_ADVISORY_STEP_DURATION,
+            account_bootstrap_relay_and_follow_publish => APP_ACCOUNT_BOOTSTRAP_RELAY_AND_FOLLOW_PUBLISH_DURATION,
+            account_default_profile_publish => APP_ACCOUNT_DEFAULT_PROFILE_PUBLISH_DURATION,
+            account_initial_key_package_publish => APP_ACCOUNT_INITIAL_KEY_PACKAGE_PUBLISH_DURATION,
+            account_initial_sync_overlap => APP_ACCOUNT_INITIAL_SYNC_OVERLAP_DURATION,
+            account_setup_identity_local => APP_ACCOUNT_SETUP_IDENTITY_LOCAL_DURATION,
+            account_setup_storage_local => APP_ACCOUNT_SETUP_STORAGE_LOCAL_DURATION,
+            account_setup_profile_local => APP_ACCOUNT_SETUP_PROFILE_LOCAL_DURATION,
+            account_setup_key_package_local => APP_ACCOUNT_SETUP_KEY_PACKAGE_LOCAL_DURATION,
+            account_setup_local_ready_handoff => APP_ACCOUNT_SETUP_LOCAL_READY_HANDOFF_DURATION,
+            account_setup_network_ready => APP_ACCOUNT_SETUP_NETWORK_READY_DURATION,
+            inbound_delivery_projection => APP_INBOUND_DELIVERY_PROJECTION_DURATION,
+            outbound_message_send => APP_OUTBOUND_MESSAGE_SEND_DURATION,
+            outbound_message_queue_wait => APP_OUTBOUND_MESSAGE_QUEUE_WAIT_DURATION,
+            outbound_message_local_projection => APP_OUTBOUND_MESSAGE_LOCAL_PROJECTION_DURATION,
+            outbound_message_local_accept => APP_OUTBOUND_MESSAGE_LOCAL_ACCEPT_DURATION,
+            outbound_message_publish => APP_OUTBOUND_MESSAGE_PUBLISH_DURATION,
+            outbound_message_response => APP_OUTBOUND_MESSAGE_RESPONSE_DURATION,
+            host_outbound_message_visible => APP_HOST_OUTBOUND_MESSAGE_VISIBLE_DURATION,
+            host_inbound_message_visible => APP_HOST_INBOUND_MESSAGE_VISIBLE_DURATION,
+            group_create_queue_wait => APP_GROUP_CREATE_QUEUE_WAIT_DURATION,
+            group_create_key_package_lookup => APP_GROUP_CREATE_KEY_PACKAGE_LOOKUP_DURATION,
+            group_member_key_package_prewarm => APP_GROUP_MEMBER_KEY_PACKAGE_PREWARM_DURATION,
+            group_create_key_package_cache_reuse => APP_GROUP_CREATE_KEY_PACKAGE_CACHE_REUSE_DURATION,
+            group_create_key_package_network_resolution => APP_GROUP_CREATE_KEY_PACKAGE_NETWORK_RESOLUTION_DURATION,
+            group_create_image_preprocess => APP_GROUP_CREATE_IMAGE_PREPROCESS_DURATION,
+            group_create_image_upload => APP_GROUP_CREATE_IMAGE_UPLOAD_DURATION,
+            group_create_mls_prepare_persist => APP_GROUP_CREATE_MLS_PREPARE_PERSIST_DURATION,
+            group_create_pending_welcome_index => APP_GROUP_CREATE_PENDING_WELCOME_INDEX_DURATION,
+            group_create_welcome_publish => APP_GROUP_CREATE_WELCOME_PUBLISH_DURATION,
+            group_create_local_projection_save => APP_GROUP_CREATE_LOCAL_PROJECTION_SAVE_DURATION,
+            group_create_response_handoff => APP_GROUP_CREATE_RESPONSE_HANDOFF_DURATION,
+            group_create_subscription_refresh => APP_GROUP_CREATE_SUBSCRIPTION_REFRESH_DURATION,
+            group_create_post_mutation_catch_up => APP_GROUP_CREATE_POST_MUTATION_CATCH_UP_DURATION,
+            group_create_total_caller_latency => APP_GROUP_CREATE_TOTAL_CALLER_LATENCY_DURATION,
+            group_invite_members => APP_GROUP_INVITE_MEMBERS_DURATION,
+            group_invite_key_package_lookup => APP_GROUP_INVITE_KEY_PACKAGE_LOOKUP_DURATION,
+            group_invite_routing_refresh => APP_GROUP_INVITE_ROUTING_REFRESH_DURATION,
+            group_invite_pre_send_sync => APP_GROUP_INVITE_PRE_SEND_SYNC_DURATION,
+            group_invite_engine_publish => APP_GROUP_INVITE_ENGINE_PUBLISH_DURATION,
+            group_invite_local_refresh => APP_GROUP_INVITE_LOCAL_REFRESH_DURATION,
+            group_invite_notification_trigger => APP_GROUP_INVITE_NOTIFICATION_TRIGGER_DURATION,
+            group_invite_welcome_publish => APP_GROUP_INVITE_WELCOME_PUBLISH_DURATION,
+            group_invite_post_mutation_catch_up => APP_GROUP_INVITE_POST_MUTATION_CATCH_UP_DURATION,
+            group_promote_admin => APP_GROUP_PROMOTE_ADMIN_DURATION,
+            group_details_read => APP_GROUP_DETAILS_READ_DURATION,
+            group_conversation_snapshot_read => APP_GROUP_CONVERSATION_SNAPSHOT_READ_DURATION,
+            chat_list_row_read => APP_CHAT_LIST_ROW_READ_DURATION,
+            existing_direct_conversation_read => APP_EXISTING_DIRECT_CONVERSATION_READ_DURATION,
+            group_mls_state_read => APP_GROUP_MLS_STATE_READ_DURATION,
+            group_roster_read => APP_GROUP_ROSTER_READ_DURATION,
+            group_accept_invite => APP_GROUP_ACCEPT_INVITE_DURATION,
+            media_upload => APP_MEDIA_UPLOAD_DURATION,
+            media_download => APP_MEDIA_DOWNLOAD_DURATION,
+            media_download_queue_wait => APP_MEDIA_DOWNLOAD_QUEUE_WAIT_DURATION,
+            media_download_preparation => APP_MEDIA_DOWNLOAD_PREPARATION_DURATION,
+            media_download_host_setup => APP_MEDIA_DOWNLOAD_HOST_SETUP_DURATION,
+            media_download_response_headers => APP_MEDIA_DOWNLOAD_RESPONSE_HEADERS_DURATION,
+            media_download_first_byte => APP_MEDIA_DOWNLOAD_FIRST_BYTE_DURATION,
+            media_download_body_transfer => APP_MEDIA_DOWNLOAD_BODY_TRANSFER_DURATION,
+            media_download_locator_failover => APP_MEDIA_DOWNLOAD_LOCATOR_FAILOVER_DURATION,
+            media_download_ciphertext_verify => APP_MEDIA_DOWNLOAD_CIPHERTEXT_VERIFY_DURATION,
+            media_download_decrypt => APP_MEDIA_DOWNLOAD_DECRYPT_DURATION,
+            media_download_plaintext_verify => APP_MEDIA_DOWNLOAD_PLAINTEXT_VERIFY_DURATION,
+            host_splash_ready => APP_HOST_SPLASH_READY_DURATION,
+            host_foreground_local_ready => APP_HOST_FOREGROUND_LOCAL_READY_DURATION,
         }
     }
 }

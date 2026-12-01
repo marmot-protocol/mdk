@@ -932,9 +932,11 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
             },
         ],
     };
-    let (initial, start) = exporter.since_baseline(batch(10, 5, vec![2, 3], 80));
+    let (initial, start) =
+        exporter.since_baseline(batch(10, 5, vec![2, 3], 80), &Default::default());
     assert_eq!(initial.points[3].value, ExportMetricValue::Counter(0));
-    let (later, later_start) = exporter.since_baseline(batch(20, 7, vec![4, 4], 110));
+    let (later, later_start) =
+        exporter.since_baseline(batch(20, 7, vec![4, 4], 110), &Default::default());
     assert_eq!(start, later_start);
     assert_eq!(initial.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(later.points[2].value, ExportMetricValue::Gauge(0.2));
@@ -950,7 +952,8 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         })
     );
     // Still above the original baseline, but below the previous sample: a source reset.
-    let (reset, reset_start) = exporter.since_baseline(batch(15, 6, vec![3, 4], 100));
+    let (reset, reset_start) =
+        exporter.since_baseline(batch(15, 6, vec![3, 4], 100), &Default::default());
     assert!(reset_start >= later_start);
     assert_eq!(reset.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(reset.points[3].value, ExportMetricValue::Counter(0));
@@ -961,7 +964,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
         failure: None,
         value: ExportMetricValue::Counter(3),
     });
-    let (next, _) = exporter.since_baseline(next);
+    let (next, _) = exporter.since_baseline(next, &Default::default());
     assert_eq!(
         next.points.last().unwrap().value,
         ExportMetricValue::Counter(0)
@@ -1007,18 +1010,18 @@ fn late_cumulative_sources_start_at_zero_and_retain_their_baseline_when_absent()
         ],
     };
     let empty = || RelayTelemetryExportBatch { points: vec![] };
-    let (_, start) = exporter.since_baseline(empty());
-    let (first, first_start) = exporter.since_baseline(batch(100));
+    let (_, start) = exporter.since_baseline(empty(), &Default::default());
+    let (first, first_start) = exporter.since_baseline(batch(100), &Default::default());
     assert_eq!(start, first_start);
     assert_eq!(first.points[0].value, ExportMetricValue::Counter(0));
     assert_eq!(first.points[1].value, batch(0).points[1].value);
     assert_eq!(first.points[2].value, ExportMetricValue::Gauge(12.0));
-    exporter.since_baseline(empty());
-    let (next, _) = exporter.since_baseline(batch(103));
+    exporter.since_baseline(empty(), &Default::default());
+    let (next, _) = exporter.since_baseline(batch(103), &Default::default());
     assert_eq!(next.points[0].value, ExportMetricValue::Counter(3));
     assert_eq!(next.points[1].value, batch(3).points[1].value);
-    exporter.since_baseline(empty());
-    let (reset, _) = exporter.since_baseline(batch(102));
+    exporter.since_baseline(empty(), &Default::default());
+    let (reset, _) = exporter.since_baseline(batch(102), &Default::default());
     assert_eq!(reset.points[0].value, ExportMetricValue::Counter(0));
     assert_eq!(reset.points[1].value, batch(0).points[1].value);
 }
@@ -1153,14 +1156,14 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
             Some(&telemetry.snapshot()),
         )
     };
-    exporter.since_baseline(batch());
+    exporter.since_baseline(batch(), &Default::default());
     telemetry.record_runtime(
         Op::AccountStartupRetrySuppressed,
         std::time::Duration::ZERO,
         Outcome::NotReady,
     );
     let observation = telemetry.observe(Op::ConversationOpen);
-    let (active, _) = exporter.since_baseline(batch());
+    let (active, _) = exporter.since_baseline(batch(), &Default::default());
     let points: Vec<_> = active
         .points
         .iter()
@@ -1197,7 +1200,7 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
         ExportMetricValue::Gauge(1.0)
     );
     observation.finish(Outcome::Success);
-    let (finished, _) = exporter.since_baseline(batch());
+    let (finished, _) = exporter.since_baseline(batch(), &Default::default());
     assert_eq!(
         metric(&finished, "app_runtime_conversation_open_completed"),
         ExportMetricValue::Counter(1)
@@ -1408,5 +1411,128 @@ fn host_stages_use_registry() {
             let point = batch.points.iter().find(|p| p.name == *name).unwrap();
             assert_eq!(point.value, ExportMetricValue::Gauge(0.0));
         }
+    }
+}
+
+#[tokio::test]
+async fn collection_period_histogram_sums_ignore_pre_consent_fractions() {
+    use crate::app_telemetry::runtime::Outcome;
+    use crate::{AppPerformanceOperation, AppPerformanceTelemetry, RuntimePerformanceOperation};
+    use std::time::Duration;
+
+    for prior_us in [0, 750] {
+        let telemetry = AppPerformanceTelemetry::default();
+        let record = |us| {
+            telemetry.record(
+                AppPerformanceOperation::AppStart,
+                Duration::from_micros(us),
+                true,
+            );
+            telemetry.record_runtime(
+                RuntimePerformanceOperation::ConversationOpen,
+                Duration::from_micros(us),
+                Outcome::Success,
+            );
+        };
+        if prior_us != 0 {
+            record(prior_us);
+        }
+        let exporter = RelayTelemetryExporter::new(
+            &MarmotRelayPlane::full_history(),
+            RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+                .with_runtime_config(runtime_config()),
+            crate::product_analytics::test_permit(),
+        )
+        .unwrap();
+        let (snapshot, sums) = telemetry.snapshot_for_export();
+        let batch = exporter
+            .build_batch_with_app_performance(None, Some(snapshot))
+            .await;
+        exporter.since_baseline(batch, &sums);
+        for (sample_us, expected_count, expected_ms) in [(500, 1, 0), (500, 2, 1), (1_500, 3, 2)] {
+            record(sample_us);
+            let (snapshot, sums) = telemetry.snapshot_for_export();
+            let batch = exporter
+                .build_batch_with_app_performance(None, Some(snapshot))
+                .await;
+            let (delta, _) = exporter.since_baseline(batch, &sums);
+            for name in [
+                metric_names::APP_START_DURATION,
+                RuntimePerformanceOperation::ConversationOpen.metric_names()[7],
+            ] {
+                let point = delta
+                    .points
+                    .iter()
+                    .find(|point| point.name == name)
+                    .unwrap();
+                let ExportMetricValue::Histogram(hist) = &point.value else {
+                    panic!("expected histogram");
+                };
+                assert_eq!(
+                    hist.bucket_counts.iter().sum::<u64>() + hist.overflow_count,
+                    expected_count
+                );
+                assert_eq!(hist.sum_ms, expected_ms, "{name}, prior {prior_us} us");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots() {
+    use crate::{AppPerformanceOperation, AppPerformanceTelemetry};
+    use std::time::Duration;
+
+    let exporter = RelayTelemetryExporter::new(
+        &MarmotRelayPlane::full_history(),
+        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+            .with_runtime_config(runtime_config()),
+        crate::product_analytics::test_permit(),
+    )
+    .unwrap();
+    let mut telemetry = AppPerformanceTelemetry::default();
+    // The second sample replaces the source with a lower precise sum but unchanged
+    // rounded sum and count. It must establish a new baseline even at that precision.
+    for (replace, sample_us, precise, expected_count, expected_ms) in [
+        (false, 1_500, true, 0, 0),
+        (true, 1_250, true, 0, 0),
+        (false, 1_000, true, 1, 1),
+        (false, 1_000, true, 2, 2),
+        (false, 0, false, 0, 0),
+        (false, 1_000, false, 1, 1),
+        (false, 0, true, 0, 0),
+        (false, 500, true, 1, 0),
+    ] {
+        if replace {
+            telemetry = AppPerformanceTelemetry::default();
+        }
+        if sample_us != 0 {
+            telemetry.record(
+                AppPerformanceOperation::AppStart,
+                Duration::from_micros(sample_us),
+                true,
+            );
+        }
+        let (snapshot, sums) = if precise {
+            telemetry.snapshot_for_export()
+        } else {
+            (telemetry.snapshot(), Default::default())
+        };
+        let batch = exporter
+            .build_batch_with_app_performance(None, Some(snapshot))
+            .await;
+        let (delta, _) = exporter.since_baseline(batch, &sums);
+        let point = delta
+            .points
+            .iter()
+            .find(|p| p.name == metric_names::APP_START_DURATION)
+            .unwrap();
+        let ExportMetricValue::Histogram(hist) = &point.value else {
+            panic!("expected histogram");
+        };
+        assert_eq!(hist.bucket_counts.iter().sum::<u64>(), expected_count);
+        assert_eq!(hist.sum_ms, expected_ms);
+        // An absent optional source must not discard its baseline.
+        exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
     }
 }
