@@ -3034,6 +3034,208 @@ fn unread_mentions_follow_tags_inline_text_and_sender() {
     }
 }
 
+#[test]
+fn folder_mentions_skip_non_candidate_unread_history() {
+    let store = setup_store();
+    let app = store.app_storage();
+    app.initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
+        .unwrap();
+
+    let read_steps = || {
+        let conn = store.lock().unwrap();
+        let mut stmt = conn
+            .prepare(SqliteAppStorage::FOLDER_UNREAD_MENTIONS_SQL)
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        assert!(rows.next().unwrap().is_none());
+        drop(rows);
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    };
+
+    let add_ordinary = |range: std::ops::Range<u64>| {
+        let count = range.end;
+        for n in range {
+            app.record_app_event(&chat(&format!("ordinary-{n}"), REMOTE, n + 1, "hello"))
+                .unwrap();
+        }
+        let row = app
+            .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.unread_count, count);
+        assert_eq!(row.unread_mention_count, 0);
+    };
+
+    add_ordinary(0..1);
+    let baseline = read_steps();
+    add_ordinary(1..128);
+    assert_eq!(read_steps(), baseline);
+}
+
+#[test]
+fn folder_mentions_use_original_typed_tags_and_unread_membership() {
+    let store = setup_store().app_storage();
+    let typed = |tags: &[Vec<String>]| {
+        tags.iter().any(|tag| {
+            tag.first().map(String::as_str) == Some("p")
+                && tag.get(1).map(String::as_str) == Some(LOCAL)
+        })
+    };
+    let tags = |key: &str| vec![vec!["p".to_owned(), key.to_owned()]];
+    store
+        .initialize_chat_read_state(LOCAL, GROUP, &mentions_local)
+        .unwrap();
+    for event in [
+        chat("plain", REMOTE, 10, LOCAL),
+        chat_with_tags("other", REMOTE, 20, "other recipient", tags(REMOTE)),
+        chat_with_tags("own", LOCAL, 30, "self send", tags(LOCAL)),
+    ] {
+        store.record_app_event(&event).unwrap();
+    }
+    let row = store
+        .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.unread_mention_count, 1);
+    assert!(store.folder_unread_mentions(typed).unwrap().is_empty());
+
+    store
+        .record_app_event(&chat_with_tags("typed", REMOTE, 40, "hello", tags(LOCAL)))
+        .unwrap();
+    store
+        .record_app_event(&chat("newer", REMOTE, 50, LOCAL))
+        .unwrap();
+    store
+        .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
+        .unwrap();
+    assert_eq!(
+        store.folder_unread_mentions(typed).unwrap(),
+        vec![GROUP.to_owned()]
+    );
+    let row = store
+        .mark_timeline_message_read(LOCAL, GROUP, "typed", &mentions_local)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.unread_mention_count, 1);
+    assert!(store.folder_unread_mentions(typed).unwrap().is_empty());
+}
+
+#[test]
+fn folder_pending_sends_ignore_newer_previews_and_settled_sends() {
+    let store = setup_store().app_storage();
+    let mut pending = chat("pending", LOCAL, 10, "optimistic send");
+    pending.source_message_id_hex = None;
+    store.record_app_event(&pending).unwrap();
+    store
+        .record_app_event(&chat("newer", REMOTE, 20, "incoming"))
+        .unwrap();
+    let row = store
+        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_message.unwrap().message_id_hex, "newer");
+    assert_eq!(
+        store.folder_pending_sends().unwrap(),
+        vec![GROUP.to_owned()]
+    );
+
+    store
+        .invalidate_app_event_by_message_id(GROUP, "pending", "local_publish_failed")
+        .unwrap();
+    assert!(store.folder_pending_sends().unwrap().is_empty());
+
+    let mut retry = chat("retry", LOCAL, 30, "retry");
+    retry.source_message_id_hex = None;
+    store.record_app_event(&retry).unwrap();
+    assert_eq!(
+        store.folder_pending_sends().unwrap(),
+        vec![GROUP.to_owned()]
+    );
+    retry.source_message_id_hex = Some("source-retry".to_owned());
+    store.record_app_event(&retry).unwrap();
+    assert!(store.folder_pending_sends().unwrap().is_empty());
+}
+
+#[test]
+fn folder_pending_tracks_submission_handoff() {
+    let store = setup_store();
+    let app = store.app_storage();
+    let mut event = chat("custom", LOCAL, 10, "custom send");
+    event.kind = 30042;
+    event.source_message_id_hex = None;
+    app.insert_local_submission(&crate::LocalSubmission {
+        group_id_hex: GROUP.to_owned(),
+        client_token: "token".to_owned(),
+        message_id_hex: event.message_id_hex.clone(),
+        request_hash: vec![0; 32],
+        payload_hash: vec![1; 32],
+        payload: Some(vec![1]),
+        request_json: Some("{}".to_owned()),
+        state: 0,
+        outcome_json: None,
+    })
+    .unwrap();
+    app.record_app_event(&event).unwrap();
+    assert_eq!(app.folder_pending_sends().unwrap(), vec![GROUP.to_owned()]);
+
+    SqliteAppStorage::accept_local_submission_tx(
+        &store.lock().unwrap(),
+        GROUP,
+        "app_event_id",
+        &event.message_id_hex.into(),
+    )
+    .unwrap();
+    assert_eq!(app.folder_pending_sends().unwrap(), vec![GROUP.to_owned()]);
+
+    app.refuse_local_submission(GROUP, "token").unwrap();
+    assert!(app.folder_pending_sends().unwrap().is_empty());
+}
+
+#[test]
+fn folder_pending_tracks_folded_edits() {
+    let store = setup_store();
+    let app = store.app_storage();
+    app.record_app_event(&chat("original", LOCAL, 10, "original"))
+        .unwrap();
+    let mut edit = chat_with_tags(
+        "edit",
+        LOCAL,
+        20,
+        "revised",
+        vec![vec![EVENT_REF_TAG.to_owned(), "original".to_owned()]],
+    );
+    edit.kind = cgka_traits::app_event::MARMOT_APP_EVENT_KIND_EDIT;
+    edit.source_message_id_hex = None;
+    app.insert_local_submission(&crate::LocalSubmission {
+        group_id_hex: GROUP.to_owned(),
+        client_token: "edit".to_owned(),
+        message_id_hex: edit.message_id_hex.clone(),
+        request_hash: vec![0; 32],
+        payload_hash: vec![1; 32],
+        payload: Some(vec![1]),
+        request_json: Some("{}".to_owned()),
+        state: 0,
+        outcome_json: None,
+    })
+    .unwrap();
+    app.record_app_event(&edit).unwrap();
+    assert!(app.timeline_message(GROUP, "edit").unwrap().is_none());
+    assert_eq!(app.folder_pending_sends().unwrap(), vec![GROUP.to_owned()]);
+
+    SqliteAppStorage::accept_local_submission_tx(
+        &store.lock().unwrap(),
+        GROUP,
+        "app_event_id",
+        &edit.message_id_hex.clone().into(),
+    )
+    .unwrap();
+    assert_eq!(app.folder_pending_sends().unwrap(), vec![GROUP.to_owned()]);
+
+    edit.source_message_id_hex = Some("source-edit".to_owned());
+    app.record_app_event(&edit).unwrap();
+    assert!(app.folder_pending_sends().unwrap().is_empty());
+}
+
 /// A thread message moves the chat like kind 9: preview, activity order,
 /// unread and mention counts. A kind-1111 event without a parent does not.
 #[test]

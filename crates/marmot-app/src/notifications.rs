@@ -2457,13 +2457,7 @@ pub(crate) fn message_text_mentions_account(
     if !cgka_traits::is_chat_message(kind, tags) || account_id_hex.is_empty() {
         return false;
     }
-    if tags.iter().any(|tag| {
-        tag.first().is_some_and(|name| name == PUBKEY_REF_TAG)
-            && tag
-                .get(1)
-                .and_then(|value| mention_pubkey_hex(value))
-                .is_some_and(|value| value.eq_ignore_ascii_case(account_id_hex))
-    }) {
+    if tags_mention_account(tags, account_id_hex) {
         return true;
     }
     // Keep this fallback bounded with the sender-side p-tag derivation. Do not
@@ -2472,6 +2466,17 @@ pub(crate) fn message_text_mentions_account(
     inline_mention_pubkey_hexes(plaintext)
         .iter()
         .any(|mentioned| mentioned.eq_ignore_ascii_case(account_id_hex))
+}
+
+pub(crate) fn tags_mention_account(tags: &[Vec<String>], account_id_hex: &str) -> bool {
+    tags.iter().any(|tag| {
+        tag.first().is_some_and(|name| name == PUBKEY_REF_TAG)
+            && tag.get(1).is_some_and(|value| {
+                value.eq_ignore_ascii_case(account_id_hex)
+                    || mention_pubkey_hex(value)
+                        .is_some_and(|hex| hex.eq_ignore_ascii_case(account_id_hex))
+            })
+    })
 }
 
 /// Shared preview rule for an inner app event's kind/plaintext. Push-gossip

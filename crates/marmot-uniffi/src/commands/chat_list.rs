@@ -12,6 +12,19 @@ use crate::{Marmot, optional_message_id_hex};
 
 #[uniffi::export]
 impl Marmot {
+    /// Local MLS group IDs with an unread message tagged with this account's public key.
+    pub fn folder_unread_mentions(
+        &self,
+        account_ref: String,
+    ) -> Result<Vec<String>, MarmotKitError> {
+        Ok(self.runtime.folder_unread_mentions(&account_ref)?)
+    }
+
+    /// Local MLS group IDs with queued or unpublished sends, regardless of the chat preview.
+    pub fn folder_pending_sends(&self, account_ref: String) -> Result<Vec<String>, MarmotKitError> {
+        Ok(self.runtime.folder_pending_sends(&account_ref)?)
+    }
+
     /// Durable chat-list rows for fast app launch. Rows include the group
     /// title/avatar, last kind-9 preview, unread count, and read anchors.
     pub fn chat_list(

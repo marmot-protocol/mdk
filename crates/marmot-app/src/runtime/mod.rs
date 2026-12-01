@@ -6432,6 +6432,18 @@ impl MarmotAppRuntime {
             .chat_list(&account.label, include_archived)
     }
 
+    /// Local MLS group IDs with an unread message tagged with this account's public key.
+    pub fn folder_unread_mentions(&self, account_ref: &str) -> Result<Vec<String>, AppError> {
+        let account = self.accounts.resolve(account_ref)?;
+        self.accounts.app.folder_unread_mentions(&account)
+    }
+
+    /// Local MLS group IDs with queued or unpublished sends, regardless of the chat preview.
+    pub fn folder_pending_sends(&self, account_ref: &str) -> Result<Vec<String>, AppError> {
+        let account = self.accounts.resolve(account_ref)?;
+        self.accounts.app.folder_pending_sends(&account.label)
+    }
+
     /// Read the durable chat-list projection row for a single group (unread
     /// state, last-message preview, last-read marker). Read-only counterpart to
     /// [`Self::chat_list`], used to enrich the per-group `chats subscribe`

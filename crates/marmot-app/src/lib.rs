@@ -4107,6 +4107,28 @@ impl MarmotApp {
         Ok(rows)
     }
 
+    pub(crate) fn folder_unread_mentions(
+        &self,
+        account: &AccountSummary,
+    ) -> Result<Vec<String>, AppError> {
+        self.ensure_account_state(&account.label)?;
+        self.ensure_chat_list_projection(account)?;
+        Ok(self
+            .account_storage(&account.label)?
+            .app_storage()
+            .folder_unread_mentions(|tags| {
+                crate::notifications::tags_mention_account(tags, &account.account_id_hex)
+            })?)
+    }
+
+    pub(crate) fn folder_pending_sends(&self, label: &str) -> Result<Vec<String>, AppError> {
+        self.ensure_account_state(label)?;
+        Ok(self
+            .account_storage(label)?
+            .app_storage()
+            .folder_pending_sends()?)
+    }
+
     pub fn chat_list_row(
         &self,
         label: &str,

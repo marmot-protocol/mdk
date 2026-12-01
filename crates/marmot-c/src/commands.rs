@@ -1278,6 +1278,10 @@ c_cmd! {
     /// The account's chat list rows. Free with
     /// `marmot_chat_list_row_list_free`.
     sync fn marmot_chat_list(account_ref: str, include_archived: flag) -> rec(MarmotChatListRowList) = chat_list;
+    /// Group IDs with unread typed mentions of the account. Free with marmot_string_list_free.
+    sync fn marmot_folder_unread_mentions(account_ref: str) -> rec(MarmotStringList) = folder_unread_mentions;
+    /// Group IDs with outstanding sends. Free with marmot_string_list_free.
+    sync fn marmot_folder_pending_sends(account_ref: str) -> rec(MarmotStringList) = folder_pending_sends;
     /// Complete local rows with selected title/avatar. Free with marmot_presented_chat_list_snapshot_free.
     async fn marmot_presented_chat_list(account_ref: str, include_archived: flag) -> rec(MarmotPresentedChatListSnapshot) = presented_chat_list;
     /// Keyed complete row; missing groups return NULL. Free with marmot_presented_chat_row_free.
