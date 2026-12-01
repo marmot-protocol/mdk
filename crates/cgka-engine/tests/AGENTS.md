@@ -166,6 +166,11 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   - **Owns:** A replayed media application carries its source-epoch encrypted-media secret on `MessageReceived`
     even when the same pass advances past the anchor horizon and prunes that epoch's retained anchor.
 
+- **File:** `distributed_convergence/replay_source_epoch_retention.rs`
+  - **Owns:** Delayed and replayed applications pin disappearing-message retention from their authenticated
+    source epoch across in-pass commits, canonical applies (including `!has_new_commits`), standalone replay, and
+    background application drain, and emit `retention: None` when the historical source anchor is pruned (mdk#2419).
+
 - **File:** `convergence_policy_pin.rs`
   - **Owns:** Default-build pinned v1 policy rejection (mdk#970). Run
     `just test-convergence-policy-pin` without `test-policy-overrides`; the broader integration

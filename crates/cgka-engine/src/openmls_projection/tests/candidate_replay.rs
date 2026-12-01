@@ -1769,10 +1769,18 @@ async fn own_checkpoint_apply_parity() {
     assert_eq!(replay_state(&storage, &group_id).1, expected);
     assert!(
         observations.iter().any(|observation| matches!(
-            observation, super::OpenMlsReplayObservation::ApplicationProcessed { message_id, .. }
-                if *message_id == hex::encode(application.id.as_slice())
+            observation,
+            super::OpenMlsReplayObservation::ApplicationProcessed {
+                message_id,
+                retention,
+                ..
+            } if *message_id == hex::encode(application.id.as_slice())
+                && *retention == Some(cgka_traits::app_event::AppMessageRetentionDecision::new(
+                    1_700_000_000,
+                    0,
+                ))
         )),
-        "checkpoint restores must preserve historical application observations"
+        "checkpoint restores must preserve historical application observations and source retention"
     );
     for message in [&first, &remote, &last] {
         assert_eq!(
