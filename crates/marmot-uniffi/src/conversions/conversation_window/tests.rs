@@ -714,7 +714,11 @@ fn assert_conversation_debug_redacts(mut draft: SelectedMessageDraftFfi) {
     };
     let header = ConversationHeaderFfi {
         selected: ConversationPresentationFfi {
-            agent_session: None,
+            agent_session: Some(crate::conversions::chat_list::AgentSessionTitleFfi {
+                title: "PRIVATE_AGENT_SESSION_TITLE".into(),
+                started_at: 1,
+                agent_pubkey_hex: "PRIVATE_AGENT_PUBKEY".into(),
+            }),
             title: PresentationTextFfi::Literal {
                 text: "PRIVATE_TITLE".into(),
             },
