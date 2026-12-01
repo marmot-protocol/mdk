@@ -52,6 +52,8 @@ Expose `marmot-app` behavior through bindings, following [MDK's host boundary](.
   Shared Swift generation feeds both Apple assemblers; transfer phase inputs only from the same workflow run.
 - Own the host Swift/Kotlin DTO round-trip checks: `chat-projections-smoke.sh`, `options-smoke.sh`,
   `details-markdown-smoke.sh` and `usage-diagnostics-smoke.sh`.
+- Own the host Swift/Kotlin reference-decode checks: `reference-smoke.sh` — the same SDK-built tokens the C smoke
+  pins, through the generated bindings; requires `swiftc`/`kotlinc` like the DTO smokes.
 - Own `build-provenance.py`, `test-build-phases.py`, `test-android-artifact.py` and `test-native-archive.py`.
 - Own `marmotkit-endpoints.env` build-time defaults for relay-telemetry OTLP and optional product-analytics route
   URLs. Audit delivery has no build-time default; hosts configure it at runtime.

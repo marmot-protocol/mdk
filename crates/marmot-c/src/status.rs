@@ -271,6 +271,13 @@ pub enum MarmotStatus {
     /// picture. Nothing was dialed. Show a placeholder, not a failure; the
     /// fetch works again once the account is unblocked.
     HeldForBlockedAccount = 139,
+    /// A decoded reference is valid, but its target contains a U+0000 byte,
+    /// which a NUL-terminated C string cannot carry unaltered; nothing was
+    /// returned. The hints cannot carry one: relay hints are
+    /// WHATWG-serialized relay URLs (C0 controls percent-encode in the
+    /// path, NUL hosts are refused at parse) and the author hint is
+    /// lowercase hex. The uniffi surface is unaffected (mdk#2362).
+    ReferenceUnrepresentable = 140,
 }
 
 thread_local! {
@@ -490,6 +497,11 @@ mod tests {
         assert_eq!(MarmotStatus::GroupRemoved as i32, 63);
         assert_eq!(MarmotStatus::OnboardingActionUnavailable as i32, 64);
         assert_eq!(MarmotStatus::OnboardingRequired as i32, 65);
+    }
+
+    #[test]
+    fn reference_unrepresentable_status_value_is_pinned_for_the_c_abi() {
+        assert_eq!(MarmotStatus::ReferenceUnrepresentable as i32, 140);
     }
 
     #[test]
