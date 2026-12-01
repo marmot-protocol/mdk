@@ -10,10 +10,12 @@
 //! `SESSION_CANDIDATE_SQL` in `app/chat_list/agent_session.rs`.
 //!
 //! `visible_chat_list_rows` selects `*`, so it is recreated to expose the new
-//! columns. Existing rows are filled after the upgrade: the projection version
-//! moves with this change, and the first chat-list or conversation read, or the
-//! presentation worker, fills the title on every row
-//! (`ensure_chat_list_agent_sessions`).
+//! columns. Existing rows are filled after the upgrade: the first chat-list or
+//! conversation read, or the presentation worker, fills the title on every row
+//! and sets `chat_list_projection_meta.agent_sessions_ready`
+//! (`ensure_chat_list_agent_sessions`). The flag is separate from the
+//! projection version so that the fill happens whatever version the upgraded
+//! projection is at.
 use crate::SqliteResultExt;
 use cgka_traits::storage::StorageResult;
 use rusqlite::Transaction;
@@ -24,6 +26,8 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> StorageResult<()> {
          ALTER TABLE chat_list_rows ADD COLUMN agent_session_at INTEGER;
          ALTER TABLE chat_list_rows ADD COLUMN agent_session_agent_hex TEXT;
          ALTER TABLE chat_list_rows ADD COLUMN agent_session_message_id_hex TEXT;
+         ALTER TABLE chat_list_projection_meta
+            ADD COLUMN agent_sessions_ready INTEGER NOT NULL DEFAULT 0;
          CREATE INDEX idx_message_timeline_agent_session
             ON message_timeline (group_id_hex)
             WHERE kind = 1201 AND instr(tags_json, '\\\"session\\\"') > 0;

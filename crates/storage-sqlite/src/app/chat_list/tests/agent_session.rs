@@ -303,14 +303,14 @@ fn a_session_in_one_group_leaves_other_rows_alone() {
 fn rows_from_before_the_columns_fill_on_the_first_ensure() {
     let store = store_with_row();
     apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
-    // The state a pre-0235 database is in after the migration: session items
-    // stored, no title on the row, an older projection version.
+    // An upgraded database can have session items, empty title columns, and
+    // an older projection version before its first read.
     {
         let conn = store.lock().unwrap();
         conn.execute_batch(
             "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
                 agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
-             UPDATE chat_list_projection_meta SET mention_counts_version = 5;",
+             UPDATE chat_list_projection_meta SET mention_counts_version = 5, agent_sessions_ready = 0;",
         )
         .unwrap();
     }
@@ -508,7 +508,7 @@ fn agent_session_backfill_fills_rows_once_without_a_rebuild() {
         .execute_batch(
             "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
                 agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
-             UPDATE chat_list_projection_meta SET mention_counts_version = 5;",
+             UPDATE chat_list_projection_meta SET mention_counts_version = 5, agent_sessions_ready = 0;",
         )
         .unwrap();
     store.ensure_chat_list_agent_sessions().unwrap();
@@ -529,6 +529,40 @@ fn agent_session_backfill_fills_rows_once_without_a_rebuild() {
         titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
         Some(("untouched", 100, AGENT_A))
     );
+}
+
+#[test]
+fn agent_session_backfill_fills_rows_behind_an_older_projection() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
+    // An upgrade from a projection older than version 5: the window and
+    // conversation reads still show the title on first read, and the full
+    // rebuild that projection needs is left to `ensure_chat_list_rows`.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
+                agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
+             UPDATE chat_list_projection_meta SET mention_counts_version = 3, agent_sessions_ready = 0;",
+        )
+        .unwrap();
+    store.ensure_chat_list_agent_sessions().unwrap();
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Kept", 100, AGENT_A))
+    );
+    let (version, ready): (i64, i64) = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT mention_counts_version, agent_sessions_ready
+             FROM chat_list_projection_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((version, ready), (3, 1));
 }
 
 #[test]
