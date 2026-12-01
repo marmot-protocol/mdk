@@ -2,6 +2,99 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.20.0 - 2026-12-01
+
+### Breaking changes
+
+- `OutboundWelcomeStatus::PastDeadline` is a Welcome past its delivery deadline that is not marked expired yet;
+  `Settled(WelcomeSettlement::Expired)` now means a Welcome marked expired, at any clock (mdk#3589).
+- `Engine::own_account_leaves_tagged_by` returns each leaf's signature key with the slot its tag read as.
+- `Engine::queue_app_message_with_audit_context` takes the intent's `only_to_members`.
+- The engine no longer seals or unseals the account inbox (mdk#3498). Sends and creates return unsealed
+  `OutboundWelcome`s; bind the sealed messages with `Engine::bind_sealed_welcomes`, together with the commit's first
+  fanout write when it has one. `ingest` stops at `IngestOutcome::InboxSealed` for a Welcome addressed to this
+  client; pass the unseal result to `ingest_unsealed`. To keep wire provenance across unsealing, use
+  `Engine::begin_ingest_with_audit_context` and pass its continuation to `ingest_unsealed_with_audit_context`.
+  `confirm_group_rejoin` takes the unsealed offer. Read it with `stored_welcome`, which takes the confirmation's
+  `local_state_token` and refuses a stale one before anything is unsealed.
+  `Engine::rejoin_retry` yields one eligible stored offer at a time. Unseal each offer and apply its result before
+  asking for the next one.
+  `Engine::transport_peeler` is removed.
+- Implement `EntropySource::fill_bytes` to supply engine randomness. The system default is `OsEntropy`.
+  Direct callers of `Identity::load_or_generate` pass the MLS crypto provider used to generate new signers (mdk#3497).
+- `open_history`, `open_with_recovery_key`, and the corresponding `Engine` methods now return redacted-`Debug`
+  zeroizing `SecretBytes` instead of `Vec<u8>` (mdk#3796).
+
+### Added
+
+- `Engine::expire_sent_welcome` marks an outbound Welcome past its delivery deadline expired in one row write: the row
+  becomes `Failed` with a `WelcomeExpiry` mark, so it reads `Settled(Expired)` whatever the clock, is never published
+  or marked delivered, and is not re-owed when its commit confirms (mdk#3589). `record_sent_welcome_expiry` notes that
+  its expiry was recorded, and `unrecorded_welcome_expiries` lists those a stop left unrecorded, reading only rows
+  that carry no OpenMLS message and naming each group it could not read (`unrecorded_welcome_expiries_in` reads one
+  again).
+- `Engine::own_account_self_signed_tags` reads, for this account's other leaves, a device tag that verifies under
+  that leaf's own signature key, with the slot it names (mdk#3679).
+- An application message sent with `only_to_members` is encrypted only into an epoch whose member accounts it all
+  lists, checked at encryption for direct sends and queued ones alike; otherwise it fails with
+  `AppMessageNewMembers`, or, queued, is retired through `retire_refused_queued_outbound_intent` and announced as
+  `QueuedIntentRefused`.
+- `Engine::deferred_stall_evidence_since` returns deferred stall evidence for rows whose arrival epoch falls in
+  `min_epoch..=group.epoch`, for active epoch-gap handoffs across partial advances.
+- `Engine::stored_outbound_welcome_status`, an outbound Welcome's status read from its stored rows without the
+  live-group gate, for the sender's invite delivery view (mdk#1706).
+- `Engine::unsealed_owed_welcomes` lists founding Welcomes a create left unsealed, for maintenance to seal (mdk#3498).
+- `Engine::member_add_leaf_not_afters` lists each account in a group's current tree that still holds a leaf its Add
+  built from a KeyPackage, with the earliest such KeyPackage's `Lifetime.not_after`: devices that have not committed or
+  sent an Update since they were added. Advisory.
+- `Engine::has_retryable_rejoin_offers` reports whether any stored rejoin offer is actionable by automatic maintenance (`rejoin_retry`) without explicit user confirmation, excluding manual offers on healthy live groups.
+
+### Changed
+
+- `SendIntent::UnlinkDevice` may keep the removed leaf's signature key in the slot's `removed` record once that leaf
+  has committed since its Add, and refuses any `removed` record while the removed leaf is still its link's KeyPackage
+  leaf (mdk#3679). Receivers are unchanged.
+- An invite's and a founding create's Welcome record `deliver_until`: 7 days after
+  staging, or the KeyPackage's `not_after` if sooner, and `outbound_welcome_status` reports them
+  `Settled(Expired)` from then on (mdk#3589). A device link's deadline is unchanged. `sent_welcome_deliver_until` and
+  the status hold a Welcome stored without a deadline to its transport timestamp plus the window.
+- Budget-expired deferred-peel evictions delete the deferred row from `cgka_messages` directly instead of calling
+  `release_message_for_replay`, so storage hosts are no longer notified via the release journal for budget-expired
+  rows, avoiding false epoch-gap arms, `seen_events` retirement, and relay bounce-backs.
+- `SendIntent::RecordRemovedSlot` stages the lone `removed` record with no tag signature key and refuses one that
+  keeps a key: its Commit removes no leaf and the roster has no entry, so nothing proves one (marmot#520).
+  `SendIntent::ImportDeviceGroupRejections` refuses a carried record that keeps a key. A roster state that records a
+  slot as `removed` with no key holds the keys this device keeps for the slot as removed, unless one already is, so
+  the app still knows the record was held. Receivers are unchanged.
+
+### Fixed
+
+- `drain_events` no longer keeps the peak allocation of a large event backlog: a drain larger than one background
+  replay sweep (128 events) hands its buffer to the caller and leaves a bounded one behind, while routine drains still
+  reuse the buffer (mdk#3585).
+- Re-deferring an unopenable `PeelDeferred` row across an epoch sweep preserves its original arrival epoch instead of
+  restamping it to the tip epoch.
+- Deferred-peel sweeps at the retry-budget or residence-budget cutoff attempt a newly arrived peel context once before
+  deleting the row, so a commit that unlocks the row on the cutoff sweep decrypts instead of being discarded.
+- Replaced raw-pointer RAII cleanup guards (`PendingCommitCleanupGuard`, `NewGroupCleanupGuard`, and
+  `PreparingEvolutionGuard`) with `Arc<S>` stored on `Engine<S>`, eliminating raw-pointer aliasing UB and all `unsafe`
+  blocks in `cgka-engine` without changing public API signatures.
+- Validated and allocated pending-publish state before committing durable staging rows across all commit-staging paths,
+  ran `PendingCommitCleanupGuard`'s pending-commit and stored-proposal cleanup inside one storage transaction, and
+  retained ownership of failed `SelfRemove` staging cleanups across engine retries, outbound sends, and session-open
+  hydration (quarantining the group with `PendingCommitRecoveryFailed` if a storage fault persists until hydration
+  retry) so failed staging leaves neither orphaned SQLite records nor wedged proposal queues.
+- Audit error details use a closed classifier rather than forwarding raw error display strings, and
+  `OpenMlsProjectionError::Display` omits raw message identifiers (mdk#3796).
+- A Welcome now joins a group in which a member never committed after being added and the KeyPackage lifetime that
+  member's leaf still carries has ended. The join no longer judges the lifetimes of leaves already in the tree (RFC
+  9420 §7.3); each was judged when its Add was committed and applied. Before, every Welcome into such a group failed
+  for every invitee, and the delivery was ignored as `invalid_encoding`.
+
+### Security
+
+- Enforced the local copy history floor (`join_epoch` and `local_copy_install_epoch`) before candidate-branch buffering and across convergence graph/pass seeding, atomically retained founding epoch anchors on group creation, and gated missing-anchor unrecoverable transitions on authenticated installed-copy lineage so unverified past-epoch headers outside a healthy group's retained history are rejected as stale instead of halting the group.
+
 ## 0.19.0 - 2026-11-22
 
 ### Breaking changes
