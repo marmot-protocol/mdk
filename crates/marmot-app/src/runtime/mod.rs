@@ -6441,7 +6441,7 @@ impl MarmotAppRuntime {
     /// Local MLS group IDs with queued or unpublished sends, regardless of the chat preview.
     pub fn folder_pending_sends(&self, account_ref: &str) -> Result<Vec<String>, AppError> {
         let account = self.accounts.resolve(account_ref)?;
-        self.accounts.app.folder_pending_sends(&account.label)
+        self.accounts.app.folder_pending_sends(&account)
     }
 
     /// Read the durable chat-list projection row for a single group (unread

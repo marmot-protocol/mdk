@@ -12389,6 +12389,74 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
     );
 }
 
+#[test]
+fn folders_reject_reused_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let original = home.create_account("alice").unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    home.remove_account(&original.label).unwrap();
+    let replacement = home.create_account(&original.label).unwrap();
+
+    for result in [
+        app.folder_pending_sends(&original),
+        app.folder_unread_mentions(&original),
+    ] {
+        assert!(matches!(
+            result,
+            Err(AppError::AccountHome(AccountHomeError::AccountIdMismatch))
+        ));
+    }
+    assert!(app.folder_pending_sends(&replacement).unwrap().is_empty());
+    assert!(app.folder_unread_mentions(&replacement).unwrap().is_empty());
+}
+
+#[test]
+fn folder_mentions_rechecks_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let original = home.create_account("alice").unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let during = app.clone();
+    let label = original.label.clone();
+    CHAT_LIST_REFRESH_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            during.drop_account_caches(&label);
+            home.remove_account(&label).unwrap();
+            home.create_account(&label).unwrap();
+        }));
+    });
+
+    assert!(matches!(
+        app.folder_unread_mentions(&original),
+        Err(AppError::AccountHome(AccountHomeError::AccountIdMismatch))
+    ));
+    assert!(!app.account_storage_cached_for_test(&original.label));
+    assert!(
+        !app.chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .contains(&original.label)
+    );
+}
+
+#[test]
+fn folder_mentions_reject_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let account = app.account_home().create_account("alice").unwrap();
+    let during = app.clone();
+    let label = account.label.clone();
+    CHAT_LIST_REFRESH_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || during.drop_account_caches(&label)));
+    });
+
+    assert!(matches!(
+        app.folder_unread_mentions(&account),
+        Err(AppError::Storage(cgka_traits::StorageError::Closed(_)))
+    ));
+}
+
 /// Leaving a chat updates what the warmed chat list shows on the next read, without waiting for a later
 /// checkpoint save: an idle account may skip that save (mdk#2923).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

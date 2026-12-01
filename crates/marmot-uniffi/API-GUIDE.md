@@ -571,6 +571,9 @@ An unread chat or thread message must carry a `p` tag for the account. An
 inline-only mention can count toward the unread badge without matching this
 query. Apply the host's chat-list scope separately.
 
+Both folder queries reject the read if the resolved label belongs to another
+account before the query returns.
+
 ### `Marmot::folder_pending_sends`
 
 **Current.** Returns unique MLS group IDs from local storage, with no guaranteed order.
