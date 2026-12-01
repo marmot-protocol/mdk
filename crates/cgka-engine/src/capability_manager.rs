@@ -136,9 +136,8 @@ pub(crate) fn check_added_leaf_profiles<S: StorageProvider>(
 /// of the tree, then each leaf a pending own commit adds. Leaves the pending
 /// commit removes still count, as they do in `members()` until it merges.
 fn leaf_capabilities_of_group(mls_group: &MlsGroup) -> Result<Vec<GroupCapabilities>, EngineError> {
-    let mut leaves = crate::app_components::ratchet_tree_leaves(mls_group.export_ratchet_tree())?
-        .iter()
-        .map(capabilities_of_leaf)
+    let mut leaves = crate::app_components::group_tree_leaves(mls_group)
+        .map(|(_, leaf)| capabilities_of_leaf(leaf))
         .collect::<Vec<_>>();
     if let Some(staged) = mls_group.pending_commit() {
         leaves.extend(

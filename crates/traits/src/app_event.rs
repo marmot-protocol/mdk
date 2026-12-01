@@ -319,20 +319,27 @@ pub fn canonical_event_id(
     tags: &[Vec<String>],
     content: &str,
 ) -> String {
-    let preimage = Value::Array(vec![
-        Value::from(0u8),
-        Value::from(pubkey),
-        Value::from(created_at),
-        Value::from(kind),
-        Value::Array(
-            tags.iter()
-                .map(|tag| Value::Array(tag.iter().map(|v| Value::from(v.as_str())).collect()))
-                .collect(),
-        ),
-        Value::from(content),
-    ]);
-    let bytes = serde_json::to_vec(&preimage).expect("event id preimage serialization cannot fail");
-    hex::encode(Sha256::digest(bytes))
+    // serde_json writes a tuple as a JSON array, so this streams the same
+    // compact bytes `serde_json::to_vec` of the array value would, straight
+    // into the hash.
+    let mut hasher = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut hasher, &(0u8, pubkey, created_at, kind, tags, content))
+        .expect("event id preimage serialization cannot fail");
+    hex::encode(hasher.0.finalize())
+}
+
+/// An [`std::io::Write`] that feeds everything written into a SHA-256.
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Decoded body of a kind-1210 group system event (`content` JSON).
@@ -654,6 +661,73 @@ mod tests {
             event.validate_sender(&"dd".repeat(32)),
             Err(MarmotAppEventError::PubkeyMismatch { .. })
         ));
+    }
+
+    /// The streamed id hashes exactly the bytes `serde_json::to_vec` writes
+    /// for the preimage array value, across every JSON escape class, non-ASCII
+    /// text, empty and ragged tags, and the integer extremes.
+    #[test]
+    fn streamed_canonical_id_hashes_the_array_value_bytes() {
+        fn reference(
+            pubkey: &str,
+            created_at: u64,
+            kind: u64,
+            tags: &[Vec<String>],
+            content: &str,
+        ) -> String {
+            let preimage = Value::Array(vec![
+                Value::from(0u8),
+                Value::from(pubkey),
+                Value::from(created_at),
+                Value::from(kind),
+                Value::Array(
+                    tags.iter()
+                        .map(|tag| {
+                            Value::Array(tag.iter().map(|v| Value::from(v.as_str())).collect())
+                        })
+                        .collect(),
+                ),
+                Value::from(content),
+            ]);
+            hex::encode(Sha256::digest(serde_json::to_vec(&preimage).unwrap()))
+        }
+
+        let controls = (0u32..0x20)
+            .chain([0x7f])
+            .map(|c| char::from_u32(c).unwrap())
+            .collect::<String>();
+        let strings = [
+            String::new(),
+            "plain".to_owned(),
+            "\"quoted\" and \\back\\slash/".to_owned(),
+            controls.clone(),
+            "é 日本 🦀 e\u{301} \u{2028}\u{2029} \u{feff} \u{10ffff}".to_owned(),
+            "</script> & <tag> '".to_owned(),
+        ];
+        let tag_sets: [Vec<Vec<String>>; 4] = [
+            vec![],
+            vec![vec![]],
+            vec![
+                vec![],
+                vec![String::new()],
+                vec!["e".into(), controls.clone()],
+            ],
+            strings
+                .iter()
+                .map(|value| vec!["t".to_owned(), value.clone(), value.clone()])
+                .collect(),
+        ];
+        for value in &strings {
+            for tags in &tag_sets {
+                for (created_at, kind) in [(0, 0), (1, 9), (u64::MAX, u64::MAX)] {
+                    assert_eq!(
+                        canonical_event_id(value, created_at, kind, tags, value),
+                        reference(value, created_at, kind, tags, value),
+                        "pubkey/content {value:?}, tags {tags:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `app_payload.rs` | `validate_app_payload_for_sender`: `MarmotAppEvent` sender validation; the `EpochPin` digest (`epoch_pin`, `staged_epoch_pin`) a pinned app message is checked against |
 | `group_context_view.rs` | `GroupContext` snapshot view; `exporter_secret(label, length)` returns `None` rather than truncating |
 | `snapshot_guard.rs` | `SnapshotRollbackGuard`, whose two constructors classify every rewind window (`contained`: inside a group savepoint, or on its own guard snapshot alone where the backend lacks `has_atomic_group_savepoints`; `rewind`: committing, outside any transaction), `Rewinds`, the guard-to-engine handoff of groups whose committing restore failed, and `RewindSite`, the closed set of guard sites that `openmls_projection::recover_interrupted_rewind_guard` classifies at open |
-| `mls_group_cache.rs` | `load_mls_group_in`, the one gated OpenMLS load (refuses a group whose rewind restore failed, mdk#3280); loaded `MlsGroup`s reused only while the backend's OpenMLS write generation is unchanged |
+| `mls_group_cache.rs` | `load_mls_group_in`, the one gated OpenMLS load (refuses a group whose rewind restore failed, mdk#3280); loaded `MlsGroup`s reused only while the backend's per-group OpenMLS write generation (`mls_group_write_generation`) is unchanged; LRU-evicted past 32 groups |
 | `bounded_id_set.rs` | Capacity-bounded FIFO caches (`seen_message_ids`, `sent_message_ids`); durable `MessageRecord` store stays authoritative |
 | `wire_format.rs` | `PURE_PLAINTEXT_WIRE_FORMAT_POLICY` + `WIRE_FORMAT_POLICY_REVIEW_REQUIRED` grep marker |
 | `canonicalization.rs` | Executable post-peeling canonicalization-contract model |

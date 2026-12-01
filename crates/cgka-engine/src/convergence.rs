@@ -84,14 +84,17 @@ pub struct BranchCandidate {
 
 impl BranchCandidate {
     pub fn score(&self, policy: &ConvergencePolicy) -> BranchScore {
+        // One grouping of the witnesses serves the quorum, its depth boost
+        // and the witness score.
+        let by_epoch = witnesses_by_epoch(&self.app_witnesses);
+        let witness_quorum_met = witness_quorum_met(&by_epoch, policy);
+        let valid_commit_depth = self.tip_epoch.saturating_sub(self.fork_epoch);
         BranchScore {
-            valid_commit_depth: self.tip_epoch.saturating_sub(self.fork_epoch),
-            effective_commit_depth: self
-                .tip_epoch
-                .saturating_sub(self.fork_epoch)
-                .saturating_add(witness_depth_boost(self, policy)),
-            witness_quorum_met: witness_quorum_met(&self.app_witnesses, policy),
-            app_witness_score: app_witness_score(&self.app_witnesses, policy),
+            valid_commit_depth,
+            effective_commit_depth: valid_commit_depth
+                .saturating_add(witness_depth_boost(witness_quorum_met, policy)),
+            witness_quorum_met,
+            app_witness_score: app_witness_score(&by_epoch, policy),
             tip_priority: self.tip_priority,
             tip_committer: self.tip_committer.clone(),
             tip_digest: self.tip_digest,
@@ -129,10 +132,21 @@ pub fn select_canonical_branch<'a>(
     candidates: &'a [BranchCandidate],
     policy: &ConvergencePolicy,
 ) -> Option<&'a BranchCandidate> {
-    candidates
-        .iter()
-        .filter(|candidate| is_branch_eligible(current_tip_epoch, candidate, policy))
-        .max_by(|a, b| compare_scores(&a.score(policy), &b.score(policy)))
+    best_scored(
+        candidates
+            .iter()
+            .filter(|candidate| is_branch_eligible(current_tip_epoch, candidate, policy))
+            .map(|candidate| (candidate, candidate.score(policy))),
+    )
+    .map(|(candidate, _)| candidate)
+}
+
+/// The best-scoring entry, each score computed once by the caller. Ties go to
+/// the last best entry, as `Iterator::max_by` breaks them.
+fn best_scored<C, S: std::borrow::Borrow<BranchScore>>(
+    scored: impl Iterator<Item = (C, S)>,
+) -> Option<(C, S)> {
+    scored.max_by(|a, b| compare_scores(a.1.borrow(), b.1.borrow()))
 }
 
 fn compare_scores(a: &BranchScore, b: &BranchScore) -> Ordering {
@@ -200,12 +214,19 @@ pub fn select_canonical_branch_traced(
     // Order the trace by branch id so it is a pure function of the candidate
     // *set*: distributed convergence must be input-order independent, and the
     // trace is part of `CanonicalizationResult` equality. Branch ids are unique.
-    let mut ordered: Vec<&BranchCandidate> = candidates.iter().collect();
-    ordered.sort_by(|a, b| a.id.cmp(&b.id));
+    // Each candidate is scored once; selection, the runner-up and the trace
+    // all read these.
+    let scores: Vec<BranchScore> = candidates
+        .iter()
+        .map(|candidate| candidate.score(policy))
+        .collect();
+    let mut ordered: Vec<(&BranchCandidate, &BranchScore)> =
+        candidates.iter().zip(&scores).collect();
+    ordered.sort_by(|a, b| a.0.id.cmp(&b.0.id));
 
     let evaluations: Vec<CandidateEvaluation> = ordered
         .iter()
-        .map(|candidate| {
+        .map(|&(candidate, score)| {
             let eligible = is_branch_eligible(current_tip_epoch, candidate, policy);
             let mut rejection_reasons = Vec::new();
             if !eligible {
@@ -227,32 +248,35 @@ pub fn select_canonical_branch_traced(
                 app_witnesses,
                 eligible,
                 rejection_reasons,
-                score: candidate.score(policy),
+                score: score.clone(),
             }
         })
         .collect();
 
-    let selected = select_canonical_branch(current_tip_epoch, candidates, policy);
-    let selected_branch_id = selected.map(|branch| branch.id.clone());
+    // `select_canonical_branch`, over the scores above: same candidates, same
+    // (input) order, so the same tie-break.
+    let selected = best_scored(
+        candidates
+            .iter()
+            .zip(&scores)
+            .filter(|(candidate, _)| is_branch_eligible(current_tip_epoch, candidate, policy)),
+    );
+    let selected_branch_id = selected.map(|(branch, _)| branch.id.clone());
 
     let mut rule_trace = Vec::new();
-    if let Some(winner) = selected {
+    if let Some((winner, winner_score)) = selected {
         // Runner-up = the best eligible candidate other than the winner, drawn
         // from the branch-id-ordered set so it is deterministic. The decisive
         // rule is the first one where the winner's score differs.
-        let runner_up = ordered
-            .iter()
-            .copied()
-            .filter(|candidate| is_branch_eligible(current_tip_epoch, candidate, policy))
-            .filter(|candidate| candidate.id != winner.id)
-            .max_by(|a, b| compare_scores(&a.score(policy), &b.score(policy)));
-        if let Some(other) = runner_up {
-            rule_trace = build_rule_trace(
-                &winner.score(policy),
-                &other.score(policy),
-                &winner.id,
-                &other.id,
-            );
+        let runner_up = best_scored(
+            ordered
+                .iter()
+                .copied()
+                .filter(|(candidate, _)| is_branch_eligible(current_tip_epoch, candidate, policy))
+                .filter(|(candidate, _)| candidate.id != winner.id),
+        );
+        if let Some((other, other_score)) = runner_up {
+            rule_trace = build_rule_trace(winner_score, other_score, &winner.id, &other.id);
         }
     }
 
@@ -340,39 +364,214 @@ fn build_rule_trace(
         .collect()
 }
 
-fn witness_depth_boost(branch: &BranchCandidate, policy: &ConvergencePolicy) -> u64 {
-    if witness_quorum_met(&branch.app_witnesses, policy) {
+fn witness_depth_boost(witness_quorum_met: bool, policy: &ConvergencePolicy) -> u64 {
+    if witness_quorum_met {
         policy.max_witness_override_depth
     } else {
         0
     }
 }
 
-fn witness_quorum_met(witnesses: &[AppWitness], policy: &ConvergencePolicy) -> bool {
+fn witness_quorum_met(
+    by_epoch: &BTreeMap<u64, BTreeSet<&[u8]>>,
+    policy: &ConvergencePolicy,
+) -> bool {
     if policy.witness_quorum_senders_per_epoch == 0 || policy.witness_quorum_epochs == 0 {
         return false;
     }
-    witnesses_by_epoch(witnesses)
+    by_epoch
         .values()
         .filter(|senders| senders.len() >= policy.witness_quorum_senders_per_epoch)
         .count()
         >= policy.witness_quorum_epochs
 }
 
-fn app_witness_score(witnesses: &[AppWitness], policy: &ConvergencePolicy) -> usize {
-    witnesses_by_epoch(witnesses)
+fn app_witness_score(
+    by_epoch: &BTreeMap<u64, BTreeSet<&[u8]>>,
+    policy: &ConvergencePolicy,
+) -> usize {
+    by_epoch
         .values()
         .map(|senders| senders.len().min(policy.witness_quorum_senders_per_epoch))
         .sum()
 }
 
-fn witnesses_by_epoch(witnesses: &[AppWitness]) -> BTreeMap<u64, BTreeSet<Vec<u8>>> {
-    let mut by_epoch: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+/// Distinct senders per epoch, borrowed from `witnesses`.
+fn witnesses_by_epoch(witnesses: &[AppWitness]) -> BTreeMap<u64, BTreeSet<&[u8]>> {
+    let mut by_epoch: BTreeMap<u64, BTreeSet<&[u8]>> = BTreeMap::new();
     for witness in witnesses {
         by_epoch
             .entry(witness.epoch)
             .or_default()
-            .insert(witness.sender.clone());
+            .insert(witness.sender.as_slice());
     }
     by_epoch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scoring as it stood before scores were computed once per candidate,
+    /// kept as the reference the faster path must match.
+    fn reference_score(branch: &BranchCandidate, policy: &ConvergencePolicy) -> BranchScore {
+        fn by_epoch(witnesses: &[AppWitness]) -> BTreeMap<u64, BTreeSet<Vec<u8>>> {
+            let mut by_epoch: BTreeMap<u64, BTreeSet<Vec<u8>>> = BTreeMap::new();
+            for witness in witnesses {
+                by_epoch
+                    .entry(witness.epoch)
+                    .or_default()
+                    .insert(witness.sender.clone());
+            }
+            by_epoch
+        }
+        let quorum = |witnesses: &[AppWitness]| {
+            policy.witness_quorum_senders_per_epoch != 0
+                && policy.witness_quorum_epochs != 0
+                && by_epoch(witnesses)
+                    .values()
+                    .filter(|senders| senders.len() >= policy.witness_quorum_senders_per_epoch)
+                    .count()
+                    >= policy.witness_quorum_epochs
+        };
+        let boost = if quorum(&branch.app_witnesses) {
+            policy.max_witness_override_depth
+        } else {
+            0
+        };
+        BranchScore {
+            valid_commit_depth: branch.tip_epoch.saturating_sub(branch.fork_epoch),
+            effective_commit_depth: branch
+                .tip_epoch
+                .saturating_sub(branch.fork_epoch)
+                .saturating_add(boost),
+            witness_quorum_met: quorum(&branch.app_witnesses),
+            app_witness_score: by_epoch(&branch.app_witnesses)
+                .values()
+                .map(|senders| senders.len().min(policy.witness_quorum_senders_per_epoch))
+                .sum(),
+            tip_priority: branch.tip_priority,
+            tip_committer: branch.tip_committer.clone(),
+            tip_digest: branch.tip_digest,
+        }
+    }
+
+    /// Selection as it stood: every comparison rescored both sides.
+    fn reference_best<'a>(
+        candidates: impl Iterator<Item = &'a BranchCandidate>,
+        policy: &ConvergencePolicy,
+    ) -> Option<&'a BranchCandidate> {
+        candidates
+            .max_by(|a, b| compare_scores(&reference_score(a, policy), &reference_score(b, policy)))
+    }
+
+    /// Small deterministic generator; the narrow value ranges force equal
+    /// scores, equal tips and duplicate witnesses.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    /// Scores, the selected branch, every traced score and the runner-up rule
+    /// trace match the reference, ties included.
+    #[test]
+    fn scoring_once_selects_and_traces_like_rescoring_every_comparison() {
+        let policies = [
+            ConvergencePolicy::default(),
+            ConvergencePolicy {
+                witness_quorum_senders_per_epoch: 0,
+                ..ConvergencePolicy::default()
+            },
+            ConvergencePolicy {
+                witness_quorum_senders_per_epoch: 1,
+                witness_quorum_epochs: 2,
+                max_witness_override_depth: 2,
+                ..ConvergencePolicy::default()
+            },
+        ];
+        let mut rng = Lcg(0x3804);
+        for case in 0..3_000 {
+            let policy = &policies[case % policies.len()];
+            let candidates = (0..rng.below(5))
+                .map(|index| {
+                    let fork_epoch = rng.below(3);
+                    BranchCandidate {
+                        id: format!("branch-{index}"),
+                        fork_epoch,
+                        tip_epoch: fork_epoch + rng.below(3),
+                        tip_priority: if rng.below(2) == 0 {
+                            CommitOrderingPriority::Ordinary
+                        } else {
+                            CommitOrderingPriority::Privileged
+                        },
+                        tip_committer: vec![u8::try_from(rng.below(2)).unwrap()],
+                        tip_digest: [u8::try_from(rng.below(2)).unwrap(); 32],
+                        app_witnesses: (0..rng.below(5))
+                            .map(|_| AppWitness {
+                                epoch: rng.below(2),
+                                sender: vec![u8::try_from(rng.below(3)).unwrap()],
+                            })
+                            .collect(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            // Input order is not branch-id order, so the two orders differ.
+            let mut candidates = candidates;
+            candidates.reverse();
+            let current_tip_epoch = rng.below(8);
+            let eligible = |candidate: &&BranchCandidate| {
+                is_branch_eligible(current_tip_epoch, candidate, policy)
+            };
+
+            for candidate in &candidates {
+                assert_eq!(candidate.score(policy), reference_score(candidate, policy));
+            }
+            let expected = reference_best(candidates.iter().filter(eligible), policy);
+            assert_eq!(
+                select_canonical_branch(current_tip_epoch, &candidates, policy).map(|b| &b.id),
+                expected.map(|b| &b.id),
+                "case {case}"
+            );
+
+            let trace = select_canonical_branch_traced(current_tip_epoch, &candidates, policy);
+            assert_eq!(trace.selected_branch_id.as_ref(), expected.map(|b| &b.id));
+            for evaluation in &trace.candidates {
+                let candidate = candidates
+                    .iter()
+                    .find(|candidate| candidate.id == evaluation.branch_id)
+                    .unwrap();
+                assert_eq!(evaluation.score, reference_score(candidate, policy));
+            }
+            let mut by_id = candidates.iter().collect::<Vec<_>>();
+            by_id.sort_by(|a, b| a.id.cmp(&b.id));
+            let expected_rules = expected
+                .and_then(|winner| {
+                    reference_best(
+                        by_id
+                            .into_iter()
+                            .filter(eligible)
+                            .filter(|candidate| candidate.id != winner.id),
+                        policy,
+                    )
+                    .map(|other| (winner, other))
+                })
+                .map(|(winner, other)| {
+                    build_rule_trace(
+                        &reference_score(winner, policy),
+                        &reference_score(other, policy),
+                        &winner.id,
+                        &other.id,
+                    )
+                })
+                .unwrap_or_default();
+            assert_eq!(trace.rule_trace, expected_rules, "case {case}");
+        }
+    }
 }

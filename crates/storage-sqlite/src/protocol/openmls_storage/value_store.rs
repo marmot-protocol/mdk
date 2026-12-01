@@ -189,6 +189,17 @@ impl Serialize for SerializedList {
 }
 
 impl SqliteOpenMlsStorage {
+    /// Record a write before making it. A row with a `group_key` belongs to
+    /// that group's loadable state alone, so only its generation moves; a row
+    /// without one (a KeyPackage, a key pair, a PSK) is never part of what
+    /// `MlsGroup::load` reads, so no group's generation moves.
+    fn note_write(&self, group_key: Option<&[u8]>) {
+        match group_key {
+            Some(group_key) => self.connection.note_openmls_group_write(group_key),
+            None => self.connection.note_openmls_write_keeping_group_state(),
+        }
+    }
+
     fn write_serialized_value(
         &self,
         label: OpenMlsValueLabel,
@@ -200,7 +211,7 @@ impl SqliteOpenMlsStorage {
         let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.note_write(group_key.as_deref());
             write_value_on_connection(
                 &conn,
                 label,
@@ -217,7 +228,7 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                self.note_write(group_key.as_deref());
                 write_value_on_connection(
                     &tx,
                     label,
@@ -292,7 +303,7 @@ impl SqliteOpenMlsStorage {
             // and let the owning transaction handle retry/rollback. Retrying a
             // single statement inside someone else's transaction would corrupt it.
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.note_write(group_key.as_deref());
             append_entity_on_connection(
                 &conn,
                 label,
@@ -308,7 +319,7 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                self.note_write(group_key.as_deref());
                 append_entity_on_connection(
                     &tx,
                     label,
@@ -339,7 +350,7 @@ impl SqliteOpenMlsStorage {
         if self.connection.is_current_thread_transaction_owner() {
             // Inside a broader engine-owned OpenMLS transaction: see append_entity.
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.note_write(group_key.as_deref());
             remove_entity_on_connection(
                 &conn,
                 label,
@@ -353,7 +364,7 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                self.note_write(group_key.as_deref());
                 remove_entity_on_connection(
                     &tx,
                     label,
@@ -441,11 +452,22 @@ impl SqliteOpenMlsStorage {
         label: OpenMlsValueLabel,
         key: Vec<u8>,
     ) -> Result<(), SqliteOpenMlsStorageError> {
+        self.delete_value_in(label, key, None)
+    }
+
+    /// [`Self::delete_value`] for a row written with `group_key`, so only
+    /// that group's generation moves.
+    pub(in crate::protocol::openmls_storage) fn delete_value_in(
+        &self,
+        label: OpenMlsValueLabel,
+        key: Vec<u8>,
+        group_key: Option<&[u8]>,
+    ) -> Result<(), SqliteOpenMlsStorageError> {
         let storage_key = build_key(label.as_bytes(), key.clone());
         let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.note_write(group_key);
             delete_value_on_connection(&conn, storage_key.as_slice())?;
             delete_value_on_connection(&conn, legacy_storage_key.as_slice())?;
             Ok(())
@@ -456,7 +478,7 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                self.note_write(group_key);
                 delete_value_on_connection(&tx, storage_key.as_slice())?;
                 delete_value_on_connection(&tx, legacy_storage_key.as_slice())?;
                 tx.commit()?;
@@ -472,7 +494,8 @@ impl SqliteOpenMlsStorage {
         label: OpenMlsValueLabel,
         group_id: &GroupId,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        self.delete_value(label, Self::group_key(group_id)?)
+        let group_key = Self::group_key(group_id)?;
+        self.delete_value_in(label, group_key.clone(), Some(&group_key))
     }
 
     pub(in crate::protocol::openmls_storage) fn delete_group_labels<
@@ -493,7 +516,7 @@ impl SqliteOpenMlsStorage {
         // of starting a nested SQLite transaction.
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.connection.note_openmls_group_write(&group_key);
             delete_group_labels_on_connection(&conn, group_key.as_slice(), labels)?;
             Ok(())
         } else {
@@ -502,7 +525,7 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                self.connection.note_openmls_group_write(&group_key);
                 delete_group_labels_on_connection(&tx, group_key.as_slice(), labels)?;
                 tx.commit()?;
                 Ok(())

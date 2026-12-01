@@ -1,5 +1,6 @@
 use crate::{SqliteResultExt, base::migrations};
 use cgka_traits::storage::{StorageError, StorageResult};
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -614,6 +615,13 @@ struct SharedConnectionInner {
     /// Bumped before every write to `openmls_values` and on every rollback;
     /// see `StorageProvider::mls_write_generation`.
     openmls_writes: AtomicU64,
+    /// Bumped with `openmls_writes` on every write no single group's
+    /// OpenMLS rows own (rollbacks, restores, wipes, raw deletes): it moves
+    /// every group's `StorageProvider::mls_group_write_generation`.
+    openmls_global_invalidations: AtomicU64,
+    /// Writes to each group's OpenMLS rows, keyed by their `group_key`
+    /// column. An entry is never removed, so a count never repeats.
+    openmls_group_writes: Mutex<HashMap<Vec<u8>, u64>>,
     /// A WAL truncate after a compaction or page reclaim found a reader on
     /// another connection and did not finish. Only changed with this
     /// connection locked, by the attempt it describes.
@@ -660,6 +668,8 @@ impl SharedConnection {
                 transaction_waiters: std::sync::atomic::AtomicUsize::new(0),
                 post_commit: Mutex::new(Vec::new()),
                 openmls_writes: AtomicU64::new(0),
+                openmls_global_invalidations: AtomicU64::new(0),
+                openmls_group_writes: Mutex::new(HashMap::new()),
                 wal_truncate_pending: AtomicBool::new(false),
                 serial: NEXT_CONNECTION_SERIAL.fetch_add(1, Ordering::Relaxed),
                 #[cfg(any(test, feature = "test-support"))]
@@ -809,12 +819,59 @@ impl SharedConnection {
 
     /// Record a write to the OpenMLS store while holding the connection lock,
     /// before mutation so a partial failure invalidates cached objects too.
+    /// Moves every group's generation: use it for a write that is not
+    /// confined to one group's OpenMLS rows (a rollback, a restore, a wipe).
     pub(crate) fn note_openmls_write(&self) {
+        self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .openmls_global_invalidations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// [`Self::note_openmls_write`] for a write confined to the OpenMLS rows
+    /// whose `group_key` column is `group_key`: it moves only that group's
+    /// generation (and the connection-wide one).
+    pub(crate) fn note_openmls_group_write(&self, group_key: &[u8]) {
+        self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
+        let mut writes = self
+            .inner
+            .openmls_group_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match writes.get_mut(group_key) {
+            Some(count) => *count = count.wrapping_add(1),
+            None => {
+                writes.insert(group_key.to_vec(), 1);
+            }
+        }
+    }
+
+    /// [`Self::note_openmls_write`] for a write that leaves every group's
+    /// loadable OpenMLS state as it was: a row no group owns (a KeyPackage,
+    /// a signature or encryption key pair, a PSK), or a retained snapshot
+    /// or checkpoint. Moves only the connection-wide generation.
+    pub(crate) fn note_openmls_write_keeping_group_state(&self) {
         self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn openmls_write_generation(&self) -> u64 {
         self.inner.openmls_writes.load(Ordering::Relaxed)
+    }
+
+    /// The writes that can have changed the group's loadable OpenMLS state
+    /// on this connection: its own writes plus every global invalidation.
+    /// Both only grow, so their wrapping sum moves whenever either does.
+    pub(crate) fn openmls_group_write_generation(&self, group_key: &[u8]) -> u64 {
+        let writes = self
+            .inner
+            .openmls_group_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let own = writes.get(group_key).copied().unwrap_or(0);
+        self.inner
+            .openmls_global_invalidations
+            .load(Ordering::Relaxed)
+            .wrapping_add(own)
     }
 
     /// Install or remove the test fault every snapshot restore runs first.

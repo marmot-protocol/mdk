@@ -52,7 +52,7 @@ pub(super) fn release(
     name: &str,
 ) -> StorageResult<()> {
     let conn = store.lock()?;
-    store.connection.note_openmls_write();
+    store.connection.note_openmls_write_keeping_group_state();
     let changed = conn
         .execute_cached(
             "DELETE FROM cgka_group_snapshots

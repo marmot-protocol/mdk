@@ -138,7 +138,8 @@ impl GroupStorage for SqliteAccountStorage {
         // Joins a caller's `with_transaction` rather than beginning its own.
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.connection
+                .note_openmls_group_write(&mls_group_key(id)?);
             if delete_group_tx(&conn, id)? == 0 {
                 return Err(StorageError::NotFound);
             }

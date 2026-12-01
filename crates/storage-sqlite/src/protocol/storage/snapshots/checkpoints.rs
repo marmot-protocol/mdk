@@ -15,7 +15,7 @@ pub(super) fn create_group_state_checkpoint(
 ) -> StorageResult<()> {
     if store.connection.is_current_thread_transaction_owner() {
         let conn = store.lock()?;
-        store.connection.note_openmls_write();
+        store.connection.note_openmls_write_keeping_group_state();
         return create_on_connection(&conn, group_id, checkpoint);
     }
     retry_on_busy(|| {
@@ -23,7 +23,7 @@ pub(super) fn create_group_state_checkpoint(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
-        store.connection.note_openmls_write();
+        store.connection.note_openmls_write_keeping_group_state();
         create_on_connection(&tx, group_id, checkpoint)?;
         tx.commit().storage()
     })
@@ -158,7 +158,7 @@ pub(super) fn release_group_state_checkpoint(
 ) -> StorageResult<()> {
     let delete = || {
         let conn = store.lock()?;
-        store.connection.note_openmls_write();
+        store.connection.note_openmls_write_keeping_group_state();
         let deleted = conn
             .execute_cached(
                 "DELETE FROM cgka_group_state_checkpoints

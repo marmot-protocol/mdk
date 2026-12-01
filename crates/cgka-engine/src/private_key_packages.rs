@@ -19,7 +19,7 @@
 
 use crate::engine::Engine;
 use crate::key_package::{
-    KeyPackageMetadata, key_package_device_tag_claim, key_package_metadata, key_package_ref,
+    KeyPackageMetadata, decoded_key_package_metadata, key_package_device_tag_claim, key_package_ref,
 };
 use cgka_traits::app_components::{
     DeviceRosterV1, DeviceSlotId, DeviceTagClaim, NOSTR_ROUTING_MAX_RELAYS,
@@ -400,11 +400,11 @@ pub fn validate_received_private_key_package(
 ) -> Result<KeyPackageMetadata, EngineError> {
     let refused =
         |reason: &str| EngineError::Other(format!("private KeyPackage refused: {reason}"));
-    let metadata = key_package_metadata(key_package)?;
+    let (decoded, metadata) = decoded_key_package_metadata(key_package)?;
     if metadata.credential_identity_hex != hex::encode(account.as_slice()) {
         return Err(refused("another account"));
     }
-    if key_package_device_tag_claim(key_package, roster)? != DeviceTagClaim::Device(*from) {
+    if key_package_device_tag_claim(&decoded, roster)? != DeviceTagClaim::Device(*from) {
         return Err(refused("not tagged as the sender's"));
     }
     if metadata.last_resort {

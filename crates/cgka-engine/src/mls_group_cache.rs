@@ -3,9 +3,11 @@
 //! `MlsGroup::load` is 13 storage reads plus a ratchet-tree decode that grows
 //! with the member count, and the send, receive, and group-read paths each
 //! paid it on every call. An entry is reused only while the storage backend's
-//! OpenMLS write generation is unchanged since the entry was stored, so a
-//! write through a freshly loaded group, a snapshot restore, or a rolled-back
-//! transaction invalidates it without any call-site bookkeeping.
+//! OpenMLS write generation for that group
+//! (`StorageProvider::mls_group_write_generation`) is unchanged since the
+//! entry was stored, so a write through a freshly loaded group, a snapshot
+//! restore, or a rolled-back transaction invalidates it without any call-site
+//! bookkeeping. A write to another group's state leaves the entry alone.
 //!
 //! Protocol: `take` removes the entry for the duration of an operation and
 //! records the generation it saw. `return_unmodified` stores the object back
@@ -14,16 +16,13 @@
 //! operation that wrote through the object, and only if no other connection
 //! committed meanwhile. An error path after a write drops the object.
 //!
-//! The generation is one counter per storage connection plus SQLite's
-//! `data_version`, which moves on commits from other connections and
+//! The generation is the group's write count on the storage connection
+//! (plus every write that moves all groups: rollbacks, restores, wipes) and
+//! SQLite's `data_version`, which moves on commits from other connections and
 //! processes. What it cannot see is a second writer on the same connection
 //! touching this group's state during an operation; the engine is the only
 //! writer of group state on its connection and is single-threaded per
 //! account, so that case does not arise.
-//!
-//! ponytail: one counter for the whole connection, so a write for one group
-//! evicts every other group's entry; per-group counters if an account works
-//! many groups at once.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -35,8 +34,7 @@ use openmls::group::MlsGroup;
 
 use crate::engine::Engine;
 
-/// ponytail: whole-map clear at the cap; an LRU only matters once an account
-/// actively works more groups than this at once.
+/// Entries kept at once; storing one more evicts the least recently used.
 const MAX_CACHED_MLS_GROUPS: usize = 32;
 
 /// The half of a generation that comes from other connections and processes;
@@ -48,11 +46,20 @@ fn foreign_half(generation: u64) -> u64 {
 struct CachedMlsGroup {
     generation: u64,
     group: MlsGroup,
+    /// When the entry was last stored; the smallest is evicted first.
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct CacheEntries {
+    entries: HashMap<GroupId, CachedMlsGroup>,
+    /// Source of `last_used` stamps; only grows.
+    clock: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct MlsGroupCache {
-    entries: Mutex<HashMap<GroupId, CachedMlsGroup>>,
+    entries: Mutex<CacheEntries>,
     /// Generation observed when each in-flight group was taken.
     taken: Mutex<HashMap<GroupId, u64>>,
 }
@@ -62,6 +69,7 @@ impl MlsGroupCache {
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .entries
             .remove(group_id);
         self.taken
             .lock()
@@ -74,6 +82,7 @@ impl MlsGroupCache {
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .entries
             .contains_key(group_id)
             || self
                 .taken
@@ -83,14 +92,41 @@ impl MlsGroupCache {
     }
 
     fn store(&self, group_id: &GroupId, generation: u64, group: MlsGroup) {
-        let mut entries = self
+        let mut cache = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entries.len() >= MAX_CACHED_MLS_GROUPS && !entries.contains_key(group_id) {
-            entries.clear();
+        if cache.entries.len() >= MAX_CACHED_MLS_GROUPS
+            && !cache.entries.contains_key(group_id)
+            && let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(id, _)| id.clone())
+        {
+            cache.entries.remove(&oldest);
         }
-        entries.insert(group_id.clone(), CachedMlsGroup { generation, group });
+        cache.clock += 1;
+        let last_used = cache.clock;
+        cache.entries.insert(
+            group_id.clone(),
+            CachedMlsGroup {
+                generation,
+                group,
+                last_used,
+            },
+        );
+    }
+
+    /// Remove and return the entry for `group_id` if it is still current.
+    fn take_current(&self, group_id: &GroupId, generation: u64) -> Option<MlsGroup> {
+        let cached = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .remove(group_id)?;
+        (cached.generation == generation).then_some(cached.group)
     }
 
     fn taken_at(&self, group_id: &GroupId) -> Option<u64> {
@@ -150,7 +186,7 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// The group's `MlsGroup`: the cached object when nothing has written to
-    /// the OpenMLS store since it was stored, otherwise a fresh load through
+    /// the group's OpenMLS state since it was stored, otherwise a fresh load through
     /// [`Self::load_mls_group_in`]. `None` for an unknown group.
     pub(crate) fn take_mls_group(
         &self,
@@ -160,23 +196,15 @@ impl<S: StorageProvider> Engine<S> {
         self.refuse_failed_rewind_restore(group_id)?;
         // Sampled before the load so a write that lands during the load still
         // invalidates the object on return.
-        let generation = self.storage.mls_write_generation();
+        let generation = self.storage.mls_group_write_generation(group_id);
         if let Some(generation) = generation {
             self.mls_group_cache
                 .taken
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(group_id.clone(), generation);
-            let cached = self
-                .mls_group_cache
-                .entries
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(group_id);
-            if let Some(cached) = cached
-                && cached.generation == generation
-            {
-                return Ok(Some(cached.group));
+            if let Some(group) = self.mls_group_cache.take_current(group_id, generation) {
+                return Ok(Some(group));
             }
         }
         self.load_mls_group_in(self.storage.mls_storage(), group_id)
@@ -187,7 +215,7 @@ impl<S: StorageProvider> Engine<S> {
     /// an object derived from the earlier state is never tagged as current.
     pub(crate) fn return_mls_group(&self, group_id: &GroupId, group: MlsGroup) {
         let taken = self.mls_group_cache.taken_at(group_id);
-        let Some(now) = self.storage.mls_write_generation() else {
+        let Some(now) = self.storage.mls_group_write_generation(group_id) else {
             return;
         };
         if taken.is_none_or(|taken| foreign_half(taken) != foreign_half(now)) {
@@ -197,11 +225,12 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Store `group` after an operation that did not write through it. Kept
-    /// only if nothing at all wrote to the OpenMLS store since the take, which
-    /// makes this safe on every early exit regardless of what else ran.
+    /// only if nothing wrote to the group's OpenMLS state (or moved every
+    /// group's) since the take, which makes this safe on every early exit
+    /// regardless of what else ran.
     pub(crate) fn return_unmodified_mls_group(&self, group_id: &GroupId, group: MlsGroup) {
         let taken = self.mls_group_cache.taken_at(group_id);
-        let Some(now) = self.storage.mls_write_generation() else {
+        let Some(now) = self.storage.mls_group_write_generation(group_id) else {
             return;
         };
         if taken != Some(now) {
@@ -238,8 +267,119 @@ mod tests {
     use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
     use storage_sqlite::{SqlCipherKey, SqliteAccountStorage};
 
+    use super::{MAX_CACHED_MLS_GROUPS, MlsGroupCache};
+    use crate::Engine;
     use crate::distributed_convergence::tests::test_engine_with_storage;
     use crate::provider::EngineOpenMlsProvider;
+    use cgka_traits::types::GroupId;
+
+    async fn create_confirmed_group(engine: &mut Engine<SqliteAccountStorage>) -> GroupId {
+        let (group_id, created) = engine
+            .create_group(CreateGroupRequest {
+                name: "cache".into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        let SendResult::GroupCreated { pending, .. } = created else {
+            panic!("expected a legacy creation");
+        };
+        engine.confirm_published(pending).await.unwrap();
+        group_id
+    }
+
+    /// Whether `group_id`'s cached object would be served by the next take:
+    /// stored, and stored at the group's current generation. Puts it back.
+    fn serves_cached(engine: &Engine<SqliteAccountStorage>, group_id: &GroupId) -> bool {
+        let generation = engine.storage.mls_group_write_generation(group_id).unwrap();
+        let Some(group) = engine.mls_group_cache.take_current(group_id, generation) else {
+            return false;
+        };
+        engine.mls_group_cache.store(group_id, generation, group);
+        true
+    }
+
+    /// A write to one group's OpenMLS state makes that group's cached object
+    /// stale and leaves every other group's cached object current.
+    #[tokio::test]
+    async fn a_write_to_one_group_keeps_other_groups_cached() {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let mut engine = test_engine_with_storage(storage.clone());
+        let written = create_confirmed_group(&mut engine).await;
+        let untouched = create_confirmed_group(&mut engine).await;
+        for group_id in [&written, &untouched] {
+            engine.with_mls_group(group_id, |_| Ok(())).unwrap();
+            assert!(serves_cached(&engine, group_id));
+        }
+
+        let mut group = MlsGroup::load(
+            storage.mls_storage(),
+            &openmls::group::GroupId::from_slice(written.as_slice()),
+        )
+        .unwrap()
+        .unwrap();
+        let configuration = group.configuration().clone();
+        group
+            .set_configuration(storage.mls_storage(), &configuration)
+            .unwrap();
+
+        assert!(
+            !serves_cached(&engine, &written),
+            "a write through another object must invalidate the written group's entry"
+        );
+        assert!(
+            serves_cached(&engine, &untouched),
+            "a write to another group must not evict this group's entry"
+        );
+    }
+
+    /// Storing past the cap evicts only the least recently stored entry.
+    #[test]
+    fn storing_past_the_cap_evicts_only_the_least_recently_used_group() {
+        use crate::engine::DEFAULT_CIPHERSUITE;
+        use openmls::prelude::{BasicCredential, CredentialWithKey, MlsGroupCreateConfig};
+        use openmls_basic_credential::SignatureKeyPair;
+
+        let provider = openmls_rust_crypto::OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(DEFAULT_CIPHERSUITE.signature_algorithm()).unwrap();
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(DEFAULT_CIPHERSUITE)
+            .build();
+        let new_group = || {
+            MlsGroup::new(
+                &provider,
+                &signer,
+                &config,
+                CredentialWithKey {
+                    credential: BasicCredential::new(b"lru".to_vec()).into(),
+                    signature_key: signer.public().into(),
+                },
+            )
+            .unwrap()
+        };
+        let id = |n: usize| GroupId::new(vec![u8::try_from(n).unwrap(); 16]);
+        let cache = MlsGroupCache::default();
+        for n in 0..MAX_CACHED_MLS_GROUPS {
+            cache.store(&id(n), 7, new_group());
+        }
+        // Using the oldest entry makes the second-stored one least recent.
+        let reused = cache.take_current(&id(0), 7).unwrap();
+        cache.store(&id(0), 7, reused);
+
+        cache.store(&id(MAX_CACHED_MLS_GROUPS), 7, new_group());
+
+        let cached = (0..=MAX_CACHED_MLS_GROUPS)
+            .filter(|n| cache.contains_group(&id(*n)))
+            .collect::<Vec<_>>();
+        let expected = (0..=MAX_CACHED_MLS_GROUPS)
+            .filter(|n| *n != 1)
+            .collect::<Vec<_>>();
+        assert_eq!(cached, expected);
+    }
 
     #[tokio::test]
     async fn group_context_tracks_storage_after_rollback_and_foreign_writes() {

@@ -312,6 +312,15 @@ fn decode_key_package(kp: &KeyPackage) -> Result<MlsKeyPackage, EngineError> {
 /// Parse and validate a transported KeyPackage enough for transport-directory
 /// publication/fetch checks.
 pub fn key_package_metadata(kp: &KeyPackage) -> Result<KeyPackageMetadata, EngineError> {
+    Ok(decoded_key_package_metadata(kp)?.1)
+}
+
+/// [`key_package_metadata`] plus the validated KeyPackage it read, for a
+/// caller that inspects the package further without decoding and verifying
+/// it a second time.
+pub(crate) fn decoded_key_package_metadata(
+    kp: &KeyPackage,
+) -> Result<(MlsKeyPackage, KeyPackageMetadata), EngineError> {
     let key_package = decode_key_package(kp)?;
     let member_id = crate::identity::validated_member_id_of_leaf(key_package.leaf_node())?;
     // Validate the account-identity proof against the KeyPackage's OWN
@@ -327,7 +336,7 @@ pub fn key_package_metadata(kp: &KeyPackage) -> Result<KeyPackageMetadata, Engin
     let capabilities =
         crate::capabilities::advertised_capabilities_of_leaf(key_package.leaf_node());
     let key_package_ref = validation_crypto::hash_ref(&key_package)?;
-    Ok(KeyPackageMetadata {
+    let metadata = KeyPackageMetadata {
         key_package_ref_hex: hex::encode(key_package_ref.as_slice()),
         credential_identity_hex: hex::encode(member_id.as_slice()),
         protocol_profile,
@@ -339,7 +348,8 @@ pub fn key_package_metadata(kp: &KeyPackage) -> Result<KeyPackageMetadata, Engin
         app_components: capabilities.app_components.ids.into_iter().collect(),
         leaf_signature_key: key_package.leaf_node().signature_key().as_slice().to_vec(),
         last_resort: key_package.last_resort(),
-    })
+    };
+    Ok((key_package, metadata))
 }
 
 /// The KeyPackageRef of an already validated KeyPackage, such as one a staged
@@ -649,12 +659,12 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         key_package: &KeyPackage,
     ) -> Result<bool, EngineError> {
-        let metadata = key_package_metadata(key_package)?;
+        let (decoded, metadata) = decoded_key_package_metadata(key_package)?;
         let caps = leaf_capabilities(&self.registry, self.ciphersuite, self.new_protocol_profile);
         let advertised = crate::capabilities::advertised_capabilities_from_caps(&caps);
         let own_tag = self.own_device_tag(&self.storage)?;
         if let Some(own_tag) = &own_tag
-            && !own_tag.reads_as_own(decode_key_package(key_package)?.leaf_node())
+            && !own_tag.reads_as_own(decoded.leaf_node())
         {
             return Ok(false);
         }
@@ -814,14 +824,18 @@ impl<S: StorageProvider> Engine<S> {
     }
 }
 
-/// Which roster slot `kp`'s leaf belongs to, as its device tag says
-/// ([`crate::device_tag::device_tag_claim`]). Tags are read only on the
-/// reader's own account's leaves; the caller checks that first.
+/// Which roster slot `key_package`'s leaf belongs to, as its device tag says
+/// ([`crate::device_tag::device_tag_claim`]), for a KeyPackage
+/// [`decoded_key_package_metadata`] already validated. Refuses it first under
+/// the invitee capability rule [`parse_invitation_key_package`] applies.
+/// Tags are read only on the reader's own account's leaves; the caller
+/// checks that first.
 pub(crate) fn key_package_device_tag_claim(
-    kp: &KeyPackage,
+    key_package: &MlsKeyPackage,
     roster: &cgka_traits::app_components::DeviceRosterV1,
 ) -> Result<cgka_traits::app_components::DeviceTagClaim, EngineError> {
-    let key_package = parse_invitation_key_package(kp)?;
+    let member = crate::identity::validated_member_id_of_leaf(key_package.leaf_node())?;
+    validate_invitee_capabilities(key_package, member)?;
     Ok(crate::device_tag::device_tag_claim(
         key_package.leaf_node(),
         roster,

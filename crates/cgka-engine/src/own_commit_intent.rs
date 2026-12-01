@@ -58,27 +58,28 @@ impl<S: StorageProvider> Engine<S> {
                 Some((SupersededIntentKind::RemoveMembers, OwnCommitBaseline::None))
             }
             SendIntent::UpdateGroupData { group_id, .. } => {
-                let mls_group = self.load_mls_group(group_id)?;
-                let (name, description) =
-                    crate::app_components::group_profile_of_group(&mls_group)?.unwrap_or_default();
+                let (name, description) = self
+                    .with_mls_group(group_id, crate::app_components::group_profile_of_group)?
+                    .unwrap_or_default();
                 Some((
                     SupersededIntentKind::GroupProfile,
                     OwnCommitBaseline::GroupProfile { name, description },
                 ))
             }
             SendIntent::UpdateAppComponents { group_id, updates } => {
-                let mls_group = self.load_mls_group(group_id)?;
-                let components = updates
-                    .iter()
-                    .map(|update| AppComponentData {
-                        component_id: update.component_id,
-                        data: crate::app_components::app_component_data_of_group(
-                            &mls_group,
-                            update.component_id,
-                        )
-                        .unwrap_or_default(),
-                    })
-                    .collect();
+                let components = self.with_mls_group(group_id, |mls_group| {
+                    Ok(updates
+                        .iter()
+                        .map(|update| AppComponentData {
+                            component_id: update.component_id,
+                            data: crate::app_components::app_component_data_of_group(
+                                mls_group,
+                                update.component_id,
+                            )
+                            .unwrap_or_default(),
+                        })
+                        .collect())
+                })?;
                 Some((
                     SupersededIntentKind::AppComponents,
                     OwnCommitBaseline::AppComponents { components },
@@ -251,9 +252,9 @@ impl<S: StorageProvider> Engine<S> {
                         None,
                     )));
                 };
-                let mls_group = self.load_mls_group(group_id)?;
-                let (current_name, current_description) =
-                    crate::app_components::group_profile_of_group(&mls_group)?.unwrap_or_default();
+                let (current_name, current_description) = self
+                    .with_mls_group(group_id, crate::app_components::group_profile_of_group)?
+                    .unwrap_or_default();
                 let name_untouched = name.is_none() || current_name == *baseline_name;
                 let description_untouched =
                     description.is_none() || current_description == *baseline_description;
@@ -295,20 +296,21 @@ impl<S: StorageProvider> Engine<S> {
                         None,
                     )));
                 };
-                let mls_group = self.load_mls_group(group_id)?;
-                let untouched = updates.iter().all(|update| {
-                    let baseline = components
-                        .iter()
-                        .find(|component| component.component_id == update.component_id)
-                        .map(|component| component.data.as_slice())
-                        .unwrap_or_default();
-                    crate::app_components::app_component_data_of_group(
-                        &mls_group,
-                        update.component_id,
-                    )
-                    .unwrap_or_default()
-                        == baseline
-                });
+                let untouched = self.with_mls_group(group_id, |mls_group| {
+                    Ok(updates.iter().all(|update| {
+                        let baseline = components
+                            .iter()
+                            .find(|component| component.component_id == update.component_id)
+                            .map(|component| component.data.as_slice())
+                            .unwrap_or_default();
+                        crate::app_components::app_component_data_of_group(
+                            mls_group,
+                            update.component_id,
+                        )
+                        .unwrap_or_default()
+                            == baseline
+                    }))
+                })?;
                 if !untouched {
                     return Ok(Some((
                         report(
@@ -333,10 +335,12 @@ impl<S: StorageProvider> Engine<S> {
                 slot,
                 expected,
             } => {
-                let mls_group = self.load_mls_group(group_id)?;
-                if crate::app_components::device_entry_of_group(&mls_group, slot).as_ref()
-                    != Some(&**expected)
-                {
+                let current = self.with_mls_group(group_id, |mls_group| {
+                    Ok(crate::app_components::device_entry_of_group(
+                        mls_group, slot,
+                    ))
+                })?;
+                if current.as_ref() != Some(&**expected) {
                     return Ok(Some((
                         report(
                             SupersededIntentOutcome::Conflict,
@@ -351,10 +355,10 @@ impl<S: StorageProvider> Engine<S> {
             SendIntent::ReplaceAccountEntry {
                 group_id, expected, ..
             } => {
-                let mls_group = self.load_mls_group(group_id)?;
-                if crate::app_components::account_entry_of_group(&mls_group).as_ref()
-                    != Some(&**expected)
-                {
+                let current = self.with_mls_group(group_id, |mls_group| {
+                    Ok(crate::app_components::account_entry_of_group(mls_group))
+                })?;
+                if current.as_ref() != Some(&**expected) {
                     return Ok(Some((
                         report(
                             SupersededIntentOutcome::Conflict,
@@ -597,8 +601,8 @@ impl<S: StorageProvider> Engine<S> {
                 "this device is no longer a member of the group",
             )));
         }
-        let mls_group = self.load_mls_group(&record.group_id)?;
-        let admins = crate::app_components::admins_of_group(&mls_group)?;
+        let admins =
+            self.with_mls_group(&record.group_id, crate::app_components::admins_of_group)?;
         let unapplied_existing_admin_grant = initial_admins.iter().any(|id| {
             !expected.contains(&hex::encode(id.as_slice()))
                 && !admins.iter().any(|admin| admin.as_slice() == id.as_slice())
@@ -622,14 +626,10 @@ impl<S: StorageProvider> Engine<S> {
                 "the requested members are already on the canonical branch",
             )));
         }
-        if let Err(error) = crate::app_components::require_admin(
-            &mls_group,
-            &record.group_id,
-            self.identity.self_id(),
-        ) {
-            if !matches!(error, EngineError::NotGroupAdmin { .. }) {
-                return Err(error);
-            }
+        // `require_admin`'s test, against the admin list read above.
+        let self_admin_key =
+            crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
+        if !admins.contains(&self_admin_key) {
             let report = report(
                 SupersededIntentOutcome::Conflict,
                 "the inviter no longer has permission to add members",
