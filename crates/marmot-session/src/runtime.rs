@@ -7672,9 +7672,12 @@ where
                 };
                 if let Some(detached_adapter) = detached_adapter.as_ref() {
                     let detached_adapter = Arc::clone(detached_adapter);
-                    OutboundPublishFuture::Detached(spawn_detached_publish(async move {
-                        publish_fanout_attempt(&*detached_adapter, attempt, commit).await
-                    }))
+                    OutboundPublishFuture::Detached(
+                        async move {
+                            publish_fanout_attempt(&*detached_adapter, attempt, commit).await
+                        }
+                        .boxed(),
+                    )
                 } else {
                     OutboundPublishFuture::Borrowed(
                         async move { publish_fanout_attempt(adapter, attempt, commit).await }
@@ -7795,7 +7798,9 @@ where
                 detached_sending = sending
                     .into_iter()
                     .filter_map(|(index, future)| {
-                        future.into_detached().map(|detached| (index, detached))
+                        future
+                            .into_detached()
+                            .map(|detached| (index, spawn_detached_publish(detached)))
                     })
                     .collect();
             } else {

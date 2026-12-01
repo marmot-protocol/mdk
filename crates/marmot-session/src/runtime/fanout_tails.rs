@@ -30,16 +30,17 @@ use std::task::Poll;
 pub(super) type DetachedPublishFuture =
     BoxFuture<'static, Result<TransportPublishReport, TransportAdapterError>>;
 
-/// Run a send that may be detached as a task of its own from its start.
+/// Keep a send running from the moment quorum detaches it.
 ///
-/// Once quorum is met, a still-pending send moves into a
-/// [`PreparedOutboundFanoutTail`] that the host adopts only after the current
-/// worker unit. As a plain future it would go unpolled until then while still
-/// queued for whatever the adapter was waiting on. A fair lock handed to it
-/// on release would then stay taken, and every later publish, including the
-/// rest of that unit, would wait behind it for good (mdk#3234). A task is
-/// always polled, so it takes and releases what it is handed. Dropping the
-/// returned future still cancels the send.
+/// A detached send goes into a [`PreparedOutboundFanoutTail`] that the host
+/// adopts only after its current worker unit. As a plain future it would go
+/// unpolled until then while still queued for whatever the adapter was
+/// waiting on. A fair lock handed to it on release would then stay taken, and
+/// every later publish, including the rest of that unit, would wait behind it
+/// for good (mdk#3234). A task is always polled, so it takes and releases
+/// what it is handed. The send was polled by its owner until now, so it
+/// started under the owner's scope; the rest runs as a host tail would.
+/// Dropping the returned future still cancels the send.
 pub(super) fn spawn_detached_publish(
     send: impl Future<Output = Result<TransportPublishReport, TransportAdapterError>> + Send + 'static,
 ) -> DetachedPublishFuture {
