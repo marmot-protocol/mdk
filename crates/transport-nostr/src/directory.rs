@@ -2286,20 +2286,21 @@ async fn strict_fetch_endpoint(
                 && chunk == 0
                 && reply.fetched_bytes == 0
                 && !cancel.is_cancelled()
-                && match reply.end {
-                    FiniteEnd::Disconnected => true,
-                    // A sent REQ that timed out may have received an unreadable
-                    // frame. Do not replace that incomplete result with EOSE.
-                    FiniteEnd::Cancelled | FiniteEnd::TimedOut | FiniteEnd::SetupFailed => {
-                        connection.socket.as_ref().is_some_and(|socket| {
-                            socket.closed.is_cancelled() && !socket.sent_req.load(Ordering::Relaxed)
-                        })
-                    }
-                    _ => false,
-                }
+                && matches!(
+                    reply.end,
+                    FiniteEnd::Disconnected
+                        | FiniteEnd::Cancelled
+                        | FiniteEnd::TimedOut
+                        | FiniteEnd::SetupFailed
+                )
+                && connection.socket.as_ref().is_some_and(|socket| {
+                    (reply.end == FiniteEnd::Disconnected || socket.closed.is_cancelled())
+                        && !socket.sent_req.load(Ordering::Relaxed)
+                })
                 && Instant::now() < deadline
             {
-                // This was a lost socket, not an incomplete relay answer.
+                // Disconnected can include a frame the transport could not
+                // decode. Only replace a read whose REQ never reached the sink.
                 let Some(fresh) =
                     StrictConnection::connect(&relay_url, key.as_ref(), deadline, &cancel).await
                 else {
@@ -2948,8 +2949,11 @@ mod tests {
                         assert!(reply.complete);
                         assert_eq!(&reply.records[0].event.id, expected);
                     }
+                    let lost = fetch().await.unwrap();
+                    assert!(!lost.complete, "a sent REQ lost before EOSE stays incomplete");
+                    assert!(lost.complete_endpoints.is_empty());
                     let reply = fetch().await.unwrap();
-                    assert!(reply.complete, "a lost reused socket needs a fresh connection");
+                    assert!(reply.complete, "the next read uses a fresh connection");
                     assert_eq!(reply.records[0].event.id, expected[1]);
                     fetch().await.unwrap();
                 }) => panic!("the last read must remain pending"),
