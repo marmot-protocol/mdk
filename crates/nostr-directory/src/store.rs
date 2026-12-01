@@ -43,6 +43,20 @@ type JournalEntries = (
     Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
 );
 
+fn eligible_in_journal(
+    evidence: &PublicKeyPackageEvidenceSnapshot,
+    fetched: &FetchedKeyPackage,
+    freshness: DirectoryFreshness,
+) -> bool {
+    evidence_allows_key_package(
+        evidence,
+        Some(&fetched.key_package_id),
+        &fetched.key_package_event_id,
+        fetched.created_at,
+        freshness,
+    )
+}
+
 fn deletion_barriers(
     record: &RelayEventRecord,
     evidence_scope: DeletionEvidenceScope,
@@ -394,8 +408,46 @@ impl<R: DirectoryResources> Directory<R> {
                     observed_at: freshness.now,
                 },
             )?;
-        self.update_directory_entry_with_options(
+        self.project_key_package(
             &fetched.account_id_hex,
+            &fetched.relay_lists,
+            replace_cross_slot,
+            freshness,
+            |evidence| eligible_in_journal(evidence, fetched, freshness).then_some(fetched),
+        )
+    }
+
+    pub(super) fn project_member_key_packages(
+        &self,
+        account_id_hex: &str,
+        relay_lists: &AccountRelayListStatus,
+        packages: &mut Vec<FetchedKeyPackage>,
+    ) -> Result<(), DirectoryError> {
+        let freshness = self.directory_freshness();
+        // The relay reads already journaled these publications. Use the same
+        // fence for the returned devices and the cache's best remaining slot.
+        self.project_key_package(
+            account_id_hex,
+            relay_lists,
+            true,
+            freshness,
+            move |evidence| {
+                packages.retain(|fetched| eligible_in_journal(evidence, fetched, freshness));
+                packages.first()
+            },
+        )
+    }
+
+    fn project_key_package<'a>(
+        &self,
+        account_id_hex: &str,
+        relay_lists: &AccountRelayListStatus,
+        replace_cross_slot: bool,
+        freshness: DirectoryFreshness,
+        select: impl FnOnce(&PublicKeyPackageEvidenceSnapshot) -> Option<&'a FetchedKeyPackage>,
+    ) -> Result<(), DirectoryError> {
+        self.update_directory_entry_with_options(
+            account_id_hex,
             "directory",
             true,
             true,
@@ -405,7 +457,7 @@ impl<R: DirectoryResources> Directory<R> {
                 };
                 let evidence = shared.key_package_evidence_snapshot(&entry.account_id_hex)?;
                 let merged_relays =
-                    merge_relay_list_status(entry.relay_lists.clone(), fetched.relay_lists.clone());
+                    merge_relay_list_status(entry.relay_lists.clone(), relay_lists.clone());
                 // A selector also owns the relay-list update. Check that the
                 // cache copies agree even if the merged entry is unchanged.
                 let mut mutated = replace_cross_slot || merged_relays != entry.relay_lists;
@@ -426,17 +478,9 @@ impl<R: DirectoryResources> Directory<R> {
                     mutated = true;
                 }
 
-                // Never admit a KeyPackage that the journal already fences
-                // (including older same-slot replays and higher-id same-second ties).
-                if !evidence_allows_key_package(
-                    &evidence,
-                    Some(fetched.key_package_id.as_str()),
-                    &fetched.key_package_event_id,
-                    fetched.created_at,
-                    freshness,
-                ) {
+                let Some(fetched) = select(&evidence) else {
                     return Ok(mutated);
-                }
+                };
 
                 match entry.key_package.as_mut() {
                     Some(cached)

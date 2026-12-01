@@ -171,7 +171,12 @@ impl AsyncRead for RelayTcp {
             // QUICKACK is transient. Rearm before TLS or WebSocket buffering hides the read.
             if let Err(error) = socket2::SockRef::from(&this.tcp).set_tcp_quickack(true) {
                 this.quickack = false;
-                tracing::debug!(%error, "disabling TCP_QUICKACK on relay socket");
+                tracing::debug!(
+                    target: "transport_nostr_adapter::network_proxy",
+                    method = "poll_read",
+                    error_kind = ?error.kind(),
+                    "disabling TCP_QUICKACK on relay socket"
+                );
             }
         }
         result

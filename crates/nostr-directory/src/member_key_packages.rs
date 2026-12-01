@@ -345,9 +345,8 @@ impl MemberKeyPackageReadCoverage {
 }
 
 struct MemberSelection {
-    packages: Vec<KeyPackage>,
+    packages: Vec<FetchedKeyPackage>,
     coverage: MemberKeyPackageReadCoverage,
-    projection: Option<FetchedKeyPackage>,
 }
 
 impl From<MemberKeyPackageResolutionStats> for MemberKeyPackagePrewarmSummary {
@@ -754,40 +753,49 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             }
         }
 
-        if purpose != MemberResolutionPurpose::Prewarm {
-            for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
-                let projection = outcome.as_mut().and_then(|result| {
-                    result
-                        .as_mut()
-                        .ok()
-                        .and_then(|selected| selected.projection.take())
-                });
-                if let Some(mut fetched) = projection {
-                    // Resolve cache handles now, including accounts opened while
-                    // the other members were still waiting for relay replies.
-                    fetched.relay_lists = target.relay_lists.clone();
-                    match self.remember_directory_key_package(&fetched) {
-                        Ok(()) => continue,
-                        Err(error) => *outcome = Some(Err(error)),
+        for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
+            if let Some(Ok(selected)) = outcome
+                && let Err(error) = self.validate_member_selection(&mut selected.packages)
+            {
+                *outcome = Some(Err(error));
+            }
+            if purpose == MemberResolutionPurpose::Prewarm {
+                continue;
+            }
+            if let Some(Ok(selected)) = outcome
+                && !selected.packages.is_empty()
+            {
+                // Open cache handles after the network waits. The projection
+                // fence also removes invalidated devices from the result.
+                match self.project_member_key_packages(
+                    &target.account_id_hex,
+                    &target.relay_lists,
+                    &mut selected.packages,
+                ) {
+                    Ok(()) => {
+                        if selected.packages.is_empty() {
+                            *outcome = Some(Err(DirectoryError::DirectoryLookupIncomplete(
+                                target.account_id_hex.clone(),
+                            )));
+                        }
+                        continue;
                     }
+                    Err(error) => *outcome = Some(Err(error)),
                 }
-                // A cancelled relay-list stage can hold a discovery-only snapshot.
-                if relay_lists_unfinished
-                    .as_ref()
-                    .is_none_or(|unfinished| unfinished.contains(&index))
-                {
-                    continue;
-                }
-                if !target.relay_lists.nip65.relays.is_empty()
-                    || !target.relay_lists.inbox.relays.is_empty()
-                    || target.relay_lists.nip65.created_at > 0
-                    || target.relay_lists.inbox.created_at > 0
-                {
-                    self.remember_directory_relay_lists(
-                        &target.account_id_hex,
-                        &target.relay_lists,
-                    )?;
-                }
+            }
+            // A cancelled relay-list stage can hold a discovery-only snapshot.
+            if relay_lists_unfinished
+                .as_ref()
+                .is_none_or(|unfinished| unfinished.contains(&index))
+            {
+                continue;
+            }
+            if !target.relay_lists.nip65.relays.is_empty()
+                || !target.relay_lists.inbox.relays.is_empty()
+                || target.relay_lists.nip65.created_at > 0
+                || target.relay_lists.inbox.created_at > 0
+            {
+                self.remember_directory_relay_lists(&target.account_id_hex, &target.relay_lists)?;
             }
         }
 
@@ -881,7 +889,12 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             let (status, selected_device_count) = match outcome {
                 Ok(selected) => {
                     let device_count = selected.packages.len() as u32;
-                    key_packages.extend(selected.packages);
+                    key_packages.extend(
+                        selected
+                            .packages
+                            .into_iter()
+                            .map(|fetched| fetched.key_package),
+                    );
                     key_package_reads.add(selected.coverage);
                     (MemberResolutionStatus::Selected, device_count)
                 }
@@ -974,58 +987,37 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         ))
     }
 
-    /// Revalidate one account's selection on the real clock, best first. A
-    /// package that expired since selection drops out; the account fails only
-    /// when none is left. Retain the best one for the commit's directory update.
-    fn accept_fetched_key_packages(
+    /// Recheck lifetime after the other members' network waits. Keep valid
+    /// devices in selection order even if some of their peers expired.
+    fn validate_member_selection(
         &self,
-        purpose: MemberResolutionPurpose,
-        selected: Vec<FetchedKeyPackage>,
-        coverage: MemberKeyPackageReadCoverage,
-    ) -> Result<MemberSelection, DirectoryError> {
-        let mut accepted = Vec::with_capacity(selected.len());
-        let mut projection = None;
+        packages: &mut Vec<FetchedKeyPackage>,
+    ) -> Result<(), DirectoryError> {
         let mut first_error = None;
-        for fetched in selected {
-            match self.validate_member_key_package_current(
-                &fetched.account_id_hex,
-                fetched.key_package.clone(),
-            ) {
-                Ok(key_package) => {
-                    if accepted.is_empty()
-                        && matches!(
-                            purpose,
-                            MemberResolutionPurpose::Commit | MemberResolutionPurpose::CommitFresh
-                        )
-                    {
-                        projection = Some(fetched);
-                    }
-                    accepted.push(key_package);
-                }
+        packages.retain(|fetched| {
+            match self.check_member_package(&fetched.account_id_hex, &fetched.key_package) {
+                Ok(()) => true,
                 Err(error) => {
                     first_error.get_or_insert(error);
+                    false
                 }
             }
-        }
+        });
         match first_error {
-            Some(error) if accepted.is_empty() => Err(error),
-            _ => Ok(MemberSelection {
-                packages: accepted,
-                coverage,
-                projection,
-            }),
+            Some(error) if packages.is_empty() => Err(error),
+            _ => Ok(()),
         }
     }
 
-    fn validate_member_key_package_current(
+    fn check_member_package(
         &self,
         account_id_hex: &str,
-        key_package: KeyPackage,
-    ) -> Result<KeyPackage, DirectoryError> {
+        key_package: &KeyPackage,
+    ) -> Result<(), DirectoryError> {
         let observation =
             self.resources
                 .begin(ObservedFamily::KeyPackage, "lookup", ObservedUnit::Attempt);
-        let (result, outcome) = validate_current_member_key_package(account_id_hex, key_package);
+        let (result, outcome) = validate_current_package(account_id_hex, key_package);
         if let Some(observation) = observation {
             observation.count(outcome, ObservedUnit::Attempt, 1);
             observation.discard();
@@ -1553,8 +1545,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         if !selected.is_empty()
                             && !key_package_read_page_full(account_id, &account_records) =>
                     {
-                        outcomes[index] =
-                            Some(self.accept_fetched_key_packages(purpose, selected, coverage));
+                        outcomes[index] = Some(Ok(MemberSelection {
+                            packages: selected,
+                            coverage,
+                        }));
                     }
                     // A miss or full page needs recovery, even for prewarm.
                     // Keep the observed records so a refetch cannot erase them.
@@ -1638,14 +1632,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut fallback_results =
             stream::iter(work).buffer_unordered(MEMBER_RESOLUTION_FALLBACK_CONCURRENCY);
         while let Some((index, result)) = fallback_results.next().await {
-            let result = result.and_then(|(selected, coverage)| {
-                self.accept_fetched_key_packages(purpose, selected, coverage)
-            });
             // Decided as each member's result is stored, so a deadline that
             // cancels the remaining members cannot lose it.
             let absent = match &result {
                 Err(DirectoryError::MissingKeyPackage { .. }) => true,
-                Ok(selected) => selected.packages.is_empty(),
+                Ok((packages, _)) => packages.is_empty(),
                 Err(_) => false,
             };
             outcomes[index] = Some(
@@ -1657,7 +1648,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         targets[index].account_id_hex.clone(),
                     ))
                 } else {
-                    result
+                    result.map(|(packages, coverage)| MemberSelection { packages, coverage })
                 },
             );
         }
@@ -1729,11 +1720,11 @@ fn recipient_resolution_status(error: &DirectoryError) -> Option<MemberResolutio
 }
 
 // The closed outcome accompanies the result without storing mutable flags in a closure.
-fn validate_current_member_key_package(
+fn validate_current_package(
     account_id_hex: &str,
-    key_package: KeyPackage,
-) -> (Result<KeyPackage, DirectoryError>, &'static str) {
-    let metadata = match key_package_metadata(&key_package) {
+    key_package: &KeyPackage,
+) -> (Result<(), DirectoryError>, &'static str) {
+    let metadata = match key_package_metadata(key_package) {
         Ok(metadata) => metadata,
         Err(error) => {
             return (
@@ -1768,5 +1759,5 @@ fn validate_current_member_key_package(
             },
         );
     }
-    (Ok(key_package), "usable")
+    (Ok(()), "usable")
 }
