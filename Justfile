@@ -758,6 +758,12 @@ c-smoke: c-header
 uniffi-projections-smoke language="swift":
     ./crates/marmot-uniffi/chat-projections-smoke.sh {{quote(language)}}
 
+# Generate host bindings and run the reference-decode host checks (swift or
+# kotlin). Requires swiftc, or kotlinc with MDK_KOTLIN_CLASSPATH containing its
+# dependencies.
+uniffi-reference-smoke language="swift":
+    ./crates/marmot-uniffi/reference-smoke.sh {{quote(language)}}
+
 # Keep the C ABI covering the same marmot-uniffi command surface Swift and
 # Kotlin get; deliberate omissions live in the script's allowlist.
 c-parity-gate:

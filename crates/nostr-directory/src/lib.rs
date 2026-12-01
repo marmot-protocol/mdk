@@ -59,6 +59,9 @@ pub use records::{
     display_name_for_profile, followed_account_id, follows_from_tags, profile_content_json,
     public_directory_user_record,
 };
+pub use reference::{
+    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
+};
 pub use resources::{BlockListSink, DirectoryAccount, DirectoryResources};
 pub use search::{
     OFF_GRAPH_SEARCH_RADIUS, SearchUpdateTrigger, UserSearchParams, UserSearchSubscription,

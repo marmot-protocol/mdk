@@ -105,6 +105,9 @@ use crate::types::push::{
     MarmotPushRegistrationShareOutcome, MarmotPushRegistrationSyncResult,
     MarmotPushServerKemConfig,
 };
+use crate::types::reference::{
+    MarmotDecodedReference, MarmotReferenceContext, MarmotReferenceDecodeError,
+};
 use crate::types::relay::{
     MarmotAccountRelayHealth, MarmotAccountRelayLists, MarmotRelayEndpointClassificationList,
     MarmotRelayHealth, MarmotRelayLiveness, MarmotRelayLivenessList,
@@ -5251,6 +5254,291 @@ mod nostr_verification_tests {
             MarmotStatus::InvalidUtf8
         );
         assert_eq!(out, 0);
+    }
+}
+
+/// Decode one Nostr reference token for one context (mdk#2362). No client,
+/// account or network access: the call is pure and synchronous. On success
+/// writes an owned record to `out` — free it with
+/// `marmot_decoded_reference_free`. A bounded decode failure (empty or
+/// oversized input, a token of no accepted shape, a family the context
+/// does not accept, or a secret-key reference) writes NULL to `out`, the
+/// matching `MarmotReferenceDecodeError` discriminant to `out_reason`, and
+/// still returns `MARMOT_STATUS_OK` without touching
+/// `marmot_last_error_message()`: a bounded rejection is not a failed
+/// call, so it preserves the thread's most recent failure diagnostic and
+/// reports only through `out_reason`. `out_reason` is written only for
+/// that case. `context` is a
+/// `MarmotReferenceContext` discriminant as `uint32_t`; an out-of-range
+/// value is `MARMOT_STATUS_INVALID_ARGUMENT`. A reference that decodes but
+/// whose target carries a U+0000 byte — which a NUL-terminated C string
+/// cannot hold unaltered — returns `MARMOT_STATUS_REFERENCE_UNREPRESENTABLE`
+/// (138), sets `*out` to NULL, and leaves `*out_reason` unchanged, instead
+/// of silently altering the identifier; the uniffi surface is unaffected.
+/// The hints cannot carry a U+0000: relay hints are WHATWG-serialized relay
+/// URLs (C0 controls percent-encode in the path, NUL hosts are refused at
+/// parse) and the author hint is lowercase hex.
+///
+/// # Safety
+/// `reference` must be a valid NUL-terminated UTF-8 string (borrowed,
+/// never retained); `out` and `out_reason` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_decode_reference(
+    reference: *const c_char,
+    context: u32,
+    out: *mut *mut MarmotDecodedReference,
+    out_reason: *mut MarmotReferenceDecodeError,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        try_arg!(unsafe { crate::check_out(out_reason) });
+        let context = try_arg!(MarmotReferenceContext::from_c(context));
+        let reference = try_arg!(unsafe { required_str(reference) });
+        match marmot_uniffi::decode_reference(reference, context.to_ffi()) {
+            Ok(decoded) => {
+                let root = match MarmotDecodedReference::try_from_ffi(decoded) {
+                    Ok(root) => boxed(root),
+                    Err(field) => {
+                        crate::status::set_last_error(format!(
+                            "the reference decodes, but its `{field}` value carries a U+0000 \
+                             byte that a NUL-terminated C string cannot hold unaltered; \
+                             nothing was returned"
+                        ));
+                        return MarmotStatus::ReferenceUnrepresentable;
+                    }
+                };
+                match unsafe { crate::write_out(out, root) } {
+                    Ok(()) => MarmotStatus::Ok,
+                    Err(status) => {
+                        unsafe { crate::memory::free_boxed(root) };
+                        status
+                    }
+                }
+            }
+            Err(reason) => {
+                // A bounded rejection is not a failed call: it reports only
+                // through `out_reason` and must not clobber the thread's
+                // most recent failure diagnostic.
+                unsafe { out_reason.write(MarmotReferenceDecodeError::from(reason)) };
+                MarmotStatus::Ok
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod reference_decode_tests {
+    use std::ffi::CString;
+
+    use super::*;
+    use crate::types::reference::{MarmotReferenceTarget, marmot_decoded_reference_free};
+
+    #[test]
+    fn decode_rejects_bad_inputs_and_reports_bounded_reasons() {
+        // Handles count against the process-wide allocation audit.
+        let _lock = crate::memory::audit::test_lock();
+        let mut out: *mut MarmotDecodedReference = std::ptr::null_mut();
+        let mut reason = MarmotReferenceDecodeError::SecretRejected;
+        unsafe {
+            // A NULL out-pointer is caught before the call does any work,
+            // and a NULL reason pointer too.
+            let reference = CString::new("hello").unwrap();
+            assert_eq!(
+                marmot_decode_reference(
+                    reference.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    std::ptr::null_mut(),
+                    &mut reason
+                ),
+                MarmotStatus::NullPointer
+            );
+            assert_eq!(
+                marmot_decode_reference(
+                    reference.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    std::ptr::null_mut()
+                ),
+                MarmotStatus::NullPointer
+            );
+            // Out-of-range context discriminants never become a Rust enum.
+            assert_eq!(
+                marmot_decode_reference(reference.as_ptr(), 3, &mut out, &mut reason),
+                MarmotStatus::InvalidArgument
+            );
+            // A NULL reference string is a NULL_POINTER.
+            assert_eq!(
+                marmot_decode_reference(
+                    std::ptr::null(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::NullPointer
+            );
+            // Prose refuses every bare hex token; the bounded reason crosses
+            // as the out discriminant and the last-error slot stays
+            // untouched (see the preservation test below).
+            let hex =
+                CString::new("3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e")
+                    .unwrap();
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert!(out.is_null());
+            assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Event as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert!(!out.is_null(), "bare hex decodes under the event context");
+            let MarmotReferenceTarget::Event { event_id_hex } = &(*out).target else {
+                panic!("event target expected");
+            };
+            assert_eq!(
+                std::ffi::CStr::from_ptr(*event_id_hex).to_str().unwrap(),
+                hex.to_str().unwrap(),
+                "the event id echoes the bare hex input as lowercase hex"
+            );
+
+            // A family the context does not accept keeps its own reason: an
+            // npub under the event context is a bounded `UnsupportedFamily`,
+            // not a status error and not a bare `Malformed`.
+            let npub =
+                CString::new("npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy")
+                    .unwrap();
+            let mut family_out: *mut MarmotDecodedReference = std::ptr::null_mut();
+            let mut family_reason = MarmotReferenceDecodeError::Malformed;
+            assert_eq!(
+                marmot_decode_reference(
+                    npub.as_ptr(),
+                    MarmotReferenceContext::Event as u32,
+                    &mut family_out,
+                    &mut family_reason
+                ),
+                MarmotStatus::Ok,
+                "a bounded family gap is not a status error"
+            );
+            assert!(family_out.is_null(), "no result on a bounded failure");
+            assert_eq!(
+                family_reason,
+                MarmotReferenceDecodeError::UnsupportedFamily,
+                "the reason crosses as its own discriminant"
+            );
+            marmot_decoded_reference_free(out);
+        }
+    }
+
+    #[test]
+    fn bounded_rejection_preserves_the_earlier_failure_diagnostic() {
+        // Handles count against the process-wide allocation audit.
+        let _lock = crate::memory::audit::test_lock();
+        let mut out: *mut MarmotDecodedReference = std::ptr::null_mut();
+        let mut reason = MarmotReferenceDecodeError::SecretRejected;
+        unsafe {
+            // A failed call records its diagnostic: an out-of-range context.
+            let reference = CString::new("hello").unwrap();
+            assert_eq!(
+                marmot_decode_reference(reference.as_ptr(), 3, &mut out, &mut reason),
+                MarmotStatus::InvalidArgument
+            );
+            // A later bounded rejection returns OK with its typed reason and
+            // must not clobber the earlier diagnostic: a host that hits
+            // `MARMOT_STATUS_INVALID_ARGUMENT` and then checks a prose token
+            // still reads the first call's detail.
+            let hex =
+                CString::new("3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e")
+                    .unwrap();
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert!(out.is_null());
+            assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+            let raw = crate::marmot_last_error_message();
+            assert!(
+                !raw.is_null(),
+                "the earlier failure's diagnostic survives the bounded rejection"
+            );
+            let detail = std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned();
+            crate::marmot_string_free(raw);
+            assert!(
+                detail.contains("out of range"),
+                "the surviving diagnostic names the earlier failure: {detail}"
+            );
+            // The read cleared the slot; a further bounded rejection keeps it
+            // empty — direct evidence that the bounded path never writes it.
+            assert_eq!(
+                marmot_decode_reference(
+                    hex.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::Ok
+            );
+            assert_eq!(reason, MarmotReferenceDecodeError::Malformed);
+            assert!(
+                crate::marmot_last_error_message().is_null(),
+                "a bounded rejection writes no last-error diagnostic"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_refuses_nul_carrying_untrusted_strings() {
+        // Handles count against the process-wide allocation audit.
+        let _lock = crate::memory::audit::test_lock();
+        // An `naddr` for (30078, 3bf0c6…, d="pack\0-1") — TLV order per the
+        // nostr SDK's Nip19Coordinate (0 identifier, 2 author, 3 kind),
+        // bech32-encoded and pasted here so the command test needs no nostr
+        // dev-dependency.
+        let naddr = CString::new(
+            "naddr1qqrhqctrdvqz6vgzyqalp33lewf5vdp44a4za8yddd7c70el8j88uln70el8uln70el8uqcyqqq82lsfgwmhf",
+        )
+        .unwrap();
+        let mut out: *mut MarmotDecodedReference = std::ptr::null_mut();
+        let mut reason = MarmotReferenceDecodeError::SecretRejected;
+        unsafe {
+            assert_eq!(
+                marmot_decode_reference(
+                    naddr.as_ptr(),
+                    MarmotReferenceContext::Prose as u32,
+                    &mut out,
+                    &mut reason
+                ),
+                MarmotStatus::ReferenceUnrepresentable,
+                "an identifier a C string cannot carry unaltered is a status error, \
+                 not a bounded decode failure and never a silent byte strip"
+            );
+            assert!(out.is_null(), "nothing was written on refusal");
+            assert_eq!(
+                reason,
+                MarmotReferenceDecodeError::SecretRejected,
+                "out_reason is only for bounded decode failures and stays untouched"
+            );
+            assert!(
+                crate::status::take_last_error()
+                    .is_some_and(|detail| detail.contains("`d` value carries a U+0000")),
+                "the detail names the refused field"
+            );
+        }
     }
 }
 

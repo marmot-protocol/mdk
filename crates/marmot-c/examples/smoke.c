@@ -52,6 +52,11 @@ _Static_assert(MARMOT_BACKGROUND_BACKUP_OUTCOME_NOT_STARTED == 0, "backup not-st
 _Static_assert(MARMOT_BACKGROUND_BACKUP_OUTCOME_FINISHED_ATTEMPT == 1, "backup attempt ABI value");
 _Static_assert(MARMOT_ONBOARDING_CREATE_MISSING_INBOX_LIST == 1, "auto-inbox onboarding flag ABI value");
 _Static_assert(MARMOT_ONBOARDING_PASS_DEVICE_NOTICE_WHEN_NONE_FOUND == 2, "device-notice onboarding flag ABI value");
+_Static_assert(MARMOT_REFERENCE_DECODE_ERROR_MALFORMED == 0, "malformed reference reason ABI value");
+_Static_assert(MARMOT_REFERENCE_CONTEXT_IDENTITY == 0, "identity context ABI value");
+_Static_assert(MARMOT_REFERENCE_CONTEXT_EVENT == 1, "event context ABI value");
+_Static_assert(MARMOT_REFERENCE_CONTEXT_PROSE == 2, "prose context ABI value");
+_Static_assert(MARMOT_STATUS_REFERENCE_UNREPRESENTABLE == 138, "unrepresentable reference status ABI value");
 
 static int failures = 0;
 
@@ -219,6 +224,56 @@ int main(int argc, char **argv) {
               onboarding == NULL,
           "begin onboarding with options rejects unknown flags and clears output");
 
+    /* ---- reference decoding (no client) ------------------------------- */
+    /* marmot_decode_reference decodes one Nostr reference token for one
+     * context with no client, account or runtime at all. Prose
+     * (MARMOT_REFERENCE_CONTEXT_PROSE) resolves explicit family references
+     * only. */
+    MarmotDecodedReference *decoded = NULL;
+    MarmotReferenceDecodeError reason = MARMOT_REFERENCE_DECODE_ERROR_SECRET_REJECTED;
+    st = marmot_decode_reference(
+        "note1pek4cje69yvq7rndt39n52gcpu8x6hzt8g53srcwd4wykw3frq8sw5t3zk",
+        MARMOT_REFERENCE_CONTEXT_PROSE, &decoded, &reason);
+    check(st == MARMOT_STATUS_OK && decoded != NULL, "note decodes under Prose");
+    if (decoded != NULL) {
+        check(decoded->target.tag == MARMOT_REFERENCE_TARGET_EVENT, "note target tag");
+        check(decoded->target.EVENT.event_id_hex != NULL &&
+                  strlen(decoded->target.EVENT.event_id_hex) == 64,
+              "note event id crosses as 64-hex");
+        check(decoded->relay_hints_len == 0 && decoded->relay_hints == NULL &&
+                  decoded->author_hint == NULL && !decoded->has_kind_hint,
+              "a bare note carries no hints");
+        marmot_decoded_reference_free(decoded);
+    }
+    marmot_decoded_reference_free(NULL);
+
+    /* Bare hex is ambiguous in prose: not a status error, but a bounded
+     * reason. The out root is written NULL (the preflight clears it) and
+     * the reason discriminant is Malformed (0), overwriting the preset. */
+    decoded = (MarmotDecodedReference *)0x1;
+    reason = MARMOT_REFERENCE_DECODE_ERROR_SECRET_REJECTED;
+    st = marmot_decode_reference(
+        "3bf0c63fcb93463435af6a2e9c8d6b7d8f3f3f3c8e7e7e7e7e7e7e7e7e7e7e7e",
+        MARMOT_REFERENCE_CONTEXT_PROSE, &decoded, &reason);
+    check(st == MARMOT_STATUS_OK && decoded == NULL &&
+              reason == MARMOT_REFERENCE_DECODE_ERROR_MALFORMED,
+          "bare hex under Prose fails bounded as Malformed");
+
+    /* An naddr whose identifier carries a U+0000 (d = "pack\0-1") decodes
+     * fine in the shared surface, but a NUL-terminated C string cannot
+     * hold those bytes unaltered: the boundary refuses with a status
+     * error instead of reporting a different coordinate. Not a bounded
+     * decode failure: the reason output stays untouched. */
+    decoded = (MarmotDecodedReference *)0x1;
+    reason = MARMOT_REFERENCE_DECODE_ERROR_SECRET_REJECTED;
+    st = marmot_decode_reference(
+        "naddr1qqrhqctrdvqz6vgzyqalp33lewf5vdp44a4za8yddd7c70el8j88uln70el8uln70el8uqcyqqq82lsfgwmhf",
+        MARMOT_REFERENCE_CONTEXT_PROSE, &decoded, &reason);
+    check(st == MARMOT_STATUS_REFERENCE_UNREPRESENTABLE && decoded == NULL &&
+              reason == MARMOT_REFERENCE_DECODE_ERROR_SECRET_REJECTED,
+          "an naddr identifier with a U+0000 is refused unaltered");
+    print_last_error("decode_reference nul-identifier");
+
     /* ---- construct + lifecycle ---------------------------------------- */
     const char *relays[] = {"wss://relay.example.org"};
     st = marmot_client_new(home, relays, 1, NULL, &client);
@@ -226,10 +281,11 @@ int main(int argc, char **argv) {
     st = marmot_client_new(home, relays, 1, deployment, &client);
     marmot_deployment_free(deployment);
     if (st == MARMOT_STATUS_KEYSTORE_UNAVAILABLE) {
-        /* No platform keychain (headless): a documented limitation. */
+        /* No platform keychain (headless): a documented limitation. The
+         * skip must not swallow earlier failures. */
         print_last_error("client_new");
         printf("smoke: SKIP: no keystore on this host\n");
-        return 0;
+        return failures == 0 ? 0 : 1;
     }
     if (st != MARMOT_STATUS_OK) {
         /* Any other construction failure is a regression, not a skip. */

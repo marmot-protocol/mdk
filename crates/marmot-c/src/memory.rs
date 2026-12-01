@@ -95,9 +95,15 @@ fn note_free() {
 
 /// Convert an owned Rust string into an owned NUL-terminated C string.
 ///
-/// The DTO surface never produces interior NUL bytes; if one ever appears
-/// it is stripped rather than truncating the payload or panicking across
-/// the boundary.
+/// The typed DTO surfaces never produce interior NUL bytes; if one ever
+/// appears (a bug upstream of this helper) it is stripped rather than
+/// truncating the payload or panicking across the boundary. That strip is
+/// safe where it cannot change what a record identifies: identity-bearing
+/// strings (a coordinate's `d`, key/id hex) must validate before
+/// converting and reject what a NUL-terminated C string cannot carry
+/// unaltered — see `types/reference.rs`. Untrusted display text (message
+/// plaintext across events, markdown and lists) tolerates the strip: a
+/// dropped glyph is lossy output, never a different identity.
 pub(crate) fn owned_c_string(value: String) -> *mut c_char {
     let cstring = CString::new(value).unwrap_or_else(|err| {
         let mut bytes = err.into_vec();
