@@ -261,6 +261,7 @@ pub(super) fn apply_outbound_fanout_target_result(
     index: usize,
     endpoint: TransportEndpoint,
     result: Result<TransportPublishReport, TransportAdapterError>,
+    failed_at_ms: u64,
 ) -> AccountResult<(bool, Option<PublishRelayFailure>)> {
     let failure = match result {
         Ok(report) => {
@@ -296,7 +297,7 @@ pub(super) fn apply_outbound_fanout_target_result(
         relay_url: failure.endpoint.0.clone(),
         reason: failure.reason.clone(),
     };
-    fanout.record_target_failure(index, failure)?;
+    fanout.record_target_failure_at(index, failure, failed_at_ms)?;
     Ok((false, Some(relay_failure)))
 }
 
@@ -400,6 +401,7 @@ where
         };
         let mut pass_accepted = Vec::new();
         let mut pass_failed = Vec::new();
+        let now_ms = self.wall_clock.now_ms();
         let mut updated = false;
         for CompletedFanoutTarget {
             index,
@@ -416,14 +418,13 @@ where
             }
             let relay_url = endpoint.0.clone();
             let (_, failure) =
-                apply_outbound_fanout_target_result(&mut fanout, index, endpoint, result)?;
+                apply_outbound_fanout_target_result(&mut fanout, index, endpoint, result, now_ms)?;
             updated = true;
             match failure {
                 Some(failure) => pass_failed.push(failure),
                 None => pass_accepted.push(relay_url),
             }
         }
-        let now_ms = self.wall_clock.now_ms();
         let mut expired_secondary = false;
         if is_secondary_retention_expired(&fanout, now_ms) {
             let expirable = fanout

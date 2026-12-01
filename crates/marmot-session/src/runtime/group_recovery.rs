@@ -491,6 +491,7 @@ where
             )) && (record.commit_id.as_ref() != Some(commit_id)
                 || record.phase != Phase::Publishing)
             {
+                record.commit_started_at.get_or_insert(now);
                 record.commit_id = Some(commit_id.clone());
                 record.phase = Phase::Publishing;
                 record.retry_at = now;
@@ -560,13 +561,7 @@ where
                             .map_err(SessionError::from)?;
                     }
                 }
-            } else if record.expires_at.max(
-                record
-                    .commit_started_at
-                    .map_or(0, |start| start.saturating_add(COMMIT_COOLDOWN_SECS)),
-            ) <= now
-                && record.phase != Phase::Publishing
-            {
+            } else if is_prunable_coordinator_record(record, now, false) {
                 self.session
                     .storage
                     .delete_group_recovery(&record.group_id, record.role, &record.request_id)
@@ -1041,24 +1036,22 @@ where
             Err(error) => return Err(error.into()),
         };
         let leaf_index = source.leaf_index;
-        if self
+        let retained = self
             .session
             .storage
             .list_group_recoveries()
-            .map_err(SessionError::from)?
-            .iter()
-            .any(|record| {
-                record.role == Role::Coordinator
-                    && record.group_id == message.group_id
-                    && ((record.peer == *sender
-                        && record
-                            .commit_started_at
-                            .is_some_and(|start| start.saturating_add(COMMIT_COOLDOWN_SECS) > now))
-                        || (record.leaf_index == leaf_index
-                            && record.expires_at > now
-                            && record.phase != Phase::Complete))
-            })
-        {
+            .map_err(SessionError::from)?;
+        if retained.iter().any(|record| {
+            record.role == Role::Coordinator
+                && record.group_id == message.group_id
+                && ((record.peer == *sender
+                    && record
+                        .commit_started_at
+                        .is_some_and(|start| start.saturating_add(COMMIT_COOLDOWN_SECS) > now))
+                    || (record.leaf_index == leaf_index
+                        && record.expires_at > now
+                        && record.phase != Phase::Complete))
+        }) {
             return Ok(false);
         }
         let mut challenge = message.clone();
@@ -1084,7 +1077,23 @@ where
             outbound: None,
             commit_id: None,
         };
-        match self.session.storage.put_group_recovery(&record) {
+        let prunable: Vec<_> = retained
+            .iter()
+            .filter(|existing| {
+                is_prunable_coordinator_record(
+                    existing,
+                    now,
+                    self.recovery_group_quarantined(&existing.group_id),
+                )
+            })
+            .collect();
+        let stored = self.session.storage.with_transaction(|storage| {
+            for stale in &prunable {
+                storage.delete_group_recovery(&stale.group_id, stale.role, &stale.request_id)?;
+            }
+            storage.put_group_recovery(&record)
+        });
+        match stored {
             Ok(()) => Ok(true),
             Err(StorageError::Capacity(_)) => Ok(false),
             Err(error) => Err(SessionError::from(error).into()),
@@ -1303,44 +1312,46 @@ where
             return Ok(());
         }
         let mut members = Vec::with_capacity(records.len());
-        for record in &records {
-            let GroupRecoveryBody::Grant {
-                source,
-                key_package,
-                device_signature,
-            } = &record.message.body
-            else {
-                return Err(EngineError::Backend("invalid durable recovery grant".into()).into());
-            };
-            if record.expires_at <= now {
-                return Ok(());
-            }
-            // The retained challenge already has the correct inbox envelope.
-            if let Some(carrier) = &record.outbound {
-                self.routing.publish_target(carrier)?;
-            }
-            members.push(GroupMemberRecovery {
-                member: record.peer.clone(),
-                source: source.clone(),
-                key_package: key_package.clone(),
-                request_id: record.request_id,
-                expires_at: record.expires_at,
-                device_signature: device_signature.clone(),
-            });
-        }
-        let group_id = records[0].group_id.clone();
-        for record in &mut records {
-            record.commit_started_at.get_or_insert(now);
-        }
-        self.session
-            .storage
-            .with_transaction(|storage| {
-                for record in &records {
-                    storage.put_group_recovery(record)?;
+        let mut eligible_records = Vec::with_capacity(records.len());
+        for record in records {
+            let member_recovery = {
+                let GroupRecoveryBody::Grant {
+                    source,
+                    key_package,
+                    device_signature,
+                } = &record.message.body
+                else {
+                    return Err(
+                        EngineError::Backend("invalid durable recovery grant".into()).into(),
+                    );
+                };
+                if record.expires_at <= now {
+                    continue;
                 }
-                Ok::<_, StorageError>(())
-            })
-            .map_err(SessionError::from)?;
+                // The retained challenge already has the correct inbox envelope;
+                // skip an unroutable carrier rather than poisoning sibling peers.
+                if let Some(carrier) = &record.outbound
+                    && self.routing.publish_target(carrier).is_err()
+                {
+                    continue;
+                }
+                GroupMemberRecovery {
+                    member: record.peer.clone(),
+                    source: source.clone(),
+                    key_package: key_package.clone(),
+                    request_id: record.request_id,
+                    expires_at: record.expires_at,
+                    device_signature: device_signature.clone(),
+                }
+            };
+            members.push(member_recovery);
+            eligible_records.push(record);
+        }
+        let mut records = eligible_records;
+        let Some(first) = records.first() else {
+            return Ok(());
+        };
+        let group_id = first.group_id.clone();
         let staged = self
             .session
             .send(SendIntent::RecoverMembers { group_id, members })
@@ -1368,6 +1379,7 @@ where
             );
         };
         for record in &mut records {
+            record.commit_started_at.get_or_insert(now);
             record.commit_id = Some(commit_id.clone());
             record.phase = Phase::Publishing;
         }
@@ -1494,6 +1506,17 @@ fn candidate_hash(candidates: &[MemberId]) -> [u8; 32] {
         hash.update(candidate.as_slice());
     }
     hash.finalize().into()
+}
+
+fn is_prunable_coordinator_record(record: &Record, now: u64, quarantined: bool) -> bool {
+    record.role == Role::Coordinator
+        && record.phase != Phase::Publishing
+        && !quarantined
+        && record.expires_at.max(
+            record
+                .commit_started_at
+                .map_or(0, |start| start.saturating_add(COMMIT_COOLDOWN_SECS)),
+        ) <= now
 }
 
 fn recovery_expected_refusal(error: &EngineError) -> bool {

@@ -13,7 +13,7 @@ use crate::session::{OutboundWelcomeStatus, WelcomeExpiry, WelcomeSettlement};
 /// The most Welcome ids remembered as already prepared in this process. A
 /// prepared row is written once per Welcome; past this many the memory is
 /// cleared, and a Welcome prepared again after that may be recorded twice.
-const MAX_PREPARED_WELCOMES_REMEMBERED: usize = 4096;
+pub(super) const MAX_PREPARED_WELCOMES_REMEMBERED: usize = 4096;
 
 /// The v5 operation id of one outbound Welcome, named by its id: its
 /// `welcome_prepared` row and every other row of it share this id, whichever
@@ -517,7 +517,11 @@ where
             {
                 return false;
             }
-            recorded().insert(welcome_id.clone());
+            let mut rec = recorded();
+            if rec.len() >= MAX_PREPARED_WELCOMES_REMEMBERED {
+                rec.clear();
+            }
+            rec.insert(welcome_id.clone());
         }
         match self.session.record_sent_welcome_expiry(welcome_id) {
             Ok(()) => {

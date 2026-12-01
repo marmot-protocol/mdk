@@ -98,6 +98,11 @@ where
         record: RejectedSlotV1,
         context: AuditEventContext,
     ) -> AccountResult<AccountDeviceEffects> {
+        if record.reason != RejectedSlotReasonV1::Removed {
+            return Err(AccountError::Engine(EngineError::Other(
+                "record_removed_slot accepts only removed slot records".into(),
+            )));
+        }
         let Some(roster) = self.merged_device_roster(group_id) else {
             return Ok(AccountDeviceEffects::default());
         };

@@ -71,14 +71,19 @@ impl WelcomeRouteRetries {
         self.0.values().any(|retry| retry.lookup_due)
     }
 
-    /// Take up to `limit` owed lookups of recipients not in `running`.
-    fn take_lookups(&mut self, limit: usize, running: &[MemberId]) -> Vec<MemberId> {
+    /// Take up to `limit` owed lookups of recipients in `owed` and not in `running`.
+    fn take_lookups(
+        &mut self,
+        limit: usize,
+        running: &[MemberId],
+        owed: &HashSet<MemberId>,
+    ) -> Vec<MemberId> {
         let mut taken = Vec::new();
         for (recipient, retry) in &mut self.0 {
             if taken.len() == limit {
                 break;
             }
-            if retry.lookup_due && !running.contains(recipient) {
+            if retry.lookup_due && owed.contains(recipient) && !running.contains(recipient) {
                 retry.lookup_due = false;
                 taken.push(recipient.clone());
             }
@@ -252,8 +257,10 @@ where
             .collect::<Vec<_>>();
         let free = limit.saturating_sub(running.len() - stop.len());
         let mut retries = self.lock_welcome_route_retries();
-        retries.retain(&owed);
-        let start = retries.take_lookups(free, running);
+        if self.welcome_store_read && self.unread_welcome_groups.is_empty() {
+            retries.retain(&owed);
+        }
+        let start = retries.take_lookups(free, running, &owed);
         Ok(WelcomeRouteLookupPlan { start, stop })
     }
 

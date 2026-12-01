@@ -245,17 +245,19 @@ where
             return Ok(false);
         }
         let Some(lifecycle) = self.session.key_package_lifecycle()? else {
-            return Ok(false);
+            return Ok(!self.device_tag_key_settled()?);
         };
-        let Some(key_package_ref) = lifecycle
+        let tag_key_settled = self.device_tag_key_settled()?;
+        let announced = match lifecycle
             .pending_replacement
             .as_ref()
             .map(|pending| pending.key_package_ref.clone())
             .or_else(|| lifecycle.current_key_package_ref.clone())
-        else {
-            return Ok(false);
+        {
+            Some(key_package_ref) => self.key_package_announced(&key_package_ref)?,
+            None => true,
         };
-        if self.key_package_announced(&key_package_ref)? && self.device_tag_key_settled()? {
+        if announced && tag_key_settled {
             return Ok(false);
         }
         let now = self.wall_clock.now();
@@ -265,5 +267,46 @@ where
                 .saturating_add(super::KEY_PACKAGE_REFRESH_MAX_SECS)
                 <= now.0
         }))
+    }
+
+    /// Read-only equivalent of [`Self::announce_key_package_holding`] over
+    /// already hydrated device-group state for [`Self::maintenance_due`].
+    pub(super) fn key_package_announcement_due_hydrated(
+        &self,
+        group_id: &GroupId,
+        now: cgka_traits::Timestamp,
+    ) -> AccountResult<bool> {
+        if self.routing.key_package_endpoints().is_empty() && self.key_package_preparation_due()? {
+            return Ok(false);
+        }
+        let Some(lifecycle) = self.session.key_package_lifecycle()? else {
+            return Ok(false);
+        };
+        let Some(key_package_ref) = (match lifecycle.pending_replacement.as_ref() {
+            Some(pending)
+                if pending.signed_event.is_none()
+                    || self.pending_replacement_obsolete(&lifecycle, pending, now) =>
+            {
+                return Ok(false);
+            }
+            Some(pending) => Some(pending.key_package_ref.clone()),
+            None => lifecycle.current_key_package_ref,
+        }) else {
+            return Ok(false);
+        };
+        let Some(slot) = self.own_device_slot()? else {
+            return Ok(false);
+        };
+        let Some(entry) = self
+            .merged_device_roster_hydrated(group_id)
+            .and_then(|mut roster| roster.devices.remove(&slot))
+        else {
+            return Ok(false);
+        };
+        Ok(
+            entry.announced_key_package.as_deref() != Some(key_package_ref.as_slice())
+                || entry.client != self.device_self_report.client
+                || entry.platform != self.device_self_report.platform,
+        )
     }
 }

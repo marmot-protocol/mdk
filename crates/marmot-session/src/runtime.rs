@@ -417,7 +417,11 @@ impl CompletedWelcomePublishTask {
     /// its abandonment, releases them. Left untaken, they stop when this task
     /// is finished, and maintenance retries them after their backoff.
     pub fn take_remaining(&mut self) -> Option<PreparedWelcomePublishTask> {
-        let remaining = self.remaining.take()?;
+        let mut remaining = self.remaining.take()?;
+        if remaining.is_empty() {
+            return None;
+        }
+        remaining.start();
         let message_ids = remaining.message_ids();
         self.message_ids.retain(|id| !message_ids.contains(id));
         Some(PreparedWelcomePublishTask {
@@ -452,7 +456,14 @@ impl CompletedWelcomePublishTask {
             .unzip();
         completed.metadata = metadata;
         completed.completions = completions;
-        before - completed.metadata.len()
+        let mut dropped = before - completed.metadata.len();
+        if let Some(remaining) = self.remaining.as_mut() {
+            dropped += remaining.drop_gone_groups(&gone);
+            if remaining.is_empty() {
+                self.remaining = None;
+            }
+        }
+        dropped
     }
 }
 
@@ -501,12 +512,9 @@ impl PreparedWelcomePublishTask {
                     let adapter = adapter.clone();
                     async move { adapter.publish(request).await }.boxed()
                 };
-                let (completed, mut remaining) = prepared
+                let (completed, remaining) = prepared
                     .publish(&send, wall_clock.as_ref(), Some(&holds), Some(&selection))
                     .await;
-                if let Some(remaining) = remaining.as_mut() {
-                    remaining.start();
-                }
                 CompletedWelcomePublishTask {
                     completed,
                     message_ids: self.message_ids,
@@ -1088,8 +1096,108 @@ where
 
     /// Abandon a group locally without sending a leave or disband.
     pub fn forget_group_local(&mut self, group_id: &GroupId) -> AccountResult<bool> {
+        use cgka_traits::storage::{
+            MaintenanceStorage as _, MessageStorage as _, OutboundFanoutStorage as _,
+        };
+
+        // Capture group-owned ids before `session.forget_group_local` deletes
+        // the durable rows so message- and obligation-keyed runtime state is
+        // scrubbed alongside group-keyed collections.
+        let obligation_ids: HashSet<cgka_traits::MessageId> = match self
+            .session
+            .storage
+            .list_maintenance_obligations_for_group(group_id)
+        {
+            Ok(obligations) => obligations.into_iter().map(|ob| ob.id).collect(),
+            Err(cgka_traits::storage::StorageError::NotFound) => HashSet::new(),
+            Err(error) => return Err(SessionError::from(error).into()),
+        };
+        let mut fanout_ids: HashSet<cgka_traits::MessageId> = match self
+            .session
+            .storage
+            .list_outbound_fanouts_for_group(group_id)
+        {
+            Ok(fanouts) => fanouts
+                .into_iter()
+                .map(|fanout| fanout.message_id().clone())
+                .collect(),
+            Err(cgka_traits::storage::StorageError::NotFound) => HashSet::new(),
+            Err(error) => return Err(SessionError::from(error).into()),
+        };
+        for tail in &self.prepared_outbound_fanout_tails {
+            if tail.group_id() == Some(group_id) {
+                fanout_ids.insert(tail.message_id().clone());
+            }
+        }
+        let mut candidate_welcomes: HashSet<cgka_traits::MessageId> = HashSet::new();
+        candidate_welcomes.extend(self.watched_welcomes.iter().cloned());
+        candidate_welcomes.extend(self.v5_prepared_welcomes.iter().cloned());
+        candidate_welcomes.extend(
+            self.expiries_to_record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .cloned(),
+        );
+        candidate_welcomes.extend(
+            self.v5_withdrawn_welcomes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .cloned(),
+        );
+        candidate_welcomes.extend(
+            self.v5_expired_welcomes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .cloned(),
+        );
+        let mut welcome_ids: HashSet<cgka_traits::MessageId> = HashSet::new();
+        for id in candidate_welcomes {
+            match self.session.storage.get_message(&id) {
+                Ok(record) if &record.group_id == group_id => {
+                    welcome_ids.insert(id);
+                }
+                Ok(_) | Err(cgka_traits::storage::StorageError::NotFound) => {}
+                Err(error) => return Err(SessionError::from(error).into()),
+            }
+        }
+
         let forgotten = self.session.forget_group_local(group_id)?;
         self.pending_leaf_reconciliations.remove(group_id);
+        self.component_migration_checked_at.remove(group_id);
+        self.account_devices_activation_due.remove(group_id);
+        self.unread_welcome_groups.retain(|id| id != group_id);
+        self.unread_expiry_groups.retain(|id| id != group_id);
+        self.recovery_turn
+            .retain(|record| &record.group_id != group_id);
+        self.maintenance_quiet_monotonic
+            .retain(|id, _| !obligation_ids.contains(id));
+        self.prepared_outbound_fanout_tails.retain(|tail| {
+            tail.group_id() != Some(group_id) && !fanout_ids.contains(tail.message_id())
+        });
+        self.detached_outbound_fanout_tails
+            .retain(|id, _| !fanout_ids.contains(id));
+        self.watched_welcomes.retain(|id| !welcome_ids.contains(id));
+        self.v5_prepared_welcomes
+            .retain(|id| !welcome_ids.contains(id));
+        self.v5_withdrawn_welcomes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| !welcome_ids.contains(id));
+        self.v5_expired_welcomes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| !welcome_ids.contains(id));
+        self.expiries_to_record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| !welcome_ids.contains(id));
+        self.welcome_delivery_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(id, _)| id != group_id);
         Ok(forgotten)
     }
 
@@ -4914,7 +5022,7 @@ where
             // it, a refusal, without writing here (mdk#2333).
             fanout.end_size_refused_targets();
             let endpoints = fanout.request().target.endpoints();
-            let now_ms = now.0.saturating_mul(1_000);
+            let now_ms = self.wall_clock.now_ms();
             let secondary_deadline_ms = secondary_retention_deadline_ms(&fanout);
             let secondary_expired =
                 secondary_deadline_ms.is_some_and(|deadline| now_ms >= deadline);
@@ -5178,7 +5286,14 @@ where
             .iter()
             .any(|fanout| {
                 let outcome = fanout.outcome();
-                outcome.outstanding_targets > 0
+                let has_unreserved_outstanding = (0..fanout.request().target.endpoints().len())
+                    .any(|index| {
+                        fanout
+                            .target_status(index)
+                            .is_some_and(|status| status.is_outstanding())
+                            && !self.outbound_fanout_target_detached(fanout.message_id(), index)
+                    });
+                has_unreserved_outstanding
                     || matches!(fanout.mls_state(), FanoutMlsState::Pending(_))
                     || !fanout.pending_post_confirmation_welcomes().is_empty()
                     || (outcome.accepted_targets > 0 && fanout.application_message().is_some())
@@ -7153,7 +7268,7 @@ where
                 },
                 pending,
                 pending_group_id,
-                self.wall_clock.now().0.saturating_mul(1_000),
+                self.wall_clock.now_ms(),
                 pending_origin_message_id,
                 pending_kind,
                 post_confirmation_welcomes,
@@ -7400,7 +7515,7 @@ where
             self.resolve_outbound_fanout_mls(&mut fanout, output, queue, context.clone(), pass)
                 .await?;
         }
-        let now_ms = self.wall_clock.now().0.saturating_mul(1_000);
+        let now_ms = self.wall_clock.now_ms();
         if self
             .read_back_pending_commit(&mut fanout, now_ms, context.clone())
             .await?
@@ -7422,7 +7537,6 @@ where
                 self.session.put_outbound_fanout(&fanout)?;
             }
         }
-        let endpoints = fanout.request().target.endpoints().to_vec();
         let secondary_retry_yield = (fanout.outcome().accepted_targets
             >= fanout.request().required_acks.max(1)
             && !matches!(fanout.mls_state(), FanoutMlsState::Pending(_)))
@@ -7457,9 +7571,14 @@ where
             // relay of unknown limit, holds back no other target's send.
             let commit = is_group_commit(&fanout);
             let mut pass_failed = Vec::new();
+            let due_relay_urls = due
+                .iter()
+                .map(|&index| Ok(fanout_endpoint(&fanout, index)?.0.clone()))
+                .collect::<AccountResult<Vec<_>>>()?;
             if !commit {
+                let attempt_started_ms = self.wall_clock.now_ms();
                 for &index in &due {
-                    fanout.mark_attempt_started_at(index, now_ms)?;
+                    fanout.mark_attempt_started_at(index, attempt_started_ms)?;
                 }
                 self.session.put_outbound_fanout(&fanout)?;
             }
@@ -7473,10 +7592,7 @@ where
                     artifact_kind: None,
                     target_kind: "frozen_group_fanout".into(),
                     relay_url: None,
-                    relay_urls: due
-                        .iter()
-                        .map(|&index| endpoints[index].0.clone())
-                        .collect(),
+                    relay_urls: due_relay_urls,
                     required_acks: fanout.request().required_acks as u64,
                     transport: Some(publish_wire_metadata(&fanout.request().message)),
                 },
@@ -7508,9 +7624,9 @@ where
             // detached tails are enabled, sends capture an `Arc<dyn TransportAdapter>`
             // so in-flight secondary relays can be moved into a detached tail
             // once quorum is met without cancelling their sockets.
-            let make_check = |index: usize| -> SizeCheckFuture<'_> {
+            let make_check = |endpoint: TransportEndpoint| -> SizeCheckFuture<'_> {
                 let message = message.clone();
-                let target = publish_target_with_endpoints(&target, vec![endpoints[index].clone()]);
+                let target = publish_target_with_endpoints(&target, vec![endpoint]);
                 async move {
                     adapter
                         .commit_size_refusals(&message, &target)
@@ -7520,11 +7636,11 @@ where
                 }
                 .boxed()
             };
-            let make_send = |index: usize| -> OutboundPublishFuture<'_> {
+            let make_send = |endpoint: TransportEndpoint| -> OutboundPublishFuture<'_> {
                 let attempt = TransportPublishRequest {
                     account_id: account_id.clone(),
                     message: message.clone(),
-                    target: publish_target_with_endpoints(&target, vec![endpoints[index].clone()]),
+                    target: publish_target_with_endpoints(&target, vec![endpoint]),
                     required_acks: 1,
                 };
                 if let Some(detached_adapter) = detached_adapter.as_ref() {
@@ -7545,10 +7661,11 @@ where
             let mut checking: Vec<(usize, SizeCheckFuture<'_>)> = Vec::new();
             let mut sending: Vec<(usize, OutboundPublishFuture<'_>)> = Vec::new();
             for &index in &due {
+                let endpoint = fanout_endpoint(&fanout, index)?.clone();
                 if commit {
-                    checking.push((index, make_check(index)));
+                    checking.push((index, make_check(endpoint)));
                 } else {
-                    sending.push((index, make_send(index)));
+                    sending.push((index, make_send(endpoint)));
                 }
             }
             let mut ready: VecDeque<FanoutStep> = VecDeque::new();
@@ -7601,7 +7718,11 @@ where
                             relay_url: failure.endpoint.0.clone(),
                             reason: failure.reason.clone(),
                         });
-                        fanout.record_refusal_before_attempt(index, failure, now_ms)?;
+                        fanout.record_refusal_before_attempt(
+                            index,
+                            failure,
+                            self.wall_clock.now_ms(),
+                        )?;
                         self.session.put_outbound_fanout(&fanout)?;
                     }
                     FanoutStep::Checked {
@@ -7615,19 +7736,22 @@ where
                         // commit's first attempt, and with it the read-back bound,
                         // earlier (mdk#2332).
                         if accepted < ack_goal || finish_retries {
+                            let endpoint = fanout_endpoint(&fanout, index)?.clone();
                             fanout.mark_attempt_started_at(index, self.wall_clock.now_ms())?;
                             self.session.put_outbound_fanout(&fanout)?;
-                            sending.push((index, make_send(index)));
+                            sending.push((index, make_send(endpoint)));
                         }
                     }
                     FanoutStep::Sent { index, result } => {
-                        let endpoint = endpoints[index].clone();
+                        let endpoint = fanout_endpoint(&fanout, index)?.clone();
                         let relay_url = endpoint.0.clone();
+                        let now_ms = self.wall_clock.now_ms();
                         let (newly_accepted, failure) = apply_outbound_fanout_target_result(
                             &mut fanout,
                             index,
                             endpoint,
                             result,
+                            now_ms,
                         )?;
                         accepted += usize::from(newly_accepted);
                         match failure {
@@ -7635,7 +7759,7 @@ where
                             None => pass_accepted.push(relay_url),
                         }
                         self.session
-                            .put_observed_outbound_fanout(&mut fanout, self.wall_clock.now_ms())?;
+                            .put_observed_outbound_fanout(&mut fanout, now_ms)?;
                     }
                 }
             }
@@ -7660,6 +7784,7 @@ where
                 // reached a relay. Back off its exact-event retry instead of
                 // immediately blocking the worker again.
                 let mut recorded_cancelled = false;
+                let cancelled_at_ms = self.wall_clock.now_ms();
                 for &index in &due {
                     let handed_off = detached_sending
                         .iter()
@@ -7668,12 +7793,13 @@ where
                         && fanout.target_status(index)
                             == Some(cgka_traits::FanoutTargetStatus::Attempting)
                     {
-                        let failure = ambiguous_endpoint_failure(endpoints[index].clone());
+                        let failure =
+                            ambiguous_endpoint_failure(fanout_endpoint(&fanout, index)?.clone());
                         pass_failed.push(PublishRelayFailure {
                             relay_url: failure.endpoint.0.clone(),
                             reason: failure.reason.clone(),
                         });
-                        fanout.record_target_failure(index, failure)?;
+                        fanout.record_target_failure_at(index, failure, cancelled_at_ms)?;
                         recorded_cancelled = true;
                     }
                 }
@@ -7720,11 +7846,15 @@ where
                     let in_flight = detached_sending
                         .into_iter()
                         .filter_map(|(index, future)| {
-                            (fanout.target_status(index)
-                                == Some(cgka_traits::FanoutTargetStatus::Attempting))
-                            .then(|| DetachedFanoutTarget {
+                            if fanout.target_status(index)
+                                != Some(cgka_traits::FanoutTargetStatus::Attempting)
+                            {
+                                return None;
+                            }
+                            let endpoint = fanout.target_endpoint(index).cloned()?;
+                            Some(DetachedFanoutTarget {
                                 index,
-                                endpoint: endpoints[index].clone(),
+                                endpoint,
                                 held_attempt: fanout.take_held_attempt(index),
                                 future,
                             })
@@ -7742,13 +7872,20 @@ where
                     let dropped_indices: Vec<usize> =
                         detached_sending.iter().map(|(index, _)| *index).collect();
                     drop(detached_sending);
+                    let dropped_at_ms = self.wall_clock.now_ms();
                     let mut recorded_dropped = false;
                     for index in dropped_indices {
                         if fanout.target_status(index)
                             == Some(cgka_traits::FanoutTargetStatus::Attempting)
                         {
-                            let failure = ambiguous_endpoint_failure(endpoints[index].clone());
-                            if fanout.record_target_failure(index, failure).is_ok() {
+                            let Some(endpoint) = fanout.target_endpoint(index).cloned() else {
+                                continue;
+                            };
+                            let failure = ambiguous_endpoint_failure(endpoint);
+                            if fanout
+                                .record_target_failure_at(index, failure, dropped_at_ms)
+                                .is_ok()
+                            {
                                 recorded_dropped = true;
                             }
                         }
@@ -7904,11 +8041,10 @@ where
             self.session.put_outbound_fanout(fanout)?;
             self.record_pending_commit_change(fanout, context, PendingCommitChange::Stuck, now_ms);
         }
-        let endpoints = fanout.request().target.endpoints();
         let read_endpoints = read
             .iter()
-            .map(|&index| endpoints[index].clone())
-            .collect::<Vec<_>>();
+            .map(|&index| fanout_endpoint(fanout, index).cloned())
+            .collect::<AccountResult<Vec<_>>>()?;
         let answers = self
             .adapter
             .read_back(
@@ -8075,9 +8211,11 @@ where
     ) -> AccountResult<()> {
         let outcome = fanout.outcome();
         if outcome.mls_confirmation_required {
-            let pending = fanout
-                .pending_ref()
-                .expect("confirmation-required fanout retains pending ref");
+            let Some(pending) = fanout.pending_ref() else {
+                return Err(AccountError::Transport(TransportAdapterError::Other(
+                    "confirmation-required fanout missing pending ref".into(),
+                )));
+            };
             let effects = self
                 .confirm_published_fanout_retrying(pending, fanout)
                 .await?;
@@ -8885,6 +9023,14 @@ async fn publish_fanout_attempt(
     } else {
         adapter.publish(attempt).await
     }
+}
+
+fn fanout_endpoint(fanout: &OutboundFanout, index: usize) -> AccountResult<&TransportEndpoint> {
+    fanout.target_endpoint(index).ok_or_else(|| {
+        AccountError::Transport(TransportAdapterError::Other(
+            "fanout target index is out of bounds".into(),
+        ))
+    })
 }
 
 fn ambiguous_endpoint_failure(endpoint: TransportEndpoint) -> TransportEndpointFailure {
@@ -9774,8 +9920,7 @@ pub struct FailedApplicationMessage {
 
 impl AccountDeviceEffects {
     /// Append `other`, as a later publish's effects follow an earlier one's.
-    pub fn extend(&mut self, mut other: Self) {
-        self.fanout.append(&mut other.fanout);
+    pub fn extend(&mut self, other: Self) {
         self.absorb_account_effects(other);
     }
 
@@ -9796,6 +9941,7 @@ impl AccountDeviceEffects {
         self.pending_convergence
             .append(&mut other.pending_convergence);
         self.reports.append(&mut other.reports);
+        self.fanout.append(&mut other.fanout);
         self.failures.append(&mut other.failures);
         self.unresolved_publishes
             .append(&mut other.unresolved_publishes);
@@ -10727,5 +10873,634 @@ mod tests {
                 members: Vec::new(),
             }
         ));
+    }
+
+    #[derive(Clone, Default)]
+    struct DummyRuntimeAdapter;
+
+    #[async_trait::async_trait]
+    impl TransportAdapter for DummyRuntimeAdapter {
+        async fn activate_account(
+            &self,
+            _activation: cgka_traits::TransportAccountActivation,
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn sync_account_groups(
+            &self,
+            _sync: cgka_traits::TransportGroupSync,
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn deactivate_account(
+            &self,
+            _account_id: &MemberId,
+        ) -> Result<(), TransportAdapterError> {
+            Ok(())
+        }
+
+        async fn publish(
+            &self,
+            request: TransportPublishRequest,
+        ) -> Result<TransportPublishReport, TransportAdapterError> {
+            Ok(TransportPublishReport {
+                message_id: request.message.id,
+                accepted: request
+                    .target
+                    .endpoints()
+                    .iter()
+                    .cloned()
+                    .map(|endpoint| cgka_traits::TransportEndpointReceipt {
+                        endpoint,
+                        accepted_at: None,
+                        ack_kind: None,
+                    })
+                    .collect(),
+                failed: Vec::new(),
+                required_acks: request.required_acks,
+            })
+        }
+
+        async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
+            Ok(None)
+        }
+    }
+
+    struct DummyUnitPeeler;
+
+    impl cgka_traits::peeler::TransportPeeler for DummyUnitPeeler {
+        fn peel_group_message(
+            &self,
+            msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+            _ctx: &cgka_traits::GroupContextSnapshot,
+        ) -> Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError> {
+            Ok(cgka_traits::ingest::PeeledMessage {
+                id: msg.message.id.clone(),
+                group_id: None,
+                sender: None,
+                content: cgka_traits::ingest::PeeledContent::MlsMessage {
+                    bytes: msg.message.payload.clone(),
+                },
+                origin: msg.message.clone(),
+            })
+        }
+
+        fn wrap_group_message(
+            &self,
+            payload: &cgka_traits::EncryptedPayload,
+            _ctx: &cgka_traits::GroupContextSnapshot,
+        ) -> Result<TransportMessage, cgka_traits::error::PeelerError> {
+            Ok(TransportMessage {
+                id: cgka_traits::MessageId::new(vec![0x11; 32]),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: vec![],
+                },
+                payload: payload.ciphertext.clone(),
+                timestamp: Timestamp(0),
+                causal_deps: Vec::new(),
+                source: cgka_traits::TransportSource("unit-test".into()),
+            })
+        }
+    }
+
+    struct DummyUnitSealer;
+
+    #[async_trait::async_trait]
+    impl cgka_traits::peeler::InboxSealer for DummyUnitSealer {
+        async fn unseal(
+            &self,
+            msg: &TransportMessage,
+        ) -> Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError> {
+            Ok(cgka_traits::ingest::PeeledMessage {
+                id: msg.id.clone(),
+                group_id: None,
+                sender: None,
+                content: cgka_traits::ingest::PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: msg.payload.clone(),
+                    key_package_event_id: None,
+                },
+                origin: msg.clone(),
+            })
+        }
+
+        async fn seal_welcome(
+            &self,
+            welcome: &cgka_traits::OutboundWelcome,
+        ) -> Result<TransportMessage, cgka_traits::error::PeelerError> {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(b"unit-sealed-welcome");
+            hasher.update(welcome.local_id.as_slice());
+            hasher.update(welcome.recipient.as_slice());
+            Ok(TransportMessage {
+                id: cgka_traits::MessageId::new(hasher.finalize().to_vec()),
+                envelope: TransportEnvelope::Welcome {
+                    recipient: welcome.recipient.clone(),
+                },
+                payload: welcome.payload.ciphertext.clone(),
+                timestamp: Timestamp(0),
+                causal_deps: Vec::new(),
+                source: cgka_traits::TransportSource("unit-test".into()),
+            })
+        }
+
+        async fn seal_group_recovery(
+            &self,
+            _recovery: &cgka_traits::GroupRecoveryMessage,
+            _recipient: &MemberId,
+        ) -> Result<TransportMessage, cgka_traits::error::PeelerError> {
+            Err(cgka_traits::error::PeelerError::WrapFailed("unused".into()))
+        }
+
+        fn sealed_welcome_len(&self, welcome: &cgka_traits::OutboundWelcome) -> usize {
+            welcome.payload.ciphertext.len()
+        }
+    }
+
+    fn unit_deterministic_keys(name: &[u8]) -> nostr::prelude::Keys {
+        use sha2::{Digest, Sha256};
+        let mut counter = 0u64;
+        loop {
+            let mut hasher = Sha256::new();
+            hasher.update(b"marmot-session-unit-test-key-v1");
+            hasher.update(name);
+            hasher.update(counter.to_be_bytes());
+            let secret = hasher.finalize();
+            if let Ok(keys) = nostr::prelude::Keys::parse(&hex::encode(secret)) {
+                return keys;
+            }
+            counter += 1;
+        }
+    }
+
+    struct UnitProofSigner(nostr::prelude::Keys);
+
+    impl cgka_engine::account_identity_proof::AccountIdentityProofSigner for UnitProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &cgka_engine::account_identity_proof::AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            use nostr::prelude::FinalizeEvent;
+            let event = request
+                .proof_event()
+                .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+            request.signature_from_signed_event(event)
+        }
+    }
+
+    fn unit_test_runtime_with_db(
+        dir: &std::path::Path,
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        storage_sqlite::SqlCipherKey,
+        AccountDeviceRuntime<DummyRuntimeAdapter, StaticTransportRouting, NoopKeyPackagePublisher>,
+    ) {
+        use storage_sqlite::SqlCipherKey;
+        let path = dir.join(format!("{name}.sqlite"));
+        let key = SqlCipherKey::new("unit test runtime key").unwrap();
+        let keys = unit_deterministic_keys(name.as_bytes());
+        let identity = keys.public_key().to_bytes().to_vec();
+        let cfg = SessionConfig::new(
+            path.clone(),
+            SqlCipherKey::new(key.as_secret_str()).unwrap(),
+            identity,
+            Box::new(DummyUnitPeeler),
+            Arc::new(DummyUnitSealer),
+        )
+        .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+        .account_identity_proof_signer(Arc::new(UnitProofSigner(keys)));
+        let session = AccountDeviceSession::open(cfg).unwrap();
+        let runtime = AccountDeviceRuntime::new(
+            session,
+            DummyRuntimeAdapter,
+            StaticTransportRouting::new(Vec::new()),
+            NoopKeyPackagePublisher,
+        );
+        (path, key, runtime)
+    }
+
+    fn unit_test_runtime(
+        dir: &std::path::Path,
+        name: &str,
+    ) -> AccountDeviceRuntime<DummyRuntimeAdapter, StaticTransportRouting, NoopKeyPackagePublisher>
+    {
+        unit_test_runtime_with_db(dir, name).2
+    }
+
+    async fn unit_create_group_with_member(
+        session: &mut AccountDeviceSession,
+        name: &str,
+        kp: cgka_traits::engine::KeyPackage,
+    ) -> crate::session::CreateGroupEffects {
+        session
+            .create_group(cgka_traits::engine::CreateGroupRequest {
+                name: name.into(),
+                description: String::new(),
+                members: vec![kp],
+                required_features: Vec::new(),
+                app_components: Vec::new(),
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn forget_group_local_clears_all_group_scoped_runtime_maps() {
+        use cgka_traits::storage::OutboundFanoutStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut bob = unit_test_runtime(dir.path(), "bob");
+        let kp_forgotten = bob.session.fresh_key_package().await.unwrap();
+        let kp_kept = bob.session.fresh_key_package().await.unwrap();
+
+        let mut runtime = unit_test_runtime(dir.path(), "alice");
+        let forgotten_created =
+            unit_create_group_with_member(&mut runtime.session, "forgotten", kp_forgotten).await;
+        let kept_created =
+            unit_create_group_with_member(&mut runtime.session, "kept", kp_kept).await;
+        let forgotten = forgotten_created.group_id;
+        let kept = kept_created.group_id;
+
+        let extract_welcome_id = |effects: &SessionEffects| match &effects.publish[..] {
+            [PublishWork::GroupCreated { welcomes, .. }] => welcomes[0].local_id.clone(),
+            [PublishWork::FoundingGroupCreated { welcomes }] => welcomes[0].id.clone(),
+            other => panic!("unexpected create work: {other:?}"),
+        };
+        let confirm_create = |effects: &SessionEffects| match &effects.publish[..] {
+            [PublishWork::GroupCreated { pending, .. }] => Some(*pending),
+            _ => None,
+        };
+        let w_forgotten = extract_welcome_id(&forgotten_created.effects);
+        let w_kept = extract_welcome_id(&kept_created.effects);
+        if let Some(pending) = confirm_create(&forgotten_created.effects) {
+            runtime.session.confirm_published(pending).await.unwrap();
+        }
+        if let Some(pending) = confirm_create(&kept_created.effects) {
+            runtime.session.confirm_published(pending).await.unwrap();
+        }
+
+        // Seed obligations + fanouts in SQLite for both groups before forgetting.
+        let ob_forgotten = runtime.schedule_manual_self_update(&forgotten).unwrap();
+        let ob_kept = runtime.schedule_manual_self_update(&kept).unwrap();
+
+        let mk_fanout = |gid: &GroupId, byte: u8| {
+            OutboundFanout::stage(
+                TransportPublishRequest {
+                    account_id: runtime.session.self_id(),
+                    message: TransportMessage {
+                        id: cgka_traits::MessageId::new(vec![byte; 32]),
+                        envelope: TransportEnvelope::GroupMessage {
+                            transport_group_id: vec![byte; 32],
+                        },
+                        payload: vec![byte],
+                        timestamp: Timestamp(10),
+                        causal_deps: Vec::new(),
+                        source: cgka_traits::TransportSource("unit-test".into()),
+                    },
+                    target: TransportPublishTarget::Group {
+                        group_id: gid.clone(),
+                        transport_group_id: vec![byte; 32],
+                        endpoints: vec![TransportEndpoint("wss://f.example".into())],
+                    },
+                    required_acks: 1,
+                },
+                None,
+                Some(gid.clone()),
+                1_000,
+            )
+            .unwrap()
+        };
+        let f_forgotten = mk_fanout(&forgotten, 0xA1);
+        let f_kept = mk_fanout(&kept, 0xB2);
+        let f_forgotten_id = f_forgotten.message_id().clone();
+        let f_kept_id = f_kept.message_id().clone();
+        runtime
+            .session
+            .storage
+            .put_outbound_fanout(&f_forgotten)
+            .unwrap();
+        runtime
+            .session
+            .storage
+            .put_outbound_fanout(&f_kept)
+            .unwrap();
+
+        // Populate every group-scoped runtime map/vec for both `forgotten` and `kept`.
+        runtime
+            .pending_leaf_reconciliations
+            .insert(forgotten.clone(), None);
+        runtime
+            .pending_leaf_reconciliations
+            .insert(kept.clone(), None);
+        runtime
+            .component_migration_checked_at
+            .insert(forgotten.clone(), Duration::from_secs(1));
+        runtime
+            .component_migration_checked_at
+            .insert(kept.clone(), Duration::from_secs(1));
+        runtime
+            .account_devices_activation_due
+            .insert(forgotten.clone(), cgka_traits::Timestamp(50));
+        runtime
+            .account_devices_activation_due
+            .insert(kept.clone(), cgka_traits::Timestamp(50));
+        runtime.unread_welcome_groups.push(forgotten.clone());
+        runtime.unread_welcome_groups.push(kept.clone());
+        runtime.unread_expiry_groups.push(forgotten.clone());
+        runtime.unread_expiry_groups.push(kept.clone());
+
+        let mk_recovery = |gid: &GroupId, byte: u8| storage_sqlite::GroupRecoveryRecord {
+            group_id: gid.clone(),
+            request_id: [byte; 32],
+            role: storage_sqlite::GroupRecoveryRole::Recipient,
+            peer: MemberId::new(vec![byte; 32]),
+            leaf_index: 0,
+            local_state_token: None,
+            expires_at: 1_000,
+            retry_at: 100,
+            attempts: 0,
+            total_attempts: 0,
+            candidate_set_hash: None,
+            native_epoch: None,
+            observed_epoch: None,
+            remote_rearmed: false,
+            commit_started_at: None,
+            phase: storage_sqlite::GroupRecoveryPhase::Request,
+            message: cgka_traits::GroupRecoveryMessage {
+                group_id: gid.clone(),
+                request_id: [byte; 32],
+                expires_at: 1_000,
+                body: cgka_traits::GroupRecoveryBody::Request {
+                    device_key_hash: [byte; 32],
+                },
+            },
+            outbound: None,
+            commit_id: None,
+        };
+        let r_forgotten = mk_recovery(&forgotten, 0xC1);
+        let r_kept = mk_recovery(&kept, 0xD2);
+        runtime
+            .session
+            .storage
+            .put_group_recovery(&r_forgotten)
+            .unwrap();
+        runtime.session.storage.put_group_recovery(&r_kept).unwrap();
+        runtime.recovery_turn.push(r_forgotten);
+        runtime.recovery_turn.push(r_kept);
+
+        runtime
+            .prepared_outbound_fanout_tails
+            .push(fanout_tails::PreparedOutboundFanoutTail::new(
+                f_forgotten_id.clone(),
+                Some(forgotten.clone()),
+                None,
+                Vec::new(),
+            ));
+        runtime
+            .prepared_outbound_fanout_tails
+            .push(fanout_tails::PreparedOutboundFanoutTail::new(
+                f_kept_id.clone(),
+                Some(kept.clone()),
+                None,
+                Vec::new(),
+            ));
+        runtime
+            .detached_outbound_fanout_tails
+            .insert(f_forgotten_id.clone(), vec![0]);
+        runtime
+            .detached_outbound_fanout_tails
+            .insert(f_kept_id.clone(), vec![0]);
+
+        runtime.watched_welcomes.push(w_forgotten.clone());
+        runtime.watched_welcomes.push(w_kept.clone());
+        runtime.v5_prepared_welcomes.insert(w_forgotten.clone());
+        runtime.v5_prepared_welcomes.insert(w_kept.clone());
+        runtime
+            .v5_withdrawn_welcomes
+            .lock()
+            .unwrap()
+            .extend([w_forgotten.clone(), w_kept.clone()]);
+        runtime
+            .v5_expired_welcomes
+            .lock()
+            .unwrap()
+            .extend([w_forgotten.clone(), w_kept.clone()]);
+        runtime
+            .expiries_to_record
+            .lock()
+            .unwrap()
+            .extend([w_forgotten.clone(), w_kept.clone()]);
+        runtime.welcome_delivery_changes.lock().unwrap().extend([
+            (forgotten.clone(), bob.self_id()),
+            (kept.clone(), bob.self_id()),
+        ]);
+
+        assert!(runtime.forget_group_local(&forgotten).unwrap());
+
+        assert!(
+            !runtime
+                .pending_leaf_reconciliations
+                .contains_key(&forgotten)
+        );
+        assert!(runtime.pending_leaf_reconciliations.contains_key(&kept));
+        assert!(
+            !runtime
+                .component_migration_checked_at
+                .contains_key(&forgotten)
+        );
+        assert!(runtime.component_migration_checked_at.contains_key(&kept));
+        assert!(
+            !runtime
+                .account_devices_activation_due
+                .contains_key(&forgotten)
+        );
+        assert!(runtime.account_devices_activation_due.contains_key(&kept));
+        assert_eq!(runtime.unread_welcome_groups, vec![kept.clone()]);
+        assert_eq!(runtime.unread_expiry_groups, vec![kept.clone()]);
+        assert_eq!(
+            runtime
+                .recovery_turn
+                .iter()
+                .map(|r| r.group_id.clone())
+                .collect::<Vec<_>>(),
+            vec![kept.clone()]
+        );
+        assert!(
+            !runtime
+                .maintenance_quiet_monotonic
+                .contains_key(&ob_forgotten)
+        );
+        assert!(runtime.maintenance_quiet_monotonic.contains_key(&ob_kept));
+        assert_eq!(
+            runtime
+                .prepared_outbound_fanout_tails
+                .iter()
+                .map(|t| t.message_id().clone())
+                .collect::<Vec<_>>(),
+            vec![f_kept_id.clone()]
+        );
+        assert!(
+            !runtime
+                .detached_outbound_fanout_tails
+                .contains_key(&f_forgotten_id)
+        );
+        assert!(
+            runtime
+                .detached_outbound_fanout_tails
+                .contains_key(&f_kept_id)
+        );
+        assert_eq!(runtime.watched_welcomes, vec![w_kept.clone()]);
+        assert!(!runtime.v5_prepared_welcomes.contains(&w_forgotten));
+        assert!(runtime.v5_prepared_welcomes.contains(&w_kept));
+        assert!(
+            !runtime
+                .v5_withdrawn_welcomes
+                .lock()
+                .unwrap()
+                .contains(&w_forgotten)
+        );
+        assert!(
+            runtime
+                .v5_withdrawn_welcomes
+                .lock()
+                .unwrap()
+                .contains(&w_kept)
+        );
+        assert!(
+            !runtime
+                .v5_expired_welcomes
+                .lock()
+                .unwrap()
+                .contains(&w_forgotten)
+        );
+        assert!(
+            runtime
+                .v5_expired_welcomes
+                .lock()
+                .unwrap()
+                .contains(&w_kept)
+        );
+        assert_eq!(*runtime.expiries_to_record.lock().unwrap(), vec![w_kept]);
+        assert_eq!(
+            *runtime.welcome_delivery_changes.lock().unwrap(),
+            vec![(kept, bob.self_id())]
+        );
+    }
+
+    #[tokio::test]
+    async fn welcome_retry_tracking_buffers_are_deduplicated_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bob = unit_test_runtime(dir.path(), "bob-bound");
+        let kp1 = bob.session.fresh_key_package().await.unwrap();
+        let kp2 = bob.session.fresh_key_package().await.unwrap();
+        let (path, key, mut runtime) = unit_test_runtime_with_db(dir.path(), "bounded");
+        let cap = welcome_audit::MAX_PREPARED_WELCOMES_REMEMBERED;
+
+        let c1 = unit_create_group_with_member(&mut runtime.session, "g1", kp1).await;
+        let c2 = unit_create_group_with_member(&mut runtime.session, "g2", kp2).await;
+        let extract = |created: crate::session::CreateGroupEffects| match &created.effects.publish[..]
+        {
+            [PublishWork::FoundingGroupCreated { welcomes }] => welcomes[0].id.clone(),
+            [PublishWork::GroupCreated { welcomes, .. }] => welcomes[0].local_id.clone(),
+            other => panic!("unexpected create work: {other:?}"),
+        };
+        let w1 = extract(c1);
+        let w2 = extract(c2);
+        assert!(matches!(
+            runtime
+                .session
+                .expire_sent_welcome(&w1, Timestamp(u64::MAX))
+                .unwrap(),
+            Some(crate::session::WelcomeExpiry::Unrecorded)
+        ));
+        assert!(matches!(
+            runtime
+                .session
+                .expire_sent_welcome(&w2, Timestamp(u64::MAX))
+                .unwrap(),
+            Some(crate::session::WelcomeExpiry::Unrecorded)
+        ));
+
+        // Fail `record_sent_welcome_expiry` on UPDATE so both `v5_expired_welcomes`
+        // and `expiries_to_record` retain failed retries across the real code path.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.pragma_update(None, "key", key.as_secret_str())
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_welcome_expiry_update
+             BEFORE UPDATE ON cgka_messages
+             BEGIN SELECT RAISE(ABORT, 'injected welcome update failure'); END;",
+        )
+        .unwrap();
+
+        {
+            let mut recorded = runtime.v5_expired_welcomes.lock().unwrap();
+            for i in 0..cap {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                recorded.insert(cgka_traits::MessageId::new(bytes.to_vec()));
+            }
+        }
+        assert!(!runtime.record_welcome_expiry(&w1));
+        assert!(
+            runtime.v5_expired_welcomes.lock().unwrap().len() <= cap,
+            "v5_expired_welcomes exceeded cap on storage failure"
+        );
+
+        for _ in 0..3 {
+            runtime.record_welcome_expiry_or_retry(&w1);
+        }
+        assert_eq!(
+            runtime
+                .expiries_to_record
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| *id == &w1)
+                .count(),
+            1,
+            "expiries_to_record must deduplicate repeated Welcome ids"
+        );
+
+        {
+            let mut retries = runtime.expiries_to_record.lock().unwrap();
+            retries.clear();
+            for i in 0..cap {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                retries.push(cgka_traits::MessageId::new(bytes.to_vec()));
+            }
+        }
+        runtime.record_welcome_expiry_or_retry(&w2);
+        assert!(
+            runtime.expiries_to_record.lock().unwrap().len() <= cap,
+            "expiries_to_record exceeded cap"
+        );
+
+        for i in 0..(cap + 32) {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+            let id = cgka_traits::MessageId::new(bytes.to_vec());
+            runtime.queue_welcome_delivery_change(
+                &cgka_traits::maintenance::WelcomeDeliveryRecord {
+                    welcome_id: id,
+                    group_id: GroupId::new(bytes[..16].to_vec()),
+                    recipient: MemberId::new(bytes.to_vec()),
+                    origin_commit_id: None,
+                    created_at: Timestamp(1),
+                    attempts: 0,
+                    last_attempt_at: None,
+                    accepted_at: None,
+                    relays: cgka_traits::maintenance::WelcomeRelayCounts::default(),
+                    last_problem: None,
+                },
+            );
+        }
+        assert!(runtime.welcome_delivery_changes.lock().unwrap().len() <= cap);
     }
 }

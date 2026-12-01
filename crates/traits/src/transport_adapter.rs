@@ -279,6 +279,7 @@ pub struct PublicationObservation {
 ///
 /// [`stage`]: Self::stage
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "OutboundFanoutWire")]
 pub struct OutboundFanout {
     request: TransportPublishRequest,
     group_id: Option<GroupId>,
@@ -343,6 +344,94 @@ pub struct OutboundFanout {
     /// `Attempting` can never be reported as unexposed.
     #[serde(skip)]
     held_attempts: HeldAttempts,
+}
+
+#[derive(Deserialize)]
+struct OutboundFanoutWire {
+    request: TransportPublishRequest,
+    group_id: Option<GroupId>,
+    #[serde(default)]
+    application_message: Option<OutboundApplicationMessage>,
+    #[serde(default)]
+    pending_origin_message_id: Option<MessageId>,
+    #[serde(default)]
+    pending_kind: Option<FanoutPendingKind>,
+    #[serde(default)]
+    published_message_id: Option<MessageId>,
+    #[serde(default)]
+    first_acceptance_observation: Option<PublicationObservation>,
+    target_statuses: Vec<FanoutTargetStatus>,
+    #[serde(default)]
+    target_failures: Vec<Option<TransportEndpointFailure>>,
+    #[serde(default)]
+    target_attempt_counts: Vec<u32>,
+    #[serde(default)]
+    target_last_attempt_at_ms: Vec<Option<u64>>,
+    #[serde(default)]
+    first_attempt_at_ms: Option<u64>,
+    #[serde(default)]
+    stuck_at_ms: Option<u64>,
+    #[serde(default)]
+    target_possible_exposure: Vec<bool>,
+    #[serde(default)]
+    reachability_read_at_ms: Option<u64>,
+    #[serde(default)]
+    queued_intent_id: Option<MessageId>,
+    #[serde(default)]
+    host_change_kind: Option<String>,
+    #[serde(default)]
+    target_acknowledgements: Vec<Option<FanoutAcknowledgement>>,
+    #[serde(default)]
+    post_confirmation_welcomes: Vec<TransportMessage>,
+    #[serde(default)]
+    post_confirmation_welcomes_pending: bool,
+    mls_state: FanoutMlsState,
+    created_at_ms: u64,
+}
+
+impl TryFrom<OutboundFanoutWire> for OutboundFanout {
+    type Error = &'static str;
+
+    fn try_from(wire: OutboundFanoutWire) -> Result<Self, Self::Error> {
+        let target_count = wire.request.target.endpoints().len();
+        if wire.target_statuses.len() != target_count {
+            return Err("outbound fanout target_statuses length does not match endpoints");
+        }
+        let valid_optional_len = |len: usize| len == 0 || len == target_count;
+        if !valid_optional_len(wire.target_failures.len())
+            || !valid_optional_len(wire.target_attempt_counts.len())
+            || !valid_optional_len(wire.target_last_attempt_at_ms.len())
+            || !valid_optional_len(wire.target_possible_exposure.len())
+            || !valid_optional_len(wire.target_acknowledgements.len())
+        {
+            return Err("outbound fanout target metadata length does not match endpoints");
+        }
+        Ok(Self {
+            request: wire.request,
+            group_id: wire.group_id,
+            application_message: wire.application_message,
+            pending_origin_message_id: wire.pending_origin_message_id,
+            pending_kind: wire.pending_kind,
+            published_message_id: wire.published_message_id,
+            first_acceptance_observation: wire.first_acceptance_observation,
+            target_statuses: wire.target_statuses,
+            target_failures: wire.target_failures,
+            target_attempt_counts: wire.target_attempt_counts,
+            target_last_attempt_at_ms: wire.target_last_attempt_at_ms,
+            first_attempt_at_ms: wire.first_attempt_at_ms,
+            stuck_at_ms: wire.stuck_at_ms,
+            target_possible_exposure: wire.target_possible_exposure,
+            reachability_read_at_ms: wire.reachability_read_at_ms,
+            queued_intent_id: wire.queued_intent_id,
+            host_change_kind: wire.host_change_kind,
+            target_acknowledgements: wire.target_acknowledgements,
+            post_confirmation_welcomes: wire.post_confirmation_welcomes,
+            post_confirmation_welcomes_pending: wire.post_confirmation_welcomes_pending,
+            mls_state: wire.mls_state,
+            created_at_ms: wire.created_at_ms,
+            held_attempts: HeldAttempts::default(),
+        })
+    }
 }
 
 /// Unforgeable in-memory proof that a detached continuation owns a target's
@@ -686,6 +775,10 @@ impl OutboundFanout {
 
     pub fn target_status(&self, index: usize) -> Option<FanoutTargetStatus> {
         self.target_statuses.get(index).copied()
+    }
+
+    pub fn target_endpoint(&self, index: usize) -> Option<&TransportEndpoint> {
+        self.request.target.endpoints().get(index)
     }
 
     pub fn target_failure(&self, index: usize) -> Option<&TransportEndpointFailure> {
@@ -1176,6 +1269,25 @@ impl OutboundFanout {
         Ok(true)
     }
 
+    /// Like [`Self::record_target_failure`], and when the target stays
+    /// outstanding (`RetryableUnavailable` or `PossiblyExposed`), refreshes its
+    /// retry clock to `failed_at_ms` so a slow offline failure gets a full
+    /// cooldown instead of returning an immediate zero delay. Terminal `Failed`
+    /// targets keep their attempt-start timestamp (used by
+    /// `abandon_unsent_pending_commit`), and `first_attempt_at_ms` never moves.
+    pub fn record_target_failure_at(
+        &mut self,
+        index: usize,
+        failure: TransportEndpointFailure,
+        failed_at_ms: u64,
+    ) -> Result<bool, TransportAdapterError> {
+        let recorded = self.record_target_failure(index, failure)?;
+        if recorded && self.target_statuses[index].is_outstanding() {
+            self.target_last_attempt_at_ms[index] = Some(failed_at_ms);
+        }
+        Ok(recorded)
+    }
+
     /// Record a refusal made before the target is marked, such as the commit
     /// size floor or a known limit, through [`Self::record_target_failure`]
     /// (mdk#2332). It sent nothing, so no attempt is marked. A target an
@@ -1189,10 +1301,9 @@ impl OutboundFanout {
         failure: TransportEndpointFailure,
         refused_at_ms: u64,
     ) -> Result<bool, TransportAdapterError> {
-        let recorded = self.record_target_failure(index, failure)?;
+        let recorded = self.record_target_failure_at(index, failure, refused_at_ms)?;
         if recorded && self.target_statuses[index].is_outstanding() {
             self.target_attempt_counts[index] = self.target_attempt_counts[index].saturating_add(1);
-            self.target_last_attempt_at_ms[index] = Some(refused_at_ms);
         }
         Ok(recorded)
     }
@@ -4344,5 +4455,132 @@ mod tests {
         );
         assert!(app.outcome().fanout_complete);
         app.validate_successor_of(&before_app_expire).unwrap();
+    }
+
+    #[test]
+    fn outbound_fanout_rejects_mismatched_target_lengths_on_deserialize() {
+        let mut fanout = OutboundFanout::stage(
+            fanout_request(),
+            Some(PendingStateRef::new(7)),
+            Some(GroupId::new(vec![0xD4; 16])),
+            1_000,
+        )
+        .unwrap();
+        fanout.mark_attempt_started_at(0, 1_000).unwrap();
+        fanout
+            .acknowledge_target(0, FanoutAcknowledgement::ReadBack)
+            .unwrap();
+
+        let base = serde_json::to_value(&fanout).unwrap();
+
+        // Empty optional metadata vectors (legacy rows) remain accepted.
+        let mut legacy = base.clone();
+        let legacy_obj = legacy.as_object_mut().unwrap();
+        legacy_obj.insert("target_failures".into(), serde_json::json!([]));
+        legacy_obj.insert("target_attempt_counts".into(), serde_json::json!([]));
+        legacy_obj.insert("target_last_attempt_at_ms".into(), serde_json::json!([]));
+        legacy_obj.insert("target_possible_exposure".into(), serde_json::json!([]));
+        legacy_obj.insert("target_acknowledgements".into(), serde_json::json!([]));
+        assert!(serde_json::from_value::<OutboundFanout>(legacy).is_ok());
+
+        // Fewer or more target_statuses than endpoints must fail deserialization.
+        for bad_statuses in [
+            serde_json::json!(["not_attempted", "not_attempted"]),
+            serde_json::json!([
+                "not_attempted",
+                "not_attempted",
+                "not_attempted",
+                "not_attempted"
+            ]),
+        ] {
+            let mut bad = base.clone();
+            bad.as_object_mut()
+                .unwrap()
+                .insert("target_statuses".into(), bad_statuses);
+            assert!(
+                serde_json::from_value::<OutboundFanout>(bad).is_err(),
+                "mismatched target_statuses length must fail deserialization"
+            );
+        }
+
+        // Non-empty metadata vecs with mismatched length must fail deserialization.
+        for (field, bad_value) in [
+            ("target_failures", serde_json::json!([null])),
+            ("target_attempt_counts", serde_json::json!([1, 0])),
+            ("target_last_attempt_at_ms", serde_json::json!([1000, null])),
+            ("target_possible_exposure", serde_json::json!([false])),
+            (
+                "target_acknowledgements",
+                serde_json::json!(["read_back", null]),
+            ),
+        ] {
+            let mut bad = base.clone();
+            bad.as_object_mut().unwrap().insert(field.into(), bad_value);
+            assert!(
+                serde_json::from_value::<OutboundFanout>(bad).is_err(),
+                "mismatched {field} length must fail deserialization"
+            );
+        }
+    }
+
+    #[test]
+    fn record_target_failure_at_refreshes_retry_clock_for_outstanding_without_moving_first_attempt()
+    {
+        let request = fanout_request();
+        let ep0 = request.target.endpoints()[0].clone();
+        let ep1 = request.target.endpoints()[1].clone();
+        let mut fanout = OutboundFanout::stage(
+            request,
+            Some(PendingStateRef::new(9)),
+            Some(GroupId::new(vec![0xD4; 16])),
+            5_000,
+        )
+        .unwrap();
+
+        fanout.mark_attempt_started_at(0, 10_000).unwrap();
+        fanout.mark_attempt_started_at(1, 10_000).unwrap();
+        let before = fanout.clone();
+
+        // Slow RetryableUnavailable failure 7s later refreshes retry clock without moving first_attempt_at_ms.
+        let retryable = TransportEndpointFailure {
+            endpoint: ep0.clone(),
+            reason: "offline timeout".into(),
+            kind: TransportEndpointFailureKind::RetryableUnavailable,
+            rejection_category: None,
+            pre_send: true,
+            size_class: None,
+        };
+        assert!(
+            fanout
+                .record_target_failure_at(0, retryable, 17_000)
+                .unwrap()
+        );
+        assert_eq!(fanout.target_endpoint(0), Some(&ep0));
+        assert_eq!(fanout.target_endpoint(99), None);
+        assert_eq!(
+            fanout.target_status(0),
+            Some(FanoutTargetStatus::RetryableUnavailable)
+        );
+        assert_eq!(fanout.target_last_attempt_at_ms(0), Some(17_000));
+        assert_eq!(fanout.first_attempt_at_ms(), Some(10_000));
+
+        // TerminalRejected ends Failed and keeps attempt-start timestamp.
+        let terminal = TransportEndpointFailure {
+            endpoint: ep1,
+            reason: "relay rejected event (invalid)".into(),
+            kind: TransportEndpointFailureKind::TerminalRejected,
+            rejection_category: Some(TransportEndpointRejectionCategory::Invalid),
+            pre_send: false,
+            size_class: None,
+        };
+        assert!(
+            fanout
+                .record_target_failure_at(1, terminal, 17_000)
+                .unwrap()
+        );
+        assert_eq!(fanout.target_status(1), Some(FanoutTargetStatus::Failed));
+        assert_eq!(fanout.target_last_attempt_at_ms(1), Some(10_000));
+        assert_eq!(fanout.first_attempt_at_ms(), Some(10_000));
+        fanout.validate_successor_of(&before).unwrap();
     }
 }

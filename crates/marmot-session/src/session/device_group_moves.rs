@@ -117,6 +117,9 @@ impl AccountDeviceSession {
                     .app_component(&movement.original_id, DEVICE_ROSTER_COMPONENT_ID)?
                     .and_then(|bytes| decode_device_roster_v1(&bytes).ok())
                     .ok_or_else(|| EngineError::Other("move original roster unavailable".into()))?;
+                if !store.commit_device_group_move_made(&movement, &original, &roster, now)? {
+                    return Ok(false);
+                }
                 // All pre-cut private stock belongs to the original namespace.
                 // Per-recipient discard removes real keys, unlike discard(None).
                 let recipients = self
@@ -130,7 +133,7 @@ impl AccountDeviceSession {
                         .discard_private_key_packages(now, Some(&recipient))?;
                 }
                 self.engine.retire_sibling_welcome_deliveries()?;
-                Ok(store.commit_device_group_move_made(&movement, &original, &roster, now)?)
+                Ok(true)
             })
     }
 }

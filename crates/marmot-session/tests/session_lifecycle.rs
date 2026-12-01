@@ -2389,3 +2389,408 @@ async fn regenerated_queued_proposal_keeps_its_original_intent() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn record_device_group_move_made_does_not_mutate_engine_when_commit_fails() {
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, AppComponentData, DEVICE_ROSTER_COMPONENT_ID, DeviceEntryV1,
+        DeviceRosterOperationV1, DeviceRosterUpdateV1, DeviceRosterV1, NOSTR_ROUTING_COMPONENT_ID,
+        NostrRoutingV1, default_group_components, encode_device_roster_update_v1,
+        encode_device_roster_v1, encode_nostr_routing_v1,
+    };
+    use cgka_traits::engine::{KeyPackage, SiblingKeyPackage};
+    use cgka_traits::storage::DeviceGroupWelcomeExpectation;
+    use storage_sqlite::{DeviceGroupRecord, DeviceGroupTrust};
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("move made rollback safety").unwrap();
+    let audit_path = dir.path().join("alice-audit.jsonl");
+    let recorder = JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap();
+    let mut supported = default_group_components();
+    supported.extend([
+        ACCOUNT_DEVICES_COMPONENT_ID,
+        DEVICE_ROSTER_COMPONENT_ID,
+        NOSTR_ROUTING_COMPONENT_ID,
+    ]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let alice_clock = Arc::new(cgka_engine::convergence_clock::ManualConvergenceClock::new(
+        0,
+        now * 1_000,
+    ));
+    let open_session =
+        |path: &std::path::Path,
+         account: &[u8],
+         with_audit: bool,
+         clock: Option<Arc<cgka_engine::convergence_clock::ManualConvergenceClock>>| {
+            let keys = deterministic_nostr_keys(account);
+            let mut cfg = SessionConfig::new(
+                path,
+                SqlCipherKey::new(key.as_secret_str()).unwrap(),
+                keys.public_key().to_bytes().to_vec(),
+                Box::new(MockPeeler),
+                Arc::new(MockSealer),
+            )
+            .protocol_profile(ProtocolProfile::Current)
+            .account_identity_proof_signer(Arc::new(NostrAccountIdentityProofSigner { keys }))
+            .supported_app_components(supported.clone());
+            if let Some(clock) = clock {
+                cfg = cfg.convergence_clock_for_test(clock);
+            }
+            if with_audit {
+                cfg = cfg.recorder(Box::new(
+                    JsonlRecorder::open(&audit_path, "11".repeat(32)).unwrap(),
+                ));
+            }
+            AccountDeviceSession::open(cfg).unwrap()
+        };
+    drop(recorder);
+
+    let alice_path = dir.path().join("alice.sqlite");
+    let creator_path = dir.path().join("creator.sqlite");
+    let mut alice = open_session(&alice_path, b"alice-move", true, Some(alice_clock.clone()));
+    let mut creator = open_session(&creator_path, b"alice-move", false, None);
+
+    let own_slot = [0x21; 32];
+    let creator_slot = [0x11; 32];
+    let original_id = GroupId::new(vec![0xA1; 16]);
+    let dest_id = GroupId::new(vec![0xB2; 16]);
+    alice
+        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
+            hex::encode(own_slot),
+        ))
+        .unwrap();
+    creator
+        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
+            hex::encode(creator_slot),
+        ))
+        .unwrap();
+
+    // 1. Establish `original` trusted device group for `alice` and sibling `creator`.
+    let creator_orig_kp = creator.fresh_key_package().await.unwrap();
+    let creator_orig_meta =
+        cgka_engine::key_package::key_package_metadata(&creator_orig_kp).unwrap();
+    let add_creator = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+        creator_slot,
+        DeviceEntryV1 {
+            linked_at: 1,
+            tag_signature_key: Some(creator_orig_meta.leaf_signature_key),
+            announced_key_package: Some(
+                hex::decode(&creator_orig_meta.key_package_ref_hex).unwrap(),
+            ),
+            ..DeviceEntryV1::default()
+        },
+    )])
+    .unwrap();
+    let original_roster = DeviceRosterV1 {
+        leaf_tag_key: [0x33; 32].into(),
+        devices: [(
+            own_slot,
+            DeviceEntryV1 {
+                linked_at: 1,
+                tag_signature_key: Some(alice.own_signature_key()),
+                ..DeviceEntryV1::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..DeviceRosterV1::default()
+    };
+    let created_orig = alice
+        .create_group_with_chosen_id_and_audit_context(
+            CreateGroupRequest {
+                name: "orig".into(),
+                description: String::new(),
+                members: vec![creator_orig_kp],
+                required_features: Vec::new(),
+                app_components: vec![AppComponentData {
+                    component_id: DEVICE_ROSTER_COMPONENT_ID,
+                    data: encode_device_roster_v1(&original_roster).unwrap(),
+                }],
+                initial_admins: Vec::new(),
+            },
+            original_id.clone(),
+            Some(encode_device_roster_update_v1(&add_creator).unwrap()),
+            Timestamp(4_000_000_000),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let [
+        PublishWork::FoundingGroupCreated {
+            welcomes: orig_welcomes,
+        },
+    ] = &created_orig.effects.publish[..]
+    else {
+        panic!("expected founding original welcome");
+    };
+    {
+        use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+        let store = SqliteAccountStorage::open_encrypted(&creator_path, &key).unwrap();
+        store
+            .put_device_group_welcome_expectation(&DeviceGroupWelcomeExpectation {
+                group_id: original_id.clone(),
+                sender_signature_key: alice.own_signature_key(),
+                key_package_ref: hex::decode(&creator_orig_meta.key_package_ref_hex).unwrap(),
+                expires_at: 4_000_000_000,
+            })
+            .unwrap();
+    }
+    alice
+        .set_device_tag_group(Some(original_id.clone()))
+        .unwrap();
+    creator.ingest(orig_welcomes[0].clone()).await.unwrap();
+    let creator_orig_commit = creator
+        .send(SendIntent::SelfUpdate {
+            group_id: original_id.clone(),
+        })
+        .await
+        .unwrap();
+    let [PublishWork::GroupEvolution { msg, pending, .. }] = &creator_orig_commit.publish[..]
+    else {
+        panic!(
+            "expected creator orig SelfUpdate commit, got {:?}",
+            creator_orig_commit.publish
+        );
+    };
+    creator.confirm_published(*pending).await.unwrap();
+    assert!(matches!(
+        alice.ingest(msg.clone()).await.unwrap().outcome,
+        IngestOutcome::Buffered { .. } | IngestOutcome::Processed
+    ));
+    alice_clock.advance_ms(60_000);
+    alice.advance_convergence(&original_id).await.unwrap();
+    creator
+        .set_device_tag_group(Some(original_id.clone()))
+        .unwrap();
+    {
+        let store = SqliteAccountStorage::open_encrypted(&alice_path, &key).unwrap();
+        let app = store.app_storage();
+        let orig_hex = hex::encode(original_id.as_slice());
+        assert!(
+            app.insert_device_group(&DeviceGroupRecord {
+                group_id_hex: orig_hex.clone(),
+                trust: DeviceGroupTrust::Creating,
+                key_package_ref_hex: Some("01".into()),
+                recorded_at: 1,
+            })
+            .unwrap()
+        );
+        assert!(
+            app.trust_device_group(
+                &orig_hex,
+                DeviceGroupTrust::Creating,
+                DeviceGroupTrust::Created,
+                Some("01"),
+                1,
+                &storage_sqlite::FirstTrustedRoster {
+                    own: &[],
+                    roster: &[],
+                    now: 1,
+                },
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    // 2. Prepare move on `alice`, have `creator` invite `alice` into `dest_id`, and land own tag commit.
+    let dest_kp = alice.fresh_key_package().await.unwrap();
+    let dest_meta = cgka_engine::key_package::key_package_metadata(&dest_kp).unwrap();
+    let dest_kp_ref = hex::decode(&dest_meta.key_package_ref_hex).unwrap();
+    let expectation = DeviceGroupWelcomeExpectation {
+        group_id: dest_id.clone(),
+        sender_signature_key: creator.own_signature_key(),
+        key_package_ref: dest_kp_ref,
+        expires_at: 4_000_000_000,
+    };
+    assert!(
+        alice
+            .prepare_device_group_move(&expectation, own_slot, 2)
+            .unwrap()
+    );
+
+    let dest_founding = DeviceRosterV1 {
+        leaf_tag_key: [0x44; 32].into(),
+        devices: [(
+            creator_slot,
+            DeviceEntryV1 {
+                linked_at: 1,
+                tag_signature_key: Some(creator.own_signature_key()),
+                ..DeviceEntryV1::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..DeviceRosterV1::default()
+    };
+    let add_alice = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
+        own_slot,
+        DeviceEntryV1 {
+            linked_at: 2,
+            tag_signature_key: Some(dest_meta.leaf_signature_key),
+            announced_key_package: Some(expectation.key_package_ref.clone()),
+            ..DeviceEntryV1::default()
+        },
+    )])
+    .unwrap();
+    let routing_bytes = encode_nostr_routing_v1(
+        &NostrRoutingV1::new([0x55; 32], vec!["wss://dest.example".into()]).unwrap(),
+    )
+    .unwrap();
+    let created_dest = creator
+        .create_group_with_chosen_id_and_audit_context(
+            CreateGroupRequest {
+                name: "dest".into(),
+                description: String::new(),
+                members: vec![dest_kp],
+                required_features: Vec::new(),
+                app_components: vec![
+                    AppComponentData {
+                        component_id: DEVICE_ROSTER_COMPONENT_ID,
+                        data: encode_device_roster_v1(&dest_founding).unwrap(),
+                    },
+                    AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: routing_bytes,
+                    },
+                ],
+                initial_admins: Vec::new(),
+            },
+            dest_id.clone(),
+            Some(encode_device_roster_update_v1(&add_alice).unwrap()),
+            Timestamp(4_000_000_000),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let [PublishWork::FoundingGroupCreated { welcomes }] = &created_dest.effects.publish[..] else {
+        panic!("expected founding destination welcome");
+    };
+    alice.ingest(welcomes[0].clone()).await.unwrap();
+    let tag_commit = alice
+        .send(SendIntent::SelfUpdate {
+            group_id: dest_id.clone(),
+        })
+        .await
+        .unwrap();
+    if let [PublishWork::GroupEvolution { pending, .. }] = &tag_commit.publish[..] {
+        alice.confirm_published(*pending).await.unwrap();
+    }
+
+    // 3. Mint both an issued private KeyPackage AND an active Sent OutboundSiblingWelcome on `alice`.
+    assert_eq!(
+        alice
+            .issue_private_key_packages(&creator_slot, 2, None, now)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        creator
+            .issue_private_key_packages(&own_slot, 1, None, now)
+            .unwrap(),
+        1
+    );
+    let handed = creator
+        .issued_private_key_packages()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let chat_routing = encode_nostr_routing_v1(
+        &NostrRoutingV1::new([0x66; 32], vec!["wss://chat.example".into()]).unwrap(),
+    )
+    .unwrap();
+    let chat_created = alice
+        .create_group(CreateGroupRequest {
+            name: "chat".into(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: chat_routing,
+            }],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let add_sibling = alice
+        .send(SendIntent::AddOwnAccountDevices {
+            group_id: chat_created.group_id.clone(),
+            siblings: vec![SiblingKeyPackage {
+                slot: creator_slot,
+                key_package: KeyPackage::new(handed.key_package)
+                    .with_protocol_profile(ProtocolProfile::Current),
+            }],
+            forwarded: Default::default(),
+        })
+        .await
+        .unwrap();
+    let [PublishWork::GroupEvolution { pending, .. }] = &add_sibling.publish[..] else {
+        panic!(
+            "expected AddOwnAccountDevices commit, got {:?}",
+            add_sibling.publish
+        );
+    };
+    alice.confirm_published(*pending).await.unwrap();
+    assert_eq!(alice.owed_sibling_welcomes(Timestamp(0)).unwrap().len(), 1);
+    assert_eq!(alice.issued_private_key_packages().unwrap().len(), 2);
+
+    // Count MessageStateTransition rows before the forced failure.
+    let transition_rows = || {
+        std::fs::read_to_string(&audit_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("message_state_changed"))
+            .count()
+    };
+    let transitions_before = transition_rows();
+
+    // 4. Fail `commit_device_group_move_made` via SQLite trigger.
+    let fault = rusqlite::Connection::open(&alice_path).unwrap();
+    fault
+        .pragma_update(None, "key", key.as_secret_str())
+        .unwrap();
+    fault
+        .execute_batch("CREATE TRIGGER fail_move_made BEFORE UPDATE OF phase ON device_group_moves WHEN NEW.phase = 2 BEGIN SELECT RAISE(ABORT, 'injected move commit failure'); END;")
+        .unwrap();
+
+    let err = alice
+        .record_device_group_move_made(&dest_id, 10)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("injected move commit failure"),
+        "{err:?}"
+    );
+    assert_eq!(alice.issued_private_key_packages().unwrap().len(), 2);
+    assert_eq!(alice.owed_sibling_welcomes(Timestamp(0)).unwrap().len(), 1);
+    assert_eq!(
+        transition_rows(),
+        transitions_before,
+        "rolled-back commit_device_group_move_made must not emit sibling-retirement audit events"
+    );
+
+    // 5. Remove trigger and enforce Made-commit ordering before retiring engine debt on retry.
+    fault
+        .execute_batch(
+            "DROP TRIGGER fail_move_made;
+             CREATE TRIGGER require_made_before_retire
+             BEFORE UPDATE ON cgka_messages
+             WHEN EXISTS (SELECT 1 FROM device_group_moves WHERE phase != 2)
+             BEGIN
+                 SELECT RAISE(ABORT, 'mutated engine before commit_device_group_move_made');
+             END;",
+        )
+        .unwrap();
+    assert!(alice.record_device_group_move_made(&dest_id, 10).unwrap());
+    assert!(alice.issued_private_key_packages().unwrap().is_empty());
+    assert!(
+        alice
+            .owed_sibling_welcomes(Timestamp(0))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(transition_rows(), transitions_before + 1);
+}

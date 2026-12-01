@@ -12,6 +12,8 @@ struct DeletingKeyPackages {
     deletions: Arc<Mutex<Vec<KeyPackageEventDeletion>>>,
     /// Endpoints answer the deletion without accepting it.
     refuse: Arc<std::sync::atomic::AtomicBool>,
+    /// Deletion fails with an externally exposed error.
+    exposed_error: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DeletingKeyPackages {
@@ -61,6 +63,11 @@ impl KeyPackagePublisher for DeletingKeyPackages {
         deletion: &KeyPackageEventDeletion,
     ) -> Result<KeyPackagePublishReceipt, KeyPackagePublishError> {
         self.deletions.lock().unwrap().push(deletion.clone());
+        if self.exposed_error.load(Ordering::Relaxed) {
+            return Err(KeyPackagePublishError::exposed(
+                "injected externally exposed deletion error",
+            ));
+        }
         Ok(if self.refuse.load(Ordering::Relaxed) {
             KeyPackagePublishReceipt {
                 accepted: Vec::new(),
@@ -415,4 +422,79 @@ async fn an_empty_slot_refill_takes_precedence_over_a_queued_replay() {
         "empty-slot refill must publish a fresh package without replaying the old one first"
     );
     assert_ne!(publications[1].key_package, publications[0].key_package);
+}
+
+#[tokio::test]
+async fn beyond_skew_foreign_publication_is_deleted_without_existing_lifecycle() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("kp foreign delete without lifecycle").unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let publisher = DeletingKeyPackages::default();
+    let mut runtime = slot_runtime(
+        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        publisher.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    assert!(slot_lifecycle_opt(&runtime).is_none());
+
+    let far = foreign(9, now + 10 * DAY);
+    let outcome = runtime
+        .replace_foreign_slot_publications(std::slice::from_ref(&far))
+        .await
+        .unwrap();
+    assert_eq!(outcome.beyond_skew, 1);
+    assert_eq!(
+        outcome.deleted, 1,
+        "foreign publication beyond skew must still be deleted without an existing lifecycle"
+    );
+    assert_eq!(publisher.deletions().len(), 1);
+    assert_eq!(publisher.deletions()[0].event_id, far.event_id);
+}
+
+#[tokio::test]
+async fn externally_exposed_slot_deletion_error_keeps_refresh_due() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("kp foreign delete exposed error").unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let publisher = DeletingKeyPackages::default();
+    let mut runtime = slot_runtime(
+        current_session(dir.path().join("alice.sqlite"), &key, b"alice"),
+        publisher.clone(),
+        &wall,
+        0,
+        &[KEY_ENDPOINT],
+    );
+    runtime.publish_fresh_key_package().await.unwrap();
+    let weekly = slot_lifecycle(&runtime).refresh_at.unwrap();
+    assert!(weekly.0 > now);
+
+    publisher.exposed_error.store(true, Ordering::Relaxed);
+    let far = foreign(11, now + 10 * DAY);
+    let outcome = runtime
+        .replace_foreign_slot_publications(&[far])
+        .await
+        .unwrap();
+    assert_eq!(outcome.beyond_skew, 1);
+    assert_eq!(outcome.deleted, 0);
+    assert_eq!(
+        slot_lifecycle(&runtime).refresh_at,
+        Some(Timestamp(now)),
+        "externally exposed deletion error must NOT restore future refresh_at"
+    );
+    assert!(runtime.key_package_network_maintenance_due().unwrap());
+}
+
+fn slot_lifecycle_opt<A, R, K>(
+    runtime: &AccountDeviceRuntime<A, R, K>,
+) -> Option<cgka_traits::KeyPackageLifecycleState>
+where
+    A: TransportAdapter,
+    R: TransportRoutingPolicy,
+    K: KeyPackagePublisher,
+{
+    runtime.key_package_maintenance_status().unwrap()
 }

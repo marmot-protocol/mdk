@@ -60,6 +60,7 @@ where
         let mut due = MaintenanceDue::default();
         let now = self.wall_clock.now();
         self.key_package_due(now, &mut due)?;
+        self.device_group_roster_due(now, held, &mut due)?;
         self.transport_fanouts_due(&mut due)?;
         self.watched_welcomes_due(now, &mut due);
         // An unfinished search for unrecorded Welcome expiries is owed too,
@@ -227,6 +228,59 @@ where
                 )
             })
             .filter(|until| *until > now))
+    }
+
+    fn device_group_roster_due(
+        &self,
+        now: Timestamp,
+        held: &[(GroupId, Timestamp)],
+        due: &mut MaintenanceDue,
+    ) -> AccountResult<()> {
+        if self.maintenance_paused || self.key_package_slot_withdrawn {
+            return Ok(());
+        }
+        let quarantined = self.session.quarantined_groups();
+        let is_quarantined = |group_id: &GroupId| quarantined.iter().any(|(q, _)| q == group_id);
+        let held_until = |group_id: &GroupId| {
+            held.iter()
+                .find(|(g, _)| g == group_id)
+                .map(|(_, until)| *until)
+        };
+
+        let tag_key_unsettled = if let Some(group_id) = self.device_tag_group.as_ref()
+            && !is_quarantined(group_id)
+            && !self.device_tag_key_settled_hydrated()?
+        {
+            match held_until(group_id) {
+                Some(until) => due.at(until),
+                None => due.owed(),
+            }
+            true
+        } else {
+            false
+        };
+
+        if !tag_key_unsettled
+            && let Some(group_id) = self.key_package_announcement_group.as_ref()
+            && !is_quarantined(group_id)
+            && self.key_package_announcement_due_hydrated(group_id, now)?
+        {
+            match held_until(group_id) {
+                Some(until) => due.at(until),
+                None => due.owed(),
+            }
+        }
+
+        if let Some(group_id) = self.device_tag_group.as_ref()
+            && !is_quarantined(group_id)
+            && let Some(next_expiry) = self.next_removed_slot_expiry_hydrated(group_id)
+        {
+            match held_until(group_id) {
+                Some(until) => due.at(until.max(next_expiry)),
+                None => due.at(next_expiry),
+            }
+        }
+        Ok(())
     }
 
     fn key_package_due(&self, now: Timestamp, due: &mut MaintenanceDue) -> AccountResult<()> {
