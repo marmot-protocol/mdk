@@ -19,9 +19,9 @@ use super::ids::{
     normalize_account_ids, npub_for_account_id, npub_for_account_id_lossy, parse_account_id_hex,
 };
 use super::published_records::{
-    AccountRelayListStatus, DirectoryFreshness, FetchedKeyPackage, evidence_allows_key_package,
-    key_package_from_record, merge_relay_list_status, push_unique_strings,
-    relay_list_state_from_event,
+    AccountRelayListStatus, DirectoryFreshness, FetchedKeyPackage, cache_watermarks_allow,
+    evidence_allows_key_package, key_package_from_record, merge_relay_list_status,
+    network_package_allows, push_unique_strings, relay_list_state_from_event,
 };
 use super::records::{
     DirectoryKeyPackage, FetchedFollowList, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
@@ -42,20 +42,6 @@ type JournalEntries = (
     Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
     Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
 );
-
-fn eligible_in_journal(
-    evidence: &PublicKeyPackageEvidenceSnapshot,
-    fetched: &FetchedKeyPackage,
-    freshness: DirectoryFreshness,
-) -> bool {
-    evidence_allows_key_package(
-        evidence,
-        Some(&fetched.key_package_id),
-        &fetched.key_package_event_id,
-        fetched.created_at,
-        freshness,
-    )
-}
 
 fn record_selected_package(
     shared: &SqliteSharedStorage,
@@ -420,7 +406,16 @@ impl<R: DirectoryResources> Directory<R> {
             &fetched.relay_lists,
             replace_cross_slot,
             freshness,
-            |_, evidence| Ok(eligible_in_journal(evidence, fetched, freshness).then_some(fetched)),
+            |_, evidence| {
+                Ok(evidence_allows_key_package(
+                    evidence,
+                    Some(&fetched.key_package_id),
+                    &fetched.key_package_event_id,
+                    fetched.created_at,
+                    freshness,
+                )
+                .then_some(fetched))
+            },
         )
     }
 
@@ -431,14 +426,13 @@ impl<R: DirectoryResources> Directory<R> {
         packages: &mut Vec<FetchedKeyPackage>,
     ) -> Result<(), DirectoryError> {
         let freshness = self.directory_freshness();
-        // Use the same fence for the returned devices and the cached slot.
         self.project_key_package(
             account_id_hex,
             relay_lists,
             true,
             freshness,
             move |shared, evidence| {
-                packages.retain(|fetched| eligible_in_journal(evidence, fetched, freshness));
+                packages.retain(|fetched| network_package_allows(evidence, fetched));
                 let Some(fetched) = packages.first() else {
                     return Ok(None);
                 };
@@ -451,7 +445,13 @@ impl<R: DirectoryResources> Directory<R> {
                 }) {
                     record_selected_package(shared, fetched, freshness.now)?;
                 }
-                Ok(Some(fetched))
+                Ok(cache_watermarks_allow(
+                    evidence,
+                    &fetched.key_package_event_id,
+                    fetched.created_at,
+                    freshness,
+                )
+                .then_some(fetched))
             },
         )
     }

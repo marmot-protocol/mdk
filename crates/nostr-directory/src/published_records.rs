@@ -734,14 +734,14 @@ pub(crate) struct FencedLookup<'a> {
     seen: &'a [RelayEventRecord],
 }
 
+fn network_marker_has_target(marker: &PublicKeyPackageBarrierRecord) -> bool {
+    marker.kind != PublicKeyPackageBarrierKind::ExactDeletion
+}
+
 impl KeyPackageJournalFence {
     pub(crate) fn new(snapshot: PublicKeyPackageEvidenceSnapshot) -> Self {
         let mut barriers = snapshot.barriers;
-        barriers.extend(
-            snapshot
-                .watermark
-                .filter(|marker| marker.kind != PublicKeyPackageBarrierKind::ExactDeletion),
-        );
+        barriers.extend(snapshot.watermark.filter(network_marker_has_target));
         Self {
             replacements: snapshot.replacements,
             barriers,
@@ -756,14 +756,13 @@ impl KeyPackageJournalFence {
     /// Whether the journal knows neither a replacement nor a deletion of this
     /// publication.
     pub(crate) fn allows(&self, event_id: &str, slot: &str, created_at: u64) -> bool {
-        self.barriers.iter().all(|barrier| {
-            (barrier.deleted_event_id.is_none() && barrier.key_package_id != slot)
-                || barrier_allows(event_id, created_at, barrier)
-        }) && self
-            .replacements
-            .iter()
-            .filter(|replacement| replacement.key_package_id == slot)
-            .all(|replacement| replacement_allows(event_id, created_at, replacement))
+        journal_entries_allow(
+            &self.replacements,
+            self.barriers.iter(),
+            Some(slot),
+            event_id,
+            created_at,
+        )
     }
 }
 
@@ -1694,35 +1693,51 @@ pub(crate) fn watermark_allows(
     barrier_allows(event_id, created_at, barrier)
 }
 
-/// Whether the shared KeyPackage replacement/deletion journal allows a
-/// KeyPackage publication `(slot_id, event_id, created_at)` to remain current.
-///
-/// Unlike [`KeyPackageJournalFence::allows`] (which operates over a single
-/// network lookup's candidate set and treats watermarks as plain barriers),
-/// cached projections also enforce `ExactDeletion` watermarks and
-/// `global_eviction` against wall-clock freshness.
-pub(crate) fn evidence_allows_key_package(
-    evidence: &PublicKeyPackageEvidenceSnapshot,
+fn journal_entries_allow<'a>(
+    replacements: &[PublicKeyPackageReplacementRecord],
+    barriers: impl Iterator<Item = &'a PublicKeyPackageBarrierRecord>,
     slot_id: Option<&str>,
+    event_id: &str,
+    created_at: u64,
+) -> bool {
+    barriers
+        .filter(|barrier| {
+            barrier.deleted_event_id.is_some() || slot_id == Some(barrier.key_package_id.as_str())
+        })
+        .all(|barrier| barrier_allows(event_id, created_at, barrier))
+        && replacements
+            .iter()
+            .filter(|replacement| slot_id == Some(replacement.key_package_id.as_str()))
+            .all(|replacement| replacement_allows(event_id, created_at, replacement))
+}
+
+/// A fresh relay result can only be fenced by evidence with a target.
+pub(super) fn network_package_allows(
+    evidence: &PublicKeyPackageEvidenceSnapshot,
+    fetched: &FetchedKeyPackage,
+) -> bool {
+    let marker = evidence
+        .watermark
+        .iter()
+        .filter(|marker| network_marker_has_target(marker));
+    journal_entries_allow(
+        &evidence.replacements,
+        evidence.barriers.iter().chain(marker),
+        Some(&fetched.key_package_id),
+        &fetched.key_package_event_id,
+        fetched.created_at,
+    )
+}
+
+/// Cached packages must also outlive targetless eviction markers.
+pub(super) fn cache_watermarks_allow(
+    evidence: &PublicKeyPackageEvidenceSnapshot,
     event_id: &str,
     created_at: u64,
     freshness: DirectoryFreshness,
 ) -> bool {
-    let slot_id = slot_id.filter(|slot| !slot.is_empty());
     let future_skew_secs = freshness.max_created_at.saturating_sub(freshness.now);
-    let replacement_ok = evidence
-        .replacements
-        .iter()
-        .filter(|replacement| slot_id == Some(replacement.key_package_id.as_str()))
-        .all(|replacement| replacement_allows(event_id, created_at, replacement));
-    let barriers_ok = evidence
-        .barriers
-        .iter()
-        .filter(|barrier| {
-            barrier.deleted_event_id.is_some() || slot_id == Some(barrier.key_package_id.as_str())
-        })
-        .all(|barrier| barrier_allows(event_id, created_at, barrier));
-    let watermark_ok = evidence.watermark.as_ref().is_none_or(|barrier| {
+    evidence.watermark.as_ref().is_none_or(|barrier| {
         watermark_allows(
             event_id,
             created_at,
@@ -1738,8 +1753,25 @@ pub(crate) fn evidence_allows_key_package(
             future_skew_secs,
             barrier,
         )
-    });
-    replacement_ok && barriers_ok && watermark_ok
+    })
+}
+
+/// Whether the shared journal permits a KeyPackage to remain cached.
+pub(crate) fn evidence_allows_key_package(
+    evidence: &PublicKeyPackageEvidenceSnapshot,
+    slot_id: Option<&str>,
+    event_id: &str,
+    created_at: u64,
+    freshness: DirectoryFreshness,
+) -> bool {
+    cache_watermarks_allow(evidence, event_id, created_at, freshness)
+        && journal_entries_allow(
+            &evidence.replacements,
+            evidence.barriers.iter(),
+            slot_id.filter(|slot| !slot.is_empty()),
+            event_id,
+            created_at,
+        )
 }
 
 #[cfg(test)]

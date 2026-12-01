@@ -1401,3 +1401,104 @@ async fn reply_keeps_late_deletion() {
     assert_eq!(barrier.event_id_hex, later[0].event.id);
     plane.shutdown().await;
 }
+
+#[tokio::test]
+async fn projection_ignores_eviction() {
+    use cgka_traits::engine::KeyPackage;
+    use storage_sqlite::{PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord};
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x38; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let account = "aa".repeat(32);
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: account.clone(),
+                label: "fixture".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared: shared.clone(),
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let now = crate::unix_now_seconds();
+    let deletion = |index| PublicKeyPackageBarrierRecord {
+        account_id_hex: account.clone(),
+        key_package_id: String::new(),
+        event_id_hex: format!("{:064x}", index + 1000),
+        deleted_event_id: Some(format!("{index:064x}")),
+        event_created_at: now,
+        observed_at: now,
+        kind: PublicKeyPackageBarrierKind::Deletion,
+    };
+    // Cross the per-account barrier cap so a targetless ExactDeletion marker remains.
+    let barriers: Vec<_> = (0..=500).map(deletion).collect();
+    shared
+        .put_key_package_evidence(&[(&[][..], &barriers)])
+        .unwrap();
+
+    let event_id = "bb".repeat(32);
+    let lists = relay_lists(now - 1);
+    let mut selected = vec![FetchedKeyPackage {
+        account_id_hex: account.clone(),
+        key_package: KeyPackage::new(vec![0xbb; 32]),
+        key_package_id: "fresh-device".into(),
+        key_package_ref_hex: "cc".repeat(32),
+        key_package_event_id: event_id.clone(),
+        created_at: now - 1,
+        source_relays: lists.nip65.relays.clone(),
+        relay_lists: lists.clone(),
+    }];
+    directory
+        .project_member_key_packages(&account, &lists, &mut selected)
+        .unwrap();
+    assert_eq!(
+        selected
+            .first()
+            .map(|package| &package.key_package_event_id),
+        Some(&event_id)
+    );
+    assert!(
+        cache
+            .entry(&account)
+            .unwrap()
+            .unwrap()
+            .key_package
+            .is_none()
+    );
+
+    // A deletion that still names the event must fence the network result too.
+    shared
+        .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+            deleted_event_id: Some(event_id),
+            observed_at: now + 1,
+            ..deletion(501)
+        })
+        .unwrap();
+    directory
+        .project_member_key_packages(&account, &lists, &mut selected)
+        .unwrap();
+    assert!(selected.is_empty());
+    plane.shutdown().await;
+}
