@@ -1605,7 +1605,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             let fence = directory
                                 .key_package_journal_fence(&account, &fetched.records)
                                 .await?;
-                            let records = directory
+                            let mut records = directory
                                 .recover_key_package_records(
                                     super::key_package_recovery::KeyPackageRecoveryRequest {
                                         account: &account,
@@ -1628,7 +1628,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             // journal before admitting what it found.
                             let fence = directory.key_package_journal_fence(&account, &[]).await?;
                             records
-                                .select(&account, requirements, Some(&fence))
+                                .select(&account, Some(&fence))
                                 .map(|selected| (selected, coverage))
                         }
                         .await;

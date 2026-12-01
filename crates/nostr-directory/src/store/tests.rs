@@ -1053,6 +1053,7 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
         };
         let (newer_id, newer_record) = make_signed_kp(newer_kp, "live-slot-2", now - 250);
         let (_older_id, older_record) = make_signed_kp(older_kp, "live-slot-1", now - 350);
+        check_late_package_evidence(&newer_record, directory.directory_freshness());
         directory
             .ingest_directory_relay_event(newer_record)
             .unwrap();
@@ -1230,6 +1231,94 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
     cache_a.close().unwrap();
     shared.close().unwrap();
     plane.shutdown().await;
+}
+
+fn check_late_package_evidence(record: &RelayEventRecord, freshness: DirectoryFreshness) {
+    use crate::published_records::{
+        KeyPackageChecks, KeyPackageJournalFence, KeyPackageValidation, has_recovery_package,
+        select_fenced_or_reject,
+    };
+    use storage_sqlite::{PublicKeyPackageBarrierKind, PublicKeyPackageBarrierRecord};
+
+    fn select(
+        record: &RelayEventRecord,
+        freshness: DirectoryFreshness,
+        checks: KeyPackageChecks<'_, '_>,
+        fence: Option<&KeyPackageJournalFence>,
+    ) -> Result<crate::KeyPackageSelection, DirectoryError> {
+        let records = std::slice::from_ref(record);
+        select_fenced_or_reject(
+            &record.event.pubkey,
+            records,
+            freshness,
+            checks,
+            fence.map(|fence| fence.over(records)),
+        )
+        .map_err(|(error, _)| error)
+    }
+    let account = record.event.pubkey.as_str();
+    let mut memo = KeyPackageValidation::new(None);
+    assert!(has_recovery_package(
+        account,
+        std::slice::from_ref(record),
+        freshness,
+        &mut memo,
+        None
+    ));
+
+    let mut changed = record.clone();
+    changed.event.content.clear();
+    assert!(matches!(
+        select(
+            &changed,
+            freshness,
+            KeyPackageChecks::Final(&mut memo),
+            None
+        ),
+        Err(DirectoryError::InvalidKeyPackageEvent(_))
+    ));
+
+    let journal = SqliteSharedStorage::in_memory().unwrap();
+    journal
+        .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+            account_id_hex: account.to_owned(),
+            key_package_id: String::new(),
+            kind: PublicKeyPackageBarrierKind::Deletion,
+            event_id_hex: "cc".repeat(32),
+            deleted_event_id: Some(record.event.id.clone()),
+            event_created_at: freshness.now,
+            observed_at: freshness.now,
+        })
+        .unwrap();
+    let fence =
+        KeyPackageJournalFence::new(journal.key_package_evidence_snapshot(account).unwrap());
+    assert!(
+        select(
+            record,
+            freshness,
+            KeyPackageChecks::Final(&mut memo),
+            Some(&fence)
+        )
+        .unwrap()
+        .value
+        .is_empty()
+    );
+
+    let mut rerouted = record.clone();
+    rerouted.endpoints = vec![cgka_traits::TransportEndpoint(
+        "wss://changed.example".into(),
+    )];
+    let final_selection = select(
+        &rerouted,
+        freshness,
+        KeyPackageChecks::Final(&mut memo),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        final_selection.value[0].source_relays,
+        ["wss://changed.example"]
+    );
 }
 
 #[tokio::test]

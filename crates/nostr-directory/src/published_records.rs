@@ -6,12 +6,13 @@
 //! `MarmotApp` state. The account's own KeyPackage inventory stays in
 //! `crate::key_package_records`.
 
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use cgka_engine::key_package::{KeyPackageMetadata, key_package_metadata};
+use cgka_engine::key_package::{KeyPackageMetadata, KeyPackageRequirements, key_package_metadata};
 use cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START;
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::group::ProtocolProfile;
@@ -267,13 +268,6 @@ pub(crate) struct KeyPackageRecoveryTarget {
 }
 
 impl KeyPackageRecoveryTarget {
-    pub(crate) fn from_fetched(fetched: &FetchedKeyPackage) -> Self {
-        Self {
-            event_id: fetched.key_package_event_id.clone(),
-            slot: fetched.key_package_id.clone(),
-            created_at: fetched.created_at,
-        }
-    }
     pub(crate) fn from_cached(cached: &DirectoryKeyPackage) -> Self {
         Self {
             event_id: cached.key_package_event_id.trim().to_ascii_lowercase(),
@@ -574,12 +568,145 @@ impl KeyPackageSelection {
     }
 }
 
-/// A validated candidate and what ranks it.
-struct RankedKeyPackage {
+struct CheckedKeyPackage {
     fetched: FetchedKeyPackage,
     last_resort: bool,
     signature_key: Vec<u8>,
     key_package_ref: Vec<u8>,
+    lifetime: Range<u64>,
+}
+
+struct MemoEntry {
+    event: NostrTransportEvent,
+    checked: CheckedKeyPackage,
+}
+
+struct Candidate<'a> {
+    record: &'a RelayEventRecord,
+    // None means the decoded bytes are in this lookup's memo.
+    owned: Option<CheckedKeyPackage>,
+}
+
+/// Only successful checks of exact events, for one lookup and its fixed
+/// requirements. Relay provenance and the selection verdict are not cached.
+pub(crate) struct KeyPackageValidation<'r> {
+    requirements: Option<&'r KeyPackageRequirements>,
+    checked: HashMap<String, MemoEntry>,
+}
+
+impl<'r> KeyPackageValidation<'r> {
+    pub(crate) fn new(requirements: Option<&'r KeyPackageRequirements>) -> Self {
+        Self {
+            requirements,
+            checked: HashMap::new(),
+        }
+    }
+}
+
+pub(crate) enum KeyPackageChecks<'a, 'r> {
+    Direct(Option<&'r KeyPackageRequirements>),
+    Recovery(&'a mut KeyPackageValidation<'r>),
+    Final(&'a mut KeyPackageValidation<'r>),
+}
+
+impl KeyPackageChecks<'_, '_> {
+    fn candidate<'a>(
+        &mut self,
+        record: &'a RelayEventRecord,
+    ) -> Result<Option<Candidate<'a>>, DirectoryError> {
+        let event = &record.event;
+        let requirements = match self {
+            Self::Direct(requirements) => *requirements,
+            Self::Recovery(memo) | Self::Final(memo) => {
+                if memo.checked.get(&event.id).is_some_and(|entry| {
+                    entry.event == *event
+                        && SystemTime::UNIX_EPOCH
+                            .elapsed()
+                            .is_ok_and(|now| entry.checked.lifetime.contains(&now.as_secs()))
+                }) {
+                    return Ok(Some(Candidate {
+                        record,
+                        owned: None,
+                    }));
+                }
+                memo.requirements
+            }
+        };
+        let Some(checked) = validate_candidate(event, requirements)? else {
+            return Ok(None);
+        };
+        let owned = match self {
+            // A conflicting DTO must not replace an entry an earlier
+            // candidate in this selection can still refer to.
+            Self::Recovery(memo) if !memo.checked.contains_key(&event.id) => {
+                memo.checked.insert(
+                    event.id.clone(),
+                    MemoEntry {
+                        event: event.clone(),
+                        checked,
+                    },
+                );
+                None
+            }
+            _ => Some(checked),
+        };
+        Ok(Some(Candidate { record, owned }))
+    }
+
+    fn get<'a>(&'a self, candidate: &'a Candidate<'_>) -> &'a CheckedKeyPackage {
+        if let Some(checked) = &candidate.owned {
+            return checked;
+        }
+        match self {
+            Self::Recovery(memo) | Self::Final(memo) => {
+                &memo.checked[&candidate.record.event.id].checked
+            }
+            Self::Direct(_) => unreachable!("direct candidates own validation"),
+        }
+    }
+
+    fn fetch(&mut self, candidate: Candidate<'_>) -> FetchedKeyPackage {
+        let mut fetched = match candidate.owned {
+            Some(checked) => checked.fetched,
+            None => match self {
+                Self::Final(memo) => {
+                    memo.checked
+                        .remove(&candidate.record.event.id)
+                        .unwrap()
+                        .checked
+                        .fetched
+                }
+                _ => unreachable!("only final selection consumes memoized packages"),
+            },
+        };
+        fetched.source_relays = key_package_source_relays(candidate.record);
+        fetched
+    }
+}
+
+fn validate_candidate(
+    event: &NostrTransportEvent,
+    requirements: Option<&KeyPackageRequirements>,
+) -> Result<Option<CheckedKeyPackage>, DirectoryError> {
+    let (fetched, metadata) = key_package_and_metadata(event)?;
+    if fetched.key_package.protocol_profile != ProtocolProfile::Current {
+        return Ok(None);
+    }
+    if let Some(requirements) = requirements {
+        requirements
+            .validate(&fetched.key_package)
+            .map_err(DirectoryError::KeyPackageRequirements)?;
+    }
+    let Ok(key_package_ref) = hex::decode(&metadata.key_package_ref_hex) else {
+        return Ok(None);
+    };
+    Ok(Some(CheckedKeyPackage {
+        fetched,
+        last_resort: metadata.last_resort,
+        signature_key: metadata.leaf_signature_key,
+        key_package_ref,
+        lifetime: metadata.not_before..metadata.not_after,
+    }))
 }
 
 /// What the shared KeyPackage journal knows about an account's slot
@@ -739,8 +866,14 @@ pub(crate) fn select_fenced_key_packages(
     requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
     fence: Option<FencedLookup<'_>>,
 ) -> Result<KeyPackageSelection, DirectoryError> {
-    select_fenced_or_reject(account_id_hex, records, freshness, requirements, fence)
-        .map_err(|(error, _)| error)
+    select_fenced_or_reject(
+        account_id_hex,
+        records,
+        freshness,
+        KeyPackageChecks::Direct(requirements),
+        fence,
+    )
+    .map_err(|(error, _)| error)
 }
 
 /// [`select_fenced_key_packages`]. An error that is the newest rejection
@@ -749,16 +882,77 @@ pub(crate) fn select_fenced_or_reject(
     account_id_hex: &str,
     records: &[RelayEventRecord],
     freshness: DirectoryFreshness,
-    requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
+    mut checks: KeyPackageChecks<'_, '_>,
     fence: Option<FencedLookup<'_>>,
 ) -> Result<KeyPackageSelection, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
+    let ranked = rank_key_packages(account_id_hex, records, freshness, &mut checks, fence)?;
+    Ok(KeyPackageSelection {
+        value: ranked
+            .candidates
+            .into_iter()
+            .map(|candidate| checks.fetch(candidate))
+            .collect(),
+        rejected_future: ranked.rejected_future,
+        legacy_slots: ranked.legacy_slots,
+    })
+}
+
+pub(crate) fn recover_package_targets(
+    account: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    memo: &mut KeyPackageValidation<'_>,
+    fence: Option<FencedLookup<'_>>,
+    wanted: usize,
+) -> Result<(Vec<KeyPackageRecoveryTarget>, bool), (DirectoryError, Option<KeyPackageRecoveryTarget>)>
+{
+    let ranked = rank_key_packages(
+        account,
+        records,
+        freshness,
+        &mut KeyPackageChecks::Recovery(memo),
+        fence,
+    )?;
+    let targets = ranked
+        .candidates
+        .into_iter()
+        .take(wanted)
+        .map(|candidate| lookup_target(candidate.record))
+        .collect();
+    Ok((targets, ranked.rejected_future))
+}
+
+pub(crate) fn has_recovery_package(
+    account: &str,
+    records: &[RelayEventRecord],
+    freshness: DirectoryFreshness,
+    memo: &mut KeyPackageValidation<'_>,
+    fence: Option<FencedLookup<'_>>,
+) -> bool {
+    rank_key_packages(
+        account,
+        records,
+        freshness,
+        &mut KeyPackageChecks::Recovery(memo),
+        fence,
+    )
+    .is_ok_and(|ranked| !ranked.candidates.is_empty())
+}
+
+fn rank_key_packages<'a>(
+    account_id_hex: &str,
+    records: &'a [RelayEventRecord],
+    freshness: DirectoryFreshness,
+    checks: &mut KeyPackageChecks<'_, '_>,
+    fence: Option<FencedLookup<'_>>,
+) -> Result<RankedSelection<'a>, (DirectoryError, Option<KeyPackageRecoveryTarget>)> {
     let SlotCandidates {
         mut candidates,
         newest_rejection,
         rejected_future,
         legacy_slots,
         unread_publication,
-    } = slot_candidates(account_id_hex, records, freshness, requirements, fence);
+    } = slot_candidates(account_id_hex, records, freshness, checks, fence);
     // Finding no candidate, by rejection or by absence, describes the
     // account's packages only when the lookup accounted for every
     // publication the journal keeps.
@@ -774,39 +968,51 @@ pub(crate) fn select_fenced_or_reject(
         return Err((error, Some(rejected)));
     }
     candidates.sort_by(|a, b| {
-        a.last_resort
-            .cmp(&b.last_resort)
-            .then_with(|| b.fetched.created_at.cmp(&a.fetched.created_at))
-            .then_with(|| a.key_package_ref.cmp(&b.key_package_ref))
+        let (a_checked, b_checked) = (checks.get(a), checks.get(b));
+        a_checked
+            .last_resort
+            .cmp(&b_checked.last_resort)
+            .then_with(|| b.record.event.created_at.cmp(&a.record.event.created_at))
+            .then_with(|| a_checked.key_package_ref.cmp(&b_checked.key_package_ref))
     });
     let has_fresh = candidates
         .iter()
-        .any(|candidate| freshness.is_fresh_key_package(candidate.fetched.created_at));
+        .any(|candidate| freshness.is_fresh_key_package(candidate.record.event.created_at));
     let mut signature_keys = BTreeSet::new();
-    let value = candidates
-        .into_iter()
-        .filter(|candidate| {
-            !has_fresh || freshness.is_fresh_key_package(candidate.fetched.created_at)
-        })
-        .filter(|candidate| signature_keys.insert(candidate.signature_key.clone()))
-        .take(if has_fresh {
-            MAX_KEY_PACKAGES_PER_ACCOUNT
-        } else {
-            1
-        })
-        .map(|candidate| candidate.fetched)
-        .collect();
-    Ok(KeyPackageSelection {
-        value,
+    let mut remaining = if has_fresh {
+        MAX_KEY_PACKAGES_PER_ACCOUNT
+    } else {
+        1
+    };
+    candidates.retain(|candidate| {
+        if remaining == 0
+            || (has_fresh && !freshness.is_fresh_key_package(candidate.record.event.created_at))
+        {
+            return false;
+        }
+        if !signature_keys.insert(checks.get(candidate).signature_key.clone()) {
+            return false;
+        }
+        remaining -= 1;
+        true
+    });
+    Ok(RankedSelection {
+        candidates,
         rejected_future,
         legacy_slots,
     })
 }
 
+struct RankedSelection<'a> {
+    candidates: Vec<Candidate<'a>>,
+    rejected_future: bool,
+    legacy_slots: bool,
+}
+
 /// Every slot's candidate, before ranking: its newest publication that is
 /// not deleted, valid, current profile and, with `requirements`, compatible.
-struct SlotCandidates {
-    candidates: Vec<RankedKeyPackage>,
+struct SlotCandidates<'a> {
+    candidates: Vec<Candidate<'a>>,
     /// The newest rejected publication, of every slot rejected, and its
     /// rejection.
     newest_rejection: Option<(KeyPackageRecoveryTarget, DirectoryError)>,
@@ -817,13 +1023,21 @@ struct SlotCandidates {
     unread_publication: bool,
 }
 
-fn slot_candidates(
+fn lookup_target(record: &RelayEventRecord) -> KeyPackageRecoveryTarget {
+    KeyPackageRecoveryTarget {
+        event_id: record.event.id.clone(),
+        slot: record.event.tag_value("d").unwrap_or_default().to_owned(),
+        created_at: record.event.created_at,
+    }
+}
+
+fn slot_candidates<'a>(
     account_id_hex: &str,
-    records: &[RelayEventRecord],
+    records: &'a [RelayEventRecord],
     freshness: DirectoryFreshness,
-    requirements: Option<&cgka_engine::key_package::KeyPackageRequirements>,
+    checks: &mut KeyPackageChecks<'_, '_>,
     fence: Option<FencedLookup<'_>>,
-) -> SlotCandidates {
+) -> SlotCandidates<'a> {
     let deletions = verified_deletions(account_id_hex, records);
     let mut records = records
         .iter()
@@ -859,46 +1073,22 @@ fn slot_candidates(
         }) {
             continue;
         }
-        let rejected = || KeyPackageRecoveryTarget {
-            event_id: record.event.id.clone(),
-            slot: slot.to_owned(),
-            created_at: record.event.created_at,
-        };
-        let (fetched, metadata) = match key_package_and_metadata_from_borrowed_record(record) {
-            Ok((fetched, metadata))
-                if fetched.key_package.protocol_profile == ProtocolProfile::Current =>
-            {
-                (fetched, metadata)
-            }
-            Ok(_) => continue,
+        match checks.candidate(record) {
+            Ok(Some(candidate)) => candidates.push(candidate),
+            Ok(None) => {}
             // A legacy slot still supersedes its older publications, but is
             // neither a candidate nor a validation error: it cannot mask a
             // current slot's rejection, and only a completed lookup reports it.
-            Err(_) if is_legacy_key_package_record(record) => {
+            Err(error)
+                if !matches!(error, DirectoryError::KeyPackageRequirements(_))
+                    && is_legacy_key_package_record(record) =>
+            {
                 legacy_slots = true;
-                continue;
             }
             Err(error) => {
-                newest_rejection.get_or_insert_with(|| (rejected(), error));
-                continue;
+                newest_rejection.get_or_insert_with(|| (lookup_target(record), error));
             }
-        };
-        if let Some(requirements) = requirements
-            && let Err(error) = requirements.validate(&fetched.key_package)
-        {
-            newest_rejection
-                .get_or_insert_with(|| (rejected(), DirectoryError::KeyPackageRequirements(error)));
-            continue;
         }
-        let Ok(key_package_ref) = hex::decode(&metadata.key_package_ref_hex) else {
-            continue;
-        };
-        candidates.push(RankedKeyPackage {
-            fetched,
-            last_resort: metadata.last_resort,
-            signature_key: metadata.leaf_signature_key,
-            key_package_ref,
-        });
     }
     let unread_publication = candidates.is_empty()
         && fence
@@ -1009,15 +1199,16 @@ pub fn account_key_package_slots_from_records(
     });
     let complete = complete && !key_package_read_page_full(account, records);
     let reached = complete || records.iter().any(|record| record.event.pubkey == account);
-    let candidates = slot_candidates(account, records, freshness, None, None).candidates;
+    let mut checks = KeyPackageChecks::Direct(None);
+    let candidates = slot_candidates(account, records, freshness, &mut checks, None).candidates;
     let current_slots = candidates
         .iter()
-        .map(|candidate| candidate.fetched.key_package_id.clone())
+        .map(|candidate| checks.get(candidate).fetched.key_package_id.clone())
         .filter(|slot| !slot.is_empty())
         .collect();
     let key_packages = candidates
         .into_iter()
-        .map(|candidate| candidate.fetched)
+        .map(|candidate| checks.fetch(candidate))
         .filter(|fetched| freshness.is_fresh_key_package(fetched.created_at))
         .map(|fetched| {
             let client = records
@@ -1271,7 +1462,23 @@ pub(crate) fn key_package_from_borrowed_record(
 fn key_package_and_metadata_from_borrowed_record(
     record: &RelayEventRecord,
 ) -> Result<(FetchedKeyPackage, KeyPackageMetadata), DirectoryError> {
-    let event = &record.event;
+    let (mut fetched, metadata) = key_package_and_metadata(&record.event)?;
+    fetched.source_relays = key_package_source_relays(record);
+    Ok((fetched, metadata))
+}
+
+fn key_package_source_relays(record: &RelayEventRecord) -> Vec<String> {
+    let mut source_relays = Vec::new();
+    push_unique_strings(
+        &mut source_relays,
+        record.endpoints.iter().map(|endpoint| endpoint.0.clone()),
+    );
+    source_relays
+}
+
+fn key_package_and_metadata(
+    event: &NostrTransportEvent,
+) -> Result<(FetchedKeyPackage, KeyPackageMetadata), DirectoryError> {
     require_key_package_tag(event, "mls_protocol_version", |value| value == "1.0")?;
     let key_package_id = event
         .tag_value("d")
@@ -1338,15 +1545,6 @@ fn key_package_and_metadata_from_borrowed_record(
             "i tag does not match decoded KeyPackageRef".into(),
         ));
     }
-    let mut source_relays = Vec::new();
-    push_unique_strings(
-        &mut source_relays,
-        record
-            .endpoints
-            .iter()
-            .map(|endpoint| endpoint.0.clone())
-            .collect::<Vec<_>>(),
-    );
     Ok((
         FetchedKeyPackage {
             account_id_hex: event.pubkey.clone(),
@@ -1355,7 +1553,7 @@ fn key_package_and_metadata_from_borrowed_record(
             key_package_ref_hex: metadata.key_package_ref_hex.clone(),
             key_package_event_id: event.id.clone(),
             created_at: event.created_at,
-            source_relays,
+            source_relays: Vec::new(),
             relay_lists: AccountRelayListStatus::empty(),
         },
         metadata,
