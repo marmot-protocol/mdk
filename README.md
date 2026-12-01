@@ -177,8 +177,8 @@ still land on the same epoch and group state. The engine — not relay order or 
 
 The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml); most tasks run through [`just`](Justfile).
 
-Builds that include `marmot-markdown` also require Odin `dev-2026-10`. The shared installer verifies pinned release
-checksums before extraction:
+Builds that include `marmot-markdown` also require Odin `dev-2026-10`. Outside the Nix shell, use the shared installer,
+which verifies pinned release checksums before extraction:
 
 ```sh
 bash scripts/install-odin.sh "$HOME/.local/share/mdk-odin"
@@ -199,10 +199,11 @@ nix --extra-experimental-features 'nix-command flakes' develop
 
 The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-llvm-cov,
 cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
+It also includes the pinned Odin compiler for `marmot-markdown`.
 Rustup reads the toolchain and required components from
 [`rust-toolchain.toml`](rust-toolchain.toml). Cargo keeps its usual `target/`
 output directory.
-The packages are pinned by [`flake.lock`](flake.lock); no global `nix-ld`
+The packages are pinned by [`flake.lock`](flake.lock) and [`flake.nix`](flake.nix); no global `nix-ld`
 configuration is required.
 
 For a single command, use the app entrypoint rather than `nix develop -c`,

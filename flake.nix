@@ -7,6 +7,22 @@
     { nixpkgs, ... }:
     let
       pkgs = import nixpkgs { system = "x86_64-linux"; };
+      # marmot-markdown checks the compiler revision, which nixpkgs' Odin omits.
+      pinnedOdin = pkgs.stdenvNoCC.mkDerivation rec {
+        pname = "odin";
+        version = "dev-2026-10";
+        src = pkgs.fetchurl {
+          url = "https://github.com/odin-lang/Odin/releases/download/${version}/odin-linux-amd64-${version}.tar.gz";
+          hash = "sha256-w8iwlWIf0Mdff3PjoIKfG01FMkIl8guhHtjcTaMQqKs=";
+        };
+        dontBuild = true;
+        dontFixup = true;
+        installPhase = ''
+          mkdir -p "$out/bin" "$out/lib/odin"
+          cp -r LICENSE odin base core shared vendor "$out/lib/odin/"
+          ln -s ../lib/odin/odin "$out/bin/odin"
+        '';
+      };
       environment = pkgs.buildFHSEnv {
         name = "mdk-dev";
         includeClosures = true;
@@ -14,6 +30,7 @@
         targetPkgs =
           _: with pkgs; [
             rustup
+            pinnedOdin
             clang
             gnumake
             cmake
