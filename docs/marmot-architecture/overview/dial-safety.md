@@ -51,7 +51,7 @@ and a trust decision made from a *resolved* address is a resolution-dependent do
 | OTLP and product analytics (reqwest, push) | `crates/marmot-observability/src/collector_host_safety.rs`: structural URL gate → resolve once per attempt → validate every address → `resolve_to_addrs` pin; redirects and system proxies disabled, TLS trust/SNI from the configured URL, 10s connect and 30s request limits. The 30s enclosing resolve+send deadline is OTLP-only; product analytics resolves then sends and uses a separate 2s explicit-flush wrapper. |
 | Audit OTLP delivery (reqwest, POST) | Same `collector_host_safety.rs` helper from `crates/marmot-observability/src/audit_otlp_sender.rs`: structural URL gate plus retired-host rejection → resolve/validate/pin per attempt → no redirects, system proxies, or pooling. TLS verification stays on; loopback only under the host's `allow_loopback_dev` flag. A 30s enclosing deadline covers resolve plus send. |
 | Relay NIP-11 documents (reqwest, GET) | `crates/marmot-app/src/relay_caps.rs`: the relay gate (`RelaySafetyPolicy`: retired, unsafe and, without the dev flag, loopback relays refused before DNS) → `collector_host_safety::pin_with` (resolve once, validate every address, pin; loopback only for a literal loopback host under `allow_loopback_relay_endpoints`) → GET over HTTPS, plain HTTP only for an admitted loopback `ws://` relay. No redirects or system proxies, bundled-root TLS for the configured host, 5s connect and 10s request limits, 64 KiB body cap. Cached per relay for the history sweep's caps. |
-| Nostr relays (nostr-sdk) | `crates/transport-nostr/src/safety.rs`: `RelaySafetyPolicy::sanitize_endpoints` → `reject_unsafe_relay_host`, the single funnel for activation, group sync, publish, and directory routes. |
+| Nostr relays | `RelaySafetyPolicy::sanitize_endpoints` gates activation, group sync, publish, and directory routes. On direct dials, `crates/transport-nostr-adapter/src/network_proxy.rs` resolves once, validates each address, and connects to the validated set. The original host supplies TLS SNI and verification. |
 
 Collector and forensic-audit HTTP details — structural URL gates, per-attempt resolve/validate/pin, disabled
 redirects and system proxies, timeout budgets, retired-host rejection, and context-free errors — live in
@@ -76,8 +76,5 @@ routing through this discipline is a contract violation — the transport crates
 This table documents the listed chokepoints; it is not an assurance that every other reqwest client in the workspace
 has been audited or hardened.
 
-The Nostr relay path cannot pin: nostr-sdk owns DNS resolution and the WebSocket, so a public-looking
-`wss://` domain is accepted after scheme/format validation and only its literal-IP form (and `localhost`) can be
-classified before the SDK connects. A hostname that resolves to a private address at connect time is a TOCTOU
-residual, rated LOW. Public plaintext `ws://` is rejected before this residual is reachable. A resolve-time pre-check
-inside the adapter is a possible future complement, not a close condition.
+SOCKS5 relay dials keep DNS at the configured proxy. MDK validates the URL and any IP literal before handing it to the
+proxy, but cannot validate the addresses the proxy resolves. The proxy must enforce its own address policy.

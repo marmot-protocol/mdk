@@ -7,6 +7,9 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
 use async_wsocket::Message;
+use cgka_traits::app_components::{
+    is_loopback_host, is_loopback_ip, reject_non_public_socket_addr,
+};
 use futures::{Sink, SinkExt, StreamExt};
 use nostr_sdk::prelude::{Client, ClientBuilder, Error, Url};
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
@@ -260,7 +263,7 @@ impl NativeRelayTransport {
                 .await
                 .map_err(Error::transport)?
                 .into_inner(),
-            (None, None) => tokio_happy_eyeballs::connect(target)
+            (None, None) => dial_direct_relay(url, target)
                 .await
                 .map_err(Error::transport)?,
         };
@@ -273,6 +276,53 @@ impl NativeRelayTransport {
             quickack: self.authenticated.is_none() && proxy.is_none(),
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum RelayAddrScope {
+    Public,
+    Loopback,
+}
+
+fn check_relay_addr(addr: SocketAddr, scope: RelayAddrScope) -> io::Result<SocketAddr> {
+    match scope {
+        RelayAddrScope::Loopback if is_loopback_ip(addr.ip()) => Ok(addr),
+        RelayAddrScope::Loopback => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "loopback relay resolved outside loopback",
+        )),
+        RelayAddrScope::Public => reject_non_public_socket_addr(addr, false)
+            .map(|()| addr)
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error)),
+    }
+}
+
+async fn dial_direct_relay(url: &Url, target: (&str, u16)) -> io::Result<TcpStream> {
+    // Relay admission has already authorized any configured loopback host.
+    let scope = if url.host().is_some_and(is_loopback_host) {
+        RelayAddrScope::Loopback
+    } else {
+        RelayAddrScope::Public
+    };
+    let mut resolved = tokio::net::lookup_host(target)
+        .await?
+        .map(|addr| check_relay_addr(addr, scope));
+    let first = resolved.next().transpose()?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "relay resolved no addresses",
+        )
+    })?;
+    let Some(second) = resolved.next().transpose()? else {
+        return TcpStream::connect(first).await;
+    };
+    let mut pinned = Vec::with_capacity(resolved.size_hint().0 + 2);
+    pinned.extend([first, second]);
+    for addr in resolved {
+        pinned.push(addr?);
+    }
+    // Do not hand the hostname back to the connector. TLS still uses `url`.
+    tokio_happy_eyeballs::connect(pinned.as_slice()).await
 }
 
 impl WebSocketTransport for NativeRelayTransport {
@@ -474,6 +524,32 @@ mod tests {
             let stream = stream.unwrap();
             assert_eq!(stream.tcp.peer_addr().unwrap(), address);
             assert!(stream.tcp.nodelay().unwrap());
+        }
+    }
+
+    #[test]
+    fn relay_addr_scopes_stay_split() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let localhost: SocketAddr = "[::1]:443".parse().unwrap();
+        let private: SocketAddr = "192.168.1.1:443".parse().unwrap();
+        assert_eq!(
+            check_relay_addr(public, RelayAddrScope::Public).unwrap(),
+            public
+        );
+        assert_eq!(
+            check_relay_addr(localhost, RelayAddrScope::Loopback).unwrap(),
+            localhost
+        );
+        for (addr, scope) in [
+            (localhost, RelayAddrScope::Public),
+            (private, RelayAddrScope::Public),
+            (private, RelayAddrScope::Loopback),
+            (public, RelayAddrScope::Loopback),
+        ] {
+            assert_eq!(
+                check_relay_addr(addr, scope).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
         }
     }
 
