@@ -383,7 +383,9 @@ impl<R: DirectoryResources> Directory<R> {
                 let evidence = shared.key_package_evidence_snapshot(&entry.account_id_hex)?;
                 let merged_relays =
                     merge_relay_list_status(entry.relay_lists.clone(), fetched.relay_lists.clone());
-                let mut mutated = merged_relays != entry.relay_lists;
+                // A selector also owns the relay-list update. Check that the
+                // cache copies agree even if the merged entry is unchanged.
+                let mut mutated = replace_cross_slot || merged_relays != entry.relay_lists;
                 entry.relay_lists = merged_relays;
 
                 // Drop any cached KeyPackage that the shared journal now fences

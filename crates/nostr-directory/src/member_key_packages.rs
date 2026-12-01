@@ -344,9 +344,11 @@ impl MemberKeyPackageReadCoverage {
     }
 }
 
-/// One member's selected packages, with the coverage of the read that
-/// selected them.
-type MemberSelection = (Vec<KeyPackage>, MemberKeyPackageReadCoverage);
+struct MemberSelection {
+    packages: Vec<KeyPackage>,
+    coverage: MemberKeyPackageReadCoverage,
+    projection: Option<FetchedKeyPackage>,
+}
 
 impl From<MemberKeyPackageResolutionStats> for MemberKeyPackagePrewarmSummary {
     fn from(stats: MemberKeyPackageResolutionStats) -> Self {
@@ -752,6 +754,43 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             }
         }
 
+        if purpose != MemberResolutionPurpose::Prewarm {
+            for (index, (target, outcome)) in targets.iter().zip(&mut outcomes).enumerate() {
+                let projection = outcome.as_mut().and_then(|result| {
+                    result
+                        .as_mut()
+                        .ok()
+                        .and_then(|selected| selected.projection.take())
+                });
+                if let Some(mut fetched) = projection {
+                    // Resolve cache handles now, including accounts opened while
+                    // the other members were still waiting for relay replies.
+                    fetched.relay_lists = target.relay_lists.clone();
+                    match self.remember_directory_key_package(&fetched) {
+                        Ok(()) => continue,
+                        Err(error) => *outcome = Some(Err(error)),
+                    }
+                }
+                // A cancelled relay-list stage can hold a discovery-only snapshot.
+                if relay_lists_unfinished
+                    .as_ref()
+                    .is_none_or(|unfinished| unfinished.contains(&index))
+                {
+                    continue;
+                }
+                if !target.relay_lists.nip65.relays.is_empty()
+                    || !target.relay_lists.inbox.relays.is_empty()
+                    || target.relay_lists.nip65.created_at > 0
+                    || target.relay_lists.inbox.created_at > 0
+                {
+                    self.remember_directory_relay_lists(
+                        &target.account_id_hex,
+                        &target.relay_lists,
+                    )?;
+                }
+            }
+        }
+
         if let Some(observation) = directory_observation {
             for outcome in &outcomes {
                 let outcome = match outcome {
@@ -779,8 +818,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 }
                 result => result,
             };
-            *outcome = Some(result.and_then(|(packages, coverage)| {
-                if packages.is_empty() {
+            *outcome = Some(result.and_then(|selected| {
+                if selected.packages.is_empty() {
                     return Err(DirectoryError::MissingKeyPackage {
                         account: target.account_id_hex.clone(),
                         reason: MissingKeyPackageReason::NotFound,
@@ -807,47 +846,23 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     .map_err(|_| {
                         DirectoryError::DirectoryLookupIncomplete(target.account_id_hex.clone())
                     })?;
-                Ok((packages, coverage))
+                Ok(selected)
             }));
         }
-        match purpose {
-            // A cancelled relay-list stage may hold a discovery-only snapshot,
-            // and so may a member a cut-off stopped.
-            MemberResolutionPurpose::Commit | MemberResolutionPurpose::CommitFresh => {
-                for (index, target) in targets.iter().enumerate() {
-                    if relay_lists_unfinished
-                        .as_ref()
-                        .is_none_or(|unfinished| unfinished.contains(&index))
-                    {
-                        continue;
-                    }
-                    if !target.relay_lists.nip65.relays.is_empty()
-                        || !target.relay_lists.inbox.relays.is_empty()
-                        || target.relay_lists.nip65.created_at > 0
-                        || target.relay_lists.inbox.created_at > 0
-                    {
-                        self.remember_directory_relay_lists(
-                            &target.account_id_hex,
-                            &target.relay_lists,
-                        )?;
-                    }
-                }
-            }
-            MemberResolutionPurpose::Prewarm => {
-                let mut cache = self
-                    .state
-                    .member_key_package_prewarm_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for (index, target) in targets.iter().enumerate() {
-                    // Only completed discovery renews the route deadline.
-                    // A usable package can arrive after an incomplete metadata
-                    // hop retained an older durable inbox/outbox projection.
-                    if target.relay_list_coverage == RelayListCoverage::Confirmed
-                        && matches!(outcomes[index], Some(Ok(_)))
-                    {
-                        cache.insert(target.account_id_hex.clone(), target.relay_lists.clone());
-                    }
+        if purpose == MemberResolutionPurpose::Prewarm {
+            let mut cache = self
+                .state
+                .member_key_package_prewarm_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (index, target) in targets.iter().enumerate() {
+                // Only completed discovery renews the route deadline.
+                // A usable package can arrive after an incomplete metadata
+                // hop retained an older durable inbox/outbox projection.
+                if target.relay_list_coverage == RelayListCoverage::Confirmed
+                    && matches!(outcomes[index], Some(Ok(_)))
+                {
+                    cache.insert(target.account_id_hex.clone(), target.relay_lists.clone());
                 }
             }
         }
@@ -864,10 +879,10 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 })
             });
             let (status, selected_device_count) = match outcome {
-                Ok((packages, coverage)) => {
-                    let device_count = packages.len() as u32;
-                    key_packages.extend(packages);
-                    key_package_reads.add(coverage);
+                Ok(selected) => {
+                    let device_count = selected.packages.len() as u32;
+                    key_packages.extend(selected.packages);
+                    key_package_reads.add(selected.coverage);
                     (MemberResolutionStatus::Selected, device_count)
                 }
                 Err(error) => {
@@ -961,16 +976,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
 
     /// Revalidate one account's selection on the real clock, best first. A
     /// package that expired since selection drops out; the account fails only
-    /// when none is left. Commits remember the best one in the directory cache.
+    /// when none is left. Retain the best one for the commit's directory update.
     fn accept_fetched_key_packages(
         &self,
         purpose: MemberResolutionPurpose,
         selected: Vec<FetchedKeyPackage>,
-        relay_lists: &AccountRelayListStatus,
-    ) -> Result<Vec<KeyPackage>, DirectoryError> {
+        coverage: MemberKeyPackageReadCoverage,
+    ) -> Result<MemberSelection, DirectoryError> {
         let mut accepted = Vec::with_capacity(selected.len());
+        let mut projection = None;
         let mut first_error = None;
-        for mut fetched in selected {
+        for fetched in selected {
             match self.validate_member_key_package_current(
                 &fetched.account_id_hex,
                 fetched.key_package.clone(),
@@ -982,8 +998,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             MemberResolutionPurpose::Commit | MemberResolutionPurpose::CommitFresh
                         )
                     {
-                        fetched.relay_lists = relay_lists.clone();
-                        self.remember_directory_key_package(&fetched)?;
+                        projection = Some(fetched);
                     }
                     accepted.push(key_package);
                 }
@@ -994,7 +1009,11 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         }
         match first_error {
             Some(error) if accepted.is_empty() => Err(error),
-            _ => Ok(accepted),
+            _ => Ok(MemberSelection {
+                packages: accepted,
+                coverage,
+                projection,
+            }),
         }
     }
 
@@ -1485,7 +1504,8 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             next_before(&mut batches, batch_cut_off).await
         {
             let (records, coverage) = result?;
-            let multiple_authors = indices.len() > 1;
+            let needs_single_author =
+                indices.len() > 1 && purpose != MemberResolutionPurpose::Prewarm;
             let mut records_by_author = BTreeMap::<_, Vec<_>>::new();
             for record in records {
                 records_by_author
@@ -1496,6 +1516,14 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             for index in indices {
                 let account_id = &targets[index].account_id_hex;
                 let account_records = records_by_author.remove(account_id).unwrap_or_default();
+                // A bounded batch cannot prove per-member coverage. Keep its
+                // replacement and deletion evidence before the single-author read.
+                if needs_single_author {
+                    self.journal_key_package_records(account_id, &account_records)
+                        .await?;
+                    fallback_records.insert(index, (endpoints.clone(), account_records));
+                    continue;
+                }
                 let fence = self
                     .key_package_journal_fence(account_id, &account_records)
                     .await?;
@@ -1513,29 +1541,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 match selected {
                     Ok(selected)
                         if !selected.is_empty()
-                            && (purpose == MemberResolutionPurpose::Prewarm
-                                || !multiple_authors)
                             && !key_package_read_page_full(account_id, &account_records) =>
                     {
-                        outcomes[index] = Some(
-                            self.accept_fetched_key_packages(
-                                purpose,
-                                selected,
-                                &targets[index].relay_lists,
-                            )
-                            .map(|packages| (packages, coverage)),
-                        );
+                        outcomes[index] =
+                            Some(self.accept_fetched_key_packages(purpose, selected, coverage));
                     }
-                    // Bounded multi-author results can hide some of an
-                    // account's slots or their deletion requests. Relays may
-                    // cap below our requested limit, so even a short batch
-                    // does not prove completeness. Prewarm only needs
-                    // existence, while commits seek every device's slot from
-                    // a single-author read. Neither path can detect a newer
-                    // publication omitted from a non-prefix response. A full
-                    // page of KeyPackages or deletion requests falls back
-                    // too, and recovery reports it incomplete. Keep observed slot replacements
-                    // when combining the refetch.
+                    // A miss or full page needs recovery, even for prewarm.
+                    // Keep the observed records so a refetch cannot erase them.
                     _ => {
                         fallback_records.insert(index, (endpoints.clone(), account_records));
                     }
@@ -1617,14 +1629,13 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             stream::iter(work).buffer_unordered(MEMBER_RESOLUTION_FALLBACK_CONCURRENCY);
         while let Some((index, result)) = fallback_results.next().await {
             let result = result.and_then(|(selected, coverage)| {
-                self.accept_fetched_key_packages(purpose, selected, &targets[index].relay_lists)
-                    .map(|packages| (packages, coverage))
+                self.accept_fetched_key_packages(purpose, selected, coverage)
             });
             // Decided as each member's result is stored, so a deadline that
             // cancels the remaining members cannot lose it.
             let absent = match &result {
                 Err(DirectoryError::MissingKeyPackage { .. }) => true,
-                Ok((packages, _)) => packages.is_empty(),
+                Ok(selected) => selected.packages.is_empty(),
                 Err(_) => false,
             };
             outcomes[index] = Some(
