@@ -13,7 +13,7 @@ use tokio::time::timeout;
 /// accidentally exercise the unknown-cap saturated-second fence. That fence's
 /// bounded expiry is covered by replay_fence's paused-clock tests.
 pub(crate) struct TestRelay {
-    _relay: LocalRelay,
+    _relay: Box<dyn std::any::Any + Send + Sync>,
     proxy: tokio::task::JoinHandle<()>,
 }
 
@@ -39,18 +39,31 @@ pub(crate) async fn relay_publishing_with(
     builder: RelayBuilder,
     limit: Option<usize>,
 ) -> (TestRelay, String) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    let (builder, body) = match limit {
-        Some(limit) => (
-            builder.max_filter_limit(limit),
-            format!(r#"{{"supported_nips":[],"limitation":{{"max_limit":{limit}}}}}"#),
-        ),
-        None => (builder, r#"{"supported_nips":[]}"#.to_owned()),
+    let builder = match limit {
+        Some(limit) => builder.max_filter_limit(limit),
+        None => builder,
     };
     let relay = LocalRelay::new(builder);
     relay.run().await.unwrap();
     let upstream = relay.url().await.to_string();
+    serve_relay_info(relay, &upstream, limit).await
+}
+
+/// Put `relay`, listening at `upstream`, behind a proxy that answers NIP-11
+/// requests with a page publishing `limit` and passes everything else on.
+pub(crate) async fn serve_relay_info(
+    relay: impl std::any::Any + Send + Sync,
+    upstream: &str,
+    limit: Option<usize>,
+) -> (TestRelay, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    let body = match limit {
+        Some(limit) => {
+            format!(r#"{{"supported_nips":[],"limitation":{{"max_limit":{limit}}}}}"#)
+        }
+        None => r#"{"supported_nips":[]}"#.to_owned(),
+    };
     let upstream = upstream
         .trim_start_matches("ws://")
         .trim_end_matches('/')
@@ -97,7 +110,7 @@ pub(crate) async fn relay_publishing_with(
     });
     (
         TestRelay {
-            _relay: relay,
+            _relay: Box::new(relay),
             proxy,
         },
         url,
