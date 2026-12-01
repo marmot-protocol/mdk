@@ -1242,6 +1242,11 @@ list, count and selection agree.
 
 See [the API guide](API-GUIDE.md#marmotopen_chat_list_query_window) for the full matching rules.
 
+Clients that apply folder rules to their own chat lists can intersect them with
+[`folderUnreadMentions`](API-GUIDE.md#marmotfolder_unread_mentions) or
+[`folderPendingSends`](API-GUIDE.md#marmotfolder_pending_sends). These local snapshots
+do not apply a chat-list view or require a relay connection.
+
 ## Prepared conversation windows
 
 `openConversationWindow` combines history, header/capabilities, visible identities,

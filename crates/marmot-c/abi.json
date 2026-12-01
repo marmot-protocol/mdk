@@ -292,6 +292,8 @@
     "marmot_fetch_sticker_asset": "MarmotStatus marmot_fetch_sticker_asset(const struct MarmotClient *client, const char *account_ref, const char *pack_coordinate, const char *shortcode, const char *plaintext_sha256, struct MarmotStickerAsset **out);",
     "marmot_fetch_sticker_pack": "MarmotStatus marmot_fetch_sticker_pack(const struct MarmotClient *client, const char *account_ref, const char *input, struct MarmotStickerPack **out);",
     "marmot_flush_product_analytics": "MarmotStatus marmot_flush_product_analytics(const struct MarmotClient *client);",
+    "marmot_folder_pending_sends": "MarmotStatus marmot_folder_pending_sends(const struct MarmotClient *client, const char *account_ref, struct MarmotStringList **out);",
+    "marmot_folder_unread_mentions": "MarmotStatus marmot_folder_unread_mentions(const struct MarmotClient *client, const char *account_ref, struct MarmotStringList **out);",
     "marmot_follow_availability_page": "MarmotStatus marmot_follow_availability_page(const struct MarmotClient *client, const char *account_ref, const char *after, uint32_t limit, struct MarmotFollowAvailabilityPage **out);",
     "marmot_follow_availability_page_free": "void marmot_follow_availability_page_free(struct MarmotFollowAvailabilityPage *ptr);",
     "marmot_follow_availability_refresh_status_free": "void marmot_follow_availability_refresh_status_free(struct MarmotFollowAvailabilityRefreshStatus *ptr);",

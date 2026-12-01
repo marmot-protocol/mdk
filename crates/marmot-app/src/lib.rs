@@ -4107,6 +4107,54 @@ impl MarmotApp {
         Ok(rows)
     }
 
+    pub(crate) fn folder_unread_mentions(
+        &self,
+        account: &AccountSummary,
+    ) -> Result<Vec<String>, AppError> {
+        self.read_folder(account, |store| {
+            self.prepare_chat_list_projection(account, Some(store))?;
+            Ok(store.app_storage().folder_unread_mentions(|tags| {
+                crate::notifications::tags_mention_account(tags, &account.account_id_hex)
+            })?)
+        })
+    }
+
+    pub(crate) fn folder_pending_sends(
+        &self,
+        account: &AccountSummary,
+    ) -> Result<Vec<String>, AppError> {
+        self.read_folder(account, |store| {
+            Ok(store.app_storage().folder_pending_sends()?)
+        })
+    }
+
+    fn read_folder(
+        &self,
+        account: &AccountSummary,
+        read: impl FnOnce(&SqliteAccountStorage) -> Result<Vec<String>, AppError>,
+    ) -> Result<Vec<String>, AppError> {
+        let label = &account.label;
+        let check_owner = || -> Result<(), AppError> {
+            if self.account_home().account(label)?.account_id_hex != account.account_id_hex {
+                return Err(AccountHomeError::AccountIdMismatch.into());
+            }
+            Ok(())
+        };
+        check_owner()?;
+        self.ensure_account_state(label)?;
+        // Keep preparation and the query on one connection across label reuse.
+        let store = self.account_storage(label)?;
+        check_owner()?;
+        let groups = read(&store)?;
+        check_owner()?;
+        if !self.account_storage_is_current(label, &store) {
+            return Err(
+                cgka_traits::StorageError::Closed("folder account store evicted".into()).into(),
+            );
+        }
+        Ok(groups)
+    }
+
     pub fn chat_list_row(
         &self,
         label: &str,
@@ -7126,6 +7174,14 @@ impl MarmotApp {
     }
 
     fn ensure_chat_list_projection(&self, account: &AccountSummary) -> Result<(), AppError> {
+        self.prepare_chat_list_projection(account, None)
+    }
+
+    fn prepare_chat_list_projection(
+        &self,
+        account: &AccountSummary,
+        pinned: Option<&SqliteAccountStorage>,
+    ) -> Result<(), AppError> {
         // The generation this rebuild covers. An invalidation while it runs
         // moves the generation past it, so the list stays stale for the
         // next read instead of the rebuild clearing a mark it never saw.
@@ -7147,7 +7203,10 @@ impl MarmotApp {
         if warmed && !stale {
             return Ok(());
         }
-        let storage = self.account_storage(&account.label)?.app_storage();
+        let storage = match pinned {
+            Some(store) => store.app_storage(),
+            None => self.account_storage(&account.label)?.app_storage(),
+        };
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         if stale {
             storage.refresh_chat_list_rows(&account.account_id_hex, &classifier)?;
@@ -7160,6 +7219,22 @@ impl MarmotApp {
                 hook();
             }
         });
+        // An evicted folder store cannot mark its replacement's projection warm.
+        let _stores = if let Some(store) = pinned {
+            let stores = self
+                .account_storages
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !stores
+                .get(&account.label)
+                .is_some_and(|cached| cached.shares_connection_with(store))
+            {
+                return Ok(());
+            }
+            Some(stores)
+        } else {
+            None
+        };
         self.chat_list_projection_warmed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
