@@ -73,6 +73,8 @@ impl<'a> ReplaySlice<'a> {
 pub(super) struct CandidateSearch {
     commits: Vec<StoredCommitMessage>,
     pending_proposals: Vec<TransportMessage>,
+    starting_epoch: u64,
+    screened_starting_epoch_proposals: bool,
     frontier: VecDeque<CandidatePathProbe>,
     active: Option<(CandidatePathProbe, usize, bool)>,
     completed: Vec<CandidatePathProbe>,
@@ -103,6 +105,8 @@ impl CandidateSearch {
         Ok(Self {
             commits,
             pending_proposals: pending_proposal_messages(pending)?,
+            starting_epoch,
+            screened_starting_epoch_proposals: false,
             frontier: VecDeque::from([CandidatePathProbe {
                 messages: Vec::new(),
                 digests: Vec::new(),
@@ -136,6 +140,31 @@ impl CandidateSearch {
                 .take()
                 .or_else(|| self.frontier.pop_front().map(|p| (p, 0, false)))
             else {
+                if !self.screened_starting_epoch_proposals && self.seen_paths.len() == 1 {
+                    let epoch_proposals = unscreened_legacy_proposals_at_epoch(
+                        storage,
+                        group_id,
+                        &self.pending_proposals,
+                        self.starting_epoch,
+                        profile_policy,
+                    )?;
+                    if !epoch_proposals.is_empty() {
+                        if !slice.start_probe() {
+                            return Ok(false);
+                        }
+                        self.screened_starting_epoch_proposals = true;
+                        screen_standalone_legacy_add_proposals_at_epoch(
+                            storage,
+                            rewinds,
+                            group_id,
+                            epoch_proposals,
+                            own_commits,
+                            profile_policy,
+                            budget,
+                            &mut self.invalid_commit_drops,
+                        )?;
+                    }
+                }
                 return Ok(true);
             };
             while index < self.commits.len() {
@@ -168,6 +197,7 @@ impl CandidateSearch {
                     own_commits,
                     budget,
                     profile_policy,
+                    &mut self.invalid_commit_drops,
                 )? {
                     CandidatePathProbeResult::Materialized(Some(candidate)) => {
                         self.materialized_commit_ids
@@ -392,6 +422,45 @@ impl CanonicalReplay {
     pub(super) fn completed_probes(&self) -> u64 {
         self.budget.consumed
     }
+
+    pub(crate) fn test_placeholder<S: StorageProvider>(storage: &S, group: &GroupId) -> Self {
+        let source = ReplaySource::load(storage, &Rewinds::default(), group, 0, None)
+            .expect("load replay source for test placeholder");
+        Self {
+            source,
+            pass_generation: 0,
+            policy: CanonicalizationPolicy::default(),
+            profile_policy: ReplayProfilePolicy::default(),
+            admit_app_witnesses: false,
+            budget_override: None,
+            search: None,
+            paths: None,
+            replay_paths: Vec::new(),
+            materialized: Vec::new(),
+            next_path: 0,
+            budget: ReplayBudget::unlimited(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PeelReplay {
+    pub(crate) fn test_placeholder<S: StorageProvider>(storage: &S, group: &GroupId) -> Self {
+        let source = ReplaySource::load(storage, &Rewinds::default(), group, 0, None)
+            .expect("load peel replay source for test placeholder");
+        Self {
+            source,
+            profile_policy: ReplayProfilePolicy::default(),
+            max_rewind: 0,
+            max_contexts: 1,
+            search: None,
+            ranked: Vec::new(),
+            pending_proposals: Vec::new(),
+            contexts: Vec::new(),
+            next_path: 0,
+            budget: ReplayBudget::unlimited(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -527,6 +596,9 @@ pub(crate) fn canonicalize_stored_slice<S: StorageProvider>(
                     &work.source.graph.own_commits,
                     &mut work.budget,
                     work.profile_policy,
+                    work.paths
+                        .as_mut()
+                        .map(|paths| &mut paths.invalid_commit_drops),
                 )?);
             work.next_path += 1;
         }

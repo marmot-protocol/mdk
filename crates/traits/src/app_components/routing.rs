@@ -40,13 +40,13 @@ pub fn encode_nostr_routing_v1(routing: &NostrRoutingV1) -> Result<Vec<u8>, Stri
     validate_nostr_routing(routing)?;
     let mut relay_entries = Vec::new();
     for relay in &routing.relays {
-        encode_quic_varint(relay.len() as u64, &mut relay_entries);
+        encode_quic_varint(relay.len() as u64, &mut relay_entries)?;
         relay_entries.extend_from_slice(relay.as_bytes());
     }
 
     let mut out = Vec::with_capacity(32 + relay_entries.len() + 8);
     out.extend_from_slice(&routing.nostr_group_id);
-    encode_quic_varint(relay_entries.len() as u64, &mut out);
+    encode_quic_varint(relay_entries.len() as u64, &mut out)?;
     out.extend_from_slice(&relay_entries);
     Ok(out)
 }

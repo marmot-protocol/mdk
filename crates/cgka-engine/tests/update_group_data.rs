@@ -107,7 +107,7 @@ fn encode_admin_policy_for_test(admins: &[Vec<u8>]) -> Vec<u8> {
         admin_bytes.extend_from_slice(&admin);
     }
     let mut out = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out);
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
     out.extend_from_slice(&admin_bytes);
     out
 }
@@ -1422,7 +1422,7 @@ async fn invalid_admin_policy_component_is_rejected() {
     // refused as MIP-03 §150 admin depletion instead — see
     // `mip03_guards.rs::sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion`.
     let mut short_key_admin_policy = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(31, &mut short_key_admin_policy);
+    cgka_traits::app_components::encode_quic_varint(31, &mut short_key_admin_policy).unwrap();
     short_key_admin_policy.extend_from_slice(&[0u8; 31]);
 
     let err = alice
@@ -3718,10 +3718,11 @@ async fn invalid_group_avatar_url_component_is_rejected() {
     cgka_traits::app_components::encode_quic_varint(
         "http://cdn.example.com/a.png".len() as u64,
         &mut bad,
-    );
+    )
+    .unwrap();
     bad.extend_from_slice(b"http://cdn.example.com/a.png");
-    cgka_traits::app_components::encode_quic_varint(0, &mut bad); // empty dim
-    cgka_traits::app_components::encode_quic_varint(0, &mut bad); // empty thumbhash
+    cgka_traits::app_components::encode_quic_varint(0, &mut bad).unwrap(); // empty dim
+    cgka_traits::app_components::encode_quic_varint(0, &mut bad).unwrap(); // empty thumbhash
 
     let err = alice
         .send(SendIntent::UpdateAppComponents {

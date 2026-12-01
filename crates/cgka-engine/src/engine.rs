@@ -4588,6 +4588,31 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
+    /// Drop every runtime shadow-state cache and routing entry for one group
+    /// without altering epoch metadata, quarantine flags, or queued events.
+    pub(crate) fn clear_group_runtime_shadow_state(&mut self, group_id: &GroupId) {
+        self.mls_group_cache.forget_group(group_id);
+        self.transport_group_id_index
+            .retain(|_, mapped_group| mapped_group != group_id);
+        self.route_backfill_pending.remove(group_id);
+        self.pending_convergence_groups.remove(group_id);
+        self.pending_confirmation_replays.remove(group_id);
+        self.unfinished_staging_cleanups.clear(group_id);
+        self.leaving_groups.remove(group_id);
+        self.leave_requests.remove(group_id);
+        self.valid_proposal_groups.remove(group_id);
+        self.drop_self_remove_auto_commit_schedules_for_group(group_id);
+        self.invalidate_deferred_peel_candidate_cache(group_id);
+        self.deferred_peel.remove(group_id);
+        self.engine_metrics.forget_group(group_id);
+        self.queued_intent_by_message
+            .retain(|_, (queued_group, _)| queued_group != group_id);
+        self.queued_intent_by_pending
+            .retain(|_, (queued_group, _)| queued_group != group_id);
+        self.host_change_by_pending
+            .retain(|_, (queued_group, _)| queued_group != group_id);
+    }
+
     /// Reset this group on this account-device, without network
     /// traffic. Storage commits the deletion before any in-memory state changes.
     pub fn forget_group_local(&mut self, group_id: &GroupId) -> Result<bool, EngineError> {
@@ -4602,31 +4627,12 @@ impl<S: StorageProvider> Engine<S> {
             .storage
             .forget_group_local(group_id, self.wall_clock.now())?;
         self.epoch_manager.forget_group(group_id);
-        self.mls_group_cache.forget_group(group_id);
-        self.transport_group_id_index
-            .retain(|_, group| group != group_id);
-        self.route_backfill_pending.remove(group_id);
-        self.pending_convergence_groups.remove(group_id);
-        self.pending_confirmation_replays.remove(group_id);
         self.unhydrated_groups.remove(group_id);
         self.quarantined_groups.remove(group_id);
         self.rewinds.forget(group_id);
-        self.unfinished_staging_cleanups.clear(group_id);
-        self.leaving_groups.remove(group_id);
-        self.leave_requests.remove(group_id);
-        self.valid_proposal_groups.remove(group_id);
-        self.drop_self_remove_auto_commit_schedules_for_group(group_id);
-        self.invalidate_deferred_peel_candidate_cache(group_id);
-        self.deferred_peel.remove(group_id);
         // Recompute the account byte budget lazily from the remaining durable rows.
         self.deferred_peel_account = Default::default();
-        self.engine_metrics.forget_group(group_id);
-        self.queued_intent_by_message
-            .retain(|_, (group, _)| group != group_id);
-        self.queued_intent_by_pending
-            .retain(|_, (group, _)| group != group_id);
-        self.host_change_by_pending
-            .retain(|_, (group, _)| group != group_id);
+        self.clear_group_runtime_shadow_state(group_id);
         self.pending_origin_commits
             .retain(|reference, _| !pending.contains(reference));
         self.auto_publish_buf

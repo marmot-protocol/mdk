@@ -132,6 +132,7 @@ async fn read_wrapper(site: ReadSite) {
             &own,
             ReplayProfilePolicy::default(),
             None,
+            None,
         )
     };
     let before = protocol_rows(&sql);
@@ -291,6 +292,7 @@ async fn authenticated_own_checkpoint_reload_failure_is_infrastructure() {
                 std::slice::from_ref(&msg),
                 &own,
                 ReplayProfilePolicy::default(),
+                None,
                 None,
             )
         })

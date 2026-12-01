@@ -16,7 +16,8 @@ use super::*;
 /// component ids, prefixed by a canonical QUIC variable-length byte length.
 pub fn encode_components_list(ids: &BTreeSet<AppComponentId>) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_quic_varint((ids.len() * 2) as u64, &mut out);
+    encode_quic_varint((ids.len() * 2) as u64, &mut out)
+        .expect("component list length fits in QUIC varint");
     for id in ids {
         out.extend_from_slice(&id.to_be_bytes());
     }
@@ -53,18 +54,27 @@ pub fn decode_components_list(bytes: &[u8]) -> Result<BTreeSet<AppComponentId>, 
 pub fn encode_component_vectors(parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     for part in parts {
-        encode_quic_varint(part.len() as u64, &mut out);
+        encode_quic_varint(part.len() as u64, &mut out)
+            .expect("component vector length fits in QUIC varint");
         out.extend_from_slice(part);
     }
     out
 }
 
 pub(crate) fn encode_var_bytes(bytes: &[u8], out: &mut Vec<u8>) {
-    encode_quic_varint(bytes.len() as u64, out);
+    encode_quic_varint(bytes.len() as u64, out).expect("byte slice length fits in QUIC varint");
     out.extend_from_slice(bytes);
 }
 
-pub fn encode_quic_varint(value: u64, out: &mut Vec<u8>) {
+/// Maximum integer representable as an RFC 9000 QUIC variable-length integer (`2^62 - 1`).
+pub const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
+
+pub fn encode_quic_varint(value: u64, out: &mut Vec<u8>) -> Result<(), String> {
+    if value > MAX_QUIC_VARINT {
+        return Err(format!(
+            "QUIC varint value {value} exceeds maximum {MAX_QUIC_VARINT}"
+        ));
+    }
     if value < 64 {
         out.push(value as u8);
     } else if value < 16_384 {
@@ -77,6 +87,7 @@ pub fn encode_quic_varint(value: u64, out: &mut Vec<u8>) {
         let encoded = 0xC000_0000_0000_0000 | value;
         out.extend_from_slice(&encoded.to_be_bytes());
     }
+    Ok(())
 }
 
 pub fn decode_quic_varint(bytes: &[u8]) -> Result<(u64, usize), String> {

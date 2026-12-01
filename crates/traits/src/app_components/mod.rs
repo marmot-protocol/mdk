@@ -44,8 +44,8 @@ pub use blossom_image::{
     encode_group_blossom_image_v1,
 };
 pub use codec::{
-    decode_components_list, decode_quic_varint, encode_component_vectors, encode_components_list,
-    encode_quic_varint,
+    MAX_QUIC_VARINT, decode_components_list, decode_quic_varint, encode_component_vectors,
+    encode_components_list, encode_quic_varint,
 };
 pub use device_roster::{
     AccountEntryV1, DEVICE_ROSTER_KEY_PACKAGE_REF_MAX_LEN, DEVICE_ROSTER_RESERVED_KEY_MAX_LEN,

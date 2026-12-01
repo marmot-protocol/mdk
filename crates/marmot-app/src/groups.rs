@@ -1759,7 +1759,8 @@ impl AppGroupAdminPolicyComponent {
             admin_bytes.extend_from_slice(admin);
         }
         let mut data = Vec::new();
-        encode_quic_varint(admin_bytes.len() as u64, &mut data);
+        encode_quic_varint(admin_bytes.len() as u64, &mut data)
+            .expect("admin policy length fits in QUIC varint");
         data.extend_from_slice(&admin_bytes);
         Self {
             component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,

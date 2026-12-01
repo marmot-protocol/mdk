@@ -74,8 +74,8 @@ byte_id!(
 pub struct EpochId(pub u64);
 
 impl EpochId {
-    pub fn next(self) -> Self {
-        EpochId(self.0 + 1)
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(EpochId)
     }
 }
 
@@ -91,4 +91,16 @@ impl fmt::Display for EpochId {
 pub enum Backend {
     /// SQLCipher-backed SQLite persistence. See `storage-sqlite`.
     Sqlite,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EpochId;
+
+    #[test]
+    fn epoch_id_next_checks_overflow() {
+        assert_eq!(EpochId(0).next(), Some(EpochId(1)));
+        assert_eq!(EpochId(u64::MAX - 1).next(), Some(EpochId(u64::MAX)));
+        assert_eq!(EpochId(u64::MAX).next(), None);
+    }
 }

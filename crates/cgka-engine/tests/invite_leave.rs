@@ -174,7 +174,7 @@ fn encode_admin_policy_for_test(admins: &[Vec<u8>]) -> Vec<u8> {
         admin_bytes.extend_from_slice(&admin);
     }
     let mut out = Vec::new();
-    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out);
+    cgka_traits::app_components::encode_quic_varint(admin_bytes.len() as u64, &mut out).unwrap();
     out.extend_from_slice(&admin_bytes);
     out
 }
@@ -3444,6 +3444,370 @@ async fn strict_cutover_add_replay_retires_raw_and_content_rows() {
         "strict-cutover replay must terminalize the content-derived row"
     );
     assert_eq!(bob.members(&group_id).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn strict_cutover_replay_rejects_standalone_legacy_add_proposal_with_direct_parity() {
+    let (mut alice, alice_storage) = build_with_storage(b"strict-standalone-alice");
+    let (mut bob, bob_storage) = build_with_storage(b"strict-standalone-bob");
+    let mut carol = build_client(b"strict-standalone-carol");
+
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let (group_id, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "strict standalone replay parity".into(),
+            description: String::new(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![bob.self_id().clone()],
+        })
+        .await
+        .unwrap();
+    let (welcome, create_pending) = match created {
+        SendResult::GroupCreated { welcomes, pending } => {
+            (seal_and_bind(&mut alice, &welcomes).remove(0), pending)
+        }
+        other => panic!("expected legacy GroupCreated, got {other:?}"),
+    };
+    alice.confirm_published(create_pending).await.unwrap();
+    join_raw(&mut bob, welcome).await.unwrap();
+    drop(bob);
+
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let add_proposal =
+        add_proposal_from_member(&alice_storage, &alice.self_id(), &group_id, &carol_kp);
+    let proposal_epoch = bob_storage.get_group(&group_id).unwrap().epoch;
+    let proposal_hex = hex::encode(add_proposal.id.as_slice());
+    bob_storage
+        .put_message(&MessageRecord {
+            id: add_proposal.id.clone(),
+            group_id: group_id.clone(),
+            epoch: proposal_epoch,
+            state: MessageState::ConvergenceDeferred,
+            payload: StoredMessagePayload::openmls_wire(add_proposal.clone())
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let audit_dir = tempfile::TempDir::new().unwrap();
+    let audit_path = audit_dir.path().join("audit.jsonl");
+    let recorder =
+        marmot_forensics::JsonlRecorder::open(&audit_path, "bob-standalone-parity".into()).unwrap();
+    let mut bob = EngineBuilder::new(bob_storage.clone())
+        .identity(pad32(b"strict-standalone-bob"))
+        .account_identity_proof_signer(proof_signer(b"strict-standalone-bob"))
+        .feature_registry(selfremove_registry())
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .recorder(Box::new(recorder))
+        .build()
+        .unwrap();
+    bob.hydrate_all_stored_groups().unwrap();
+
+    // Advance Alice 1 -> 2 (`c1`, withheld from Bob) and 2 -> 3 (`c2`, delivered to Bob) so
+    // Bob opens a genuine convergence pass starting at epoch 1 where no epoch-1 commit exists
+    // (`seen_paths.len() == 1`), exercising standalone proposal screening at `starting_epoch`.
+    let c1_pending = match alice
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_id.clone(),
+            name: Some("withheld epoch 1->2".into()),
+            description: None,
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::GroupEvolution { pending, .. } => pending,
+        other => panic!("expected withheld GroupEvolution, got {other:?}"),
+    };
+    alice.confirm_published(c1_pending).await.unwrap();
+    let (c2, c2_pending) = match alice
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_id.clone(),
+            name: Some("delivered epoch 2->3".into()),
+            description: None,
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::GroupEvolution { msg, pending, .. } => (
+            TransportMessage {
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: group_id.as_slice().to_vec(),
+                },
+                ..msg
+            },
+            pending,
+        ),
+        other => panic!("expected delivered GroupEvolution, got {other:?}"),
+    };
+    alice.confirm_published(c2_pending).await.unwrap();
+    assert!(matches!(
+        bob.ingest(c2).await.unwrap(),
+        IngestOutcome::Buffered { .. }
+    ));
+
+    let convergence = bob
+        .converge_stored_openmls_messages_at(&group_id, 1_000_000)
+        .expect("standalone legacy Add replay must reject cleanly under strict cutover");
+    assert!(
+        convergence.dropped_messages.iter().any(|drop| {
+            drop.message_id == proposal_hex
+                && drop.kind == cgka_engine::canonicalization::MessageKind::Proposal
+                && drop.reason
+                    == cgka_engine::canonicalization::DroppedMessageReason::UnsupportedPolicy
+                && drop.rejection_category
+                    == Some(cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal)
+        }),
+        "expected typed UnsupportedProposal drop in convergence result: {convergence:?}"
+    );
+    assert_eq!(
+        bob_storage.get_message(&add_proposal.id).unwrap().state,
+        MessageState::Failed,
+        "standalone strict-cutover Add proposal must terminalize as Failed (matching direct ingest)"
+    );
+    assert_eq!(bob.members(&group_id).unwrap().len(), 2);
+
+    drop(bob);
+    let audit_events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(&audit_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        audit_events.iter().any(|event| matches!(
+            &event.kind,
+            marmot_forensics::AuditEventKind::Rejection { msg_id, reason }
+                if msg_id == &proposal_hex && reason == "unsupported_proposal"
+        )),
+        "expected audit Rejection(unsupported_proposal) for standalone Add replay: {audit_events:?}"
+    );
+}
+
+#[tokio::test]
+async fn strict_cutover_rejected_legacy_add_proposal_does_not_poison_valid_sibling_commit() {
+    let (mut alice, alice_storage) = build_with_storage(b"strict-sibling-alice");
+    let (mut bob, bob_storage) = build_with_storage(b"strict-sibling-bob");
+    let (mut dave, _dave_storage) = build_with_storage(b"strict-sibling-dave");
+    let mut carol = build_client(b"strict-sibling-carol");
+
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let dave_kp = dave.fresh_key_package().await.unwrap();
+    let (group_id, created) = alice
+        .create_group(CreateGroupRequest {
+            name: "sibling commit survival".into(),
+            description: String::new(),
+            members: vec![bob_kp, dave_kp],
+            required_features: vec![],
+            app_components: vec![],
+            initial_admins: vec![bob.self_id().clone(), dave.self_id().clone()],
+        })
+        .await
+        .unwrap();
+    let (welcome_bob, welcome_dave, create_pending) = match created {
+        SendResult::GroupCreated { welcomes, pending } => {
+            let mut sealed = seal_and_bind(&mut alice, &welcomes);
+            (sealed.remove(0), sealed.remove(0), pending)
+        }
+        other => panic!("expected legacy GroupCreated, got {other:?}"),
+    };
+    alice.confirm_published(create_pending).await.unwrap();
+    join_raw(&mut bob, welcome_bob).await.unwrap();
+    join_raw(&mut dave, welcome_dave).await.unwrap();
+
+    // Advance all three members from epoch 1 to epoch 2 on Legacy first, then upgrade Bob to
+    // strict-cutover Current profile.
+    let (c_pre, pre_pending) = match alice
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_id.clone(),
+            name: Some("precursor".into()),
+            description: None,
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::GroupEvolution { msg, pending, .. } => (
+            TransportMessage {
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: group_id.as_slice().to_vec(),
+                },
+                ..msg
+            },
+            pending,
+        ),
+        other => panic!("expected precursor GroupEvolution, got {other:?}"),
+    };
+    alice.confirm_published(pre_pending).await.unwrap();
+    for peer in [&mut bob, &mut dave] {
+        assert!(matches!(
+            peer.ingest(c_pre.clone()).await.unwrap(),
+            IngestOutcome::Buffered { .. }
+        ));
+        peer.converge_stored_openmls_messages_at(&group_id, 1_000_000)
+            .unwrap();
+        assert_eq!(
+            peer.epoch(&group_id).unwrap(),
+            alice.epoch(&group_id).unwrap()
+        );
+    }
+    bob.drain_events();
+    drop(bob);
+
+    // At epoch 2: Alice builds a standalone legacy Add proposal for Carol (which sits in Bob's
+    // convergence store across the strict-cutover upgrade). Meanwhile Dave publishes valid
+    // sibling commit `c_valid` (2 -> 3) and sends an epoch-3 application message (forcing
+    // `!can_reuse_materialized` second-pass materialization).
+    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let add_proposal =
+        add_proposal_from_member(&alice_storage, &alice.self_id(), &group_id, &carol_kp);
+    let add_proposal_epoch = bob_storage.get_group(&group_id).unwrap().epoch;
+    let add_proposal_hex = hex::encode(add_proposal.id.as_slice());
+    bob_storage
+        .put_message(&MessageRecord {
+            id: add_proposal.id.clone(),
+            group_id: group_id.clone(),
+            epoch: add_proposal_epoch,
+            state: MessageState::ConvergenceDeferred,
+            payload: StoredMessagePayload::openmls_wire(add_proposal.clone())
+                .encode()
+                .unwrap(),
+            deferred_peel: None,
+        })
+        .unwrap();
+
+    let audit_dir = tempfile::TempDir::new().unwrap();
+    let audit_path = audit_dir.path().join("audit.jsonl");
+    let recorder =
+        marmot_forensics::JsonlRecorder::open(&audit_path, "bob-sibling-cutover".into()).unwrap();
+    let mut bob = EngineBuilder::new(bob_storage.clone())
+        .identity(pad32(b"strict-sibling-bob"))
+        .account_identity_proof_signer(proof_signer(b"strict-sibling-bob"))
+        .feature_registry(selfremove_registry())
+        .protocol_profile(ProtocolProfile::Current)
+        .peeler(Box::new(MockPeeler))
+        .recorder(Box::new(recorder))
+        .build()
+        .unwrap();
+    bob.hydrate_all_stored_groups().unwrap();
+
+    let (c_valid, valid_pending) = match dave
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_id.clone(),
+            name: Some("valid sibling commit".into()),
+            description: None,
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::GroupEvolution { msg, pending, .. } => (
+            TransportMessage {
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: group_id.as_slice().to_vec(),
+                },
+                ..msg
+            },
+            pending,
+        ),
+        other => panic!("expected valid sibling GroupEvolution, got {other:?}"),
+    };
+    dave.confirm_published(valid_pending).await.unwrap();
+
+    let app_event = MarmotAppEvent::new(
+        hex::encode(dave.self_id().as_slice()),
+        1_700_000_123,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        vec![],
+        "hello at epoch 3",
+    );
+    let expected_app_payload = app_event.encode().unwrap();
+    let app_msg = match dave
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: expected_app_payload.clone(),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap()
+    {
+        SendResult::ApplicationMessage { msg, .. } => TransportMessage {
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+            ..msg
+        },
+        other => panic!("expected ApplicationMessage, got {other:?}"),
+    };
+    let app_content_id = content_id(&app_msg);
+
+    for msg in [c_valid, app_msg] {
+        assert!(matches!(
+            bob.ingest(msg).await.unwrap(),
+            IngestOutcome::Buffered { .. }
+        ));
+    }
+
+    let convergence = bob
+        .converge_stored_openmls_messages_at(&group_id, 2_000_000)
+        .expect("rejected legacy Add proposal must not poison valid sibling commit");
+    assert_eq!(convergence.convergence_status, ConvergenceStatus::Settled);
+    assert_eq!(
+        bob.epoch(&group_id).unwrap(),
+        cgka_traits::types::EpochId(3),
+        "valid sibling commit must win and advance epoch 2 -> 3"
+    );
+    assert!(
+        !bob.members(&group_id)
+            .unwrap()
+            .iter()
+            .any(|member| member.id == carol.self_id()),
+        "Carol must not join via rejected legacy Add"
+    );
+    assert_eq!(
+        bob_storage.get_message(&add_proposal.id).unwrap().state,
+        MessageState::Failed,
+        "legacy Add proposal row must settle as Failed, not EpochInvalidated or ConvergenceDeferred"
+    );
+    assert!(
+        convergence.dropped_messages.iter().any(|drop| {
+            drop.message_id == add_proposal_hex
+                && drop.kind == cgka_engine::canonicalization::MessageKind::Proposal
+                && drop.reason
+                    == cgka_engine::canonicalization::DroppedMessageReason::UnsupportedPolicy
+                && drop.rejection_category
+                    == Some(cgka_traits::ingest::ProposalRejectionCategory::UnsupportedProposal)
+        }),
+        "expected UnsupportedProposal drop in sibling convergence result: {convergence:?}"
+    );
+    let events = bob.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            cgka_traits::engine::GroupEvent::MessageReceived {
+                message_id,
+                payload,
+                ..
+            } if message_id == &app_content_id && payload == &expected_app_payload
+        )),
+        "pending application message must be delivered past rejected Add proposal: {events:?}"
+    );
+
+    drop(bob);
+    let audit_events: Vec<marmot_forensics::AuditEvent> = std::fs::read_to_string(&audit_path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        audit_events.iter().any(|event| matches!(
+            &event.kind,
+            marmot_forensics::AuditEventKind::Rejection { msg_id, reason }
+                if msg_id == &add_proposal_hex && reason == "unsupported_proposal"
+        )),
+        "expected audit Rejection(unsupported_proposal) for sibling convergence: {audit_events:?}"
+    );
 }
 
 #[tokio::test]
