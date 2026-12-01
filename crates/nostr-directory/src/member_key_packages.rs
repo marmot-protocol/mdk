@@ -574,14 +574,15 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let cut_offs =
             (policy == MemberResolutionPolicy::Partial).then(|| PartialCutOffs::after(started));
         let result = self
-            .resolve_member_key_packages_inner(
+            .relay_plane
+            .with_member_lookup(self.resolve_member_key_packages_inner(
                 &member_refs,
                 purpose,
                 requirements,
                 deadline,
                 cut_offs,
                 policy,
-            )
+            ))
             .await;
         if let Some(observation) = observation {
             observation.finish(match &result {
