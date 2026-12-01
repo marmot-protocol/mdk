@@ -4,9 +4,14 @@
   "baseline_version": "0.19.0",
   "c_abi": {
     "breaking": [
+      "changed C signature `marmot_account_devices_activation`",
+      "changed C signature `marmot_chats_closed_to_linked_devices`",
+      "changed C type `MarmotAppGroupMlsState`",
       "changed C type `MarmotClientOptions`",
       "changed C type `MarmotEvent`",
       "changed C type `MarmotEvent_Tag`",
+      "changed C type `MarmotGroupManagementState`",
+      "changed C type `MarmotLinkChatProgress`",
       "changed C type `MarmotLocalSendStatus`",
       "changed C type `MarmotNotificationTrafficClass`",
       "changed C type `MarmotOnboardingIssue`",
@@ -18,6 +23,11 @@
     ],
     "functions": {
       "added": [
+        {
+          "name": "marmot_account_devices_readiness_free",
+          "signature": "void marmot_account_devices_readiness_free(struct MarmotAccountDevicesReadiness *ptr);",
+          "source": "crates/marmot-c/abi.json"
+        },
         {
           "name": "marmot_account_relay_health",
           "signature": "MarmotStatus marmot_account_relay_health(const struct MarmotClient *client, const char *account_ref, struct MarmotAccountRelayHealth **out);",
@@ -31,6 +41,11 @@
         {
           "name": "marmot_begin_onboarding_with_options",
           "signature": "MarmotStatus marmot_begin_onboarding_with_options(const struct MarmotClient *client, const char *nsec, const char *const *default_relays, uintptr_t default_relays_len, const char *const *discovery_relays, uintptr_t discovery_relays_len, const char *const *inbox_relays, uintptr_t inbox_relays_len, uint32_t flags, struct MarmotOnboardingSnapshot **out);",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_chat_closed_to_linked_devices_list_free",
+          "signature": "void marmot_chat_closed_to_linked_devices_list_free(struct MarmotChatClosedToLinkedDevicesList *list);",
           "source": "crates/marmot-c/abi.json"
         },
         {
@@ -72,13 +87,43 @@
           "name": "marmot_submit_thread_message",
           "signature": "MarmotStatus marmot_submit_thread_message(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *parent_message_id, const char *text, const struct MarmotMediaAttachmentReference *attachments, uintptr_t attachments_len, const struct MarmotStringArray *tags, uintptr_t tags_len, const char *client_token, struct MarmotLocalSendAcceptance **out);",
           "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "name": "marmot_withdraw_poll_vote",
+          "signature": "MarmotStatus marmot_withdraw_poll_vote(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, const char *poll_event_id, struct MarmotSendSummary **out);",
+          "source": "crates/marmot-c/abi.json"
         }
       ],
-      "changed": [],
+      "changed": [
+        {
+          "after": "MarmotStatus marmot_account_devices_activation(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, struct MarmotAccountDevicesReadiness **out);",
+          "before": "MarmotStatus marmot_account_devices_activation(const struct MarmotClient *client, const char *account_ref, const char *group_id_hex, enum MarmotAccountDevicesActivation *out);",
+          "name": "marmot_account_devices_activation",
+          "source": "crates/marmot-c/abi.json"
+        },
+        {
+          "after": "MarmotStatus marmot_chats_closed_to_linked_devices(const struct MarmotClient *client, const char *account_ref, struct MarmotChatClosedToLinkedDevicesList **out);",
+          "before": "MarmotStatus marmot_chats_closed_to_linked_devices(const struct MarmotClient *client, const char *account_ref, uint32_t *out);",
+          "name": "marmot_chats_closed_to_linked_devices",
+          "source": "crates/marmot-c/abi.json"
+        }
+      ],
       "removed": []
     },
     "types": {
       "added": [
+        {
+          "definition": "typedef enum MarmotAccountDevicesBlock {{ MARMOT_ACCOUNT_DEVICES_BLOCK_NEEDS_UPDATE, MARMOT_ACCOUNT_DEVICES_BLOCK_NEEDS_REPLACEMENT, MARMOT_ACCOUNT_DEVICES_BLOCK_DEVICE_LIMIT_EXCEEDED, } MarmotAccountDevicesBlock;",
+          "name": "MarmotAccountDevicesBlock"
+        },
+        {
+          "definition": "typedef struct MarmotAccountDevicesBlocker {{ char *account_id_hex; enum MarmotAccountDevicesBlock block; } MarmotAccountDevicesBlocker;",
+          "name": "MarmotAccountDevicesBlocker"
+        },
+        {
+          "definition": "typedef struct MarmotAccountDevicesReadiness {{ enum MarmotAccountDevicesActivation activation; bool has_own_account; enum MarmotAccountDevicesBlock own_account; struct MarmotAccountDevicesBlocker *blocking_accounts; uintptr_t blocking_accounts_len; } MarmotAccountDevicesReadiness;",
+          "name": "MarmotAccountDevicesReadiness"
+        },
         {
           "definition": "typedef struct MarmotAccountRelayHealth {{ enum MarmotRelayListPresence inbox_list; struct MarmotRelayHealthRow *rows; uintptr_t rows_len; struct MarmotAccountRelayWarning *warnings; uintptr_t warnings_len; bool has_highest_severity; enum MarmotRelayWarningSeverity highest_severity; bool falls_back_to_defaults; } MarmotAccountRelayHealth;",
           "name": "MarmotAccountRelayHealth"
@@ -94,6 +139,18 @@
         {
           "definition": "typedef enum MarmotAgentItemState {{ MARMOT_AGENT_ITEM_STATE_RUNNING, MARMOT_AGENT_ITEM_STATE_WAITING, MARMOT_AGENT_ITEM_STATE_DONE, MARMOT_AGENT_ITEM_STATE_FAILED, MARMOT_AGENT_ITEM_STATE_DECLINED, MARMOT_AGENT_ITEM_STATE_CANCELLED, } MarmotAgentItemState;",
           "name": "MarmotAgentItemState"
+        },
+        {
+          "definition": "typedef struct MarmotChatClosedToLinkedDevices {{ char *group_id_hex; enum MarmotChatClosedToLinkedDevicesReason reason; enum MarmotAccountDevicesActivation activation; } MarmotChatClosedToLinkedDevices;",
+          "name": "MarmotChatClosedToLinkedDevices"
+        },
+        {
+          "definition": "typedef struct MarmotChatClosedToLinkedDevicesList {{ struct MarmotChatClosedToLinkedDevices *items; uintptr_t len; } MarmotChatClosedToLinkedDevicesList;",
+          "name": "MarmotChatClosedToLinkedDevicesList"
+        },
+        {
+          "definition": "typedef enum MarmotChatClosedToLinkedDevicesReason {{ MARMOT_CHAT_CLOSED_TO_LINKED_DEVICES_REASON_ACCOUNT_DEVICES_OFF, MARMOT_CHAT_CLOSED_TO_LINKED_DEVICES_REASON_CHAT_RELAYS, MARMOT_CHAT_CLOSED_TO_LINKED_DEVICES_REASON_DEVICE_LIMIT_REACHED, } MarmotChatClosedToLinkedDevicesReason;",
+          "name": "MarmotChatClosedToLinkedDevicesReason"
         },
         {
           "definition": "typedef struct MarmotEvent_InviteDeliveryChanged_Body {{ char *account_id_hex; char *account_label; struct MarmotInviteDelivery delivery; } MarmotEvent_InviteDeliveryChanged_Body;",
@@ -174,6 +231,11 @@
       ],
       "changed": [
         {
+          "after": "typedef struct MarmotAppGroupMlsState {{ char *group_id_hex; enum MarmotAppProtocolProfile protocol_profile; enum MarmotGroupLifecycleState lifecycle_state; uint64_t epoch; uint32_t member_count; bool unrecoverable; uint16_t *required_app_components; uintptr_t required_app_components_len; bool disbanding_enabled; bool disbanding; char **disbanding_blockers; uintptr_t disbanding_blockers_len; struct MarmotDisbandRequest *disband_request; bool convergence_parked; bool has_disbanding_blockers; bool own_account_blocks_disbanding; } MarmotAppGroupMlsState;",
+          "before": "typedef struct MarmotAppGroupMlsState {{ char *group_id_hex; enum MarmotAppProtocolProfile protocol_profile; enum MarmotGroupLifecycleState lifecycle_state; uint64_t epoch; uint32_t member_count; bool unrecoverable; uint16_t *required_app_components; uintptr_t required_app_components_len; bool disbanding_enabled; bool disbanding; char **disbanding_blockers; uintptr_t disbanding_blockers_len; struct MarmotDisbandRequest *disband_request; bool convergence_parked; } MarmotAppGroupMlsState;",
+          "name": "MarmotAppGroupMlsState"
+        },
+        {
           "after": "typedef struct MarmotClientOptions {{ uint32_t relay_policy; uint32_t cursor_persistence; const char *client_name; const struct MarmotSecretStore *store; uint32_t attachment_acquisition_mode; const char *device_platform; uint8_t disable_public_avatar_acquisition; } MarmotClientOptions;",
           "before": "typedef struct MarmotClientOptions {{ uint32_t relay_policy; uint32_t cursor_persistence; const char *client_name; const struct MarmotSecretStore *store; uint32_t attachment_acquisition_mode; const char *device_platform; } MarmotClientOptions;",
           "name": "MarmotClientOptions"
@@ -187,6 +249,16 @@
           "after": "typedef enum MarmotEvent_Tag {{ MARMOT_EVENT_GROUP_JOINED, MARMOT_EVENT_GROUP_STATE_UPDATED, MARMOT_EVENT_MESSAGE_RECEIVED, MARMOT_EVENT_PROJECTION_UPDATED, MARMOT_EVENT_GROUP_EVENT, MARMOT_EVENT_ACCOUNT_ERROR, MARMOT_EVENT_WELCOME_DELIVERY_PENDING, MARMOT_EVENT_INVITE_DELIVERY_CHANGED, MARMOT_EVENT_EPOCH_STALL_ESCALATED, MARMOT_EVENT_GROUP_CHANGE_SUPERSEDED, MARMOT_EVENT_HISTORY_NOTICES_CHANGED, MARMOT_EVENT_LINKED_DEVICES_CHANGED, MARMOT_EVENT_KEY_PACKAGE_REFRESH_OVERDUE_CHANGED, MARMOT_EVENT_UNRECOGNIZED_SIGN_INS_CHANGED, MARMOT_EVENT_COMPROMISE_WARNING_CHANGED, MARMOT_EVENT_DEVICE_LINK_CHANGED, MARMOT_EVENT_RECOVERY_STATUS_CHANGED, MARMOT_EVENT_DEVICE_UNLINKED, MARMOT_EVENT_CHAT_HISTORY_IMPORTS_CHANGED, MARMOT_EVENT_RELAY_HEALTH_CHANGED, } MarmotEvent_Tag;",
           "before": "typedef enum MarmotEvent_Tag {{ MARMOT_EVENT_GROUP_JOINED, MARMOT_EVENT_GROUP_STATE_UPDATED, MARMOT_EVENT_MESSAGE_RECEIVED, MARMOT_EVENT_PROJECTION_UPDATED, MARMOT_EVENT_GROUP_EVENT, MARMOT_EVENT_ACCOUNT_ERROR, MARMOT_EVENT_WELCOME_DELIVERY_PENDING, MARMOT_EVENT_EPOCH_STALL_ESCALATED, MARMOT_EVENT_GROUP_CHANGE_SUPERSEDED, MARMOT_EVENT_HISTORY_NOTICES_CHANGED, MARMOT_EVENT_LINKED_DEVICES_CHANGED, MARMOT_EVENT_KEY_PACKAGE_REFRESH_OVERDUE_CHANGED, MARMOT_EVENT_UNRECOGNIZED_SIGN_INS_CHANGED, MARMOT_EVENT_COMPROMISE_WARNING_CHANGED, MARMOT_EVENT_DEVICE_LINK_CHANGED, MARMOT_EVENT_RECOVERY_STATUS_CHANGED, MARMOT_EVENT_DEVICE_UNLINKED, MARMOT_EVENT_CHAT_HISTORY_IMPORTS_CHANGED, } MarmotEvent_Tag;",
           "name": "MarmotEvent_Tag"
+        },
+        {
+          "after": "typedef struct MarmotGroupManagementState {{ char *my_account_id_hex; bool is_self_admin; bool is_last_admin; bool can_invite; bool can_leave; bool requires_self_demote_before_leave; bool leave_request_pending; bool has_leave_requested_at_ms; uint64_t leave_requested_at_ms; enum MarmotGroupLifecycleState lifecycle_state; bool disbanding_enabled; bool disbanding; bool can_enable_disbanding; bool can_disband; char **disbanding_blockers; uintptr_t disbanding_blockers_len; struct MarmotDisbandRequest *disband_request; struct MarmotGroupMemberActionState *member_actions; uintptr_t member_actions_len; bool leave_blocked; bool can_cancel_leave; bool has_disbanding_blockers; bool own_account_blocks_disbanding; } MarmotGroupManagementState;",
+          "before": "typedef struct MarmotGroupManagementState {{ char *my_account_id_hex; bool is_self_admin; bool is_last_admin; bool can_invite; bool can_leave; bool requires_self_demote_before_leave; bool leave_request_pending; bool has_leave_requested_at_ms; uint64_t leave_requested_at_ms; enum MarmotGroupLifecycleState lifecycle_state; bool disbanding_enabled; bool disbanding; bool can_enable_disbanding; bool can_disband; char **disbanding_blockers; uintptr_t disbanding_blockers_len; struct MarmotDisbandRequest *disband_request; struct MarmotGroupMemberActionState *member_actions; uintptr_t member_actions_len; bool leave_blocked; bool can_cancel_leave; } MarmotGroupManagementState;",
+          "name": "MarmotGroupManagementState"
+        },
+        {
+          "after": "typedef struct MarmotLinkChatProgress {{ char *slot_id_hex; bool on_new_device; uint32_t total; uint32_t remaining; uint32_t closed; } MarmotLinkChatProgress;",
+          "before": "typedef struct MarmotLinkChatProgress {{ char *slot_id_hex; bool on_new_device; uint32_t total; uint32_t remaining; } MarmotLinkChatProgress;",
+          "name": "MarmotLinkChatProgress"
         },
         {
           "after": "typedef struct MarmotLocalSendStatus {{ uint32_t state; struct MarmotSendSummary *summary; char *message_id_hex; } MarmotLocalSendStatus;",
@@ -237,6 +309,7 @@
   "storage_migrations": [
     "crates/nostr-directory/src/cache/migrations.rs",
     "crates/storage-sqlite/src/base/migrations.rs",
+    "crates/storage-sqlite/src/base/migrations/0136_recovery_conversion.rs",
     "crates/storage-sqlite/src/base/migrations/0219_agent_item_order.rs",
     "crates/storage-sqlite/src/base/migrations/0220_chat_activity_creation_fallback.rs",
     "crates/storage-sqlite/src/base/migrations/0221_agent_item_expired_targets.rs",
@@ -248,13 +321,22 @@
     "crates/storage-sqlite/src/base/migrations/0227_welcome_expiry_mark.rs",
     "crates/storage-sqlite/src/base/migrations/0228_canonicalize_group_id_hex.rs",
     "crates/storage-sqlite/src/base/migrations/0229_unsealed_welcome.rs",
+    "crates/storage-sqlite/src/base/migrations/0230_recovery_hot_path_indexes.rs",
+    "crates/storage-sqlite/src/base/migrations/0231_link_chat_closed_count.rs",
+    "crates/storage-sqlite/src/base/migrations/0232_epoch_gap_gen3.rs",
+    "crates/storage-sqlite/src/base/migrations/0233_drop_gen2_recovery_tables.rs",
     "crates/storage-sqlite/src/base/migrations/baseline.sql",
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.20.0",
-  "target_sha": "4de77e1ede51a6e2a86c66b73b87b50507f66b8d",
+  "target_sha": "00c87b8224a98ecb2e309444dc9c5574873a8a0c",
   "uniffi": {
     "breaking": [
+      "changed UniFFI signature `Marmot::account_devices_activation`",
+      "changed UniFFI signature `Marmot::chats_closed_to_linked_devices`",
+      "changed UniFFI type `AppGroupMlsStateFfi`",
+      "changed UniFFI type `GroupManagementStateFfi`",
+      "changed UniFFI type `LinkChatProgressFfi`",
       "changed UniFFI type `LocalSendStatusFfi`",
       "changed UniFFI type `MarmotEventFfi`",
       "changed UniFFI type `MarmotKitError`",
@@ -282,7 +364,7 @@
         {
           "name": "Marmot::invite_deliveries",
           "signature": "pub async fn invite_deliveries( &self, account_ref: String, group_id_hex: Option<String>, ) -> Result<Vec<crate::conversions::InviteDeliveryFfi>, MarmotKitError>",
-          "source": "src/commands/group.rs#L1208"
+          "source": "src/commands/group.rs#L1212"
         },
         {
           "name": "Marmot::send_custom_event_with_client_token",
@@ -308,13 +390,43 @@
           "name": "Marmot::submit_thread_message",
           "signature": "pub async fn submit_thread_message( &self, account_ref: String, group_id_hex: String, parent_message_id: String, text: String, attachments: Vec<MediaAttachmentReferenceFfi>, tags: Vec<Vec<String>>, client_token: String, ) -> Result<LocalSendAcceptanceFfi, MarmotKitError>",
           "source": "src/commands/local_submissions.rs#L162"
+        },
+        {
+          "name": "Marmot::withdraw_poll_vote",
+          "signature": "pub async fn withdraw_poll_vote( &self, account_ref: String, group_id_hex: String, poll_event_id: String, ) -> Result<SendSummaryFfi, MarmotKitError>",
+          "source": "src/commands/message.rs#L416"
         }
       ],
-      "changed": [],
+      "changed": [
+        {
+          "after": "pub async fn account_devices_activation( &self, account_ref: String, group_id_hex: String, ) -> Result<AccountDevicesReadinessFfi, MarmotKitError>",
+          "before": "pub async fn account_devices_activation( &self, account_ref: String, group_id_hex: String, ) -> Result<AccountDevicesActivationFfi, MarmotKitError>",
+          "name": "Marmot::account_devices_activation",
+          "source": "src/commands/group.rs#L802"
+        },
+        {
+          "after": "pub async fn chats_closed_to_linked_devices( &self, account_ref: String, ) -> Result<Vec<ChatClosedToLinkedDevicesFfi>, MarmotKitError>",
+          "before": "pub async fn chats_closed_to_linked_devices( &self, account_ref: String, ) -> Result<u32, MarmotKitError>",
+          "name": "Marmot::chats_closed_to_linked_devices",
+          "source": "src/commands/linked_device.rs#L145"
+        }
+      ],
       "removed": []
     },
     "types": {
       "added": [
+        {
+          "definition": "pub enum AccountDevicesBlockFfi {{ NeedsUpdate, NeedsReplacement, DeviceLimitExceeded,}",
+          "name": "AccountDevicesBlockFfi"
+        },
+        {
+          "definition": "pub struct AccountDevicesBlockerFfi {{ pub account_id_hex: String, pub block: AccountDevicesBlockFfi,}",
+          "name": "AccountDevicesBlockerFfi"
+        },
+        {
+          "definition": "pub struct AccountDevicesReadinessFfi {{ pub activation: AccountDevicesActivationFfi, pub own_account: Option<AccountDevicesBlockFfi>, pub blocking_accounts: Vec<AccountDevicesBlockerFfi>,}",
+          "name": "AccountDevicesReadinessFfi"
+        },
         {
           "definition": "pub struct AccountRelayHealthFfi {{ pub inbox_list: RelayListPresenceFfi, pub rows: Vec<RelayHealthRowFfi>, pub warnings: Vec<AccountRelayWarningFfi>, pub highest_severity: Option<RelayWarningSeverityFfi>, pub falls_back_to_defaults: bool,}",
           "name": "AccountRelayHealthFfi"
@@ -330,6 +442,14 @@
         {
           "definition": "pub enum AgentItemStateFfi {{ Running, Waiting, Done, Failed, Declined, Cancelled,}",
           "name": "AgentItemStateFfi"
+        },
+        {
+          "definition": "pub struct ChatClosedToLinkedDevicesFfi {{ pub group_id_hex: String, pub reason: ChatClosedToLinkedDevicesReasonFfi, pub activation: AccountDevicesActivationFfi,}",
+          "name": "ChatClosedToLinkedDevicesFfi"
+        },
+        {
+          "definition": "pub enum ChatClosedToLinkedDevicesReasonFfi {{ AccountDevicesOff, ChatRelays, DeviceLimitReached,}",
+          "name": "ChatClosedToLinkedDevicesReasonFfi"
         },
         {
           "definition": "pub enum InviteCancelReasonFfi {{ SupersededByGroupChange, Withdrawn,}",
@@ -393,6 +513,21 @@
         }
       ],
       "changed": [
+        {
+          "after": "pub struct AppGroupMlsStateFfi {{ pub group_id_hex: String, pub protocol_profile: AppProtocolProfileFfi, pub lifecycle_state: GroupLifecycleStateFfi, pub epoch: u64, pub member_count: u32, pub unrecoverable: bool, pub required_app_components: Vec<u16>, pub disbanding_enabled: bool, pub disbanding: bool, #[uniffi(default = false)] pub has_disbanding_blockers: bool, #[uniffi(default = false)] pub own_account_blocks_disbanding: bool, pub disbanding_blockers: Vec<String>, pub disband_request: Option<DisbandRequestFfi>, #[uniffi(default = false)] pub convergence_parked: bool,}",
+          "before": "pub struct AppGroupMlsStateFfi {{ pub group_id_hex: String, pub protocol_profile: AppProtocolProfileFfi, pub lifecycle_state: GroupLifecycleStateFfi, pub epoch: u64, pub member_count: u32, pub unrecoverable: bool, pub required_app_components: Vec<u16>, pub disbanding_enabled: bool, pub disbanding: bool, pub disbanding_blockers: Vec<String>, pub disband_request: Option<DisbandRequestFfi>, #[uniffi(default = false)] pub convergence_parked: bool,}",
+          "name": "AppGroupMlsStateFfi"
+        },
+        {
+          "after": "pub struct GroupManagementStateFfi {{ pub my_account_id_hex: String, pub is_self_admin: bool, pub is_last_admin: bool, pub can_invite: bool, pub can_leave: bool, pub requires_self_demote_before_leave: bool, pub leave_request_pending: bool, pub leave_requested_at_ms: Option<u64>, pub leave_blocked: bool, pub can_cancel_leave: bool, pub lifecycle_state: GroupLifecycleStateFfi, pub disbanding_enabled: bool, pub disbanding: bool, pub can_enable_disbanding: bool, pub can_disband: bool, #[uniffi(default = false)] pub has_disbanding_blockers: bool, #[uniffi(default = false)] pub own_account_blocks_disbanding: bool, pub disbanding_blockers: Vec<String>, pub disband_request: Option<DisbandRequestFfi>, pub member_actions: Vec<GroupMemberActionStateFfi>,}",
+          "before": "pub struct GroupManagementStateFfi {{ pub my_account_id_hex: String, pub is_self_admin: bool, pub is_last_admin: bool, pub can_invite: bool, pub can_leave: bool, pub requires_self_demote_before_leave: bool, pub leave_request_pending: bool, pub leave_requested_at_ms: Option<u64>, pub leave_blocked: bool, pub can_cancel_leave: bool, pub lifecycle_state: GroupLifecycleStateFfi, pub disbanding_enabled: bool, pub disbanding: bool, pub can_enable_disbanding: bool, pub can_disband: bool, pub disbanding_blockers: Vec<String>, pub disband_request: Option<DisbandRequestFfi>, pub member_actions: Vec<GroupMemberActionStateFfi>,}",
+          "name": "GroupManagementStateFfi"
+        },
+        {
+          "after": "pub struct LinkChatProgressFfi {{ pub slot_id_hex: String, pub on_new_device: bool, pub total: u32, pub remaining: u32, #[uniffi(default = 0)] pub closed: u32,}",
+          "before": "pub struct LinkChatProgressFfi {{ pub slot_id_hex: String, pub on_new_device: bool, pub total: u32, pub remaining: u32,}",
+          "name": "LinkChatProgressFfi"
+        },
         {
           "after": "pub enum LocalSendStatusFfi {{ Queued { message_id_hex: String, }, EngineOwned { message_id_hex: String, }, Completed { summary: SendSummaryFfi, }, Rejected, RefusedNewMembers,}",
           "before": "pub enum LocalSendStatusFfi {{ Queued, EngineOwned, Completed { summary: SendSummaryFfi }, Rejected,}",
