@@ -1,3 +1,0 @@
-### Breaking changes
-
-- `SqliteAppStorage::record_recovery_relay_reconnected` no longer clears durable relay `unreachable_streak`, `cooldown_step`, or active cooldowns on bare reconnect notifications, and now returns the ongoing outage spell's start timestamp (`cooldown_since_seconds`) instead of an ended spell. Callers that previously relied on bare reconnects clearing cooldowns must migrate to granting at most one bounded reconnect probe per returned outage spell and letting a real relay answer (`settle_recovery_unit` / `relay_answered_tx`) clear durable cooldown state and schedule long-cooldown re-checks.
