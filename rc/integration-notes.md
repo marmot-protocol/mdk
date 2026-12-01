@@ -1,9 +1,9 @@
-# MDK 0.19.0 → 0.20.0-rc.7 Integration Guide
+# MDK 0.19.0 → 0.20.0-rc.8 Integration Guide
 
 ## Scope and provenance
 
 - **Baseline:** `v0.19.0` (`3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`)
-- **Target:** `0.20.0-rc.7` (`00c87b8224a98ecb2e309444dc9c5574873a8a0c`)
+- **Target:** `0.20.0-rc.8` (`8a7121ba542b69e21b13630951881053c3a4aae7`)
 - **Classified SemVer impact:** `minor`
 
 ## Impact triggers
@@ -499,6 +499,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
   inactivity, sign-out, sibling chat gaps and the private KeyPackage hand-off read "made" the same way, and same-account
   sibling Adds are refused with the new `SiblingAddRefusal::LinkPending` until the sibling's link is made. Receivers
   do not enforce the new roster rules yet.
+- App performance counters and timings, including maintenance spans, now require the `app-performance-telemetry` build feature. Without it, Rust, UniFFI, and C snapshots keep their shape but return zero counters, empty histograms, and no runtime series. OTLP builds without the feature still export relay metrics; product analytics is unchanged.
 - An admin's device now turns on account-devices (`marmot.group.account-devices.v1`) by itself in each group that can
   take it, once every member device advertises it, after a random delay of up to 15 minutes, while device groups are on
   (`MarmotAppConfig::with_device_groups`, on by default). Admins no longer have to tap "turn on" for each group;
@@ -775,6 +776,12 @@ This release advances the SQLite account schema. Downgrade across these migratio
   events on that relay connection. Before, the read could hold the SDK's subscription lock until it was polled
   again.
 - Quiesced three permanent 15-second background wake loops: watched Welcomes held by fanout backoff, route-retry pacing, or detached publishes now schedule maintenance at their stored retry/expiry times; parked `Unrecoverable` groups and manual rejoin offers awaiting explicit confirmation no longer keep session maintenance owed; and parked (`NeedsDeepRepair`) epoch-gap demands no longer keep the 15-second recovery seam polling.
+- Coalesced contiguous covered and retired spans in periodic NIP-77 recovery re-checks and clamped re-checks to a
+  rejoined group's copy floor (excluding `BeforeThisCopy` spans), eliminating high-request re-check storms over
+  fragmented pre-rejoin history.
+- Scoped `CursorPersistence::Frozen` wake-collection recovery (such as iOS Notification Service Extension wakes)
+  strictly to groups that actually hold a buffered live frame behind a fence and suppressed background epoch-gap
+  backfill visits during non-repair frozen wakes, avoiding account-wide sweeps across quiet unhydrated groups.
 - Reconnecting a relay now immediately clears per-unit unreachable retry waits on that relay (while keeping timed
   probes for parked broken units intact), so live-fenced groups resume history recovery and message delivery without
   stalling for the 30-second unreachable retry wait.
@@ -833,6 +840,10 @@ This release advances the SQLite account schema. Downgrade across these migratio
   member's leaf still carries has ended. The join no longer judges the lifetimes of leaves already in the tree (RFC
   9420 §7.3); each was judged when its Add was committed and applied. Before, every Welcome into such a group failed
   for every invitee, and the delivery was ignored as `invalid_encoding`.
+- Opening directory caches from several threads on an app root's first start (a new install, or the first start of a
+  build that cleans up future-dated caches) no longer deletes a cache another thread had just opened (mdk#3895). That
+  cache then failed with `SQLITE_READONLY_DBMOVED` until the app restarted. The one-time cleanup now finishes before
+  any cache opens.
 - An invite's Welcome past its delivery deadline (mdk#3589) reads `Undeliverable` in `invite_deliveries` for good once
   MDK has seen the deadline pass with the Welcome owed (its commit confirmed), even if the device clock is set back, with one `InviteDeliveryChanged`: on the next
   start when the deadline passed while the app was closed, sent before the account worker's first turn. A relay attempt that started before the deadline and fails
@@ -972,7 +983,7 @@ This release advances the SQLite account schema. Downgrade across these migratio
 ## Binding surface delta
 
 - **Baseline:** `v0.19.0` (`3fce95465cdea1edc8456dbd1c6691d1c8dc1f2e`)
-- **Target:** `00c87b8224a98ecb2e309444dc9c5574873a8a0c` (classified `minor`, target `0.20.0`)
+- **Target:** `8a7121ba542b69e21b13630951881053c3a4aae7` (classified `minor`, target `0.20.0`)
 
 ## UniFFI (`marmot-uniffi`)
 

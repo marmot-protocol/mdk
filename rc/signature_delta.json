@@ -329,7 +329,7 @@
     "crates/storage-sqlite/src/shared/migrations.rs"
   ],
   "target_base_version": "0.20.0",
-  "target_sha": "00c87b8224a98ecb2e309444dc9c5574873a8a0c",
+  "target_sha": "8a7121ba542b69e21b13630951881053c3a4aae7",
   "uniffi": {
     "breaking": [
       "changed UniFFI signature `Marmot::account_devices_activation`",
@@ -364,7 +364,7 @@
         {
           "name": "Marmot::invite_deliveries",
           "signature": "pub async fn invite_deliveries( &self, account_ref: String, group_id_hex: Option<String>, ) -> Result<Vec<crate::conversions::InviteDeliveryFfi>, MarmotKitError>",
-          "source": "src/commands/group.rs#L1212"
+          "source": "src/commands/group.rs#L1217"
         },
         {
           "name": "Marmot::send_custom_event_with_client_token",
@@ -402,7 +402,7 @@
           "after": "pub async fn account_devices_activation( &self, account_ref: String, group_id_hex: String, ) -> Result<AccountDevicesReadinessFfi, MarmotKitError>",
           "before": "pub async fn account_devices_activation( &self, account_ref: String, group_id_hex: String, ) -> Result<AccountDevicesActivationFfi, MarmotKitError>",
           "name": "Marmot::account_devices_activation",
-          "source": "src/commands/group.rs#L802"
+          "source": "src/commands/group.rs#L807"
         },
         {
           "after": "pub async fn chats_closed_to_linked_devices( &self, account_ref: String, ) -> Result<Vec<ChatClosedToLinkedDevicesFfi>, MarmotKitError>",
