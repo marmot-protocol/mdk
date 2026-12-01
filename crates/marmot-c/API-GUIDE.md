@@ -3478,6 +3478,23 @@ Blocking relay refresh of one reference when it is missing or stale, then its lo
 </details>
 
 <details>
+<summary>Nostr reference decoding</summary>
+
+Pure, network-free decoding of one Nostr reference token: no client, account or runtime access, so both calls are safe anywhere, including before the first client exists.
+
+### `marmot_decode_reference`
+
+Decode one reference token for one context and write an owned `MarmotDecodedReference` to `out`: the target plus the untrusted relay, author and kind hints that traveled with the token. `context` is a `MarmotReferenceContext` discriminant as `uint32_t` (0 Identity, 1 Event, 2 Prose) — an out-of-range value is `MARMOT_STATUS_INVALID_ARGUMENT`; a NULL `reference` or a required out-pointer is `MARMOT_STATUS_NULL_POINTER`, both checked before any work. The token is borrowed and never retained. A bounded decode failure — empty or oversized input, a token of no accepted shape, a family the context does not accept, or a secret-key reference — is not a status error: the status stays `MARMOT_STATUS_OK`, `out` is written NULL, `out_reason` carries the matching `MarmotReferenceDecodeError` discriminant, and `marmot_last_error_message()` names the reason. `out_reason` is written only for that case. Failures never echo the input, and an `nsec` is never resolved on any context. Free the record with `marmot_decoded_reference_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#decode_reference)
+
+### `marmot_decoded_reference_free`
+
+Free a `MarmotDecodedReference` returned by `marmot_decode_reference`, deeply: the target's strings and the relay-hint list with its strings. NULL is a no-op.
+
+</details>
+
+<details>
 <summary>Deployment configuration</summary>
 
 Deployment services a host configures at construction: start from a preset, change what differs, pass it to any `marmot_client_new*` constructor, then free it.

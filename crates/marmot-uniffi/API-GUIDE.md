@@ -2095,6 +2095,17 @@ Inspect group push-routing debug information; do not log sensitive identifiers i
 </details>
 
 <details>
+<summary>commands/reference.rs</summary>
+
+### `decode_reference`
+
+**Current free function.** Generated Swift/Kotlin name: `decodeReference`.
+
+Decode one Nostr reference token into its typed target with no network, account or runtime access. Pass the token and the context that decides the accepted families: `npub`, `nprofile`, `note`, `nevent` and `naddr` cross bare or `nostr:`-wrapped wherever their family is admitted. `Identity` resolves account keys — bare hex keys plus `npub`/`nprofile` in both spellings; a `nostr:`-wrapped hex token is `Malformed` there, because hex crosses bare only in the identity context. `Event` resolves preview-style references: hex event ids in both spellings, `note`, `nevent`, `naddr`. `Prose` resolves explicit family references only — hex is ambiguous in prose (a bare 32 bytes is both an event id and a public key) and fails as `Malformed` in either spelling. The target is a lowercase-hex public key, a lowercase-hex event id or a `(kind, author, d)` coordinate. The returned `relay_hints`, `author_hint` and `kind_hint` fields are untrusted query inputs, never identity. Failures are bounded reasons (`Malformed`, `UnsupportedFamily`, `SecretRejected`) on the function's own `ReferenceDecodeErrorFfi` error and never echo the input; an `nsec` is never resolved on any context. Use it wherever message prose or stored links must name an identity, event or coordinate: the preview methods accept only their own event-reference families, and follow-list methods only identity references.
+
+</details>
+
+<details>
 <summary>commands/relay.rs</summary>
 
 ### `Marmot::retired_relay_hosts`
