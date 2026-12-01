@@ -777,3 +777,259 @@ async fn recovery_runner_recheck_survey_batches_storage_reads_across_routes() {
         "expected O(1) app-DB lock acquisitions across 40 due re-check units, got {acquires}"
     );
 }
+
+/// Contiguous covered and non-`BeforeThisCopy` retired spans coalesce into a
+/// single NIP-77 comparison range instead of firing one comparison per
+/// alternating segment, while keeping late-finding attribution exact for
+/// covered vs retired seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_into_one_comparison()
+{
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let floor = t0 - HOUR;
+    // Create 50 alternating 1-second RouteGone retired holes interleaved
+    // inside a contiguous 1-hour covered span (101 alternating segments if not
+    // coalesced).
+    account.goal(&route, floor);
+    let mut prev = floor;
+    let mut retired_seconds = Vec::new();
+    for i in 1u64..=50 {
+        let hole = floor + i * 60;
+        account.live_boundary(&route, RELAY, prev, hole - 1);
+        retired_seconds.push(hole);
+        prev = hole + 1;
+    }
+    account.live_boundary(&route, RELAY, prev, t0 - 1);
+    // Ensure a unit row exists so `retire_gone_recovery_units` retires all 50
+    // uncovered 1-second holes as RouteGone, making `covered ∪ retired` one
+    // contiguous `[floor, t0 - 1]` range.
+    account
+        .app
+        .begin_recovery_unit_attempt(&route, RELAY, None, t0 - 1)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &route,
+            RELAY,
+            Outcome::Unanswered,
+            &test_policy().unit,
+            t0 - 1,
+        )
+        .unwrap();
+    assert_eq!(
+        account
+            .app
+            .retire_gone_recovery_units(&route, None, t0 - 1)
+            .unwrap(),
+        1
+    );
+    let late_in_covered = event([1; 32], floor + 30);
+    let duplicate_in_covered = event([1; 32], floor + 31);
+    let in_retired_hole = event([1; 32], retired_seconds[0]);
+    // Mark `duplicate_in_covered` as already seen (e.g. delivered/ingested on
+    // another path, absent from reconciliation inventory) so the merged batch
+    // carries a seen covered-second event alongside an unseen covered-second
+    // event and an unseen retired-second event: only the newly staged
+    // covered-second event may count as a late finding.
+    account
+        .app
+        .save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
+            &StoredAccountState {
+                label: "runner".to_owned(),
+                seen_events: vec![duplicate_in_covered.id.to_hex()],
+                ..StoredAccountState::default()
+            },
+            100_000,
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![
+            late_in_covered.clone(),
+            duplicate_in_covered,
+            in_retired_hole.clone(),
+        ])
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    host.tails.stand(&route, RELAY, t0);
+    account.record_caps(RELAY, caps(500, true), t0);
+    let (mut runner1, handle) = runner(&host, test_policy());
+
+    let summary = ran(runner1.step().await);
+    assert!(summary.recheck);
+    assert_eq!(
+        relay.comparisons().len(),
+        1,
+        "101 alternating covered/retired segments must coalesce into 1 NIP-77 comparison"
+    );
+    assert_eq!(
+        relay.comparisons()[0],
+        SweepRange {
+            since: floor,
+            until: t0 - 1,
+        }
+    );
+    assert_eq!(account.staged_events(&route), 2);
+    assert_eq!(
+        handle.late_findings(),
+        1,
+        "only newly staged events inside originally covered seconds count as late findings"
+    );
+    assert!(
+        account
+            .unit(&route, RELAY)
+            .recheck
+            .completed_at_seconds
+            .is_some()
+    );
+
+    // Mixed covered + retired batch where the ONLY covered-second event is
+    // already seen and only the retired-second event is newly staged must
+    // record 0 late findings.
+    let route2 = group(2);
+    let hole2 = floor + 60;
+    account.goal(&route2, floor);
+    account.live_boundary(&route2, RELAY, floor, hole2 - 1);
+    account.live_boundary(&route2, RELAY, hole2 + 1, t0 - 1);
+    account
+        .app
+        .begin_recovery_unit_attempt(&route2, RELAY, None, t0 - 1)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &route2,
+            RELAY,
+            Outcome::Unanswered,
+            &test_policy().unit,
+            t0 - 1,
+        )
+        .unwrap();
+    assert_eq!(
+        account
+            .app
+            .retire_gone_recovery_units(&route2, None, t0 - 1)
+            .unwrap(),
+        1
+    );
+    let seen_covered = event([2; 32], floor + 10);
+    let new_retired = event([2; 32], hole2);
+    account
+        .app
+        .save_account_projection_delta_clearing_local_group_deletion_frontiers_and_acking_application_events(
+            &StoredAccountState {
+                label: "runner".to_owned(),
+                seen_events: vec![seen_covered.id.to_hex()],
+                ..StoredAccountState::default()
+            },
+            100_000,
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+    let relay2 = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![seen_covered, new_retired])
+        .build();
+    let host2 = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route2, &[RELAY])],
+        &[&relay2],
+    );
+    host2.tails.stand(&route2, RELAY, t0);
+    let (mut runner2, handle2) = runner(&host2, test_policy());
+    let summary2 = ran(runner2.step().await);
+    assert!(summary2.recheck);
+    assert_eq!(account.staged_events(&route2), 1);
+    assert_eq!(
+        handle2.late_findings(),
+        0,
+        "a seen covered-second duplicate alongside a newly staged retired-second event must not count as a late finding"
+    );
+}
+
+/// Re-checks skip `BeforeThisCopy` retired spans and clamp to a rejoined
+/// group's copy floor, preventing pre-rejoin fragmented holes from triggering
+/// hundreds of useless NIP-77 comparisons and refetches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_recheck_skips_before_this_copy_and_clamps_to_rejoin_copy_floor() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let old_floor = t0 - 2 * DAY;
+    let copy_floor = t0 - HOUR;
+
+    // Fragmented pre-rejoin history below `copy_floor` plus clean post-rejoin
+    // coverage at or above `copy_floor`.
+    account.goal(&route, old_floor);
+    let mut prev = old_floor;
+    for i in 1u64..=30 {
+        let hole = old_floor + i * 600;
+        account.live_boundary(&route, RELAY, prev, hole - 1);
+        prev = hole + 1;
+    }
+    account.live_boundary(&route, RELAY, copy_floor, t0 - 1);
+    let rejoin_routes = [(route.clone(), vec![RELAY.to_owned()])];
+    assert!(
+        account
+            .app
+            .settle_recovery_rejoin(&storage_sqlite::RecoveryRejoin {
+                group_id: &[1u8; 16],
+                install_epoch: 5,
+                routes: &rejoin_routes,
+                floor_seconds: copy_floor,
+                now_seconds: t0,
+            })
+            .unwrap()
+    );
+
+    let pre_rejoin_event = event([1; 32], old_floor + 600);
+    let post_rejoin_late = event([1; 32], copy_floor + 120);
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![pre_rejoin_event, post_rejoin_late.clone()])
+        .build();
+    let mut runner_route = required(&route, &[RELAY]);
+    runner_route.group_id = Some(vec![1u8; 16]);
+    let host = TestHost::new(&account, &clock, vec![runner_route], &[&relay]);
+    host.tails.stand(&route, RELAY, t0);
+    account.record_caps(RELAY, caps(500, true), t0);
+
+    let survey = host.survey(test_policy()).await;
+    assert_eq!(survey.rechecks.len(), 1);
+    assert_eq!(
+        survey.rechecks[0].owed_seconds,
+        t0 - copy_floor,
+        "recheck survey must count only seconds at or above the rejoin copy floor"
+    );
+
+    let (mut runner, handle) = runner(&host, test_policy());
+    let summary = ran(runner.step().await);
+    assert!(summary.recheck);
+    assert_eq!(relay.comparisons().len(), 1);
+    assert_eq!(
+        relay.comparisons()[0],
+        SweepRange {
+            since: copy_floor,
+            until: t0 - 1,
+        }
+    );
+    assert_eq!(
+        relay.fetched_ids(),
+        vec![post_rejoin_late.id],
+        "pre-rejoin BeforeThisCopy events must never be refetched by recheck"
+    );
+    assert_eq!(handle.late_findings(), 1);
+}

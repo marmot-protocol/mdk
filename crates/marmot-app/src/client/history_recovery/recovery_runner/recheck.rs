@@ -36,14 +36,15 @@ use std::collections::BTreeMap;
 
 use cgka_traits::storage::StorageResult;
 use storage_sqlite::{
-    RecoveryCoverageProof, RecoveryRecheckPass, RecoveryStagedSlice, RecoveryUnit,
-    RecoveryUnitOutcome, SqliteAppStorage, TRANSPORT_RECONCILIATION_RETENTION_SECS,
+    RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRecheckPass, RecoverySpanRetirement,
+    RecoveryStagedSlice, RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
+    TRANSPORT_RECONCILIATION_RETENTION_SECS,
 };
 use transport_nostr_adapter::compare::CompareEnd;
 use transport_nostr_adapter::sweep::{RelayCaps, SweepRange};
 
 use super::admission::{Admission, Stalled};
-use super::compare::{CompareFacts, ComparePlan, PlannedRange, local_items, recorded_caps};
+use super::compare::{CompareFacts, ComparePlan, local_items, recorded_caps};
 use super::quantum::{QuantumReport, classify};
 use super::select::{Candidate, RelaySurveyHealth, relay_health, suspended};
 use super::{
@@ -203,15 +204,18 @@ pub(super) fn owed(
     Ok((seconds > 0 || pass.position_seconds.is_some()).then_some(seconds))
 }
 
-/// The unit's covered and retired ranges from `since` through `until`, each
-/// merged with what it touches, oldest first. A retired second that is also
-/// covered counts as covered.
+/// The unit's covered and non-`BeforeThisCopy` retired ranges from `since`
+/// through `until`: returns `(ranges, covered_ranges)`, both sorted and
+/// disjoint. Contiguous covered and retired segments are merged into one
+/// `SweepRange` so interleaved retired holes never explode into per-second
+/// NIP-77 comparison sessions; `covered_ranges` preserves exact late-finding
+/// attribution.
 fn ranges_to_check(
     app: &SqliteAppStorage,
     key: &UnitKey,
     since: u64,
     until: u64,
-) -> StorageResult<Vec<PlannedRange>> {
+) -> StorageResult<(Vec<SweepRange>, Vec<RecoveryCoverageRange>)> {
     let clip = |from: u64, to: u64| {
         let (from, to) = (from.max(since), to.min(until));
         (from <= to).then_some((from, to))
@@ -225,43 +229,28 @@ fn ranges_to_check(
     let retired = merged(
         app.recovery_unit_spans(&key.route, &key.relay)?
             .iter()
-            .filter(|span| span.retired.is_some())
+            .filter(|span| {
+                span.retired
+                    .is_some_and(|reason| reason != RecoverySpanRetirement::BeforeThisCopy)
+            })
             .filter_map(|span| clip(span.range.since_seconds, span.range.until_seconds))
             .collect(),
     );
-    let mut ranges = covered
-        .iter()
-        .map(|&(since, until)| PlannedRange {
-            range: SweepRange { since, until },
-            covered: true,
+    let mut combined = Vec::with_capacity(covered.len() + retired.len());
+    combined.extend_from_slice(&covered);
+    combined.extend_from_slice(&retired);
+    let ranges = merged(combined)
+        .into_iter()
+        .map(|(since, until)| SweepRange { since, until })
+        .collect();
+    let covered_ranges = covered
+        .into_iter()
+        .map(|(since_seconds, until_seconds)| RecoveryCoverageRange {
+            since_seconds,
+            until_seconds,
         })
-        .collect::<Vec<_>>();
-    for (since, until) in retired {
-        let mut next = since;
-        for &(covered_since, covered_until) in &covered {
-            if covered_until < next || covered_since > until {
-                continue;
-            }
-            if covered_since > next {
-                ranges.push(PlannedRange {
-                    range: SweepRange {
-                        since: next,
-                        until: covered_since - 1,
-                    },
-                    covered: false,
-                });
-            }
-            next = covered_until.saturating_add(1);
-        }
-        if next <= until {
-            ranges.push(PlannedRange {
-                range: SweepRange { since: next, until },
-                covered: false,
-            });
-        }
-    }
-    ranges.sort_by_key(|planned| planned.range.since);
-    Ok(ranges)
+        .collect();
+    Ok((ranges, covered_ranges))
 }
 
 /// `ranges` merged where they overlap or touch, oldest first.
@@ -327,36 +316,29 @@ pub(super) fn begin(
         return Ok(None);
     }
     // Below the inventory's floor the account's held set is incomplete, so a
-    // comparison there would fetch what it holds.
+    // comparison there would fetch what it holds; below a rejoined copy's
+    // floor everything belongs to a previous copy before rejoin.
     let inventory_since = app.transport_reconciliation_inventory_since(&key.route, now)?;
+    let copy_floor = app.recovery_route_copy_floor(&key.route)?;
     let start = now
         .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
         .max(inventory_since)
+        .max(copy_floor)
         .max(pass.position_seconds.unwrap_or(0));
-    let ranges = ranges_to_check(app, key, start, turn.checked_until(route))?;
+    let (ranges, covered_ranges) = ranges_to_check(app, key, start, turn.checked_until(route))?;
     let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
         app.record_recovery_recheck(&key.route, &key.relay, pass.revision, start, true, now)?;
         return Ok(None);
     };
-    let inventory = app.transport_reconciliation_inventory_in_range(
-        &key.route,
-        now,
-        first.range.since,
-        last.range.until,
-    )?;
+    let inventory =
+        app.transport_reconciliation_inventory_in_range(&key.route, now, first.since, last.until)?;
     // Compaction may have raised the inventory floor between the `_since` and
     // `_in_range` reads. Bail out so the next turn re-plans from the new floor
     // instead of comparing below the complete held set.
-    if inventory.since > first.range.since {
+    if inventory.since > first.since {
         return Ok(None);
     }
-    let local = local_items(
-        app,
-        &key.route,
-        &inventory.items,
-        first.range.since,
-        last.range.until,
-    )?;
+    let local = local_items(app, &key.route, &inventory.items, first.since, last.until)?;
     let mark = app.recovery_coverage_mark()?;
     // The unit's planned caps are its debt's: a re-check keeps them.
     app.begin_recovery_unit_attempt(
@@ -372,6 +354,7 @@ pub(super) fn begin(
             best_effort: false,
             caps,
             ranges,
+            covered_ranges,
             local,
             mark,
             recheck: true,

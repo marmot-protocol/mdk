@@ -26,7 +26,7 @@ use storage_sqlite::{
 use transport_nostr_adapter::sweep::{RelayCaps, SweepRange, SweepRoute};
 
 use super::admission::{Admission, Stalled};
-use super::compare::{self, ComparePlan, PlannedRange};
+use super::compare::{self, ComparePlan};
 use super::policy::BackoffMap;
 use super::quantum::QuantumReport;
 use super::{
@@ -82,6 +82,11 @@ pub(super) struct Survey {
     pub(super) paused_until: Option<u64>,
     /// The routes whose units hold their group's live frames behind a fence.
     pub(super) fenced: BTreeSet<TransportReconciliationRoute>,
+    /// Routes of groups that currently have at least one buffered live frame
+    /// held behind a fence in the transport adapter (expanded across all
+    /// routes sharing each such group's frontier). `None` when the host does
+    /// not expose adapter frame visibility.
+    pub(super) held_frames: Option<BTreeSet<TransportReconciliationRoute>>,
     /// The routes whose group has a conversation window open.
     pub(super) window: BTreeSet<TransportReconciliationRoute>,
     /// The routes with a required unit still catching up: it owes history
@@ -569,6 +574,25 @@ pub(super) fn survey(
         })
         .map(|unit| unit.next_attempt_at_seconds)
         .min();
+    let held_frames = turn.live_held_frames.map(|held| {
+        let held_groups: BTreeSet<&[u8]> = turn
+            .routes
+            .iter()
+            .filter(|route| held.contains(&route.route))
+            .filter_map(|route| route.group_id.as_deref())
+            .collect();
+        turn.routes
+            .iter()
+            .filter(|route| {
+                held.contains(&route.route)
+                    || route
+                        .group_id
+                        .as_deref()
+                        .is_some_and(|group| held_groups.contains(group))
+            })
+            .map(|route| route.route.clone())
+            .collect()
+    });
     Ok(Survey {
         candidates,
         rechecks: recheck::survey(
@@ -581,6 +605,7 @@ pub(super) fn survey(
         )?,
         paused_until,
         fenced: fenced.into_keys().collect(),
+        held_frames,
         window: turn
             .routes
             .iter()
@@ -985,13 +1010,8 @@ fn plan_unit(
         route,
         best_effort,
         caps,
-        ranges: ranges
-            .iter()
-            .map(|&range| PlannedRange {
-                range,
-                covered: false,
-            })
-            .collect(),
+        ranges: ranges.clone(),
+        covered_ranges: Vec::new(),
         local,
         mark,
         recheck: false,

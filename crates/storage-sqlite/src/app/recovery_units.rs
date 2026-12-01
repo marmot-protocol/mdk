@@ -608,8 +608,10 @@ fn unit_debt_tx(
     debt_from_goal_tx(conn, route, relay, goal, until_seconds, probing)
 }
 
-/// Seconds covered or retired on `(route, relay)` inside
-/// `[since_seconds, until_seconds]`. Parked spans are excluded.
+/// Seconds covered or retired (excluding `BeforeThisCopy`, which belongs to a
+/// prior copy before rejoin) on `(route, relay)` inside
+/// `[since_seconds, until_seconds]` at or above the route's clamped rejoin
+/// copy floor. Parked spans are excluded.
 fn recheck_owed_seconds_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
@@ -617,6 +619,7 @@ fn recheck_owed_seconds_tx(
     since_seconds: u64,
     until_seconds: u64,
 ) -> StorageResult<u64> {
+    let since_seconds = since_seconds.max(copy_floor_tx(conn, route, CopyFloorReason::Clamp)?);
     if since_seconds > until_seconds {
         return Ok(0);
     }
@@ -658,12 +661,21 @@ fn recheck_owed_seconds_tx(
             .prepare_cached(
                 "SELECT since_seconds, until_seconds FROM account_recovery_unit_spans
                  WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3 AND kind = ?4
+                   AND (reason IS NULL OR reason != ?7)
                    AND since_seconds <= ?6 AND until_seconds >= ?5",
             )
             .storage()?;
         let rows = stmt
             .query_map(
-                params![kind, id, relay, RETIRED_SPAN, since, until],
+                params![
+                    kind,
+                    id,
+                    relay,
+                    RETIRED_SPAN,
+                    since,
+                    until,
+                    retirement_code(RecoverySpanRetirement::BeforeThisCopy),
+                ],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )
             .storage()?;

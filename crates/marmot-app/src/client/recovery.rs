@@ -29,6 +29,11 @@ pub(crate) struct AccountRecoveryOwner {
     /// a live count is admitted, which can be after its generation was
     /// synchronized (mdk#3333).
     replay_fence_ticket: Option<transport_nostr_adapter::ReplayFenceTicket>,
+    /// The adapter's fence-held-frame generation at the last synchronization.
+    /// It moves when a buffered live frame becomes held behind an already
+    /// armed fence, so a `CursorPersistence::Frozen` wake-collection runner
+    /// wakes to fetch only that held group.
+    replay_fence_held_generation: Option<u64>,
 }
 
 /// Wall-clock milliseconds, the precision recovery timestamps are stored at.
@@ -79,6 +84,7 @@ impl AccountRecoveryOwner {
             replay_complete: false,
             replay_inactive_generation: None,
             replay_fence_ticket: None,
+            replay_fence_held_generation: None,
         }
     }
 
@@ -180,7 +186,15 @@ impl AppClient {
         // can arrive after the generation was synchronized, so wake the
         // runner even when the generation needs no new pass (mdk#3333).
         let ticket = observation.fence_ticket();
-        if self.recovery_owner.replay_fence_ticket.replace(ticket) != Some(ticket) {
+        let held_gen = observation.fence_held_generation();
+        let ticket_changed =
+            self.recovery_owner.replay_fence_ticket.replace(ticket) != Some(ticket);
+        let held_changed = self
+            .recovery_owner
+            .replay_fence_held_generation
+            .replace(held_gen)
+            != Some(held_gen);
+        if ticket_changed || held_changed {
             self.wake_recovery_runner();
         }
         if self

@@ -41,14 +41,6 @@ use transport_nostr_adapter::sweep::{
 use super::quantum::{QuantumReport, SinkStop, route_events, uncovered_seconds};
 use super::{RecoveryRunnerPolicy, RunnerHost, UnitKey, WorkerTurn};
 
-/// One range a comparison quantum compares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PlannedRange {
-    pub(super) range: SweepRange,
-    /// Covered when planned: what a re-check finds there arrived late.
-    pub(super) covered: bool,
-}
-
 /// What one comparison quantum compares. Not `Debug`: it carries its unit.
 pub(super) struct ComparePlan {
     pub(super) key: UnitKey,
@@ -58,8 +50,13 @@ pub(super) struct ComparePlan {
     /// The relay's caps as last known: the comparison read NIP-77 there, or,
     /// for the inbox, whatever is known of them.
     pub(super) caps: RelayCaps,
-    /// Oldest first.
-    pub(super) ranges: Vec<PlannedRange>,
+    /// Disjoint merged comparison windows, oldest first.
+    pub(super) ranges: Vec<SweepRange>,
+    /// Sorted, disjoint ranges that were already covered when planned (empty
+    /// for debt/inbox comparisons). Events staged inside these count as late
+    /// findings without splitting contiguous `covered ∪ retired` comparisons
+    /// into separate NIP-77 sessions.
+    pub(super) covered_ranges: Vec<RecoveryCoverageRange>,
     /// What the account holds in the ranges: its inventory and what any
     /// relay staged, sorted.
     pub(super) local: Vec<LocalItem>,
@@ -266,8 +263,6 @@ impl CompareRelay for Counted<'_> {
 struct CompareStage<'a, H> {
     host: &'a H,
     plan: &'a ComparePlan,
-    /// The range being compared was covered when planned.
-    covered: bool,
     newly_covered_seconds: u64,
     late: u64,
     /// Events newly staged, for the audit.
@@ -302,6 +297,7 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
         };
         let key = self.plan.key.clone();
         let mark = self.plan.mark;
+        let covered_ranges = self.plan.covered_ranges.clone();
         let proof = if self.plan.recheck && !found {
             RecoveryCoverageProof::Recheck
         } else {
@@ -313,7 +309,18 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
         });
         let staged = self
             .host
-            .turn(move |turn| stage(turn, &key, &deliveries, fetched_bytes, covered, proof, mark))
+            .turn(move |turn| {
+                stage(
+                    turn,
+                    &key,
+                    &deliveries,
+                    fetched_bytes,
+                    covered,
+                    &covered_ranges,
+                    proof,
+                    mark,
+                )
+            })
             .await;
         let stop = match staged {
             None => SinkStop::WorkerGone,
@@ -325,6 +332,7 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
             Some(Ok(Staged {
                 newly: None,
                 events,
+                ..
             })) => {
                 self.staged_bytes = self.staged_bytes.saturating_add(fetched_bytes);
                 self.staged_events = self.staged_events.saturating_add(events);
@@ -333,12 +341,11 @@ impl<H: RunnerHost> CompareSink for CompareStage<'_, H> {
             Some(Ok(Staged {
                 newly: Some(newly),
                 events,
+                late,
             })) => {
                 self.staged_bytes = self.staged_bytes.saturating_add(fetched_bytes);
                 self.newly_covered_seconds = self.newly_covered_seconds.saturating_add(newly);
-                if self.covered {
-                    self.late = self.late.saturating_add(events);
-                }
+                self.late = self.late.saturating_add(late);
                 self.staged_events = self.staged_events.saturating_add(events);
                 return Ok(());
             }
@@ -359,24 +366,29 @@ struct Staged {
     newly: Option<u64>,
     /// Events newly staged.
     events: u64,
+    /// Events newly staged whose `created_at` fell inside ranges that were
+    /// already covered when the re-check was planned.
+    late: u64,
 }
 
 /// Stage one batch: its events, and `covered` through `mark` when the window
 /// was certified. The events stay staged even when the mark is too old to
 /// record the coverage.
+#[allow(clippy::too_many_arguments)]
 fn stage(
     turn: &WorkerTurn<'_>,
     key: &UnitKey,
     deliveries: &[TransportDelivery],
     fetched_bytes: u64,
     covered: Option<RecoveryCoverageRange>,
+    covered_ranges: &[RecoveryCoverageRange],
     proof: RecoveryCoverageProof,
     mark: RecoveryCoverageMark,
 ) -> StorageResult<Staged> {
     let before = covered
         .map(|range| uncovered_seconds(turn.app, key, range))
         .transpose()?;
-    let staged = turn.app.stage_recovery_slice(
+    let (staged, late) = turn.app.stage_recovery_slice_counting_covered(
         &RecoveryStagedSlice {
             route: &key.route,
             relay: &key.relay,
@@ -386,24 +398,28 @@ fn stage(
             proof,
             mark,
         },
+        covered_ranges,
         turn.now,
     )?;
     let (Some(range), Some(before)) = (covered, before) else {
         return Ok(Staged {
             newly: Some(0),
             events: staged.staged as u64,
+            late: late as u64,
         });
     };
     if !staged.covered {
         return Ok(Staged {
             newly: None,
             events: staged.staged as u64,
+            late: late as u64,
         });
     }
     let after = uncovered_seconds(turn.app, key, range)?;
     Ok(Staged {
         newly: Some(before.saturating_sub(after)),
         events: staged.staged as u64,
+        late: late as u64,
     })
 }
 
@@ -453,7 +469,6 @@ pub(super) async fn run<H: RunnerHost>(
     let mut sink = CompareStage {
         host,
         plan,
-        covered: false,
         newly_covered_seconds: 0,
         late: 0,
         staged_events: 0,
@@ -461,18 +476,17 @@ pub(super) async fn run<H: RunnerHost>(
         unstaged_bytes: 0,
         stop: None,
     };
-    for planned in &plan.ranges {
+    for &range in &plan.ranges {
         if events_left == 0 || bytes_left == 0 {
             facts.end = CompareEnd::BudgetSpent;
-            report.end = verdict(facts.end, planned.range.since, sweeps_otherwise);
+            report.end = verdict(facts.end, range.since, sweeps_otherwise);
             break;
         }
-        sink.covered = planned.covered;
         let bytes_before = sink.staged_bytes.saturating_add(sink.unstaged_bytes);
         let compared = run_comparison(
             CompareRequest {
                 route,
-                range: planned.range,
+                range,
                 local: &plan.local,
                 deadline: Some(deadline),
                 policy: ComparePolicy {
@@ -511,7 +525,7 @@ pub(super) async fn run<H: RunnerHost>(
         let first_unproven = compared
             .certified
             .last()
-            .map_or(planned.range.since, |window| window.until.saturating_add(1));
+            .map_or(range.since, |window| window.until.saturating_add(1));
         facts.end = compared.end;
         report.end = verdict(compared.end, first_unproven, sweeps_otherwise);
         if compared.end != CompareEnd::Finished {
