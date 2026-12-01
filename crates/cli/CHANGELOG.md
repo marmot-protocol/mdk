@@ -9,6 +9,45 @@ versioning through the workspace version in the root `Cargo.toml`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.20.0] - 2026-12-01
+
+### Added
+
+- Add NIP-46 remote-signing support to `wn` and `wnd`:
+  - `wn login --bunker-stdin` / `wn accounts nip46 login --bunker-stdin` read `bunker://` URIs from stdin (rejecting NIP-46 URIs on argv), review and confirm permissions (interactively or via `--approve-permissions`), connect, and log in via `MarmotAppRuntime::nip46_login` with optional `--default-relays` and `--bootstrap-relays` (publishing missing relay lists to the default relays).
+  - `wn login --nostrconnect` / `wn accounts nip46 login --nostrconnect` support client-initiated `nostrconnect://` pairing (printing the pairing offer URI before awaiting `connect` and login, both locally and streamed through `wnd`).
+  - `wn accounts nip46 register`, `status`, and `remove` manage existing NIP-46 external-signing sessions.
+  - `wn accounts list`, `wn accounts status`, and `wn whoami` report `external_signing` and `signing_mode` (`local`, `external`, or `public`).
+  - `wnd` startup restores persisted NIP-46 accounts independently via `MarmotAppRuntime::start()` without blocking local accounts, and one-shot `wn` commands resume sessions on demand via `nip46_resume`.
+  - All signing-capable `wn` and `wnd` operations (`messages`, `groups`, `chats`, `keys`, `profile`, `relays`, `sync`, `follows`, `media`, `devices`, and streaming subscriptions) now accept `external_signing` accounts while keeping `export-nsec` disabled.
+
+### Changed
+
+- `wn messages send-event` accepts kinds 1201 (agent item) and 1202 (answer or control) in the marmot-agents shape,
+  and refuses them in any other.
+- Timeline JSON gains `agent_item_first_event_missing`, true for an agent item shown from its edits because its
+  first event is not on this device.
+- WN Agent refuses `send_agent_activity` and `send_agent_operation_event` with `retired_agent_event` and publishes
+  nothing: MDK no longer builds the old shape of kinds 1201 and 1202.
+- `wn messages timeline list` carries a kind-1201 row's parsed `agent_item` in `--json`, and shows an item MDK cannot
+  read, such as the old shape, as `[unreadable agent item]` instead of its payload.
+- `wn messages delete` by an admin of their own chat message sends an author kind 5 (empty content), not kind 4891,
+  so it syncs as deleted by its author.
+
+### Deprecated
+
+- `wn messages timeline subscribe`, `wn chats subscribe-archived`, `wn groups subscribe-state` and
+  `wn notifications subscribe` served the terminal UI. They still work unchanged and will be removed in a future
+  release.
+
+### Removed
+
+- The terminal UI is gone: `wn tui` no longer exists. This is a breaking change for anyone who used it; every chat,
+  group and message action it offered is a `wn` command. A home the TUI ran in may keep a `tui-media-cache/`
+  directory; after an unclean exit it can hold decrypted attachments. Delete it by hand.
+- `wn settings theme` is removed. It was meant for the TUI, which never read it. `wn settings show` no longer prints a
+  `theme` field, and a `theme` value in an existing `settings.json` is ignored.
+
 ## [0.19.0] - 2026-11-22
 
 ### Removed
@@ -3412,7 +3451,8 @@ Initial release of the `dm` command-line app, the `dmd` background daemon, and t
 - Local installation docs for `cargo install --path crates/cli --locked --bins`.
 - Homebrew release checklist and namespaced tap packaging path for `marmot-protocol/tap/darkmatter`.
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/marmot-protocol/mdk/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/marmot-protocol/mdk/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/marmot-protocol/mdk/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/marmot-protocol/mdk/compare/v0.16.0...v0.17.0

@@ -1,5 +1,0 @@
-### Fixed
-
-- Fixed a `RecoveryRunner` background multi-lane deadlock where polling per-relay lanes in-task via `FuturesUnordered` could leave a lane holding a FIFO permit on the bounded worker-turn channel while `plan_background_lanes` awaited its own turn; background lanes now run on a `tokio::task::JoinSet` (abort-on-drop, cleanly drained on shutdown and foreground passes/repairs) and `AccountRunnerHost`'s turn channel is sized to `1 + RUNNER_MAX_CONCURRENT_RELAY_LANES`.
-- Fixed `SqliteAppStorage::transport_reconciliation_inventory_in_range` opening a raw nested deferred transaction when called inside `SqliteAppStorage::with_transaction`, which caused multi-group `RecoveryRunner` batch planning (`select::begin_batch`) to fail with `LocalFailure` on NIP-77 relays.
-- Fixed `RecoveryRunner` background multi-lane scheduling dropping `next_due` when spawning fewer than `max_concurrent_relay_lanes` lanes so a cooling or backed-off relay now wakes on schedule even while a slower lane stays in flight.

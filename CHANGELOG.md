@@ -2,6 +2,358 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.20.0 - 2026-12-01
+
+### Breaking changes
+
+- `chats_closed_to_linked_devices` (MarmotKit and C `marmot_chats_closed_to_linked_devices`) now lists the chats that
+  can't take any device of this account instead of counting them. Each entry carries the chat's `group_id_hex`, a
+  `reason` (`AccountDevicesOff`, `ChatRelays` or `DeviceLimitReached`) and the chat's group reason from
+  `account_devices_activation` as `activation`, so Settings → Devices can group them into chats this account can turn
+  on, chats waiting on an admin or on member updates, and chats at the device limit. Hosts that showed the count read
+  the list's length; C hosts free it with `marmot_chat_closed_to_linked_devices_list_free`.
+- The kind 477 post-link chat inventory carries a required `closed` count. Devices on earlier builds with device
+  groups turned on drop pages from upgraded approvers, and upgraded devices drop theirs, so link progress shows as
+  unavailable until both devices update.
+- `account_devices_activation` (MarmotKit and C `marmot_account_devices_activation`) returns a readiness record instead
+  of the bare reason: `activation` (the group's reason, the same for every member), `own_account` (set when this
+  account's own devices hold activation back: `NeedsUpdate`, `NeedsReplacement` or `DeviceLimitExceeded`) and
+  `blocking_accounts` (each account that holds it back with one reason, filled only for an active admin, so the admin
+  knows whom to ask). Read `activation` where the bare reason was read; C hosts free the record with
+  `marmot_account_devices_readiness_free`.
+- `disbanding_blockers` (in `AppGroupMlsState`, MarmotKit `AppGroupMlsStateFfi` and `GroupManagementStateFfi`, and
+  their C mirrors) now lists accounts only for an active admin; it is empty for other members. New
+  `has_disbanding_blockers` and `own_account_blocks_disbanding` tell every member whether disbanding waits on member
+  updates and whether this account's own devices are among them. Hosts that tested `disbanding_blockers` for
+  emptiness read `has_disbanding_blockers`.
+- Account SQLite schema migration `0233_drop_gen2_recovery_tables` drops the retired Gen-2
+  recovery tables (`account_recovery_scopes`, `account_recovery_obligations`,
+  `account_recovery_state`, `account_recovery_comparison`, `account_recovery_conversion_counts`,
+  `account_recovery_conversion`) and removes the Gen-2-to-Gen-3 conversion code path; older
+  binaries refuse schema 233 and downgrade is not supported. Before dropping the tables,
+  unconverted pre-0.15 databases preserve live delivery-loss evidence and pending explicit
+  history repairs into Gen-3 state, while legacy Gen-2 parked/dismissed/known-event/maintenance
+  obligations (including parked known-event notices) are retired.
+- Account SQLite schema migration `0232_epoch_gap_gen3` replaces the legacy epoch-gap rows in
+  `account_recovery_obligations` and `account_recovery_epoch_gap_retries` with the native Gen-3
+  `account_recovery_epoch_gaps` table and drops the dead Gen-1 `app_epoch_stall_evidence` and
+  `app_group_recovery_failures` tables. Older binaries refuse schema 232; downgrade is not supported.
+- Added explicit local queue-backpressure variants (`SliceReply::Busy`, `SecondReply::Busy`, `IdsReply::Busy`, `SweepEnd::LocalBusy`, `CompareEnd::LocalBusy`, `DirectoryInspectionError::LocalBusy`, and internal `FiniteEnd::Busy`) so local finite-request admission timeouts are never misclassified as relay `Unreachable`/`TimedOut` faults or silent record absence.
+- `marmot_forensics::v5::Event` adds `GroupAddedLeaves` (with `AddedLeafMember`) for the new `group_added_leaves` row.
+  The enum is not `#[non_exhaustive]`, so exhaustive matches add an arm.
+- Rust callers can inject an `EntropySource` for engine draws and kind-445 sealing and signing (mdk#3497).
+  `NostrMlsPeeler::new` takes an entropy source and a wall clock. Use `Default` for system sources.
+  Pass a clock to `NostrTransportEvent::new_unsigned`, or use `new_unsigned_at` with an explicit timestamp.
+- `nostr_directory::SlotPublication` adds a `complete_endpoints: Vec<TransportEndpoint>` field recording the relays that returned the winning publication and completed their read; downstream Rust callers that construct or exhaustively destructure `SlotPublication` must include or ignore `complete_endpoints`.
+- Added `follows_created_at: u64` to `nostr_directory::UserDirectoryRecord` and `storage_sqlite::PublicDirectoryUserRecord`, and `created_at: u64` to `nostr_directory::FetchedFollowList`, backed by schema migrations `0004_follows_created_at` (directory cache) and `0006_directory_follows_created_at` (shared storage).
+- `fs_private::create_dir_all_private` now routes Unix path creation through `prepare_directory_path`, refusing
+  user-owned symlinked ancestors and world-writable aliases such as `/tmp` on macOS (allowing only trusted root-owned
+  platform aliases and preserving the current directory `.` without altering its mode) (mdk#3799).
+- `marmot_account::AccountHome` now rejects Windows-reserved device names (`CON`, `CONIN$`, `CONOUT$`, `PRN`, `AUX`,
+  `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, and superscript variants), leading/trailing spaces, trailing dots, and
+  Windows-forbidden filename characters on newly created or imported account labels across all platforms (existing Unix
+  account records remain readable, updatable, and removable), `AccountHome::account_dir` now panics on unsafe
+  path-traversal labels (use `try_account_dir` for untrusted input), and local-file secret reads (`secret.json`) now
+  refuse group/world/executable/special permission bits with `PermissionDenied` (fix with `chmod 600`) (mdk#3799).
+- Account SQLite schema advances to migration `0230_recovery_hot_path_indexes` (adding three partial hot-path indexes on `account_recovery_units`); databases upgraded to schema 230 cannot be opened by older binaries.
+- `MarmotAppEventError::Json` now carries a closed `MarmotAppEventJsonError` category instead of raw parser text,
+  `SecretBytes` is now a redacted-`Debug` zeroizing newtype returned by `open_history` and `open_with_recovery_key`,
+  `DeviceRosterV1::leaf_tag_key` is wrapped in `Zeroizing<[u8; 32]>`, and `GroupBlossomImageV1`,
+  `AppGroupImageComponent`, and `RecoveryWords` implement `Drop` and `ZeroizeOnDrop` (mdk#3796).
+- Removed the retired pre-#2660 `NostrSdkRelayClient::reconcile_subscription`, `NostrTransportAdapter::record_reconciliation`, and `NostrReconciliation*` types from `transport-nostr-adapter` (along with the doc-hidden `reconcile_inbox_history` / `reconcile_group_history` wrappers on `transport-nostr`). Account history recovery uses `sweep::run_sweep` and `compare::run_comparison` over `SdkSweepRelay`.
+- `storage-sqlite` now enforces `SqliteStorageOptions::cipher_compatibility` and
+  `SqlCipherHardening::cipher_compatibility` (`1..=4`) after `PRAGMA key` with no silent format fallback, and rejects
+  unsupported values outside `1..=4` before keying. Default `cipher_compatibility = 4` databases are unaffected; callers
+  that previously created a database with a non-default value (such as `3`) produced a SQLCipher v4 file on disk and
+  must reopen it with `cipher_compatibility = 4` (or migrate/rekey it offline).
+
+### Added
+
+- Link progress (`LinkChatProgress`, MarmotKit `LinkChatProgressFfi`, C `MarmotLinkChatProgress`) carries `closed`:
+  how many of the approver's chats take no device of this account and are left out of `total`, on both the approver
+  and the new device, so the new device can show "2 chats synced · 14 not ready yet". A closed chat that already
+  holds the new device is not counted.
+- Hosts can tell a user that their published inbox list keeps invitations sent through it from reaching them:
+  `account_relay_health` lists each relay of the account's inbox and NIP-65 lists with its roles and whether the relay
+  policy allows it, and raises a `Critical` warning for a published inbox list that is empty or allows no relay
+  (including the fallback to the default relays, which raised nothing before), a `Warning` for refused entries beside
+  allowed ones and a `Notice` for a single allowed inbox relay, in MarmotKit and C. `RelayHealthChanged` reports changes
+  that come from the relay lists only, never a relay connecting or disconnecting; connection changes come from the
+  existing `subscribe_relay_liveness`. It reads only held data and never dials; an inbox list MDK does not hold yet
+  raises no warning.
+- Bounded TLA+ safety and liveness model for Gen-3 inbound history recovery
+  (`formal/liveness/InboundRecovery.tla` and `formal/liveness/verify_inbound_recovery.py`, wired
+  into `just tla-liveness`), verifying coverage certification, bounded epoch-gap visits, unit
+  failure caps, crash/restart resumption, and progressive uncover/parking liveness with 8
+  sensitivity mutants and 4 reachability witnesses.
+- C and MarmotKit can durably submit tagged text, inline replies, NIP-22 thread messages with attachments, and pack
+  stickers. Retrying the same accepted request with its original client token after restart returns the original ID.
+- Hosts can read whether each invite reached the invited account's inbox relays: `invite_deliveries` returns one
+  durable answer per group and invited account (`Waiting`, `Sending` with the latest problem, `RelayAccepted`,
+  `Undeliverable` or `Cancelled`, with device and relay counts), and `InviteDeliveryChanged` reports each change, in
+  MarmotKit and C (mdk#1706). `RelayAccepted` means a relay stored the Welcome, not that the recipient received it.
+  Only invites sent after the upgrade are listed; an older Welcome stays in `pending_welcome_deliveries`.
+- Added `FiniteRequests::shutdown` in `transport-nostr-adapter` to reject new finite requests, retire active slots (suppressing unsent REQs and sending `CLOSE` for already-sent active requests on live clients), end active/waiting requests as `Disconnected`, and join tracked `send_msg(req)` and `CLOSE` cleanup tasks (also invoked by `NostrSdkRelayClient::shutdown`).
+- A v5 audit row, `group_added_leaves`, follows each `group_baseline`: the group's accounts that hold a leaf no commit
+  or Update has replaced since its Add, each with the earliest lifetime end of the KeyPackages those leaves were built
+  from, in Unix seconds, and an empty list when there are none. A joiner that judges those lifetimes refuses every
+  Welcome into the group once one has passed, so the row names the dormant member holding invites back. The White
+  Noise audit receiver must accept the new kind before a build that writes it ships.
+- Hosts can tell a user that an inbox relay refused to serve their invitations: `check_account_relays` asks each of the
+  account's inbox relays once for its gift wraps, on a connection of its own, and marks a relay `Healthy` when it
+  answers, `Failing` when it gives an explicit policy refusal to the account's own key (authentication refused as
+  restricted, blocked or payment-required; payment required; restricted or blocked), and `Suspected` when the check
+  could not verify it. A `Warning` names a failing inbox relay beside a usable one, and the existing `Critical` also
+  fires once every inbox entry is refused or failing. The account worker runs the check, once at each start for an
+  account whose own key signs and on request; results belong to the running account and are never stored. A check no
+  relay answered changes nothing. A request while a check runs is refused at once with the new `RelayCheckRunning`
+  error (MarmotKit) or `MARMOT_STATUS_RELAY_CHECK_RUNNING` (C). In MarmotKit and C.
+- Added `fs_private::open_existing_regular_nofollow` to open existing regular files without following symlinks or
+  blocking on FIFOs, `media_store::format::checked_file_bytes` for overflow-checked encrypted file-length calculation,
+  and `marmot_account::AccountHome::try_account_dir` for fallible account-directory resolution (mdk#3799, mdk#2554).
+- Added read-only, range-bounded `SqliteAppStorage::transport_reconciliation_inventory_since` and `SqliteAppStorage::transport_reconciliation_inventory_in_range` queries for NIP-77 comparison and re-check planning.
+- Withdraw your vote from an open single-choice or multiple-choice poll. A withdrawal removes your selection from the tally and voter list, and you can vote again before the poll closes. Older clients do not display withdrawals.
+- Added `NostrSdkRelayClient::from_builder_with_account_signer` in `transport-nostr-adapter` so authenticated publish and receive SDK clients share one factory path.
+
+### Changed
+
+- `account_devices_activation` gives every member, admin or not, the group-wide reason account-devices can't be
+  turned on yet, so hosts can show a readiness screen to everyone while a group waits. `NotAdmin` now means every
+  device is ready and the group waits only on an admin. No answer says which of an account's devices hold activation
+  back, or how many. A non-admin's `enable_account_devices` in a group that something else holds back now fails with
+  `AccountDevicesActivationRefused` and that reason instead of `NotGroupAdmin`.
+- Linking a device now records the new device's signature key in its device-group roster entry in the Commit that adds
+  it, instead of leaving the new device to write it later (marmot#521, mdk#3679). A key in an entry no longer means the
+  link is made: a link counts as made once the new device's own first Commit in the device group lands. Until then the
+  new device tags nothing outside the device group, and its first Commit there is a roster update writing its history
+  key, or a self-update when the entry needs no change. A device refuses a device-group Welcome whose roster binds its
+  entry to another key or another slot; a keyless entry from an approver that has not updated still joins. Removal,
+  inactivity, sign-out, sibling chat gaps and the private KeyPackage hand-off read "made" the same way, and same-account
+  sibling Adds are refused with the new `SiblingAddRefusal::LinkPending` until the sibling's link is made. Receivers
+  do not enforce the new roster rules yet.
+- App performance counters and timings, including maintenance spans, now require the `app-performance-telemetry` build feature. Without it, Rust, UniFFI, and C snapshots keep their shape but return zero counters, empty histograms, and no runtime series. OTLP builds without the feature still export relay metrics; product analytics is unchanged.
+- An admin's device now turns on account-devices (`marmot.group.account-devices.v1`) by itself in each group that can
+  take it, once every member device advertises it, after a random delay of up to 15 minutes, while device groups are on
+  (`MarmotAppConfig::with_device_groups`, on by default). Admins no longer have to tap "turn on" for each group;
+  `enable_account_devices` (MarmotKit and C `marmot_enable_account_devices`) still turns it on at once. It follows the
+  spec change in marmot#528.
+- Every device-group Commit is now held to the roster's key-binding rules (marmot#521, mdk#3679), whoever sends it:
+  each added device gets a new entry, in that Commit, with its leaf's signature key; an entry's key never changes;
+  a device's entry is removed only together with its leaf; a `removed` record keeps only the key its entry had; and no
+  leaf changes its signature key. A Commit or proposal that breaks one is refused. Only new Commits are checked, so
+  existing device groups keep working. One known interim gap: a late Commit that makes a device replay its last few
+  device-group Commits re-checks them, so a link made before upgrading, by an Add that set no key, can lose to a rival
+  branch while it is still among the last five Commits; that device then relinks. A device-group Welcome must record the joining device's key in its entry, and
+  a device never writes its own key after its Add.
+- Removing a linked device finds its device-group leaf by the key its entry carries and removes it with the entry.
+  Removing the device that founded the device group now takes its leaf too, though OpenMLS built that leaf from a
+  KeyPackage: the engine counts a founder's link as made.
+  The fallback that also searched for a leaf tagged with a self-signed device tag is gone, from both removal and the
+  cleanup of chat leaves (`Engine::own_account_self_signed_tags` is removed).
+- Updated `DirectoryRelayPlane` in `transport-nostr` to track coalesced directory fetches with waiter-counted cancellation and bounded `MarmotRelayPlane::shutdown()` cleanup, and removed the unused idle `Client` from `NostrSdkDirectoryRelayFetcher::standalone()`.
+- Consolidated `RecoveryRunner` backoff tables, live-tail/repair bounds, transactional settle/rearm
+  writes, and `marmot-session` recipient-challenge hold evaluation onto shared helpers.
+- Maintenance queues an MLS self-update as soon as it detects stale chat capabilities, instead of scheduling it up to
+  five days out. The quiet period, contention jitter, and commit safety checks still apply.
+- Epoch-gap return visits now uncover a progressive lookback window on required relays only
+  (`24h` on visit 1, `72h` on visit 2, `7d` on visit 3, full route coverage goal on visit 4+,
+  clamped by retention, route coverage goal, and rejoined-copy floor), sparing older proved
+  coverage on recent stalls and best-effort relays while still reaching older missing commits
+  before parking.
+- `GroupCatchingUp` now lifts automatically after 24 hours or once automatic epoch-gap recovery has
+  given up (parked after exhausting visits or dismissed via `dismiss_history_notice`), while keeping
+  `acknowledge_group_catching_up` during the active bounded catch-up window.
+- `GroupRecoveryStatus::automatic_recovery_failed` remains ABI-compatible and is now driven solely
+  by non-terminal parked automatic rejoin (`GroupRejoinStatus::Parked`); parked epoch gaps remain
+  surfaced via `HistoryNotice` and `history_may_be_incomplete`.
+- `RelayHealthChanged` also fires when an inbox check changes a relay's state, never when one confirms it.
+- The engine no longer awaits the account signer, which may be a remote NIP-46 signer (mdk#3498). Welcomes and
+  recovery control are sealed and unsealed by an `InboxSealer` that `marmot-session` owns: pass one to
+  `SessionConfig::new` or `SessionConfig::with_storage` (for Nostr, `NostrInboxSealer::new(signer, clock)`), and
+  build `NostrMlsPeeler` without a signer. A new chat whose Welcomes cannot be sealed is still created; maintenance
+  delivers already sealed Welcomes before trying the signer for unsealed ones. It marks an unsealed Welcome expired
+  at its deadline without asking the signer. Prepared invites and recovery Adds bind their sealed Welcome rows
+  with the first commit fanout. If an invite is dropped during sealing or preflight, maintenance attempts to roll
+  it back and retries a failed rollback.
+- Wake-collection runtimes and clients configured with `CursorPersistence::Frozen` (iOS Notification Service Extension and notification actions) now skip eager per-group MLS hydration on account open and reconnect, keeping lightweight routing indices active and hydrating only the specific group(s) targeted by an incoming push event, notification reply, or group query while suppressing unsolicited outbound fanout wakes, Welcome retries, and push-token gossip retries.
+- Eliminated per-quantum SQLite write locks on read-only recovery budget, probe, and reconciliation-inventory lookups, added partial hot-path indexes on `account_recovery_units` (migration 0230), and removed the duplicate adapter live-count observation inside each recovery runner debt turn.
+- Moved `RecoveryRunner` NIP-11 relay-capability HTTP fetches ahead of `RecoveryCreditPool` permit acquisition so slow or stalled NIP-11 fetches no longer hold scarce process-wide recovery credits across accounts or relay lanes.
+- Added bounded multi-`#h` quiet-sweep batching (up to 16 overlapping group routes per relay) over `SweepRelay::fetch_group_batch_slice` so quiet group routes on the same relay certify in one `REQ` + `EOSE` round-trip when below the relay's cap, while strictly demuxing returned events by `#h` tag, preserving `OpenAttempts` and transactional settlement/refund semantics, and falling back cleanly to per-route sweeps on any capped, `more`-hinted, closed, or uncovered reply.
+- Added bounded per-relay concurrency lanes (up to 3 distinct relays concurrently, strictly at most 1 in-flight quantum per relay URL) in `RecoveryRunner`'s background loop so a slow or stalled relay cannot block healthy relays in the same account, while keeping foreground explicit passes/repairs deterministic and draining/refunding in-flight lanes cleanly on shutdown.
+- Refreshed `RecoveryRunner`'s per-spell reconnect-probe allowance on genuine `ConnectivityRestored` signals while keeping duplicate reconnect flaps within the same outage spell capped at one probe.
+- Skip a duplicate outbox relay-list read when discovery already got a complete reply from that relay, even if another relay stalled. KeyPackage reads still follow route selection.
+- Replaced dated nightly pre-releases (`*-nightly.YYYYMMDD`, `nightly-meta/latest.json`) with daily canary-gated SemVer Release Candidates (`<track>-vX.Y.Z-rc.N`, `rc-meta:rc/latest.json` schema 2, `rc/signature_delta.json`) and one-click Stable promotion (`promote-release.yml` / `just promote-rc`).
+- Migrated strict directory reads (`fetch_directory_events_with_completion`) in `transport-nostr` onto chunked `FiniteRequests` using per-REQ raw-vs-admitted EVENT accounting (`raw_items == received_items`) and retired the duplicate `DirectoryWireTransport` wrapper.
+
+### Removed
+
+- Retired the `nightly-releases.yml` workflow and `nightly-meta/latest.json` update stream; retention continues expiring legacy `*-nightly.*` pre-releases older than 30 days.
+
+### Fixed
+
+- `marmot-app` account workers now track, cancel, and drain all worker-spawned async and blocking tasks (media HTTP transfers, attachment and avatar store completion, housekeeping/sweep/migration passes, retry timers, and post-create catch-up) before teardown evicts caches or removes account directories, and pass already-open storage handles instead of reopening databases in background tasks.
+- `marmot-app` now acquires account teardown fences in one canonical order across `remove_account`, `deactivate_account`, and `reset_incomplete_account_setup`, preventing lock-order inversions and unfenced setup resets.
+- `marmot-app` now splits host group-scoped and account-wide worker channels so parking account-wide commands at `PARKED_LIMIT` during `CheckSignIns` no longer starves group commands, and bounds in-memory deferred worker command queues with channel backpressure.
+- `UnlinkedPublishGate` now caches per-account resolution without rescanning `account.json` on every call and always returns the shared account stop handle so recovery or `lift_failed_link_publish_stop` unblocks existing publishers after transient lookup errors.
+- Dropping `subscribe_messages`, `subscribe_timeline_messages`, `subscribe_chats`, `subscribe_group_state`, or `subscribe_notifications` now exits its background forwarding task immediately instead of leaking broadcast receivers until runtime shutdown.
+- Hardened low-level runtime hygiene in `marmot-app`: replaced unchecked mutex `.lock().unwrap()` calls in `client/sync.rs`, stopped emitting rejected or device-group-kind application messages into `SyncSummary.events`, and made reconnect `drain_deferred_hydration` cancellation-aware on shutdown.
+- Batched the recovery runner's re-check survey into one storage read and reused the unit states and relay cooldowns
+  already loaded by the debt survey, eliminating hundreds of per-unit SQLite lock acquisitions on every recovery step
+  for accounts with many chats.
+- `wn-agent` answers a control request it cannot read with an `error` response instead of closing the connection
+  silently (mdk#2242): `unsupported_protocol` for a missing or wrong `marmot_agent_control`, `unknown_request` for an
+  unknown `type`, and `invalid_request` for anything else, naming a missing or repeated field and echoing the request
+  `id` when it could be read.
+- Detached quorum-met secondary relay publishes for frozen `OutboundFanout` commits and application messages into background completion tasks in `marmot-session` and `marmot-app` instead of cancelling them at quorum, preventing spurious `publish_acknowledgement_unknown` failures, secondary relay socket teardowns, and 30-second retries.
+- Migration `0233_drop_gen2_recovery_tables` cleans up any pre-PR-#3877 leaked group-route recovery
+  rows and orphaned group recovery rows across Gen-3 ledger tables, advancing
+  `account_recovery_coverage_uncover_state.pruned_through` and pruning relays referenced solely by
+  leaked rows.
+- Post-begin `debt_turn` failures in `RecoveryRunner` now refund the open unit/re-check attempt as
+  `Unanswered` instead of leaving an unsettled attempt open until runner stop.
+- Multi-step `RecoveryRunner` settle, reconnect, and explicit repair re-arm storage writes now run
+  atomically inside `SqliteAppStorage::with_transaction`.
+- An invite's or new chat's Welcome that reaches its delivery deadline (mdk#3589) now ends for good the first time MDK
+  sees the deadline passed while the Welcome is owed: a device clock set back afterwards no longer makes it sendable
+  again, and `redeliver_welcome` publishes nothing for it. A Welcome still staged with its unconfirmed commit is read
+  by the clock until that commit resolves, so a clock set back meanwhile can let it go out once the commit confirms. Its v5 `welcome_withdrawn` row with reason `expired` and its
+  `InviteDeliveryChanged` are recorded once, also when the deadline passed while the app was closed: then on the next
+  start. A relay attempt that started before the deadline and fails after it no longer reports
+  `WelcomeDeliveryPending`. On the first start after this upgrade, every Welcome already past its deadline is recorded
+  this way.
+- An invite's or new chat's Welcome that no inbox relay stores is no longer retried for weeks (mdk#3589). It has a
+  delivery deadline, 7 days after it was made or its KeyPackage's expiry if sooner; after that nothing sends it, not
+  the startup retry, maintenance or `redeliver_welcome`, it leaves `pending_welcome_deliveries`, and
+  `invite_deliveries` reads it `Undeliverable` with what its latest attempt found. When the deadline passes while the app runs, the v5
+  audit records the end as `welcome_withdrawn` with reason `expired`. A Welcome owed from before this upgrade is held to 7 days from its gift
+  wrap's timestamp, so the oldest end on the first start. The startup retry no longer skips relay backoff: it asks
+  only relays never asked and those whose backoff has passed. The invitee stays a member.
+- Cancelling a Swift task now cancels the throwing MarmotKit call it awaits, commands and subscription receives
+  alike, and releases the native references that call holds without `shutdownAndClose()` (mdk#3670). Calls whose
+  work must finish, such as `shutdownAndClose()`, `removeAccount()`, `signOut()`, `signOutAndWipe()` and the `login*`
+  calls, still run to completion, and the receives generated without `throws` gain throwing `nextCancellable()`
+  adapters. An audit of every async export found eight whose steps could be torn by a cancel; they now keep running
+  when a Kotlin or Swift caller cancels them: sign-out, sign-in, account removal, the three logins, NIP-46 signer
+  removal and the audit-log switch. Overlapping audit-log switch calls end with the last stored value.
+- When the app's account worker publishes a Welcome (an invite's, a new chat's, or a retry of either), the first pass
+  now reaches every inbox relay of its recipient, not only the first relay that acknowledged it. Each relay is asked
+  on its own. The Welcome is still marked delivered at the first acknowledgement, and the host and the account worker
+  do not wait for the other relays. Their answers are recorded once all of them have answered. If the worker stops
+  waiting first (at the shutdown bound, a reconnect, sign-out or unlink), nothing more is recorded: those relays stay
+  owed and are retried after their backoff, and one that already stored the Welcome answers duplicate. A Welcome whose
+  only acknowledgement came from a relay that accepts gift wraps but cannot serve them back no longer depends on a
+  retry 30 seconds later, which a closed app never ran. `redeliver_welcome` and runtimes that publish Welcomes inline
+  still stop at the first acknowledgement.
+- An invite's Welcome whose recipient has no usable inbox relay no longer retries, and records a routing failure, on
+  every maintenance pass while it is owed (mdk#2261, in part). Its recipient is retried 10 minutes later, then at
+  doubling intervals up to 6 hours; the pacing is kept in memory, so each app start still makes one attempt. Each
+  retry uses the recipient's inbox route as the account last loaded it from the local directory cache: MDK does not
+  look the recipient's relay list up again, so such a Welcome still goes out only once a new list reaches the cache
+  and the route table, in practice through a new invite to that person. The audit records why no route was found:
+  `no_eligible_route` for an empty or unusable list, `route_resolution_failed` for no list known.
+- A device linked soon after another no longer shows the account's accepted chats as invitations for up to an hour,
+  where a decline turned into a leave on every device (mdk#3556). Each device broadcasts its small state to a newly
+  listed device at once, and adds it to a chat only after that chat's invitation decision went out. During a relay
+  outage the chat can still show as an invitation until the decision is delivered. The account database advances to
+  schema 222.
+- Automatic recipient rejoin in `Phase::Challenge` no longer burns `MAX_RECIPIENT_ATTEMPTS` while
+  its trusted device group is held by an epoch gap; maintenance waits until the hold expires.
+- A group with an empty-required retained prior route no longer skips epoch-gap return visits on its
+  servable current route.
+- An epoch-gap visit whose required sources all stop pursuing (broken without a live probe, retired,
+  or saturated) now finishes with backoff and parks visibly instead of locking `in_progress` forever.
+- Releasing a receipt for a group with an already-exhausted epoch gap no longer un-parks and flickers
+  its `HistoryNotice`.
+- Leaving a stalled epoch onto a `ContestedForkDeferral` now clears the superseded older
+  `stalled_epoch` intent and handoff while still scheduling local convergence.
+- `TransportDeferredCapacity` resource refusals emitted in both `GroupEvent` and `IngestOutcome`
+  during one ingest are now observed once by the stall detector.
+- Admitted finite requests in `transport-nostr-adapter` against a shared global queued-byte budget (192 MiB default, FIFO reservation with single-request exclusivity above capacity and sharing-group reservation so `FiniteRequests::sharing` reserves its shared budget once plus one private frame per active relay) so concurrent sweeps and directory reads bound queued frame memory without starving peer relays.
+- Purged all route-keyed recovery ledger, unit, fence, staged-event, loss-bound, and copy tables (plus relays referenced exclusively by deleted routes) atomically when routes are deleted, terminal groups are locally deleted, or groups are forgotten locally under `secure_delete`.
+- Pruned empty retired `account_recovery_units` rows and aged unreferenced `account_recovery_relays` rows during retention pruning (`prune_recovery_coverage`) so dropped relays and routes do not accumulate permanently.
+- Prioritize open conversations (fenced open conversations first, then unfenced open conversations and the account inbox) ahead of background fenced groups in the history recovery runner so a batched group live-REQ fence cannot starve the active chat or incoming Welcomes.
+- Unified GroupContext admin-policy (`0x8003`) and group-lifecycle (`0x800c`) validation across Legacy and Current profiles, rejected caller-supplied `0x800c` overrides during group creation and `UpdateAppComponents`, rejected joining `Disbanded` Welcomes in both profiles, and tightened wire bounds on `DeviceRosterV1::devices` and `SiblingWelcome::decode` relay lists (#3795, #2455, #2456).
+- `AccountDeviceRuntime::key_package_network_maintenance_due` and `maintenance_due` no longer report KeyPackage publication work as continuously owed when zero writable KeyPackage publication endpoints are configured, while keeping private-material expiry deadlines scheduled (follow-up to #3777).
+- Expired KeyPackages can now be retired from local MLS storage after their lifetime elapses, and session maintenance no longer republishes, fans out, or retains expired pending or current KeyPackages (mdk#3730).
+- Fallback KeyPackage relay routing now excludes relays that the account's NIP-65 list explicitly declared as read-only when declared write relays are empty or unsafe, and persisted KeyPackage retries honor current relay policy without stranding empty-route intents (mdk#3730).
+- Background KeyPackage maintenance (startup cutover, worker maintenance, KeyPackage catch-up, and automatic group-recovery recipient Challenge publication) is now deferred while interactive onboarding is unfinished, unifying invite/group recovery and KeyPackage catch-up under `maintenance_passes` (mdk#3730).
+- Resend a device's current KeyPackage when a relay that previously accepted it serves the device's older KeyPackage again.
+- Switched `transport-nostr`'s live directory notification forwarder from SDK first-seen `ClientNotification::Event` to per-message `ClientNotification::Message(RelayMessage::Event)` with independent supplied-bytes verification on every copy so SDK pool deduplication cannot hide later relay copies or rebuild replays.
+- Guarded `nostr-directory`'s cached KeyPackage and kind-3 contact-list ingestion against older or equal-second stale replays and existing KeyPackage deletion/replacement barriers, and cleared cached `entry.key_package` entries when live kind-5 deletions or newer malformed kind-30443 replacements fence them.
+- Hardened `media-store` local file handling and concurrency invariants (mdk#3799, mdk#2554): in-flight file tracking
+  now uses per-file reference counts so concurrent readers and sweeps do not drop active leases prematurely, cached
+  readers check a revocation generation before re-insertion (invalidated both before and after loss commits) and mark
+  missing files lost on reopen without swallowing catalog errors, reopen and trim paths reject symlinks and non-regular
+  files (clearing invalid wire checkpoints and continuing sweeps without opening them), writer buffers zeroize on drop
+  and honor poisoned state on flush, catalog sweeps verify regular files and valid layout sizes, and file-length/offset
+  math uses checked arithmetic.
+- Hardened `marmot-account` account-wipe cleanup and local secret I/O (mdk#3799, mdk#819, mdk#2145): account removal
+  now resolves shared-credential checks before the tombstone rename commit and unconditionally scrubs tombstoned local
+  secret files and removes the tombstone directory post-commit before propagating any independent secret-store deletion
+  error; Windows secret reads verify live handle linkage so scrubbed or moved-aside handles are rejected and retried;
+  tombstone roots use owner-only permissions; local secret reads reject symlinks and oversized files and pre-allocate
+  the bounded zeroizing buffer; and zero-scrub overwrites use bounded fixed chunks.
+- Hardened `fs-private` local directory, file, and Unix socket helpers (mdk#3799): directory and file opens pass
+  `O_NONBLOCK`, private file helpers verify regular files and tighten permissions before truncating, and private Unix
+  socket binds serialize staging within a process so concurrent same-PID binds cannot collide.
+- Odin hosts can statically link the Markdown parser without duplicate runtime symbols. The parser also builds for
+  GNU Windows targets with LLVM-MinGW.
+- Bounded secondary catch-up `RetryableUnavailable` retries on already-confirmed `OutboundFanout` commits and already-accepted application messages with exponential backoff (`5s` doubling up to `1h`) and a `24h` secondary catch-up retention TTL so dead secondary relays do not spin or accumulate perpetual fanout rows, while keeping below-quorum and unconfirmed (`Pending`) commits on prompt `5s` retries without ever expiring them.
+- Aligned `transport-nostr-adapter` per-attempt publish timeouts (`6s` SDK OK/AUTH wait, `7s` attempt ceiling, `500ms` retry backoff, `5s` connect wait) strictly inside the `20s` outer publish deadline (`SDK_RELAY_PUBLISH_OVERALL_WAIT`), preventing second publish attempts from being aborted mid-flight on slow relays.
+- Consolidated maintenance Welcome retries onto detached background Welcome waves (`WelcomeRuns`), aligned unmet Welcome retry retention to `deliver_until` (clamping to `24h` secondary catch-up only after `required_acks` is met) so `attempt_count` and hourly exponential backoff do not reset daily, and reconciled unmet Welcome targets against current inbox routing so updated or cleared kind-10050 lists take effect promptly.
+- Paced due maintenance `SelfUpdate` commits to at most two per maintenance pass, prioritizing manual and post-join rotations ahead of periodic leaf-refresh backlogs so multi-group upgrades or resumes do not trigger burst commit storms.
+- A finite history read whose caller stops polling it while its REQ waits to be queued no longer holds up live
+  events on that relay connection. Before, the read could hold the SDK's subscription lock until it was polled
+  again.
+- Quiesced three permanent 15-second background wake loops: watched Welcomes held by fanout backoff, route-retry pacing, or detached publishes now schedule maintenance at their stored retry/expiry times; parked `Unrecoverable` groups and manual rejoin offers awaiting explicit confirmation no longer keep session maintenance owed; and parked (`NeedsDeepRepair`) epoch-gap demands no longer keep the 15-second recovery seam polling.
+- Coalesced contiguous covered and retired spans in periodic NIP-77 recovery re-checks and clamped re-checks to a
+  rejoined group's copy floor (excluding `BeforeThisCopy` spans), eliminating high-request re-check storms over
+  fragmented pre-rejoin history.
+- Scoped `CursorPersistence::Frozen` wake-collection recovery (such as iOS Notification Service Extension wakes)
+  strictly to groups that actually hold a buffered live frame behind a fence and suppressed background epoch-gap
+  backfill visits during non-repair frozen wakes, avoiding account-wide sweeps across quiet unhydrated groups.
+- Reconnecting a relay now immediately clears per-unit unreachable retry waits on that relay (while keeping timed
+  probes for parked broken units intact), so live-fenced groups resume history recovery and message delivery without
+  stalling for the 30-second unreachable retry wait.
+- Fixed a `RecoveryRunner` background multi-lane deadlock where polling per-relay lanes in-task via `FuturesUnordered` could leave a lane holding a FIFO permit on the bounded worker-turn channel while `plan_background_lanes` awaited its own turn; background lanes now run on a `tokio::task::JoinSet` (abort-on-drop, cleanly drained on shutdown and foreground passes/repairs) and `AccountRunnerHost`'s turn channel is sized to `1 + RUNNER_MAX_CONCURRENT_RELAY_LANES`.
+- Fixed `SqliteAppStorage::transport_reconciliation_inventory_in_range` opening a raw nested deferred transaction when called inside `SqliteAppStorage::with_transaction`, which caused multi-group `RecoveryRunner` batch planning (`select::begin_batch`) to fail with `LocalFailure` on NIP-77 relays.
+- Fixed `RecoveryRunner` background multi-lane scheduling dropping `next_due` when spawning fewer than `max_concurrent_relay_lanes` lanes so a cooling or backed-off relay now wakes on schedule even while a slower lane stays in flight.
+- Engine audit error details use a closed classifier without forwarding free-form error text, projection error display
+  omits raw message identifiers, symmetric key holders and group-image transfer types redact `Debug` output and erase
+  keys on drop, and SQLCipher salt reads enforce a size limit without including account paths in errors (mdk#3796).
+- `marmot-app`: Disappearing-message retention sweeps now query SQLite directly for groups with expiring rows instead of skipping groups whose current policy is `0` or omitting non-chat-list groups, so previously sent disappearing messages still expire after retention is turned off. `RetentionSweepReport.groups` now lists only visible groups that had expired rows at sweep time.
+- `marmot-app`: Backup passes now require complete multi-relay pointer discovery before condemning blobs or replacing pointers, and bound replacement pointer timestamps (including persisted replaceable-record floors) against excessive future clock skew.
+- `marmot-app`: Blossom uploads and deletions now complete host and dial-safety validation before signing BUD-01 authorization events.
+- `marmot-app`: Host-facing Welcome redelivery now enforces group visibility so internal device-group Welcomes remain hidden from host redelivery calls.
+- Bounded active dry-run NIP-77 comparisons in `transport-nostr-adapter` (`sync_watching_neg_cap_detailed`) by the caller's `deadline`, so a relay sending non-converging `NEG-MSG` frames that continually reset `idle_timeout` cannot hold a per-relay NEG permit indefinitely.
+- Stopped the account worker from retrying epoch-pinned invitation-decision sends on every unrelated loop turn while the trusted device group is still settling a local commit or pending convergence inputs.
+- Hardened `storage-sqlite` database opening, deletion, compaction, and directory/media-catalog operations: SQLCipher
+  compatibility and busy-timeout pragmas now apply in the order SQLCipher requires, migration `0228` and all
+  `storage-sqlite` read/write boundaries canonicalize persisted `group_id_hex` values and checkpoint scopes to lowercase
+  ASCII, key-package eviction watermarks preserve stronger deletion barriers across batch evictions, read-then-write
+  storage transactions acquire immediate write locks under WAL contention, media-catalog paging and compaction recovery
+  handle limits, retries, and close interrupts cleanly, and secure pruning scrubs full UTF-8 byte lengths and removes
+  invalidated edits targeting pruned messages.
+- Swift bindings no longer deadlock when cancelling an async MarmotKit `Task` concurrently with a native `RustFuture::wake` (mdk#3821): `uniffiRustCallAsync` now dispatches native future cancellation off Swift's `onCancel` handler (avoiding lock-order inversion between `AsyncTask`'s `StatusRecordLock` and `uniffi_core::RustFuture`'s scheduler mutex) and checks `Task.isCancelled` before polling so a pre-cancelled or woken-after-cancel task does not issue another native poll.
+- Shared relay-wide `observed_cap` evidence across units of the same route kind on the same relay and added timestamp-guided single-event splitting for history sweeps on relays without a published NIP-11 `max_limit`, avoiding blind halving traps on sparse chats while keeping `SliceProof` strictly evidence-based.
+- Capped the recovery runner's idle sleep at 15 minutes when a future deadline is scheduled and woke the runner on `ConnectivityRestored` so mobile suspend/resume and wall-clock jumps do not leave overdue probes or retries asleep.
+- Removed the redundant account-wide `require_fresh_activation()` and `prepare_transport()` teardown from post-join history collection, relying on targeted group-subscription sync and per-route family reissue (including on rejoins) so healthy inbox and unrelated group subscriptions stay intact, and fixed `observe_replay_boundary` so a fresh relay reader after `deactivate_account` + re-activation is treated as an initial session connection rather than mid-session `ReceiverLoss` while still rejecting stale frames from the deactivated reader.
+- Preserved durable relay `unreachable_streak` and exponential cooldown state across bare reconnect notifications until a recovery attempt actually answers, allowing at most one bounded reconnect probe per continuous outage spell (spent as soon as the probe begins so timeouts cannot spin) so 5-second reconnect flaps cannot reset backoff, and prioritized healthy relays (`unreachable_streak == 0`) ahead of degraded relays in recovery selection.
+- Switched live kind-1059 inbox delivery in `transport-nostr-adapter` from SDK first-seen `ClientNotification::Event` to per-message `ClientNotification::Message(RelayMessage::Event)` with independent supplied-bytes verification, preventing SDK pool deduplication from hiding later relay copies or replays after retired attempts or queue drops.
+- Shut down authenticated publish SDK clients on eviction (once caller references drop), account deactivation, and `MarmotRelayPlane::shutdown()`, and shut down adapter-owned anonymous publish SDK clients when the last adapter clone drops or the account is deactivated (leaving held adapters usable across receive-plane shutdown); joined in-flight delivery spill writers and loss-marker persistence tasks during plane shutdown, and switched discarded NIP-46 signer transports from `disconnect()` to `shutdown()`.
+- An invite's Welcome whose recipient has no usable inbox relay (no kind-10050 list known, an empty one, or none this
+  device may dial) is now delivered once the recipient's list can be found, without a re-invite (mdk#2261). After each
+  paced retry that finds no route (10 minutes, doubling, at most 6 hours, and once per app start), MDK looks the
+  recipient's inbox relay list up again beside the account worker, at most four lookups per account at once and 30
+  seconds each, and sends the Welcome as soon as the list gives a route. Whether an owed Welcome still needs the
+  lookup is checked when it starts and at each worker turn. A failed lookup shows as the new `InboxLookupFailed`
+  problem in `invite_deliveries`, and the next attempt that finds no route records the existing v5
+  `route_resolution_failed` reason.
+
+### Security
+
+- Enforced the local copy history floor (`join_epoch` and `local_copy_install_epoch`) before candidate-branch buffering and across convergence graph/pass seeding, atomically retained founding epoch anchors on group creation, and gated missing-anchor unrecoverable transitions on authenticated installed-copy lineage so unverified past-epoch headers outside a healthy group's retained history are rejected as stale instead of halting the group.
+
 ## 0.19.0 - 2026-11-22
 
 See the [release notes](docs/release/0.19.0.md) and the [0.18.0 → 0.19.0 upgrade guide](docs/integration/0.19.0.md).
