@@ -79,6 +79,12 @@
           # Skip openssl-src's serial ~1.5 minute build in dev shells; CI and
           # release builds outside this shell keep the vendored OpenSSL.
           export OPENSSL_NO_VENDOR=1
+          # Keep workspace DWARF in per-object .dwo files instead of copying it
+          # into each of the ~200 linked test binaries and archives. Set here,
+          # not in Cargo.toml, because Windows' MSVC target accepts only
+          # `packed`.
+          export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked
+          export CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=unpacked
         '';
         runScript = pkgs.writeShellScript "development-shell" ''
           if [ "$#" -eq 0 ]; then
