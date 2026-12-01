@@ -347,6 +347,7 @@ pub struct AccountDeviceSession {
     pub(super) sealer: Arc<dyn InboxSealer>,
     founding_welcome_clock: Arc<dyn WallClock>,
     founding_welcomes_unfinished: bool,
+    maintenance_key_package_read: Arc<std::sync::Mutex<Option<KeyPackagePassRead>>>,
     pub(super) detached_welcome_publishes: HashSet<MessageId>,
     pub(super) detached_welcome_holds: DetachedWelcomeHolds,
     pub(super) welcome_selection: Arc<futures::lock::Mutex<()>>,
@@ -354,6 +355,22 @@ pub struct AccountDeviceSession {
     /// the runtime and the app take their own from [`Self::audit_recorder`].
     audit: SharedRecorder,
     open_timings: SessionOpenTimings,
+}
+
+#[derive(Default)]
+struct KeyPackagePassRead {
+    lifecycle: Option<(u64, Option<KeyPackageLifecycleState>)>,
+}
+
+/// The pass owns its cache, so errors and cancellation cannot lend a stale
+/// snapshot to later calls. A committed write invalidates conservatively,
+/// including writes by engine transactions and independent storage handles.
+pub(super) struct MaintenanceReadScope(Arc<std::sync::Mutex<Option<KeyPackagePassRead>>>);
+
+impl Drop for MaintenanceReadScope {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
 }
 
 /// A session lent for one read: a group's live authority alongside the
@@ -642,6 +659,7 @@ impl AccountDeviceSession {
             sealer: config.sealer,
             founding_welcome_clock,
             founding_welcomes_unfinished: true,
+            maintenance_key_package_read: Arc::new(std::sync::Mutex::new(None)),
             detached_welcome_publishes: HashSet::new(),
             detached_welcome_holds: Arc::new(std::sync::Mutex::new(HashMap::new())),
             welcome_selection: Arc::new(futures::lock::Mutex::new(())),
@@ -706,8 +724,32 @@ impl AccountDeviceSession {
         cgka_engine::key_package_metadata(key_package)
     }
 
+    pub(super) fn maintenance_read_scope(&self) -> MaintenanceReadScope {
+        *self
+            .maintenance_key_package_read
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(KeyPackagePassRead::default());
+        MaintenanceReadScope(self.maintenance_key_package_read.clone())
+    }
+
     pub fn key_package_lifecycle(&self) -> SessionResult<Option<KeyPackageLifecycleState>> {
-        Ok(self.storage.key_package_lifecycle()?)
+        let mut pass = self
+            .maintenance_key_package_read
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(pass) = pass.as_mut() else {
+            drop(pass);
+            return Ok(self.storage.key_package_lifecycle()?);
+        };
+        let generation = self.storage.write_count();
+        if let Some((loaded_at, lifecycle)) = &pass.lifecycle
+            && *loaded_at == generation
+        {
+            return Ok(lifecycle.clone());
+        }
+        let lifecycle = self.storage.key_package_lifecycle()?;
+        pass.lifecycle = Some((generation, lifecycle.clone()));
+        Ok(lifecycle)
     }
 
     pub fn put_key_package_lifecycle(&self, state: &KeyPackageLifecycleState) -> SessionResult<()> {
@@ -915,6 +957,13 @@ impl AccountDeviceSession {
         Ok(self.storage.transport_fanout(id)?)
     }
 
+    pub(crate) fn transport_fanouts_by_ids(
+        &self,
+        ids: &[MessageId],
+    ) -> SessionResult<HashMap<MessageId, DurableTransportFanout>> {
+        Ok(self.storage.transport_fanouts_by_ids(ids)?)
+    }
+
     pub fn transport_fanouts(&self) -> SessionResult<Vec<DurableTransportFanout>> {
         Ok(self.storage.list_transport_fanouts()?)
     }
@@ -1039,13 +1088,20 @@ impl AccountDeviceSession {
         Ok(self.engine.outbound_welcome_status(id, now)?)
     }
 
-    /// See `Engine::stored_outbound_welcome_status`.
     pub(crate) fn stored_outbound_welcome_status(
         &self,
         id: &MessageId,
         now: Timestamp,
     ) -> SessionResult<OutboundWelcomeStatus> {
         Ok(self.engine.stored_outbound_welcome_status(id, now)?)
+    }
+
+    pub(crate) fn stored_outbound_welcome_outcomes(
+        &self,
+        ids: &[MessageId],
+        now: Timestamp,
+    ) -> SessionResult<HashMap<MessageId, (OutboundWelcomeStatus, Option<Timestamp>)>> {
+        Ok(self.engine.stored_outbound_welcome_outcomes(ids, now)?)
     }
 
     /// Native selection may yield or be cancelled after changing stored state.
@@ -1071,16 +1127,49 @@ impl AccountDeviceSession {
     /// Refresh reserved attempts before yielding after native state changes.
     /// An unreadable origin holds its debt rather than allowing stale I/O.
     pub(super) fn refresh_welcome_holds(&self) {
-        for id in &self.detached_welcome_publishes {
-            let hold = self.read_welcome_hold(id);
-            let mut holds = self
-                .detached_welcome_holds
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let current = holds.entry(id.clone()).or_insert(None);
+        let refreshed = self.read_welcome_holds();
+        let mut holds = self
+            .detached_welcome_holds
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (id, hold) in refreshed {
+            let current = holds.entry(id).or_insert(None);
             if *current != Some(WelcomeHold::Withdrawn) {
                 *current = hold;
             }
+        }
+    }
+
+    fn read_welcome_holds(&self) -> Vec<(MessageId, Option<WelcomeHold>)> {
+        let ids = self
+            .detached_welcome_publishes
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        match self.engine.sent_welcome_publish_holds(&ids) {
+            Ok(holds) => ids
+                .into_iter()
+                .map(|id| {
+                    let (withdrawn, waiting) = holds.get(&id).copied().unwrap_or_default();
+                    let hold = if withdrawn {
+                        Some(WelcomeHold::Withdrawn)
+                    } else if waiting {
+                        Some(WelcomeHold::AwaitsCommit)
+                    } else {
+                        None
+                    };
+                    (id, hold)
+                })
+                .collect(),
+            // A read error must hold only the affected Welcome, as the
+            // single-id path does. Normal batches never pay this fallback.
+            Err(_) => ids
+                .into_iter()
+                .map(|id| {
+                    let hold = self.read_welcome_hold(&id);
+                    (id, hold)
+                })
+                .collect(),
         }
     }
 
@@ -1116,10 +1205,10 @@ impl AccountDeviceSession {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let result = operation(self);
-        for id in &self.detached_welcome_publishes {
-            let hold = holds.entry(id.clone()).or_insert(None);
-            if *hold != Some(WelcomeHold::Withdrawn) {
-                *hold = self.read_welcome_hold(id);
+        for (id, hold) in self.read_welcome_holds() {
+            let current = holds.entry(id).or_insert(None);
+            if *current != Some(WelcomeHold::Withdrawn) {
+                *current = hold;
             }
         }
         result
@@ -1286,34 +1375,36 @@ impl AccountDeviceSession {
         order: &[GroupId],
         budget: usize,
     ) -> SessionResult<HydrationProgress> {
-        let unhydrated: std::collections::HashSet<GroupId> =
-            self.engine.unhydrated_group_ids().into_iter().collect();
-        let mut batch: Vec<GroupId> = order
-            .iter()
-            .filter(|group_id| unhydrated.contains(*group_id))
-            .take(budget)
-            .cloned()
-            .collect();
-        if batch.len() < budget {
-            let named: std::collections::HashSet<GroupId> = batch.iter().cloned().collect();
-            let fill = budget - batch.len();
-            batch.extend(
-                self.engine
-                    .unhydrated_group_ids()
-                    .into_iter()
-                    .filter(|group_id| !named.contains(group_id))
-                    .take(fill),
-            );
-        }
-        let mut progress = HydrationProgress::default();
-        for group_id in batch {
-            match self.ensure_group_hydrated(&group_id) {
-                Ok(true) => progress.hydrated += 1,
-                Ok(false) => progress.quarantined += 1,
-                Err(other) => return Err(other),
+        let unhydrated_ids = self.engine.unhydrated_group_ids();
+        let mut unhydrated: HashSet<GroupId> = unhydrated_ids.iter().cloned().collect();
+        let mut batch = Vec::with_capacity(budget.min(unhydrated.len()));
+        for group_id in order.iter().chain(&unhydrated_ids) {
+            if batch.len() == budget {
+                break;
+            }
+            if unhydrated.remove(group_id) {
+                batch.push(group_id.clone());
             }
         }
-        progress.remaining = self.engine.unhydrated_group_ids().len();
+        let mut progress = HydrationProgress {
+            remaining: unhydrated.len(),
+            ..HydrationProgress::default()
+        };
+        if !batch.is_empty() {
+            self.with_welcome_publishes_paused(|session| -> SessionResult<()> {
+                for group_id in batch {
+                    match session.engine.ensure_hydrated(&group_id) {
+                        Ok(()) => {
+                            session.founding_welcomes_unfinished = true;
+                            progress.hydrated += 1;
+                        }
+                        Err(EngineError::UnknownGroup(_)) => progress.quarantined += 1,
+                        Err(other) => return Err(other.into()),
+                    }
+                }
+                Ok(())
+            })?;
+        }
         Ok(progress)
     }
 
@@ -1984,12 +2075,15 @@ impl AccountDeviceSession {
     /// A carrier's durable retry survives hydration deferral too. Read the
     /// account-owned fanout records directly rather than the live-group view.
     pub(crate) fn sibling_welcome_carrier_in_flight(&self, carrier: &[u8]) -> SessionResult<bool> {
-        Ok(self.storage.list_outbound_fanouts()?.iter().any(|fanout| {
-            (fanout.outcome().outstanding_targets > 0 || fanout.outcome().accepted_targets > 0)
-                && fanout.application_message().is_some_and(|application| {
-                    hex::decode(&application.app_event_id).is_ok_and(|id| id == carrier)
-                })
-        }))
+        let carrier_hex = hex::encode(carrier);
+        Ok(self
+            .storage
+            .outbound_fanouts_for_app_event(&carrier_hex)?
+            .iter()
+            .any(|fanout| {
+                let outcome = fanout.outcome();
+                outcome.outstanding_targets > 0 || outcome.accepted_targets > 0
+            }))
     }
 
     pub async fn advance_convergence(

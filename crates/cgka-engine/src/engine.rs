@@ -66,6 +66,39 @@ const TRACKED_WELCOME_STATES: &[MessageState] = &[
     MessageState::Failed,
 ];
 
+struct StoredWelcomeBatch {
+    records: HashMap<MessageId, (MessageRecord, Option<StoredMessagePayload>)>,
+    origins: HashMap<MessageId, MessageRecord>,
+}
+
+impl StoredWelcomeBatch {
+    fn origin_state(
+        &self,
+        group: &GroupId,
+        payload: Option<&StoredMessagePayload>,
+    ) -> MessageState {
+        let Some(StoredMessagePayload::OutboundWelcome {
+            origin_commit_id: Some(origin),
+            ..
+        }) = payload
+        else {
+            return MessageState::Processed;
+        };
+        welcome_origin_state_from_record(group, self.origins.get(origin))
+    }
+}
+
+fn welcome_origin_state_from_record(
+    group: &GroupId,
+    record: Option<&MessageRecord>,
+) -> MessageState {
+    match record {
+        Some(record) if record.group_id != *group => MessageState::Failed,
+        Some(record) => record.state,
+        None => MessageState::Sent,
+    }
+}
+
 /// Event-buffer capacity the engine keeps between drains. A background replay
 /// slice processes at most one sweep of rows, and each row can emit a received
 /// message plus an invalidation, so this bound covers a routine slice. A larger
@@ -4863,24 +4896,38 @@ impl<S: StorageProvider> Engine<S> {
             Err(cgka_traits::storage::StorageError::NotFound) => return Ok(false),
             Err(error) => return Err(EngineError::Storage(error)),
         };
-        if record.state != MessageState::Sent {
-            return Ok(false);
-        }
-        // The caller is about to publish a Welcome under this id. A `Sent`
-        // row it cannot read may still be staged, so fail closed.
-        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
-            return Ok(true);
+        let payload = StoredMessagePayload::decode(&record.payload).ok();
+        let live = self.ensure_group_live(&record.group_id).is_ok();
+        let origin = if record.state == MessageState::Sent && live {
+            match payload.as_ref() {
+                Some(payload) => self.welcome_origin_state(&record.group_id, payload)?,
+                None => MessageState::Processed,
+            }
+        } else {
+            MessageState::Processed
         };
-        if self.ensure_group_live(&record.group_id).is_err() {
-            return Ok(true);
-        }
-        if self.welcome_origin_state(&record.group_id, &payload)? != MessageState::Processed {
-            return Ok(true);
-        }
-        Ok(matches!(
-            payload,
-            StoredMessagePayload::StagedInviteWelcome { .. }
+        Ok(Self::sent_welcome_awaits_commit_from_record(
+            &record,
+            payload.as_ref(),
+            live,
+            origin,
         ))
+    }
+
+    fn sent_welcome_awaits_commit_from_record(
+        record: &MessageRecord,
+        payload: Option<&StoredMessagePayload>,
+        live: bool,
+        origin: MessageState,
+    ) -> bool {
+        record.state == MessageState::Sent
+            && (payload.is_none()
+                || !live
+                || origin != MessageState::Processed
+                || matches!(
+                    payload,
+                    Some(StoredMessagePayload::StagedInviteWelcome { .. })
+                ))
     }
 
     /// Return every retained outbound Welcome whose delivery policy has not
@@ -5057,6 +5104,27 @@ impl<S: StorageProvider> Engine<S> {
             }
             Err(error) => return Err(EngineError::Storage(error)),
         };
+        let payload = StoredMessagePayload::decode(&record.payload).ok();
+        let group_live = !live_group_only || self.ensure_group_live(&record.group_id).is_ok();
+        Self::outbound_welcome_status_from_record(
+            &record,
+            payload.as_ref(),
+            now,
+            group_live,
+            || match payload.as_ref() {
+                Some(payload) => self.welcome_origin_state(&record.group_id, payload),
+                None => Ok(MessageState::Processed),
+            },
+        )
+    }
+
+    fn outbound_welcome_status_from_record(
+        record: &MessageRecord,
+        payload: Option<&StoredMessagePayload>,
+        now: Timestamp,
+        group_live: bool,
+        origin: impl FnOnce() -> Result<MessageState, EngineError>,
+    ) -> Result<OutboundWelcomeStatus, EngineError> {
         match record.state {
             MessageState::Sent => {}
             MessageState::Processed => {
@@ -5068,12 +5136,11 @@ impl<S: StorageProvider> Engine<S> {
                 // Welcome with its commit when that commit loses; any other
                 // retirement is a withdrawal. An origin that cannot be read
                 // now is not guessed at.
-                let settlement = match StoredMessagePayload::decode(&record.payload) {
-                    Ok(payload) if payload.welcome_expiry().is_some() => WelcomeSettlement::Expired,
-                    Ok(payload)
-                        if self.welcome_origin_state(&record.group_id, &payload)?
-                            == MessageState::EpochInvalidated =>
-                    {
+                let settlement = match payload {
+                    Some(payload) if payload.welcome_expiry().is_some() => {
+                        WelcomeSettlement::Expired
+                    }
+                    Some(_) if origin()? == MessageState::EpochInvalidated => {
                         WelcomeSettlement::CommitSuperseded
                     }
                     _ => WelcomeSettlement::Withdrawn,
@@ -5083,16 +5150,16 @@ impl<S: StorageProvider> Engine<S> {
             _ => return Ok(OutboundWelcomeStatus::Settled(WelcomeSettlement::Untracked)),
         }
         // A quarantined group may recover, and an unhydrated one hydrates.
-        if live_group_only && self.ensure_group_live(&record.group_id).is_err() {
+        if !group_live {
             return Ok(OutboundWelcomeStatus::Waiting);
         }
         // A `Sent` row that cannot be read may still be staged: wait.
-        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
+        let Some(payload) = payload else {
             return Ok(OutboundWelcomeStatus::Waiting);
         };
         // A commit that lost settles its Welcome whatever the deadline, so an
         // expired Welcome's commit is canonical or still pending.
-        let origin = self.welcome_origin_state(&record.group_id, &payload)?;
+        let origin = origin()?;
         match origin {
             MessageState::EpochInvalidated => {
                 return Ok(OutboundWelcomeStatus::Settled(
@@ -5104,7 +5171,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             _ => {}
         }
-        if crate::welcome_deadline::stored_welcome_deliver_until(&payload)
+        if crate::welcome_deadline::stored_welcome_deliver_until(payload)
             .is_some_and(|deliver_until| now >= deliver_until)
         {
             return Ok(OutboundWelcomeStatus::PastDeadline);
@@ -5122,12 +5189,110 @@ impl<S: StorageProvider> Engine<S> {
                 if matches!(message.envelope, TransportEnvelope::Welcome { .. }) =>
             {
                 OutboundWelcomeStatus::Owed {
-                    group_id: record.group_id,
-                    message,
+                    group_id: record.group_id.clone(),
+                    message: message.clone(),
                 }
             }
             _ => OutboundWelcomeStatus::Settled(WelcomeSettlement::Untracked),
         })
+    }
+
+    /// Read stored Welcome states and deadlines in batches, without requiring
+    /// live groups. Missing ids have the same `Untracked` state as the single
+    /// read. Each payload is decoded once; shared origins are fetched once.
+    pub fn stored_outbound_welcome_outcomes(
+        &self,
+        ids: &[MessageId],
+        now: Timestamp,
+    ) -> Result<HashMap<MessageId, (OutboundWelcomeStatus, Option<Timestamp>)>, EngineError> {
+        let batch = self.stored_welcome_batch(ids)?;
+        let mut outcomes = HashMap::with_capacity(ids.len());
+        for id in ids {
+            let Some((record, payload)) = batch.records.get(id) else {
+                outcomes.insert(
+                    id.clone(),
+                    (
+                        OutboundWelcomeStatus::Settled(WelcomeSettlement::Untracked),
+                        None,
+                    ),
+                );
+                continue;
+            };
+            let deadline = payload
+                .as_ref()
+                .and_then(crate::welcome_deadline::stored_welcome_deliver_until);
+            let status = Self::outbound_welcome_status_from_record(
+                record,
+                payload.as_ref(),
+                now,
+                true,
+                || Ok(batch.origin_state(&record.group_id, payload.as_ref())),
+            )?;
+            outcomes.insert(id.clone(), (status, deadline));
+        }
+        Ok(outcomes)
+    }
+
+    /// Read the withdrawal and commit holds of a batch of detached Welcomes.
+    /// Missing ids have neither hold, as in the single-id accessors. Group
+    /// liveness still gates a `Sent` Welcome, independently of its deadline.
+    pub fn sent_welcome_publish_holds(
+        &self,
+        ids: &[MessageId],
+    ) -> Result<HashMap<MessageId, (bool, bool)>, EngineError> {
+        let batch = self.stored_welcome_batch(ids)?;
+        Ok(batch
+            .records
+            .iter()
+            .map(|(id, (record, payload))| {
+                let origin = batch.origin_state(&record.group_id, payload.as_ref());
+                let withdrawn =
+                    Self::sent_welcome_withdrawn_from_record(record, payload.as_ref(), origin);
+                let waiting = Self::sent_welcome_awaits_commit_from_record(
+                    record,
+                    payload.as_ref(),
+                    self.ensure_group_live(&record.group_id).is_ok(),
+                    origin,
+                );
+                (id.clone(), (withdrawn, waiting))
+            })
+            .collect())
+    }
+
+    fn stored_welcome_batch(&self, ids: &[MessageId]) -> Result<StoredWelcomeBatch, EngineError> {
+        let records = self
+            .storage
+            .get_messages(ids)?
+            .into_iter()
+            .map(|(id, record)| {
+                let payload = StoredMessagePayload::decode(&record.payload).ok();
+                (id, (record, payload))
+            })
+            .collect::<HashMap<_, _>>();
+        let origins = records
+            .values()
+            .filter_map(|(record, payload)| {
+                if !matches!(record.state, MessageState::Sent | MessageState::Failed)
+                    || (record.state == MessageState::Failed
+                        && payload
+                            .as_ref()
+                            .is_some_and(|payload| payload.welcome_expiry().is_some()))
+                {
+                    return None;
+                }
+                match payload.as_ref() {
+                    Some(StoredMessagePayload::OutboundWelcome {
+                        origin_commit_id: Some(id),
+                        ..
+                    }) => Some(id.clone()),
+                    _ => None,
+                }
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let origins = self.storage.get_messages(&origins)?;
+        Ok(StoredWelcomeBatch { records, origins })
     }
 
     /// IDs of every delivery-aware or explicitly staged outbound Welcome
@@ -5502,20 +5667,41 @@ impl<S: StorageProvider> Engine<S> {
             Err(StorageError::NotFound) => return Ok(false),
             Err(error) => return Err(EngineError::Storage(error)),
         };
+        let payload = StoredMessagePayload::decode(&record.payload).ok();
+        let origin = if record.state == MessageState::Sent {
+            match payload.as_ref() {
+                Some(payload) => self.welcome_origin_state(&record.group_id, payload)?,
+                None => MessageState::Processed,
+            }
+        } else {
+            MessageState::Processed
+        };
+        Ok(Self::sent_welcome_withdrawn_from_record(
+            &record,
+            payload.as_ref(),
+            origin,
+        ))
+    }
+
+    fn sent_welcome_withdrawn_from_record(
+        record: &MessageRecord,
+        payload: Option<&StoredMessagePayload>,
+        origin: MessageState,
+    ) -> bool {
         // The caller is about to publish a Welcome under this id. A `Failed`
         // row it cannot read still forbids that, so fail closed.
-        let Ok(payload) = StoredMessagePayload::decode(&record.payload) else {
-            return Ok(record.state == MessageState::Failed);
+        let Some(payload) = payload else {
+            return record.state == MessageState::Failed;
         };
         if record.state != MessageState::Failed {
-            return Ok(record.state == MessageState::Sent
+            return record.state == MessageState::Sent
                 && matches!(payload, StoredMessagePayload::OutboundWelcome { .. })
                 && matches!(
-                    self.welcome_origin_state(&record.group_id, &payload)?,
+                    origin,
                     MessageState::EpochInvalidated | MessageState::Failed
-                ));
+                );
         }
-        Ok(match &payload {
+        match payload {
             StoredMessagePayload::OutboundWelcome { message, .. }
             | StoredMessagePayload::StagedInviteWelcome { message, .. }
             | StoredMessagePayload::RawTransport(message) => {
@@ -5529,7 +5715,7 @@ impl<S: StorageProvider> Engine<S> {
             | StoredMessagePayload::StagedSiblingWelcome { .. }
             | StoredMessagePayload::OutboundSiblingWelcome { .. }
             | StoredMessagePayload::UnsealedWelcome { .. } => false,
-        })
+        }
     }
 
     /// Founding and legacy Welcomes have no ordinary Commit origin. A known
@@ -5548,9 +5734,8 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(MessageState::Processed);
         };
         match self.storage.get_message(origin) {
-            Ok(commit) if commit.group_id != *group_id => Ok(MessageState::Failed),
-            Ok(commit) => Ok(commit.state),
-            Err(StorageError::NotFound) => Ok(MessageState::Sent),
+            Ok(commit) => Ok(welcome_origin_state_from_record(group_id, Some(&commit))),
+            Err(StorageError::NotFound) => Ok(welcome_origin_state_from_record(group_id, None)),
             Err(error) => Err(error.into()),
         }
     }

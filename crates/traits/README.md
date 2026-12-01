@@ -20,7 +20,10 @@ between engine, peeler, transport adapter, storage, and caller imports from here
 - `StorageProvider` and the Marmot storage traits it aggregates (groups, messages, outbound intents and fanouts,
   leave/disband requests and tombstones, Welcomes, capabilities, convergence policy and passes, deferred-peel
   generations, member-validation cache, account-device signer, KeyPackage bundles, maintenance) — plus an accessor for
-  the underlying OpenMLS storage provider.
+  the underlying OpenMLS storage provider. `MessageStorage::get_messages` reads a batch by id,
+  omitting missing rows; `OutboundFanoutStorage::outbound_fanouts_for_app_event` finds retained carriers
+  by application event id. `MaintenanceStorage::transport_fanouts_by_ids` reads only requested transport retry
+  records. All three have defaults for existing backends.
 - `EpochState`, `WelcomeState`, `IngestOutcome`, `StaleReason`, `EngineError` — the typed state-machine and error
   vocabulary.
 - `MessageRecord`, `MessageState`, `StoredMessagePayload` — durable message state plus the typed envelope that

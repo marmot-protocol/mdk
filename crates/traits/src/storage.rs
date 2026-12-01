@@ -408,6 +408,27 @@ pub enum OpenMlsContentFilter {
 pub trait MessageStorage {
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+
+    /// Read a batch by id, omitting missing rows. The result has no ordering
+    /// contract; duplicate requested ids appear once. Other storage errors
+    /// propagate, as they do for `get_message`.
+    fn get_messages(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            match self.get_message(id) {
+                Ok(record) => {
+                    records.insert(id.clone(), record);
+                }
+                Err(StorageError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(records)
+    }
+
     fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
 
     /// Release retained transport bytes without a terminal deduplication verdict.
@@ -825,6 +846,23 @@ pub trait OutboundFanoutStorage {
     fn outbound_fanout(&self, message_id: &MessageId) -> StorageResult<Option<OutboundFanout>>;
 
     fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>>;
+
+    /// Fanouts carrying an application event, in staging order. Event-id hex
+    /// comparison is case insensitive, as decoding it to bytes would be.
+    fn outbound_fanouts_for_app_event(
+        &self,
+        app_event_id: &str,
+    ) -> StorageResult<Vec<OutboundFanout>> {
+        Ok(self
+            .list_outbound_fanouts()?
+            .into_iter()
+            .filter(|fanout| {
+                fanout.application_message().is_some_and(|application| {
+                    application.app_event_id.eq_ignore_ascii_case(app_event_id)
+                })
+            })
+            .collect())
+    }
 
     /// Read fanouts for one MLS group in original staging order.
     ///
@@ -1420,6 +1458,23 @@ pub trait MaintenanceStorage {
 
     fn put_transport_fanout(&self, record: &DurableTransportFanout) -> StorageResult<()>;
     fn transport_fanout(&self, id: &MessageId) -> StorageResult<Option<DurableTransportFanout>>;
+
+    /// Read only the requested transport retry records, keyed by id. Missing
+    /// ids are omitted and duplicate ids appear once; other read errors
+    /// propagate. An empty request performs no reads.
+    fn transport_fanouts_by_ids(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, DurableTransportFanout>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self.transport_fanout(id)? {
+                records.insert(id.clone(), record);
+            }
+        }
+        Ok(records)
+    }
+
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
     fn delete_transport_fanout(&self, id: &MessageId) -> StorageResult<()>;
 

@@ -385,6 +385,37 @@ impl MessageStorage for SqliteAccountStorage {
         decode_message_columns(columns)
     }
 
+    fn get_messages(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(records);
+        }
+        let conn = self.lock()?;
+        // Stay below SQLite's variable limit even on conservative builds.
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = conn
+                .prepare(&format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM cgka_messages WHERE id IN ({placeholders})"
+                ))
+                .storage()?;
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_slice())),
+                    message_columns,
+                )
+                .storage()?;
+            for row in rows {
+                let record = decode_message_columns(row.storage()?)?;
+                records.insert(record.id.clone(), record);
+            }
+        }
+        Ok(records)
+    }
+
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
@@ -3023,6 +3054,52 @@ mod tests {
                 !expected.is_empty()
             );
         }
+    }
+
+    /// Batching must cross the SQLite bind limit, return every requested
+    /// row once, and omit missing ids without turning them into errors.
+    #[test]
+    fn batched_messages_cross_chunks_and_omit_missing_ids() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SELECTS: AtomicUsize = AtomicUsize::new(0);
+        fn count(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(statement, _) = event
+                && statement.sql().contains("FROM cgka_messages WHERE id IN")
+            {
+                SELECTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        let mut ids = (0..1002u16)
+            .map(|id| MessageId::new(id.to_be_bytes().to_vec()))
+            .collect::<Vec<_>>();
+        let expected = [0, 499, 500, 999, 1000, 1001]
+            .into_iter()
+            .map(|at| {
+                let record = sample_message(ids[at].clone(), gid(1), 0);
+                store.put_message(&record).unwrap();
+                (record.id.clone(), record)
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        ids.push(ids[0].clone());
+        store
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+            .unwrap();
+        SELECTS.store(0, Ordering::Relaxed);
+        let actual = store.get_messages(&ids).unwrap();
+        assert_eq!(SELECTS.load(Ordering::Relaxed), 3);
+        assert_eq!(actual, expected);
+        assert!(store.get_messages(&[]).unwrap().is_empty());
+        assert_eq!(
+            SELECTS.load(Ordering::Relaxed),
+            3,
+            "empty batches issue no query"
+        );
+        store
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
     }
 
     #[test]
