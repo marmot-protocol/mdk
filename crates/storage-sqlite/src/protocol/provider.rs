@@ -26,22 +26,19 @@ impl StorageProvider for SqliteAccountStorage {
     }
 
     fn mls_write_generation(&self) -> Option<u64> {
-        if self.connection.is_closed() {
-            return None;
-        }
-        // `PRAGMA data_version` changes whenever another connection or process
-        // commits to this database, which the in-process write counter cannot
-        // see. Pack both so either kind of write invalidates a cached group.
-        // Each half wraps at 2^32; a wrap between two reads of the same cache
-        // entry is not a realistic event.
-        let data_version: i64 = self
-            .connection
-            .lock()
-            .ok()?
-            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
-            .ok()?;
+        let data_version = self.openmls_data_version()?;
         let own = self.connection.openmls_write_generation() & 0xffff_ffff;
-        Some(((data_version as u64) << 32) | own)
+        Some((data_version << 32) | own)
+    }
+
+    fn mls_group_write_generation(&self, group_id: &cgka_traits::types::GroupId) -> Option<u64> {
+        // Packed like `mls_write_generation`, with this connection's half
+        // counting only the group's own OpenMLS writes and the writes that
+        // move every group (rollbacks, restores, wipes).
+        let group_key = crate::protocol::openmls_storage::mls_group_key(group_id).ok()?;
+        let data_version = self.openmls_data_version()?;
+        let own = self.connection.openmls_group_write_generation(&group_key) & 0xffff_ffff;
+        Some((data_version << 32) | own)
     }
 
     fn group_write_generation(
@@ -186,5 +183,26 @@ impl KeyPackageBundleStorage for SqliteAccountStorage {
 
     fn delete_stored_key_package_bundle(&self, storage_key: &[u8]) -> StorageResult<()> {
         self.openmls.delete_stored_key_package_bundle(storage_key)
+    }
+}
+
+impl SqliteAccountStorage {
+    /// The upper half of the OpenMLS write generations; `None` once closed.
+    /// `PRAGMA data_version` changes whenever another connection or process
+    /// commits to this database, which the in-process write counters cannot
+    /// see, so either kind of write invalidates a cached group. Each half
+    /// wraps at 2^32; a wrap between two reads of the same cache entry is not
+    /// a realistic event.
+    fn openmls_data_version(&self) -> Option<u64> {
+        if self.connection.is_closed() {
+            return None;
+        }
+        let data_version: i64 = self
+            .connection
+            .lock()
+            .ok()?
+            .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
+            .ok()?;
+        Some(data_version as u64)
     }
 }

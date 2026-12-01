@@ -112,14 +112,14 @@ fn blocking_accounts(
         carries_data: bool,
     }
     let mut accounts: BTreeMap<Vec<u8>, Leaves> = BTreeMap::new();
-    for leaf in crate::app_components::ratchet_tree_leaves(group.export_ratchet_tree())? {
+    for (_, leaf) in crate::app_components::group_tree_leaves(group) {
         let identity = BasicCredential::try_from(leaf.credential().clone())
             .map_err(|_| EngineError::Other("a leaf has no basic credential".into()))?
             .identity()
             .to_vec();
         let account = accounts.entry(identity).or_default();
         account.count += 1;
-        account.unsupported |= !crate::app_components::app_components_of_leaf(&leaf)?
+        account.unsupported |= !crate::app_components::app_components_of_leaf(leaf)?
             .contains(ACCOUNT_DEVICES_COMPONENT_ID);
         account.carries_data |= crate::app_components::carries_account_devices_data(
             leaf.extensions().app_data_dictionary(),

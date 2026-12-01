@@ -1567,6 +1567,18 @@ pub trait StorageProvider:
         None
     }
 
+    /// [`Self::mls_write_generation`] narrowed to what `group_id`'s loaded
+    /// `MlsGroup` depends on: the engine reuses a cached group only while
+    /// this value is unchanged. A tracking backend must change it on every
+    /// write to the OpenMLS rows `MlsGroup::load` reads for the group, every
+    /// transaction rollback, every snapshot restore, and every commit made by
+    /// other connections or processes. Writes to other groups' rows, or to
+    /// rows no group owns, may leave it unchanged. The default answers the
+    /// whole store's generation, which is always correct.
+    fn mls_group_write_generation(&self, _group_id: &GroupId) -> Option<u64> {
+        self.mls_write_generation()
+    }
+
     /// Where `group_id`'s durable answer inputs stand, when the backend
     /// counts its own writes; see [`GroupWriteGeneration`]. `None` means the
     /// backend does not count, and every answer must be treated as changed.

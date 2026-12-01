@@ -291,7 +291,7 @@ fn probe_path(
         group_id,
         commits.to_vec(),
         &digests,
-        pending_proposals,
+        &super::PendingReplayMessages::new(pending_proposals).unwrap(),
         &super::PrevalidatedOwnCommits::default(),
         &mut budget,
         ReplayProfilePolicy::default(),

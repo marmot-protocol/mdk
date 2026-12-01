@@ -48,7 +48,6 @@ use openmls::prelude::{
     BasicCredential, CreationFromExternalError, Extension, Extensions, KeyPackageBundle,
     MlsMessageBodyIn, MlsMessageIn, WelcomeError,
 };
-use openmls::treesync::Node;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
 use openmls_traits::types::Ciphersuite;
@@ -2589,18 +2588,13 @@ pub(crate) fn validate_member_credentials_and_account_proofs(
 ) -> Result<ProtocolProfile, EngineError> {
     validate_member_credentials(group)?;
     let protocol_profile = crate::account_identity_proof::protocol_profile_of_group(group)?;
-    let nodes = crate::app_components::ratchet_tree_nodes(group.export_ratchet_tree())?;
-    for node in nodes {
-        if let Some(Node::LeafNode(leaf)) = node {
-            let leaf_profile = crate::account_identity_proof::validate_leaf_account_identity_proof(
-                &leaf,
-                ciphersuite,
-            )?;
-            if leaf_profile != protocol_profile {
-                return Err(EngineError::InvalidAccountIdentityProof(format!(
-                    "group contains a {leaf_profile:?} leaf in a {protocol_profile:?} profile"
-                )));
-            }
+    for (_, leaf) in crate::app_components::group_tree_leaves(group) {
+        let leaf_profile =
+            crate::account_identity_proof::validate_leaf_account_identity_proof(leaf, ciphersuite)?;
+        if leaf_profile != protocol_profile {
+            return Err(EngineError::InvalidAccountIdentityProof(format!(
+                "group contains a {leaf_profile:?} leaf in a {protocol_profile:?} profile"
+            )));
         }
     }
     Ok(protocol_profile)

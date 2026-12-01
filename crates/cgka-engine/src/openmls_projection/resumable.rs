@@ -71,8 +71,12 @@ impl<'a> ReplaySlice<'a> {
 }
 
 pub(super) struct CandidateSearch {
+    /// Sorted by source epoch first, so each epoch's commits are one range.
     commits: Vec<StoredCommitMessage>,
     pending_proposals: Vec<TransportMessage>,
+    /// `pending_proposals` grouped for folding, built at the first probe and
+    /// shared by every later one.
+    pending_replay: Option<PendingReplayMessages>,
     starting_epoch: u64,
     screened_starting_epoch_proposals: bool,
     frontier: VecDeque<CandidatePathProbe>,
@@ -105,6 +109,7 @@ impl CandidateSearch {
         Ok(Self {
             commits,
             pending_proposals: pending_proposal_messages(pending)?,
+            pending_replay: None,
             starting_epoch,
             screened_starting_epoch_proposals: false,
             frontier: VecDeque::from([CandidatePathProbe {
@@ -167,9 +172,18 @@ impl CandidateSearch {
                 }
                 return Ok(true);
             };
-            while index < self.commits.len() {
+            // Only commits from the path's tip epoch extend it, and they are
+            // one contiguous range of the sorted commits.
+            index = index.max(
+                self.commits
+                    .partition_point(|commit| commit.source_epoch < path.tip_epoch),
+            );
+            let epoch_end = self
+                .commits
+                .partition_point(|commit| commit.source_epoch <= path.tip_epoch);
+            while index < epoch_end {
                 let commit = &self.commits[index];
-                if commit.source_epoch != path.tip_epoch || path.digests.contains(&commit.digest) {
+                if path.digests.contains(&commit.digest) {
                     index += 1;
                     continue;
                 }
@@ -187,13 +201,19 @@ impl CandidateSearch {
                 self.seen_paths.insert(digests.clone());
                 let mut messages = path.messages.clone();
                 messages.push(commit.message.clone());
+                let pending_replay = match self.pending_replay {
+                    Some(ref pending) => pending,
+                    None => self
+                        .pending_replay
+                        .insert(PendingReplayMessages::new(&self.pending_proposals)?),
+                };
                 let candidate = match probe_candidate_path(
                     storage,
                     rewinds,
                     group_id,
                     messages.clone(),
                     &digests,
-                    &self.pending_proposals,
+                    pending_replay,
                     own_commits,
                     budget,
                     profile_policy,

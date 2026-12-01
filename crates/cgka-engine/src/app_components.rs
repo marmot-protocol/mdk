@@ -33,7 +33,6 @@ use openmls::prelude::{
     BasicCredential, ContentType, ExtensionType, LeafNode, LeafNodeIndex, ProposalOrRefType,
     ProposalType, ProposalValidationError, QueuedProposal, Sender,
 };
-use openmls::treesync::Node;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Registry-level contract enforced for every current-profile group state.
@@ -922,21 +921,20 @@ fn validate_group_context_extension_proposal(
     } else {
         AppComponentSet::default()
     };
-    let leaves = ratchet_tree_leaves(mls_group.export_ratchet_tree()).map_err(|_| {
-        StandaloneProposalRejection::invalid("group_context_extensions_tree_invalid")
-    })?;
-    validate_resulting_leaf_capabilities(leaves.iter(), extensions, &required_components).map_err(
-        |_| {
+    let leaves = group_tree_leaves(mls_group)
+        .map(|(_, leaf)| leaf)
+        .collect::<Vec<_>>();
+    validate_resulting_leaf_capabilities(leaves.iter().copied(), extensions, &required_components)
+        .map_err(|_| {
             StandaloneProposalRejection::unsupported(
                 "group_context_extensions_not_supported_by_all_members",
             )
-        },
-    )?;
+        })?;
     // A roster the proposed state requires must be valid now, as every other
     // known component's bytes must; unknown data elsewhere stays opaque.
-    validate_device_roster_state(extensions, &required_components, leaves.iter()).map_err(
-        |_| StandaloneProposalRejection::invalid("group_context_extensions_device_roster_invalid"),
-    )?;
+    validate_device_roster_state(extensions, &required_components, leaves).map_err(|_| {
+        StandaloneProposalRejection::invalid("group_context_extensions_device_roster_invalid")
+    })?;
     Ok(required_components)
 }
 
@@ -1182,10 +1180,10 @@ pub(crate) fn validate_current_profile_group_invariants(
     }
     let required_components =
         validate_current_profile_group_context(group.extensions(), "group state")?;
-    let leaves = ratchet_tree_leaves(group.export_ratchet_tree())?;
-    validate_resulting_leaf_capabilities(leaves.iter(), group.extensions(), &required_components)?;
-    validate_account_devices_state(group.extensions(), &required_components, &leaves)?;
-    validate_device_roster_state(group.extensions(), &required_components, &leaves)
+    let leaves = || group_tree_leaves(group).map(|(_, leaf)| leaf);
+    validate_resulting_leaf_capabilities(leaves(), group.extensions(), &required_components)?;
+    validate_account_devices_state(group.extensions(), &required_components, leaves())?;
+    validate_device_roster_state(group.extensions(), &required_components, leaves())
 }
 
 /// Receiving-flow step 7 (`protocol-core/joining.md`) for the state a Welcome
@@ -1853,28 +1851,13 @@ fn is_known_group_component(component_id: AppComponentId) -> bool {
         && !NEVER_REQUIRED_APP_COMPONENTS.contains(&component_id)
 }
 
-pub(crate) fn ratchet_tree_nodes(
-    tree: openmls::treesync::RatchetTree,
-) -> Result<Vec<Option<Node>>, EngineError> {
-    // RatchetTree intentionally keeps its node vector private. Its stable
-    // serde representation exposes the same public Node enum that MDK already
-    // uses for cold-path proof and capability validation.
-    let value = serde_json::to_value(tree)
-        .map_err(|error| EngineError::Backend(format!("export ratchet tree: {error}")))?;
-    serde_json::from_value(value)
-        .map_err(|error| EngineError::Backend(format!("decode ratchet tree: {error}")))
-}
-
-pub(crate) fn ratchet_tree_leaves(
-    tree: openmls::treesync::RatchetTree,
-) -> Result<Vec<LeafNode>, EngineError> {
-    Ok(ratchet_tree_nodes(tree)?
-        .into_iter()
-        .filter_map(|node| match node {
-            Some(Node::LeafNode(leaf)) => Some(*leaf),
-            _ => None,
-        })
-        .collect())
+/// Each non-blank leaf of `group`'s ratchet tree with its leaf index, in
+/// leaf order: the leaves `export_ratchet_tree` would export, borrowed from
+/// the loaded tree instead of copied out of an exported one.
+pub(crate) fn group_tree_leaves(
+    group: &MlsGroup,
+) -> impl Iterator<Item = (LeafNodeIndex, &LeafNode)> {
+    group.public_group().treesync().full_leaves()
 }
 
 /// Deduplicated account identifiers for current leaves that have not yet
@@ -1893,9 +1876,9 @@ pub(crate) fn app_component_support_blockers(
 ) -> Result<Vec<MemberId>, EngineError> {
     let mut seen = std::collections::HashSet::new();
     let mut blockers = Vec::new();
-    for leaf in ratchet_tree_leaves(group.export_ratchet_tree())? {
-        if !app_components_of_leaf(&leaf)?.contains(component_id) {
-            let member = crate::identity::validated_member_id_of_leaf(&leaf)?;
+    for (_, leaf) in group_tree_leaves(group) {
+        if !app_components_of_leaf(leaf)?.contains(component_id) {
+            let member = crate::identity::validated_member_id_of_leaf(leaf)?;
             if seen.insert(member.clone()) {
                 blockers.push(member);
             }
@@ -1904,26 +1887,14 @@ pub(crate) fn app_component_support_blockers(
     Ok(blockers)
 }
 
-fn indexed_ratchet_tree_leaves(
-    tree: openmls::treesync::RatchetTree,
-) -> Result<BTreeMap<u32, LeafNode>, EngineError> {
-    let mut leaves = BTreeMap::new();
-    for (node_index, node) in ratchet_tree_nodes(tree)?.into_iter().enumerate() {
-        if let Some(Node::LeafNode(leaf)) = node {
-            let leaf_index = u32::try_from(node_index / 2)
-                .map_err(|_| EngineError::Backend("ratchet tree index overflow".into()))?;
-            leaves.insert(leaf_index, *leaf);
-        }
-    }
-    Ok(leaves)
-}
-
 fn conceptual_resulting_leaves(
     group: &MlsGroup,
     staged: &StagedCommit,
     committer_index: LeafNodeIndex,
 ) -> Result<Vec<LeafNode>, EngineError> {
-    let mut leaves = indexed_ratchet_tree_leaves(group.export_ratchet_tree())?;
+    let mut leaves = group_tree_leaves(group)
+        .map(|(index, leaf)| (index.u32(), leaf.clone()))
+        .collect::<BTreeMap<_, _>>();
     for remove in staged.remove_proposals() {
         leaves.remove(&remove.remove_proposal().removed().u32());
     }
@@ -2584,6 +2555,80 @@ mod tests {
             Extension::AppDataDictionary(AppDataDictionaryExtension::new(dictionary)),
         ])
         .unwrap()
+    }
+
+    /// `group_tree_leaves` borrows exactly the leaves, at exactly the leaf
+    /// indices and with the same contents, that the exported ratchet tree's
+    /// serde form carries, across a blank middle leaf and trimmed trailing
+    /// blanks.
+    #[test]
+    fn group_tree_leaves_match_the_exported_ratchet_tree() {
+        use crate::engine::DEFAULT_CIPHERSUITE;
+        use openmls::prelude::{
+            BasicCredential, CredentialWithKey, KeyPackage, MlsGroupCreateConfig,
+        };
+        use openmls::treesync::Node;
+        use openmls_basic_credential::SignatureKeyPair;
+
+        let provider = openmls_rust_crypto::OpenMlsRustCrypto::default();
+        let member = |name: &[u8]| {
+            let signer = SignatureKeyPair::new(DEFAULT_CIPHERSUITE.signature_algorithm()).unwrap();
+            let credential = CredentialWithKey {
+                credential: BasicCredential::new(name.to_vec()).into(),
+                signature_key: signer.public().into(),
+            };
+            (signer, credential)
+        };
+        let (signer, credential) = member(b"alice");
+        let mut group = MlsGroup::new(
+            &provider,
+            &signer,
+            &MlsGroupCreateConfig::builder()
+                .ciphersuite(DEFAULT_CIPHERSUITE)
+                .build(),
+            credential,
+        )
+        .unwrap();
+        let key_packages = [b"bob".as_slice(), b"carol", b"dave"].map(|name| {
+            let (signer, credential) = member(name);
+            KeyPackage::builder()
+                .build(DEFAULT_CIPHERSUITE, &provider, &signer, credential)
+                .unwrap()
+                .key_package()
+                .clone()
+        });
+        group
+            .add_members(&provider, &signer, &key_packages)
+            .unwrap();
+        group.merge_pending_commit(&provider).unwrap();
+        group
+            .remove_members(
+                &provider,
+                &signer,
+                &[LeafNodeIndex::new(1), LeafNodeIndex::new(3)],
+            )
+            .unwrap();
+        group.merge_pending_commit(&provider).unwrap();
+
+        let exported: Vec<Option<Node>> =
+            serde_json::from_value(serde_json::to_value(group.export_ratchet_tree()).unwrap())
+                .unwrap();
+        let reference = exported
+            .into_iter()
+            .enumerate()
+            .filter_map(|(node_index, node)| match node {
+                Some(Node::LeafNode(leaf)) => Some((u32::try_from(node_index / 2).unwrap(), *leaf)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let borrowed = group_tree_leaves(&group)
+            .map(|(index, leaf)| (index.u32(), leaf.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            borrowed.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        assert_eq!(borrowed, reference);
     }
 
     /// Build the group-creation `app_data_dictionary` for `required` with no

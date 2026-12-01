@@ -491,20 +491,12 @@ impl<S: StorageProvider> Engine<S> {
                 .as_slice(),
         )
         .into();
-        let nodes = crate::app_components::ratchet_tree_nodes(group.export_ratchet_tree())?;
-        let (leaf_index, leaf) = nodes
-            .iter()
-            .step_by(2)
-            .enumerate()
-            .find_map(|(index, node)| match node {
-                Some(openmls::treesync::Node::LeafNode(leaf))
-                    if <[u8; 32]>::from(Sha256::digest(leaf.signature_key().as_slice()))
-                        == *device_key_hash =>
-                {
-                    u32::try_from(index).ok().map(|index| (index, leaf))
-                }
-                _ => None,
+        let (leaf_index, leaf) = crate::app_components::group_tree_leaves(group)
+            .find(|(_, leaf)| {
+                <[u8; 32]>::from(Sha256::digest(leaf.signature_key().as_slice()))
+                    == *device_key_hash
             })
+            .map(|(index, leaf)| (index.u32(), leaf))
             .ok_or_else(|| EngineError::UnknownMember {
                 group_id: group_id.clone(),
                 member: member.clone(),
