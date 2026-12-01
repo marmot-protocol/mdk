@@ -1028,7 +1028,11 @@ Create an MLS group with `name` and the available members (`npub` or hex account
 
 **Current.**
 
-Create a group with founding options, returning the same optional group id and ordered member outcomes as `create_group`. A nonzero retention value is written into the founding MLS state and Welcome; it does not emit a follow-up retention commit or publication.
+Create a group with founding options, returning the same optional group id and ordered member outcomes as `create_group`.
+
+Use `initialAdmins` to grant founding members admin rights in the first Welcome. The creator is always an admin and may appear in `initialAdmins`. Keep the creator out of `memberRefs`. Each other admin must appear in `memberRefs`. An invitee the runtime could not include receives no role. Check that the invitee's `memberOutcomes` entry is `Selected` before showing the admin grant as successful. Omitting `initialAdmins` leaves the creator as the sole admin.
+
+A nonzero retention value is written into the founding MLS state and Welcome; it does not emit a follow-up retention commit or publication.
 
 ### `Marmot::create_group_detailed`
 
@@ -1040,7 +1044,7 @@ Return ordered member outcomes and an optional created group containing the exac
 
 **Current.**
 
-Create a group with founding options, returning ordered member outcomes and an optional created group with the durable chat-list row. No group is created when a nonempty request has no available members.
+Create a group with the same founding options as `create_group_with_options`, returning ordered member outcomes and an optional created group with the durable chat-list row. No group is created when a nonempty request has no available members.
 
 ### `Marmot::create_group_with_initial_image`
 
