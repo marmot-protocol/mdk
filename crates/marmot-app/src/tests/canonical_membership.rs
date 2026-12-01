@@ -1757,6 +1757,30 @@ async fn assert_managed_worker_retains_activity(late_checkpoint: bool) {
         .retry_group_convergence("alice", &group)
         .await
         .unwrap();
+    let maintenance_snapshot = || {
+        runtime
+            .app_performance_snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|snapshot| {
+                snapshot.operation == crate::RuntimePerformanceOperation::WorkerMaintenanceDue
+            })
+            .expect("every runtime operation is exported")
+    };
+    // Each worker runs an initial startup maintenance pass. Wait for it to
+    // finish before installing the fault, so it cannot complete during the
+    // bounded-retry window below and look like a maintenance-driven recovery
+    // (mdk#3351).
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while {
+            let snapshot = maintenance_snapshot();
+            snapshot.completed == 0 || snapshot.in_flight > 0
+        } {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker must finish its startup maintenance pass");
     let baseline = timeline.take_snapshot().messages.len();
     let fault = if late_checkpoint {
         "CREATE TRIGGER fail_live_activity BEFORE INSERT ON account_groups WHEN NEW.profile_name = 'surviving worker rename' BEGIN SELECT RAISE(FAIL, 'injected late checkpoint'); END;"
@@ -1817,17 +1841,7 @@ async fn assert_managed_worker_retains_activity(late_checkpoint: bool) {
     tokio::time::sleep(Duration::from_millis(300)).await;
     // A maintenance pass also reaches the activity, by replaying the
     // delivery; count it so a delivery that waited for one fails.
-    let ticks = || {
-        runtime
-            .app_performance_snapshot()
-            .runtime_operations
-            .into_iter()
-            .find(|snapshot| {
-                snapshot.operation == crate::RuntimePerformanceOperation::WorkerMaintenanceDue
-            })
-            .expect("every runtime operation is exported")
-            .completed
-    };
+    let ticks = || maintenance_snapshot().completed;
     let ticks_before = ticks();
     connection
         .execute_batch("DROP TRIGGER fail_live_activity")
