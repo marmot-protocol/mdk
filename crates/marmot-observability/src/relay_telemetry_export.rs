@@ -1917,10 +1917,29 @@ impl RelayTelemetryExporter {
 #[cfg(feature = "otlp-export")]
 type ExportPerformanceSnapshot = (AppPerformanceSnapshot, crate::app_telemetry::DurationSums);
 
+// Precision changes affect only an app/runtime histogram, not the collection
+// epoch of unrelated relay counters. Carry its own start time through encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
+struct ExportStartTimes {
+    default: std::time::SystemTime,
+    histograms: std::collections::BTreeMap<&'static str, std::time::SystemTime>,
+}
+
+#[cfg(any(test, feature = "otlp-export"))]
+impl ExportStartTimes {
+    fn new(started: std::time::SystemTime) -> Self {
+        Self {
+            default: started,
+            histograms: Default::default(),
+        }
+    }
+}
+
 #[derive(Clone)]
 #[cfg_attr(not(feature = "otlp-export"), allow(dead_code))]
 struct ExportCollectionPeriod {
-    started: std::time::SystemTime,
+    started: ExportStartTimes,
     baseline: RelayTelemetryExportBatch,
     previous: RelayTelemetryExportBatch,
     baseline_sums_us: crate::app_telemetry::DurationSums,
@@ -2068,11 +2087,11 @@ mod otlp {
     ///
     /// Counters become monotonic cumulative sums, gauges become gauges, and
     /// histograms become cumulative OTLP histograms carrying the same bucket
-    /// edges as the device-local snapshots (cumulative since `start_ns`).
+    /// edges as the device-local snapshots (cumulative since the corresponding collection start).
     pub(super) fn to_request(
         batch: &RelayTelemetryExportBatch,
         resource: &RelayTelemetryResource,
-        start_ns: u64,
+        started: &super::ExportStartTimes,
         now_ns: u64,
     ) -> ExportMetricsServiceRequest {
         let metrics = batch
@@ -2080,6 +2099,20 @@ mod otlp {
             .iter()
             .map(|point| {
                 let attributes = point_attributes(point);
+                let start_ns = unix_nano(
+                    if matches!(point.value, ExportMetricValue::Histogram(_))
+                        && point.relay.is_none()
+                        && point.failure.is_none()
+                    {
+                        started
+                            .histograms
+                            .get(point.name)
+                            .copied()
+                            .unwrap_or(started.default)
+                    } else {
+                        started.default
+                    },
+                );
                 let data = match &point.value {
                     ExportMetricValue::Counter(value) => metric::Data::Sum(Sum {
                         data_points: vec![NumberDataPoint {
@@ -2160,7 +2193,7 @@ mod otlp {
         metrics_url: &str,
         resource: &RelayTelemetryResource,
         authorization_bearer_token: &str,
-        started_at: SystemTime,
+        started_at: &super::ExportStartTimes,
         permit: &crate::DiagnosticsPermit,
     ) -> Result<(), RelayExportError> {
         push_with_resolver(
@@ -2180,7 +2213,7 @@ mod otlp {
         metrics_url: &str,
         resource: &RelayTelemetryResource,
         authorization_bearer_token: &str,
-        started_at: SystemTime,
+        started_at: &super::ExportStartTimes,
         resolver: F,
         permit: &crate::DiagnosticsPermit,
     ) -> Result<(), RelayExportError>
@@ -2204,12 +2237,7 @@ mod otlp {
                 return Err(RelayExportError::Request);
             }
             let client = pin.build_client().map_err(|_| RelayExportError::Request)?;
-            let request = to_request(
-                batch,
-                resource,
-                unix_nano(started_at),
-                unix_nano(SystemTime::now()),
-            );
+            let request = to_request(batch, resource, started_at, unix_nano(SystemTime::now()));
             let body = request.encode_to_vec();
             let request = client
                 .post(pin.url)
@@ -2276,7 +2304,7 @@ mod otlp {
                     &endpoint,
                     &test_resource(),
                     "bearer-secret",
-                    SystemTime::now(),
+                    &super::super::ExportStartTimes::new(SystemTime::now()),
                     |_, _| async { Ok(vec![addr.ip()]) },
                     &permit,
                 )
@@ -2627,7 +2655,7 @@ mod otlp {
                     "https://collector.example/metrics",
                     &test_resource(),
                     "token",
-                    SystemTime::now(),
+                    &super::super::ExportStartTimes::new(SystemTime::now()),
                     |_, _| async move {
                         tx.send(()).unwrap();
                         std::future::pending::<std::io::Result<Vec<std::net::IpAddr>>>().await
@@ -2658,7 +2686,7 @@ mod otlp {
                 "https://collector.example/metrics",
                 &test_resource(),
                 "token",
-                SystemTime::now(),
+                &super::super::ExportStartTimes::new(SystemTime::now()),
                 |_, _| -> std::future::Ready<std::io::Result<Vec<std::net::IpAddr>>> {
                     panic!("a stale grant reached DNS")
                 },
@@ -2883,7 +2911,9 @@ mod otlp {
                     os_version: "17.5".to_owned(),
                     device_model_identifier: Some("iPhone15,3".to_owned()),
                 },
-                100,
+                &super::super::ExportStartTimes::new(
+                    SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(100),
+                ),
                 200,
             );
             let resource = request.resource_metrics[0].resource.as_ref().unwrap();
@@ -3049,13 +3079,14 @@ mod otlp {
             let (delta, started) =
                 exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
             let start_ns = started
+                .default
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos() as u64;
             let request = to_request(
                 &delta,
                 &test_resource(),
-                start_ns,
+                &started,
                 start_ns.saturating_add(1),
             );
             let decoded = ExportMetricsServiceRequest::decode(request.encode_to_vec().as_slice())
@@ -3193,7 +3224,7 @@ impl RelayTelemetryExporter {
             &endpoint,
             resource,
             authorization_bearer_token,
-            started_at,
+            &started_at,
             &self.permit,
         )
         .await
@@ -3362,37 +3393,35 @@ impl RelayTelemetryExporter {
         &self,
         current: RelayTelemetryExportBatch,
         sums_us: &crate::app_telemetry::DurationSums,
-    ) -> (RelayTelemetryExportBatch, std::time::SystemTime) {
+    ) -> (RelayTelemetryExportBatch, ExportStartTimes) {
         let mut state = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         let reset = state.as_ref().is_some_and(|period| {
             current.points.iter().any(|point| {
+                // App/runtime histograms with precise history reset individually.
+                if point.relay.is_none()
+                    && point.failure.is_none()
+                    && matches!(point.value, ExportMetricValue::Histogram(_))
+                    && (sums_us.contains_key(point.name)
+                        || period.previous_sums_us.contains_key(point.name)
+                        || period.started.histograms.contains_key(point.name))
+                {
+                    return false;
+                }
                 period
                     .previous
                     .points
                     .iter()
-                    .chain(period.baseline.points.iter())
                     .find(|old| {
                         old.name == point.name
                             && old.relay == point.relay
                             && old.failure == point.failure
                     })
-                    .is_some_and(|old| {
-                        metric_reset(&point.value, &old.value)
-                            || match (
-                                sums_us.get(point.name),
-                                period.previous_sums_us.get(point.name),
-                            ) {
-                                (Some(sum), Some(previous)) => sum < previous,
-                                (None, None) => false,
-                                // Switching precise/legacy inputs starts a fresh collection period.
-                                _ => true,
-                            }
-                    })
+                    .is_some_and(|old| metric_reset(&point.value, &old.value))
             })
         });
         if state.is_none() || reset {
             *state = Some(ExportCollectionPeriod {
-                started: std::time::SystemTime::now(),
+                started: ExportStartTimes::new(std::time::SystemTime::now()),
                 baseline: current.clone(),
                 previous: current.clone(),
                 baseline_sums_us: sums_us.clone(),
@@ -3400,20 +3429,55 @@ impl RelayTelemetryExporter {
             });
         }
         let period = state.as_mut().expect("initialized export baseline");
-        let started = period.started;
-        period.previous_sums_us.extend(sums_us);
-        for (&name, &sum) in sums_us {
-            period.baseline_sums_us.entry(name).or_insert(sum);
-        }
         for point in &current.points {
             if let Some(old) = period.previous.points.iter_mut().find(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
             }) {
+                let precise = sums_us.get(point.name);
+                let previous = period.previous_sums_us.get(point.name);
+                if point.relay.is_none()
+                    && point.failure.is_none()
+                    && matches!(point.value, ExportMetricValue::Histogram(_))
+                    && (precise.is_some()
+                        || previous.is_some()
+                        || period.started.histograms.contains_key(point.name))
+                    && (metric_reset(&point.value, &old.value)
+                        || match (precise, previous) {
+                            (Some(sum), Some(previous)) => sum < previous,
+                            (None, None) => false,
+                            _ => true,
+                        })
+                {
+                    // Rebase only this histogram, including its OTLP start time.
+                    // A legacy snapshot cannot recover the precise baseline fraction.
+                    if let Some(base) = period.baseline.points.iter_mut().find(|base| {
+                        base.name == point.name
+                            && base.relay == point.relay
+                            && base.failure == point.failure
+                    }) {
+                        *base = point.clone();
+                    }
+                    period.baseline_sums_us.remove(point.name);
+                    period
+                        .started
+                        .histograms
+                        .insert(point.name, std::time::SystemTime::now());
+                }
                 *old = point.clone();
             } else {
                 period.previous.points.push(point.clone());
             }
+            match sums_us.get(point.name) {
+                Some(&sum) => {
+                    period.previous_sums_us.insert(point.name, sum);
+                    period.baseline_sums_us.entry(point.name).or_insert(sum);
+                }
+                None => {
+                    period.previous_sums_us.remove(point.name);
+                }
+            }
         }
+        let started = period.started.clone();
         let baseline = &mut period.baseline;
         let mut output = current.clone();
         for point in &mut output.points {

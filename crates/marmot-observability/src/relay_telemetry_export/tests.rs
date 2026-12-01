@@ -954,7 +954,7 @@ fn collection_period_subtracts_history_and_detects_resets_against_previous_sampl
     // Still above the original baseline, but below the previous sample: a source reset.
     let (reset, reset_start) =
         exporter.since_baseline(batch(15, 6, vec![3, 4], 100), &Default::default());
-    assert!(reset_start >= later_start);
+    assert!(reset_start.default >= later_start.default);
     assert_eq!(reset.points[2].value, ExportMetricValue::Gauge(0.0));
     assert_eq!(reset.points[3].value, ExportMetricValue::Counter(0));
     let mut next = batch(16, 6, vec![3, 5], 120);
@@ -1490,10 +1490,13 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
         crate::product_analytics::test_permit(),
     )
     .unwrap();
+    let one_shot = exporter.clone();
+    let mut collection_start = None;
+    let mut histogram_start = None;
     let mut telemetry = AppPerformanceTelemetry::default();
     // The second sample replaces the source with a lower precise sum but unchanged
     // rounded sum and count. It must establish a new baseline even at that precision.
-    for (replace, sample_us, precise, expected_count, expected_ms) in [
+    for (step, (replace, sample_us, precise, expected_count, expected_ms)) in [
         (false, 1_500, true, 0, 0),
         (true, 1_250, true, 0, 0),
         (false, 1_000, true, 1, 1),
@@ -1502,7 +1505,10 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
         (false, 1_000, false, 1, 1),
         (false, 0, true, 0, 0),
         (false, 500, true, 1, 0),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if replace {
             telemetry = AppPerformanceTelemetry::default();
         }
@@ -1518,10 +1524,67 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
         } else {
             (telemetry.snapshot(), Default::default())
         };
-        let batch = exporter
+        let mut batch = exporter
             .build_batch_with_app_performance(None, Some(snapshot))
             .await;
-        let (delta, _) = exporter.since_baseline(batch, &sums);
+        // Relay activity keeps increasing while a clone alternates one-shot
+        // rounded snapshots with the periodic worker's precise snapshots.
+        let relay_total = 20 + step as u64 * 3;
+        batch.points.push(ExportMetricPoint {
+            name: metric_names::DELIVERY_COUNT,
+            relay: Some("wss://relay.example".into()),
+            failure: None,
+            value: ExportMetricValue::Counter(relay_total),
+        });
+        batch
+            .points
+            .iter_mut()
+            .find(|p| p.name == metric_names::CROSS_RELAY_SPREAD)
+            .unwrap()
+            .value = ExportMetricValue::Histogram(ExportHistogram {
+            bounds_ms: vec![1],
+            bucket_counts: vec![relay_total],
+            overflow_count: 0,
+            sum_ms: relay_total,
+        });
+        let caller = if precise { &exporter } else { &one_shot };
+        let before_capture = std::time::SystemTime::now();
+        let (delta, started) = caller.since_baseline(batch, &sums);
+        let after_capture = std::time::SystemTime::now();
+        let app_start = started
+            .histograms
+            .get(metric_names::APP_START_DURATION)
+            .copied()
+            .unwrap_or(started.default);
+        if matches!(step, 0 | 1 | 4 | 6) {
+            assert!(before_capture <= app_start && app_start <= after_capture);
+            histogram_start = Some(app_start);
+        } else {
+            assert_eq!(Some(app_start), histogram_start);
+        }
+        assert_eq!(
+            *collection_start.get_or_insert(started.default),
+            started.default
+        );
+        let relay = delta
+            .points
+            .iter()
+            .find(|p| {
+                p.name == metric_names::DELIVERY_COUNT
+                    && p.relay.as_deref() == Some("wss://relay.example")
+            })
+            .unwrap();
+        assert_eq!(relay.value, ExportMetricValue::Counter(step as u64 * 3));
+        let relay_hist = delta
+            .points
+            .iter()
+            .find(|p| p.name == metric_names::CROSS_RELAY_SPREAD)
+            .unwrap();
+        let ExportMetricValue::Histogram(relay_hist) = &relay_hist.value else {
+            panic!("expected relay histogram");
+        };
+        assert_eq!(relay_hist.bucket_counts, vec![step as u64 * 3]);
+        assert_eq!(relay_hist.sum_ms, step as u64 * 3);
         let point = delta
             .points
             .iter()
@@ -1532,7 +1595,60 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
         };
         assert_eq!(hist.bucket_counts.iter().sum::<u64>(), expected_count);
         assert_eq!(hist.sum_ms, expected_ms);
+        #[cfg(feature = "otlp-export")]
+        {
+            use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
+            let epoch_ns = |time: std::time::SystemTime| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64
+            };
+            let request = super::otlp::to_request(
+                &delta,
+                &runtime_config().resource.unwrap(),
+                &started,
+                epoch_ns(std::time::SystemTime::now()),
+            );
+            let points = &request.resource_metrics[0].scope_metrics[0].metrics;
+            let relay = points
+                .iter()
+                .find(|p| p.name == metric_names::DELIVERY_COUNT)
+                .unwrap();
+            let Some(metric::Data::Sum(relay)) = &relay.data else {
+                panic!("expected wire counter");
+            };
+            assert_eq!(
+                relay.data_points[0].start_time_unix_nano,
+                epoch_ns(collection_start.unwrap())
+            );
+            assert_eq!(
+                relay.data_points[0].value,
+                Some(number_data_point::Value::AsInt(step as i64 * 3))
+            );
+            let app = points
+                .iter()
+                .find(|p| p.name == metric_names::APP_START_DURATION)
+                .unwrap();
+            let Some(metric::Data::Histogram(app)) = &app.data else {
+                panic!("expected wire histogram");
+            };
+            let expected_start = started
+                .histograms
+                .get(metric_names::APP_START_DURATION)
+                .copied()
+                .unwrap_or(started.default);
+            assert_eq!(
+                app.data_points[0].start_time_unix_nano,
+                epoch_ns(expected_start)
+            );
+            assert_eq!(app.data_points[0].count, expected_count);
+            assert_eq!(app.data_points[0].sum, Some(expected_ms as f64));
+        }
         // An absent optional source must not discard its baseline.
-        exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
+        let mut absent = exporter.build_batch(None).await;
+        absent
+            .points
+            .retain(|p| p.name != metric_names::CROSS_RELAY_SPREAD);
+        exporter.since_baseline(absent, &Default::default());
     }
 }

@@ -3,7 +3,6 @@
 //! Observations own no runtime resources and never change scheduling. Dropping
 //! one records cancellation, including cancellation before a queued command runs.
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // Only age tracking is capped; all starts, outcomes and active counts remain exact.
 const TRACKED_STARTS: usize = 64;
@@ -359,26 +358,15 @@ fn millis(duration: Duration) -> u64 {
     duration.as_millis().min(u64::MAX as u128) as u64
 }
 
-// Completed-only hot paths do not need live-start tracking or a mutex. Each
-// closed operation owns its counters; no lock serializes unrelated operations.
+// Each operation has a separate completed-only lock, independent of live-start
+// tracking. Counts, buckets and sums enter a snapshot as one complete sample.
 #[derive(Debug, Default)]
 struct CompletedState {
-    outcomes: [AtomicU64; 5],
-    buckets: [AtomicU64; APP_DURATION_BUCKET_BOUNDS_MS.len()],
-    overflow: AtomicU64,
-    sum_us: AtomicU64,
+    outcomes: [u64; 5],
+    duration: DurationHistogram,
 }
 impl CompletedState {
-    fn record(&self, outcome: Outcome, duration: Duration) {
-        let bucket =
-            duration_bucket_index(duration).map_or(&self.overflow, |index| &self.buckets[index]);
-        bucket.fetch_add(1, Ordering::Relaxed);
-        let delta_us = duration_micros(duration);
-        let _ = self
-            .sum_us
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
-                Some(sum.saturating_add(delta_us))
-            });
+    fn record(&mut self, outcome: Outcome, duration: Duration) {
         let index = match outcome {
             Outcome::Success => 0,
             Outcome::Failure => 1,
@@ -386,13 +374,11 @@ impl CompletedState {
             Outcome::Timeout => 3,
             Outcome::NotReady => 4,
         };
-        self.outcomes[index].fetch_add(1, Ordering::Relaxed);
+        self.outcomes[index] += 1;
+        self.duration.record(duration);
     }
     fn add_to(&self, snapshot: &mut RuntimePerformanceSnapshot, observed_sum_us: u64) -> u64 {
-        let [successes, failures, cancelled, timeouts, not_ready] = self
-            .outcomes
-            .each_ref()
-            .map(|count| count.load(Ordering::Relaxed));
+        let [successes, failures, cancelled, timeouts, not_ready] = self.outcomes;
         let completed = successes + failures + cancelled + timeouts + not_ready;
         snapshot.started += completed;
         snapshot.completed += completed;
@@ -401,11 +387,16 @@ impl CompletedState {
         snapshot.cancelled += cancelled;
         snapshot.timeouts += timeouts;
         snapshot.not_ready += not_ready;
-        for (bucket, count) in snapshot.duration_ms.buckets.iter_mut().zip(&self.buckets) {
-            bucket.count += count.load(Ordering::Relaxed);
+        for (bucket, count) in snapshot
+            .duration_ms
+            .buckets
+            .iter_mut()
+            .zip(&self.duration.buckets)
+        {
+            bucket.count += count;
         }
-        snapshot.duration_ms.overflow_count += self.overflow.load(Ordering::Relaxed);
-        let sum_us = observed_sum_us.saturating_add(self.sum_us.load(Ordering::Relaxed));
+        snapshot.duration_ms.overflow_count += self.duration.overflow;
+        let sum_us = observed_sum_us.saturating_add(self.duration.sum_us);
         snapshot.duration_ms.sum_ms = sum_us / 1_000;
         sum_us
     }
@@ -414,7 +405,7 @@ impl CompletedState {
 #[derive(Debug, Default)]
 struct OperationTelemetry {
     observed: Mutex<OperationState>,
-    recorded: CompletedState,
+    recorded: Mutex<CompletedState>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeTelemetry(
@@ -456,10 +447,10 @@ impl RuntimeTelemetry {
                 let state = self.operation(*op);
                 let observed = state.observed.lock().unwrap_or_else(|e| e.into_inner());
                 let mut snapshot = observed.snapshot(*op);
-                // Atomic completed-only fields are independently sampled. Counts
-                // are never lost, but a concurrent record may straddle a snapshot.
                 let sum_us = state
                     .recorded
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .add_to(&mut snapshot, observed.duration.sum_us);
                 if let Some(sums) = sums.as_deref_mut() {
                     sums.insert(op.metric_names()[7], sum_us);
@@ -570,6 +561,8 @@ impl AppPerformanceTelemetry {
         self.runtime
             .operation(operation)
             .recorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .record(outcome, duration);
     }
 }
@@ -604,6 +597,8 @@ mod tests {
         let telemetry = AppPerformanceTelemetry::default();
         let recorder = crate::PerformanceRecorder::from(&telemetry);
         let operation = RuntimePerformanceOperation::StorageConnectionWait;
+        let boundary = std::sync::Barrier::new(6);
+        let mut captures = Vec::new();
         std::thread::scope(|scope| {
             for outcome in [
                 Outcome::Success,
@@ -613,13 +608,49 @@ mod tests {
                 Outcome::NotReady,
             ] {
                 let recorder = &recorder;
+                let boundary = &boundary;
                 scope.spawn(move || {
-                    for _ in 0..1_000 {
-                        recorder.record_runtime(operation, Duration::from_millis(2), outcome);
+                    for _ in 0..100 {
+                        boundary.wait();
+                        for _ in 0..10 {
+                            recorder.record_runtime(operation, Duration::from_micros(750), outcome);
+                        }
+                        boundary.wait();
                     }
                 });
             }
+            for _ in 0..100 {
+                boundary.wait();
+                for _ in 0..4 {
+                    let (snapshot, sums) = telemetry.snapshot_for_export();
+                    let sample = snapshot
+                        .runtime_operations
+                        .iter()
+                        .find(|s| s.operation == operation)
+                        .unwrap();
+                    let count = sample.duration_ms.sample_count();
+                    let sum = sums[operation.metric_names()[7]];
+                    captures.push((
+                        sample.completed,
+                        sample.successes
+                            + sample.failures
+                            + sample.cancelled
+                            + sample.timeouts
+                            + sample.not_ready,
+                        count,
+                        sum,
+                    ));
+                }
+                boundary.wait();
+            }
         });
+        // Assert after joining so a regression cannot strand writers at a barrier.
+        // Every capture is a possible export baseline: no partial sample may cross it.
+        for (completed, outcomes, count, sum) in captures {
+            assert_eq!(completed, count);
+            assert_eq!(outcomes, count);
+            assert_eq!(sum, count * 750);
+        }
         let snapshot = telemetry
             .runtime
             .snapshot()
@@ -640,12 +671,11 @@ mod tests {
             ],
             [1_000; 5]
         );
-        assert_eq!(snapshot.duration_ms.buckets[1].count, 5_000);
-        assert_eq!(snapshot.duration_ms.sum_ms, 10_000);
+        assert_eq!(snapshot.duration_ms.buckets[0].count, 5_000);
+        assert_eq!(snapshot.duration_ms.sum_ms, 3_750);
         assert_eq!(snapshot.duration_ms.overflow_count, 0);
 
-        // The completed-only path uses a separate histogram implementation;
-        // externally supplied host durations must saturate there as well.
+        // Externally supplied host durations must saturate on the completed path too.
         recorder.record_runtime(operation, Duration::MAX, Outcome::Success);
         recorder.record_runtime(operation, Duration::from_millis(2), Outcome::Success);
         let saturated = telemetry
@@ -656,7 +686,8 @@ mod tests {
             .unwrap();
         assert_eq!(saturated.duration_ms.sum_ms, u64::MAX / 1_000);
         assert_eq!(saturated.duration_ms.overflow_count, 1);
-        assert_eq!(saturated.duration_ms.buckets[1].count, 5_001);
+        assert_eq!(saturated.duration_ms.buckets[0].count, 5_000);
+        assert_eq!(saturated.duration_ms.buckets[1].count, 1);
         assert_eq!(
             (saturated.started, saturated.completed, saturated.successes),
             (5_002, 5_002, 1_002)
