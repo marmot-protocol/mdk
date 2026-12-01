@@ -184,6 +184,7 @@ pub(crate) fn select_chat_presentation(
         avatar_source,
         peer_id: peer,
         resolution,
+        agent_session: input.agent_session.clone(),
     }
 }
 
@@ -298,6 +299,7 @@ mod tests {
     }
     fn input(name: &str) -> ChatPresentationInput {
         ChatPresentationInput {
+            agent_session: None,
             group_id_hex: "11".repeat(16),
             row_epoch: vec![1; 16],
             source_version: ChatPresentationVersion {

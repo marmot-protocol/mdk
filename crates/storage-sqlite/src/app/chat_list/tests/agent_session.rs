@@ -1,0 +1,572 @@
+//! The latest agent session title on chat-list rows (mdk#3892).
+use super::*;
+use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_DELETE, MARMOT_APP_EVENT_KIND_EDIT};
+
+const AGENT_A: &str = "a1";
+const AGENT_B: &str = "b2";
+
+fn id(byte: char) -> String {
+    byte.to_string().repeat(64)
+}
+
+fn tag(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).to_owned()).collect()
+}
+
+/// The tags of one version of an agent item whose `fields` JSON is given.
+fn item_tags(version: u64, fields: &str) -> Vec<Vec<String>> {
+    vec![
+        tag(&["v", &version.to_string()]),
+        tag(&["state", "running"]),
+        tag(&["title", "Session"]),
+        tag(&["harness", "codex"]),
+        tag(&["item_id", "item-1"]),
+        tag(&["seq", "1"]),
+        tag(&["fields", fields]),
+    ]
+}
+
+fn session_fields(title: &str) -> String {
+    format!(r#"{{"type":"session","body":{{"title":"{title}"}}}}"#)
+}
+
+fn app_event(
+    message_id: &str,
+    sender: &str,
+    at: u64,
+    kind: u64,
+    tags: Vec<Vec<String>>,
+) -> StoredAppEvent {
+    StoredAppEvent {
+        kind,
+        tags,
+        ..chat(message_id, sender, at, "")
+    }
+}
+
+fn session(message_id: &str, sender: &str, at: u64, version: u64, title: &str) -> StoredAppEvent {
+    app_event(
+        message_id,
+        sender,
+        at,
+        cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+        item_tags(version, &session_fields(title)),
+    )
+}
+
+fn session_edit(
+    message_id: &str,
+    target: &str,
+    sender: &str,
+    at: u64,
+    version: u64,
+    title: &str,
+) -> StoredAppEvent {
+    let mut tags = vec![tag(&["e", target])];
+    tags.extend(item_tags(version, &session_fields(title)));
+    app_event(message_id, sender, at, MARMOT_APP_EVENT_KIND_EDIT, tags)
+}
+
+fn tool(message_id: &str, sender: &str, at: u64, version: u64) -> StoredAppEvent {
+    app_event(
+        message_id,
+        sender,
+        at,
+        cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+        item_tags(
+            version,
+            r#"{"type":"tool","body":{"title":"Not a session"}}"#,
+        ),
+    )
+}
+
+fn delete(message_id: &str, target: &str, sender: &str, at: u64) -> StoredAppEvent {
+    app_event(
+        message_id,
+        sender,
+        at,
+        MARMOT_APP_EVENT_KIND_DELETE,
+        vec![tag(&["e", target])],
+    )
+}
+
+/// Record an event and refresh the row the way the runtime does: only for the
+/// messages the projection changed.
+fn apply(store: &SqliteAppStorage, event: &StoredAppEvent) -> ChatListRow {
+    let update = store.record_app_event(event).unwrap();
+    let changed = update
+        .changes
+        .iter()
+        .map(|change| match change {
+            crate::TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.clone(),
+            crate::TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.clone(),
+        })
+        .collect::<Vec<_>>();
+    store
+        .refresh_chat_list_row_for_messages(LOCAL, GROUP, &changed, &no_mentions)
+        .unwrap()
+        .expect("chat row")
+}
+
+fn store_with_row() -> SqliteAppStorage {
+    let store = setup_store().app_storage();
+    store
+        .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+        .unwrap();
+    store
+}
+
+fn titled(row: &ChatListRow) -> Option<(&str, u64, &str)> {
+    row.agent_session
+        .as_ref()
+        .map(|s| (s.title.as_str(), s.started_at, s.agent_pubkey_hex.as_str()))
+}
+
+/// A full rebuild reads what the incremental refresh stored.
+fn assert_rebuild_agrees(store: &SqliteAppStorage, row: &ChatListRow) {
+    store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
+    let rebuilt = store.chat_list_row(GROUP).unwrap().unwrap();
+    assert_eq!(rebuilt.agent_session, row.agent_session);
+}
+
+#[test]
+fn a_session_title_reaches_the_row_with_its_agent_and_time() {
+    let store = store_with_row();
+    assert_eq!(
+        store.chat_list_row(GROUP).unwrap().unwrap().agent_session,
+        None
+    );
+    let row = apply(&store, &session(&id('1'), AGENT_A, 100, 1, "A"));
+    assert_eq!(titled(&row), Some(("A", 100, AGENT_A)));
+    assert_eq!(store.chat_list_row(GROUP).unwrap().unwrap(), row);
+    // The chat's own title is untouched.
+    assert_eq!(row.title, "Marmot Lab");
+    assert_eq!(row.group_name, "Marmot Lab");
+    assert_rebuild_agrees(&store, &row);
+}
+
+#[test]
+fn an_edit_updates_the_title_and_an_older_version_leaves_it() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 2, "First"));
+    let row = apply(
+        &store,
+        &session_edit(&id('2'), &id('1'), AGENT_A, 110, 3, "Renamed"),
+    );
+    assert_eq!(titled(&row), Some(("Renamed", 100, AGENT_A)));
+    let row = apply(
+        &store,
+        &session_edit(&id('3'), &id('1'), AGENT_A, 120, 2, "Stale"),
+    );
+    assert_eq!(titled(&row), Some(("Renamed", 100, AGENT_A)));
+    assert_rebuild_agrees(&store, &row);
+}
+
+#[test]
+fn the_newest_session_across_agents_wins() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "From A"));
+    let row = apply(&store, &session(&id('2'), AGENT_B, 200, 1, "From B"));
+    assert_eq!(titled(&row), Some(("From B", 200, AGENT_B)));
+    // An older session arriving late does not take over.
+    let row = apply(&store, &session(&id('3'), AGENT_A, 150, 1, "Late A"));
+    assert_eq!(titled(&row), Some(("From B", 200, AGENT_B)));
+    assert_rebuild_agrees(&store, &row);
+}
+
+#[test]
+fn deleting_or_invalidating_the_newest_session_falls_back() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Oldest"));
+    apply(&store, &session(&id('2'), AGENT_B, 200, 1, "Middle"));
+    apply(&store, &session(&id('3'), AGENT_A, 300, 1, "Newest"));
+    let row = apply(&store, &delete(&id('d'), &id('3'), AGENT_A, 310));
+    assert_eq!(titled(&row), Some(("Middle", 200, AGENT_B)));
+    assert_rebuild_agrees(&store, &row);
+
+    let update = store
+        .invalidate_app_event_by_message_id(GROUP, &id('2'), "test")
+        .unwrap()
+        .expect("projection update");
+    let changed = update
+        .changes
+        .iter()
+        .map(|change| match change {
+            crate::TimelineMessageChange::Upsert { message, .. } => message.message_id_hex.clone(),
+            crate::TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.clone(),
+        })
+        .collect::<Vec<_>>();
+    let row = store
+        .refresh_chat_list_row_for_messages(LOCAL, GROUP, &changed, &no_mentions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(titled(&row), Some(("Oldest", 100, AGENT_A)));
+    assert_rebuild_agrees(&store, &row);
+
+    let row = apply(&store, &delete(&id('e'), &id('1'), AGENT_A, 320));
+    assert_eq!(row.agent_session, None);
+    assert_rebuild_agrees(&store, &row);
+}
+
+#[test]
+fn a_missing_blank_or_non_string_title_is_no_title() {
+    for (n, fields) in [
+        r#"{"type":"session","body":{}}"#,
+        r#"{"type":"session"}"#,
+        r#"{"type":"session","body":{"title":"   "}}"#,
+        r#"{"type":"session","body":{"title":7}}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let store = store_with_row();
+        // An older titled session does not fill in for the newest, untitled one.
+        apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Older"));
+        let row = apply(
+            &store,
+            &app_event(
+                &id('2'),
+                AGENT_A,
+                200,
+                cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+                item_tags(1, fields),
+            ),
+        );
+        assert_eq!(row.agent_session, None, "case {n}");
+        assert_rebuild_agrees(&store, &row);
+    }
+}
+
+#[test]
+fn other_agent_items_never_set_or_move_the_title() {
+    let store = store_with_row();
+    let row = apply(&store, &tool(&id('1'), AGENT_A, 100, 1));
+    assert_eq!(row.agent_session, None);
+    apply(&store, &session(&id('2'), AGENT_A, 110, 1, "Title"));
+    let row = apply(&store, &tool(&id('3'), AGENT_B, 300, 1));
+    assert_eq!(titled(&row), Some(("Title", 110, AGENT_A)));
+}
+
+#[test]
+fn session_items_leave_activity_unread_and_preview_alone() {
+    let without = store_with_row();
+    apply(&without, &chat("m1", REMOTE, 10, "hello"));
+    let before = apply(&without, &chat("m2", REMOTE, 20, "there"));
+
+    let with = store_with_row();
+    apply(&with, &chat("m1", REMOTE, 10, "hello"));
+    apply(&with, &session(&id('1'), AGENT_A, 15, 1, "Title"));
+    apply(&with, &chat("m2", REMOTE, 20, "there"));
+    let after = apply(&with, &session(&id('2'), AGENT_B, 30, 1, "Newer title"));
+    assert_eq!(titled(&after), Some(("Newer title", 30, AGENT_B)));
+
+    let strip = |mut row: ChatListRow| {
+        row.agent_session = None;
+        row.updated_at = 0;
+        row.conversation_created_at = 0;
+        row
+    };
+    assert_eq!(strip(after), strip(before));
+}
+
+#[test]
+fn a_session_in_one_group_leaves_other_rows_alone() {
+    let store = store_with_row();
+    let row = apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Here"));
+    assert_eq!(titled(&row), Some(("Here", 100, AGENT_A)));
+    // Another group's row reads no title.
+    let mut other = group();
+    other.group_id_hex = "22".to_owned();
+    store
+        .save_account_projection_state(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                groups: vec![group(), other],
+                ..StoredAccountState::default()
+            },
+            256,
+            MAX_FUTURE_SKEW_SECS,
+        )
+        .unwrap();
+    store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
+    assert_eq!(
+        store.chat_list_row("22").unwrap().unwrap().agent_session,
+        None
+    );
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Here", 100, AGENT_A))
+    );
+}
+
+#[test]
+fn rows_from_before_the_columns_fill_on_the_first_ensure() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
+    // The state a pre-0235 database is in after the migration: session items
+    // stored, no title on the row, an older projection version.
+    {
+        let conn = store.lock().unwrap();
+        conn.execute_batch(
+            "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
+                agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
+             UPDATE chat_list_projection_meta SET mention_counts_version = 5;",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store.chat_list_row(GROUP).unwrap().unwrap().agent_session,
+        None
+    );
+    store.ensure_chat_list_rows(LOCAL, &no_mentions).unwrap();
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Kept", 100, AGENT_A))
+    );
+}
+
+#[test]
+fn editing_an_older_session_brings_it_back_in_front() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "A"));
+    let row = apply(&store, &session(&id('2'), AGENT_B, 200, 1, "B"));
+    assert_eq!(titled(&row), Some(("B", 200, AGENT_B)));
+    let row = apply(
+        &store,
+        &session_edit(&id('3'), &id('1'), AGENT_A, 300, 2, "A renamed"),
+    );
+    assert_eq!(titled(&row), Some(("A renamed", 100, AGENT_A)));
+    assert_rebuild_agrees(&store, &row);
+
+    // Edits that do not replace B's shown version leave A in front: an equal
+    // version, and one from an agent that did not send B.
+    let row = apply(
+        &store,
+        &session_edit(&id('4'), &id('2'), AGENT_B, 400, 1, "B stale"),
+    );
+    assert_eq!(titled(&row), Some(("A renamed", 100, AGENT_A)));
+    let row = apply(
+        &store,
+        &session_edit(&id('5'), &id('2'), AGENT_A, 500, 2, "Not B's"),
+    );
+    assert_eq!(titled(&row), Some(("A renamed", 100, AGENT_A)));
+    assert_rebuild_agrees(&store, &row);
+
+    let row = apply(
+        &store,
+        &session_edit(&id('6'), &id('2'), AGENT_B, 600, 2, "B renamed"),
+    );
+    assert_eq!(titled(&row), Some(("B renamed", 200, AGENT_B)));
+    assert_rebuild_agrees(&store, &row);
+}
+
+#[test]
+fn sessions_at_the_same_time_rank_by_message_id() {
+    for order in [['1', '2'], ['2', '1']] {
+        let store = store_with_row();
+        for byte in order {
+            apply(
+                &store,
+                &session(&id(byte), AGENT_A, 100, 1, &format!("S{byte}")),
+            );
+        }
+        let row = store.chat_list_row(GROUP).unwrap().unwrap();
+        assert_eq!(titled(&row), Some(("S2", 100, AGENT_A)), "{order:?}");
+        assert_rebuild_agrees(&store, &row);
+    }
+}
+
+#[test]
+fn pruning_the_session_item_clears_the_title() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 10, 1, "Pruned"));
+    let row = apply(&store, &chat("m1", REMOTE, 30, "kept"));
+    assert_eq!(titled(&row), Some(("Pruned", 10, AGENT_A)));
+    store
+        .secure_prune_app_events_before(GROUP, 20, LOCAL, &no_mentions)
+        .unwrap();
+    let row = store.chat_list_row(GROUP).unwrap().unwrap();
+    assert_eq!(row.agent_session, None);
+    assert_eq!(
+        row.last_message.as_ref().map(|m| m.message_id_hex.as_str()),
+        Some("m1")
+    );
+    assert_rebuild_agrees(&store, &row);
+}
+
+#[test]
+fn a_blocked_agents_title_is_hidden_on_rows_and_presentation_input() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Secret"));
+    let set_blocked = |blocked: bool| {
+        let conn = store.lock().unwrap();
+        let sql = if blocked {
+            "INSERT INTO user_blocks(public_key, is_private, created_at_ms) VALUES (?1, 0, 0)"
+        } else {
+            "DELETE FROM user_blocks WHERE public_key = ?1"
+        };
+        conn.execute(sql, [AGENT_A]).unwrap();
+    };
+    let input_title = || {
+        store
+            .chat_presentation_input(GROUP)
+            .unwrap()
+            .expect("presentation input")
+            .agent_session
+            .map(|session| session.title)
+    };
+    assert_eq!(input_title().as_deref(), Some("Secret"));
+
+    set_blocked(true);
+    assert_eq!(
+        store.chat_list_row(GROUP).unwrap().unwrap().agent_session,
+        None
+    );
+    assert_eq!(input_title(), None);
+
+    set_blocked(false);
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Secret", 100, AGENT_A))
+    );
+    assert_eq!(input_title().as_deref(), Some("Secret"));
+}
+
+#[test]
+fn an_edit_refreshes_only_its_own_groups_row() {
+    const OTHER: &str = "22";
+    let store = store_with_row();
+    let mut other = group();
+    other.group_id_hex = OTHER.to_owned();
+    store
+        .save_account_projection_state(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                groups: vec![group(), other],
+                ..StoredAccountState::default()
+            },
+            256,
+            MAX_FUTURE_SKEW_SECS,
+        )
+        .unwrap();
+    store.refresh_chat_list_rows(LOCAL, &no_mentions).unwrap();
+    let mut elsewhere = session(&id('9'), AGENT_B, 50, 1, "Elsewhere");
+    elsewhere.group_id_hex = OTHER.to_owned();
+    store.record_app_event(&elsewhere).unwrap();
+    store
+        .refresh_chat_list_row_for_messages(LOCAL, OTHER, &[id('9')], &no_mentions)
+        .unwrap();
+    let other_before = store.chat_list_row(OTHER).unwrap().unwrap();
+    assert_eq!(
+        other_before
+            .agent_session
+            .as_ref()
+            .map(|s| s.title.as_str()),
+        Some("Elsewhere")
+    );
+
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Here"));
+    let row = apply(
+        &store,
+        &session_edit(&id('2'), &id('1'), AGENT_A, 110, 2, "Here renamed"),
+    );
+    assert_eq!(titled(&row), Some(("Here renamed", 100, AGENT_A)));
+    assert_eq!(store.chat_list_row(OTHER).unwrap().unwrap(), other_before);
+}
+
+#[test]
+fn a_title_leaves_the_avatar_and_title_fields_alone() {
+    let store = store_with_row();
+    let before = store.chat_list_row(GROUP).unwrap().unwrap();
+    let after = apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Title"));
+    assert!(after.agent_session.is_some());
+    assert_eq!(after.avatar, before.avatar);
+    assert_eq!(after.avatar_url, before.avatar_url);
+    assert_eq!(after.title, before.title);
+    assert_eq!(after.group_name, before.group_name);
+}
+
+#[test]
+fn agent_session_backfill_fills_rows_once_without_a_rebuild() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
+    let version = |store: &SqliteAppStorage| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT mention_counts_version FROM chat_list_projection_meta WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    // Version 5 is the projection just before the session columns.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
+                agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
+             UPDATE chat_list_projection_meta SET mention_counts_version = 5;",
+        )
+        .unwrap();
+    store.ensure_chat_list_agent_sessions().unwrap();
+    assert_eq!(version(&store), 6);
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Kept", 100, AGENT_A))
+    );
+
+    // A current projection is left alone.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("UPDATE chat_list_rows SET agent_session_title = 'untouched'")
+        .unwrap();
+    store.ensure_chat_list_agent_sessions().unwrap();
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("untouched", 100, AGENT_A))
+    );
+}
+
+#[test]
+fn only_a_title_change_is_reported_as_such() {
+    let store = store_with_row();
+    let changed = |store: &SqliteAppStorage, event: &StoredAppEvent| {
+        store.record_app_event(event).unwrap();
+        let (_, _, only_session) = store
+            .refresh_chat_list_row_for_messages_with_content_change(
+                LOCAL,
+                GROUP,
+                std::slice::from_ref(&event.message_id_hex),
+                &no_mentions,
+            )
+            .unwrap();
+        only_session
+    };
+    assert!(changed(&store, &session(&id('1'), AGENT_A, 100, 1, "T")));
+    assert!(!changed(&store, &chat("m1", REMOTE, 200, "hello")));
+}
+
+#[test]
+fn session_lookup_uses_the_partial_index() {
+    let store = store_with_row();
+    let conn = store.lock().unwrap();
+    let plan = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::super::agent_session::latest_session_sql()
+        ))
+        .unwrap()
+        .query_map([GROUP], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("idx_message_timeline_agent_session"),
+        "{plan}"
+    );
+}

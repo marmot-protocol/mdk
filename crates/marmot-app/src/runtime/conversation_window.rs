@@ -927,10 +927,10 @@ impl MarmotAppRuntime {
                 let app = app.clone();
                 let label = account.label.clone();
                 let epoch = blocking_app_task(move || {
-                    Ok(app
-                        .account_storage(&label)?
-                        .app_storage().chat_presentation_version()?
-                        .store_epoch)
+                    let storage = app.account_storage(&label)?.app_storage();
+                    // The header reads the row's agent session title.
+                    storage.ensure_chat_list_agent_sessions()?;
+                    Ok(storage.chat_presentation_version()?.store_epoch)
                 })
                 .await?;
                 let (ready, worker) = watch::channel(None);

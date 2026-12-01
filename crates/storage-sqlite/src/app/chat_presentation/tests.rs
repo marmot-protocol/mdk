@@ -141,6 +141,7 @@ fn seed(store: &SqliteAccountStorage, id: &str) {
 fn value(peer: &str, name: &str, rev: u64) -> StoredChatPresentation {
     StoredChatPresentation {
         presentation: ConversationPresentation {
+            agent_session: None,
             title: PresentationText::Literal(name.into()),
             avatar: SelectedAvatar::Placeholder {
                 stable_seed: "fixture-seed".into(),

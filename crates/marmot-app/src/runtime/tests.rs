@@ -3001,6 +3001,7 @@ fn chat_list_expiry_tracking_includes_new_interaction_state() {
 
 fn chat_list_test_row(group_id_hex: &str, title: &str) -> ChatListRow {
     ChatListRow {
+        agent_session: None,
         group_id_hex: group_id_hex.to_owned(),
         pinned: false,
         pinned_position: None,
@@ -5811,6 +5812,96 @@ async fn message_journey_overflow() {
     }
     drop(client);
     runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_session_changes_refresh_the_row_without_a_last_message_trigger() {
+    let root = tempfile::tempdir().unwrap();
+    AccountHome::open(root.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay(root.path(), "wss://test.example")
+        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("agents", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    let storage = app.account_storage("alice").unwrap().app_storage();
+    let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let event =
+        |id: &str, kind: u64, at: u64, tags: Vec<Vec<String>>| storage_sqlite::StoredAppEvent {
+            group_id_hex: group_hex.clone(),
+            message_id_hex: id.repeat(32),
+            source_message_id_hex: Some(format!("{id}{id}").repeat(16)),
+            source_epoch: Some(0),
+            direction: "received".into(),
+            sender: "ee".repeat(32),
+            plaintext: String::new(),
+            kind,
+            tags,
+            recorded_at: at,
+            received_at: at,
+            origin_commit_id: None,
+            moderation_grant: false,
+        };
+    let session = event(
+        "01",
+        cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+        1,
+        vec![
+            tag(&["v", "1"]),
+            tag(&["state", "running"]),
+            tag(&["title", "Session"]),
+            tag(&["harness", "codex"]),
+            tag(&["item_id", "item-1"]),
+            tag(&["seq", "1"]),
+            tag(&[
+                "fields",
+                r#"{"type":"session","body":{"title":"Fix the build"}}"#,
+            ]),
+        ],
+    );
+    let update = app
+        .app_projection_update("alice", storage.record_app_event(&session).unwrap())
+        .unwrap();
+    assert_eq!(
+        update.chat_list_trigger,
+        ChatListUpdateTrigger::SnapshotRefresh
+    );
+    let row = update.chat_list_row.expect("chat row");
+    assert_eq!(
+        row.agent_session.as_ref().map(|s| s.title.as_str()),
+        Some("Fix the build")
+    );
+
+    let delete = event(
+        "03",
+        cgka_traits::app_event::MARMOT_APP_EVENT_KIND_DELETE,
+        2,
+        vec![tag(&["e", &session.message_id_hex])],
+    );
+    let update = app
+        .app_projection_update("alice", storage.record_app_event(&delete).unwrap())
+        .unwrap();
+    assert_eq!(
+        update.chat_list_trigger,
+        ChatListUpdateTrigger::SnapshotRefresh
+    );
+    assert_eq!(update.chat_list_row.expect("chat row").agent_session, None);
+
+    let mut message = event("05", 9, 3, vec![]);
+    message.plaintext = "hello".into();
+    let update = app
+        .app_projection_update("alice", storage.record_app_event(&message).unwrap())
+        .unwrap();
+    assert_eq!(
+        update.chat_list_trigger,
+        ChatListUpdateTrigger::NewLastMessage
+    );
 }
 
 // Overflows the event broadcast without yielding so the chat-list forwarder

@@ -22,6 +22,9 @@ pub(crate) fn prepare_batch(
 
 /// Initialize one bounded batch without preparing unrelated selected values.
 pub(crate) fn prepare_base_rows(account: &SqliteAppStorage, local: &str) -> Result<bool, AppError> {
+    // Rows from before the agent session title fill it here, since neither
+    // the worker nor the chat-list window runs the full projection check.
+    account.ensure_chat_list_agent_sessions()?;
     let classifier = crate::MarmotApp::chat_list_mention_classifier(local);
     let mut initialized = false;
     for group in account.pending_chat_presentation_rows()? {
@@ -68,8 +71,10 @@ fn prepare(
                     },
                 )
             };
-            let presentation =
+            let mut presentation =
                 select_chat_presentation(&input, local, peer.as_deref().zip(profile.as_ref()));
+            // The session title is read from the row, never retained here.
+            presentation.agent_session = None;
             input.search_peer_names = super::search_peer_names(&presentation, profile.as_ref());
             Ok((
                 input,
