@@ -5740,6 +5740,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-happy-eyeballs",
  "tokio-socks",
  "tokio-tungstenite 0.28.0",
  "tokio-util",

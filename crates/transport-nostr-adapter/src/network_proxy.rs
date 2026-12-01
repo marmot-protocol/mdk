@@ -9,6 +9,7 @@ use async_wsocket::Message;
 use futures::{Sink, SinkExt, StreamExt};
 use nostr_sdk::prelude::{Client, ClientBuilder, Error, Url};
 use nostr_sdk::transport::websocket::{WebSocketSink, WebSocketStream, WebSocketTransport};
+use tokio::net::TcpStream;
 use tokio_socks::tcp::Socks5Stream;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 use zeroize::Zeroizing;
@@ -93,27 +94,21 @@ fn parse_proxy(endpoint: &str) -> Result<SocketAddr, &'static str> {
         .ok_or(CONFIG_ERROR)
 }
 
-/// Apply a validated policy to an SDK builder.
-fn apply_proxy(builder: ClientBuilder, config: Option<Arc<ProxyConfig>>) -> ClientBuilder {
-    match config {
-        Some(config) if config.credentials.is_some() => {
-            builder.websocket_transport(AuthenticatedTransport { config })
-        }
-        Some(config) => builder.proxy(nostr_sdk::proxy::Proxy::all(config.addr)),
-        None => builder,
-    }
-}
-
 /// Build an SDK client, refusing connections when configuration is invalid.
 // The one sanctioned SDK client constructor; see this crate's `clippy.toml`.
 #[allow(clippy::disallowed_methods)]
 pub fn nostr_builder(config: Result<Option<Arc<ProxyConfig>>, &'static str>) -> ClientBuilder {
     let builder = Client::builder();
-    match config {
-        Ok(config) => apply_proxy(builder, config),
+    let (builder, authenticated) = match config {
+        Ok(Some(config)) if config.credentials.is_none() => (
+            builder.proxy(nostr_sdk::proxy::Proxy::all(config.addr)),
+            None,
+        ),
+        Ok(config) => (builder, config),
         // Legacy infallible constructors must not silently dial directly.
-        Err(_) => builder.websocket_transport(BlockedTransport),
-    }
+        Err(_) => return builder.websocket_transport(BlockedTransport),
+    };
+    builder.websocket_transport(NativeRelayTransport { authenticated })
 }
 
 #[derive(Debug)]
@@ -138,19 +133,79 @@ impl WebSocketTransport for BlockedTransport {
     }
 }
 
-struct AuthenticatedTransport {
-    config: Arc<ProxyConfig>,
+struct NativeRelayTransport {
+    authenticated: Option<Arc<ProxyConfig>>,
 }
 
-impl std::fmt::Debug for AuthenticatedTransport {
+impl std::fmt::Debug for NativeRelayTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthenticatedTransport")
-            .field("addr", &self.config.addr)
+        f.debug_struct("NativeRelayTransport")
+            .field(
+                "proxy",
+                &self.authenticated.as_ref().map(|config| config.addr),
+            )
             .finish_non_exhaustive()
     }
 }
 
-impl WebSocketTransport for AuthenticatedTransport {
+impl NativeRelayTransport {
+    async fn dial(&self, url: &Url, proxy: Option<SocketAddr>) -> Result<TcpStream, Error> {
+        let host = url.host_str().ok_or_else(|| {
+            Error::transport(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "relay host missing",
+            ))
+        })?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        let port = url.port_or_known_default().ok_or_else(|| {
+            Error::transport(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "relay port missing",
+            ))
+        })?;
+        let target = (host, port);
+        // SOCKS domain targets perform no local DNS lookup. An error never
+        // falls back to a direct connection.
+        let tcp = match (&self.authenticated, proxy) {
+            (Some(config), _) => {
+                let credentials = config.credentials.as_ref().ok_or_else(|| {
+                    Error::transport(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        CONFIG_ERROR,
+                    ))
+                })?;
+                Socks5Stream::connect_with_password(
+                    config.addr,
+                    target,
+                    &credentials.username,
+                    &credentials.password,
+                )
+                .await
+                .map_err(|_| {
+                    Error::transport(std::io::Error::other(
+                        "SOCKS5 connection or authentication failed",
+                    ))
+                })?
+                .into_inner()
+            }
+            (None, Some(proxy)) => Socks5Stream::connect(proxy, target)
+                .await
+                .map_err(Error::transport)?
+                .into_inner(),
+            (None, None) => tokio_happy_eyeballs::connect(target)
+                .await
+                .map_err(Error::transport)?,
+        };
+        // A short Nostr CLOSE must not hold up the next REQ on this socket.
+        tcp.set_nodelay(true).map_err(Error::transport)?;
+        Ok(tcp)
+    }
+}
+
+impl WebSocketTransport for NativeRelayTransport {
     fn support_ping(&self) -> bool {
         true
     }
@@ -158,47 +213,10 @@ impl WebSocketTransport for AuthenticatedTransport {
     fn connect<'a>(
         &'a self,
         url: &'a Url,
-        _proxy: Option<SocketAddr>,
+        proxy: Option<SocketAddr>,
     ) -> futures::future::BoxFuture<'a, Result<(WebSocketSink, WebSocketStream), Error>> {
         Box::pin(async move {
-            let host = url.host_str().ok_or_else(|| {
-                Error::transport(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "relay host missing",
-                ))
-            })?;
-            // URL hosts bracket IPv6 literals; SOCKS numeric targets do not.
-            let host = host
-                .strip_prefix('[')
-                .and_then(|host| host.strip_suffix(']'))
-                .unwrap_or(host);
-            let port = url.port_or_known_default().ok_or_else(|| {
-                Error::transport(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "relay port missing",
-                ))
-            })?;
-            // A domain target performs no client-side DNS resolution. Connection
-            // and authentication errors have no direct-connection retry path.
-            let credentials = self.config.credentials.as_ref().ok_or_else(|| {
-                Error::transport(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    CONFIG_ERROR,
-                ))
-            })?;
-            let tcp = Socks5Stream::connect_with_password(
-                self.config.addr,
-                (host, port),
-                &credentials.username,
-                &credentials.password,
-            )
-            .await
-            .map_err(|_| {
-                Error::transport(std::io::Error::other(
-                    "SOCKS5 connection or authentication failed",
-                ))
-            })?
-            .into_inner();
+            let tcp = self.dial(url, proxy).await?;
             let mut request = url
                 .as_str()
                 .into_client_request()
@@ -281,24 +299,130 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn native_upgrade_matches_sdk() {
+        use nostr_sdk::transport::websocket::DefaultWebsocketTransport;
+        use tungstenite::handshake::server::Request;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let capture = async {
+            let mut headers = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_hdr_async(stream, |request: &Request, response| {
+                    let mut request = request.headers().clone();
+                    request.remove("sec-websocket-key");
+                    headers.push(request);
+                    Ok(response)
+                })
+                .await
+                .unwrap();
+            }
+            headers
+        };
+        let connect = async {
+            let native = NativeRelayTransport {
+                authenticated: None,
+            };
+            for transport in [
+                &DefaultWebsocketTransport as &dyn WebSocketTransport,
+                &native,
+            ] {
+                drop(transport.connect(&url, None).await.unwrap());
+            }
+        };
+        let (headers, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(capture, connect)
+        })
+        .await
+        .unwrap();
+        assert_eq!(headers[0], headers[1]);
+    }
+
+    #[tokio::test]
+    async fn native_dials_disable_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let transport = NativeRelayTransport {
+            authenticated: None,
+        };
+        let local = Url::parse(&format!("ws://{address}")).unwrap();
+        let stream = transport.dial(&local, None).await.unwrap();
+        assert!(stream.nodelay().unwrap());
+        drop(stream);
+        drop(listener.accept().await.unwrap());
+
+        let target = Url::parse("wss://relay.invalid").unwrap();
+        for credentials in [
+            None,
+            credentials("u".to_owned().into(), "p".to_owned().into()).unwrap(),
+        ] {
+            let auth = credentials.is_some();
+            let transport = NativeRelayTransport {
+                authenticated: credentials.map(|credentials| {
+                    Arc::new(ProxyConfig {
+                        addr: address,
+                        credentials: Some(credentials),
+                    })
+                }),
+            };
+            let negotiation = async {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let method = if auth { 2 } else { 0 };
+                let expected: &[u8] = if auth { &[5, 2, 0, 2] } else { &[5, 1, 0] };
+                let mut hello = [0; 4];
+                client
+                    .read_exact(&mut hello[..expected.len()])
+                    .await
+                    .unwrap();
+                assert_eq!(&hello[..expected.len()], expected);
+                client.write_all(&[5, method]).await.unwrap();
+                if auth {
+                    let mut login = [0; 5];
+                    client.read_exact(&mut login).await.unwrap();
+                    assert_eq!(&login, b"\x01\x01u\x01p");
+                    client.write_all(&[1, 0]).await.unwrap();
+                }
+                let mut connect = [0; 20];
+                client.read_exact(&mut connect).await.unwrap();
+                assert_eq!(&connect, b"\x05\x01\x00\x03\x0drelay.invalid\x01\xbb");
+                client
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+            };
+            let (stream, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::join!(transport.dial(&target, Some(address)), negotiation)
+            })
+            .await
+            .unwrap();
+            let stream = stream.unwrap();
+            assert_eq!(stream.peer_addr().unwrap(), address);
+            assert!(stream.nodelay().unwrap());
+        }
+    }
 
     #[test]
     fn authenticated_transport_debug_redacts_credentials() {
         let username = "synthetic-username-sentinel";
         let password = "synthetic-password-sentinel";
-        let transport = AuthenticatedTransport {
-            config: Arc::new(ProxyConfig {
+        let transport = NativeRelayTransport {
+            authenticated: Some(Arc::new(ProxyConfig {
                 addr: "127.0.0.1:9050".parse().unwrap(),
                 credentials: credentials(
                     Zeroizing::new(username.to_owned()),
                     Zeroizing::new(password.to_owned()),
                 )
                 .unwrap(),
-            }),
+            })),
         };
 
         let rendered = format!("{transport:?}");
-        assert!(rendered.starts_with("AuthenticatedTransport"));
         assert!(!rendered.contains(username), "username must stay redacted");
         assert!(!rendered.contains(password), "password must stay redacted");
     }

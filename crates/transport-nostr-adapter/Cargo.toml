@@ -8,7 +8,7 @@ description = "Nostr transport adapter for Marmot CGKA transport messages."
 
 [features]
 default = []
-sdk = ["dep:nostr-gossip", "dep:nostr-sdk", "dep:async-wsocket", "dep:tokio-socks", "dep:tokio-tungstenite", "dep:zeroize"]
+sdk = ["dep:nostr-gossip", "dep:nostr-sdk", "dep:async-wsocket", "dep:tokio-happy-eyeballs", "dep:tokio-socks", "dep:tokio-tungstenite", "dep:zeroize"]
 # Test hooks for crates that drive the adapter in their own tests. Never
 # enable in app artifacts.
 test-support = []
@@ -28,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-happy-eyeballs = { workspace = true, optional = true }
 tokio-socks = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tokio-util.workspace = true
