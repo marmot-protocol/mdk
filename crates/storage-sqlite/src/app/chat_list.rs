@@ -846,21 +846,22 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Fill the agent session title on rows built at the projection version
-    /// before [`AGENT_SESSION_PROJECTION_VERSION`], which added only that, so an
-    /// upgrade fills them without rebuilding every row. The chat-list window,
-    /// the presentation worker and conversation reads call this: none of them
-    /// runs [`Self::ensure_chat_list_rows`]. A current or older projection is
-    /// left alone; an older one waits for that full rebuild. Costs one read
-    /// once the rows are current.
+    /// Fill the agent session title on rows built before the title migration, so
+    /// an upgrade shows titles without rebuilding every row. The chat-list
+    /// window, the presentation worker and conversation reads call this: none
+    /// of them runs [`Self::ensure_chat_list_rows`]. Readiness is tracked apart
+    /// from the projection version, so a database whose projection is older
+    /// than the version before [`AGENT_SESSION_PROJECTION_VERSION`] is filled
+    /// too and still gets its full rebuild later. A projection exactly one
+    /// version behind moves to the current one, since this was its only gap.
+    /// Costs one read once the rows are filled.
     pub fn ensure_chat_list_agent_sessions(&self) -> StorageResult<()> {
-        let previous = AGENT_SESSION_PROJECTION_VERSION - 1;
-        if chat_list_projection_version_tx(&*self.lock()?)? != previous {
+        if agent_sessions_ready_tx(&*self.lock()?)? {
             return Ok(());
         }
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            if chat_list_projection_version_tx(&conn)? != previous {
+            if agent_sessions_ready_tx(&conn)? {
                 return Ok(());
             }
             let groups = {
@@ -876,7 +877,11 @@ impl SqliteAppStorage {
             for group_id_hex in &groups {
                 agent_session::refresh_agent_session_tx(&conn, group_id_hex)?;
             }
-            set_chat_list_projection_version_tx(&conn, AGENT_SESSION_PROJECTION_VERSION)
+            set_agent_sessions_ready_tx(&conn)?;
+            if chat_list_projection_version_tx(&conn)? == AGENT_SESSION_PROJECTION_VERSION - 1 {
+                set_chat_list_projection_version_tx(&conn, AGENT_SESSION_PROJECTION_VERSION)?;
+            }
+            Ok(())
         })
     }
 
@@ -1252,6 +1257,7 @@ pub(crate) fn rebuild_all_chat_list_rows_tx(
     // A full rebuild reconciles every derived field covered by the current
     // projection contract, including mentions and kind-1210 activity.
     set_chat_list_projection_version_tx(tx, CHAT_LIST_PROJECTION_VERSION)?;
+    set_agent_sessions_ready_tx(tx)?;
     Ok(())
 }
 
@@ -1585,6 +1591,28 @@ fn chat_list_projection_version_tx(tx: &Connection) -> StorageResult<i64> {
         .optional()
         .storage()?
         .unwrap_or(0))
+}
+
+/// Whether every row's agent session title has been computed after the title columns were added.
+fn agent_sessions_ready_tx(tx: &Connection) -> StorageResult<bool> {
+    Ok(tx
+        .query_row_cached(
+            "SELECT agent_sessions_ready FROM chat_list_projection_meta WHERE id = 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .storage()?
+        .is_some_and(|ready| ready != 0))
+}
+
+fn set_agent_sessions_ready_tx(tx: &Connection) -> StorageResult<()> {
+    tx.execute_cached(
+        "UPDATE chat_list_projection_meta SET agent_sessions_ready = 1 WHERE id = 1",
+        [],
+    )
+    .storage()?;
+    Ok(())
 }
 
 fn set_chat_list_projection_version_tx(tx: &Connection, version: i64) -> StorageResult<()> {

@@ -17,8 +17,8 @@ use cgka_traits::{AGENT_ITEM_TYPE_SESSION, AgentItem, MARMOT_APP_EVENT_KIND_AGEN
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The cheap filter for timeline rows that may be session items, the `WHERE`
-/// of migration 0235's partial index `idx_message_timeline_agent_session`; a
-/// query can use that index only while it repeats this text exactly. The `fields`
+/// of the partial index `idx_message_timeline_agent_session`. A query can
+/// use that index only while it repeats this text exactly. The `fields`
 /// tag holds its JSON as a string, so a `"session"` value inside it is stored
 /// with escaped quotes, which the `session` tag's own name never is.
 const SESSION_CANDIDATE_SQL: &str = r#"kind = 1201 AND instr(tags_json, '\"session\"') > 0"#;
