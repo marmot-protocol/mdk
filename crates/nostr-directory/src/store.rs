@@ -57,6 +57,23 @@ fn eligible_in_journal(
     )
 }
 
+fn record_selected_package(
+    shared: &SqliteSharedStorage,
+    fetched: &FetchedKeyPackage,
+    observed_at: u64,
+) -> Result<(), DirectoryError> {
+    shared.put_public_key_package_replacement(
+        &storage_sqlite::PublicKeyPackageReplacementRecord {
+            account_id_hex: fetched.account_id_hex.clone(),
+            key_package_id: fetched.key_package_id.clone(),
+            event_id_hex: fetched.key_package_event_id.clone(),
+            event_created_at: fetched.created_at,
+            observed_at,
+        },
+    )?;
+    Ok(())
+}
+
 fn deletion_barriers(
     record: &RelayEventRecord,
     evidence_scope: DeletionEvidenceScope,
@@ -397,23 +414,13 @@ impl<R: DirectoryResources> Directory<R> {
         replace_cross_slot: bool,
     ) -> Result<(), DirectoryError> {
         let freshness = self.directory_freshness();
-        self.resources
-            .shared_storage()?
-            .put_public_key_package_replacement(
-                &storage_sqlite::PublicKeyPackageReplacementRecord {
-                    account_id_hex: fetched.account_id_hex.clone(),
-                    key_package_id: fetched.key_package_id.clone(),
-                    event_id_hex: fetched.key_package_event_id.clone(),
-                    event_created_at: fetched.created_at,
-                    observed_at: freshness.now,
-                },
-            )?;
+        record_selected_package(&self.resources.shared_storage()?, fetched, freshness.now)?;
         self.project_key_package(
             &fetched.account_id_hex,
             &fetched.relay_lists,
             replace_cross_slot,
             freshness,
-            |evidence| eligible_in_journal(evidence, fetched, freshness).then_some(fetched),
+            |_, evidence| Ok(eligible_in_journal(evidence, fetched, freshness).then_some(fetched)),
         )
     }
 
@@ -424,16 +431,27 @@ impl<R: DirectoryResources> Directory<R> {
         packages: &mut Vec<FetchedKeyPackage>,
     ) -> Result<(), DirectoryError> {
         let freshness = self.directory_freshness();
-        // The relay reads already journaled these publications. Use the same
-        // fence for the returned devices and the cache's best remaining slot.
+        // Use the same fence for the returned devices and the cached slot.
         self.project_key_package(
             account_id_hex,
             relay_lists,
             true,
             freshness,
-            move |evidence| {
+            move |shared, evidence| {
                 packages.retain(|fetched| eligible_in_journal(evidence, fetched, freshness));
-                packages.first()
+                let Some(fetched) = packages.first() else {
+                    return Ok(None);
+                };
+                // Preserve positive evidence when the bounded journal lacks
+                // the selected publication. Later silence cannot prove absence.
+                if !evidence.replacements.iter().any(|entry| {
+                    entry.key_package_id == fetched.key_package_id
+                        && entry.event_id_hex == fetched.key_package_event_id
+                        && entry.event_created_at == fetched.created_at
+                }) {
+                    record_selected_package(shared, fetched, freshness.now)?;
+                }
+                Ok(Some(fetched))
             },
         )
     }
@@ -444,7 +462,10 @@ impl<R: DirectoryResources> Directory<R> {
         relay_lists: &AccountRelayListStatus,
         replace_cross_slot: bool,
         freshness: DirectoryFreshness,
-        select: impl FnOnce(&PublicKeyPackageEvidenceSnapshot) -> Option<&'a FetchedKeyPackage>,
+        select: impl FnOnce(
+            &SqliteSharedStorage,
+            &PublicKeyPackageEvidenceSnapshot,
+        ) -> Result<Option<&'a FetchedKeyPackage>, DirectoryError>,
     ) -> Result<(), DirectoryError> {
         self.update_directory_entry_with_options(
             account_id_hex,
@@ -478,7 +499,7 @@ impl<R: DirectoryResources> Directory<R> {
                     mutated = true;
                 }
 
-                let Some(fetched) = select(&evidence) else {
+                let Some(fetched) = select(shared, &evidence)? else {
                     return Ok(mutated);
                 };
 
