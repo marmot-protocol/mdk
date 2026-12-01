@@ -4593,9 +4593,10 @@ impl AccountSetup<'_> {
             }
         };
         if c.signed_repair.is_none() {
-            if let Err(error) = self.validate_typed_onboarding_repair(c, &proposal) {
+            if self.validate_typed_onboarding_repair(c, &proposal).is_err() {
                 // Policy or persisted preview changes invalidate approval. Keep
-                // the error fail-closed, but allow a new inspection/preview.
+                // signing fail-closed, save the typed refusal, and stop this
+                // pass so callers receive the updated snapshot.
                 c.approved = false;
                 c.snapshot.proposal = None;
                 c.append_relays = false;
@@ -4609,7 +4610,7 @@ impl AccountSetup<'_> {
                     )],
                 );
                 self.save_onboarding(c)?;
-                return Err(error);
+                return Ok(false);
             }
             self.require_live_onboarding_attempt(c)?;
             if account.external_signing {
