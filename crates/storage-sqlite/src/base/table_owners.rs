@@ -48,6 +48,7 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side)] = &[
     ("cgka_maintenance_settings", Side::Protocol),
     ("cgka_member_validation_cache", Side::Protocol),
     ("cgka_messages", Side::Protocol),
+    ("cgka_openmls_write_epoch", Side::Protocol),
     ("cgka_outbound_fanout", Side::Protocol),
     ("cgka_own_commit_intents", Side::Protocol),
     ("cgka_pending_ref_watermark", Side::Protocol),

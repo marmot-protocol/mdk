@@ -38,7 +38,8 @@ fn protocol_state(connection: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> 
     let tables = connection
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type = 'table'
-         AND (name LIKE 'cgka_%' OR name LIKE 'openmls_%') ORDER BY name",
+         AND (name LIKE 'cgka_%' OR name LIKE 'openmls_%')
+         AND name != 'cgka_openmls_write_epoch' ORDER BY name",
         )
         .unwrap()
         .query_map([], |row| row.get::<_, String>(0))

@@ -1084,7 +1084,7 @@ impl<S: StorageProvider> Engine<S> {
         now: crate::convergence_clock::ConvergenceTime,
         limit: usize,
     ) -> Result<bool, EngineError> {
-        let mut persisted = 0usize;
+        let mut to_persist = Vec::new();
         let mut normalization_pending = false;
         for record in records {
             let (lifecycle, changed) = normalized_deferred_peel_lifecycle(
@@ -1093,19 +1093,29 @@ impl<S: StorageProvider> Engine<S> {
                 self.convergence_clock_instance_id,
                 self.deferred_peel_residence_ms,
             );
-            record.deferred_peel = Some(lifecycle);
+            record.deferred_peel = Some(lifecycle.clone());
             if changed {
-                if persisted < limit {
-                    // Load only this bounded normalization slice, preserving
-                    // payloads and all unrelated row fields on the rewrite.
-                    let mut stored = self.storage.get_message(&record.id)?;
-                    stored.deferred_peel = record.deferred_peel.clone();
-                    self.storage.put_message(&stored)?;
-                    persisted += 1;
+                if to_persist.len() < limit {
+                    to_persist.push((record.id.clone(), lifecycle));
                 } else {
                     normalization_pending = true;
                 }
             }
+        }
+        if !to_persist.is_empty() {
+            // Persist the whole normalization slice inside one transaction so
+            // post-restart rebasing executes a single commit instead of up to
+            // `limit` separate autocommit fsyncs on the foreground send path.
+            self.storage.with_transaction(|storage| {
+                for (id, lifecycle) in &to_persist {
+                    // Load only this bounded normalization slice, preserving
+                    // payloads and all unrelated row fields on the rewrite.
+                    let mut stored = storage.get_message(id)?;
+                    stored.deferred_peel = Some(lifecycle.clone());
+                    storage.put_message(&stored)?;
+                }
+                Ok::<(), EngineError>(())
+            })?;
         }
         Ok(normalization_pending)
     }

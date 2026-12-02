@@ -150,6 +150,11 @@ mod tests {
         writer
             .put_queued_outbound_intent(&sample_queued_intent(mid(2), group.id.clone()))
             .unwrap();
+        assert_eq!(generation, store.mls_write_generation());
+        assert!(fingerprint == store.group_replay_state_fingerprint(&group.id).unwrap());
+        // An unrelated group's protocol write moves the database-wide
+        // generation while leaving this group's replay fingerprint unchanged.
+        writer.put_group(&sample_group(gid(2), 1, 1)).unwrap();
         assert_ne!(generation, store.mls_write_generation());
         assert!(fingerprint == store.group_replay_state_fingerprint(&group.id).unwrap());
         writer
