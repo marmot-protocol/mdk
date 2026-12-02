@@ -2131,6 +2131,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let background = pass.is_none();
         let wake_scope = self.policy.effective_wake_scope(pass);
         let allow_epoch_gap = wake_scope == WakeScope::AllDebt;
+        let local_holds =
+            background.then(|| self.memory.active_local_holds(self.host.now_seconds()));
         let mut windows = std::mem::take(&mut self.windows);
         let (mut survey, epoch_gap_due, windows) = match self
             .debt_turn(pass, move |turn| {
@@ -2161,7 +2163,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     turn,
                     &policy,
                     &stalled,
-                    background.then_some((&visits.visit_ends, &mut windows)),
+                    local_holds
+                        .as_ref()
+                        .map(|local_holds| select::BackgroundSurvey {
+                            visit_ends: &visits.visit_ends,
+                            windows: &mut windows,
+                            local_holds,
+                        }),
                 )?;
                 survey.epoch_gap_groups = visits.active_groups;
                 Ok((survey, visits.next_due, windows))

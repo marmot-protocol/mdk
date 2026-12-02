@@ -23,10 +23,8 @@
 //! ([`copy_floor_tx`]) keeps it at or above the floor unless the reason is an
 //! exemption; evidence is the one-second un-cover alone ([`Reach::Evidence`]).
 //!
-//! The ledger is in shadow mode: the app owner fills it from facts it already
-//! has and compares it with the obligations, but nothing schedules, retries or
-//! fences on it yet. Route ids and relay URLs are account-private and must never
-//! be logged.
+//! The recovery runner schedules, retries, and fences on this ledger. Route ids
+//! and relay URLs are account-private and must never be logged.
 #[cfg(test)]
 use crate::SqliteAccountStorage;
 use crate::app::recovery_copies::{CopyFloorReason, copy_floor_tx};

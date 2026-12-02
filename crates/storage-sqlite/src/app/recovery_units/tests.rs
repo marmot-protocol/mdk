@@ -2679,3 +2679,350 @@ fn retention_prune_drops_empty_retired_units_and_stale_unreferenced_relays() {
         "unreferenced relay named in current routes must stay even after caps age"
     );
 }
+
+/// Bulk `recovery_unit_debts` returns bit-for-bit identical debt ranges and
+/// unit states in input order as per-unit reads across Inbox + Group routes,
+/// mixed relays, multi-proof partial coverage, cooldown/broken/probing/
+/// saturated/retired states, duplicate `(route, relay)` requests, and missing
+/// goals, while executing O(1) SQLite statements regardless of unit count.
+#[test]
+fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_constant_queries() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static DEBT_SQL_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_sql(_: TraceEvent<'_>) {
+        DEBT_SQL_COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+
+    let inbox = TransportReconciliationRoute::Inbox;
+    let active_partial = group(1);
+    let saturated = group(2);
+    let broken_parked = group(3);
+    let broken_probing = group(4);
+    let retired_dismissed = group(5);
+    let retired_gone = group(6);
+    let rejoined = group(7);
+    let cooling = group(8);
+    let no_goal = group(9);
+    let ahead_of_until = group(10);
+    let unrelated = group(99);
+
+    // Inbox: multi-proof overlapping coverage.
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&inbox),
+        NOW - 1_000,
+        crate::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.record_recovery_coverage(
+        &[
+            RecoveryCoverageSlice {
+                route: &inbox,
+                relay: RELAY,
+                since_seconds: NOW - 1_000,
+                until_seconds: NOW - 700,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            },
+            RecoveryCoverageSlice {
+                route: &inbox,
+                relay: RELAY,
+                since_seconds: NOW - 750,
+                until_seconds: NOW - 500,
+                proof: RecoveryCoverageProof::Comparison,
+            },
+        ],
+        NOW,
+    )
+    .unwrap();
+
+    // Active partial coverage with slicing metadata and observed cap.
+    owing(&app, &active_partial, NOW - 1_000, (NOW - 900, NOW - 600));
+    app.record_recovery_unit_slicing(&active_partial, RELAY, 300, Some(500))
+        .unwrap();
+
+    // Saturated unit with planned caps.
+    owing(&app, &saturated, NOW - 1_000, (NOW - 1_000, NOW - 801));
+    app.begin_recovery_unit_attempt(
+        &saturated,
+        RELAY,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: false,
+        }),
+        NOW,
+    )
+    .unwrap();
+    app.settle_recovery_unit_saturated(
+        &saturated,
+        RELAY,
+        RecoveryUnitOutcome::NoProgress,
+        Some(NOW - 800),
+        &POLICY,
+        NOW,
+    )
+    .unwrap();
+
+    // Broken parked vs broken probing.
+    for route in [&broken_parked, &broken_probing] {
+        owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
+        break_unit(&app, route, NOW);
+    }
+    app.uncover_recovery_coverage(
+        std::slice::from_ref(&broken_probing),
+        NOW - 700,
+        crate::CopyFloorReason::Loss,
+    )
+    .unwrap();
+
+    // Retired (Dismissed) with new debt past the retired span.
+    owing(
+        &app,
+        &retired_dismissed,
+        NOW - 1_000,
+        (NOW - 1_000, NOW - 701),
+    );
+    break_unit(&app, &retired_dismissed, NOW - 100);
+    app.retire_route_park_as_converted(&retired_dismissed);
+
+    // Retired (RouteGone).
+    owing(&app, &retired_gone, NOW - 1_000, (NOW - 1_000, NOW - 601));
+    app.begin_recovery_unit_attempt(&retired_gone, RELAY, None, NOW - 50)
+        .unwrap();
+    app.retire_gone_recovery_units(&retired_gone, Some(&[RELAY.to_owned()]), NOW - 50)
+        .unwrap();
+
+    // Rejoined (`BeforeThisCopy` retired span below copy floor + debt above).
+    owing(&app, &rejoined, NOW - 2_000, (NOW - 2_000, NOW - 1_501));
+    app.settle_recovery_rejoin(&crate::RecoveryRejoin {
+        group_id: &[7; 16],
+        install_epoch: 2,
+        routes: &[(rejoined.clone(), vec![RELAY.to_owned()])],
+        floor_seconds: NOW - 500,
+        now_seconds: NOW - 10,
+    })
+    .unwrap();
+
+    // Cooling relay + unreachable backoff state.
+    owing(&app, &cooling, NOW - 600, (NOW - 600, NOW - 550));
+    for _ in 0..POLICY.cooldown_after_unreachable {
+        settle(&app, &cooling, OTHER, RecoveryUnitOutcome::Unreachable, NOW);
+    }
+
+    // Goal ahead of `until_seconds`.
+    owing(&app, &ahead_of_until, NOW - 100, (NOW - 100, NOW - 100));
+
+    // Extra routes in the DB (both queried and unqueried) to verify scaling and filtering.
+    owing(&app, &unrelated, NOW - 5_000, (NOW - 5_000, NOW - 4_000));
+    let bulk_routes: Vec<TransportReconciliationRoute> = (20u8..45).map(group).collect();
+    for route in &bulk_routes {
+        owing(&app, route, NOW - 1_200, (NOW - 1_200, NOW - 900));
+        cover(&app, route, OTHER, (NOW - 1_200, NOW - 1_100));
+        app.begin_recovery_unit_attempt(route, RELAY, None, NOW - 5)
+            .unwrap();
+    }
+
+    let mut queries: Vec<(&TransportReconciliationRoute, &str, u64)> = vec![
+        (&inbox, RELAY, NOW),
+        (&inbox, OTHER, NOW),
+        (&active_partial, RELAY, NOW),
+        (&active_partial, RELAY, NOW - 700), // duplicate (route, relay) with earlier until
+        (&saturated, RELAY, NOW),
+        (&broken_parked, RELAY, NOW),
+        (&broken_probing, RELAY, NOW),
+        (&retired_dismissed, RELAY, NOW),
+        (&retired_gone, RELAY, NOW),
+        (&rejoined, RELAY, NOW),
+        (&cooling, OTHER, NOW),
+        (&no_goal, RELAY, NOW),
+        (&ahead_of_until, RELAY, NOW - 200),
+        (&ahead_of_until, RELAY, NOW - 100), // exact goal == until boundary
+    ];
+    for route in &bulk_routes {
+        queries.push((route, RELAY, NOW));
+        queries.push((route, OTHER, NOW));
+    }
+
+    DEBT_SQL_COUNT.with(|count| count.set(0));
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+    let bulk = app.recovery_unit_debts(&queries).unwrap();
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::empty(), None);
+    let stmt_count = DEBT_SQL_COUNT.with(Cell::get);
+
+    assert!(
+        stmt_count <= 4,
+        "expected O(1) <= 4 SQL statements for {} units, got {stmt_count}",
+        queries.len()
+    );
+    assert_eq!(bulk.len(), queries.len());
+    for (index, ((route, relay, until), (debt, unit))) in queries.iter().zip(bulk).enumerate() {
+        let expected_debt = app.recovery_unit_debt(route, relay, *until).unwrap();
+        let expected_unit = app.recovery_unit(route, relay).unwrap();
+        assert_eq!(
+            debt, expected_debt,
+            "debt mismatch at query index {index} for relay {relay}"
+        );
+        assert!(
+            unit == expected_unit,
+            "unit state mismatch at query index {index} for relay {relay}"
+        );
+    }
+
+    // Empty request executes zero SQL statements.
+    DEBT_SQL_COUNT.with(|count| count.set(0));
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+    assert!(app.recovery_unit_debts(&[]).unwrap().is_empty());
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::empty(), None);
+    assert_eq!(DEBT_SQL_COUNT.with(Cell::get), 0);
+}
+
+/// Bulk `recovery_recheck_owed_seconds` matches exact per-unit semantics across
+/// Inbox + Group routes, multi-proof overlapping coverage, `Dismissed` /
+/// `RouteGone` / `BeforeThisCopy` retired spans, excluded `PARKED_SPAN`,
+/// rejoin copy-floor clamping, duplicate `(route, relay)` with distinct
+/// windows, inverted windows, and out-of-range bounds, in O(1) SQL statements.
+#[test]
+fn bulk_recovery_recheck_owed_seconds_matches_edge_cases_and_uses_constant_queries() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static RECHECK_SQL_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+    fn count_sql(_: TraceEvent<'_>) {
+        RECHECK_SQL_COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+
+    let inbox = TransportReconciliationRoute::Inbox;
+    let mixed = group(1);
+    let parked_only = group(2);
+    let rejoined = group(3);
+    let route_gone = group(4);
+    let untouched = group(5);
+
+    // Inbox: overlapping multi-proof coverage on [NOW - 500, NOW - 300] and [NOW - 400, NOW - 200].
+    app.record_recovery_coverage(
+        &[
+            RecoveryCoverageSlice {
+                route: &inbox,
+                relay: RELAY,
+                since_seconds: NOW - 500,
+                until_seconds: NOW - 300,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            },
+            RecoveryCoverageSlice {
+                route: &inbox,
+                relay: RELAY,
+                since_seconds: NOW - 400,
+                until_seconds: NOW - 200,
+                proof: RecoveryCoverageProof::Comparison,
+            },
+        ],
+        NOW,
+    )
+    .unwrap();
+
+    // `mixed`: retire Dismissed [NOW - 700, NOW] and cover [NOW - 1_000, NOW - 600].
+    owing(&app, &mixed, NOW - 1_000, (NOW - 1_000, NOW - 701));
+    break_unit(&app, &mixed, NOW);
+    app.retire_route_park_as_converted(&mixed);
+    cover(&app, &mixed, RELAY, (NOW - 1_000, NOW - 600));
+
+    // `parked_only`: cover only NOW - 300 and park [NOW - 299, NOW].
+    owing(&app, &parked_only, NOW - 300, (NOW - 300, NOW - 300));
+    break_unit(&app, &parked_only, NOW);
+
+    // `rejoined`: coverage [NOW - 1_000, NOW - 800] and [NOW - 400, NOW - 200],
+    // rejoin copy floor at NOW - 500 (so BeforeThisCopy retired spans and pre-floor
+    // coverage below NOW - 500 must be excluded by clamping to copy floor).
+    owing(&app, &rejoined, NOW - 1_000, (NOW - 1_000, NOW - 800));
+    cover(&app, &rejoined, RELAY, (NOW - 400, NOW - 200));
+    app.settle_recovery_rejoin(&crate::RecoveryRejoin {
+        group_id: &[3; 16],
+        install_epoch: 4,
+        routes: &[(rejoined.clone(), vec![RELAY.to_owned()])],
+        floor_seconds: NOW - 500,
+        now_seconds: NOW,
+    })
+    .unwrap();
+
+    // `route_gone`: RouteGone retired span counts for re-check.
+    owing(&app, &route_gone, NOW - 600, (NOW - 600, NOW - 501));
+    app.begin_recovery_unit_attempt(&route_gone, RELAY, None, NOW - 10)
+        .unwrap();
+    app.retire_gone_recovery_units(&route_gone, Some(&[RELAY.to_owned()]), NOW - 10)
+        .unwrap();
+
+    // Extra bulk routes to test O(1) statement count scaling.
+    let bulk_routes: Vec<TransportReconciliationRoute> = (20u8..45).map(group).collect();
+    for route in &bulk_routes {
+        cover(&app, route, RELAY, (NOW - 1_000, NOW - 901)); // 100s
+        cover(&app, route, OTHER, (NOW - 500, NOW - 451)); // 50s
+    }
+
+    let mut queries: Vec<(&TransportReconciliationRoute, &str, u64, u64)> = vec![
+        (&inbox, RELAY, NOW - 600, NOW - 100), // union [NOW-500, NOW-200] -> 301
+        (&inbox, RELAY, NOW - 450, NOW - 350), // duplicate (route, relay), clipped -> 101
+        (&mixed, RELAY, NOW - 900, NOW - 450), // 451
+        (&mixed, RELAY, NOW - 450, NOW - 900), // inverted -> 0
+        (&parked_only, RELAY, NOW - 299, NOW), // parked excluded -> 0
+        (&parked_only, RELAY, NOW - 300, NOW), // only NOW-300 covered -> 1
+        (&rejoined, RELAY, NOW - 1_000, NOW),  // clamped to NOW-500, [NOW-400, NOW-200] -> 201
+        (&rejoined, RELAY, NOW - 1_000, NOW - 501), // wholly below copy floor -> 0
+        (&route_gone, RELAY, NOW - 600, NOW - 10), // covered [600..501] + RouteGone [500..10] -> 591
+        (&untouched, RELAY, NOW - 1_000, NOW),     // 0
+    ];
+    let mut expected = vec![301, 101, 451, 0, 0, 1, 201, 0, 591, 0];
+    for route in &bulk_routes {
+        queries.push((route, RELAY, NOW - 1_200, NOW));
+        expected.push(100);
+        queries.push((route, OTHER, NOW - 1_200, NOW));
+        expected.push(50);
+    }
+
+    RECHECK_SQL_COUNT.with(|count| count.set(0));
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+    let actual = app.recovery_recheck_owed_seconds(&queries).unwrap();
+    storage
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::empty(), None);
+    let stmt_count = RECHECK_SQL_COUNT.with(Cell::get);
+
+    assert_eq!(actual, expected);
+    assert!(
+        stmt_count <= 3,
+        "expected O(1) <= 3 SQL statements for {} recheck queries, got {stmt_count}",
+        queries.len()
+    );
+
+    // Non-empty window exceeding SQLite i64 range still returns Serialization error.
+    let err = app.recovery_recheck_owed_seconds(&[(&inbox, RELAY, 0, u64::MAX)]);
+    assert!(matches!(
+        err,
+        Err(StorageError::Serialization(ref message)) if message == "invalid recovery coverage"
+    ));
+}

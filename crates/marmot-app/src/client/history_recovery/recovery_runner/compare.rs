@@ -41,7 +41,7 @@ use transport_nostr_adapter::sweep::{
     ClosedReason, RelayCaps, SweepEnd, SweepRange, SweepRoute, SweepSinkError, UnreachableKind,
 };
 
-use super::quantum::{QuantumReport, SinkStop, route_events, uncovered_seconds};
+use super::quantum::{QuantumReport, SinkStop, route_events};
 use super::{RecoveryRunnerPolicy, RunnerHost, UnitKey, WorkerTurn};
 
 /// What one comparison quantum compares. Not `Debug`: it carries its unit.
@@ -387,9 +387,6 @@ fn stage(
     proof: RecoveryCoverageProof,
     mark: RecoveryCoverageMark,
 ) -> StorageResult<Staged> {
-    let before = covered
-        .map(|range| uncovered_seconds(turn.app, key, range))
-        .transpose()?;
     let (staged, late) = turn.app.stage_recovery_slice_counting_covered(
         &RecoveryStagedSlice {
             route: &key.route,
@@ -403,23 +400,15 @@ fn stage(
         covered_ranges,
         turn.now,
     )?;
-    let (Some(range), Some(before)) = (covered, before) else {
-        return Ok(Staged {
-            newly: Some(0),
-            events: staged.staged as u64,
-            late: late as u64,
-        });
+    let newly = if covered.is_none() {
+        Some(0)
+    } else if staged.covered {
+        Some(staged.newly_covered_seconds)
+    } else {
+        None
     };
-    if !staged.covered {
-        return Ok(Staged {
-            newly: None,
-            events: staged.staged as u64,
-            late: late as u64,
-        });
-    }
-    let after = uncovered_seconds(turn.app, key, range)?;
     Ok(Staged {
-        newly: Some(before.saturating_sub(after)),
+        newly,
         events: staged.staged as u64,
         late: late as u64,
     })
