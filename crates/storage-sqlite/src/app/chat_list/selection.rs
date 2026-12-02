@@ -38,7 +38,7 @@ impl SqliteAppStorage {
     ) -> Result<Vec<String>, ChatListSelectionError> {
         let query = query.into();
         self.connection
-            .with_deferred_read(|conn| eligible_ids(conn, &query, now_ms))
+            .with_deferred_read_only(|conn| eligible_ids(conn, &query, now_ms))
     }
 
     /// The subset of `group_ids` still matching `query`, in the caller's order with
@@ -52,7 +52,7 @@ impl SqliteAppStorage {
         now_ms: i64,
     ) -> Result<Vec<String>, ChatListSelectionError> {
         let query = query.into();
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             let mut eligible: HashMap<String, String> = eligible_ids(conn, &query, now_ms)?
                 .into_iter()
                 .map(|stored| {

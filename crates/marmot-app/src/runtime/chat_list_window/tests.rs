@@ -719,24 +719,45 @@ async fn account_deactivation_closes_idle_window_even_with_surviving_command_han
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initial_subscription_is_attached_before_a_concurrent_storage_commit() {
-    use cgka_traits::storage::{StorageError, StorageProvider};
+    type PauseGate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+    static GATE: std::sync::Mutex<Option<PauseGate>> = std::sync::Mutex::new(None);
+    struct ClearTrace<'a>(&'a SqliteAccountStorage);
+    impl Drop for ClearTrace<'_> {
+        fn drop(&mut self) {
+            let _ = GATE.lock().unwrap().take();
+            let _ = self
+                .0
+                .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+    }
+    fn pause_after_window_read(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Profile(statement, _) = event else {
+            return;
+        };
+        let sql = statement.sql();
+        if !sql.trim_start().starts_with("SELECT") || !sql.contains("chat_list_rows") {
+            return;
+        }
+        let Some((entered_tx, release_rx)) = GATE.lock().unwrap().take() else {
+            return;
+        };
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }
+
     let f = Fixture::new(20);
-    let (held_tx, held_rx) = oneshot::channel();
+    // Declare `clear_trace` before `release_tx` so panics drop `release_tx` first and unblock RO.
+    let clear_trace = ClearTrace(&f.store);
+    let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let store = f.store.clone();
-    let account = f.account_id.clone();
-    let writer = std::thread::spawn(move || {
-        store
-            .with_transaction(|s| -> Result<(), StorageError> {
-                held_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                s.app_storage()
-                    .set_chat_manually_unread(&account, "0000", true, &|_, _| false)?;
-                Ok(())
-            })
-            .unwrap();
-    });
-    held_rx.await.unwrap();
+    *GATE.lock().unwrap() = Some((entered_tx, release_rx));
+    f.store
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(pause_after_window_read),
+        )
+        .unwrap();
+
     let before = f.runtime.events.receiver_count();
     let runtime = f.runtime.clone();
     let opening = tokio::spawn(async move {
@@ -744,21 +765,41 @@ async fn initial_subscription_is_attached_before_a_concurrent_storage_commit() {
             .open_chat_list_window("alice", ChatListView::Unread, Some(10))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.runtime.events.receiver_count() == before {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.runtime.events.receiver_count(),
+        before + 1,
+        "subscription receivers must attach before the initial read"
+    );
     assert!(
         !opening.is_finished(),
-        "first read must still be waiting for the writer"
+        "initial read must still be paused inside storage"
     );
+    // Commit and broadcast concurrently while the WAL RO snapshot read is paused.
+    let runtime_for_write = f.runtime.clone();
+    let write = tokio::task::spawn_blocking(move || {
+        runtime_for_write
+            .set_chat_manually_unread("alice", "0000", true)
+            .unwrap();
+    });
+    match tokio::time::timeout(Duration::from_secs(5), write).await {
+        Ok(join_res) => join_res.unwrap(),
+        Err(_) => {
+            let _ = release_tx.send(());
+            panic!("concurrent write blocked behind paused initial UI read");
+        }
+    }
     release_tx.send(()).unwrap();
-    writer.join().unwrap();
     let mut sub = opening.await.unwrap().unwrap();
-    assert_eq!(ids(&sub.snapshot), ["0000"]);
+    drop(clear_trace);
+    assert!(
+        ids(&sub.snapshot).is_empty(),
+        "paused RO read must observe the pre-commit snapshot"
+    );
+    assert_eq!(ids(&next(&mut sub).await), ["0000"]);
     f.store
         .app_storage()
         .set_chat_manually_unread(&f.account_id, "0001", true, &|_, _| false)

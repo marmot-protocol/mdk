@@ -513,8 +513,8 @@ impl TimelineReadMarker {
 
 impl SqliteAppStorage {
     pub fn chat_list_rows(&self, query: ChatListQuery) -> StorageResult<Vec<ChatListRow>> {
-        let conn = self.lock()?;
-        chat_list_rows_tx(&conn, query)
+        self.connection
+            .with_deferred_read_only(|conn| chat_list_rows_tx(conn, query))
     }
 
     // Start with indexed mention candidates, not the full unread projection.
@@ -533,62 +533,64 @@ impl SqliteAppStorage {
         &self,
         has_typed_mention: impl Fn(&[Vec<String>]) -> bool,
     ) -> StorageResult<Vec<String>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(Self::FOLDER_UNREAD_MENTIONS_SQL)
-            .storage()?;
-        let mut rows = stmt.query([]).storage()?;
-        let mut groups = HashSet::new();
-        while let Some(row) = rows.next().storage()? {
-            let group: String = row.get(0).storage()?;
-            if groups.contains(&group) {
-                continue;
+        self.connection.with_read_only(|conn| {
+            let mut stmt = conn
+                .prepare_cached(Self::FOLDER_UNREAD_MENTIONS_SQL)
+                .storage()?;
+            let mut rows = stmt.query([]).storage()?;
+            let mut groups = HashSet::new();
+            while let Some(row) = rows.next().storage()? {
+                let group: String = row.get(0).storage()?;
+                if groups.contains(&group) {
+                    continue;
+                }
+                let tags = crate::tags_from_json(row.get(1).storage()?).unwrap_or_default();
+                if has_typed_mention(&tags) {
+                    groups.insert(group);
+                }
             }
-            let tags = crate::tags_from_json(row.get(1).storage()?).unwrap_or_default();
-            if has_typed_mention(&tags) {
-                groups.insert(group);
-            }
-        }
-        Ok(groups.into_iter().collect())
+            Ok(groups.into_iter().collect())
+        })
     }
 
     /// Chats with queued submissions or messages still awaiting delivery.
     /// An older pending send can be absent from the latest-message preview.
     pub fn folder_pending_sends(&self) -> StorageResult<Vec<String>> {
-        let conn = self.lock()?;
-        // Folded edits have no timeline row of their own. Their retained
-        // submission and source event track ownership and publication.
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT group_id_hex FROM local_message_submissions WHERE state = 0
-             UNION
-             SELECT event.group_id_hex
-             FROM app_events AS event INDEXED BY idx_app_events_pending_sent
-             CROSS JOIN account_groups AS chat
-             LEFT JOIN message_timeline AS timeline
-               ON timeline.group_id_hex = event.group_id_hex
-              AND timeline.message_id_hex = event.message_id_hex
-             LEFT JOIN local_message_submissions AS submission
-               ON submission.group_id_hex = event.group_id_hex
-              AND submission.message_id_hex = event.message_id_hex
-             WHERE event.direction = 'sent'
-               AND event.source_message_id_hex IS NULL AND event.invalidated = 0
-               AND chat.group_id_hex = event.group_id_hex
-               AND (submission.state IS NULL OR submission.state IN (0, 1))
-               AND ((timeline.message_id_hex IS NULL AND submission.state = 1)
-                    OR (timeline.invalidation_status IS NULL AND timeline.deleted = 0
-                        AND timeline.recipient_confirmed = 0))",
-            )
-            .storage()?;
-        stmt.query_map([], |row| row.get(0))
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+        self.connection.with_read_only(|conn| {
+            // Folded edits have no timeline row of their own. Their retained
+            // submission and source event track ownership and publication.
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT group_id_hex FROM local_message_submissions WHERE state = 0
+                 UNION
+                 SELECT event.group_id_hex
+                 FROM app_events AS event INDEXED BY idx_app_events_pending_sent
+                 CROSS JOIN account_groups AS chat
+                 LEFT JOIN message_timeline AS timeline
+                   ON timeline.group_id_hex = event.group_id_hex
+                  AND timeline.message_id_hex = event.message_id_hex
+                 LEFT JOIN local_message_submissions AS submission
+                   ON submission.group_id_hex = event.group_id_hex
+                  AND submission.message_id_hex = event.message_id_hex
+                 WHERE event.direction = 'sent'
+                   AND event.source_message_id_hex IS NULL AND event.invalidated = 0
+                   AND chat.group_id_hex = event.group_id_hex
+                   AND (submission.state IS NULL OR submission.state IN (0, 1))
+                   AND ((timeline.message_id_hex IS NULL AND submission.state = 1)
+                        OR (timeline.invalidation_status IS NULL AND timeline.deleted = 0
+                            AND timeline.recipient_confirmed = 0))",
+                )
+                .storage()?;
+            stmt.query_map([], |row| row.get(0))
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()
+        })
     }
 
     pub fn chat_list_row(&self, group_id_hex: &str) -> StorageResult<Option<ChatListRow>> {
-        let conn = self.lock()?;
-        chat_list_row_tx(&conn, group_id_hex)
+        self.connection
+            .with_deferred_read_only(|conn| chat_list_row_tx(conn, group_id_hex))
     }
 
     /// One-group scan of the facts the marmot-app retention sweep prunes on
@@ -657,8 +659,9 @@ impl SqliteAppStorage {
         &self,
         peer_account_id_hex: &str,
     ) -> StorageResult<Vec<ChatListRow>> {
-        let conn = self.lock()?;
-        direct_conversation_candidate_rows_tx(&conn, peer_account_id_hex)
+        self.connection.with_deferred_read_only(|conn| {
+            direct_conversation_candidate_rows_tx(conn, peer_account_id_hex)
+        })
     }
 
     /// Direct groups that still have no peer-index rows.

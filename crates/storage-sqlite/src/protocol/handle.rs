@@ -243,8 +243,7 @@ impl SqliteAccountStorage {
         mask: rusqlite::trace::TraceEventCodes,
         callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
     ) -> StorageResult<()> {
-        self.lock()?.trace_v2(mask, callback);
-        Ok(())
+        self.connection.trace_v2_for_test(mask, callback)
     }
 
     pub(crate) fn lock(&self) -> StorageResult<ConnectionGuard<'_>> {

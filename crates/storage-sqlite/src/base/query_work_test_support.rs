@@ -32,24 +32,25 @@ pub(crate) fn measure<T>(store: &SqliteAccountStorage, action: impl FnOnce() -> 
     struct ClearTrace<'a>(&'a SqliteAccountStorage);
     impl Drop for ClearTrace<'_> {
         fn drop(&mut self) {
-            self.0
-                .lock()
-                .unwrap()
-                .trace_v2(TraceEventCodes::empty(), None);
+            let _ = self
+                .0
+                .trace_queries_for_test(TraceEventCodes::empty(), None);
         }
     }
     COUNTERS.with_borrow_mut(|state| {
         state.0 = 0;
         state.1.clear();
     });
-    {
-        let conn = store.lock().unwrap();
-        conn.flush_prepared_statement_cache();
-        conn.trace_v2(
+    store
+        .connection
+        .flush_prepared_statement_cache_for_test()
+        .unwrap();
+    store
+        .trace_queries_for_test(
             TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
             Some(trace),
-        );
-    }
+        )
+        .unwrap();
     let guard = ClearTrace(store);
     let result = action();
     drop(guard);

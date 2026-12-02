@@ -510,24 +510,25 @@ fn read_with_concurrent_writer<T>(
 ) -> T {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     AFTER_SOURCE_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(move || write(writer))));
-    reader.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
-            if let TraceEvent::Profile(statement, _) = event
-                && statement
-                    .sql()
-                    .starts_with("SELECT pending_confirmation FROM account_groups")
-                && let Some(hook) = AFTER_SOURCE_READ.with(|slot| slot.borrow_mut().take())
-            {
-                hook();
-            }
-        }),
-    );
+    reader
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(|event| {
+                if let TraceEvent::Profile(statement, _) = event
+                    && statement
+                        .sql()
+                        .starts_with("SELECT pending_confirmation FROM account_groups")
+                    && let Some(hook) = AFTER_SOURCE_READ.with(|slot| slot.borrow_mut().take())
+                {
+                    hook();
+                }
+            }),
+        )
+        .unwrap();
     let value = read();
     reader
-        .lock()
-        .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
     // Fail if the statement hook stops matching: an unexecuted writer must
     // never turn these race tests into ordinary single-connection reads.
     assert!(AFTER_SOURCE_READ.with(|hook| hook.borrow().is_none()));

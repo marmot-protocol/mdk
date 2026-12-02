@@ -44,3 +44,6 @@ pub(crate) mod transport;
 pub(crate) mod worker_due;
 
 pub(crate) mod sibling_welcome_resends;
+
+#[cfg(test)]
+mod wal_read_only_tests;

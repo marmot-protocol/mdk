@@ -1755,52 +1755,53 @@ impl SqliteAppStorage {
         let canonical_group_order =
             canonical_group_order && query.group_id_hex.is_some() && !query.search_wall_clock;
         let mut pagination = validate_pagination(&query.pagination)?;
-        let conn = self.lock()?;
-        if canonical_group_order
-            && let (Some(group_id_hex), Some(cursor_message_id_hex)) = (
-                query.group_id_hex.as_deref(),
-                pagination.cursor_message_id_hex.as_deref(),
-            )
-        {
-            pagination.cursor_order = Some(timeline_order_cursor_tx(
-                &conn,
-                group_id_hex,
-                cursor_message_id_hex,
-            )?);
-        }
-        let rows = select_timeline_rows_tx(
-            &conn,
-            &query,
-            &pagination,
-            canonical_group_order,
-            hide_blocked,
-        )?;
-        let has_extra = rows.len() > pagination.limit;
-        let mut messages = rows.into_iter().take(pagination.limit).collect::<Vec<_>>();
-        let (has_more_before, has_more_after) = match pagination.direction {
-            CursorDirection::None => {
-                messages.reverse();
-                (has_extra, false)
+        self.connection.with_deferred_read_only(|conn| {
+            if canonical_group_order
+                && let (Some(group_id_hex), Some(cursor_message_id_hex)) = (
+                    query.group_id_hex.as_deref(),
+                    pagination.cursor_message_id_hex.as_deref(),
+                )
+            {
+                pagination.cursor_order = Some(timeline_order_cursor_tx(
+                    conn,
+                    group_id_hex,
+                    cursor_message_id_hex,
+                )?);
             }
-            CursorDirection::Before => {
-                messages.reverse();
-                (has_extra, true)
+            let rows = select_timeline_rows_tx(
+                conn,
+                &query,
+                &pagination,
+                canonical_group_order,
+                hide_blocked,
+            )?;
+            let has_extra = rows.len() > pagination.limit;
+            let mut messages = rows.into_iter().take(pagination.limit).collect::<Vec<_>>();
+            let (has_more_before, has_more_after) = match pagination.direction {
+                CursorDirection::None => {
+                    messages.reverse();
+                    (has_extra, false)
+                }
+                CursorDirection::Before => {
+                    messages.reverse();
+                    (has_extra, true)
+                }
+                CursorDirection::After => (true, has_extra),
+            };
+            {
+                let _span = tracing::debug_span!(
+                    target: "storage_sqlite::app::timeline",
+                    "reply_preview_hydration",
+                    method = "message_timeline"
+                )
+                .entered();
+                hydrate_timeline_presentation(conn, &mut messages)?;
             }
-            CursorDirection::After => (true, has_extra),
-        };
-        {
-            let _span = tracing::debug_span!(
-                target: "storage_sqlite::app::timeline",
-                "reply_preview_hydration",
-                method = "message_timeline"
-            )
-            .entered();
-            hydrate_timeline_presentation(&conn, &mut messages)?;
-        }
-        Ok(TimelinePage {
-            messages,
-            has_more_before,
-            has_more_after,
+            Ok(TimelinePage {
+                messages,
+                has_more_before,
+                has_more_after,
+            })
         })
     }
 
@@ -1812,12 +1813,13 @@ impl SqliteAppStorage {
         group_id_hex: &str,
         message_id_hex: &str,
     ) -> StorageResult<Option<TimelineMessageRecord>> {
-        let conn = self.lock()?;
-        let mut message = visible_timeline_record(&conn, group_id_hex, message_id_hex)?;
-        if let Some(message) = message.as_mut() {
-            hydrate_timeline_presentation(&conn, std::slice::from_mut(message))?;
-        }
-        Ok(message)
+        self.connection.with_deferred_read_only(|conn| {
+            let mut message = visible_timeline_record(conn, group_id_hex, message_id_hex)?;
+            if let Some(message) = message.as_mut() {
+                hydrate_timeline_presentation(conn, std::slice::from_mut(message))?;
+            }
+            Ok(message)
+        })
     }
 
     /// The kind and author of a thread root this device no longer stores, as
@@ -1830,13 +1832,9 @@ impl SqliteAppStorage {
         from_message_id_hex: &str,
         root_message_id_hex: &str,
     ) -> StorageResult<Option<(u64, String)>> {
-        let conn = self.lock()?;
-        threads::named_root_hint(
-            &conn,
-            group_id_hex,
-            from_message_id_hex,
-            root_message_id_hex,
-        )
+        self.connection.with_deferred_read_only(|conn| {
+            threads::named_root_hint(conn, group_id_hex, from_message_id_hex, root_message_id_hex)
+        })
     }
 
     /// One page of each voter's effective selection for one visible poll,
@@ -1861,11 +1859,12 @@ impl SqliteAppStorage {
                 "poll votes limit must be 1..=100".into(),
             ));
         }
-        let conn = self.lock()?;
-        let Some(message) = visible_timeline_record(&conn, group_id_hex, poll_event_id)? else {
-            return Ok(PollVotePage::default());
-        };
-        poll_votes_page(&conn, &message, after, limit)
+        self.connection.with_deferred_read_only(|conn| {
+            let Some(message) = visible_timeline_record(conn, group_id_hex, poll_event_id)? else {
+                return Ok(PollVotePage::default());
+            };
+            poll_votes_page(conn, &message, after, limit)
+        })
     }
 
     /// Timestamp of this voter's current selection, excluding withdrawals.
@@ -1875,16 +1874,17 @@ impl SqliteAppStorage {
         poll_event_id: &str,
         voter: &str,
     ) -> StorageResult<Option<u64>> {
-        let conn = self.lock()?;
-        let Some(message) = visible_timeline_record(&conn, group_id_hex, poll_event_id)? else {
-            return Ok(None);
-        };
-        Ok(
-            effective_poll_votes(&conn, std::slice::from_ref(&message), Some(voter))?
-                .into_iter()
-                .next()
-                .and_then(|(_, _, votes)| votes.first().map(|vote| vote.voted_at)),
-        )
+        self.connection.with_deferred_read_only(|conn| {
+            let Some(message) = visible_timeline_record(conn, group_id_hex, poll_event_id)? else {
+                return Ok(None);
+            };
+            Ok(
+                effective_poll_votes(conn, std::slice::from_ref(&message), Some(voter))?
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, _, votes)| votes.first().map(|vote| vote.voted_at)),
+            )
+        })
     }
 
     /// Highest retained revision from this voter in the given second. Include
@@ -1931,28 +1931,29 @@ impl SqliteAppStorage {
         message_id_hex: &str,
     ) -> StorageResult<Option<TimelineMessageTarget>> {
         let group_id_hex = canonical_group_id_hex(group_id_hex);
-        let conn = self.lock()?;
-        conn.query_row_cached(
-            "SELECT sender, plaintext, kind, deleted, invalidation_status,
-                    reply_to_message_id_hex IS NOT NULL
-             FROM visible_message_timeline
-             WHERE group_id_hex = ?1 AND message_id_hex = ?2
-             LIMIT 1",
-            params![group_id_hex.as_ref(), message_id_hex],
-            |row| {
-                let kind = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
-                Ok(TimelineMessageTarget {
-                    sender: row.get(0)?,
-                    plaintext: row.get(1)?,
-                    kind,
-                    deleted: row.get::<_, i64>(3)? != 0,
-                    invalidated: row.get::<_, Option<String>>(4)?.is_some(),
-                    thread_message: kind == NIP22_COMMENT_KIND && row.get::<_, bool>(5)?,
-                })
-            },
-        )
-        .optional()
-        .storage()
+        self.connection.with_read_only(|conn| {
+            conn.query_row_cached(
+                "SELECT sender, plaintext, kind, deleted, invalidation_status,
+                        reply_to_message_id_hex IS NOT NULL
+                 FROM visible_message_timeline
+                 WHERE group_id_hex = ?1 AND message_id_hex = ?2
+                 LIMIT 1",
+                params![group_id_hex.as_ref(), message_id_hex],
+                |row| {
+                    let kind = row.get::<_, i64>(2)?.try_into().unwrap_or_default();
+                    Ok(TimelineMessageTarget {
+                        sender: row.get(0)?,
+                        plaintext: row.get(1)?,
+                        kind,
+                        deleted: row.get::<_, i64>(3)? != 0,
+                        invalidated: row.get::<_, Option<String>>(4)?.is_some(),
+                        thread_message: kind == NIP22_COMMENT_KIND && row.get::<_, bool>(5)?,
+                    })
+                },
+            )
+            .optional()
+            .storage()
+        })
     }
 }
 

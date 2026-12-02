@@ -306,29 +306,50 @@ async fn event_lag_recovers_effective_invite_archive_and_departure_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unrelated_account_database_is_not_read_on_another_accounts_update() {
-    use cgka_traits::storage::{StorageError, StorageProvider};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static BOB_QUERIES: AtomicUsize = AtomicUsize::new(0);
+    struct ClearTrace<'a>(&'a SqliteAccountStorage);
+    impl Drop for ClearTrace<'_> {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+    }
+    fn count_bob_sql(event: rusqlite::trace::TraceEvent<'_>) {
+        if matches!(event, rusqlite::trace::TraceEvent::Stmt(..)) {
+            BOB_QUERIES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     let f = Fixture::new();
     f.seed(&f.alice, 1, true);
     let bob = f.seed(&f.bob, 1, true);
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
-    let (held_tx, held_rx) = oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let writer = std::thread::spawn(move || {
-        bob.with_transaction(|_| -> Result<(), StorageError> {
-            held_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            Ok(())
-        })
-        .unwrap()
-    });
-    held_rx.await.unwrap();
+    BOB_QUERIES.store(0, Ordering::Release);
+    let clear_trace = ClearTrace(&bob);
+    bob.trace_queries_for_test(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(count_bob_sql),
+    )
+    .unwrap();
+
     f.runtime
         .set_chat_manually_unread("alice", "0000", true)
         .unwrap();
-    let update = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await;
-    release_tx.send(()).unwrap();
-    writer.join().unwrap();
-    assert!(ready(&update.unwrap().unwrap().unwrap(), &f.alice.account_id_hex).has_unread());
+    let update = next(&mut sub).await;
+    assert!(ready(&update, &f.alice.account_id_hex).has_unread());
+    assert_eq!(
+        BOB_QUERIES.load(Ordering::Acquire),
+        0,
+        "updating alice must not query bob's database on either RW or RO"
+    );
+    let _ = bob.app_storage().account_attention_total().unwrap();
+    assert!(
+        BOB_QUERIES.load(Ordering::Acquire) > 0,
+        "bob trace must observe RO reads"
+    );
+    drop(clear_trace);
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -404,39 +425,81 @@ async fn catalog_tracks_creation_sign_out_removal_and_external_accounts_without_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_snapshot_attaches_before_a_concurrent_commit() {
-    use cgka_traits::storage::{StorageError, StorageProvider};
+    type PauseGate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+    static GATE: std::sync::Mutex<Option<PauseGate>> = std::sync::Mutex::new(None);
+    struct ClearTrace<'a>(&'a SqliteAccountStorage);
+    impl Drop for ClearTrace<'_> {
+        fn drop(&mut self) {
+            let _ = GATE.lock().unwrap().take();
+            let _ = self
+                .0
+                .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+    }
+    fn pause_after_attention_read(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Profile(statement, _) = event else {
+            return;
+        };
+        let sql = statement.sql();
+        if !sql.trim_start().starts_with("SELECT") || !sql.contains("chat_list_rows") {
+            return;
+        }
+        let Some((entered_tx, release_rx)) = GATE.lock().unwrap().take() else {
+            return;
+        };
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }
+
     let f = Fixture::new();
     let storage = f.seed(&f.alice, 1, true);
-    let id = f.alice.account_id_hex.clone();
-    let (held_tx, held_rx) = oneshot::channel();
+    // Declare `clear_trace` before `release_tx` so panics drop `release_tx` first and unblock RO.
+    let clear_trace = ClearTrace(&storage);
+    let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let writer = std::thread::spawn(move || {
-        storage
-            .with_transaction(|s| -> Result<(), StorageError> {
-                held_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                s.app_storage()
-                    .set_chat_manually_unread(&id, "0000", true, &|_, _| false)?;
-                Ok(())
-            })
-            .unwrap()
-    });
-    held_rx.await.unwrap();
+    *GATE.lock().unwrap() = Some((entered_tx, release_rx));
+    storage
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(pause_after_attention_read),
+        )
+        .unwrap();
+
     let before = f.runtime.events.receiver_count();
     let runtime = f.runtime.clone();
     let opening = tokio::spawn(async move { runtime.subscribe_account_attention().await });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.runtime.events.receiver_count() == before {
-            tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.runtime.events.receiver_count(),
+        before + 1,
+        "subscription receivers must attach before the initial read"
+    );
+    assert!(
+        !opening.is_finished(),
+        "initial read must still be paused inside storage"
+    );
+    // Commit and broadcast concurrently while the WAL RO snapshot read is paused.
+    let runtime_for_write = f.runtime.clone();
+    let write = tokio::task::spawn_blocking(move || {
+        runtime_for_write
+            .set_chat_manually_unread("alice", "0000", true)
+            .unwrap();
+    });
+    match tokio::time::timeout(Duration::from_secs(5), write).await {
+        Ok(join_res) => join_res.unwrap(),
+        Err(_) => {
+            let _ = release_tx.send(());
+            panic!("concurrent write blocked behind paused initial UI read");
         }
-    })
-    .await
-    .unwrap();
-    assert!(!opening.is_finished());
+    }
     release_tx.send(()).unwrap();
-    writer.join().unwrap();
-    let sub = opening.await.unwrap().unwrap();
-    assert!(ready(&sub.snapshot, &f.alice.account_id_hex).has_unread());
+    let mut sub = opening.await.unwrap().unwrap();
+    drop(clear_trace);
+    assert!(!ready(&sub.snapshot, &f.alice.account_id_hex).has_unread());
+    assert!(ready(&next(&mut sub).await, &f.alice.account_id_hex).has_unread());
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
