@@ -2240,6 +2240,15 @@ impl MarmotApp {
         let root = root.as_ref().to_path_buf();
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
+        if account_home.root() == root
+            && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
+        {
+            tracing::warn!(
+                target: "marmot_app::account",
+                method = "try_with_relays_and_account_home_and_config",
+                "failed to reconcile pending credential cleanups on startup"
+            );
+        }
         let app =
             Self::with_relays_and_account_home_and_config(&root, relay_urls, account_home, config);
         *app.inner
