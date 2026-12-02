@@ -92,6 +92,23 @@ pub(crate) struct RecoveryStagingBounds {
     pub(crate) account_bytes: u64,
 }
 
+/// Which routes the runner may fetch on its own outside explicit full-history
+/// repairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WakeScope {
+    /// Fetch all owed debt, background epoch-gap visits, and periodic re-checks
+    /// (`CursorPersistence::Advance`).
+    #[default]
+    AllDebt,
+    /// Wake-collection posture (`CursorPersistence::Frozen`, e.g. iOS NSE):
+    /// skip background epoch-gap visits and fetch only routes of groups with
+    /// buffered live frames actually held behind a fence (plus explicit caller
+    /// priority hints), never sweeping quiet groups that merely share a
+    /// batched live REQ's armed fence. Explicit full-history repairs still run
+    /// across all routes.
+    HeldFramesOnly,
+}
+
 /// Every value the runner schedules by, in one place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecoveryRunnerPolicy {
@@ -106,15 +123,8 @@ pub(crate) struct RecoveryRunnerPolicy {
     pub(crate) fences_per_unit: usize,
     pub(crate) sweep: SweepPolicy,
     pub(crate) recheck_interval_seconds: u64,
-    /// Whether every due unit fetches on its own. Off in a wake-collection
-    /// (`CursorPersistence::Frozen`) process, which fetches only for the
-    /// routes of groups whose live frames a fence holds (every route of such
-    /// a group, since they share its frontier), so the messages that woke it
-    /// can be shown, and otherwise only for an explicit full-history repair,
-    /// the one recovery that posture allows. Other debt (a loss, a
-    /// joined group's history, the standing window) waits for an Advance
-    /// process.
-    pub(crate) fetches_unasked: bool,
+    /// Which routes the runner may fetch outside explicit full-history repairs.
+    pub(crate) wake_scope: WakeScope,
     /// Bounded distinct-relay concurrency in background mode (`>= 1`).
     pub(crate) max_concurrent_relay_lanes: usize,
     /// Maximum quiet group routes per multi-`#h` batched slice REQ (`>= 1`).
@@ -151,7 +161,7 @@ impl Default for RecoveryRunnerPolicy {
             fences_per_unit: RUNNER_FENCES_PER_UNIT,
             sweep: SweepPolicy::default(),
             recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
-            fetches_unasked: true,
+            wake_scope: WakeScope::AllDebt,
             max_concurrent_relay_lanes: RUNNER_MAX_CONCURRENT_RELAY_LANES,
             max_quiet_sweep_batch_routes: RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES,
         }
@@ -159,12 +169,15 @@ impl Default for RecoveryRunnerPolicy {
 }
 
 impl RecoveryRunnerPolicy {
-    /// Whether this pass may fetch unasked background debt and advance
-    /// background epoch-gap visits: always true for `CursorPersistence::Advance`
-    /// (`fetches_unasked = true`), and true in `CursorPersistence::Frozen` only
-    /// during an explicit full-history repair (`repair_until.is_some()`).
-    pub(super) fn allows_unasked(&self, pass: Option<&super::PassBound>) -> bool {
-        self.fetches_unasked || pass.is_some_and(|bound| bound.repair_until.is_some())
+    /// Effective wake scope for `pass`: explicit full-history repairs
+    /// (`repair_until.is_some()`) always cover all debt; otherwise follow
+    /// [`Self::wake_scope`].
+    pub(super) fn effective_wake_scope(&self, pass: Option<&super::PassBound>) -> WakeScope {
+        if pass.is_some_and(|bound| bound.repair_until.is_some()) {
+            WakeScope::AllDebt
+        } else {
+            self.wake_scope
+        }
     }
 
     /// The in-memory hold after `failures` local failures in a row.

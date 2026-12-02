@@ -84,9 +84,8 @@ pub(super) struct Survey {
     pub(super) fenced: BTreeSet<TransportReconciliationRoute>,
     /// Routes of groups that currently have at least one buffered live frame
     /// held behind a fence in the transport adapter (expanded across all
-    /// routes sharing each such group's frontier). `None` when the host does
-    /// not expose adapter frame visibility.
-    pub(super) held_frames: Option<BTreeSet<TransportReconciliationRoute>>,
+    /// routes sharing each such group's frontier).
+    pub(super) held_frames: BTreeSet<TransportReconciliationRoute>,
     /// The routes whose group has a conversation window open.
     pub(super) window: BTreeSet<TransportReconciliationRoute>,
     /// The routes with a required unit still catching up: it owes history
@@ -598,25 +597,24 @@ pub(super) fn survey(
         })
         .map(|unit| unit.next_attempt_at_seconds)
         .min();
-    let held_frames = turn.live_held_frames.map(|held| {
-        let held_groups: BTreeSet<&[u8]> = turn
-            .routes
-            .iter()
-            .filter(|route| held.contains(&route.route))
-            .filter_map(|route| route.group_id.as_deref())
-            .collect();
-        turn.routes
-            .iter()
-            .filter(|route| {
-                held.contains(&route.route)
-                    || route
-                        .group_id
-                        .as_deref()
-                        .is_some_and(|group| held_groups.contains(group))
-            })
-            .map(|route| route.route.clone())
-            .collect()
-    });
+    let held_groups: BTreeSet<&[u8]> = turn
+        .routes
+        .iter()
+        .filter(|route| turn.live_held_frames.contains(&route.route))
+        .filter_map(|route| route.group_id.as_deref())
+        .collect();
+    let held_frames = turn
+        .routes
+        .iter()
+        .filter(|route| {
+            turn.live_held_frames.contains(&route.route)
+                || route
+                    .group_id
+                    .as_deref()
+                    .is_some_and(|group| held_groups.contains(group))
+        })
+        .map(|route| route.route.clone())
+        .collect();
     Ok(Survey {
         candidates,
         rechecks: recheck::survey(

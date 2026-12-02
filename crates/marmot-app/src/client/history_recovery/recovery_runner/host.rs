@@ -33,7 +33,7 @@ use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{
     Admitted, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner, RecoveryRunnerHandle,
-    RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WorkerTurn,
+    RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WakeScope, WorkerTurn,
 };
 use crate::MarmotApp;
 use crate::client::sync::{InventoryRecord, RecoveredDelivery, TRANSPORT_RECONCILIATION_QUANTUM};
@@ -148,6 +148,88 @@ impl AccountRunnerHost {
             request_timeout,
         ))
     }
+
+    /// Execute either a full survey/housekeeping debt turn (`housekeeping = true`:
+    /// runs the 6 account-level preparation mutations before reading live state)
+    /// or a per-lane begin turn (`housekeeping = false`: skips redundant
+    /// account-level housekeeping while still reading live state and pushing
+    /// updated live fences after a successful turn so caps-change rearming and
+    /// saturation clears never leave an unfenced window).
+    async fn run_debt_turn<T, F>(&self, housekeeping: bool, turn: F) -> Option<StorageResult<T>>
+    where
+        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        // Ensure sweeps/compares find the pool once the account's transport
+        // has registered one.
+        self.find_relay_client().await;
+        let inbox = self.inbox;
+        self.on_client(false, move |client| {
+            Box::pin(async move {
+                let app = runner_storage(client)?;
+                let now = unix_now();
+                if housekeeping && let Err(error) = prepare_debt_housekeeping(client, &app, now) {
+                    return Some(Err(error));
+                }
+                let (tails, live) = client.recovery_runner_live_state(&app, now).await;
+                let mut routes = client.recovery_runner_routes();
+                if inbox.is_none() {
+                    routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
+                }
+                let (result, fences) = {
+                    let audit =
+                        |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
+                    let debt = DebtTurn {
+                        app: &app,
+                        routes: &routes,
+                        now,
+                        tails: &*tails,
+                        live_counts: &live.counts,
+                        live_held_frames: &live.held_frames,
+                        inbox: inbox.unwrap_or_default(),
+                        audit: &audit,
+                        audits: client.audit_v5_enabled(),
+                    };
+                    let result = turn(&debt);
+                    let fences = result.is_ok().then(|| super::admission::live_fences(&debt));
+                    (result, fences)
+                };
+                if let Some(fences) = fences {
+                    let fences = match fences {
+                        Ok(fences) => fences,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    client.fence_live_frames(live.ticket, &fences).await;
+                }
+                Some(result)
+            })
+        })
+        .await
+    }
+}
+
+/// Account-level preparation run before survey/admission/repair debt turns (not
+/// per-lane begin turns).
+fn prepare_debt_housekeeping(
+    client: &mut AppClient,
+    app: &SqliteAppStorage,
+    now: u64,
+) -> StorageResult<()> {
+    // An advance queues local reassessment; a sweep alone ends no gap.
+    client.queue_epoch_gap_handoffs();
+    if let Err(error) = client.check_direct_epoch_handoffs() {
+        return Err(match error {
+            crate::AppError::Storage(error) => error,
+            error => cgka_traits::StorageError::Backend(error.privacy_safe_kind().into()),
+        });
+    }
+    client.settle_recovery_route_changes(app, now)?;
+    // After the goals, so a rejoin retires what they owe.
+    client.settle_recovery_rejoins(app, now)?;
+    client.prune_runner_retention(app, now)?;
+    // Broken units whose probe time passed owe their park again.
+    app.arm_due_recovery_probes(now)?;
+    Ok(())
 }
 
 #[async_trait]
@@ -176,72 +258,15 @@ impl RunnerHost for AccountRunnerHost {
         F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        // Every quantum begins in a debt turn, so its sweep finds the pool
-        // once the account's transport has registered one.
-        self.find_relay_client().await;
-        let inbox = self.inbox;
-        self.on_client(false, move |client| {
-            Box::pin(async move {
-                let app = runner_storage(client)?;
-                let now = unix_now();
-                // An advance queues local reassessment; a sweep alone ends no gap.
-                client.queue_epoch_gap_handoffs();
-                if let Err(error) = client.check_direct_epoch_handoffs() {
-                    return Some(Err(match error {
-                        crate::AppError::Storage(error) => error,
-                        error => {
-                            cgka_traits::StorageError::Backend(error.privacy_safe_kind().into())
-                        }
-                    }));
-                }
-                if let Err(error) = client.settle_recovery_route_changes(&app, now) {
-                    return Some(Err(error));
-                }
-                // After the goals, so a rejoin retires what they owe.
-                if let Err(error) = client.settle_recovery_rejoins(&app, now) {
-                    return Some(Err(error));
-                }
-                if let Err(error) = client.prune_runner_retention(&app, now) {
-                    return Some(Err(error));
-                }
-                // Broken units whose probe time passed owe their park again.
-                if let Err(error) = app.arm_due_recovery_probes(now) {
-                    return Some(Err(error));
-                }
-                let (tails, live) = client.recovery_runner_live_state(&app, now).await;
-                let mut routes = client.recovery_runner_routes();
-                if inbox.is_none() {
-                    routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
-                }
-                let (result, fences) = {
-                    let audit =
-                        |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
-                    let debt = DebtTurn {
-                        app: &app,
-                        routes: &routes,
-                        now,
-                        tails: &*tails,
-                        live_counts: &live.counts,
-                        live_held_frames: Some(&live.held_frames),
-                        inbox: inbox.unwrap_or_default(),
-                        audit: &audit,
-                        audits: client.audit_v5_enabled(),
-                    };
-                    let result = turn(&debt);
-                    let fences = result.is_ok().then(|| super::admission::live_fences(&debt));
-                    (result, fences)
-                };
-                if let Some(fences) = fences {
-                    let fences = match fences {
-                        Ok(fences) => fences,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    client.fence_live_frames(live.ticket, &fences).await;
-                }
-                Some(result)
-            })
-        })
-        .await
+        self.run_debt_turn(true, turn).await
+    }
+
+    async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+    where
+        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_debt_turn(false, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
@@ -483,7 +508,10 @@ impl AppClient {
             catching_up: self.routing.recovery_runner_catching_up(),
         };
         let policy = RecoveryRunnerPolicy {
-            fetches_unasked: self.app.cursor_persistence() == crate::CursorPersistence::Advance,
+            wake_scope: match self.app.cursor_persistence() {
+                crate::CursorPersistence::Advance => WakeScope::AllDebt,
+                crate::CursorPersistence::Frozen => WakeScope::HeldFramesOnly,
+            },
             ..RecoveryRunnerPolicy::default()
         };
         let (runner, handle) = RecoveryRunner::waking_on_with_connectivity(

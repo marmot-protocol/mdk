@@ -282,6 +282,7 @@ struct Clock {
     base: u64,
     start: Instant,
     offset: Arc<AtomicU64>,
+    frozen: bool,
 }
 
 impl Clock {
@@ -293,11 +294,28 @@ impl Clock {
                 .as_secs(),
             start: Instant::now(),
             offset: Arc::new(AtomicU64::new(0)),
+            frozen: false,
+        }
+    }
+
+    /// A deterministic clock that advances only via [`Self::advance`], never
+    /// drifting with wall-clock elapsed seconds.
+    fn frozen(now: u64) -> Self {
+        Self {
+            base: now,
+            start: Instant::now(),
+            offset: Arc::new(AtomicU64::new(0)),
+            frozen: true,
         }
     }
 
     fn now(&self) -> u64 {
-        self.base + self.offset.load(Ordering::SeqCst) + self.start.elapsed().as_secs()
+        let elapsed = if self.frozen {
+            0
+        } else {
+            self.start.elapsed().as_secs()
+        };
+        self.base + self.offset.load(Ordering::SeqCst) + elapsed
     }
 
     fn advance(&self, seconds: u64) {
@@ -1057,9 +1075,9 @@ struct TestHost {
     tails: TailSource,
     /// The live REQs' counts each debt turn reads.
     counts: Mutex<Vec<LiveCount>>,
-    /// Optional routes of groups with actual buffered live frames held behind
+    /// Routes of groups with actual buffered live frames held behind
     /// a fence (simulating `ReplayAdmissionStatus::held_frame_routes`).
-    held_frames: Mutex<Option<BTreeSet<Route>>>,
+    held_frames: Mutex<BTreeSet<Route>>,
     admitted: AdmittedLog,
     /// Events the engine keeps no trace of.
     no_trace: Mutex<BTreeSet<Vec<u8>>>,
@@ -1200,7 +1218,7 @@ impl TestHost {
         *self.counts.lock().unwrap() = counts;
     }
 
-    fn set_held_frames(&self, held_frames: Option<BTreeSet<Route>>) {
+    fn set_held_frames(&self, held_frames: BTreeSet<Route>) {
         *self.held_frames.lock().unwrap() = held_frames;
     }
 
@@ -1283,6 +1301,85 @@ impl TestHost {
         });
         *self.failing_fence.lock().unwrap() = Some(skip);
     }
+
+    async fn run_debt_turn<T, F>(&self, housekeeping: bool, turn: F) -> Option<StorageResult<T>>
+    where
+        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let now = self.clock.now();
+        if housekeeping {
+            let failing = {
+                let mut failing = self.failing_preparations.lock().unwrap();
+                match &mut *failing {
+                    (0, 0) => false,
+                    (0, turns) => {
+                        *turns -= 1;
+                        true
+                    }
+                    (skip, _) => {
+                        *skip -= 1;
+                        false
+                    }
+                }
+            };
+            let app = if failing {
+                &self.closed.get().expect("a closed database").app
+            } else {
+                &self.app
+            };
+            if let Err(error) = app.arm_due_recovery_probes(now) {
+                return Some(Err(error));
+            }
+        }
+        let tails: Box<dyn LiveTailRead> = match &self.client {
+            Some(client) => client.recovery_runner_live_tails(&self.app, now).await,
+            None => Box::new(self.tails.read()),
+        };
+        let routes = self.routes.lock().unwrap().clone();
+        let counts = self.counts.lock().unwrap().clone();
+        let held_frames = self.held_frames.lock().unwrap().clone();
+        let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
+        let answer = turn(&DebtTurn {
+            app: &self.app,
+            routes: &routes,
+            now,
+            tails: &*tails,
+            live_counts: &counts,
+            live_held_frames: &held_frames,
+            inbox: INBOX_KEY,
+            audit: &audit,
+            audits: self.audits.load(Ordering::SeqCst),
+        });
+        let fence_fails = {
+            let mut failing = self.failing_fence.lock().unwrap();
+            match &mut *failing {
+                Some(0) => failing.take().is_some(),
+                Some(skip) => {
+                    *skip -= 1;
+                    false
+                }
+                None => false,
+            }
+        };
+        let answer = match answer {
+            Ok(_) if fence_fails => {
+                let closed = &self.closed.get().expect("a closed database").app;
+                Err(closed
+                    .arm_due_recovery_probes(now)
+                    .expect_err("a closed database fails"))
+            }
+            answer => answer,
+        };
+        self.debt_turns.fetch_add(1, Ordering::SeqCst);
+        self.clock
+            .advance(self.debt_turn_seconds.load(Ordering::SeqCst));
+        let latency = *self.debt_turn_latency.lock().unwrap();
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+        Some(answer)
+    }
 }
 
 #[async_trait]
@@ -1316,76 +1413,15 @@ impl RunnerHost for TestHost {
         F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let now = self.clock.now();
-        let failing = {
-            let mut failing = self.failing_preparations.lock().unwrap();
-            match &mut *failing {
-                (0, 0) => false,
-                (0, turns) => {
-                    *turns -= 1;
-                    true
-                }
-                (skip, _) => {
-                    *skip -= 1;
-                    false
-                }
-            }
-        };
-        let app = if failing {
-            &self.closed.get().expect("a closed database").app
-        } else {
-            &self.app
-        };
-        if let Err(error) = app.arm_due_recovery_probes(now) {
-            return Some(Err(error));
-        }
-        let tails: Box<dyn LiveTailRead> = match &self.client {
-            Some(client) => client.recovery_runner_live_tails(&self.app, now).await,
-            None => Box::new(self.tails.read()),
-        };
-        let routes = self.routes.lock().unwrap().clone();
-        let counts = self.counts.lock().unwrap().clone();
-        let held_frames = self.held_frames.lock().unwrap().clone();
-        let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
-        let answer = turn(&DebtTurn {
-            app: &self.app,
-            routes: &routes,
-            now,
-            tails: &*tails,
-            live_counts: &counts,
-            live_held_frames: held_frames.as_ref(),
-            inbox: INBOX_KEY,
-            audit: &audit,
-            audits: self.audits.load(Ordering::SeqCst),
-        });
-        let fence_fails = {
-            let mut failing = self.failing_fence.lock().unwrap();
-            match &mut *failing {
-                Some(0) => failing.take().is_some(),
-                Some(skip) => {
-                    *skip -= 1;
-                    false
-                }
-                None => false,
-            }
-        };
-        let answer = match answer {
-            Ok(_) if fence_fails => {
-                let closed = &self.closed.get().expect("a closed database").app;
-                Err(closed
-                    .arm_due_recovery_probes(now)
-                    .expect_err("a closed database fails"))
-            }
-            answer => answer,
-        };
-        self.debt_turns.fetch_add(1, Ordering::SeqCst);
-        self.clock
-            .advance(self.debt_turn_seconds.load(Ordering::SeqCst));
-        let latency = *self.debt_turn_latency.lock().unwrap();
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
-        }
-        Some(answer)
+        self.run_debt_turn(true, turn).await
+    }
+
+    async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+    where
+        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_debt_turn(false, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
@@ -3273,7 +3309,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         rechecks: Vec::new(),
         paused_until: None,
         fenced: BTreeSet::new(),
-        held_frames: None,
+        held_frames: BTreeSet::new(),
         window: BTreeSet::new(),
         catching_up: BTreeSet::new(),
         probe_due: None,
@@ -4399,8 +4435,9 @@ async fn recovery_runner_fetches_only_held_groups_in_a_wake_collection_process()
         since,
         oldest_seen: Some(oldest),
     }]);
+    host.set_held_frames(BTreeSet::from([held.clone()]));
     let policy = RecoveryRunnerPolicy {
-        fetches_unasked: false,
+        wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
     };
     let (mut runner, _handle) = runner(&host, policy);
@@ -6664,6 +6701,182 @@ async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_pe
     }
 }
 
+/// If a route fails locally inside `BatchExecution::Proven`'s per-route
+/// `stage_and_settle_batch_route`, it must follow the same `OpenAttempts`
+/// contract as `settle_single_debt` and `run_recheck`: its attempt stays open
+/// (and keeps its rolling-hour charge until stop or next begin, certifying zero
+/// seconds) while sibling routes settle cleanly, clear `OpenAttempts`, and
+/// inherit the batch's `fetched_bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and_settles_siblings()
+{
+    let route_hex = |byte: u8| hex::encode([byte; 32]);
+
+    // Phase 1: sibling route g2 fails on coverage write; g1 and g3 settle cleanly
+    // while g2 stays tracked in OpenAttempts and keeps its attempt charge until
+    // runner stop or retry.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        let floor = t0 - HOUR;
+        let (g1, g2, g3) = (group(1), group(2), group(3));
+        let ev1 = event([1; 32], floor + 120);
+        let ev2 = event([2; 32], floor + 240);
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![ev1, ev2])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![
+                required(&g1, &[RELAY]),
+                required(&g2, &[RELAY]),
+                required(&g3, &[RELAY]),
+            ],
+            &[&relay],
+        );
+        for route in [&g1, &g2, &g3] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+        let faults = account.fault_connection();
+        faults
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_g2_coverage BEFORE INSERT ON account_recovery_coverage
+                 WHEN NEW.route_id = x'{}'
+                 BEGIN SELECT RAISE(ABORT, 'injected g2 coverage fault'); END;",
+                route_hex(2)
+            ))
+            .unwrap();
+
+        let (mut runner, _handle) = runner(&host, test_policy());
+        let open = runner.open_attempts();
+        let summary = ran(runner.step().await);
+
+        assert_eq!(summary.key.route, g1);
+        assert_eq!(summary.outcome, Outcome::Advanced);
+        assert_eq!(summary.quanta, 3);
+        assert_eq!(summary.advanced, 2);
+        assert_eq!(relay.batch_queries().len(), 1);
+        assert!(relay.queries().is_empty());
+        assert!(account.debt(&g1, RELAY, t0 - 1).is_empty());
+        assert!(account.debt(&g3, RELAY, t0 - 1).is_empty());
+        assert_eq!(
+            account.debt(&g2, RELAY, t0 - 1),
+            vec![range(floor, t0 - 1)],
+            "failing route g2 must certify zero seconds"
+        );
+        assert!(!open.contains(&unit_key(&g1, RELAY)));
+        assert!(!open.contains(&unit_key(&g3, RELAY)));
+        assert!(
+            open.contains(&unit_key(&g2, RELAY)),
+            "failed batch settle must keep g2 open in OpenAttempts like single-route settles"
+        );
+        let usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(
+            usage.attempts, 3,
+            "failed settle retains its rolling-hour attempt charge so repeated local faults still trip the breaker"
+        );
+        assert!(
+            usage.event_bytes > 0,
+            "batch fetched bytes must still be charged once on a settled sibling"
+        );
+
+        // Once the fault clears and local backoff elapses, g2's next begin
+        // replaces its open attempt and certifies cleanly.
+        faults
+            .execute_batch("DROP TRIGGER fail_g2_coverage;")
+            .unwrap();
+        clock.advance(test_policy().local_failure_backoff_seconds(1));
+        let retry = ran(runner.step().await);
+        assert_eq!(
+            (retry.key.route, retry.outcome),
+            (g2.clone(), Outcome::Advanced)
+        );
+        assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
+        assert!(open.is_empty());
+        assert_eq!(
+            account
+                .app
+                .recovery_account_usage(clock.now())
+                .unwrap()
+                .attempts,
+            4
+        );
+    }
+
+    // Phase 2: primary route g1 fails on coverage write; g1 stays open for
+    // stop-time refund while sibling g2 settles and inherits `remaining_bytes`.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        let floor = t0 - HOUR;
+        let (g1, g2) = (group(1), group(2));
+        let ev2 = event([2; 32], floor + 180);
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![ev2])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![required(&g1, &[RELAY]), required(&g2, &[RELAY])],
+            &[&relay],
+        );
+        for route in [&g1, &g2] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+        let faults = account.fault_connection();
+        faults
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_g1_coverage BEFORE INSERT ON account_recovery_coverage
+                 WHEN NEW.route_id = x'{}'
+                 BEGIN SELECT RAISE(ABORT, 'injected g1 coverage fault'); END;",
+                route_hex(1)
+            ))
+            .unwrap();
+
+        let (mut runner, _handle) = runner(&host, test_policy());
+        let open = runner.open_attempts();
+        let summary = ran(runner.step().await);
+
+        assert_eq!(summary.key.route, g1);
+        assert_eq!(summary.outcome, Outcome::LocalFailure);
+        assert_eq!(summary.quanta, 2);
+        assert_eq!(summary.advanced, 1);
+        assert_eq!(account.debt(&g1, RELAY, t0 - 1), vec![range(floor, t0 - 1)]);
+        assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
+        assert!(open.contains(&unit_key(&g1, RELAY)));
+        assert!(!open.contains(&unit_key(&g2, RELAY)));
+        let usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(usage.attempts, 2);
+        assert!(
+            usage.event_bytes > 0,
+            "sibling g2 must inherit and commit batch fetched bytes when primary g1 fails"
+        );
+
+        // Stop-time refund reclaims g1's open attempt once storage recovers.
+        faults
+            .execute_batch("DROP TRIGGER fail_g1_coverage;")
+            .unwrap();
+        open.refund(&account.app, &test_policy().unit, clock.now());
+        assert!(open.is_empty());
+        assert_eq!(
+            account
+                .app
+                .recovery_account_usage(clock.now())
+                .unwrap()
+                .attempts,
+            1,
+            "stop-time refund must reclaim g1's open attempt charge"
+        );
+    }
+}
+
 /// If a relay reconnect already armed a cooldown probe before a subsequent
 /// `ConnectivityRestored` signal arrives, `ConnectivityRestored` must preserve
 /// that armed-but-unspent probe grant instead of clearing it.
@@ -6863,6 +7076,24 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
             rx.await.ok()
         }
 
+        async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+        where
+            F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+            T: Send + 'static,
+        {
+            let (tx, rx) = oneshot::channel();
+            let inner = Arc::clone(&self.inner);
+            self.turns
+                .send(Box::pin(async move {
+                    if let Some(value) = inner.begin_turn(turn).await {
+                        let _ = tx.send(value);
+                    }
+                }))
+                .await
+                .ok()?;
+            rx.await.ok()
+        }
+
         async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
             self.inner.relay_caps(relay).await
         }
@@ -6970,7 +7201,7 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
     worker.abort();
 }
 
-/// In a wake-collection (`CursorPersistence::Frozen`, `fetches_unasked = false`)
+/// In a wake-collection (`CursorPersistence::Frozen`, `WakeScope::HeldFramesOnly`)
 /// process where a batched live REQ arms fences across many groups, the runner
 /// must fetch ONLY groups that actually have buffered live frames held behind
 /// a fence (plus any retained prior routes sharing that group's frontier),
@@ -7015,13 +7246,14 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
         oldest_seen: Some(oldest),
     }]);
     let policy = RecoveryRunnerPolicy {
-        fetches_unasked: false,
+        wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
     };
 
     // 1) When the adapter holds ZERO live frames behind the batched fence, a
-    // Frozen wake must issue zero recovery REQs.
-    host.set_held_frames(Some(BTreeSet::new()));
+    // Frozen wake must issue zero recovery REQs (default empty held_frames
+    // fails closed without falling back to `survey.fenced`).
+    host.set_held_frames(BTreeSet::new());
     let (mut runner, _handle) = runner(&host, policy);
     assert!(run_until_idle(&mut runner, 10).await.is_empty());
     assert_eq!(relay.requests(), 0);
@@ -7029,7 +7261,7 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
     // 2) Once group 1 actually has a buffered live frame held behind the fence,
     // ONLY group 1 (and its retained route sharing the group frontier) is
     // fetched; quiet groups g2 and g3 remain untouched.
-    host.set_held_frames(Some(BTreeSet::from([g1.clone()])));
+    host.set_held_frames(BTreeSet::from([g1.clone()]));
     let outcomes = run_until_idle(&mut runner, 20).await;
     assert!(!outcomes.is_empty());
     assert!(account.debt(&g1, RELAY, requested - 1).is_empty());
@@ -7044,7 +7276,7 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
     );
 }
 
-/// A wake-collection (`CursorPersistence::Frozen`, `fetches_unasked = false`)
+/// A wake-collection (`CursorPersistence::Frozen`, `WakeScope::HeldFramesOnly`)
 /// process must not open or advance background epoch-gap visits during short
 /// notification wakes, while an explicit repair remains allowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7073,10 +7305,10 @@ async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
         .unwrap();
 
     let policy = RecoveryRunnerPolicy {
-        fetches_unasked: false,
+        wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
     };
-    host.set_held_frames(Some(BTreeSet::new()));
+    host.set_held_frames(BTreeSet::new());
     let (mut runner, _handle) = runner(&host, policy);
     assert!(run_until_idle(&mut runner, 10).await.is_empty());
     assert_eq!(
@@ -7089,7 +7321,7 @@ async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
     assert_eq!(gaps[0].visits, 0);
     assert!(!gaps[0].in_progress);
 
-    // Explicit full-history repair under Frozen (`fetches_unasked = false`)
+    // Explicit full-history repair under Frozen (`WakeScope::HeldFramesOnly`)
     // remains allowed and opens/advances the epoch-gap visit.
     let end = runner
         .repair(&PassBound::within(Duration::from_secs(60)))
