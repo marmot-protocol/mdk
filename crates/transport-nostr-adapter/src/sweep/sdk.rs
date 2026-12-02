@@ -10,9 +10,12 @@
 //! reach the SDK's reader, so a large page delays no live message, and its
 //! EOSE keeps its NIP-67 hints: `more` splits the slice, and `auth` reads as
 //! the relay asking for authentication. A reply retried after authentication
-//! joins two pages, so the slice is asked once more and only that page
-//! counts. A relay that sends no hint is proven by counting against the
-//! NIP-11 cap. A client built
+//! whose unauthenticated attempt received EVENT frames joins two pages, so the
+//! slice is asked once more and only that page counts; when the first attempt
+//! received zero EVENT frames (standard NIP-42 `CLOSED "auth-required:..."` or
+//! an empty NIP-67 `EOSE ["auth"]`), the retry ran on the full budget as one
+//! clean authenticated page and is accepted directly. A relay that sends no
+//! hint is proven by counting against the NIP-11 cap. A client built
 //! without finite requests ([`NostrSdkRelayClient::new`]) reads as
 //! unreachable.
 //!
@@ -40,7 +43,7 @@ use super::{
 };
 use crate::NostrSdkRelayClient;
 use crate::compare::{CompareRelay, CompareReply, IdsReply, LocalItem};
-use crate::finite_req::{FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests};
+use crate::finite_req::{FiniteEnd, FiniteFetchOutcome, FiniteLimits, FiniteReply, FiniteRequests};
 use crate::sdk_client::{NegCompared, neg_sync_dry_run, sweep_finite_requests, sweep_neg_credit};
 
 /// Default bytes one reply may carry. A full wok page is 5,000 events.
@@ -165,6 +168,16 @@ impl SdkSweepRelay {
     /// it, and its partial reply still reports the bytes it read; `None` once
     /// interrupted before it began, or when the relay is not in the pool.
     async fn acquire(&self, filter: Filter, max_items: usize) -> Option<FiniteReply> {
+        self.acquire_outcome(filter, max_items)
+            .await
+            .map(|outcome| outcome.reply)
+    }
+
+    async fn acquire_outcome(
+        &self,
+        filter: Filter,
+        max_items: usize,
+    ) -> Option<FiniteFetchOutcome> {
         if self.interrupted.is_cancelled() {
             return None;
         }
@@ -175,12 +188,12 @@ impl SdkSweepRelay {
             max_event_bytes: self.reply_max_bytes,
             timeout: self.request_timeout,
         };
-        let reply = finite
-            .fetch(&relay, vec![filter], limits, &self.interrupted)
+        let outcome = finite
+            .fetch_outcome(&relay, vec![filter], limits, &self.interrupted)
             .await;
         self.fetched_bytes
-            .fetch_add(reply.fetched_bytes, Ordering::Relaxed);
-        Some(reply)
+            .fetch_add(outcome.reply.fetched_bytes, Ordering::Relaxed);
+        Some(outcome)
     }
     /// One slice REQ over `filter` with `limit`, handling the single post-AUTH
     /// retry and NIP-67 `auth` / `more` hints identically for single-route and
@@ -188,35 +201,40 @@ impl SdkSweepRelay {
     async fn fetch_filter_slice(&self, filter: Filter, limit: Option<u32>) -> SliceReply {
         let max_items = limit.map_or(usize::MAX, |limit| limit as usize);
         // One over the limit, so a relay that ignores `limit` reads as a cut.
-        let Some(mut reply) = self
-            .acquire(filter.clone(), max_items.saturating_add(1))
+        let Some(mut outcome) = self
+            .acquire_outcome(filter.clone(), max_items.saturating_add(1))
             .await
         else {
             return SliceReply::Unreachable(UnreachableKind::Disconnected);
         };
-        // A reply retried after authentication joins two attempts' pages,
-        // which no count proves as one, and its retry ran on what the first
-        // attempt left of the budget, so a cut proves nothing either: ask the
-        // slice once more, now authenticated, and answer with that page alone.
-        if reply.retried
-            && !reply.auth
+        // Only when the unauthenticated attempt received EVENT frames does the
+        // post-AUTH retry join two attempts' pages and run on a reduced budget
+        // (`merged_pre_auth_page`): ask the slice once more, now authenticated,
+        // and answer with that page alone. A zero-item refusal or empty `auth`
+        // hint leaves the retry with the full budget as one clean page.
+        if outcome.merged_pre_auth_page
+            && !outcome.reply.auth
             && matches!(
-                reply.end,
+                outcome.reply.end,
                 FiniteEnd::Eose | FiniteEnd::ItemLimit | FiniteEnd::ByteLimit
             )
         {
-            let Some(fresh) = self.acquire(filter, max_items.saturating_add(1)).await else {
+            let Some(fresh) = self
+                .acquire_outcome(filter, max_items.saturating_add(1))
+                .await
+            else {
                 return SliceReply::Unreachable(UnreachableKind::Disconnected);
             };
             // A relay that asked to authenticate again may still hold events
             // back, however the retry ended: no further ask.
-            if fresh.retried {
+            if fresh.reply.retried {
                 return SliceReply::Closed(ClosedReason(Some(
                     TransportEndpointRejectionCategory::AuthRequired,
                 )));
             }
-            reply = fresh;
+            outcome = fresh;
         }
+        let reply = outcome.reply;
         match failed_end(reply.end) {
             // NIP-67 `auth` after the finite request's retry: the relay may
             // still hold events back, so it stands as an `auth-required:`

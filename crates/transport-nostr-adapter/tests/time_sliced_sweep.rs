@@ -881,6 +881,132 @@ async fn a_fresh_ask_challenged_again_stands_as_a_refusal() {
     server.abort();
 }
 
+/// A relay that requires NIP-42 AUTH before serving any events (either via
+/// `CLOSED "auth-required:..."` or a zero-event NIP-67 `EOSE ["auth"]`) leaves
+/// the first attempt with zero EVENT frames: the post-AUTH retry ran on the
+/// full budget as one clean authenticated page, so `SdkSweepRelay::fetch_slice`
+/// must accept it directly instead of discarding the page and issuing a third
+/// identical REQ on the wire (mdk#3941).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_item_auth_retry_does_not_discard_page_or_issue_third_req() {
+    use futures::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::Message as Ws;
+
+    for (case, use_closed_refusal) in [
+        ("closed_auth_required", true),
+        ("empty_eose_auth_hint", false),
+    ] {
+        let keys = Keys::generate();
+        let stored = (0..6)
+            .map(|n| group_event(&keys, GROUP, T0 + 10 + n as u64, n))
+            .collect::<Vec<_>>();
+        let expected_bytes: u64 = stored.iter().map(|e| e.as_json().len() as u64).sum();
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let reqs_server = reqs.clone();
+        let events_server = stored.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut authenticated = false;
+            while let Some(Ok(message)) = socket.next().await {
+                let Ws::Text(text) = message else {
+                    continue;
+                };
+                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let replies = match (frame[0].as_str(), frame[1].as_str()) {
+                    (Some("REQ"), Some(id)) => {
+                        reqs_server.fetch_add(1, Ordering::SeqCst);
+                        if !authenticated {
+                            let terminal = if use_closed_refusal {
+                                serde_json::json!(["CLOSED", id, "auth-required: sign in"])
+                            } else {
+                                serde_json::json!(["EOSE", id, ["auth"]])
+                            };
+                            vec![serde_json::json!(["AUTH", "challenge-1"]), terminal]
+                        } else {
+                            let mut frames = events_server
+                                .iter()
+                                .rev()
+                                .map(|event| serde_json::json!(["EVENT", id, event]))
+                                .collect::<Vec<_>>();
+                            frames.push(serde_json::json!(["EOSE", id]));
+                            frames
+                        }
+                    }
+                    (Some("AUTH"), _) => {
+                        authenticated = true;
+                        vec![serde_json::json!(["OK", frame[1]["id"], true, ""])]
+                    }
+                    _ => Vec::new(),
+                };
+                for reply in replies {
+                    if socket
+                        .send(Ws::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let (sdk, relay) = authenticating_sweep(
+            url,
+            RelayCaps {
+                max_limit: Some(10),
+                negentropy: false,
+            },
+        )
+        .await;
+        let mut sink = Sink::default();
+        let report = run_sweep(
+            request(SweepRange {
+                since: T0,
+                until: T0 + 100,
+            }),
+            &relay,
+            &mut sink,
+            &MemoryStore::default(),
+            &CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(report.end, SweepEnd::Finished, "{case}: {report:?}");
+        assert!(
+            matches!(
+                report.covered.as_slice(),
+                [slice] if matches!(slice.proof, SliceProof::BelowCap { received: 6, cap: 10 })
+            ),
+            "{case}: {report:?}"
+        );
+        assert_eq!(
+            sink.events
+                .iter()
+                .map(|event| event.id)
+                .collect::<HashSet<_>>(),
+            stored.iter().map(|event| event.id).collect::<HashSet<_>>(),
+            "{case}"
+        );
+        assert_eq!(
+            reqs.load(Ordering::SeqCst),
+            2,
+            "{case}: expected 1 challenged REQ + 1 authenticated retry, no 3rd REQ"
+        );
+        assert_eq!(
+            relay.take_fetched_bytes(),
+            expected_bytes,
+            "{case}: page bytes must be fetched and metered once"
+        );
+        sdk.shutdown().await;
+        server.abort();
+    }
+}
+
 /// wok's marmot preset: cap 5,000, default page 500. A saturated second over
 /// the cap goes through NIP-77 and exact-id REQs, which must name their limit
 /// or the default page shorts them; and a small byte budget splits id chunks.
