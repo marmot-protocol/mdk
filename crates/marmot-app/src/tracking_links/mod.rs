@@ -280,9 +280,8 @@ struct Candidate {
     original: String,
     form: UrlForm,
     cleaned: CleanedUrl,
-    /// Lowercased `?…`/`&…` spellings of the removed components and their
-    /// keys, for [`label_shows_removed`].
-    needles: Vec<String>,
+    /// Folded key spellings and whether each needs a trailing boundary.
+    needles: Vec<(String, bool)>,
 }
 
 /// Distinct link targets in `document` that have tracking components to
@@ -435,30 +434,56 @@ fn retargets(old: &Inline, new: &Inline, candidate: &Candidate) -> bool {
     }
 }
 
-/// `?comp` and `&comp` for each removed component, and `?key=` and `&key=`
-/// for its key, folded as [`folded`] does.
-fn removed_needles(removed: &[String]) -> Vec<String> {
-    removed
+/// Use `&key=` for valued parameters so ordinary labels like "AT&T"
+/// do not look like they show an X share parameter.
+fn removed_needles(removed: &[String]) -> Vec<(String, bool)> {
+    let mut needles: Vec<_> = removed
         .iter()
         .flat_map(|component| {
-            let component = folded(component);
-            let key = component.split_once('=').map(|(key, _)| format!("{key}="));
-            [Some(component), key].into_iter().flatten()
+            let (raw_key, separator) = component
+                .split_once('=')
+                .map_or((component.as_str(), ""), |(key, _)| (key, "="));
+            let key = folded(raw_key);
+            [
+                (format!("?{key}"), true),
+                (format!("&{key}{separator}"), separator.is_empty()),
+            ]
         })
-        .flat_map(|needle| [format!("?{needle}"), format!("&{needle}")])
-        .collect()
+        .collect();
+    needles.sort_unstable();
+    needles.dedup();
+    needles
 }
 
 /// Whether the visible text of a link label shows one of the candidate's
-/// removed components, in any letter case or percent-encoding.
+/// removed keys, in any letter case or percent-encoding. A key can have no
+/// value, but it cannot be the prefix of a longer key such as `?since`.
 fn label_shows_removed(children: &[Inline], candidate: &Candidate) -> bool {
     let mut label = String::new();
-    flatten_text(children, &mut label);
-    let label = folded(&label);
-    candidate
-        .needles
-        .iter()
-        .any(|needle| label.contains(needle.as_str()))
+    let mut code_spans = Vec::new();
+    flatten_text(children, &mut label, &mut code_spans);
+
+    // Code has a visible boundary of its own, even in a label like
+    // "URLs with `?si`s". Also check the complete rendered text.
+    std::iter::once(label.as_str())
+        .chain(code_spans)
+        .map(folded)
+        .filter(|text| text.contains(['?', '&']))
+        .any(|text| {
+            candidate.needles.iter().any(|(needle, needs_boundary)| {
+                text.match_indices(needle.as_str()).any(|(start, _)| {
+                    !needs_boundary || !continues_label_key(&text[start + needle.len()..])
+                })
+            })
+        })
+}
+
+fn continues_label_key(suffix: &str) -> bool {
+    // Punctuation can be part of a key (e.g. `?si.foo=`), or end a
+    // sentence. Non-ASCII prose can follow a key without a space.
+    let tail = suffix.trim_start_matches(['-', '.', '~', '%', '+']);
+    tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        || (tail.len() < suffix.len() && tail.starts_with('='))
 }
 
 /// Percent-decode every valid escape in `text` (invalid ones stay as
@@ -521,17 +546,21 @@ fn retarget_label_links(inlines: &mut [Inline], original: &str, cleaned: &str) {
     }
 }
 
-/// Append the text a reader sees for `inlines`.
-fn flatten_text(inlines: &[Inline], out: &mut String) {
+/// Append the text a reader sees and collect separately formatted code spans.
+fn flatten_text<'a>(inlines: &'a [Inline], out: &mut String, code_spans: &mut Vec<&'a str>) {
     for inline in inlines {
         match inline {
-            Inline::Text(text) | Inline::Code(text) | Inline::Math(text) => out.push_str(text),
+            Inline::Text(text) | Inline::Math(text) => out.push_str(text),
+            Inline::Code(text) => {
+                out.push_str(text);
+                code_spans.push(text);
+            }
             Inline::Autolink { url, .. } => out.push_str(url),
             Inline::Emph(children) | Inline::Strong(children) | Inline::Strikethrough(children) => {
-                flatten_text(children, out);
+                flatten_text(children, out, code_spans);
             }
-            Inline::Link { children, .. } => flatten_text(children, out),
-            Inline::Image { alt, .. } => flatten_text(alt, out),
+            Inline::Link { children, .. } => flatten_text(children, out, code_spans),
+            Inline::Image { alt, .. } => flatten_text(alt, out, code_spans),
             Inline::SoftBreak | Inline::HardBreak => out.push(' '),
             Inline::NostrMention(_) | Inline::NostrUri(_) | Inline::Timestamp { .. } => {}
         }

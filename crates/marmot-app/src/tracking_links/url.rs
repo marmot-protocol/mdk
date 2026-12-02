@@ -63,7 +63,7 @@ const SIGNATURE_KEYS: &[&str] = &[
 struct HostRule {
     hosts: &'static [&'static str],
     keys: &'static [&'static str],
-    /// When set, the rule applies only if the path contains this text.
+    /// When set, the rule applies only if the path is literal and contains this text.
     path_contains: Option<&'static str>,
 }
 
@@ -187,7 +187,7 @@ pub(super) fn clean_url(url: &str, form: UrlForm) -> Option<CleanedUrl> {
         .find('#')
         .map_or(url.len(), |i| after_authority + i);
     let query_mark = after_authority + url[after_authority..fragment_start].find('?')?;
-    let path = &url[after_authority..query_mark];
+    let rule_path = path_for_site_rules(&url[after_authority..query_mark]);
     let query = &url[query_mark + 1..fragment_start];
     if query.contains(';') {
         return None;
@@ -204,7 +204,7 @@ pub(super) fn clean_url(url: &str, form: UrlForm) -> Option<CleanedUrl> {
         {
             return None;
         }
-        if is_tracking_key(&key, &host, path) {
+        if is_tracking_key(&key, &host, rule_path) {
             if !component.bytes().all(is_removable_byte) {
                 return None;
             }
@@ -299,7 +299,19 @@ fn decode_key(raw: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn is_tracking_key(key: &[u8], host: &str, path: &str) -> bool {
+/// Browsers resolve backslashes and dot segments in HTTP(S) paths.
+/// A path containing either does not qualify for path-specific cleanup.
+fn path_for_site_rules(path: &str) -> Option<&str> {
+    let has_dot_segment = path.split('/').any(|segment| {
+        matches!(segment, "." | "..")
+            || ["%2e", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|encoded| segment.eq_ignore_ascii_case(encoded))
+    });
+    (!has_dot_segment && !path.contains('\\')).then_some(path)
+}
+
+fn is_tracking_key(key: &[u8], host: &str, rule_path: Option<&str>) -> bool {
     if key.starts_with(GLOBAL_KEY_PREFIX.as_bytes())
         || GLOBAL_KEYS.iter().any(|k| k.as_bytes() == key)
     {
@@ -307,10 +319,10 @@ fn is_tracking_key(key: &[u8], host: &str, path: &str) -> bool {
     }
     HOST_RULES.iter().any(|rule| {
         rule.hosts.contains(&host)
+            && rule.keys.iter().any(|k| k.as_bytes() == key)
             && rule
                 .path_contains
-                .is_none_or(|needle| path.contains(needle))
-            && rule.keys.iter().any(|k| k.as_bytes() == key)
+                .is_none_or(|needle| rule_path.is_some_and(|path| path.contains(needle)))
     })
 }
 
