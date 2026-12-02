@@ -128,7 +128,7 @@ union NativeInlineData {
 }
 #[repr(C)]
 union NativeInlineAux {
-    has_title: u8,
+    link_annotation: u32,
     autolink_kind: u32,
 }
 #[repr(C)]
@@ -177,13 +177,13 @@ impl Drop for ParseHandle<'_> {
         unsafe { markdown_free(self.document) };
     }
 }
-pub(super) fn parse(input: &str) -> Document {
+pub(super) fn parse(input: &str, mut references: Option<&mut Vec<u32>>) -> Document {
     let mut scratch = MaybeUninit::<ParseScratch>::uninit();
     let handle = ParseHandle::new(input, &mut scratch);
     // SAFETY: Odin returns the initialized document at the start of scratch.
     let native = unsafe { &*handle.document };
     Document {
-        blocks: blocks(&native.blocks),
+        blocks: blocks(&native.blocks, &mut references),
         blank_lines_before: native.blank_lines_before.get().to_vec(),
     }
 }
@@ -204,31 +204,45 @@ fn destination_kind(tag: u32) -> LinkDestinationKind {
         _ => unreachable!("invalid native destination tag"),
     }
 }
-fn blocks(items: &NativeSlice<NativeBlock>) -> Vec<Block> {
-    items.get().iter().map(block).collect()
+fn blocks(items: &NativeSlice<NativeBlock>, references: &mut Option<&mut Vec<u32>>) -> Vec<Block> {
+    items
+        .get()
+        .iter()
+        .map(|item| block(item, references))
+        .collect()
 }
-fn inlines(items: &NativeSlice<NativeInline>) -> Vec<Inline> {
-    items.get().iter().map(inline).collect()
+fn inlines(
+    items: &NativeSlice<NativeInline>,
+    references: &mut Option<&mut Vec<u32>>,
+) -> Vec<Inline> {
+    items
+        .get()
+        .iter()
+        .map(|item| inline(item, references))
+        .collect()
 }
-fn cells(items: &NativeSlice<NativeTableCell>) -> Vec<TableCell> {
+fn cells(
+    items: &NativeSlice<NativeTableCell>,
+    references: &mut Option<&mut Vec<u32>>,
+) -> Vec<TableCell> {
     items
         .get()
         .iter()
         .map(|cell| TableCell {
-            inlines: inlines(&cell.inlines),
+            inlines: inlines(&cell.inlines, references),
         })
         .collect()
 }
-fn block(item: &NativeBlock) -> Block {
+fn block(item: &NativeBlock, references: &mut Option<&mut Vec<u32>>) -> Block {
     // SAFETY: each tag below selects precisely the active Odin raw-union field.
     unsafe {
         match item.tag {
             0 => Block::Paragraph {
-                inlines: inlines(&item.data.inlines),
+                inlines: inlines(&item.data.inlines, references),
             },
             1 => Block::Heading {
                 level: item.meta.level,
-                inlines: inlines(&item.data.inlines),
+                inlines: inlines(&item.data.inlines, references),
             },
             2 => Block::ThematicBreak,
             3 => Block::CodeBlock {
@@ -241,7 +255,7 @@ fn block(item: &NativeBlock) -> Block {
                 content: item.data.code.content.owned(),
             },
             4 => Block::BlockQuote {
-                blocks: blocks(&item.data.quote.blocks),
+                blocks: blocks(&item.data.quote.blocks, references),
                 blank_lines_before: item.data.quote.blank_lines_before.get().to_vec(),
             },
             5 => {
@@ -263,7 +277,7 @@ fn block(item: &NativeBlock) -> Block {
                         .get()
                         .iter()
                         .map(|child| ListItem {
-                            blocks: blocks(&child.blocks),
+                            blocks: blocks(&child.blocks, references),
                             blank_lines_before: child.blank_lines_before.get().to_vec(),
                             checked: match child.checked {
                                 -1 => None,
@@ -290,8 +304,13 @@ fn block(item: &NativeBlock) -> Block {
                             _ => unreachable!("invalid native alignment tag"),
                         })
                         .collect(),
-                    header: cells(&table.header),
-                    rows: table.rows.get().iter().map(cells).collect(),
+                    header: cells(&table.header, references),
+                    rows: table
+                        .rows
+                        .get()
+                        .iter()
+                        .map(|row| cells(row, references))
+                        .collect(),
                 }
             }
             7 => Block::MathBlock {
@@ -300,9 +319,9 @@ fn block(item: &NativeBlock) -> Block {
             8 => {
                 let details = &item.data.details;
                 Block::Details {
-                    summary: inlines(&details.summary),
+                    summary: inlines(&details.summary, references),
                     open: details.open != 0,
-                    body: blocks(&details.body),
+                    body: blocks(&details.body, references),
                     blank_lines_before: details.blank_lines_before.get().to_vec(),
                 }
             }
@@ -310,27 +329,32 @@ fn block(item: &NativeBlock) -> Block {
         }
     }
 }
-fn inline(item: &NativeInline) -> Inline {
+fn inline(item: &NativeInline, references: &mut Option<&mut Vec<u32>>) -> Inline {
     // SAFETY: the producer's tag selects the active data/meta/aux union fields.
     unsafe {
+        if matches!(item.tag, 7 | 8)
+            && let Some(references) = references
+        {
+            references.push(item.aux.link_annotation >> 1);
+        }
         match item.tag {
             0 => Inline::Text(item.data.text.owned()),
             1 => Inline::SoftBreak,
             2 => Inline::HardBreak,
             3 => Inline::Code(item.data.text.owned()),
-            4 => Inline::Emph(inlines(&item.data.children)),
-            5 => Inline::Strong(inlines(&item.data.children)),
-            6 => Inline::Strikethrough(inlines(&item.data.children)),
+            4 => Inline::Emph(inlines(&item.data.children, references)),
+            5 => Inline::Strong(inlines(&item.data.children, references)),
+            6 => Inline::Strikethrough(inlines(&item.data.children, references)),
             7 => Inline::Link {
                 dest: item.data.link.dest.owned(),
-                title: (item.aux.has_title != 0).then(|| item.data.link.title.owned()),
-                children: inlines(&item.data.link.children),
+                title: (item.aux.link_annotation & 1 != 0).then(|| item.data.link.title.owned()),
+                children: inlines(&item.data.link.children, references),
                 classification: destination_kind(item.meta),
             },
             8 => Inline::Image {
                 dest: item.data.link.dest.owned(),
-                title: (item.aux.has_title != 0).then(|| item.data.link.title.owned()),
-                alt: inlines(&item.data.link.children),
+                title: (item.aux.link_annotation & 1 != 0).then(|| item.data.link.title.owned()),
+                alt: inlines(&item.data.link.children, references),
                 classification: destination_kind(item.meta),
             },
             9 => Inline::Autolink {

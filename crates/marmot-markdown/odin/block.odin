@@ -996,10 +996,16 @@ bp_harvest_refs :: proc(p: ^BlockParser, raw: string) -> string {
 	for {
 		label, def, consumed, ok := parse_one_ref_def(rest)
 		if !ok {break}
+		// Count shadowed definitions too so a duplicate keeps its own identity.
+		p.refs.definition_count += 1
 		normalized := normalize_label(label)
 		if len(normalized) > 0 {
 			if _, exists := ref_map_get(p.refs, normalized);
-			   !exists {ref_map_set(&p.refs, normalized, def)}
+			   !exists {
+				definition := def
+				definition.source_reference = p.refs.definition_count
+				ref_map_set(&p.refs, normalized, definition)
+			}
 		}
 		rest = rest[consumed:len(rest)]
 		if len(rest) > 0 && rest[0] == '\n' {rest = rest[1:len(rest)]}
