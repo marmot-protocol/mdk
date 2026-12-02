@@ -506,11 +506,16 @@ fn share_reference_follows_the_admitted_stream_version() {
     let bad_source = TransportEndpoint("wss://127.0.0.1".into());
     let private_path = TransportEndpoint("wss://private.example/capability".into());
     let exact = Target::EventId(current.id);
+    assert_eq!(
+        encode_share_reference(&exact, &current, std::slice::from_ref(&private_path)),
+        None
+    );
     let exact_copy =
         encode_share_reference(&exact, &current, std::slice::from_ref(&source)).unwrap();
     let exact_copy = parse_reference(&exact_copy).unwrap();
     assert_eq!(exact_copy.target, exact);
     assert_eq!(exact_copy.author_hint, Some(current.pubkey));
+    assert_eq!(exact_copy.relay_hints, vec![source.clone()]);
     fetch.merge(
         PublicEventFetch {
             sources: HashMap::from([(

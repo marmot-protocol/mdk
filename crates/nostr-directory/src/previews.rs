@@ -607,24 +607,20 @@ fn encode_share_reference(
     event: &Event,
     sources: &[TransportEndpoint],
 ) -> Option<String> {
+    // A publisher's relay list can point a coordinate lookup to future versions.
+    let stream_coordinate = matches!(target, Target::Coordinate(_)) && event.kind.as_u16() == 30311;
     let mut advertised = event
         .tags
         .iter()
         .filter(|tag| {
-            event.kind.as_u16() == 30311
-                && tag.as_slice().first().is_some_and(|name| name == "relays")
+            stream_coordinate && tag.as_slice().first().is_some_and(|name| name == "relays")
         })
         .flat_map(|tag| tag.as_slice().iter().skip(1))
         .filter_map(|relay| shareable_relay(relay, true));
     let observed = sources
         .iter()
         .filter_map(|source| shareable_relay(&source.0, false));
-    // A stream's publisher can point coordinate lookups to where future versions appear.
-    let preferred = if matches!(target, Target::Coordinate(_)) {
-        advertised.next()
-    } else {
-        None
-    };
+    let preferred = advertised.next();
     let mut seen = HashSet::new();
     let mut hints: Vec<_> = preferred
         .into_iter()
