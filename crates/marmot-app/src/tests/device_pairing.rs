@@ -1274,6 +1274,648 @@ async fn cancelling_while_joining_refuses_the_welcome() {
     assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
 }
 
+/// A new device whose expectation withdrawal fails on Cancel persists the
+/// cancel marker (`0o600`), withdraws the expectation on restart before any
+/// Welcome ingest, refuses the late Welcome, and clears the marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_while_joining_survives_withdrawal_failure_and_restart() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    let fault = linked_device_chats::account_database(&laptop.app);
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_cancel_expectation
+             BEFORE DELETE ON cgka_device_group_welcome_expectations
+             BEGIN
+                 SELECT RAISE(ABORT, 'cancel expectation delete failed');
+             END;",
+        )
+        .unwrap();
+    let cancelled = laptop.client.device_link(DeviceLinkOp::Cancel).await;
+    assert!(
+        matches!(cancelled, Err(ref error) if error.to_string().contains("cancel expectation delete failed")),
+        "{cancelled:?}"
+    );
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    let marker_existed_after_cancel = marker_path.exists();
+    #[cfg(unix)]
+    let marker_mode = std::fs::metadata(&marker_path)
+        .ok()
+        .map(|meta| std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777);
+
+    fault
+        .execute_batch("DROP TRIGGER fail_cancel_expectation")
+        .unwrap();
+    drop(fault);
+    laptop = reopen(laptop).await;
+    {
+        use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+        assert!(
+            !marker_path.exists(),
+            "open-time reconciliation must clear the cancel marker before any drive runs"
+        );
+        assert!(
+            laptop
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .device_group_welcome_expectations()
+                .unwrap()
+                .is_empty(),
+            "open-time reconciliation must withdraw the durable welcome expectation before laptop.step"
+        );
+    }
+
+    // The phone took the confirmation before the cancel and added the laptop.
+    phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    laptop.step(&relay).await;
+    assert_eq!(
+        laptop.trust(&group),
+        None,
+        "a link cancelled before restart must refuse the Welcome after reopen"
+    );
+    assert!(
+        !laptop
+            .client
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&group)
+    );
+    assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
+    assert!(
+        marker_existed_after_cancel,
+        "cancel marker must be written before expectation withdrawal"
+    );
+    #[cfg(unix)]
+    assert_eq!(marker_mode, Some(0o600));
+    assert!(
+        !marker_path.exists(),
+        "cancel marker must be cleared after withdrawal succeeds on reopen"
+    );
+}
+
+/// If the engine already admitted the device group before a restart while a
+/// durable cancel marker sits on disk, reopening never rolls back the admitted
+/// group and clears the marker while settling trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_marker_after_admission_does_not_roll_back_joined_device_group() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    // Phone commits the link and publishes the Welcome. Deliver it directly to
+    // laptop's runtime without app projection so the engine joins atomically
+    // while `device_groups` still holds `AwaitingWelcome`.
+    phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    let mut batch = marmot_session::AccountDeviceEffects::default();
+    super::canonical_membership::collect_new_deliveries(
+        &mut laptop.client,
+        &relay,
+        &mut laptop.cursor,
+        &mut batch,
+    )
+    .await;
+    assert_eq!(
+        laptop.trust(&group),
+        Some(DeviceGroupTrust::AwaitingWelcome)
+    );
+    assert!(laptop.client.runtime.group_record(&group).is_ok());
+
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    let payload = serde_json::json!({
+        "version": 1,
+        "group_id_hex": hex::encode(group.as_slice()),
+    });
+    fs_private::write_private(&marker_path, &serde_json::to_vec(&payload).unwrap()).unwrap();
+
+    laptop = reopen(laptop).await;
+    assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+    assert_eq!(
+        laptop.client.trusted_device_group().unwrap(),
+        Some(group.clone())
+    );
+    assert!(
+        !marker_path.exists(),
+        "cancel marker must be cleared once already-admitted group is observed"
+    );
+    assert_eq!(laptop.roster(&group).devices.len(), 2);
+}
+
+/// Cancelling after a restart while an unjoined `AwaitingWelcome` wait
+/// survives on disk withdraws the expectation (directly and via background
+/// retry after withdrawal failure) and refuses a late Welcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_after_restart_while_awaiting_welcome_refuses_late_welcome() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    laptop = reopen(laptop).await;
+    assert_eq!(laptop.op(DeviceLinkOp::Read).await.new_device, None);
+
+    let fault = linked_device_chats::account_database(&laptop.app);
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_post_restart_cancel_expectation
+             BEFORE DELETE ON cgka_device_group_welcome_expectations
+             BEGIN
+                 SELECT RAISE(ABORT, 'post-restart cancel expectation delete failed');
+             END;",
+        )
+        .unwrap();
+    let failed_cancel = laptop.client.device_link(DeviceLinkOp::Cancel).await;
+    assert!(
+        matches!(failed_cancel, Err(ref error) if error.to_string().contains("post-restart cancel expectation delete failed")),
+        "{failed_cancel:?}"
+    );
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    assert!(marker_path.exists());
+
+    fault
+        .execute_batch("DROP TRIGGER fail_post_restart_cancel_expectation")
+        .unwrap();
+    drop(fault);
+
+    // Background drive reconciles the pending cancel and publishes the outcome.
+    let recovered = laptop.step(&relay).await;
+    assert_eq!(
+        recovered.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::Cancelled,
+        })
+    );
+    assert!(!marker_path.exists());
+
+    let second = laptop.client.device_link(DeviceLinkOp::Cancel).await;
+    assert!(
+        matches!(
+            second,
+            Err(AppError::DeviceGroupRefused("no_link_in_progress"))
+        ),
+        "{second:?}"
+    );
+
+    // Phone adds laptop after laptop restarted and cancelled; laptop refuses it.
+    phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    laptop.step(&relay).await;
+    assert_eq!(laptop.trust(&group), None);
+    assert!(
+        !laptop
+            .client
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&group)
+    );
+    assert_eq!(laptop.client.trusted_device_group().unwrap(), None);
+}
+
+/// Even without a reopen or a pairing drive first, a pending durable cancel
+/// marker blocks Welcome admission directly at the `ingest_delivery` gate and
+/// settles the active joining state as Cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_while_joining_blocks_welcome_at_ingest_gate_before_next_drive() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    let fault = linked_device_chats::account_database(&laptop.app);
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_ingest_gate_cancel_expectation
+             BEFORE DELETE ON cgka_device_group_welcome_expectations
+             BEGIN
+                 SELECT RAISE(ABORT, 'ingest gate cancel delete failed');
+             END;",
+        )
+        .unwrap();
+    let cancelled = laptop.client.device_link(DeviceLinkOp::Cancel).await;
+    assert!(
+        matches!(cancelled, Err(ref error) if error.to_string().contains("ingest gate cancel delete failed")),
+        "{cancelled:?}"
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_ingest_gate_cancel_expectation")
+        .unwrap();
+    drop(fault);
+
+    // Phone commits the link and publishes the Welcome while fault is cleared.
+    phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+
+    // Deliver the Welcome directly through App `ingest_delivery` (`deliver_new`)
+    // before any reopen or pairing drive runs.
+    use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+    deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+    assert!(
+        laptop
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .device_group_welcome_expectation(&group)
+            .unwrap()
+            .is_none(),
+        "ingest gate must withdraw the durable expectation before admitting the Welcome"
+    );
+    assert!(
+        !laptop
+            .client
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&group)
+    );
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    assert!(!marker_path.exists());
+    assert_eq!(
+        laptop.op(DeviceLinkOp::Read).await.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::Cancelled,
+        })
+    );
+    assert_eq!(laptop.trust(&group), None);
+}
+
+/// Cancelling after a restart while a device-group move is still in `Waiting`
+/// phase withdraws its expectation and refuses a late Welcome into the target group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_after_restart_while_move_waiting_refuses_late_welcome() {
+    use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+
+    let (relay, [mut original, mut moving, mut destination, mut dest_sibling]) =
+        alice_devices::<4>().await;
+    let old = link(&relay, &mut original, &mut moving, "Moving").await;
+    let target = link(&relay, &mut destination, &mut dest_sibling, "Dest sibling").await;
+    assert_ne!(old, target);
+
+    published_key_package(&mut moving.client, &relay).await;
+    choose_link(&relay, &mut destination, &mut moving).await;
+    moving.step(&relay).await;
+    moving.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(
+        moving
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .device_group_move(&target)
+            .unwrap()
+            .unwrap()
+            .phase,
+        storage_sqlite::DeviceGroupMovePhase::Waiting
+    );
+
+    moving = reopen(moving).await;
+    assert_eq!(moving.op(DeviceLinkOp::Read).await.new_device, None);
+    let cancelled = moving.op(DeviceLinkOp::Cancel).await;
+    assert_eq!(
+        cancelled.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::Cancelled,
+        })
+    );
+    let marker_path = moving
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    assert!(!marker_path.exists());
+    assert!(
+        moving
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .device_group_welcome_expectation(&target)
+            .unwrap()
+            .is_none()
+    );
+
+    destination.step(&relay).await;
+    moving.step(&relay).await;
+    assert_eq!(moving.client.trusted_device_group().unwrap(), Some(old));
+    assert_eq!(moving.trust(&target), None);
+    assert!(
+        !moving
+            .client
+            .runtime
+            .live_group_ids()
+            .unwrap()
+            .contains(&target)
+    );
+}
+
+/// Malformed cancel markers are ignored without touching a trusted device group,
+/// and symlinked markers fail reconciliation cleanly without blocking account
+/// opens or unrelated expired-wait cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_and_symlink_cancel_markers_are_handled_safely() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    let group = link(&relay, &mut phone, &mut laptop, "Laptop").await;
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+
+    for bad in [
+        b"not json".as_slice(),
+        br#"{"version":1,"group_id_hex":"zz"}"#,
+        br#"{"version":1,"group_id_hex":""}"#,
+        br#"{"version":99,"group_id_hex":"0102"}"#,
+    ] {
+        fs_private::write_private(&marker_path, bad).unwrap();
+        laptop.client.reconcile_device_groups().unwrap();
+        assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+        assert_eq!(
+            laptop.client.trusted_device_group().unwrap(),
+            Some(group.clone())
+        );
+    }
+    std::fs::remove_file(&marker_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = target_dir.path().join("external.json");
+        let payload = serde_json::json!({
+            "version": 1,
+            "group_id_hex": hex::encode(group.as_slice()),
+        });
+        fs_private::write_private(&target_path, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target_path, &marker_path).unwrap();
+
+        // A non-regular/symlink marker must not brick reopening the account.
+        laptop = reopen(laptop).await;
+        assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+
+        // Even when marker reconciliation errors, expired waits still sweep.
+        let expired_group = GroupId::new(vec![88; 16]);
+        let expired_hex = hex::encode(expired_group.as_slice());
+        laptop
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .app_storage()
+            .insert_device_group(&storage_sqlite::DeviceGroupRecord {
+                group_id_hex: expired_hex.clone(),
+                trust: DeviceGroupTrust::AwaitingWelcome,
+                key_package_ref_hex: Some("01".repeat(32)),
+                recorded_at: 0,
+            })
+            .unwrap();
+
+        laptop
+            .client
+            .end_welcome_waits(WELCOME_WAIT_SECS + 1)
+            .unwrap();
+        let err = laptop
+            .client
+            .reconcile_pending_device_link_cancel()
+            .unwrap_err();
+        assert!(matches!(err, AppError::Io(_)), "{err:?}");
+        assert!(
+            laptop
+                .app
+                .account_storage("alice")
+                .unwrap()
+                .app_storage()
+                .device_group(&expired_hex)
+                .unwrap()
+                .is_none(),
+            "symlink cancel marker must not starve unrelated expired Welcome waits"
+        );
+        assert!(target_path.exists());
+        assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+        std::fs::remove_file(&marker_path).unwrap();
+    }
+}
+
+/// If persisting the durable cancel marker fails while joining, in-memory
+/// `link.cancelling` stays `false` so a transient marker-write failure does not
+/// half-cancel the active link across subsequent drives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_does_not_set_in_memory_cancelling_when_marker_persist_fails() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    std::fs::create_dir(&marker_path).unwrap();
+    let failed_cancel = laptop.client.device_link(DeviceLinkOp::Cancel).await;
+    assert!(failed_cancel.is_err(), "{failed_cancel:?}");
+    std::fs::remove_dir(&marker_path).unwrap();
+
+    phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    let final_view = laptop.step(&relay).await;
+    assert_eq!(final_view.new_device, Some(NewDeviceLinkState::Linked));
+    assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+}
+
+/// Cancelling a durable `AwaitingWelcome` wait after an unrelated post-restart
+/// session ended replaces that stale ended snapshot with `Cancelled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_durable_wait_after_ended_unrelated_session_surfaces_cancelled_view() {
+    let (relay, [mut phone, mut tablet, mut laptop]) = alice_devices::<3>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    laptop = reopen(laptop).await;
+    assert_eq!(laptop.op(DeviceLinkOp::Read).await.new_device, None);
+
+    // Start and reject a separate unjoined link attempt after reopen so
+    // `new_device` holds a stale terminal outcome other than `Cancelled`.
+    tablet.step(&relay).await;
+    laptop.op(DeviceLinkOp::Start).await;
+    tablet.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = tablet.step(&relay).await;
+    let laptop_slot = laptop.slot_hex();
+    let prompt_id = prompt
+        .prompts
+        .iter()
+        .rev()
+        .find_map(|entry| {
+            (entry.slot_id_hex.as_deref() == Some(laptop_slot.as_str())
+                && matches!(entry.state, DeviceLinkPromptState::Comparing { .. }))
+            .then(|| entry.prompt_id.clone())
+        })
+        .expect("second pairing prompt in Comparing state");
+    use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+    tablet.op(DeviceLinkOp::Decline { prompt_id }).await;
+    assert_eq!(
+        laptop.step(&relay).await.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::CancelledElsewhere,
+        })
+    );
+
+    let cancelled = laptop.op(DeviceLinkOp::Cancel).await;
+    assert_eq!(
+        cancelled.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::Cancelled,
+        })
+    );
+    assert_eq!(
+        laptop.op(DeviceLinkOp::Read).await.new_device,
+        Some(NewDeviceLinkState::Ended {
+            reason: DeviceLinkEndReason::Cancelled,
+        })
+    );
+    assert!(
+        laptop
+            .app
+            .account_storage("alice")
+            .unwrap()
+            .device_group_welcome_expectations()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Once storage commits an admitted link (`Linked`), `end_joining` installs the
+/// `Linked` outcome even if cleaning up the cancel marker fails afterward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_joining_reports_linked_even_if_marker_cleanup_fails() {
+    let (relay, [mut phone, mut laptop]) = alice_devices::<2>().await;
+    laptop.op(DeviceLinkOp::Start).await;
+    phone.step(&relay).await;
+    laptop.step(&relay).await;
+    let prompt = phone.step(&relay).await;
+    let (prompt_id, _) = prompt_code(&prompt, &laptop.slot_hex());
+    phone
+        .op(DeviceLinkOp::Link {
+            prompt_id,
+            choices: DeviceLinkChoices::new("Laptop"),
+        })
+        .await;
+    laptop.step(&relay).await;
+    let joining = laptop.op(DeviceLinkOp::ConfirmMatch).await;
+    assert_eq!(joining.new_device, Some(NewDeviceLinkState::Joining));
+
+    phone.step(&relay).await;
+    let group = phone.client.trusted_device_group().unwrap().unwrap();
+    // Deliver the Welcome directly so storage reports `Linked` while
+    // `new_device.joining` still has not settled.
+    deliver_new(&mut laptop.client, &relay, &mut laptop.cursor).await;
+    assert_eq!(laptop.trust(&group), Some(DeviceGroupTrust::Linked));
+
+    // A non-regular blocker makes marker cleanup return an I/O error.
+    let marker_path = laptop
+        .app
+        .account_home()
+        .account_dir("alice")
+        .join(".device-link-cancel.json");
+    std::fs::create_dir(&marker_path).unwrap();
+
+    let view = laptop.op(DeviceLinkOp::Read).await;
+    assert_eq!(
+        view.new_device,
+        Some(NewDeviceLinkState::Linked),
+        "admitted link must transition to Linked even when marker cleanup fails"
+    );
+    std::fs::remove_dir(&marker_path).unwrap();
+}
+
 /// Runs a link from `new` to `existing` up to the existing device's Link
 /// device, and returns the new device's slot.
 async fn choose_link(

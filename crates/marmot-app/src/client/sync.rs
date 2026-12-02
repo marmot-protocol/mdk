@@ -3579,6 +3579,7 @@ impl AppClient {
             }
             // Dismissals stay authoritative after unblock. The installed app
             // peeler checks inviter policy after its one authenticated decode.
+            client.reconcile_pending_device_link_cancel()?;
         }
         let rejoin_offers_before = if inbox {
             Some(client.rejoin_offer_snapshot()?)

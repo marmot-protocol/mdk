@@ -158,10 +158,10 @@ pub(crate) struct DevicePairing {
     /// group's roster, keyed by group and slot; the settlement window counts
     /// from then. In memory, so a restart starts the window again.
     quiet_since: HashMap<(String, String), Instant>,
-    /// This device was removed from the device group it joined through a
-    /// link before its first commit there landed: its user is told linking
-    /// failed until it starts another link.
-    removed_after_join: bool,
+    /// Outcome of a surviving link ended after a restart: either removed from
+    /// a joined group before its first commit landed (D40), or explicitly
+    /// cancelled while its Welcome wait was still stored on disk.
+    post_restart_end: Option<DeviceLinkEndReason>,
     /// The trusted device group's roster may have changed since the last
     /// drive: a failed link this device approved may still be listed there,
     /// to be taken out (mdk#3265).
@@ -643,7 +643,7 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("key_package_not_published"));
         };
         let key_package_event_id = KeyPackageEventId::new(event_id);
-        self.device_pairing.removed_after_join = false;
+        self.device_pairing.post_restart_end = None;
         let (pairing, request) = NewDevicePairing::start(
             self.account_key()?,
             key_package_event_id,
@@ -687,28 +687,84 @@ impl AppClient {
         Ok(())
     }
 
-    /// Cancel this device's own link. While it waits for its Welcome, the
-    /// engine's expectation is withdrawn first; if that fails, the link keeps
-    /// waiting and each drive retries the withdrawal, so no Welcome under the
-    /// link joins once it ends.
+    /// Cancel this device's own link. While it waits for its Welcome, a
+    /// durable cancel marker is written before withdrawing the engine's
+    /// expectation; if withdrawal fails, the link keeps waiting and each drive
+    /// and restart replays the cancellation before any Welcome can join. After
+    /// a restart, any surviving unjoined Welcome wait on disk is cancelled the
+    /// same way.
     fn cancel_new_device_link(&mut self, now: u64) -> Result<(), AppError> {
-        let link = self
+        let has_active = self
             .device_pairing
             .new_device
-            .as_mut()
-            .filter(|link| link.outcome.is_none())
-            .ok_or(AppError::DeviceGroupRefused("no_link_in_progress"))?;
-        if link.joining.is_some() {
-            link.cancelling = true;
-            return self.end_joining(now);
+            .as_ref()
+            .is_some_and(|link| link.outcome.is_none());
+        if has_active {
+            let joining_group = self
+                .device_pairing
+                .new_device
+                .as_ref()
+                .and_then(|link| link.joining.as_ref().map(|(group_id, _)| group_id.clone()));
+            if let Some(group_id) = joining_group {
+                if !self.device_link_already_admitted(&group_id)? {
+                    self.persist_device_link_cancel_marker(&group_id)?;
+                }
+                if let Some(link) = self.device_pairing.new_device.as_mut() {
+                    link.cancelling = true;
+                }
+                return self.end_joining(now);
+            }
+            let link = self
+                .device_pairing
+                .new_device
+                .as_mut()
+                .expect("checked active new_device");
+            let cancel = link.pairing.cancel();
+            link.outcome = Some(NewDeviceOutcome::Ended(DeviceLinkEndReason::Cancelled));
+            if let Some(cancel) = cancel {
+                self.device_pairing
+                    .send(PairingMessage::Cancel(cancel), now);
+            }
+            return Ok(());
         }
-        let cancel = link.pairing.cancel();
-        link.outcome = Some(NewDeviceOutcome::Ended(DeviceLinkEndReason::Cancelled));
-        if let Some(cancel) = cancel {
-            self.device_pairing
-                .send(PairingMessage::Cancel(cancel), now);
+        let Some(group_id) = self.pending_durable_welcome_wait()? else {
+            return Err(AppError::DeviceGroupRefused("no_link_in_progress"));
+        };
+        self.persist_device_link_cancel_marker(&group_id)?;
+        let withdrew = self.withdraw_confirmed_device_link(&group_id)?;
+        if withdrew {
+            self.note_durable_cancel_withdrawn(&group_id);
         }
+        self.clear_device_link_cancel_marker(Some(&group_id))?;
         Ok(())
+    }
+
+    fn pending_durable_welcome_wait(&self) -> Result<Option<GroupId>, AppError> {
+        use cgka_traits::storage::DeviceGroupWelcomeStorage as _;
+        let account_storage = self.app.account_storage(&self.state.label)?;
+        let storage = account_storage.app_storage();
+        for record in storage.device_groups()? {
+            if record.trust != DeviceGroupTrust::AwaitingWelcome {
+                continue;
+            }
+            let group_id = GroupId::new(hex::decode(&record.group_id_hex)?);
+            if !self.device_link_already_admitted(&group_id)? {
+                return Ok(Some(group_id));
+            }
+        }
+        for movement in storage.device_group_moves()? {
+            if movement.phase != storage_sqlite::DeviceGroupMovePhase::Waiting {
+                continue;
+            }
+            if !self.device_link_already_admitted(&movement.destination_id)?
+                && account_storage
+                    .device_group_welcome_expectation(&movement.destination_id)?
+                    .is_some()
+            {
+                return Ok(Some(movement.destination_id));
+            }
+        }
+        Ok(None)
     }
 
     fn on_new_device_event(&mut self, event: NewDeviceEvent, now: u64) {
@@ -803,6 +859,33 @@ impl AppClient {
         }
     }
 
+    /// Record a durable cancel withdrawal once background or ingest
+    /// reconciliation retires the cancelled wait.
+    pub(in crate::client) fn note_durable_cancel_withdrawn(&mut self, group_id: &GroupId) {
+        if let Some(link) = self.device_pairing.new_device.as_mut() {
+            if link
+                .joining
+                .as_ref()
+                .is_some_and(|(joining_group, _)| joining_group == group_id)
+            {
+                link.joining = None;
+                link.cancelling = true;
+                link.outcome = Some(NewDeviceOutcome::Ended(DeviceLinkEndReason::Cancelled));
+                self.note_device_link_view();
+                return;
+            }
+            if link.outcome.is_none() {
+                return;
+            }
+            // Clear a stale ended session before recording the cancelled durable
+            // wait so `device_link_snapshot` exposes `post_restart_end`.
+            self.device_pairing.new_device = None;
+        }
+        self.device_pairing.post_restart_end = Some(DeviceLinkEndReason::Cancelled);
+        self.device_link_changed = true;
+        self.note_device_link_view();
+    }
+
     /// Record how the new-device session ended, once it has, unless it is
     /// waiting for its Welcome, where [`Self::follow_joining`] decides.
     fn end_new_device_if_over(&mut self, _now: u64) {
@@ -878,7 +961,9 @@ impl AppClient {
         if let Some(link) = self.device_pairing.new_device.as_mut() {
             link.joining = None;
             link.outcome = Some(outcome);
+            self.note_device_link_view();
         }
+        self.clear_device_link_cancel_marker(Some(&group_id))?;
         Ok(())
     }
 
@@ -1979,7 +2064,9 @@ impl AppClient {
                     link.outcome = Some(NewDeviceOutcome::Ended(DeviceLinkEndReason::LinkFailed));
                 }
                 Some(_) => {}
-                None => self.device_pairing.removed_after_join = true,
+                None => {
+                    self.device_pairing.post_restart_end = Some(DeviceLinkEndReason::LinkFailed);
+                }
             }
         }
         Ok(true)
@@ -2203,10 +2290,8 @@ impl AppClient {
             Some(link) => Some(new_device_state(link, now)),
             None => self
                 .device_pairing
-                .removed_after_join
-                .then_some(NewDeviceLinkState::Ended {
-                    reason: DeviceLinkEndReason::LinkFailed,
-                }),
+                .post_restart_end
+                .map(|reason| NewDeviceLinkState::Ended { reason }),
         };
         let existing = self.device_pairing.existing.as_ref();
         let competing = existing.is_some_and(|existing| existing.competing_requests(now));

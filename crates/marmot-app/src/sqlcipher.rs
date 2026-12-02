@@ -480,7 +480,7 @@ fn check_raw_sqlcipher_marker(db_path: &Path) -> Result<(), AppError> {
     }
 }
 
-fn sync_sqlcipher_directory(db_path: &Path) -> Result<(), AppError> {
+pub(crate) fn sync_sqlcipher_directory(db_path: &Path) -> Result<(), AppError> {
     #[cfg(unix)]
     if let Some(parent) = db_path.parent() {
         File::open(parent)?.sync_all()?;
@@ -517,7 +517,7 @@ fn write_private_new(path: &Path, contents: &[u8]) -> Result<(), AppError> {
 
 // The publisher consumes the staging pathname on success. Never unlink it a
 // second time: after rename (or unlink), another thread can reuse that name.
-fn write_private_new_using(
+pub(crate) fn write_private_new_using(
     path: &Path,
     contents: &[u8],
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,

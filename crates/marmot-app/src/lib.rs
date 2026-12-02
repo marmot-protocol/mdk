@@ -2713,6 +2713,18 @@ impl MarmotApp {
         // it repairs a crash-lost branch-selection announcement on every open,
         // deferred ones included.
         client.reconcile_branch_selection_withdrawals();
+        // Durable cancel replay reads only the account-dir sidecar and durable
+        // storage tables, so it runs across eager, deferred, and Frozen opens
+        // before any Welcome can be admitted. Keep open best-effort like the
+        // neighboring repairs; Welcome ingest still enforces the cancel gate.
+        if let Err(error) = client.reconcile_pending_device_link_cancel() {
+            tracing::warn!(
+                target: "marmot_app",
+                method = "open_account",
+                error_kind = error.privacy_safe_kind(),
+                "could not reconcile pending device-link cancel at open; retrying later"
+            );
+        }
         if !defer_group_hydration {
             // These repairs read live group state. Deferred runtime opens run
             // them after the account worker's hydration pipeline instead.
