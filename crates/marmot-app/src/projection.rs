@@ -310,7 +310,7 @@ impl LegacyAccountProjectionDb {
             label: label.to_owned(),
             seen_events,
             last_transport_timestamp,
-            groups,
+            groups: groups.into(),
         })
     }
 

@@ -13696,7 +13696,7 @@ fn legacy_account_projection_imports_once_into_account_storage() {
             label: "alice".to_owned(),
             seen_events: vec!["seen".to_owned()],
             last_transport_timestamp: Some(1_700_000_100),
-            groups: vec![group],
+            groups: vec![group].into(),
         })
         .unwrap();
     legacy
@@ -13827,7 +13827,7 @@ fn legacy_account_projection_clamps_poisoned_transport_cursor_on_import() {
             label: "alice".to_owned(),
             seen_events: Vec::new(),
             last_transport_timestamp: Some(poisoned),
-            groups: Vec::new(),
+            groups: Vec::new().into(),
         })
         .unwrap();
 
@@ -15455,7 +15455,7 @@ fn remembered_seen_events_are_bounded_in_memory() {
         label: "alice".to_owned(),
         seen_events: Vec::new(),
         last_transport_timestamp: None,
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     };
     let mut seen = HashSet::new();
 
@@ -15489,7 +15489,7 @@ fn remember_seen_event_deduplicates_via_lookup_set() {
         label: "alice".to_owned(),
         seen_events: Vec::new(),
         last_transport_timestamp: None,
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     };
     let mut seen = HashSet::new();
 
@@ -16530,7 +16530,8 @@ fn source_epoch_retention_is_app_visible_and_returns_media_hashes_when_expired()
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     })
     .unwrap();
     let media_hash = "ef".repeat(32);
@@ -16617,7 +16618,8 @@ fn group_state_invalidated_event_tombstones_origin_commit_system_rows() {
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     })
     .unwrap();
 
@@ -16747,7 +16749,8 @@ fn group_state_revalidated_event_revives_the_readopted_commits_system_rows() {
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     })
     .unwrap();
 
@@ -16897,7 +16900,8 @@ fn sweeping_a_terminal_group_stops_a_held_send_from_claiming_pending() {
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     })
     .unwrap();
 
@@ -18805,7 +18809,7 @@ fn reopening_account_restores_current_and_prior_group_routes() {
         label: "alice".to_owned(),
         seen_events: Vec::new(),
         last_transport_timestamp: Some(1_800_000_000),
-        groups: vec![group],
+        groups: vec![group].into(),
     })
     .unwrap();
     drop(app);
@@ -18861,7 +18865,7 @@ fn a_legacy_retained_route_is_stamped_at_first_load_and_keeps_that_stamp() {
         label: "alice".to_owned(),
         seen_events: Vec::new(),
         last_transport_timestamp: Some(1_800_000_000),
-        groups: vec![group],
+        groups: vec![group].into(),
     })
     .unwrap();
     let replaced_at = |app: &MarmotApp| {
@@ -19989,11 +19993,7 @@ async fn recreate_after_local_delete(
     drop(client);
     let group_id_hex = hex::encode(group_id.as_slice());
     let mut state = app.load_state("alice").unwrap();
-    let row = state
-        .groups
-        .iter_mut()
-        .find(|group| group.group_id_hex == group_id_hex)
-        .unwrap();
+    let row = state.groups.get_hex_mut(&group_id_hex).unwrap();
     (
         row.pending_confirmation,
         row.welcomer_account_id_hex,
@@ -20132,7 +20132,7 @@ async fn local_delete_recreation_by_a_new_welcome_keeps_that_welcome() {
     row.welcomer_account_id_hex = Some("bb".repeat(32));
     row.via_welcome_message_id_hex = Some("cc".repeat(32));
     let mut state = app.load_state("alice").unwrap();
-    state.groups = vec![row.clone()];
+    state.groups = vec![row.clone()].into();
     app.save_state(&state).unwrap();
     drop(client);
     let mut client = app.client("alice").await.unwrap();
@@ -20278,7 +20278,7 @@ fn account_routing_skips_malformed_groups_without_discarding_valid_routes() {
             label: "alice".to_owned(),
             seen_events: Vec::new(),
             last_transport_timestamp: None,
-            groups: vec![malformed_group_id, malformed_current_route, valid],
+            groups: vec![malformed_group_id, malformed_current_route, valid].into(),
         })
         .expect("malformed group rows do not prevent account routing")
         .snapshot()
@@ -25142,8 +25142,7 @@ async fn every_direct_candidate_class_answers_without_waiting_body() {
     let mut state = app.load_state("alice").unwrap();
     state
         .groups
-        .iter_mut()
-        .find(|group| group.group_id_hex == hex_of(&pending))
+        .get_hex_mut(&hex_of(&pending))
         .expect("the pending invitation")
         .pending_confirmation = true;
     app.save_state(&state).unwrap();
@@ -25438,8 +25437,7 @@ async fn reconcile_repairs_stale_three_member_count_on_two_member_direct_body() 
     let mut state = app.load_state("alice").unwrap();
     let torn = state
         .groups
-        .iter_mut()
-        .find(|group| group.group_id_hex == group_id_hex)
+        .get_hex_mut(&group_id_hex)
         .expect("direct group");
     torn.member_count = Some(3);
     torn.direct_member_ids_hex = None;
@@ -25508,8 +25506,7 @@ async fn reconcile_repairs_stale_two_member_count_on_three_member_group_body() {
     let mut state = app.load_state("alice").unwrap();
     let torn = state
         .groups
-        .iter_mut()
-        .find(|group| group.group_id_hex == group_id_hex)
+        .get_hex_mut(&group_id_hex)
         .expect("three-member group");
     torn.member_count = Some(2);
     torn.direct_member_ids_hex = Some(vec![alice_id.clone(), bob_id.clone()]);

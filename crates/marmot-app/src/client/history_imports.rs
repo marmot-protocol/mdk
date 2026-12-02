@@ -75,12 +75,7 @@ impl AppClient {
         }
         // A delivery that arrived before its chat lists once the chat is
         // held; a host could not name it before.
-        let held = |group_id_hex: &str| {
-            self.state
-                .groups
-                .iter()
-                .any(|group| group.group_id_hex == group_id_hex)
-        };
+        let held = |group_id_hex: &str| self.state.groups.get_hex(group_id_hex).is_some();
         Ok(imports
             .into_iter()
             .filter(|(group_id_hex, _)| held(group_id_hex))
@@ -128,6 +123,12 @@ impl AppClient {
             .app
             .account_storage(&self.state.label)
             .and_then(|storage| Ok(storage.app_storage().set_device_labels(&labels)?));
+        if set.is_ok() {
+            // `temp.device_labels` feeds `AccountAnswers::chat_history_imports`;
+            // `refresh_device_labels` enters only while a refresh is due, so
+            // steady-state turns pay zero cost.
+            self.mark_read_state_dirty();
+        }
         // The latest import answer need not change when older timeline rows
         // acquire new names. Reuse the roster's existing row-refresh cue once
         // deferred work succeeds, including after its original cue was drained.

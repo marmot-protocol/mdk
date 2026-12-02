@@ -50,6 +50,11 @@ openssl.workspace = true
 psl.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+# The account-less profile-image client turns TLS session resumption off,
+# which needs a preconfigured rustls config; both are reqwest's own versions
+# (its ring provider and bundled roots), so no new package builds (mdk#3805).
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
 rusqlite.workspace = true
 secp256k1 = "0.30"
 serde.workspace = true

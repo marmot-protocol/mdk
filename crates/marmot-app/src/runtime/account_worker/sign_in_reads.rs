@@ -68,6 +68,8 @@ impl SignInReads {
     /// replacement.
     pub(super) fn adopt(&mut self, client: &mut AppClient) -> Option<Settled> {
         if client.take_sign_in_check_request() {
+            // Beginning a slot read records the removed slots (mdk#3805).
+            client.open_read_state_unit();
             match &mut self.read {
                 Some(read) => read.scheduled = true,
                 None => match client.begin_sign_in_slot_read() {
@@ -95,6 +97,8 @@ impl SignInReads {
     ) -> Option<Settled> {
         // A second host check parks behind the first (`holds_place`).
         debug_assert!(self.host.is_none());
+        // The look records the removed slots before it reads (mdk#3805).
+        client.open_read_state_unit();
         if self.read.is_some() {
             self.host = Some(respond);
             return None;

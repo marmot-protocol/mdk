@@ -989,6 +989,10 @@ pub struct AppClient {
     /// Live saves replace only these groups; full snapshot replacement is
     /// reserved for import/rebuild paths outside the account worker.
     pub(crate) pending_group_projection_updates: HashSet<String>,
+    /// Mirrored groups whose last component projection failed (a best-effort
+    /// projection found it unavailable): their messages take the full
+    /// projection until one succeeds, so the record heals (mdk#3805).
+    pub(crate) stale_projection_groups: HashSet<GroupId>,
     /// Groups whose convergence pass hosts were last told is parked (mdk#2684).
     /// A park or an un-park against this set owes the host a group-state notice.
     pub(crate) announced_convergence_parks: HashSet<GroupId>,
@@ -3126,8 +3130,7 @@ impl AppClient {
         let mut group_record = self
             .state
             .groups
-            .iter()
-            .find(|group| group.group_id_hex == group_id_hex)
+            .get_hex(&group_id_hex)
             .cloned()
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?;
         let profiles = self.app.profiles_by_id()?;
@@ -4181,11 +4184,11 @@ impl AppClient {
 
     async fn restore_local_group_after_failed_delete(
         &mut self,
-        original_groups: Vec<AppGroupRecord>,
+        original_groups: crate::group_mirror::GroupMirror,
         original_routing: AppRoutingState,
         sync_transport: bool,
     ) {
-        self.state.groups = original_groups;
+        self.state.groups.restore(original_groups);
         self.routing.replace(original_routing);
         if sync_transport && let Err(error) = self.sync_runtime_groups().await {
             tracing::warn!(
@@ -4535,8 +4538,7 @@ impl AppClient {
         let group = self
             .state
             .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_id_hex)
+            .get_hex_mut(&group_id_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex))?;
         *group = authoritative;
         let archived = group.archived;
@@ -6851,12 +6853,7 @@ impl AppClient {
 
     fn ensure_group(&self, group_id: &GroupId) -> Result<(), AppError> {
         let group_id_hex = hex::encode(group_id.as_slice());
-        if self
-            .state
-            .groups
-            .iter()
-            .any(|group| group.group_id_hex == group_id_hex)
-        {
+        if self.state.groups.get_hex(&group_id_hex).is_some() {
             Ok(())
         } else {
             Err(AppError::UnknownGroup(group_id_hex))
@@ -7289,8 +7286,7 @@ impl AppClient {
             let group = self
                 .state
                 .groups
-                .iter_mut()
-                .find(|group| group.group_id_hex == group_id_hex)
+                .get_hex_mut(&group_id_hex)
                 .ok_or_else(|| AppError::UnknownGroup(group_id_hex.clone()))?;
             let previous = group.archived;
             group.archived = archived;
@@ -7301,12 +7297,7 @@ impl AppClient {
             // unrelated `save_state` must not silently re-apply a toggle the caller
             // was told had failed.
             if let Err(err) = self.save_state_with_pending_local_group_deletion_frontier_clears() {
-                if let Some(group) = self
-                    .state
-                    .groups
-                    .iter_mut()
-                    .find(|group| group.group_id_hex == group_id_hex)
-                {
+                if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
                     group.archived = previous;
                 }
                 return Err(err);
@@ -7326,8 +7317,7 @@ impl AppClient {
         let group = self
             .state
             .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_id_hex)
+            .get_hex_mut(&group_id_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.clone()))?;
         let previous_pending_confirmation = group.pending_confirmation;
         let previous_archived = group.archived;
@@ -7336,12 +7326,7 @@ impl AppClient {
         let updated = group.clone();
         self.mark_group_projection_dirty_hex(group_id_hex.clone());
         if let Err(err) = self.save_state_with_pending_local_group_deletion_frontier_clears() {
-            if let Some(group) = self
-                .state
-                .groups
-                .iter_mut()
-                .find(|group| group.group_id_hex == group_id_hex)
-            {
+            if let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) {
                 group.pending_confirmation = previous_pending_confirmation;
                 group.archived = previous_archived;
             }
@@ -7713,7 +7698,45 @@ impl AppClient {
     /// subscriptions, returning whether any installed route changed.
     pub(crate) fn refresh_group_routes(&mut self) -> Result<GroupRouteRefresh, AppError> {
         let mut refresh = GroupRouteRefresh::default();
-        for group in &mut self.state.groups {
+        // Scan immutably first: mutating `self.state.groups` via `iter_mut()`
+        // logs `Changed::Every`, whereas almost every delivery has no expired
+        // prior route to prune (mdk#3805). Retention is epoch-derived, never
+        // process-uptime-derived. Do not prune while convergence still has
+        // unresolved inputs: the retained anchor is not settled yet, so
+        // conservatively keep every prior address until the next stable
+        // reconciliation.
+        let mut to_prune = Vec::new();
+        for group in &self.state.groups {
+            if group.prior_nostr_routes.is_empty() {
+                continue;
+            }
+            let Ok(group_id_bytes) = hex::decode(&group.group_id_hex) else {
+                continue;
+            };
+            let group_id = GroupId::new(group_id_bytes);
+            if group_is_terminal(&self.runtime, &group_id) {
+                continue;
+            }
+            if !self
+                .runtime
+                .has_pending_convergence_inputs(&group_id)
+                .unwrap_or(true)
+                && let Ok(group_record) = self.runtime.group_record(&group_id)
+                && group.has_expired_prior_nostr_routes(group_record.epoch.0)
+            {
+                to_prune.push((group_id, group_record.epoch.0));
+            }
+        }
+        for (group_id, epoch) in to_prune {
+            if let Some(group) = self.state.groups.get_mut(&group_id)
+                && group.prune_prior_nostr_routes(epoch)
+            {
+                self.pending_group_projection_updates
+                    .insert(group.group_id_hex.clone());
+                refresh.state_pruned = true;
+            }
+        }
+        for group in &self.state.groups {
             let Ok(group_id_bytes) = hex::decode(&group.group_id_hex) else {
                 tracing::warn!(
                     target: "marmot_app::client",
@@ -7729,22 +7752,6 @@ impl AppClient {
                     refresh.routing_changed = true;
                 }
                 continue;
-            }
-            // Retention is epoch-derived, never process-uptime-derived. Do not
-            // prune while convergence still has unresolved inputs: the
-            // retained anchor is not settled yet, so conservatively keep every
-            // prior address until the next stable reconciliation.
-            if !group.prior_nostr_routes.is_empty()
-                && !self
-                    .runtime
-                    .has_pending_convergence_inputs(&group_id)
-                    .unwrap_or(true)
-                && let Ok(group_record) = self.runtime.group_record(&group_id)
-                && group.prune_prior_nostr_routes(group_record.epoch.0)
-            {
-                self.pending_group_projection_updates
-                    .insert(group.group_id_hex.clone());
-                refresh.state_pruned = true;
             }
             let Ok(subscriptions) = group.transport_subscriptions(&group_id) else {
                 tracing::warn!(

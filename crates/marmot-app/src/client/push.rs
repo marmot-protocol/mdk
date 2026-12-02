@@ -560,6 +560,13 @@ impl AppClient {
     /// Queue the shares owed for member adds whose earlier queue write failed,
     /// and record the snapshots owed for own adds whose earlier write failed.
     pub(crate) fn retry_pending_member_add_push_shares(&mut self) {
+        if self.pending_member_add_push_shares.is_empty()
+            && self.pending_own_add_push_snapshots.is_empty()
+        {
+            return;
+        }
+        // The retries write push rows on the worker's turn (mdk#3805).
+        self.open_read_state_unit();
         self.retry_pending_own_add_push_snapshots();
         let groups: Vec<_> = self
             .pending_member_add_push_shares

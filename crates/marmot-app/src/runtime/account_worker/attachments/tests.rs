@@ -1119,8 +1119,7 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
         client
             .state
             .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_hex)
+            .get_hex_mut(&group_hex)
             .unwrap()
             .encrypted_media
             .default_blob_endpoints = vec![crate::AppBlobEndpoint {

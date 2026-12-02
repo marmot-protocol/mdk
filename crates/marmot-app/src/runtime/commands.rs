@@ -251,19 +251,25 @@ impl AccountManager {
     ) -> Result<(), AppError> {
         let account = self.resolve(account_ref)?;
         let lane = self.worker_lane(account_ref).await?;
+        // Read off the caller's task: a storage read can wait out SQLite's
+        // busy timeout (mdk#3805).
         let still_stored = |waiting: Vec<GroupId>| {
-            let storage = self.app.account_storage(&account.label)?;
-            let mut stored = Vec::with_capacity(waiting.len());
-            for group_id in waiting {
-                if !storage
-                    .app_storage()
-                    .account_groups(Some(&hex::encode(group_id.as_slice())))?
-                    .is_empty()
-                {
-                    stored.push(group_id);
+            let app = self.app.clone();
+            let label = account.label.clone();
+            crate::blocking_app_task(move || {
+                let storage = app.account_storage(&label)?;
+                let mut stored = Vec::with_capacity(waiting.len());
+                for group_id in waiting {
+                    if !storage
+                        .app_storage()
+                        .account_groups(Some(&hex::encode(group_id.as_slice())))?
+                        .is_empty()
+                    {
+                        stored.push(group_id);
+                    }
                 }
-            }
-            Ok(stored)
+                Ok(stored)
+            })
         };
         tokio::time::timeout(
             crate::APP_RUNTIME_WORKER_RESPONSE_WAIT,
@@ -1475,17 +1481,16 @@ impl AccountManager {
     ) -> Result<bool, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
+        let app = self.app.clone();
+        let forgotten = group_id.clone();
         if !self.signs_on_worker(&account)
             && let Some((account, changed)) = self
-                .write_without_worker(account_ref, |account| {
+                .write_without_worker(account_ref, move |account| {
                     use cgka_traits::storage::GroupStorage;
-                    Ok(self
-                        .app
-                        .account_storage(&account.label)?
-                        .forget_group_local(
-                            group_id,
-                            cgka_traits::Timestamp(crate::unix_now_seconds()),
-                        )?)
+                    Ok(app.account_storage(&account.label)?.forget_group_local(
+                        &forgotten,
+                        cgka_traits::Timestamp(crate::unix_now_seconds()),
+                    )?)
                 })
                 .await?
         {
@@ -1520,11 +1525,12 @@ impl AccountManager {
     ) -> Result<bool, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
+        let app = self.app.clone();
+        let group_id_hex = hex::encode(group_id.as_slice());
         if !self.signs_on_worker(&account)
             && let Some((account, deleted)) = self
-                .write_without_worker(account_ref, |account| {
-                    self.app
-                        .delete_group_local_data(&account.label, &hex::encode(group_id.as_slice()))
+                .write_without_worker(account_ref, move |account| {
+                    app.delete_group_local_data(&account.label, &group_id_hex)
                 })
                 .await?
         {
@@ -2295,14 +2301,12 @@ impl AccountManager {
         archived: bool,
     ) -> Result<(AppGroupRecord, Unpublished), AppError> {
         let account = self.resolve(account_ref)?;
+        let app = self.app.clone();
+        let group_id_hex = hex::encode(group_id.as_slice());
         if !self.signs_on_worker(&account)
             && let Some((_, group)) = self
-                .write_without_worker(account_ref, |account| {
-                    self.app.set_group_archived(
-                        &account.label,
-                        &hex::encode(group_id.as_slice()),
-                        archived,
-                    )
+                .write_without_worker(account_ref, move |account| {
+                    app.set_group_archived(&account.label, &group_id_hex, archived)
                 })
                 .await?
         {

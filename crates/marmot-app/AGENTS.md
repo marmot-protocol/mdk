@@ -784,6 +784,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   from MLS into `AppGroupRecord::unknown_components`, so a group that requires it keeps it in its record.
 - Keep encrypted-media DTOs, exporter labels, and Blossom upload/download helpers in the `src/media/` module
   (`blossom.rs`, `crypto.rs`, `group_image.rs`, `host_safety.rs`, `avatar.rs` for downloaded avatar admission).
+  Blossom HTTP clients are shared per transport and timeout profile (`SharedMediaClients`) and dial only through
+  `VettedMediaResolver`, which serves the transport's vetted, port-free address sets (its own resolver answers a
+  miss) and vets every address it returns; IP-literal hosts are vetted before a client is handed out. An account's
+  avatar and profile pictures load through its own transport; the account-less `download_profile_image` uses clients
+  that pool no connection and resume no TLS session. Never build a reqwest client per request or redirect, and never
+  share one account transport's clients with another (mdk#3805).
   `media/attachment_resume.rs` adapts attempt-fenced checkpoints (metadata rows in storage, ciphertext in the media
   store's `.wire` files) to the shared safe HTTP path, and admits disk use through `media_store::DiskPolicy` built
   from the configured reserve. Checkpoint reads, writes and clears go through the media store's checkpoint API with
@@ -1338,7 +1344,23 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `answer_off_quiescent` or `send_from_published`; a unit that holds the client publishes A before it starts
   (`publish_before_unit`), and what it answers meanwhile comes from that version.
   `read_state_tests::every_reply_and_event_leaves_the_worker_through_a_named_exit` fails on a new raw send.
-  Every account answer is rebuilt at every publish except the owned-KeyPackage list and the recovery answer (R9).
+  A publish reads only what is marked (mdk#3805). The worker loop closes its unit and publishes at the top of each
+  turn, and also flushes pending marks via `publish_pending_read_state()` before native admission and before
+  `read_state_deadline`/`select!` so pre-select marks do not spill into plain deliveries or pure wakes; every
+  pre-select step and select arm that may write opens one first (`open_read_state_unit`, which marks every
+  answer and keeps the marks through the unit's own publishes). Input marks narrower: a delivery or admitted native
+  input marks a recheck (`mark_read_state_recheck`), a batch of application messages for mirrored groups marks their
+  groups, and any other batch opens the unit (`note_effects_for_read_state`). A publish with nothing marked, no moved
+  memory input (`MemoryInputs`), no group-mirror change (`GroupMirror`'s change log), both clocks inside the published
+  window (a clock set back counts) and every kept answer settled reads nothing. A group-only mark or a recheck checks
+  every entry against its validity in memory and keeps the account answers, unless the recovery read or the
+  KeyPackage list no longer holds; a failed account answer rebuilds every answer at each publish and a non-reusable
+  entry is checked at each publish, until each settles. A new arm or step that may write opens the unit; only a pure
+  wake may leave it closed. Broadcast a written summary through `emit_window` (one publish, then each event reads
+  nothing). Any client no worker loop drives keeps its unit open, so its publishes rebuild as before. Writers of the
+  KeyPackage inputs off the worker stay fenced from it (below), which is what lets an unmarked publish skip the
+  KeyPackage write count.
+  A full build rebuilds every account answer except the owned-KeyPackage list and the recovery answer (R9).
   Those two and each group entry are reused only while the typed validity built with them holds, and reuse checks
   nothing else. A group entry (`EntryValidity`) holds while its change generation, mirror record and maintenance
   pause are unchanged, the clock is inside its commit-delivery window (from the reading that answer was computed at

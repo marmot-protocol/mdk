@@ -157,6 +157,14 @@ impl SurveyMark {
     pub(crate) fn landed_since(&self) -> bool {
         self.0.has_changed().unwrap_or(true)
     }
+
+    /// Whether the recovery runner has published an idle survey (`Some` empty
+    /// set) and no later survey has changed it since this read.
+    #[cfg(test)]
+    pub(crate) fn settled_idle(&self) -> bool {
+        let survey = self.0.borrow();
+        !self.landed_since() && survey.as_ref().is_some_and(BTreeSet::is_empty)
+    }
 }
 
 impl RecoveryRead {

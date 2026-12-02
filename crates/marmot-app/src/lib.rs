@@ -101,6 +101,7 @@ mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod error_kind_table;
 mod external_signer;
+mod group_mirror;
 mod groups;
 mod history_bundle;
 mod history_delivery;
@@ -1671,7 +1672,7 @@ pub(crate) struct AccountState {
     #[serde(default)]
     pub(crate) last_transport_timestamp: Option<u64>,
     #[serde(default)]
-    pub(crate) groups: Vec<AppGroupRecord>,
+    pub(crate) groups: group_mirror::GroupMirror,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2559,6 +2560,7 @@ impl MarmotApp {
             inbox_relay_checks: Default::default(),
             pending_seen_event_count: 0,
             pending_group_projection_updates: std::collections::HashSet::new(),
+            stale_projection_groups: std::collections::HashSet::new(),
             announced_convergence_parks: std::collections::HashSet::new(),
             pending_convergence_park_notices: std::collections::HashSet::new(),
             // A fresh client cannot know what hosts last read.
@@ -2800,7 +2802,7 @@ impl MarmotApp {
             group_count: state.groups.len(),
             message_count,
             projections: self.projection_status(label)?,
-            groups: state.groups,
+            groups: state.groups.into_vec(),
             seen_events: state.seen_events.len(),
             relay_lists: self
                 .directory()
@@ -5529,8 +5531,7 @@ impl MarmotApp {
         let mut state = self.load_state(label)?;
         let group = state
             .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_id_hex)
+            .get_hex_mut(group_id_hex)
             .ok_or_else(|| AppError::UnknownGroup(group_id_hex.to_owned()))?;
         group.archived = archived;
         let group = group.clone();
@@ -5539,7 +5540,7 @@ impl MarmotApp {
                 label: state.label,
                 seen_events: Vec::new(),
                 last_transport_timestamp: state.last_transport_timestamp,
-                groups: vec![group.clone()],
+                groups: vec![group.clone()].into(),
             },
             &[],
             &[],

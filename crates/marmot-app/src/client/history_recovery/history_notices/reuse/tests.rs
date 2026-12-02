@@ -25,8 +25,8 @@ fn stamp_now(client: &AppClient, group_id: &[u8]) -> Option<ChangeStamp> {
     client
         .state
         .groups
-        .iter()
-        .any(|record| record.group_id_hex == hex)
+        .get_hex(&hex)
+        .is_some()
         .then(|| {
             client
                 .runtime

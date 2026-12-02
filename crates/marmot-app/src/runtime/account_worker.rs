@@ -1915,6 +1915,11 @@ async fn run_app_runtime_account_worker(
     let mut admission_retry = ReplayAdmissionRetry::default();
     'worker: loop {
         // The previous unit has ended: publish what it wrote (mdk#3273).
+        // Its marks go with this publish (mdk#3805); a turn whose work could
+        // write opens a unit again, at the step that runs it or the select
+        // arm that takes it, so a turn that only wakes the loop reads
+        // nothing here.
+        client.close_read_state_unit();
         client.publish_read_state();
         // And announce every Welcome delivery notice it queued, whichever
         // path queued it: the startup pass, a command, a settled wave,
@@ -1936,6 +1941,7 @@ async fn run_app_runtime_account_worker(
         // already marked unlinked; the runtime deactivates it once this
         // worker has exited (mdk#2628 D67).
         if client.device_unlinked() {
+            client.open_read_state_unit();
             stop_recovery_runner(&mut recovery_runner, &mut client).await;
             // Its waves and secondary fanout tails stop before its audit recording closes.
             welcome_runs.stop(&mut client).await;
@@ -1953,6 +1959,7 @@ async fn run_app_runtime_account_worker(
         // Take the scheduled sign-in check the last unit asked for, and
         // read again for a host check whose read a replacement dropped.
         if let Some(settled) = sign_in_reads.adopt(&mut client) {
+            client.open_read_state_unit();
             maintenance_due_dirty = true;
             finish_sign_in_check(
                 &mut client,
@@ -1976,6 +1983,10 @@ async fn run_app_runtime_account_worker(
         if client.invitation_turn_owed()
             && !lifecycle.is_stopping()
             && shutdown.is_empty()
+            && {
+                client.open_read_state_unit();
+                true
+            }
             && Box::pin(client.drive_changed_invitation_decisions()).await
         {
             publish_settled_invitations(&mut client, &events, &account_id_hex, &account_label);
@@ -2027,6 +2038,7 @@ async fn run_app_runtime_account_worker(
             schedule.wake(schedule::Job::DevicePairing);
         }
         if recovery_runner.is_none() && client.recovery_runner_due() {
+            client.open_read_state_unit();
             // A successful paced preparation retry starts the runner here,
             // even when that refresh failed afterwards. A failure re-arms
             // that retry rather than spinning in this loop.
@@ -2044,14 +2056,28 @@ async fn run_app_runtime_account_worker(
                 relay_config_work = RelayConfigWork::Ready;
             }
         }
+        // Earlier pre-select steps (sign-in reads, invitation decisions,
+        // spawning the recovery runner) may have opened a unit. Close and
+        // publish them before native admission so a plain admitted message does
+        // not inherit their full-rebuild mark (mdk#3805).
+        client.publish_pending_read_state();
         // Native frames admit a few per turn; a failed turn paces its retry.
         let native_progress = match if !admission_retry.ready() {
             Ok(false)
         } else {
             admission_retry.admit_native_turn(&mut client, &unit).await
         } {
-            Ok(progress) => progress,
+            // Only admitted input (or a failed turn) wrote anything: a turn
+            // that found no ready frame marks nothing (mdk#3805). Admitted
+            // input marks as a delivery does: its batches through
+            // `note_effects_for_read_state`, the rest a recheck.
+            Ok(true) => {
+                client.mark_read_state_recheck();
+                true
+            }
+            Ok(false) => false,
             Err(error) => {
+                client.open_read_state_unit();
                 publish_app_runtime_account_error(
                     Emit::Quiescent(&client),
                     &events,
@@ -2073,6 +2099,7 @@ async fn run_app_runtime_account_worker(
         if !client.has_pending_effect_projections()
             && let Some(turn) = recovery_runner.as_mut().and_then(SpawnedRunner::ready_turn)
         {
+            client.open_read_state_unit();
             #[cfg(feature = "app-performance-telemetry")]
             let _turn_unit = unit.time(UnitKind::RunnerTurn);
             // A recovery turn can change what session maintenance owes, as
@@ -2085,14 +2112,25 @@ async fn run_app_runtime_account_worker(
         // committed effects before live input.
         let admitted = client.take_pending_applied_sync_summary();
         let native_received = client.take_native_receive_need();
-        publish_app_runtime_summary_with_v5(
-            &mut client,
-            &events,
-            &account_id_hex,
-            &account_label,
-            &admitted,
-        );
+        #[cfg(test)]
+        if !admitted.messages.is_empty() {
+            client.note_read_state_message_delivery();
+        }
+        let announces = admitted != SyncSummary::default();
+        emit_window(&mut client, announces, |client| {
+            publish_app_runtime_summary_with_v5_at(
+                announces.then_some(Unpublished::PublishedForSummary),
+                client,
+                &events,
+                &account_id_hex,
+                &account_label,
+                &admitted,
+            );
+        });
         if native_received || admitted != SyncSummary::default() {
+            // The receive seams below write what a recheck covers, as the
+            // receive arm's do; a joined group opened the unit already.
+            client.mark_read_state_recheck();
             publish_client_pending_projection_updates(
                 &mut client,
                 &events,
@@ -2153,6 +2191,13 @@ async fn run_app_runtime_account_worker(
                 &group_id,
             );
         }
+        // Pre-select steps after native admission (recovery runner turns,
+        // receive tails, push/convergence scheduling) may have opened a unit,
+        // marked a recheck, or changed the mirror. Close and publish them
+        // before computing `read_state_deadline` and entering `select!`, so A
+        // holds their writes while the worker sleeps and their marks never
+        // spill into a plain delivery or pure wake arm (mdk#3805).
+        client.publish_pending_read_state();
         // A changes with no write when a time-bound answer in it expires: wake
         // then, and the loop top publishes it (mdk#3273).
         let read_state_deadline = client.read_state_deadline();
@@ -2207,6 +2252,7 @@ async fn run_app_runtime_account_worker(
         tokio::select! {
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
+                client.open_read_state_unit();
                 // The waves in flight get the shutdown bound to finish
                 // before exit cancels the rest (mdk#3466 L3). Their settles
                 // are recorded before the audit stop row.
@@ -2224,6 +2270,7 @@ async fn run_app_runtime_account_worker(
                 break 'worker;
             }
             stop = &mut shutdown => {
+                client.open_read_state_unit();
                 if stop.is_ok() {
                     welcome_runs.stop(&mut client).await;
                     fanout_tail_runs.cancel_and_join(Some(&mut client)).await;
@@ -2235,6 +2282,7 @@ async fn run_app_runtime_account_worker(
                 break 'worker;
             }
             () = std::future::ready(()), if relay_config_work == RelayConfigWork::Ready => {
+                client.open_read_state_unit();
                 let mut routing_refresh_error = None;
                 let key_package_routing_refreshed = match client.refresh_key_package_routing() {
                     Ok(changed) => {
@@ -2301,6 +2349,8 @@ async fn run_app_runtime_account_worker(
                 }
             }
             wake = device_group_wakes.recv() => {
+                #[cfg(test)]
+                client.note_read_state_wake();
                 // A change made outside this worker that can make its
                 // device-group maintenance owed (mdk#3265). A lagged
                 // receiver may have missed one of this account's.
@@ -2342,6 +2392,7 @@ async fn run_app_runtime_account_worker(
             // answer if it changed (or retry the read with the configuration
             // work), then answer the host that asked.
             outcome = relay_checks.next(), if relay_checks.is_running() => {
+                client.open_read_state_unit();
                 let answered = relay_checks.settle(&mut client, outcome);
                 publish_relay_check_state(&relay_check_state, &client, &relay_checks);
                 if !publish_relay_health_change(
@@ -2359,6 +2410,7 @@ async fn run_app_runtime_account_worker(
                 }
             }
             result = relay_config_updates.recv() => {
+                client.open_read_state_unit();
                 let mut changed = match result {
                     Ok(account_id) => account_id == account_id_hex,
                     Err(broadcast::error::RecvError::Lagged(_)) => true,
@@ -2378,6 +2430,7 @@ async fn run_app_runtime_account_worker(
             }
             // A Welcome wave's publishes returned: settle it on the writer.
             ended = welcome_runs.next(), if welcome_runs.is_running() => {
+                client.open_read_state_unit();
                 if let Some(ended) = ended {
                     let _unit = unit.enter(WorkerUnit::WelcomeFanout);
                     // A settled wave records its deliveries and their
@@ -2406,6 +2459,7 @@ async fn run_app_runtime_account_worker(
             }
             // A detached quorum-met secondary relay tail returned: settle it on the writer.
             ended = fanout_tail_runs.next(), if fanout_tail_runs.is_running() => {
+                client.open_read_state_unit();
                 if let Some(ended) = ended {
                     maintenance_due_dirty = true;
                     fanout_tail_runs.settle(&mut client, ended);
@@ -2414,6 +2468,7 @@ async fn run_app_runtime_account_worker(
             }
             // Consume completed blobs before admitting more commands.
             done = media_http_rx.recv() => {
+                client.open_read_state_unit();
                 match done {
                     Some(done) => {
                         let history_unsettled =
@@ -2475,6 +2530,7 @@ async fn run_app_runtime_account_worker(
                     .changed()
                     .await
             }, if backup_condition_updates.is_some() => {
+                client.open_read_state_unit();
                 dispatch_backup_pass(&mut client, &media_http);
             }
             // Alternate a command and a ready recovery quantum. A permanently
@@ -2482,6 +2538,7 @@ async fn run_app_runtime_account_worker(
             // The sign-in slot read returned: its continuation runs on the
             // writer, against current state, as one unit.
             read = sign_in_reads.next(), if sign_in_reads.is_running() => {
+                client.open_read_state_unit();
                 let _unit = unit.enter(WorkerUnit::Maintenance);
                 let settled = sign_in_reads.settle(&mut client, read).await;
                 // The continuation can replace this device's KeyPackage.
@@ -2492,6 +2549,7 @@ async fn run_app_runtime_account_worker(
             // One that gives a route releases its recipient's retry, and
             // maintenance runs now to send the Welcome.
             ended = welcome_route_lookups.next(), if welcome_route_lookups.is_running() => {
+                client.open_read_state_unit();
                 let _unit = unit.enter(WorkerUnit::Maintenance);
                 if welcome_route_lookups.settle(&client, ended) {
                     schedule.wake(schedule::Job::SessionMaintenance);
@@ -2506,6 +2564,7 @@ async fn run_app_runtime_account_worker(
             }, if !yield_to_convergence || !scheduled_convergence.has_ready() || scheduled_convergence_held_for_test(&account_id_hex) => {
                 yield_to_convergence = true;
                 let command = command.map(QueuedCommand::into_parts);
+                client.open_read_state_unit();
                 // A command that can change state can change what session
                 // maintenance owes; a read cannot.
                 if command
@@ -2650,6 +2709,7 @@ async fn run_app_runtime_account_worker(
                     && pending.len() == parked
                     && commands.is_empty_admitting(true, admit_account_commands)
                     && !lifecycle.is_stopping() => {
+                client.open_read_state_unit();
                 // Recheck after polling the deadline: a buffered command may
                 // have arrived while the normal command arm was fairness-gated.
                 if pending.len() > parked || !commands.is_empty_admitting(true, admit_account_commands) {
@@ -2667,6 +2727,7 @@ async fn run_app_runtime_account_worker(
                 }
             }
             _ = scheduled_convergence.timer.as_mut(), if !scheduled_convergence_held_for_test(&account_id_hex) => {
+                client.open_read_state_unit();
                 yield_to_convergence = false;
                 maintenance_due_dirty = true;
                 let Some(group_id) = scheduled_convergence.take_ready() else { continue };
@@ -2827,6 +2888,11 @@ async fn run_app_runtime_account_worker(
                 phase.finish(TelemetryOutcome::Success);
             }
             changed = wait_for_replay_change(&mut replay_changes) => {
+                // Replay bookkeeping (cursors, coverage goals, the ledger) is no
+                // answer of A; the loss obligations it imports move the
+                // recovery-notice count, which a recheck checks (mdk#3805). A
+                // recheck covers the rest.
+                client.mark_read_state_recheck();
                 if !changed {
                     replay_changes = None;
                     continue 'worker;
@@ -2851,6 +2917,11 @@ async fn run_app_runtime_account_worker(
                 );
             }
             received = client.receive_next_delivery(), if !client.has_pending_effect_projections() => {
+                // A delivery marks what it writes (mdk#3805): application
+                // messages for mirrored groups their groups, any other batch
+                // every answer (`note_effects_for_read_state`), and its
+                // seams below their own. The rest is what a recheck covers.
+                client.mark_read_state_recheck();
                 // An inbound commit or Welcome can open or settle an obligation.
                 maintenance_due_dirty = true;
                 #[cfg(test)]
@@ -2895,6 +2966,9 @@ async fn run_app_runtime_account_worker(
                         let ingested = client.ingest_received_delivery(*delivery).await;
                         // Pairing messages arrive among the account's gift
                         // wraps; answer them while the other device waits.
+                        if client.device_pairing_owed() {
+                            client.open_read_state_unit();
+                        }
                         client.drive_device_pairing().await;
                         ingested
                     }
@@ -2902,9 +2976,13 @@ async fn run_app_runtime_account_worker(
                     // comparison job dispatched below recovers it off the
                     // worker, never by replaying live subscriptions.
                     Ok(transport_nostr::AccountDeliveryReceive::Overflow(_)) => {
+                        client.open_read_state_unit();
                         Ok(SyncSummary::default())
                     }
-                    Err(err) => Err(err),
+                    Err(err) => {
+                        client.open_read_state_unit();
+                        Err(err)
+                    }
                 };
                 #[cfg(feature = "app-performance-telemetry")]
                 if result.is_err() && let Some(started) = delivery_started {
@@ -2918,17 +2996,35 @@ async fn run_app_runtime_account_worker(
                 match result {
                     Ok(summary) => {
                         reconnect_backoff.reset();
-                        publish_app_runtime_summary_with_v5(&mut client, &events, &account_id_hex, &account_label, &summary);
-                        // An inline convergence pass on a delivered rival can
-                        // supersede one of this device's own commits; the
-                        // report waits in the client's pending buffer and this
-                        // arm has no later command to drain it (mdk#1734).
-                        publish_client_pending_projection_updates(
-                            &mut client,
-                            &events,
-                            &account_id_hex,
-                            &account_label,
-                        );
+                        let announces = summary != SyncSummary::default();
+                        #[cfg(test)]
+                        if !summary.messages.is_empty() {
+                            client.note_read_state_message_delivery();
+                        }
+                        emit_window(&mut client, announces, |client| {
+                            publish_app_runtime_summary_with_v5_at(
+                                announces.then_some(Unpublished::PublishedForSummary),
+                                client,
+                                &events,
+                                &account_id_hex,
+                                &account_label,
+                                &summary,
+                            );
+                            // An inline convergence pass on a delivered rival can
+                            // supersede one of this device's own commits; the
+                            // report waits in the client's pending buffer and this
+                            // arm has no later command to drain it (mdk#1734).
+                            publish_client_pending_projection_updates(
+                                client,
+                                &events,
+                                &account_id_hex,
+                                &account_label,
+                            );
+                        });
+                        // The receive tail's seams write recovery and
+                        // invitation rows, which a recheck covers; a joined
+                        // group's post-join history opened the unit already.
+                        client.mark_read_state_recheck();
                         #[cfg(feature = "app-performance-telemetry")]
                         if let Some(started) = delivery_started {
                             shared.observer.performance().record(
@@ -3310,6 +3406,7 @@ async fn run_app_runtime_account_worker(
             // An idle worker waits for the runner's next turn here; the
             // loop's top serves one per pass while other work is ready.
             turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
+                client.open_read_state_unit();
                 #[cfg(feature = "app-performance-telemetry")]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
                 maintenance_due_dirty = true;
@@ -3317,10 +3414,12 @@ async fn run_app_runtime_account_worker(
                 publish_settled_recovery_copies(&mut client, &events, &account_id_hex, &account_label);
             }
             Ok(()) = recovery_catching_up.changed() => {
+                client.open_read_state_unit();
                 client.history_recovery.owe_recovery_status();
                 publish_account_level_changes(&mut client, &events, &account_id_hex, &account_label);
             }
             _ = tokio::task::yield_now(), if avatar_due && !lifecycle.is_stopping() => {
+                client.open_read_state_unit();
                 avatar_due = false;
                 let step = shared.observer.performance().observe(RuntimeOp::WorkerAvatarPass);
                 let identities = avatar_identities.run(&client, &account_id_hex);
@@ -3353,6 +3452,7 @@ async fn run_app_runtime_account_worker(
                 if local_submission_due && (!local_submission_service_owed
                     || (pending.len() == parked
                         && commands.is_empty_admitting(true, admit_account_commands))) => {
+                client.open_read_state_unit();
                 let retry = publish_next_local_submission(
                     &mut client, &app, &shared, &unit, &events,
                     &account_id_hex, &account_label,
@@ -3371,6 +3471,7 @@ async fn run_app_runtime_account_worker(
                 if result.is_ok() { presentation_due = true; avatar_due = true; attachment_due = true; }
             }
             _ = tokio::task::yield_now(), if presentation_due => {
+                client.open_read_state_unit();
                 if lifecycle.is_stopping() { continue 'worker; }
                 avatar_due = true;
                 let step = shared.observer.performance().observe(RuntimeOp::WorkerPresentationPass);
@@ -3396,6 +3497,7 @@ async fn run_app_runtime_account_worker(
                 attachment_due |= more;
             }
             _ = tokio::task::yield_now(), if attachment_due => {
+                client.open_read_state_unit();
                 if lifecycle.is_stopping() { continue 'worker; }
                 let step = shared.observer.performance().observe(RuntimeOp::WorkerAttachmentPass);
                 let attachment = attachments::schedule(&client, &shared, &media_http, &mut attachment_admission);
@@ -3437,6 +3539,7 @@ async fn run_app_runtime_account_worker(
                 continue 'worker;
             }
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
+                client.open_read_state_unit();
                 // These jobs ran inside the tick before, so reads queued behind
                 // them still count as waiting behind maintenance.
                 let _unit = unit.enter(WorkerUnit::Maintenance);
@@ -3634,6 +3737,7 @@ async fn run_app_runtime_account_worker(
                 }
             }
             _ = maintenance_tick.tick() => {
+                client.open_read_state_unit();
                 // Every job runs on its own wakes and deadlines, session
                 // maintenance included (mdk#3265). The tick only runs the
                 // watchdog below, which checks that none was missed. Skip it
@@ -6047,6 +6151,31 @@ async fn complete_media_http(
     }
     drop(permit);
     false
+}
+
+/// Run `emit`, which only broadcasts what the turn already wrote, behind one
+/// publish of A (mdk#3805): the unit closes so that publish takes the turn's
+/// marks, each event inside then finds nothing marked and reads nothing, and
+/// the unit opens again for whatever the turn does next. Without it every
+/// event of a large summary rebuilt the account answers. With nothing to
+/// broadcast (`announces` false) it only runs `emit`, which then publishes
+/// per event as any emit does.
+fn emit_window<T>(
+    client: &mut AppClient,
+    announces: bool,
+    emit: impl FnOnce(&mut AppClient) -> T,
+) -> T {
+    if !announces {
+        return emit(client);
+    }
+    let reopen = client.read_state_unit_is_open();
+    client.close_read_state_unit();
+    client.publish_read_state();
+    let emitted = emit(client);
+    if reopen {
+        client.open_read_state_unit();
+    }
+    emitted
 }
 
 /// Publish A before a long unit takes the client, and a receiver of what
@@ -9338,7 +9467,13 @@ fn schedule_pending_convergence_groups(
     scheduled: &mut ScheduledConvergence,
     client: &mut AppClient,
 ) {
-    for group_id in client.take_pending_convergence_groups() {
+    let groups = client.take_pending_convergence_groups();
+    if !groups.is_empty() {
+        // Reading a schedule can rebase a persisted deadline and queue a
+        // park notice (mdk#3805).
+        client.open_read_state_unit();
+    }
+    for group_id in groups {
         match client.convergence_schedule_state(&group_id) {
             Ok(state) => scheduled.schedule_after_pass(&group_id, state),
             Err(_) => {
@@ -9724,9 +9859,18 @@ fn publish_app_runtime_summary(
     summary: &SyncSummary,
 ) -> RuntimeSummaryPublication {
     let mut publication = RuntimeSummaryPublication::default();
+    let mut published = false;
     let mut send = |event| {
         publication.attempted += 1;
-        if emit(at, events, event) {
+        let event_at = if !published {
+            published = true;
+            at
+        } else if let Emit::Quiescent(_) = at {
+            Emit::Unpublished(Unpublished::PublishedForSummary)
+        } else {
+            at
+        };
+        if emit(event_at, events, event) {
             publication.accepted += 1;
         } else {
             publication.no_subscribers += 1;
@@ -10405,6 +10549,9 @@ pub(crate) enum Unpublished {
     /// A host call emitting after the worker's reply, which the worker
     /// published before it replied.
     AfterReply,
+    /// A summary broadcast whose read state was already published before its
+    /// events went out (mdk#3805).
+    PublishedForSummary,
     /// No A exists: the account runs no worker, or its worker's client did
     /// not open.
     NoClient,
