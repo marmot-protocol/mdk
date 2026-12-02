@@ -129,7 +129,7 @@ impl Permissions {
 
 impl MarmotAppRuntime {
     fn ensure_host_managed_attachments(&self) -> Result<(), AppError> {
-        if self.accounts.app.config.attachment_acquisition_mode
+        if self.accounts.app.inner.config.attachment_acquisition_mode
             != AttachmentAcquisitionMode::HostManaged
         {
             return Err(AppError::AttachmentModeRequired);
@@ -225,7 +225,7 @@ impl MarmotAppRuntime {
         super::attachment_access::validate_targets(std::slice::from_mut(&mut target))?;
         let group = hex::encode(group.as_slice());
         let permissions = self.shared.attachment_permissions.clone();
-        let config = self.accounts.app.config.clone();
+        let config = self.accounts.app.inner.config.clone();
         let result = self
             .attachment_read(account_ref, move |storage, loopback| {
                 let now = crate::unix_now_seconds();
@@ -292,7 +292,7 @@ impl MarmotAppRuntime {
         } else if reprioritized {
             // Only the order changed: wake the worker, whose next pass may
             // start this work at once, without reporting a state change.
-            self.accounts.app.presentation_signals.wake();
+            self.accounts.app.inner.presentation_signals.wake();
         }
         Ok(result)
     }

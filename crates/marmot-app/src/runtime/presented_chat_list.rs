@@ -147,8 +147,20 @@ impl MarmotAppRuntime {
     ) -> Result<RuntimePresentedChatListSubscription, AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
-        let presentation = self.accounts.app.presentation_signals.updates.subscribe();
-        let avatars = self.accounts.app.presentation_signals.avatars.subscribe();
+        let presentation = self
+            .accounts
+            .app
+            .inner
+            .presentation_signals
+            .updates
+            .subscribe();
+        let avatars = self
+            .accounts
+            .app
+            .inner
+            .presentation_signals
+            .avatars
+            .subscribe();
         let drafts = self.accounts.app.subscribe_message_draft_changes();
         let mut legacy = self
             .subscribe_chat_list(&account.label, include_archived)
@@ -211,7 +223,7 @@ async fn prepared_snapshot(
                         &app.shared_storage()?,
                         &account.account_id_hex,
                     );
-                    app.presentation_signals.wake_account(&label);
+                    app.inner.presentation_signals.wake_account(&label);
                     result
                 },
             )?;
@@ -474,7 +486,8 @@ mod tests {
         let first = runtime.presented_chat_list("alice", false).await.unwrap();
         assert_eq!(first.rows.len(), 1);
         assert!(
-            app.chat_list_projection_warmed
+            app.inner
+                .chat_list_projection_warmed
                 .lock()
                 .unwrap()
                 .contains("alice")
@@ -489,7 +502,8 @@ mod tests {
             .unwrap();
         assert_eq!(row.row.group_name, "After");
         assert!(
-            !app.chat_list_projection_stale
+            !app.inner
+                .chat_list_projection_stale
                 .lock()
                 .unwrap()
                 .is_stale("alice")
@@ -617,6 +631,7 @@ mod tests {
         // Force presentation-channel overflow; lag must trigger a complete local refresh.
         for _ in 0..100 {
             let _ = app
+                .inner
                 .presentation_signals
                 .updates
                 .send(PresentationInvalidation {

@@ -52,7 +52,7 @@ impl AppClient {
                     "deferred"
                 }
             };
-            self.app.product_analytics.observe(
+            self.app.inner.product_analytics.observe(
                 crate::ProductFamily::Maintenance,
                 "retention",
                 outcome,

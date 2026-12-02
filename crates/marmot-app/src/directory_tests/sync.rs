@@ -56,7 +56,7 @@ async fn blocked_account_lock_does_not_stall_directory_drain_or_rebuild_completi
     let (events, event_rx) = tokio::sync::broadcast::channel(64);
     let worker = tokio::spawn(run_directory_sync_worker(
         app.directory(),
-        app.relay_plane.clone(),
+        app.inner.relay_plane.clone(),
         command_rx,
         event_rx,
         Arc::new(AtomicBool::new(false)),
@@ -294,12 +294,13 @@ async fn live_directory_forgery_cannot_change_persisted_metadata() {
     let (commands, command_rx) = mpsc::channel(8);
     let worker = tokio::spawn(run_directory_sync_worker(
         app.directory(),
-        app.relay_plane.clone(),
+        app.inner.relay_plane.clone(),
         command_rx,
-        app.relay_plane.subscribe_directory_events(),
+        app.inner.relay_plane.subscribe_directory_events(),
         Arc::new(AtomicBool::new(false)),
     ));
-    app.relay_plane
+    app.inner
+        .relay_plane
         .sync_directory_user_subscriptions(
             DirectorySyncPlan {
                 endpoints: vec![endpoint],
@@ -511,7 +512,7 @@ async fn live_directory_forgery_cannot_change_persisted_metadata() {
         .await
         .unwrap()
         .unwrap();
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     app.close_storage().unwrap();
     server.abort();
     let _ = server.await;

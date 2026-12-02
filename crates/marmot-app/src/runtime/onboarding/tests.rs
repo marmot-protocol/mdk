@@ -1599,7 +1599,7 @@ fn options() -> OnboardingOptions {
 fn runtime(path: &std::path::Path, network: Arc<Network>) -> MarmotAppRuntime {
     let mut app = MarmotApp::with_relay(path, "wss://default.example")
         .with_test_relay_client(network.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         network.clone(),
         network,
@@ -9242,7 +9242,7 @@ fn generated_setup_runtime(
         AccountHome::open_with_secret_store(path, secrets),
     )
     .with_test_relay_client(network.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         network.clone(),
         network,
@@ -10526,13 +10526,13 @@ mod product_analytics {
         let (collector, _) = marmot_observability::configured();
         let mut app = MarmotApp::with_relay(dir.path(), "wss://default.example")
             .with_test_relay_client(network.clone());
-        app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             network.clone(),
             network.clone(),
             false,
         );
-        app.product_analytics = collector.clone().into();
+        app.inner_mut().product_analytics = collector.clone().into();
         let runtime = MarmotAppRuntime::new(app);
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();

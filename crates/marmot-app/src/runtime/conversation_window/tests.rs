@@ -100,13 +100,13 @@ impl Fixture {
                                 1 => Err(ConversationWindowError::NotReady),
                                 2 => Err(StorageError::Busy("test contention".into()).into()),
                                 4 => Err(AppError::BlockingTask("test task failure".into()).into()),
-                                _ => capture_conversation(&mut client, &group_id, query, &store_epoch),
+                                _ => capture_conversation(&mut client, &group_id, *query, &store_epoch),
                             };
                             if mode == 3 {
                                 reached.notify_one();
                                 tokio::select! { _ = resume.notified() => {}, _ = &mut stop => return }
                             }
-                            if let Some(queued) = queued { queued.finish(telemetry_outcome(&result)); }
+                            if let Some(queued) = queued { (*queued).finish(telemetry_outcome(&result)); }
                             let _ = respond.send(result);
                         }
                         None => return,
@@ -175,6 +175,7 @@ impl Fixture {
     fn signal(&self) {
         let _ = self
             .app
+            .inner
             .presentation_signals
             .updates
             .send(PresentationInvalidation {
@@ -698,6 +699,7 @@ async fn lag_recovers_newer_draft_and_missing_explicit_target_does_not_close_han
     for _ in 0..1500 {
         let _ = f
             .app
+            .inner
             .presentation_signals
             .drafts
             .send(MessageDraftInvalidation {
@@ -719,6 +721,7 @@ async fn reset_and_subscription_drop_close_surviving_command_handles() {
     let handle = sub.window_handle();
     let _ = f
         .app
+        .inner
         .presentation_signals
         .account_resets
         .send("alice".into());
@@ -883,6 +886,7 @@ async fn eviction_and_lost_reset_are_terminal_even_if_same_store_can_reopen() {
     for i in 0..100 {
         let _ = f
             .app
+            .inner
             .presentation_signals
             .account_resets
             .send(format!("other-{i}"));
@@ -930,6 +934,7 @@ async fn closed_session_storage_terminates_retry_and_missing_jump_recovers_origi
     f.store.close().unwrap();
     let _ = f
         .app
+        .inner
         .presentation_signals
         .drafts
         .send(MessageDraftInvalidation {
@@ -1155,7 +1160,7 @@ async fn production_reconnect_backoff_keeps_conversation_captures_retryable() {
             .try_send(AccountWorkerCommand::CaptureConversation {
                 queued: None,
                 group_id: f.group.clone(),
-                query: Default::default(),
+                query: Box::default(),
                 store_epoch: f
                     .store
                     .app_storage()
@@ -1577,7 +1582,7 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
         .send(AccountWorkerCommand::CaptureConversation {
             queued: None,
             group_id: f.group.clone(),
-            query: query.clone(),
+            query: Box::new(query.clone()),
             store_epoch: epoch.clone(),
             observer: None,
             respond,
@@ -1604,14 +1609,14 @@ async fn checkpoint_older_than_drained_draft_invalidation_is_followed_by_a_fresh
         send_capture: capture,
     };
     let sources = Sources {
-        avatars: f.app.presentation_signals.avatars.subscribe(),
+        avatars: f.app.inner.presentation_signals.avatars.subscribe(),
         events: f.runtime.events.subscribe(),
-        profiles: f.app.presentation_signals.profile_updates.subscribe(),
-        presentation: f.app.presentation_signals.updates.subscribe(),
-        drafts: f.app.presentation_signals.drafts.subscribe(),
+        profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
+        presentation: f.app.inner.presentation_signals.updates.subscribe(),
+        drafts: f.app.inner.presentation_signals.drafts.subscribe(),
         stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
     };
-    let resets = f.app.presentation_signals.account_resets.subscribe();
+    let resets = f.app.inner.presentation_signals.account_resets.subscribe();
     // Deliberately enqueue this between the checkpoint and run's first drain.
     // No subsequent invalidation or send completion will rescue a stale read.
     f.draft("written after checkpoint");
@@ -1952,7 +1957,12 @@ async fn avatar_identity_sidecar_tracks_local_bytes_without_new_timeline_activit
         .publish_avatar(&reference, 0, &image, None)
         .unwrap();
     for _ in 0..100 {
-        let _ = f.app.presentation_signals.avatars.send("alice".into());
+        let _ = f
+            .app
+            .inner
+            .presentation_signals
+            .avatars
+            .send("alice".into());
     }
     // The avatar request may publish its own refresh before the bytes land.
     let update = next_where(&mut sub, |w| {
@@ -2088,7 +2098,7 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
                 .send(AccountWorkerCommand::CaptureConversation {
                     queued: None,
                     group_id: f.group.clone(),
-                    query: query.clone(),
+                    query: Box::new(query.clone()),
                     store_epoch: epoch.clone(),
                     observer: None,
                     respond,
@@ -2118,14 +2128,14 @@ fn return_to_latest_reuses_checkpoint_when_background_presentation_is_cancelled(
                 send_capture: capture.clone(),
             };
             let sources = Sources {
-                avatars: f.app.presentation_signals.avatars.subscribe(),
+                avatars: f.app.inner.presentation_signals.avatars.subscribe(),
                 events: f.runtime.events.subscribe(),
-                profiles: f.app.presentation_signals.profile_updates.subscribe(),
-                presentation: f.app.presentation_signals.updates.subscribe(),
-                drafts: f.app.presentation_signals.drafts.subscribe(),
+                profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
+                presentation: f.app.inner.presentation_signals.updates.subscribe(),
+                drafts: f.app.inner.presentation_signals.drafts.subscribe(),
                 stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
             };
-            let resets = f.app.presentation_signals.account_resets.subscribe();
+            let resets = f.app.inner.presentation_signals.account_resets.subscribe();
             let (commands, command_rx) = mpsc::channel(8);
             let (updates, changes) = watch::channel(Ok(initial.clone()));
             let (entered, blocked) = oneshot::channel();
@@ -2385,7 +2395,13 @@ async fn publication_checkpoint_refreshes_epoch_and_dirty_rows_without_reviving_
     drop(client);
     let cold = f
         .app
-        .local_client_with_relay_plane_and_hydration("alice", &f.app.relay_plane, None, true, None)
+        .local_client_with_relay_plane_and_hydration(
+            "alice",
+            &f.app.inner.relay_plane,
+            None,
+            true,
+            None,
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -2446,7 +2462,7 @@ async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
         .send(AccountWorkerCommand::CaptureConversation {
             queued: None,
             group_id: f.group.clone(),
-            query: query.clone(),
+            query: Box::new(query.clone()),
             store_epoch: epoch.clone(),
             observer: None,
             respond,
@@ -2502,14 +2518,14 @@ async fn assert_hot_checkpoints_do_not_postpone_refresh(prior_not_ready: bool) {
         send_capture: capture.clone(),
     };
     let sources = Sources {
-        avatars: f.app.presentation_signals.avatars.subscribe(),
+        avatars: f.app.inner.presentation_signals.avatars.subscribe(),
         events: f.runtime.events.subscribe(),
-        profiles: f.app.presentation_signals.profile_updates.subscribe(),
-        presentation: f.app.presentation_signals.updates.subscribe(),
-        drafts: f.app.presentation_signals.drafts.subscribe(),
+        profiles: f.app.inner.presentation_signals.profile_updates.subscribe(),
+        presentation: f.app.inner.presentation_signals.updates.subscribe(),
+        drafts: f.app.inner.presentation_signals.drafts.subscribe(),
         stopping: f.runtime.shared.lifecycle().subscribe_shutdown(),
     };
-    let resets = f.app.presentation_signals.account_resets.subscribe();
+    let resets = f.app.inner.presentation_signals.account_resets.subscribe();
     let (commands, command_rx) = mpsc::channel(8);
     let (updates, mut changes) = watch::channel(Ok(initial.clone()));
     let actor = tokio::spawn(run(

@@ -167,7 +167,7 @@ async fn a_refused_inbox_park_stays_quiet_across_recovery_and_reopen() {
     let client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
     assert!(client.history_notices().unwrap().is_empty());
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     app.close_storage().unwrap();
     drop(storage);
     drop(app);
@@ -246,7 +246,7 @@ async fn a_refused_inbox_park_stays_quiet_across_recovery_and_reopen() {
     assert!(client.history_notices().unwrap().is_empty());
 
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     app.close_storage().unwrap();
 }
 
@@ -688,7 +688,8 @@ async fn cursor_reopen_owes_restart_gap(fail_open_write: bool) {
     assert_eq!(ledger.recovery_coverage_goal(&route.route).unwrap(), None);
     assert!(client.state.last_transport_timestamp.is_some());
     assert!(
-        app.relay_plane
+        app.inner
+            .relay_plane
             .subscription_rebuild_since(app.load_state("alice").unwrap().last_transport_timestamp)
             .is_some(),
         "the persisted cursor must select the production incremental REQ path"
@@ -707,7 +708,7 @@ async fn cursor_reopen_owes_restart_gap(fail_open_write: bool) {
     // Open on the existing plane, without network maintenance: the goal must
     // exist before transport activation or any epoch-gap demand can supply it.
     let mut reopened = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     assert!(reopened.state.last_transport_timestamp.is_some());
@@ -955,7 +956,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
     client.publish_key_package().await.unwrap();
     client.sync().await.unwrap();
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
     let group = alice
         .create_group_with_options(
@@ -1039,7 +1040,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
             .any(|item| item.event_id == event_id)
     );
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     faults
         .execute_batch("DROP TRIGGER crash_before_inventory; DROP TRIGGER crash_before_settle;")
         .unwrap();
@@ -1070,7 +1071,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
         );
     }
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
 }
 
 /// Bob's app over `dir` on `url`, as one `wn` process opens it.
@@ -1089,7 +1090,7 @@ async fn one_shot_sync(dir: &std::path::Path, url: &str) -> crate::SyncSummary {
     assert!(client.has_in_place_recovery_runner());
     let summary = client.sync().await.unwrap();
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     summary
 }
 
@@ -1115,7 +1116,7 @@ async fn one_shot_syncs_read_what_their_pass_released() {
     client.publish_key_package().await.unwrap();
     client.sync().await.unwrap();
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
 
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
     let group = alice
@@ -2051,13 +2052,14 @@ async fn no_route_changes_are_kept_before_the_runner_is_built() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
     drop(client);
     let local = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     assert!(!local.has_in_place_recovery_runner());
@@ -2513,7 +2515,8 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
         None,
         "nothing is owed before the open imports the loss"
     );
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
@@ -2631,7 +2634,8 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
              BEGIN INSERT INTO test_gap_visits VALUES (NEW.id); END;",
         )
         .unwrap();
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();

@@ -278,22 +278,24 @@ fn published_count(relay: &ScriptedPushRelayClient) -> usize {
     relay.published_events.lock().unwrap().len()
 }
 
-pub(in crate::tests) async fn send_text(
-    client: &mut AppClient,
-    chat: &GroupId,
-    content: &str,
-) -> String {
-    client
-        .send_app_event(
-            chat,
-            AppMessageIntent::Chat {
-                content: content.to_owned(),
-            },
-        )
-        .await
-        .unwrap()
-        .0
-        .id
+pub(in crate::tests) fn send_text<'a>(
+    client: &'a mut AppClient,
+    chat: &'a GroupId,
+    content: &'a str,
+) -> impl std::future::Future<Output = String> + 'a {
+    crate::client::boxed(move || async move {
+        client
+            .send_app_event(
+                chat,
+                AppMessageIntent::Chat {
+                    content: content.to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+            .0
+            .id
+    })
 }
 
 /// The phone edits the laptop's roster entry and the laptop takes the

@@ -80,6 +80,7 @@ impl AccountSetup<'_> {
     /// `options.defaults_for(OnboardingStep::InboxRelays)`.
     pub(super) fn recommended_inbox_relay(&self, c: &OnboardingCheckpoint) -> Option<String> {
         self.app()
+            .inner
             .relay_plane
             .classify_relay_endpoints(c.options.defaults_for(OnboardingStep::InboxRelays).to_vec())
             .into_iter()
@@ -181,6 +182,7 @@ impl AccountSetup<'_> {
             .collect();
         let safe = self
             .app()
+            .inner
             .relay_plane
             .retain_safe_discovered_endpoints(candidates, "onboarding auto inbox");
         let targets: Vec<String> = safe.into_iter().map(|endpoint| endpoint.0).collect();
@@ -425,10 +427,14 @@ impl AccountSetup<'_> {
                 }) => (relays.clone(), targets.clone(), event.clone()),
                 _ => return Err(onboarding_error()),
             };
-            let endpoints = self.app().relay_plane.retain_safe_discovered_endpoints(
-                target_urls.iter().cloned().map(TransportEndpoint).collect(),
-                "onboarding auto inbox",
-            );
+            let endpoints = self
+                .app()
+                .inner
+                .relay_plane
+                .retain_safe_discovered_endpoints(
+                    target_urls.iter().cloned().map(TransportEndpoint).collect(),
+                    "onboarding auto inbox",
+                );
             if endpoints.is_empty() {
                 if let Some(pending) = c.auto_inbox.as_mut() {
                     pending.may_have_published = Some(prior_exposed);

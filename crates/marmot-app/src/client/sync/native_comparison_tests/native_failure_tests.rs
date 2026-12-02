@@ -734,7 +734,8 @@ async fn runner_owned_history_releases_post_join_maintenance() {
     assert!(before.eose_deadline_at.is_some());
     let account = receiver.adapter.account_id().clone();
     drop(receiver);
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(&account)
         .await
         .unwrap();
@@ -1157,7 +1158,8 @@ async fn post_join_rejoin_reissues_only_rejoined_route_and_fetches_missed_histor
     halted.unrecoverable = true;
     let receiver_account = receiver.adapter.account_id().clone();
     drop(receiver);
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(&receiver_account)
         .await
         .unwrap();

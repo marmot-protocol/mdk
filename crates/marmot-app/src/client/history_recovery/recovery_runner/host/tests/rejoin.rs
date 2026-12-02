@@ -76,7 +76,8 @@ async fn reopen(app: &crate::MarmotApp, client: AppClient, closed: impl FnOnce()
     let label = client.state.label.clone();
     let account = client.adapter.account_id().clone();
     drop(client);
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(&account)
         .await
         .unwrap();

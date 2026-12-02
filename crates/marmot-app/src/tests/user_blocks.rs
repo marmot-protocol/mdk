@@ -12,7 +12,7 @@ fn fixture() -> (
     let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
     let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         None,
         relay.clone(),
         fetcher.clone(),
@@ -245,7 +245,7 @@ async fn user_blocks_restart_reconciles_each_publication_cut() {
         drop(app);
         let mut reopened = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        reopened.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        reopened.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             None,
             relay.clone(),
             fetcher,

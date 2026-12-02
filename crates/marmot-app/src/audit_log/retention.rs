@@ -120,7 +120,7 @@ pub(crate) fn cleanup_expired_audit_logs(app: &MarmotApp) {
     let mut policy = || *cached.get_or_insert_with(|| app.retention_policy());
     let mut failed = 0;
     scan_root(
-        &app.root,
+        &app.inner.root,
         cutoff_ms(now, DAY),
         || false,
         |path| {
@@ -134,7 +134,7 @@ pub(crate) fn cleanup_expired_audit_logs(app: &MarmotApp) {
         },
     );
     scan_budgets(
-        &app.root,
+        &app.inner.root,
         || policy().map(|policy| policy.max_bytes_per_account),
         || false,
         |path| {
@@ -227,7 +227,7 @@ impl AuditRetentionWorker {
                     _ = wake.notified() => false,
                 };
                 let sweep = sweep_requested.swap(false, Ordering::AcqRel) || ticked;
-                if lifecycle.is_stopping() || app.storage_closed.load(Ordering::Acquire) {
+                if lifecycle.is_stopping() || app.inner.storage_closed.load(Ordering::Acquire) {
                     break;
                 }
                 let policy = crate::blocking_app_task({
@@ -238,7 +238,7 @@ impl AuditRetentionWorker {
                 .ok()
                 .flatten();
                 if sweep {
-                    let root = app.root.clone();
+                    let root = app.inner.root.clone();
                     let cutoff = policy.unwrap_or_default().cutoff_ms(SystemTime::now());
                     let scan =
                         move |stopped: &dyn Fn() -> bool,
@@ -252,7 +252,7 @@ impl AuditRetentionWorker {
                     }
                 }
                 if let Some(policy) = policy {
-                    let root = app.root.clone();
+                    let root = app.inner.root.clone();
                     let scan =
                         move |stopped: &dyn Fn() -> bool,
                               candidate: &mut dyn FnMut(PathBuf) -> bool| {
@@ -309,7 +309,7 @@ async fn retire_scanned(
             _ = stopping.changed() => return false,
             path = candidates.recv() => match path { Some(path) => path, None => break },
         };
-        if lifecycle.is_stopping() || app.storage_closed.load(Ordering::Acquire) {
+        if lifecycle.is_stopping() || app.inner.storage_closed.load(Ordering::Acquire) {
             return false;
         }
         let candidate_app = app.clone();
@@ -404,7 +404,7 @@ impl MarmotApp {
         // AccountHome may use /var while recorders use /private/var. Reject
         // links at the mutable levels first, then normalize both sides of
         // the writer-path comparison so expiry cannot orphan a live inode.
-        let root = fs::canonicalize(&self.root)?;
+        let root = fs::canonicalize(&self.inner.root)?;
         let container = fs::canonicalize(container)?;
         let accounts = root.join("accounts");
         if container != accounts && container != root.join(".wipe-tombstones") {
@@ -433,7 +433,8 @@ impl MarmotApp {
         let directory = path.parent().expect("validated account directory");
         let mut expire = |closed: &Path| {
             let source = marmot_forensics::local_delivery::source_identity(closed)?;
-            self.audit_export_lifecycle
+            self.inner
+                .audit_export_lifecycle
                 .mutate_source(directory, source, || retire.source(closed))
         };
         Ok(match recorder {
@@ -741,6 +742,7 @@ mod tests {
         assert!(is_expired(&path, 101).unwrap());
         age(&path, SystemTime::now());
         let attempt = app
+            .inner
             .audit_export_lifecycle
             .reserve(
                 &account.account_id_hex,
@@ -749,15 +751,25 @@ mod tests {
             )
             .unwrap();
 
-        app.audit_export_lifecycle.prepared_source(
+        app.inner.audit_export_lifecycle.prepared_source(
             &attempt,
             marmot_forensics::local_delivery::source_identity(&path).unwrap(),
         );
         assert!(!app.expire_audit_file(&path).unwrap());
-        assert!(app.audit_export_lifecycle.admit(&attempt, || ()).is_some());
+        assert!(
+            app.inner
+                .audit_export_lifecycle
+                .admit(&attempt, || ())
+                .is_some()
+        );
         age(&path, UNIX_EPOCH);
         assert!(app.expire_audit_file(&path).unwrap());
-        assert!(app.audit_export_lifecycle.admit(&attempt, || ()).is_none());
+        assert!(
+            app.inner
+                .audit_export_lifecycle
+                .admit(&attempt, || ())
+                .is_none()
+        );
         app.close_storage().unwrap();
         assert!(app.expire_audit_file(&path).is_err());
     }
@@ -1110,10 +1122,12 @@ mod tests {
         let alice_dir = fs::canonicalize(app.account_dir("alice")).unwrap();
         let bob_dir = fs::canonicalize(app.account_dir("bob")).unwrap();
         let alice_attempt = app
+            .inner
             .audit_export_lifecycle
             .reserve(&alice.account_id_hex, "receiver", &alice_dir)
             .unwrap();
         let bob_attempt = app
+            .inner
             .audit_export_lifecycle
             .reserve(&bob.account_id_hex, "receiver", &bob_dir)
             .unwrap();
@@ -1124,11 +1138,11 @@ mod tests {
         };
         let on_wire = file(&alice_dir, &"a".repeat(32));
         let bob_wire = file(&bob_dir, &"b".repeat(32));
-        app.audit_export_lifecycle.prepared_source(
+        app.inner.audit_export_lifecycle.prepared_source(
             &alice_attempt,
             marmot_forensics::local_delivery::source_identity(&on_wire).unwrap(),
         );
-        app.audit_export_lifecycle.prepared_source(
+        app.inner.audit_export_lifecycle.prepared_source(
             &bob_attempt,
             marmot_forensics::local_delivery::source_identity(&bob_wire).unwrap(),
         );
@@ -1141,24 +1155,28 @@ mod tests {
         age(&remnant, UNIX_EPOCH);
         assert!(app.expire_audit_file(&remnant).unwrap());
         assert!(
-            app.audit_export_lifecycle
+            app.inner
+                .audit_export_lifecycle
                 .admit(&alice_attempt, || ())
                 .is_some()
         );
         assert!(
-            app.audit_export_lifecycle
+            app.inner
+                .audit_export_lifecycle
                 .admit(&bob_attempt, || ())
                 .is_some()
         );
         age(&on_wire, UNIX_EPOCH);
         assert!(app.expire_audit_file(&on_wire).unwrap());
         assert!(
-            app.audit_export_lifecycle
+            app.inner
+                .audit_export_lifecycle
                 .admit(&alice_attempt, || ())
                 .is_none()
         );
         assert!(
-            app.audit_export_lifecycle
+            app.inner
+                .audit_export_lifecycle
                 .admit(&bob_attempt, || ())
                 .is_some()
         );

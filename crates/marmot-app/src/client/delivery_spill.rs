@@ -372,7 +372,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
@@ -427,7 +427,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
@@ -492,7 +492,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
@@ -537,7 +537,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap();
@@ -579,7 +579,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap().app_storage();
@@ -627,7 +627,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap();
@@ -671,7 +671,7 @@ mod tests {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let mut client = client_on_app_relay_plane(&app, "alice").await;
         let storage = app.account_storage("alice").unwrap();

@@ -28,7 +28,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   moved public types so `crate::runtime::Item` and the `marmot_app::...` paths stay stable.
 - Keep account setup's state out of `AccountManager` (mdk#2782). Setup's in-memory state is `SetupState`, whose
   fields are private to `runtime/onboarding/`; setup's code runs on `AccountSetup` (that state paired with an
-  `AccountManager`, both borrowed: an owned manager clone is 3 KB and, nested under every reconcile, overflowed the
+  `AccountManager`, both borrowed: an owned manager clone was ~3 KB before `MarmotApp` became `Arc`-backed (now <600 B) and, nested under every reconcile, overflowed the
   debug tokio worker stack in the CLI daemon test; spawned tasks capture the owned pair and borrow it inside), and
   generated setup's procedures stay `MarmotAppRuntime` methods in that module tree. Hosts reach onboarding through
   `MarmotAppRuntime::account_setup()`; `AccountManager` exposes no onboarding methods.
@@ -1603,7 +1603,8 @@ runtime), otherwise `flavor = "current_thread"`, `run_composed_app_runtime_test_
 A debug build gives every future an async body awaits inline its own slot in that body's poll frame, so a test or
 shared fixture with many large awaits can hold megabytes of the 4 MiB test thread stack. Await those through
 `crate::client::boxed`, and have a shared async fixture return a boxed future, as `src/tests/device_pairing.rs` does;
-never raise `RUST_MIN_STACK` instead.
+never raise `RUST_MIN_STACK` instead. `clippy.toml` enforces `enum-variant-size-threshold = 128` via crate-level
+`#![deny(clippy::large_enum_variant)]`, and `src/tests/stack_headroom.rs` guards key struct and debug future sizes.
 When a multi-thread test waits for an effect, wait for the state it expects rather than the next event: other
 tasks run between your steps, and window subscriptions keep only the latest snapshot. `Notify::notify_waiters` reaches
 only waiters already registered, so a fixture signal either uses `notify_one`'s permit or the waiter `enable()`s its

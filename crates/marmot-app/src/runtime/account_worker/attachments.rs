@@ -341,7 +341,7 @@ pub(super) fn spawn_legacy_migration(
     admission: &mut Admission,
 ) {
     use std::sync::atomic::Ordering;
-    if client.app.config.cursor_persistence == crate::CursorPersistence::Frozen
+    if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen
         || admission
             .legacy_migration
             .as_ref()
@@ -403,10 +403,11 @@ pub(super) fn spawn_legacy_migration(
             return;
         }
     };
-    let fallback_policy = super::super::attachment_controls::default_policy(&client.app.config);
+    let fallback_policy =
+        super::super::attachment_controls::default_policy(&client.app.inner.config);
     let account_dir = client.app.account_dir(&label);
     let progress = client.app.legacy_media_migration(&label);
-    let presentation_signals = client.app.presentation_signals.clone();
+    let presentation_signals = client.app.inner.presentation_signals.clone();
     let updates = shared.attachment_updates.clone();
     let startup_wal_settled = admission.startup_wal_settled.clone();
     let compaction_due = admission.compaction_due.clone();
@@ -552,7 +553,7 @@ pub(super) async fn compact_if_due(
     shared: &RuntimeSharedServices,
     admission: &mut Admission,
 ) {
-    if client.app.config.cursor_persistence == crate::CursorPersistence::Frozen
+    if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen
         || admission.compaction_attempted
         || admission
             .compaction_retry_at
@@ -573,7 +574,8 @@ pub(super) async fn compact_if_due(
     let Ok(storage) = client.app.account_storage(&client.state.label) else {
         return;
     };
-    let fallback_policy = super::super::attachment_controls::default_policy(&client.app.config);
+    let fallback_policy =
+        super::super::attachment_controls::default_policy(&client.app.inner.config);
     let account_dir = client.app.account_dir(&client.state.label);
     let progress = client.app.legacy_media_migration(&client.state.label);
     let updates = shared.attachment_updates.clone();
@@ -853,14 +855,14 @@ fn pass_work(client: &AppClient, admission: &Admission) -> PassWork {
         let app_storage = storage.app_storage();
         let automatic = app_storage
             .attachment_download_policy(&super::super::attachment_controls::default_policy(
-                &client.app.config,
+                &client.app.inner.config,
             ))?
             .automatic;
         let mut work = app_storage.attachment_work_schedule(automatic)?;
         // The pass admits demands only for automatic, app-managed downloads;
         // otherwise they wait for the host and are not owed here.
         work.pending_now &= automatic
-            && client.app.config.attachment_acquisition_mode
+            && client.app.inner.config.attachment_acquisition_mode
                 != crate::AttachmentAcquisitionMode::HostManaged;
         Ok::<_, AppError>(work)
     })();
@@ -962,7 +964,7 @@ struct HousekeepingWork {
 
 fn housekeeping_work(client: &AppClient, admission: &Admission) -> Option<HousekeepingWork> {
     use std::sync::atomic::Ordering;
-    if client.app.config.cursor_persistence == crate::CursorPersistence::Frozen {
+    if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen {
         return None;
     }
     let Ok(storage) = client.app.account_storage(&client.state.label) else {
@@ -1092,7 +1094,7 @@ pub(super) fn schedule(
 ) -> Result<bool, AppError> {
     // Release an acquired global permit on every early/error return.
     let held_permit = admission.permit.take();
-    if client.app.config.cursor_persistence == crate::CursorPersistence::Frozen {
+    if client.app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen {
         admission.waiting = None;
         return Ok(false);
     }
@@ -1109,7 +1111,7 @@ pub(super) fn schedule(
             0
         });
     let policy = storage.app_storage().attachment_download_policy(
-        &super::super::attachment_controls::default_policy(&client.app.config),
+        &super::super::attachment_controls::default_policy(&client.app.inner.config),
     )?;
     if !admission.resumed {
         if storage
@@ -1158,7 +1160,7 @@ pub(super) fn schedule(
     let expired = storage
         .app_storage()
         .prune_expired_attachment_acquisitions(now, 64)?;
-    let host_managed = client.app.config.attachment_acquisition_mode
+    let host_managed = client.app.inner.config.attachment_acquisition_mode
         == crate::AttachmentAcquisitionMode::HostManaged;
     let identity = storage.app_storage().attachment_store_identity()?;
     // Legacy uploads (bodies in SQLCipher) keep their own recovery until
@@ -1198,7 +1200,7 @@ pub(super) fn schedule(
             && admit_demands(
                 &storage.app_storage(),
                 now,
-                client.app.config.allow_loopback_blob_endpoints,
+                client.app.inner.config.allow_loopback_blob_endpoints,
             )?)
         || expired == 64
         || partials == 64
@@ -1284,7 +1286,7 @@ pub(super) fn schedule(
         let Some(reference) = reference(
             &source.slot,
             source.source_epoch,
-            client.app.config.allow_loopback_blob_endpoints,
+            client.app.inner.config.allow_loopback_blob_endpoints,
         ) else {
             storage
                 .app_storage()
@@ -1618,7 +1620,7 @@ pub(super) fn complete_acquired(
     let media = client
         .app
         .account_media_store(&client.state.label, &storage)?;
-    let fallback = super::super::attachment_controls::default_policy(&client.app.config);
+    let fallback = super::super::attachment_controls::default_policy(&client.app.inner.config);
     complete_acquired_stored(
         &storage,
         &media,

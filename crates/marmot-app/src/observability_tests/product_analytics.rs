@@ -49,7 +49,7 @@ async fn custom_host_timing_events() {
     wiring::configure(&collector, config, "http://127.0.0.1:9876".into()).unwrap();
     let root = tempfile::tempdir().unwrap();
     let mut app = MarmotApp::with_relay(root.path(), "wss://relay.example");
-    app.product_analytics = collector.clone().into();
+    app.inner_mut().product_analytics = collector.clone().into();
     let runtime = app.runtime();
     let elapsed = Duration::from_millis(250);
     assert_eq!(
@@ -156,7 +156,7 @@ async fn terminal_shutdown_closes_storage_before_analytics_drain() {
     );
     let home = tempfile::tempdir().unwrap();
     let mut app = MarmotApp::with_relay(home.path(), "wss://relay.example");
-    app.product_analytics = c.clone().into();
+    app.inner_mut().product_analytics = c.clone().into();
     let runtime = app.runtime();
     let mut config = c.config_for_test();
     config.events_endpoint = Some(format!(

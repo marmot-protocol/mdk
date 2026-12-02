@@ -116,7 +116,7 @@ impl PendingCommit {
         let client = app
             .local_client_with_relay_plane_and_hydration(
                 "alice",
-                &app.relay_plane,
+                &app.inner.relay_plane,
                 None,
                 true,
                 None,
@@ -220,6 +220,7 @@ async fn the_live_receive_passes_an_own_echo_of_a_commit_left_pending_by_a_resta
         let delivery = fixture.delivery(ECHO_A, event).await;
         fixture
             .app
+            .inner
             .relay_plane
             .route_account_delivery_for_test(delivery);
     }
@@ -264,6 +265,7 @@ async fn a_sync_passes_an_own_echo_of_a_commit_left_pending_by_a_restart() {
         let delivery = fixture.delivery(ECHO_A, event).await;
         fixture
             .app
+            .inner
             .relay_plane
             .route_account_delivery_for_test(delivery);
     }

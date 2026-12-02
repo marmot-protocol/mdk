@@ -753,11 +753,13 @@ impl AppClient {
             if native_member && !leave_requested {
                 // Foreground Leave boxes this same large operation. Keep its
                 // future out of every maintenance frame, including idle passes.
-                let result = Box::pin(self.leave_group_with_audit_context(
-                    &group_id,
-                    Default::default(),
-                    AccountLeaveReason::ReceivedDecline(decision),
-                ))
+                let result = crate::client::boxed(|| {
+                    self.leave_group_with_audit_context(
+                        &group_id,
+                        Default::default(),
+                        AccountLeaveReason::ReceivedDecline(decision),
+                    )
+                })
                 .await;
                 leave_requested = account.leave_request(&group_id)?.is_some();
                 if !leave_requested {

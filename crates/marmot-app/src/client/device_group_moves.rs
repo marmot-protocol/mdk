@@ -166,7 +166,7 @@ impl AppClient {
                     .runtime
                     .record_device_group_move_made(&movement.destination_id, now)?
                 {
-                    self.sibling_chat_gaps = Default::default();
+                    *self.sibling_chat_gaps = Default::default();
                     self.received_private_key_package_generation =
                         self.received_private_key_package_generation.wrapping_add(1);
                     self.sync_device_tag_group()?;

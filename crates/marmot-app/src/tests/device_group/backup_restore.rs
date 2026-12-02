@@ -116,22 +116,23 @@ async fn incomplete_backup_pointer_views_preserve_the_private_catalog_and_report
     ];
     entry.relay_lists.refresh();
     directory.save_directory_entry_for_test(&entry).unwrap();
-    let complete_plane = devices.laptop.app.relay_plane.clone();
+    let complete_plane = devices.laptop.app.inner.relay_plane.clone();
     for (visible, any_completed, expected) in [
         (false, true, BackupRestorePhase::Unavailable),
         (true, true, BackupRestorePhase::Partial),
         (true, false, BackupRestorePhase::Partial),
     ] {
-        devices.laptop.app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-            None,
-            devices.relay.clone(),
-            Arc::new(PartialPointerView {
-                relay: devices.relay.clone(),
-                visible,
-                any_completed,
-            }),
-            false,
-        );
+        devices.laptop.app.inner_mut().relay_plane =
+            MarmotRelayPlane::new_with_directory_fetcher_for_test(
+                None,
+                devices.relay.clone(),
+                Arc::new(PartialPointerView {
+                    relay: devices.relay.clone(),
+                    visible,
+                    any_completed,
+                }),
+                false,
+            );
         let status = restore(&mut devices.laptop, &words).await;
         assert_eq!(status.phase, expected);
         assert_eq!(
@@ -165,7 +166,7 @@ async fn incomplete_backup_pointer_views_preserve_the_private_catalog_and_report
         1,
         "a valid but incomplete empty pointer is not authoritative absence"
     );
-    devices.laptop.app.relay_plane = complete_plane;
+    devices.laptop.app.inner_mut().relay_plane = complete_plane;
     assert_eq!(
         restore(&mut devices.laptop, &words).await.phase,
         BackupRestorePhase::Complete

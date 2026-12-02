@@ -239,6 +239,7 @@ impl MarmotApp {
             .map(|config| self.validate_moderation_report_config(config))
             .transpose();
         let mut slot = self
+            .inner
             .moderation_reports
             .config
             .write()
@@ -262,6 +263,7 @@ impl MarmotApp {
 
     pub(crate) fn moderation_report_config(&self) -> Option<ValidatedModerationReportConfig> {
         if let Some(installed) = self
+            .inner
             .moderation_reports
             .config
             .read()
@@ -272,12 +274,13 @@ impl MarmotApp {
         }
         // First read: adopt the construction-time configuration, if any.
         let mut slot = self
+            .inner
             .moderation_reports
             .config
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         slot.get_or_insert_with(|| {
-            let configured = self.config.moderation_report_config.as_ref()?;
+            let configured = self.inner.config.moderation_report_config.as_ref()?;
             match self.validate_moderation_report_config(configured) {
                 Ok(validated) => Some(validated),
                 Err(error) => {
@@ -325,6 +328,7 @@ impl MarmotApp {
         }
         let mut relays: Vec<TransportEndpoint> = Vec::with_capacity(config.relays.len());
         for (index, classification) in self
+            .inner
             .relay_plane
             .classify_relay_endpoints(config.relays.clone())
             .into_iter()
@@ -358,7 +362,8 @@ impl MarmotApp {
 
     #[cfg(test)]
     pub(crate) fn fail_next_moderation_report_purge_for_test(&self) {
-        self.moderation_reports
+        self.inner
+            .moderation_reports
             .fail_next_purge
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -369,7 +374,11 @@ impl MarmotApp {
         publisher: Arc<dyn NostrRelayClient>,
     ) {
         assert!(
-            self.moderation_reports.publisher.set(publisher).is_ok(),
+            self.inner
+                .moderation_reports
+                .publisher
+                .set(publisher)
+                .is_ok(),
             "moderation report publisher already installed"
         );
     }
@@ -377,7 +386,8 @@ impl MarmotApp {
     // `publish_moderation_wrap` checks the unlink before using this publisher.
     #[allow(clippy::disallowed_methods)]
     fn moderation_report_publisher(&self) -> Arc<dyn NostrRelayClient> {
-        self.moderation_reports
+        self.inner
+            .moderation_reports
             .publisher
             .get_or_init(|| {
                 // No authenticator: relays see only the one-time wrap key, never an
@@ -446,7 +456,7 @@ impl MarmotApp {
         mut stopping: Option<watch::Receiver<bool>>,
         now_ms: u64,
     ) -> Result<(ModerationReportOutcome, bool), AppError> {
-        let account = self.account_home.account(label)?;
+        let account = self.inner.account_home.account(label)?;
         if !account.can_sign() || account.signed_out {
             return Err(AccountHomeError::SecretNotFound(account.account_id_hex).into());
         }
@@ -462,12 +472,12 @@ impl MarmotApp {
         let explanation = normalize_explanation(explanation);
         let dedupe_key = dedupe_key(&config.recipient, &reported, reason, origin);
 
-        let slot = self.moderation_reports.slot(label);
+        let slot = self.inner.moderation_reports.slot(label);
         let mut generation = slot.generation.subscribe();
         let work = slot.work.lock().await;
         // Re-read the account under the lock: a sign-out may have closed
         // admission or committed while this submission waited.
-        if !slot.admits(&generation) || self.account_home.account(label)?.signed_out {
+        if !slot.admits(&generation) || self.inner.account_home.account(label)?.signed_out {
             return Err(AccountHomeError::SecretNotFound(account.account_id_hex).into());
         }
         let storage = self.account_storage(label)?;
@@ -586,17 +596,17 @@ impl MarmotApp {
         label: &str,
         mut stopping: Option<watch::Receiver<bool>>,
     ) -> Result<ModerationReportRetrySummary, AppError> {
-        let account = self.account_home.account(label)?;
+        let account = self.inner.account_home.account(label)?;
         if account.signed_out {
             return Ok(ModerationReportRetrySummary::default());
         }
-        let slot = self.moderation_reports.slot(label);
+        let slot = self.inner.moderation_reports.slot(label);
         let Some(_pass) = RetryPass::begin(&slot) else {
             return Ok(ModerationReportRetrySummary::default());
         };
         let mut generation = slot.generation.subscribe();
         let work = slot.work.lock().await;
-        if !slot.admits(&generation) || self.account_home.account(label)?.signed_out {
+        if !slot.admits(&generation) || self.inner.account_home.account(label)?.signed_out {
             return Ok(ModerationReportRetrySummary::default());
         }
         let storage = self.account_storage(label)?;
@@ -690,7 +700,7 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> ModerationReportFence {
-        let slot = self.moderation_reports.slot(label);
+        let slot = self.inner.moderation_reports.slot(label);
         // Raise the fence before bumping: work that subscribes after the bump
         // sees the fence under the lock instead.
         slot.fences
@@ -713,6 +723,7 @@ impl MarmotApp {
         // has no reports. Do not create and migrate a database to learn that.
         #[cfg(test)]
         if self
+            .inner
             .moderation_reports
             .fail_next_purge
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -721,7 +732,7 @@ impl MarmotApp {
                 "injected".into(),
             )));
         }
-        let purged = match self.account_home.account(label) {
+        let purged = match self.inner.account_home.account(label) {
             Ok(account) if !account.can_sign() => Ok(0),
             Ok(_) if !self.account_storage_path(label).exists() => Ok(0),
             _ => self
@@ -766,6 +777,7 @@ impl MarmotApp {
         }
         // Re-check at the dial chokepoint even though the configuration was validated.
         let endpoints = match self
+            .inner
             .relay_plane
             .sanitize_relay_endpoints(config.relays.clone(), "moderation report publish")
         {

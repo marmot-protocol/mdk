@@ -313,7 +313,11 @@ impl MarmotAppRuntime {
                             &account.label,
                             AccountSetupPhase::LocalReady,
                         )?;
-                        self.accounts.app.presentation_signals.catalog_changed();
+                        self.accounts
+                            .app
+                            .inner
+                            .presentation_signals
+                            .catalog_changed();
                         Ok(bytes)
                     } else {
                         let lifecycle = self

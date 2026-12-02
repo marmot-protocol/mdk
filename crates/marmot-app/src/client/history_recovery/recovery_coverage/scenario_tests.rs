@@ -64,12 +64,13 @@ pub(in crate::client::history_recovery) async fn fixture_on(
         crate::MarmotAppConfig::white_noise(),
     )
     .with_test_relay_client(relay.clone());
-    app.relay_plane = transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        lookback,
-        relay.clone(),
-        relay.clone(),
-        app.config.allow_loopback_relay_endpoints,
-    );
+    app.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            lookback,
+            relay.clone(),
+            relay.clone(),
+            app.inner.config.allow_loopback_relay_endpoints,
+        );
     *relay.stored_before_eose.lock().unwrap() = stored;
     let mut state = app.load_state("alice").unwrap();
     state.last_transport_timestamp = Some(unix_now_seconds().saturating_sub(60));
@@ -478,6 +479,7 @@ async fn notification_lag_uncovers_each_route_from_its_own_floor() {
     fixture
         .client
         .app
+        .inner
         .relay_plane
         .simulate_routed_notification_lag_for_test(
             &account,
@@ -650,7 +652,13 @@ async fn a_deferred_open_starts_the_goal_at_the_durable_welcome_floor() {
     drop(client);
 
     let reopened = app
-        .local_client_with_relay_plane_and_hydration("alice", &app.relay_plane, None, true, None)
+        .local_client_with_relay_plane_and_hydration(
+            "alice",
+            &app.inner.relay_plane,
+            None,
+            true,
+            None,
+        )
         .await
         .unwrap();
     let error = crate::AppError::from(reopened.runtime.group_record(&group).unwrap_err());

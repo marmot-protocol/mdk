@@ -409,6 +409,7 @@ async fn offline_batch_publishes_after_a_transport_reopen() {
     queue.relay.allow_publishes();
     queue
         .app
+        .inner
         .relay_plane
         .simulate_notification_consumer_exit_for_test();
     queue

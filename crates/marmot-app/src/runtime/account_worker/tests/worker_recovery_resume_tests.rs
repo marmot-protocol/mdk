@@ -195,6 +195,7 @@ async fn comparison_result_waits_for_worker_submission_before_durable_admission(
     local_items.sort();
     let alice_id = cgka_traits::MemberId::new(hex::decode(&alice.account_id_hex).unwrap());
     let sdk = app
+        .inner
         .relay_plane
         .account_history_relay_client(&alice_id)
         .await

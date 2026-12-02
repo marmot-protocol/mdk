@@ -324,7 +324,7 @@ async fn housekeeping_owes_nothing_where_its_batch_cannot_run() {
     assert!(housekeeping_owed_now(&client, &admission));
     assert!(next_housekeeping_at(&client, &admission).is_some());
 
-    client.app.config.cursor_persistence = crate::CursorPersistence::Frozen;
+    client.app.inner_mut().config.cursor_persistence = crate::CursorPersistence::Frozen;
     assert!(!housekeeping_owed_now(&client, &admission));
     assert_eq!(next_housekeeping_at(&client, &admission), None);
 }

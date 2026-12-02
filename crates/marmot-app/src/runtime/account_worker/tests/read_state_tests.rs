@@ -399,11 +399,11 @@ async fn a_backup_restore_watch_wakes_once_the_status_reads_its_change() {
     });
     let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    app.relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
         None,
         relay.clone(),
         fetcher.clone(),
-        app.config.allow_loopback_relay_endpoints,
+        app.inner.config.allow_loopback_relay_endpoints,
     );
     let runtime = crate::MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
@@ -625,7 +625,9 @@ async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message(
     timeout(SETTLE, async {
         loop {
             let (skipped, read) = (counts.wake_skipped(), counts.wake_read());
-            app.device_group_wakes.sign_in_nudged(&"ff".repeat(32));
+            app.inner
+                .device_group_wakes
+                .sign_in_nudged(&"ff".repeat(32));
             counts
                 .until(|counts| counts.wake_skipped() > skipped || counts.wake_read() > read)
                 .await;

@@ -188,6 +188,7 @@ impl AdminSignOut {
         self.alice_cursor += events.len();
         for event in events.into_iter().filter(|event| event.kind == 445) {
             self.alice_app
+                .inner
                 .relay_plane
                 .handle_relay_event_for_test(NostrRelayEvent {
                     endpoint: TransportEndpoint(RELAY.to_owned()),
@@ -369,6 +370,7 @@ async fn signing_out_reports_an_admin_chat_a_rival_step_down_left_it_last_admin_
     let rival = test.relay.published_events.lock().unwrap()[rival_end - 4..rival_end].to_vec();
     for event in rival {
         test.alice_app
+            .inner
             .relay_plane
             .handle_relay_event_for_test(NostrRelayEvent {
                 endpoint: TransportEndpoint(RELAY.to_owned()),

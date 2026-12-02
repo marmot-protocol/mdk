@@ -455,14 +455,14 @@ impl AppClient {
             "prepare_device_group_welcome_delivery_index",
             Self::founding_welcome_delivery_intent_ids(&prepared.effects),
         );
-        self.unpublished_welcome_delivery = Some(UnpublishedWelcomeDelivery {
+        self.unpublished_welcome_delivery = Some(Box::new(UnpublishedWelcomeDelivery {
             group_id: group_id.clone(),
             audit_context,
             kind: UnpublishedWelcomeKind::Founding {
                 effects: prepared.effects,
                 welcome_intents,
             },
-        });
+        }));
         super::recover_post_canonical_result(
             "install_device_group_route",
             self.ensure_device_group_route(&group_id).map(drop),
@@ -833,8 +833,8 @@ impl AppClient {
                 .to_owned()
         };
         DeviceSelfReport {
-            client: fit(&self.app.config.key_package_client_name),
-            platform: fit(&self.app.config.device_platform),
+            client: fit(&self.app.inner.config.key_package_client_name),
+            platform: fit(&self.app.inner.config.device_platform),
         }
     }
 
@@ -1206,6 +1206,7 @@ impl AppClient {
         #[cfg(test)]
         if self
             .app
+            .inner
             .test_fail_unlink_mark
             .load(std::sync::atomic::Ordering::Relaxed)
         {

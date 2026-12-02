@@ -51,20 +51,24 @@ impl MarmotAppRuntime {
             ..Default::default()
         };
         let runtime = self.clone();
-        self.own_nip46_adoption(session.clone(), generation, async move {
-            let result = runtime
-                .accounts
-                .login_with_external(
-                    public_key,
-                    ExternalSetupSigner::Nip46 {
-                        session,
-                        generation,
-                    },
-                    request,
-                )
-                .await?;
-            Ok(result.account)
-        })
+        self.own_nip46_adoption(
+            session.clone(),
+            generation,
+            crate::client::boxed(move || async move {
+                let result = runtime
+                    .accounts
+                    .login_with_external(
+                        public_key,
+                        ExternalSetupSigner::Nip46 {
+                            session,
+                            generation,
+                        },
+                        request,
+                    )
+                    .await?;
+                Ok(result.account)
+            }),
+        )
         .await
     }
 
@@ -84,11 +88,15 @@ impl MarmotAppRuntime {
         }
         let generation = session.status().generation;
         let runtime = self.clone();
-        self.own_nip46_adoption(session.clone(), generation, async move {
-            runtime
-                .attach_nip46_session(account, session, generation)
-                .await
-        })
+        self.own_nip46_adoption(
+            session.clone(),
+            generation,
+            crate::client::boxed(move || async move {
+                runtime
+                    .attach_nip46_session(account, session, generation)
+                    .await
+            }),
+        )
         .await
     }
 
@@ -102,6 +110,7 @@ impl MarmotAppRuntime {
             let mut adoptions = self
                 .accounts
                 .app
+                .inner
                 .nip46_adoptions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -116,8 +125,8 @@ impl MarmotAppRuntime {
             }
             adoptions.active.retain(|adoption| !adoption.finished());
             let (completion, completed) = watch::channel(false);
-            let registry = Arc::downgrade(&self.accounts.app.nip46_adoptions);
-            let task = tokio::spawn(async move {
+            let registry = Arc::downgrade(&self.accounts.app.inner.nip46_adoptions);
+            let task = tokio::spawn(crate::client::boxed(move || async move {
                 let result = work.await;
                 completion.send_replace(true);
                 if let Some(registry) = registry.upgrade() {
@@ -128,7 +137,7 @@ impl MarmotAppRuntime {
                         .retain(|adoption| !adoption.finished());
                 }
                 result
-            });
+            }));
             adoptions.active.push(crate::Nip46Adoption {
                 owner: Arc::downgrade(&self.accounts.nip46_adoption_owner),
                 user,
@@ -241,6 +250,7 @@ impl MarmotAppRuntime {
         let label = account.label.clone();
         blocking_app_task(move || {
             let mut sessions = app
+                .inner
                 .nip46_sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -308,6 +318,7 @@ impl AccountManager {
         let mut active = {
             let mut adoptions = self
                 .app
+                .inner
                 .nip46_adoptions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -349,6 +360,7 @@ impl AccountManager {
     pub(super) async fn reconcile_nip46_cleanup(&self, account: &str) -> Result<(), AppError> {
         let closing = self
             .app
+            .inner
             .nip46_adoptions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -367,6 +379,7 @@ impl AccountManager {
     ) -> Result<Option<Nip46Binding>, AppError> {
         let mut sessions = self
             .app
+            .inner
             .nip46_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -419,6 +432,7 @@ impl AccountManager {
     fn nip46_erase_target(&self, account: AccountSummary) -> Nip46Erasure {
         let session = self
             .app
+            .inner
             .nip46_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -440,6 +454,7 @@ impl AccountManager {
         } else {
             let sessions = self
                 .app
+                .inner
                 .nip46_sessions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

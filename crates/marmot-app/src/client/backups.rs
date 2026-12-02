@@ -153,7 +153,7 @@ impl AppClient {
                 .map(|&at| u32::try_from(at + 1).expect("a word position fits"))
                 .collect(),
         };
-        self.pending_recovery_words = Some(pending);
+        self.pending_recovery_words = Some(Box::new(pending));
         Ok(shown)
     }
 

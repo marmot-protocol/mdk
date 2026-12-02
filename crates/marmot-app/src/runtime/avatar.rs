@@ -24,9 +24,13 @@ impl MarmotApp {
         let reference =
             storage.request_identity_avatar_acquisition(group, &member, &selected, &version)?;
         // The account's own label, which its worker listens under.
-        self.presentation_signals.wake_account(&account.label);
+        self.inner.presentation_signals.wake_account(&account.label);
         if before != storage.avatar_identity_reference(group, &member)? {
-            let _ = self.presentation_signals.avatars.send(label.to_owned());
+            let _ = self
+                .inner
+                .presentation_signals
+                .avatars
+                .send(label.to_owned());
         }
         Ok(reference)
     }
@@ -130,6 +134,7 @@ impl IdentityAvatarMaintenance {
         if changed {
             let _ = client
                 .app
+                .inner
                 .presentation_signals
                 .avatars
                 .send(client.state.label.clone());
@@ -255,7 +260,7 @@ mod tests {
                 .reference,
             reference
         );
-        let mut changes = app.presentation_signals.avatars.subscribe();
+        let mut changes = app.inner.presentation_signals.avatars.subscribe();
         for _ in 0..3 {
             assert_eq!(
                 app.request_identity_avatar("alice", &group, &member)

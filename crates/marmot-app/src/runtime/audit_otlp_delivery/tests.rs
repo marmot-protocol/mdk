@@ -595,6 +595,7 @@ async fn queued_worker_delete_still_fences_after_its_caller_is_cancelled() {
 
     let (queued, queued_signal) = oneshot::channel();
     f.app
+        .inner
         .audit_export_lifecycle
         .signal_next_delete_queued_for_test(queued);
     let runtime = f.runtime.clone();

@@ -299,6 +299,7 @@ impl MarmotApp {
         kind: SqlcipherDatabaseKind,
     ) -> Result<[u8; SQLCIPHER_SALT_LEN], AppError> {
         let probe = self
+            .inner
             .startup_diagnostics
             .observe(crate::NativeStartupStage::SaltRead);
         let result = self.sqlcipher_salt_observed(label, keys, db_path, kind, &probe);
@@ -347,7 +348,7 @@ impl MarmotApp {
                     #[cfg(feature = "app-performance-telemetry")]
                     count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
                 } else {
-                    let observation = self.product_analytics.begin(
+                    let observation = self.inner.product_analytics.begin(
                         crate::ProductFamily::Storage,
                         "recovery",
                         crate::ProductUnit::Attempt,
@@ -393,7 +394,7 @@ impl MarmotApp {
             let legacy_key = SqlCipherKey::new(legacy_sqlcipher_key_material(label, keys, kind))?;
             let new_key =
                 SqlCipherKey::raw(*derive_sqlcipher_key_material(label, keys, &salt, kind)?);
-            let observation = self.product_analytics.begin(
+            let observation = self.inner.product_analytics.begin(
                 crate::ProductFamily::Storage,
                 "recovery",
                 crate::ProductUnit::Attempt,
@@ -910,7 +911,8 @@ mod tests {
         #[cfg(feature = "product-analytics-export")]
         let app = {
             let mut configured = app;
-            configured.product_analytics = marmot_observability::test_product_collector();
+            configured.inner_mut().product_analytics =
+                marmot_observability::test_product_collector();
             configured.set_usage_diagnostics_consent(true).unwrap();
             configured
         };
@@ -964,7 +966,7 @@ mod tests {
         assert_eq!(value, "kept");
         #[cfg(feature = "product-analytics-export")]
         {
-            let rows = app.product_analytics.test_payloads();
+            let rows = app.inner.product_analytics.test_payloads();
             assert!(
                 rows.iter()
                     .any(|row| row["eventName"] == "mdk_storage_summary"

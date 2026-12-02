@@ -972,7 +972,7 @@ async fn a_block_list_refused_for_size_fails_as_too_large() {
             .unwrap();
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = refusal.app(&dir, relay.clone(), &["wss://relay.example"], 10000, 200);
-        app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             None,
             relay.clone(),
             Arc::new(MemberResolutionDirectoryFetcher::default()),

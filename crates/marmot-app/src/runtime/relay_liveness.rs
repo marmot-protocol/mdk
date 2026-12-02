@@ -145,6 +145,7 @@ impl MarmotAppRuntime {
         let mut directory_changes = self
             .accounts
             .app
+            .inner
             .presentation_signals
             .profile_updates
             .subscribe();

@@ -89,7 +89,7 @@ impl MarmotAppRuntime {
         self.shared.lifecycle().ensure_running()?;
         let account = self.accounts.resolve(account_ref)?;
         let app = self.accounts.app.clone();
-        let changes = app.block_list_updates.subscribe();
+        let changes = app.inner.block_list_updates.subscribe();
         let snapshot = app
             .account_storage(&account.label)?
             .app_storage()

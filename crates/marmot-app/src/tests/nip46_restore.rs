@@ -753,7 +753,7 @@ async fn nip46_remove_after_rollback() {
         MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
     )
     .with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay,
         fetcher,
@@ -1552,7 +1552,7 @@ async fn nip46_disconnect_during_bind() {
             MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
         )
         .with_test_relay_client(relay.clone());
-        app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             relay,
             fetcher,

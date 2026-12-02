@@ -55,7 +55,8 @@ impl MarmotApp {
     }
 
     pub(crate) async fn block_update_lock(&self, label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.block_list_locks
+        self.inner
+            .block_list_locks
             .lock()
             .expect("block locks poisoned")
             .entry(label.to_owned())
@@ -81,6 +82,7 @@ impl MarmotApp {
         event: NostrTransportEvent,
     ) -> Result<(), AppError> {
         let Some(account) = self
+            .inner
             .account_home
             .accounts()?
             .into_iter()
@@ -100,7 +102,7 @@ impl MarmotApp {
         label: &str,
         event: &NostrTransportEvent,
     ) -> Result<(), AppError> {
-        let account = self.account_home.account(label)?;
+        let account = self.inner.account_home.account(label)?;
         if event.kind != MUTE_LIST_KIND
             || event.pubkey != account.account_id_hex
             || event.to_verified_nostr_event().is_err()
@@ -163,14 +165,15 @@ impl MarmotApp {
                 // Commit and invalidation stay in the same blocking task even
                 // if its async caller is cancelled while the transaction runs.
                 if let Ok(version) = storage.chat_presentation_version() {
-                    let _ = app.presentation_signals.updates.send(
+                    let _ = app.inner.presentation_signals.updates.send(
                         crate::chat_presentation::signals::PresentationInvalidation {
                             account_label: label,
                             version,
                         },
                     );
                 }
-                app.block_list_updates
+                app.inner
+                    .block_list_updates
                     .send_modify(|revision| *revision = revision.wrapping_add(1));
             }
             Ok(())
@@ -192,8 +195,9 @@ impl MarmotApp {
     }
 
     pub(crate) async fn fetch_block_list(&self, label: &str) -> Result<(), AppError> {
-        let account = self.account_home.account(label)?;
+        let account = self.inner.account_home.account(label)?;
         let outcome = self
+            .inner
             .relay_plane
             .fetch_directory_events_with_completion(
                 self.block_list_endpoints(&account.account_id_hex),
@@ -236,7 +240,7 @@ impl MarmotApp {
         blocked: bool,
     ) -> Result<(), AppError> {
         let target = crate::parse_account_id_hex(target)?;
-        let account = self.account_home.account(label)?;
+        let account = self.inner.account_home.account(label)?;
         if target == account.account_id_hex {
             return Ok(());
         }

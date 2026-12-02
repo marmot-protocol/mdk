@@ -110,7 +110,7 @@ async fn configured_client_name_publishes_one_bounded_tag_or_none() {
         ("é".repeat(CLIENT_NAME_MAX_BYTES / 2 + 1), None),
         (" \t ".to_owned(), None),
     ] {
-        app.config.key_package_client_name = Some(configured.clone());
+        app.inner_mut().config.key_package_client_name = Some(configured.clone());
         let event = prepared_event(
             &publisher_for(&app, &account)
                 .prepare_key_package(publication.clone())

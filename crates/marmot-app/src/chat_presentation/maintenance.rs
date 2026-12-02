@@ -325,18 +325,19 @@ pub(crate) fn prepare_search_batch(
     let pending = app_storage.chat_list_pending_search_text(view, CHAT_PRESENTATION_BATCH_LIMIT)?;
     let prepared = prepare_window(&app_storage, &shared, local, &pending);
     if owed || !pending.is_empty() {
-        app.presentation_signals.wake_account(label);
+        app.inner.presentation_signals.wake_account(label);
     }
     let after = app_storage.chat_presentation_version()?;
     if after != before {
         // Other windows re-read rows this step rewrote.
-        let _ = app
-            .presentation_signals
-            .updates
-            .send(super::signals::PresentationInvalidation {
-                account_label: label.to_owned(),
-                version: after,
-            });
+        let _ =
+            app.inner
+                .presentation_signals
+                .updates
+                .send(super::signals::PresentationInvalidation {
+                    account_label: label.to_owned(),
+                    version: after,
+                });
     }
     prepared?;
     if owed {

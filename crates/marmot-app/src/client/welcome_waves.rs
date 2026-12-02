@@ -314,7 +314,7 @@ impl AppClient {
     /// [`Self::start_unpublished_welcome_delivery`] returns: by then the wave
     /// counts on its own, or none started.
     pub(crate) fn count_welcome_wave(&self) -> WelcomeWaveHold {
-        self.app.welcome_waves_in_flight.hold()
+        self.app.inner.welcome_waves_in_flight.hold()
     }
 
     /// The waves started since the last call, in the order they started. A
@@ -328,7 +328,7 @@ impl AppClient {
     fn start_released_welcome_waves(&mut self) {
         for task in self.runtime.take_prepared_welcome_tasks() {
             if let Some((run, message_ids)) =
-                spawn_welcome_wave(vec![task], &self.app.welcome_waves_in_flight)
+                spawn_welcome_wave(vec![task], &self.app.inner.welcome_waves_in_flight)
             {
                 self.started_welcome_waves.push(StartedWelcomeWave {
                     run,
@@ -386,6 +386,7 @@ impl AppClient {
         let Some(work) = self.unpublished_welcome_delivery.take() else {
             return StashedDelivery::Settled(WelcomeDelivery::Delivered);
         };
+        let work = *work;
         // A wave the runtime released before this one keeps its own tail.
         self.start_released_welcome_waves();
         let started = Instant::now();
@@ -404,7 +405,7 @@ impl AppClient {
                 };
                 self.pending_runtime_group_subscription_refresh = true;
                 let step = self.lane_step(crate::RuntimePerformanceOperation::RouteRefresh);
-                let in_flight = self.app.welcome_waves_in_flight.clone();
+                let in_flight = self.app.inner.welcome_waves_in_flight.clone();
                 let register = async {
                     let started = PerformanceTimer::start();
                     let result = adapter
@@ -482,7 +483,7 @@ impl AppClient {
                     .map_err(AppError::from);
                 let run = spawn_welcome_wave(
                     self.runtime.take_prepared_welcome_tasks(),
-                    &self.app.welcome_waves_in_flight,
+                    &self.app.inner.welcome_waves_in_flight,
                 );
                 if run.is_none() {
                     record_app_performance(
@@ -573,14 +574,14 @@ impl AppClient {
         let observation = if task.message_ids().is_empty() {
             None
         } else {
-            self.app.product_analytics.begin(
+            self.app.inner.product_analytics.begin(
                 crate::ProductFamily::Welcome,
                 "retry",
                 crate::ProductUnit::Attempt,
             )
         };
         if let Some((run, message_ids)) =
-            spawn_welcome_wave(vec![task], &self.app.welcome_waves_in_flight)
+            spawn_welcome_wave(vec![task], &self.app.inner.welcome_waves_in_flight)
         {
             self.started_welcome_waves.push(StartedWelcomeWave {
                 run,

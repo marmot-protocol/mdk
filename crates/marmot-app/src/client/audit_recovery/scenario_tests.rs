@@ -16,6 +16,7 @@ fn cursor_rows_record_settled_advances_and_only_large_live_promotions() {
             .await;
         fixture
             .app
+            .inner
             .relay_plane
             .route_account_delivery_for_test(near);
         fixture.wait_for_queue_depth(1).await;
@@ -27,7 +28,11 @@ fn cursor_rows_record_settled_advances_and_only_large_live_promotions() {
         let far = fixture
             .delivery(fixture.probe(cursor_before + 4_000, "far"))
             .await;
-        fixture.app.relay_plane.route_account_delivery_for_test(far);
+        fixture
+            .app
+            .inner
+            .relay_plane
+            .route_account_delivery_for_test(far);
         fixture.wait_for_queue_depth(1).await;
         fixture.ingest_next_live_delivery().await;
         assert_eq!(fixture.persisted(), Some(cursor_before + 4_000));
@@ -44,6 +49,7 @@ fn cursor_rows_record_settled_advances_and_only_large_live_promotions() {
             .await;
         fixture
             .app
+            .inner
             .relay_plane
             .route_account_delivery_for_test(exposed);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

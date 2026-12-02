@@ -106,6 +106,7 @@ impl Fixture {
     fn signal(&self) {
         let _ = self
             .app
+            .inner
             .presentation_signals
             .updates
             .send(PresentationInvalidation {
@@ -228,7 +229,12 @@ async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() 
     assert!(sub.snapshot.has_more_after);
     assert_eq!(f.runtime.events.receiver_count(), before + 1);
     assert!(
-        f.app.chat_list_projection_warmed.lock().unwrap().is_empty(),
+        f.app
+            .inner
+            .chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .is_empty(),
         "bounded path must not warm a legacy full list"
     );
     assert!(matches!(
@@ -490,6 +496,7 @@ async fn lag_and_cancelled_receiver_recover_without_new_events() {
     for _ in 0..1000 {
         let _ = f
             .app
+            .inner
             .presentation_signals
             .updates
             .send(PresentationInvalidation {
@@ -979,6 +986,7 @@ async fn preview_sender_profile_commits_refresh_at_unchanged_selected_revision()
     shared.put_public_directory_user(&record).unwrap();
     let _ = f
         .app
+        .inner
         .presentation_signals
         .profile_updates
         .send(sender.to_uppercase());
@@ -1054,7 +1062,14 @@ async fn initial_open_repairs_multiple_base_batches_without_a_worker_or_full_lis
         f.store.app_storage().chat_presentation("0014").unwrap(),
         ChatPresentationRead::Pending
     ));
-    assert!(f.app.chat_list_projection_warmed.lock().unwrap().is_empty());
+    assert!(
+        f.app
+            .inner
+            .chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -1105,6 +1120,7 @@ async fn lost_reset_signal_closes_window_even_when_the_durable_epoch_is_unchange
     for i in 0..100 {
         let _ = f
             .app
+            .inner
             .presentation_signals
             .account_resets
             .send(format!("other-{i}"));
@@ -1152,7 +1168,14 @@ async fn group_source_changes_refresh_selected_display_without_legacy_rebuild() 
         matches!(&w.rows[0].presentation.title, PresentationText::Literal(name) if name == "Renamed group")
     })
     .await;
-    assert!(f.app.chat_list_projection_warmed.lock().unwrap().is_empty());
+    assert!(
+        f.app
+            .inner
+            .chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -1249,6 +1272,7 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
     // Direct AppClient use has no runtime event relay; notify the already-open
     // windows after the real engine and worker projection path has committed.
     let _ = app
+        .inner
         .presentation_signals
         .updates
         .send(PresentationInvalidation {
@@ -1350,7 +1374,7 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
         .await
         .unwrap();
     let reference = requested[0].reference.clone().unwrap();
-    let mut signals = f.app.presentation_signals.avatars.subscribe();
+    let mut signals = f.app.inner.presentation_signals.avatars.subscribe();
     for _ in 0..3 {
         f.runtime
             .request_avatar_assets("alice", vec![asset.target.clone()])
@@ -1385,7 +1409,12 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
         .unwrap();
     // A paused consumer loses individual notifications, then converges from storage.
     for _ in 0..100 {
-        let _ = f.app.presentation_signals.avatars.send("alice".into());
+        let _ = f
+            .app
+            .inner
+            .presentation_signals
+            .avatars
+            .send("alice".into());
     }
     let update = next(&mut sub).await;
     assert!(update.rows.iter().any(|r| {
@@ -1627,14 +1656,15 @@ async fn chat_list_draft_acceptance_rollback_and_lag_use_authoritative_store() {
     );
     // Saturate the draft channel without relying on another external message to wake it.
     for _ in 0..2048 {
-        let _ = f
-            .app
-            .presentation_signals
-            .drafts
-            .send(crate::drafts::MessageDraftInvalidation {
-                account_label: "alice".into(),
-                group_id_hex: "0000".into(),
-            });
+        let _ =
+            f.app
+                .inner
+                .presentation_signals
+                .drafts
+                .send(crate::drafts::MessageDraftInvalidation {
+                    account_label: "alice".into(),
+                    group_id_hex: "0000".into(),
+                });
     }
     f.app
         .save_message_draft("alice", "0000", "after lag", None, vec![])

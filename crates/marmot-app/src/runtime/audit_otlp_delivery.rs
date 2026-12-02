@@ -99,7 +99,7 @@ type LoggedFailure = Option<(AuditDeliveryFailureKind, Option<u16>)>;
 
 enum Prepared {
     Paused,
-    Ready(Preparation, DeliveryBacklog, LoggedFailure),
+    Ready(Box<Preparation>, DeliveryBacklog, LoggedFailure),
 }
 
 /// Journal block reasons `LocalAuditDelivery::finish` records for receiver
@@ -150,13 +150,13 @@ async fn reserve(
         {
             return Ok(Reservation::Unavailable(AuditOtlpAttemptOutcome::Cancelled));
         }
-        app.audit_export_lifecycle.reserve(
+        app.inner.audit_export_lifecycle.reserve(
             &account.account_id_hex,
             marmot_observability::wiring::audit_destination(sender),
             &directory,
         )
     } else {
-        app.audit_export_lifecycle.reserve(
+        app.inner.audit_export_lifecycle.reserve(
             &account.account_id_hex,
             marmot_observability::wiring::audit_destination(sender),
             &directory,
@@ -235,7 +235,9 @@ pub(crate) async fn attempt_audit_otlp_once(
                                             "prepared audit source missing".into(),
                                         )
                                     })?;
-                            app.audit_export_lifecycle.prepared_source(&attempt, source);
+                            app.inner
+                                .audit_export_lifecycle
+                                .prepared_source(&attempt, source);
                         }
                         Ok::<_, AppError>((preparation, local.backlog(), blocked_by_receiver))
                     })();
@@ -266,7 +268,7 @@ pub(crate) async fn attempt_audit_otlp_once(
                         record_observation(status.as_ref(), &state_dir, &observation);
                     }
                     Ok(Some(Prepared::Ready(
-                        preparation,
+                        Box::new(preparation),
                         backlog,
                         observation.logged_failure(),
                     )))
@@ -284,7 +286,7 @@ pub(crate) async fn attempt_audit_otlp_once(
                 ..AttemptReport::new(AuditOtlpAttemptOutcome::Cancelled)
             });
         }
-        Some(Prepared::Ready(preparation, backlog, failure)) => (preparation, backlog, failure),
+        Some(Prepared::Ready(preparation, backlog, failure)) => (*preparation, backlog, failure),
     };
     let Preparation::Batch(batch) = preparation else {
         let Preparation::Step(step) = preparation else {
@@ -416,6 +418,7 @@ pub(crate) async fn attempt_audit_otlp_once(
         Ok(step) => step.flatten(),
         Err(_)
             if app_for_close
+                .inner
                 .storage_closed
                 .load(std::sync::atomic::Ordering::Acquire)
                 || lifecycle.is_stopping() =>

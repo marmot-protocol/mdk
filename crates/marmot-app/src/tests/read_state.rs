@@ -1280,7 +1280,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
         .unwrap();
     let clock = Arc::new(AtomicU64::new(1_200));
     let step_after_read = Arc::new(AtomicU64::new(0));
-    client.runtime = client.runtime.with_maintenance_sources(
+    *client.runtime = client.runtime.with_maintenance_sources(
         Arc::new(SetClock(Arc::clone(&clock), Arc::clone(&step_after_read))),
         Arc::new(marmot_session::SystemMonotonicClock::default()),
         Arc::new(marmot_session::OsEntropy),

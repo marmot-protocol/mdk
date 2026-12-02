@@ -150,7 +150,7 @@ async fn managed_account_worker_reopens_transport_after_notification_consumer_ex
     let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     relay.connect_relays(&["wss://relay.example"]).await;
-    let relay_plane = app.relay_plane.clone();
+    let relay_plane = app.inner.relay_plane.clone();
     let runtime = crate::MarmotAppRuntime::new(app);
 
     runtime.reconcile_accounts().await.unwrap();
@@ -190,7 +190,7 @@ async fn managed_account_worker_keeps_its_session_through_notification_lag() {
     let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     relay.connect_relays(&["wss://relay.example"]).await;
-    let relay_plane = app.relay_plane.clone();
+    let relay_plane = app.inner.relay_plane.clone();
     let storage = app.account_storage("alice").unwrap().app_storage();
     let runtime = crate::MarmotAppRuntime::new(app);
 
@@ -272,12 +272,13 @@ async fn notification_lag_reaches_the_receive_boundary_and_survives_receiver_rep
     .with_test_relay_client(relay);
     let mut client = client_on_app_relay_plane(&app, "alice").await;
     let account = client.adapter.account_id().clone();
-    app.relay_plane
+    app.inner
+        .relay_plane
         .set_account_delivery_recovery_marker_for_test(
             &account,
             Arc::new(|_, _, _, _| panic!("notification lag must never use the queue writer")),
         );
-    app.relay_plane.simulate_notification_lag_for_test(
+    app.inner.relay_plane.simulate_notification_lag_for_test(
         &account,
         0,
         NostrNotificationLossFloor::Since(1_700_000_000),
@@ -299,11 +300,12 @@ async fn notification_lag_reaches_the_receive_boundary_and_survives_receiver_rep
     let mut replacement = client_on_app_relay_plane(&app, "alice").await;
     assert!(prior.same_as(&replacement.adapter.delivery_overflow_identity_for_test()));
     // An unexpected consumer exit still closes the route.
-    app.relay_plane
+    app.inner
+        .relay_plane
         .simulate_notification_consumer_exit_for_test();
     // A lag whose control record cannot reach the closed queue, and whose
     // floor is unknown.
-    app.relay_plane.simulate_notification_lag_for_test(
+    app.inner.relay_plane.simulate_notification_lag_for_test(
         &account,
         1,
         NostrNotificationLossFloor::Unbounded,
@@ -322,7 +324,7 @@ async fn notification_lag_reaches_the_receive_boundary_and_survives_receiver_rep
         replacement.receive_next_delivery().await,
         Err(crate::AppError::TransportClosed)
     ));
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
 }
 
 /// An unexpected notification consumer exit closes the account delivery
@@ -544,13 +546,13 @@ async fn notification_lag_with_a_legacy_retained_route_stays_bounded() {
                 crate::TRANSPORT_CURSOR_MAX_FUTURE_SKEW.as_secs(),
             )
             .unwrap();
-        app.relay_plane.shutdown().await;
+        app.inner.relay_plane.shutdown().await;
     }
 
     let app = crate::MarmotApp::with_relay_and_config(dir.path(), url, config());
     let mut client = crate::tests::client_on_app_relay_plane(&app, &alice.label).await;
     client.prepare_transport().await.unwrap();
-    let sdk = app.relay_plane.sdk_relay_client_for_test().unwrap();
+    let sdk = app.inner.relay_plane.sdk_relay_client_for_test().unwrap();
     let floor = sdk.notification_loss_floor_for_account(&account).await;
     assert!(
         matches!(floor, NostrNotificationLossFloor::Since(_)),
@@ -567,7 +569,7 @@ async fn notification_lag_with_a_legacy_retained_route_stays_bounded() {
         .find(|route| route.transport_group_id == vec![0x11; 32])
         .expect("the retained route is still routed");
     assert_eq!(retained.retained_since, Some(crate::history_floor(stamp)));
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -582,7 +584,7 @@ async fn liveness_cache_failure() {
     );
     let alice = app.account_home().create_account("alice").unwrap();
     let mut client = app
-        .local_client_with_relay_plane(&alice.label, &app.relay_plane, None)
+        .local_client_with_relay_plane(&alice.label, &app.inner.relay_plane, None)
         .await
         .unwrap();
     let bob = app.account_home().create_account("bob").unwrap();
@@ -593,8 +595,9 @@ async fn liveness_cache_failure() {
         .await
         .expect("diagnostic cache failures must not prevent receive activation");
     assert!(client.adapter.replay_admission().await.active());
-    let mut changes = app.relay_plane.relay_liveness_changes().unwrap();
+    let mut changes = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let sdk = app
+        .inner
         .relay_plane
         .account_history_relay_client(client.adapter.account_id())
         .await
@@ -615,7 +618,7 @@ async fn liveness_cache_failure() {
     })
     .await
     .expect("the account installs a real receive connection despite the other cache");
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     relay.shutdown();
 }
 
@@ -642,16 +645,18 @@ async fn late_activation_liveness() {
     app.directory()
         .remember_directory_relay_lists(&account.account_id_hex, &lists)
         .unwrap();
-    app.test_fail_runner_preparation
+    app.inner
+        .test_fail_runner_preparation
         .store(true, std::sync::atomic::Ordering::Release);
     let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-    let mut changes = app.relay_plane.relay_liveness_changes().unwrap();
+    let mut changes = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     let sdk = timeout(Duration::from_secs(5), async {
         loop {
             changes.borrow_and_update();
             if let Some(client) = app
+                .inner
                 .relay_plane
                 .account_history_relay_client(&account_id)
                 .await
@@ -742,13 +747,14 @@ async fn liveness_manual_lifetime() {
         .remember_directory_relay_lists(&account.account_id_hex, &lists)
         .unwrap();
     let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
-    let mut changes = app.relay_plane.relay_liveness_changes().unwrap();
+    let mut changes = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     runtime.reconcile_accounts().await.unwrap();
     let sdk = timeout(Duration::from_secs(5), async {
         loop {
             changes.borrow_and_update();
             if let Some(client) = app
+                .inner
                 .relay_plane
                 .account_history_relay_client(&account_id)
                 .await
@@ -1142,7 +1148,7 @@ async fn relay_health_changed_follows_lists_not_liveness() {
     app.directory()
         .remember_directory_relay_lists(&account.account_id_hex, &lists)
         .unwrap();
-    let mut liveness = app.relay_plane.relay_liveness_changes().unwrap();
+    let mut liveness = app.inner.relay_plane.relay_liveness_changes().unwrap();
     let runtime = crate::MarmotAppRuntime::new(app.clone());
     let mut events = runtime.subscribe();
     runtime.reconcile_accounts().await.unwrap();

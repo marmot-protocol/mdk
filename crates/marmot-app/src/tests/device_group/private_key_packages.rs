@@ -2292,7 +2292,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         .and_then(|activity| activity.last_active_at)
         .unwrap_or_else(crate::unix_now_seconds);
     let earlier = last_heartbeat - 599;
-    devices.laptop.runtime = devices.laptop.runtime.with_maintenance_sources(
+    *devices.laptop.runtime = devices.laptop.runtime.with_maintenance_sources(
         Arc::new(EarlierClock(earlier)),
         Arc::new(marmot_session::SystemMonotonicClock::default()),
         Arc::new(marmot_session::OsEntropy),
@@ -2328,7 +2328,7 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
         .send_device_group_event(&device_group, event)
         .await
         .unwrap();
-    devices.laptop.runtime = devices.laptop.runtime.with_maintenance_sources(
+    *devices.laptop.runtime = devices.laptop.runtime.with_maintenance_sources(
         Arc::new(marmot_session::SystemWallClock),
         Arc::new(marmot_session::SystemMonotonicClock::default()),
         Arc::new(marmot_session::OsEntropy),
@@ -2463,6 +2463,11 @@ async fn a_lost_published_sibling_welcome_is_repaired_after_a_later_heartbeat() 
 /// Leave, and reopen belong together here; pure comparison is owned below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_restart() {
+    a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_restart_body().await;
+}
+
+pub(in crate::tests) async fn a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_restart_body()
+ {
     use crate::small_state::{KIND_SMALL_STATE_UPDATE, encode_invitation_decision_updates};
     use cgka_traits::storage::{GroupStorage as _, LeaveRequestStorage as _};
     let (mut devices, device_group) = tagging_devices().await;
@@ -2636,7 +2641,7 @@ async fn a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_rest
 
     // Bound this additional checkpoint phase using the owner's existing
     // heap-owned async boundary, without changing the test thread stack.
-    devices.phone = Box::pin(async {
+    devices.phone = boxed(|| async {
     // A later retained decline still needs its presentation checkpoint even
     // though the original departure already belongs to durable native Leave.
     devices.phone.set_group_archived(&chat, false).unwrap();
@@ -2734,7 +2739,7 @@ async fn a_shared_decline_keeps_native_leave_work_across_a_later_accept_and_rest
 
     // Keep this additional admission's large async operation out of the
     // existing lifecycle/restart owner's inline future frame.
-    Box::pin(async {
+    boxed(|| async {
         // A held maximum cannot create a newer local decision. Once local
         // blocking is lifted, an explicit action may still apply that SAME
         // winning acceptance without writing or broadcasting another value.

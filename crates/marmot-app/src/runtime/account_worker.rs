@@ -439,8 +439,8 @@ pub(crate) enum AccountWorkerCommand {
     },
     CreateGroup {
         queued_at: PerformanceTimer,
-        request: GroupCreationRequest,
-        options: AppCreateGroupOptions,
+        request: Box<GroupCreationRequest>,
+        options: Box<AppCreateGroupOptions>,
         respond: oneshot::Sender<Result<crate::GroupMemberResult<CanonicalCreatedGroup>, AppError>>,
     },
     StagePreparedGroupImage {
@@ -475,9 +475,9 @@ pub(crate) enum AccountWorkerCommand {
         respond: ReadReply<Result<Vec<crate::AppGroupMemberIds>, AppError>>,
     },
     CaptureConversation {
-        queued: Option<Observation>,
+        queued: Option<Box<Observation>>,
         group_id: GroupId,
-        query: storage_sqlite::ConversationWindowQuery,
+        query: Box<storage_sqlite::ConversationWindowQuery>,
         store_epoch: Vec<u8>,
         observer: Option<std::sync::Weak<super::SendCapture>>,
         respond: ReadReply<Result<CapturedConversation, ConversationWindowError>>,
@@ -810,14 +810,14 @@ pub(crate) enum AccountWorkerCommand {
     },
     SendMessageDraft {
         enqueued_at: PerformanceTimer,
-        queued: Option<Observation>,
+        queued: Option<Box<Observation>>,
         group_id: GroupId,
-        revision: crate::MessageDraftRevision,
+        revision: Box<crate::MessageDraftRevision>,
         attachments: Vec<MediaAttachmentReference>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     SendMessage {
-        queued: Option<Observation>,
+        queued: Option<Box<Observation>>,
         enqueued_at: PerformanceTimer,
         group_id: GroupId,
         payload: Vec<u8>,
@@ -826,24 +826,24 @@ pub(crate) enum AccountWorkerCommand {
     SendAppEvent {
         enqueued_at: PerformanceTimer,
         group_id: GroupId,
-        intent: AppMessageIntent,
+        intent: Box<AppMessageIntent>,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
     },
     BuildMediaImetaTag {
         group_id: GroupId,
-        reference: MediaAttachmentReference,
+        reference: Box<MediaAttachmentReference>,
         respond: ReadReply<Result<Vec<String>, AppError>>,
     },
     UploadMedia {
         admission: OwnedSemaphorePermit,
         group_id: GroupId,
-        request: crate::media::file_transfer::MediaUploadPayload,
+        request: Box<crate::media::file_transfer::MediaUploadPayload>,
         respond: oneshot::Sender<Result<MediaUploadResult, AppError>>,
     },
     DownloadMedia {
         admission: OwnedSemaphorePermit,
         group_id: GroupId,
-        reference: MediaAttachmentReference,
+        reference: Box<MediaAttachmentReference>,
         enqueued_at: Instant,
         respond: oneshot::Sender<Result<MediaDownloadResult, AppError>>,
     },
@@ -945,7 +945,7 @@ pub(crate) enum AccountWorkerCommand {
         respond: oneshot::Sender<Result<NotificationSettings, AppError>>,
     },
     RemovePushRegistration {
-        registration: PushRegistration,
+        registration: Box<PushRegistration>,
         respond: oneshot::Sender<Result<usize, AppError>>,
     },
     GroupPushDebugInfo {
@@ -1013,6 +1013,10 @@ pub(crate) enum AccountWorkerCommand {
             oneshot::Sender<Option<watch::Receiver<Arc<crate::client::read_state::ReadState>>>>,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<AccountWorkerCommand>() <= 128);
+const _: () = assert!(std::mem::size_of::<QueuedCommand>() <= 144);
+const _: () = assert!(std::mem::size_of::<ReadReply<()>>() <= 16);
 
 impl AccountWorkerCommand {
     /// Whether serving this command can change what session maintenance
@@ -1117,7 +1121,7 @@ fn handle_startup_sync_command(
             respond, queued, ..
         } => {
             if let Some(queued) = queued {
-                queued.finish(TelemetryOutcome::NotReady);
+                (*queued).finish(TelemetryOutcome::NotReady);
             }
             let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
             None
@@ -1214,11 +1218,25 @@ pub(crate) fn spawn_app_runtime_account_worker(
 ) -> JoinHandle<()> {
     #[cfg(feature = "app-performance-telemetry")]
     let telemetry = runtime.shared.observer.performance().clone();
-    let worker =
-        run_app_runtime_account_worker(runtime, commands, ready, startup_progress, shutdown);
+    let worker = crate::client::boxed(move || {
+        run_app_runtime_account_worker(runtime, commands, ready, startup_progress, shutdown)
+    });
     #[cfg(feature = "app-performance-telemetry")]
     let worker = run_as_account_worker(telemetry, worker);
     tokio::spawn(worker)
+}
+
+#[cfg(test)]
+pub(crate) fn account_worker_future_size() -> usize {
+    crate::client::future_size(|| {
+        run_app_runtime_account_worker(
+            crate::client::dummy_for_future_size(),
+            crate::client::dummy_for_future_size(),
+            crate::client::dummy_for_future_size(),
+            crate::client::dummy_for_future_size(),
+            crate::client::dummy_for_future_size(),
+        )
+    })
 }
 
 /// Stop the worker's recovery runner, if it runs one, while `client` is
@@ -1263,41 +1281,47 @@ async fn run_app_runtime_account_worker(
         tasks: worker_tasks,
     } = runtime;
     let mut lifecycle_shutdown = lifecycle.subscribe_shutdown();
-    let mut relay_config_updates = app.presentation_signals.profile_updates.subscribe();
-    let mut device_group_wakes = app.device_group_wakes.subscribe();
-    let mut open_client = std::pin::pin!(app.runtime_local_client(
-        &account_label,
-        &relay_plane,
-        lifecycle.clone(),
-        Some(&startup_progress),
-        None,
-    ));
-    let startup = shared
-        .observer
-        .performance()
-        .observe(RuntimeOp::AccountStartup);
-    let opened = tokio::select! {
-        _ = &mut shutdown => {
-            release_startup_client_if_opened(open_client.as_mut()).await;
-            if let Some(ready) = ready.take() {
-                let _ = ready.send(Err(AppError::BlockingTask(
-                    "runtime startup cancelled".into(),
-                )));
+    let mut relay_config_updates = app.inner.presentation_signals.profile_updates.subscribe();
+    let mut device_group_wakes = app.inner.device_group_wakes.subscribe();
+    let startup = Box::new(
+        shared
+            .observer
+            .performance()
+            .observe(RuntimeOp::AccountStartup),
+    );
+    let opened = {
+        let mut open_client = crate::client::boxed(|| {
+            app.runtime_local_client(
+                &account_label,
+                &relay_plane,
+                lifecycle.clone(),
+                Some(&startup_progress),
+                None,
+            )
+        });
+        tokio::select! {
+            _ = &mut shutdown => {
+                release_startup_client_if_opened(open_client.as_mut()).await;
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(AppError::BlockingTask(
+                        "runtime startup cancelled".into(),
+                    )));
+                }
+                return;
             }
-            return;
-        }
-        _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
-            release_startup_client_if_opened(open_client.as_mut()).await;
-            if let Some(ready) = ready.take() {
-                let _ = ready.send(Err(AppError::BlockingTask(
-                    "runtime startup cancelled".into(),
-                )));
+            _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
+                release_startup_client_if_opened(open_client.as_mut()).await;
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(AppError::BlockingTask(
+                        "runtime startup cancelled".into(),
+                    )));
+                }
+                return;
             }
-            return;
+            result = open_client.as_mut() => result,
         }
-        result = open_client.as_mut() => result,
     };
-    startup.finish_app(&opened);
+    (*startup).finish_app(&opened);
     let mut client = match opened {
         Ok(client) => {
             startup_progress.enter(AccountStartupStage::ReadyHandoff);
@@ -1399,10 +1423,10 @@ async fn run_app_runtime_account_worker(
     let mut setup_key_package_result = match setup_key_package_priority {
         Ok(SetupKeyPackagePriority::PublishExactDurableInitial) => {
             let started_at = PerformanceTimer::start();
-            let result = async {
+            let result = crate::client::boxed(|| async {
                 let key_package = client.publish_setup_key_package().await?;
-                Ok(key_package.bytes().len())
-            }
+                Ok::<_, AppError>(key_package.bytes().len())
+            })
             .await;
             shared.observer.performance().record(
                 AppPerformanceOperation::AccountInitialKeyPackagePublish,
@@ -1513,9 +1537,7 @@ async fn run_app_runtime_account_worker(
     };
     let startup_sync_result = {
         let _unit = unit.enter(WorkerUnit::StartupSync);
-        let mut initial_sync: Pin<
-            Box<dyn Future<Output = Result<SyncSummary, ClassifiedSyncFailure>> + Send + '_>,
-        > = Box::pin(async {
+        let mut initial_sync = crate::client::boxed(|| async {
             #[cfg(any(test, feature = "test-policy-overrides"))]
             if let Some(barrier) = shared.take_next_startup_sync_barrier() {
                 // First acknowledge entry, then hold sync until the test has
@@ -1760,19 +1782,21 @@ async fn run_app_runtime_account_worker(
         match command {
             AccountWorkerCommand::CatchUp { respond } => {
                 wait.take_up();
-                handle_account_worker_catch_up(
-                    &mut client,
-                    respond,
-                    &mut commands,
-                    &mut pending,
-                    AccountWorkerCatchUpContext {
-                        events: &events,
-                        account_id_hex: &account_id_hex,
-                        account_label: &account_label,
-                        shared: &shared,
-                        unit: &unit,
-                    },
-                )
+                crate::client::boxed(|| {
+                    handle_account_worker_catch_up(
+                        &mut client,
+                        respond,
+                        &mut commands,
+                        &mut pending,
+                        AccountWorkerCatchUpContext {
+                            events: &events,
+                            account_id_hex: &account_id_hex,
+                            account_label: &account_label,
+                            shared: &shared,
+                            unit: &unit,
+                        },
+                    )
+                })
                 .await;
             }
             AccountWorkerCommand::CheckRelays { respond } => {
@@ -1862,13 +1886,14 @@ async fn run_app_runtime_account_worker(
     maintenance_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut legacy_message_promotion = LegacyMessagePromotionSchedule::new();
     let mut presentation_maintenance = super::presentation::PresentationMaintenance::default();
-    let mut presentation_wakeups = app.presentation_signals.subscribe_work();
+    let mut presentation_wakeups = app.inner.presentation_signals.subscribe_work();
     let mut relay_config_work = RelayConfigWork::Ready;
     // The relay health hosts last heard of; `None` until the first answer.
     let mut announced_relay_health = None;
     // This client's own inbox check has started, or never will.
     let mut inbox_check_started = false;
     let mut account_wakeups = app
+        .inner
         .presentation_signals
         .subscribe_account_work(&account_label);
     let mut presentation_due = true;
@@ -1987,7 +2012,7 @@ async fn run_app_runtime_account_worker(
                 client.open_read_state_unit();
                 true
             }
-            && Box::pin(client.drive_changed_invitation_decisions()).await
+            && crate::client::boxed(|| client.drive_changed_invitation_decisions()).await
         {
             publish_settled_invitations(&mut client, &events, &account_id_hex, &account_label);
             maintenance_due_dirty = true;
@@ -2105,7 +2130,7 @@ async fn run_app_runtime_account_worker(
             // A recovery turn can change what session maintenance owes, as
             // the runner-turn arm's can.
             maintenance_due_dirty = true;
-            turn.serve(&mut client).await;
+            crate::client::boxed(|| turn.serve(&mut client)).await;
             publish_settled_recovery_copies(&mut client, &events, &account_id_hex, &account_label);
         }
         // Native and runner admission may have advanced frames. Publish their
@@ -2137,41 +2162,47 @@ async fn run_app_runtime_account_worker(
                 &account_id_hex,
                 &account_label,
             );
-            start_post_join_history_after_visibility(
-                &mut client,
-                &admitted,
-                &events,
-                &account_id_hex,
-                &account_label,
-            )
+            crate::client::boxed(|| {
+                start_post_join_history_after_visibility(
+                    &mut client,
+                    &admitted,
+                    &events,
+                    &account_id_hex,
+                    &account_label,
+                )
+            })
             .await;
             // Native-owned live group frames have the same recovery follow-up
             // as ordinary receives, including frames with no visible summary.
-            let _ = refresh_recovery_at_seam(
-                &mut client,
-                EpochBackfillReportContext {
-                    events: &events,
-                    account_id_hex: &account_id_hex,
-                    account_label: &account_label,
-                    shared: &shared,
-                },
-            )
+            let _ = crate::client::boxed(|| {
+                refresh_recovery_at_seam(
+                    &mut client,
+                    EpochBackfillReportContext {
+                        events: &events,
+                        account_id_hex: &account_id_hex,
+                        account_label: &account_label,
+                        shared: &shared,
+                    },
+                )
+            })
             .await;
             let audit_tracker_update = sync_summary_triggers_audit_tracker_update(&admitted);
             let retry_push_registration = !admitted.joined_groups.is_empty();
-            finish_receive_after_recovery(
-                &mut client,
-                ReceiveTailContext {
-                    events: &events,
-                    account_id_hex: &account_id_hex,
-                    account_label: &account_label,
-                    shared: &shared,
-                    scheduled_push_retry: &mut scheduled_push_retry,
-                    command_tx: &command_tx,
-                },
-                audit_tracker_update,
-                retry_push_registration,
-            )
+            crate::client::boxed(|| {
+                finish_receive_after_recovery(
+                    &mut client,
+                    ReceiveTailContext {
+                        events: &events,
+                        account_id_hex: &account_id_hex,
+                        account_label: &account_label,
+                        shared: &shared,
+                        scheduled_push_retry: &mut scheduled_push_retry,
+                        command_tx: &command_tx,
+                    },
+                    audit_tracker_update,
+                    retry_push_registration,
+                )
+            })
             .await;
         }
         scheduled_runtime_group_subscription_refresh.observe_pending(
@@ -2471,8 +2502,10 @@ async fn run_app_runtime_account_worker(
                 client.open_read_state_unit();
                 match done {
                     Some(done) => {
-                        let history_unsettled =
-                            complete_media_http(&mut client, done, &shared, &media_http).await;
+                        let history_unsettled = crate::client::boxed(|| {
+                            complete_media_http(&mut client, done, &shared, &media_http)
+                        })
+                        .await;
                         // A finished upload can send its message, which can
                         // leave relay retries the plan does not know yet.
                         maintenance_due_dirty = true;
@@ -2540,7 +2573,8 @@ async fn run_app_runtime_account_worker(
             read = sign_in_reads.next(), if sign_in_reads.is_running() => {
                 client.open_read_state_unit();
                 let _unit = unit.enter(WorkerUnit::Maintenance);
-                let settled = sign_in_reads.settle(&mut client, read).await;
+                let settled =
+                    crate::client::boxed(|| sign_in_reads.settle(&mut client, read)).await;
                 // The continuation can replace this device's KeyPackage.
                 maintenance_due_dirty = true;
                 finish_sign_in_check(&mut client, settled, &shared, &events, &account_id_hex, &account_label);
@@ -2635,19 +2669,21 @@ async fn run_app_runtime_account_worker(
                         match command {
                             AccountWorkerCommand::CatchUp { respond } => {
                                 wait.take_up();
-                                handle_account_worker_catch_up(
-                                    &mut client,
-                                    respond,
-                                    &mut commands,
-                                    &mut pending,
-                                    AccountWorkerCatchUpContext {
-                                        events: &events,
-                                        account_id_hex: &account_id_hex,
-                                        account_label: &account_label,
-                                        shared: &shared,
-                                        unit: &unit,
-                                    },
-                                )
+                                crate::client::boxed(|| {
+                                    handle_account_worker_catch_up(
+                                        &mut client,
+                                        respond,
+                                        &mut commands,
+                                        &mut pending,
+                                        AccountWorkerCatchUpContext {
+                                            events: &events,
+                                            account_id_hex: &account_id_hex,
+                                            account_label: &account_label,
+                                            shared: &shared,
+                                            unit: &unit,
+                                        },
+                                    )
+                                })
                                 .await;
                             }
                             AccountWorkerCommand::PublishSetupKeyPackage { respond }
@@ -2659,24 +2695,26 @@ async fn run_app_runtime_account_worker(
                                 );
                             }
                             command => {
-                                handle_account_worker_command(
-                                    &mut client,
-                                    QueuedCommand::from_parts(command, wait),
-                                    AccountWorkerCommandContext {
-                                        commands: &mut commands,
-                                        pending: &mut pending,
-                                        app: &app,
-                                        events: &events,
-                                        account_id_hex: &account_id_hex,
-                                        account_label: &account_label,
-                                        shared: &shared,
-                                        media_http: &media_http,
-                                        scheduled_convergence: &mut scheduled_convergence,
-                                        recovery_runner: recovery_runner.as_mut(),
-                                        unit: &unit,
-                                        sign_in_held: sign_in_reads.holds_place(),
-                                    },
-                                )
+                                crate::client::boxed(|| {
+                                    handle_account_worker_command(
+                                        &mut client,
+                                        QueuedCommand::from_parts(command, wait),
+                                        AccountWorkerCommandContext {
+                                            commands: &mut commands,
+                                            pending: &mut pending,
+                                            app: &app,
+                                            events: &events,
+                                            account_id_hex: &account_id_hex,
+                                            account_label: &account_label,
+                                            shared: &shared,
+                                            media_http: &media_http,
+                                            scheduled_convergence: &mut scheduled_convergence,
+                                            recovery_runner: recovery_runner.as_mut(),
+                                            unit: &unit,
+                                            sign_in_held: sign_in_reads.holds_place(),
+                                        },
+                                    )
+                                })
                                 .await;
                             }
                         }
@@ -2715,10 +2753,13 @@ async fn run_app_runtime_account_worker(
                 if pending.len() > parked || !commands.is_empty_admitting(true, admit_account_commands) {
                     continue 'worker;
                 }
-                let retry = publish_next_local_submission(
-                    &mut client, &app, &shared, &unit, &events,
-                    &account_id_hex, &account_label,
-                ).await;
+                let retry = crate::client::boxed(|| {
+                    publish_next_local_submission(
+                        &mut client, &app, &shared, &unit, &events,
+                        &account_id_hex, &account_label,
+                    )
+                })
+                .await;
                 local_submission_service_owed = false;
                 local_submission_due = retry.is_some();
                 if let Some(delay) = retry {
@@ -2753,9 +2794,9 @@ async fn run_app_runtime_account_worker(
                 // group reads answer from A, and mutations retain worker FIFO
                 // order.
                 let published = publish_before_unit(&client);
-                Box::pin(defer_commands_until(
-                    published,
-                    async {
+                crate::client::boxed(|| defer_commands_until(
+                        published,
+                        async {
                         #[cfg(any(test, feature = "test-policy-overrides"))]
                         if let Some(barrier) = shared.take_next_scheduled_convergence_barrier() {
                             barrier.wait().await;
@@ -2963,13 +3004,15 @@ async fn run_app_runtime_account_worker(
                 let receive_observation = shared.observer.performance().observe(RuntimeOp::WorkerReceive);
                 let result = match received {
                     Ok(transport_nostr::AccountDeliveryReceive::Delivery(delivery)) => {
-                        let ingested = client.ingest_received_delivery(*delivery).await;
+                        let ingested =
+                            crate::client::boxed(|| client.ingest_received_delivery(*delivery))
+                                .await;
                         // Pairing messages arrive among the account's gift
                         // wraps; answer them while the other device waits.
                         if client.device_pairing_owed() {
                             client.open_read_state_unit();
                         }
-                        client.drive_device_pairing().await;
+                        crate::client::boxed(|| client.drive_device_pairing()).await;
                         ingested
                     }
                     // receive_next_delivery persisted the loss. The owned
@@ -3037,13 +3080,15 @@ async fn run_app_runtime_account_worker(
                             // Nothing more goes out; the next turn stops the worker.
                             continue 'worker;
                         }
-                        start_post_join_history_after_visibility(
-                            &mut client,
-                            &summary,
-                            &events,
-                            &account_id_hex,
-                            &account_label,
-                        )
+                        crate::client::boxed(|| {
+                            start_post_join_history_after_visibility(
+                                &mut client,
+                                &summary,
+                                &events,
+                                &account_id_hex,
+                                &account_label,
+                            )
+                        })
                         .await;
                         scheduled_runtime_group_subscription_refresh.observe_pending(
                             client.has_pending_runtime_group_subscription_refresh(),
@@ -3053,29 +3098,35 @@ async fn run_app_runtime_account_worker(
                             &mut scheduled_convergence,
                             &mut client,
                         );
-                        let _ = refresh_recovery_at_seam(
-                            &mut client,
-                            EpochBackfillReportContext {
-                                events: &events,
-                                account_id_hex: &account_id_hex,
-                                account_label: &account_label,
-                                shared: &shared,
-                            },
-                        ).await;
+                        let _ = crate::client::boxed(|| {
+                            refresh_recovery_at_seam(
+                                &mut client,
+                                EpochBackfillReportContext {
+                                    events: &events,
+                                    account_id_hex: &account_id_hex,
+                                    account_label: &account_label,
+                                    shared: &shared,
+                                },
+                            )
+                        })
+                        .await;
                         let audit_tracker_update = sync_summary_triggers_audit_tracker_update(&summary);
                         let retry_push_registration = !summary.joined_groups.is_empty();
-                        finish_receive_after_recovery(
-                            &mut client,
-                            ReceiveTailContext {
-                                events: &events,
-                                account_id_hex: &account_id_hex,
-                                account_label: &account_label,
-                                shared: &shared,
-                                scheduled_push_retry: &mut scheduled_push_retry,
-                                command_tx: &command_tx,
-                            },
-                            audit_tracker_update, retry_push_registration,
-                        ).await;
+                        crate::client::boxed(|| {
+                            finish_receive_after_recovery(
+                                &mut client,
+                                ReceiveTailContext {
+                                    events: &events,
+                                    account_id_hex: &account_id_hex,
+                                    account_label: &account_label,
+                                    shared: &shared,
+                                    scheduled_push_retry: &mut scheduled_push_retry,
+                                    command_tx: &command_tx,
+                                },
+                                audit_tracker_update, retry_push_registration,
+                            )
+                        })
+                        .await;
                     }
                     Err(err) => {
                         #[cfg(feature = "app-performance-telemetry")]
@@ -3166,7 +3217,7 @@ async fn run_app_runtime_account_worker(
                                                             pending.push_back(QueuedCommand::from_parts(command, wait));
                                                         }
                                                         (AccountWorkerCommand::CaptureConversation { respond, queued, .. }, _) => {
-                                                            if let Some(queued) = queued { queued.finish(TelemetryOutcome::NotReady); }
+                                                            if let Some(queued) = queued { (*queued).finish(TelemetryOutcome::NotReady); }
                                                             let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
                                                         }
                                                         command => {
@@ -3189,7 +3240,7 @@ async fn run_app_runtime_account_worker(
                                                 break;
                                             }
                                             Some((AccountWorkerCommand::CaptureConversation { respond, queued, .. }, _)) => {
-                                                if let Some(queued) = queued { queued.finish(TelemetryOutcome::NotReady); }
+                                                if let Some(queued) = queued { (*queued).finish(TelemetryOutcome::NotReady); }
                                                 let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
                                             }
                                             // There is deliberately no engine
@@ -3213,7 +3264,7 @@ async fn run_app_runtime_account_worker(
                             let reopened_result = tokio::select! {
                                 _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => break 'worker,
                                 _ = &mut shutdown => break 'worker,
-                                result = async {
+                                result = crate::client::boxed(|| async {
                                     // The reopened session registers a new signer,
                                     // so retire the previous session's SDK context.
                                     relay_plane.retire_account_session_transport(&transport_account).await;
@@ -3225,7 +3276,7 @@ async fn run_app_runtime_account_worker(
                                         Some(&media_http.tasks),
                                     )
                                     .await
-                                } => result,
+                                }) => result,
                             };
                             reopen.finish_app(&reopened_result);
                             match reopened_result {
@@ -3264,7 +3315,7 @@ async fn run_app_runtime_account_worker(
                                                 }
                                                 break 'worker;
                                             }
-                                            result = drain_deferred_hydration(&mut reopened) => result,
+                                            result = crate::client::boxed(|| drain_deferred_hydration(&mut reopened)) => result,
                                         }
                                     };
                                     if let Err(err) = hydration_result {
@@ -3300,7 +3351,9 @@ async fn run_app_runtime_account_worker(
                                             }
                                             break 'worker;
                                         }
-                                        result = reopened.prepare_transport_with_telemetry(Some(&telemetry)) => result,
+                                        result = crate::client::boxed(|| {
+                                            reopened.prepare_transport_with_telemetry(Some(&telemetry))
+                                        }) => result,
                                     };
                                     if let Err(transport_err) = prepare_transport {
                                         publish_app_runtime_account_error(
@@ -3317,9 +3370,11 @@ async fn run_app_runtime_account_worker(
                                         drop(reopened);
                                         continue;
                                     }
-                                    app.finish_client_open_network_maintenance(&mut reopened)
-                                        .await;
-                                    match reopened.drain_pending_session_events().await {
+                                    crate::client::boxed(|| {
+                                        app.finish_client_open_network_maintenance(&mut reopened)
+                                    })
+                                    .await;
+                                    match crate::client::boxed(|| reopened.drain_pending_session_events()).await {
                                         Ok(summary) => {
                                             publish_app_runtime_summary_with_v5(&mut reopened,
                                                 &events,
@@ -3327,13 +3382,15 @@ async fn run_app_runtime_account_worker(
                                                 &account_label,
                                                 &summary,
                                             );
-                                            start_post_join_history_after_visibility(
-                                                &mut reopened,
-                                                &summary,
-                                                &events,
-                                                &account_id_hex,
-                                                &account_label,
-                                            )
+                                            crate::client::boxed(|| {
+                                                start_post_join_history_after_visibility(
+                                                    &mut reopened,
+                                                    &summary,
+                                                    &events,
+                                                    &account_id_hex,
+                                                    &account_label,
+                                                )
+                                            })
                                             .await;
                                         }
                                         Err(error) => {
@@ -3357,9 +3414,10 @@ async fn run_app_runtime_account_worker(
                                         &mut reopened,
                                         "reopen_retained_send_wake",
                                     );
-                                    let pending = reopened
-                                        .retry_pending_push_registration_shares_best_effort()
-                                        .await;
+                                    let pending = crate::client::boxed(|| {
+                                        reopened.retry_pending_push_registration_shares_best_effort()
+                                    })
+                                    .await;
                                     scheduled_push_retry
                                         .schedule_after_attempt(pending, &command_tx);
                                     publish_client_pending_applied_summary(
@@ -3410,7 +3468,7 @@ async fn run_app_runtime_account_worker(
                 #[cfg(feature = "app-performance-telemetry")]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
                 maintenance_due_dirty = true;
-                turn.serve(&mut client).await;
+                crate::client::boxed(|| turn.serve(&mut client)).await;
                 publish_settled_recovery_copies(&mut client, &events, &account_id_hex, &account_label);
             }
             Ok(()) = recovery_catching_up.changed() => {
@@ -3453,10 +3511,13 @@ async fn run_app_runtime_account_worker(
                     || (pending.len() == parked
                         && commands.is_empty_admitting(true, admit_account_commands))) => {
                 client.open_read_state_unit();
-                let retry = publish_next_local_submission(
-                    &mut client, &app, &shared, &unit, &events,
-                    &account_id_hex, &account_label,
-                ).await;
+                let retry = crate::client::boxed(|| {
+                    publish_next_local_submission(
+                        &mut client, &app, &shared, &unit, &events,
+                        &account_id_hex, &account_label,
+                    )
+                })
+                .await;
                 local_submission_service_owed = false;
                 local_submission_due = retry.is_some();
                 if let Some(delay) = retry {
@@ -3555,12 +3616,12 @@ async fn run_app_runtime_account_worker(
                     // Recovery applies inbound state, which can change what
                     // session maintenance owes (mdk#3265).
                     maintenance_due_dirty = true;
-                    let owed = run_scheduled_recovery(&mut client, context).await;
+                    let owed = crate::client::boxed(|| run_scheduled_recovery(&mut client, context)).await;
                     schedule.ran(schedule::Job::Recovery, owed, TokioInstant::now());
                 }
                 if schedule.due(schedule::Job::PostJoin, now, now_wall) {
                     maintenance_due_dirty = true;
-                    let owed = run_scheduled_post_join(&mut client, context).await;
+                    let owed = crate::client::boxed(|| run_scheduled_post_join(&mut client, context)).await;
                     client.post_join_advanced = false;
                     schedule.ran(schedule::Job::PostJoin, owed, TokioInstant::now());
                 }
@@ -3618,7 +3679,7 @@ async fn run_app_runtime_account_worker(
                     // A link made here owes device-group maintenance
                     // (mdk#3628).
                     maintenance_due_dirty = true;
-                    client.drive_device_pairing().await;
+                    crate::client::boxed(|| client.drive_device_pairing()).await;
                     if client.device_unlinked() {
                         // Nothing more goes out; the next turn stops the worker.
                         continue 'worker;
@@ -3645,7 +3706,10 @@ async fn run_app_runtime_account_worker(
                         ),
                     );
                     let step = telemetry.observe(RuntimeOp::WorkerMaintenanceCompaction);
-                    attachments::compact_if_due(&client, &shared, &mut attachment_admission).await;
+                    crate::client::boxed(|| {
+                        attachments::compact_if_due(&client, &shared, &mut attachment_admission)
+                    })
+                    .await;
                     step.finish(TelemetryOutcome::Success);
                     attachments::spawn_legacy_migration(&client, &shared, &mut attachment_admission);
                     schedule.arm(
@@ -3658,12 +3722,14 @@ async fn run_app_runtime_account_worker(
                         // The catch-up syncs inbound state and can consume
                         // or replace the KeyPackage (mdk#3265).
                         maintenance_due_dirty = true;
-                        run_key_package_catch_up(
-                            &mut client,
-                            &shared,
-                            &mut scheduled_convergence,
-                            context,
-                        )
+                        crate::client::boxed(|| {
+                            run_key_package_catch_up(
+                                &mut client,
+                                &shared,
+                                &mut scheduled_convergence,
+                                context,
+                            )
+                        })
                         .await;
                         if client.device_unlinked() {
                             // The catch-up applied this device's removal:
@@ -3689,7 +3755,7 @@ async fn run_app_runtime_account_worker(
                     // Repair asks wait for the same clock, and replies for
                     // their rank's slots.
                     let step = telemetry.observe(RuntimeOp::WorkerMaintenancePush);
-                    client.advance_push_join_windows().await;
+                    crate::client::boxed(|| client.advance_push_join_windows()).await;
                     if client.has_due_push_announce() || client.has_due_push_repair() {
                         scheduled_push_retry.observe_pending(true, &command_tx);
                     }
@@ -3722,15 +3788,17 @@ async fn run_app_runtime_account_worker(
                         at: TokioInstant::now(),
                     });
                     maintenance_planned_wall = None;
-                    finish_periodic_maintenance(
-                        &mut client,
-                        &events,
-                        &account_id_hex,
-                        &account_label,
-                        &shared,
-                        &product_backlog,
-                        &mut scheduled_convergence,
-                    )
+                    crate::client::boxed(|| {
+                        finish_periodic_maintenance(
+                            &mut client,
+                            &events,
+                            &account_id_hex,
+                            &account_label,
+                            &shared,
+                            &product_backlog,
+                            &mut scheduled_convergence,
+                        )
+                    })
                     .await;
                     schedule.arm(schedule::Job::SessionMaintenance, None);
                     maintenance_due_dirty = true;
@@ -3929,7 +3997,7 @@ fn avatar_pass_next_at(client: &AppClient, failed: bool) -> (Option<TokioInstant
             .and_then(|storage| {
                 Ok(storage
                     .app_storage()
-                    .avatar_work_schedule_for(client.app.config.acquire_public_avatars)?)
+                    .avatar_work_schedule_for(client.app.inner.config.acquire_public_avatars)?)
             })
     else {
         return (Some(retry), None);
@@ -3949,7 +4017,7 @@ fn avatar_pass_owed_now(client: &AppClient) -> bool {
         .and_then(|storage| {
             Ok(storage
                 .app_storage()
-                .avatar_work_schedule_for(client.app.config.acquire_public_avatars)?)
+                .avatar_work_schedule_for(client.app.inner.config.acquire_public_avatars)?)
         })
         .map_or(true, |(due, bootstrap)| {
             bootstrap || due.is_some_and(|at| at <= crate::unix_now_seconds())
@@ -4597,7 +4665,7 @@ async fn handle_account_worker_catch_up(
                     respond, queued, ..
                 } => {
                     if let Some(queued) = queued {
-                        queued.finish(TelemetryOutcome::NotReady);
+                        (*queued).finish(TelemetryOutcome::NotReady);
                     }
                     let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
                     None
@@ -5212,7 +5280,7 @@ async fn handle_startup_hydration_command(
         } => {
             respond.dispatched();
             if let Some(queued) = queued {
-                queued.finish(if respond.is_closed() {
+                (*queued).finish(if respond.is_closed() {
                     TelemetryOutcome::Cancelled
                 } else {
                     TelemetryOutcome::Success
@@ -5224,7 +5292,7 @@ async fn handle_startup_hydration_command(
                     .runtime_telemetry
                     .as_ref()
                     .map(|t| t.observe(RuntimeOp::ConversationCapture));
-                let result = capture_conversation(client, &group_id, query, &store_epoch);
+                let result = capture_conversation(client, &group_id, *query, &store_epoch);
                 if let Some(capture) = capture {
                     capture.finish(super::conversation_window::telemetry_outcome(&result));
                 }
@@ -5724,7 +5792,7 @@ fn schedule_avatar_acquisition(
     let result = dispatch_avatar_acquisition(
         &storage.app_storage(),
         media_http,
-        client.app.config.acquire_public_avatars,
+        client.app.inner.config.acquire_public_avatars,
         resumed,
         &mut dispatched,
         move |descriptor| {
@@ -5739,6 +5807,7 @@ fn schedule_avatar_acquisition(
     if dispatched {
         let _ = client
             .app
+            .inner
             .presentation_signals
             .avatars
             .send(client.state.label.clone());
@@ -5955,7 +6024,7 @@ async fn complete_media_http(
                     let media = client.app.account_media_store(label, &storage)?;
                     Ok((storage, media))
                 });
-                let fallback = super::attachment_controls::default_policy(&client.app.config);
+                let fallback = super::attachment_controls::default_policy(&client.app.inner.config);
                 let directory = client.app.account_dir(&client.state.label);
                 let tx = media_http.tx.clone();
                 let cancel = media_http.tasks.token();
@@ -6015,7 +6084,8 @@ async fn complete_media_http(
                         let media = client.app.account_media_store(label, &storage)?;
                         Ok((storage, media))
                     });
-                    let fallback = super::attachment_controls::default_policy(&client.app.config);
+                    let fallback =
+                        super::attachment_controls::default_policy(&client.app.inner.config);
                     let directory = client.app.account_dir(label);
                     let tx = media_http.tx.clone();
                     let cancel = media_http.tasks.token();
@@ -6052,6 +6122,7 @@ async fn complete_media_http(
             }
             let _ = client
                 .app
+                .inner
                 .presentation_signals
                 .avatars
                 .send(client.state.label.clone());
@@ -6059,6 +6130,7 @@ async fn complete_media_http(
         MediaHttpCompletion::AvatarStored => {
             let _ = client
                 .app
+                .inner
                 .presentation_signals
                 .avatars
                 .send(client.state.label.clone());
@@ -6267,7 +6339,7 @@ where
                 respond, queued, ..
             } => {
                 if let Some(queued) = queued {
-                    queued.finish(TelemetryOutcome::NotReady);
+                    (*queued).finish(TelemetryOutcome::NotReady);
                 }
                 let _ = respond.send_not_ready(Err(ConversationWindowError::NotReady));
                 None
@@ -6457,6 +6529,7 @@ async fn handle_account_worker_command(
 // Construct only the selected command's async state. The synchronous factory's
 // construction frame is gone before polling begins, keeping dispatch overhead
 // out of nested engine/publication stacks on 2 MiB runtime threads.
+#[inline(never)]
 fn account_worker_command_future<'a>(
     client: &'a mut AppClient,
     command: AccountWorkerCommand,
@@ -6481,55 +6554,66 @@ fn account_worker_command_future<'a>(
         // The worker takes a host inbox check before it dispatches a command
         // (`relay_checks`), so no worker path reaches this arm; one that
         // would checks nothing and says so.
-        AccountWorkerCommand::CheckRelays { respond } => Box::pin(async move {
+        AccountWorkerCommand::CheckRelays { respond } => crate::client::boxed(move || async move {
             let _ = reply(respond, Err(AppError::RelayCheckRunning), client);
             true
         }),
-        AccountWorkerCommand::ConnectivityRestored { respond } => Box::pin(async move {
-            let result = client.note_connectivity_restored().map(|_| ());
-            scheduled_convergence.wake_after_connectivity_restored();
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::NetworkStartupSettled { respond } => Box::pin(async move {
+        AccountWorkerCommand::ConnectivityRestored { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.note_connectivity_restored().map(|_| ());
+                scheduled_convergence.wake_after_connectivity_restored();
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::NetworkStartupSettled { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, (), client);
+                true
+            })
+        }
+        AccountWorkerCommand::StartupCatchUpResult { result, respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::Drain { respond } => crate::client::boxed(move || async move {
             let _ = reply(respond, (), client);
             true
         }),
-        AccountWorkerCommand::StartupCatchUpResult { result, respond } => Box::pin(async move {
-            let _ = reply(respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::Drain { respond } => Box::pin(async move {
-            let _ = reply(respond, (), client);
-            true
-        }),
-        AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } => Box::pin(async move {
-            let pending = match client
-                .retry_pending_runtime_group_subscription_refresh()
-                .await
-            {
-                Ok(pending) => pending,
-                Err(error) => {
-                    publish_app_runtime_account_error(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        account_error_message("runtime group subscription refresh failed", &error),
-                    );
-                    true
-                }
-            };
-            let _ = reply(respond, pending, client);
-            true
-        }),
+        AccountWorkerCommand::RetryRuntimeGroupSubscriptions { respond } => {
+            crate::client::boxed(move || async move {
+                let pending = match client
+                    .retry_pending_runtime_group_subscription_refresh()
+                    .await
+                {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        publish_app_runtime_account_error(
+                            Emit::Quiescent(client),
+                            events,
+                            account_id_hex,
+                            account_label,
+                            account_error_message(
+                                "runtime group subscription refresh failed",
+                                &error,
+                            ),
+                        );
+                        true
+                    }
+                };
+                let _ = reply(respond, pending, client);
+                true
+            })
+        }
         #[cfg(test)]
         AccountWorkerCommand::HoldMediaHttp {
             admission,
             started,
             release,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let permit = reserve_media_http(media_http);
             drop(admission);
             spawn_media_http(
@@ -6545,34 +6629,44 @@ fn account_worker_command_future<'a>(
             false
         }),
         #[cfg(test)]
-        AccountWorkerCommand::UnhydratedGroupCount { respond } => Box::pin(async move {
-            let count = client.runtime.session().unhydrated_group_ids().len();
-            let _ = reply(respond, count, client);
-            true
-        }),
+        AccountWorkerCommand::UnhydratedGroupCount { respond } => {
+            crate::client::boxed(move || async move {
+                let count = client.runtime.session().unhydrated_group_ids().len();
+                let _ = reply(respond, count, client);
+                true
+            })
+        }
         #[cfg(test)]
-        AccountWorkerCommand::UnlinkDeviceForTest { respond } => Box::pin(async move {
-            let _ = reply(respond, client.mark_device_unlinked(), client);
-            true
-        }),
+        AccountWorkerCommand::UnlinkDeviceForTest { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, client.mark_device_unlinked(), client);
+                true
+            })
+        }
         #[cfg(test)]
-        AccountWorkerCommand::OverdueComponentRecheckForTest { respond } => Box::pin(async move {
-            let result = overdue_component_recheck_for_test(client).await;
-            let _ = reply(respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::OverdueComponentRecheckForTest { respond } => {
+            crate::client::boxed(move || async move {
+                let result = overdue_component_recheck_for_test(client).await;
+                let _ = reply(respond, result, client);
+                true
+            })
+        }
         #[cfg(test)]
-        AccountWorkerCommand::SubscribeReadStateForTest { respond } => Box::pin(async move {
-            let _ = reply(respond, client.subscribe_read_state(), client);
-            true
-        }),
+        AccountWorkerCommand::SubscribeReadStateForTest { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, client.subscribe_read_state(), client);
+                true
+            })
+        }
         // The worker loop answers it from its runner before dispatch.
         #[cfg(test)]
-        AccountWorkerCommand::RecoveryRunnerPassForTest { respond, .. } => Box::pin(async move {
-            let _ = reply(respond, None, client);
-            true
-        }),
-        AccountWorkerCommand::CatchUp { respond } => Box::pin(async move {
+        AccountWorkerCommand::RecoveryRunnerPassForTest { respond, .. } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, None, client);
+                true
+            })
+        }
+        AccountWorkerCommand::CatchUp { respond } => crate::client::boxed(move || async move {
             let sync_started_at = Instant::now();
             let result = match client
                 .sync_with_stage_telemetry(None, crate::client::SyncMode::Drain)
@@ -6638,83 +6732,87 @@ fn account_worker_command_future<'a>(
             }
             true
         }),
-        AccountWorkerCommand::RepairFullHistory { respond } => Box::pin(async move {
-            let _unit = unit.enter(WorkerUnit::Repair);
-            let sync_started_at = Instant::now();
-            let published = publish_before_unit(client);
-            // Observe cancellation at checkpoint boundaries, never by dropping
-            // an in-flight durable ingest or a live engine transaction.
-            let cancelled = || respond.is_closed() || shared.lifecycle().is_stopping();
-            let repaired = Box::pin(defer_commands_until(
-                published,
-                client.repair_full_history_cancellable(&cancelled, recovery_runner),
-                commands,
-                pending,
-                None,
-                sign_in_held,
-            ))
-            .await;
-            let result = match repaired {
-                Ok(summary) => {
-                    publish_app_runtime_summary_with_v5(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &summary,
-                    );
-                    if sync_summary_triggers_audit_tracker_update(&summary) {
-                        shared.schedule_audit_log_tracker_update("repair_full_history");
+        AccountWorkerCommand::RepairFullHistory { respond } => {
+            crate::client::boxed(move || async move {
+                let _unit = unit.enter(WorkerUnit::Repair);
+                let sync_started_at = Instant::now();
+                let published = publish_before_unit(client);
+                // Observe cancellation at checkpoint boundaries, never by dropping
+                // an in-flight durable ingest or a live engine transaction.
+                let cancelled = || respond.is_closed() || shared.lifecycle().is_stopping();
+                let repaired = crate::client::boxed(|| {
+                    defer_commands_until(
+                        published,
+                        client.repair_full_history_cancellable(&cancelled, recovery_runner),
+                        commands,
+                        pending,
+                        None,
+                        sign_in_held,
+                    )
+                })
+                .await;
+                let result = match repaired {
+                    Ok(summary) => {
+                        publish_app_runtime_summary_with_v5(
+                            client,
+                            events,
+                            account_id_hex,
+                            account_label,
+                            &summary,
+                        );
+                        if sync_summary_triggers_audit_tracker_update(&summary) {
+                            shared.schedule_audit_log_tracker_update("repair_full_history");
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                Err(failure) => {
-                    publish_sync_summary_with_audit(
-                        client,
-                        events,
-                        account_id_hex,
-                        account_label,
-                        &failure.partial_summary,
-                        shared,
-                        "repair_full_history",
-                    );
-                    let message =
-                        account_error_message("full-history repair failed", &failure.source);
-                    publish_app_runtime_account_error(
-                        Emit::Quiescent(client),
-                        events,
-                        account_id_hex,
-                        account_label,
-                        message.clone(),
-                    );
-                    Err(AccountCatchUpFailure::from_sync_failure(message, &failure))
-                }
-            };
-            shared.observer.performance().record_classified_result(
-                AppPerformanceOperation::AccountSync,
-                sync_started_at.elapsed(),
-                result
-                    .as_ref()
-                    .err()
-                    .map(AccountCatchUpFailure::classification),
-            );
-            // Repair can rearm a group even when history remains incomplete.
-            // Publish those changes before the caller re-reads its status.
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            let _ = reply(respond, result, client);
-            true
-        }),
+                    Err(failure) => {
+                        publish_sync_summary_with_audit(
+                            client,
+                            events,
+                            account_id_hex,
+                            account_label,
+                            &failure.partial_summary,
+                            shared,
+                            "repair_full_history",
+                        );
+                        let message =
+                            account_error_message("full-history repair failed", &failure.source);
+                        publish_app_runtime_account_error(
+                            Emit::Quiescent(client),
+                            events,
+                            account_id_hex,
+                            account_label,
+                            message.clone(),
+                        );
+                        Err(AccountCatchUpFailure::from_sync_failure(message, &failure))
+                    }
+                };
+                shared.observer.performance().record_classified_result(
+                    AppPerformanceOperation::AccountSync,
+                    sync_started_at.elapsed(),
+                    result
+                        .as_ref()
+                        .err()
+                        .map(AccountCatchUpFailure::classification),
+                );
+                // Repair can rearm a group even when history remains incomplete.
+                // Publish those changes before the caller re-reads its status.
+                publish_client_pending_projection_updates(
+                    client,
+                    events,
+                    account_id_hex,
+                    account_label,
+                );
+                let _ = reply(respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::CreateGroup {
             queued_at,
             request,
             mut options,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let create_unit = unit.enter(WorkerUnit::InviteOrCreate);
             let telemetry = shared.observer.performance().clone();
             telemetry.record(
@@ -6722,7 +6820,7 @@ fn account_worker_command_future<'a>(
                 queued_at.elapsed(),
                 true,
             );
-            let (name, members, prepared_image_upload_id) = match request {
+            let (name, members, prepared_image_upload_id) = match *request {
                 GroupCreationRequest::Group {
                     name,
                     members,
@@ -6790,7 +6888,7 @@ fn account_worker_command_future<'a>(
                         .create_group_with_options_and_telemetry(
                             &name,
                             &member_refs,
-                            options,
+                            *options,
                             &telemetry,
                         )
                         .await
@@ -6800,7 +6898,7 @@ fn account_worker_command_future<'a>(
                         .create_group_with_prepared_initial_image_and_telemetry(
                             &name,
                             &member_refs,
-                            options,
+                            *options,
                             &upload_id,
                             &telemetry,
                         )
@@ -6839,35 +6937,37 @@ fn account_worker_command_future<'a>(
             if created {
                 let _unit = unit.enter(WorkerUnit::WelcomeFanout);
                 let published = publish_before_unit(client);
-                Box::pin(defer_commands_until(
-                    published,
-                    async {
-                        // The route sync and warm pass run here; the
-                        // publishes run beside the writer, and the worker
-                        // settles them, the push-share retry after (mdk#3466).
-                        // An undelivered Welcome stays owed; the events
-                        // report it.
-                        let running = client
-                            .start_unpublished_welcome_delivery(Some(&telemetry))
-                            .await;
-                        drop(wave_counted);
-                        publish_pending_welcome_delivery_events(
-                            events,
-                            account_id_hex,
-                            account_label,
-                            client,
-                        );
-                        if !running {
-                            client
-                                .retry_pending_push_registration_shares_best_effort()
+                crate::client::boxed(|| {
+                    defer_commands_until(
+                        published,
+                        async {
+                            // The route sync and warm pass run here; the
+                            // publishes run beside the writer, and the worker
+                            // settles them, the push-share retry after (mdk#3466).
+                            // An undelivered Welcome stays owed; the events
+                            // report it.
+                            let running = client
+                                .start_unpublished_welcome_delivery(Some(&telemetry))
                                 .await;
-                        }
-                    },
-                    commands,
-                    pending,
-                    None,
-                    sign_in_held,
-                ))
+                            drop(wave_counted);
+                            publish_pending_welcome_delivery_events(
+                                events,
+                                account_id_hex,
+                                account_label,
+                                client,
+                            );
+                            if !running {
+                                client
+                                    .retry_pending_push_registration_shares_best_effort()
+                                    .await;
+                            }
+                        },
+                        commands,
+                        pending,
+                        None,
+                        sign_in_held,
+                    )
+                })
                 .await;
             }
             true
@@ -6876,7 +6976,7 @@ fn account_worker_command_future<'a>(
             plaintext,
             media_type,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let started_at = PerformanceTimer::start();
             let result = client.stage_prepared_initial_group_image(&plaintext, &media_type);
             shared.observer.performance().record(
@@ -6892,7 +6992,7 @@ fn account_worker_command_future<'a>(
             upload_id,
             server,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             match client.prepare_initial_group_image_upload(
                 &upload_id,
                 server,
@@ -6937,7 +7037,7 @@ fn account_worker_command_future<'a>(
             true
         }),
         AccountWorkerCommand::PreparedGroupImageStatus { upload_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let result =
                     client
                         .prepared_initial_group_image_status(&upload_id)
@@ -6951,45 +7051,53 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::PreparedGroupImages { respond } => Box::pin(async move {
-            let result = client.prepared_initial_group_images().map(|mut statuses| {
-                for status in &mut statuses {
-                    if prepared_group_image_upload_is_in_flight(media_http, &status.upload_id) {
-                        status.state = crate::AppPreparedGroupImageUploadState::Uploading;
+        AccountWorkerCommand::PreparedGroupImages { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.prepared_initial_group_images().map(|mut statuses| {
+                    for status in &mut statuses {
+                        if prepared_group_image_upload_is_in_flight(media_http, &status.upload_id) {
+                            status.state = crate::AppPreparedGroupImageUploadState::Uploading;
+                        }
                     }
-                }
-                statuses
-            });
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::Members { group_id, respond } => Box::pin(async move {
-            // On-demand promotion (mdk#1161): normally a no-op (the startup
-            // pipeline hydrated everything), but if the pipeline aborted on a
-            // storage error the leftover groups must still promote on first
-            // read instead of surfacing GroupHydrationPending forever.
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let result = client.members(&group_id);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::GroupCoMembers { respond } => Box::pin(async move {
-            let result = co_members_after_hydration(client);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::MemberIdsPage { group_ids, respond } => Box::pin(async move {
-            // The page is one worker command, but each requested group keeps
-            // the same on-demand promotion and quarantine gate as `Members`.
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                member_ids_page_after_hydration(client, &group_ids),
-                client,
-            );
-            true
-        }),
+                    statuses
+                });
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::Members { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                // On-demand promotion (mdk#1161): normally a no-op (the startup
+                // pipeline hydrated everything), but if the pipeline aborted on a
+                // storage error the leftover groups must still promote on first
+                // read instead of surfacing GroupHydrationPending forever.
+                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let result = client.members(&group_id);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::GroupCoMembers { respond } => {
+            crate::client::boxed(move || async move {
+                let result = co_members_after_hydration(client);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::MemberIdsPage { group_ids, respond } => {
+            crate::client::boxed(move || async move {
+                // The page is one worker command, but each requested group keeps
+                // the same on-demand promotion and quarantine gate as `Members`.
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    member_ids_page_after_hydration(client, &group_ids),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::CaptureConversation {
             queued,
             group_id,
@@ -6997,9 +7105,9 @@ fn account_worker_command_future<'a>(
             store_epoch,
             observer,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             if let Some(queued) = queued {
-                queued.finish(if respond.is_closed() {
+                (*queued).finish(if respond.is_closed() {
                     TelemetryOutcome::Cancelled
                 } else {
                     TelemetryOutcome::Success
@@ -7011,7 +7119,7 @@ fn account_worker_command_future<'a>(
                     .runtime_telemetry
                     .as_ref()
                     .map(|t| t.observe(RuntimeOp::ConversationCapture));
-                let result = capture_conversation(client, &group_id, query, &store_epoch);
+                let result = capture_conversation(client, &group_id, *query, &store_epoch);
                 if let Some(capture) = capture {
                     capture.finish(super::conversation_window::telemetry_outcome(&result));
                 }
@@ -7019,49 +7127,73 @@ fn account_worker_command_future<'a>(
             }
             true
         }),
-        AccountWorkerCommand::GroupMlsState { group_id, respond } => Box::pin(async move {
-            // See the Members arm: on-demand promotion for pipeline-abort
-            // leftovers.
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let result = client.group_mls_state(&group_id);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::GroupRoster { group_id, respond } => Box::pin(async move {
-            let result = group_roster_after_hydration(client, &group_id);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::HydrateGroups { group_ids, respond } => Box::pin(async move {
-            let failure = hydrate_named_groups(client, &group_ids);
-            acknowledge_hydration(client, respond, failure);
-            true
-        }),
-        AccountWorkerCommand::EnableGroupDisbanding { group_id, respond } => Box::pin(async move {
-            let result = client.enable_group_disbanding(&group_id).await;
-            if result.is_ok() {
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::GroupMlsState { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                // See the Members arm: on-demand promotion for pipeline-abort
+                // leftovers.
+                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let result = client.group_mls_state(&group_id);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::GroupRoster { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = group_roster_after_hydration(client, &group_id);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::HydrateGroups { group_ids, respond } => {
+            crate::client::boxed(move || async move {
+                let failure = hydrate_named_groups(client, &group_ids);
+                acknowledge_hydration(client, respond, failure);
+                true
+            })
+        }
+        AccountWorkerCommand::EnableGroupDisbanding { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.enable_group_disbanding(&group_id).await;
+                if result.is_ok() {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::AccountDevicesActivation { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let _ = client.runtime.ensure_group_hydrated(&group_id);
                 let result = client.account_devices_activation(&group_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
         }
-        AccountWorkerCommand::EnableAccountDevices { group_id, respond } => Box::pin(async move {
-            let result = client.enable_account_devices(&group_id).await;
-            if result.is_ok() {
+        AccountWorkerCommand::EnableAccountDevices { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.enable_account_devices(&group_id).await;
+                if result.is_ok() {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DisbandGroup { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.disband_group(&group_id).await;
                 publish_app_runtime_group_state_updated(
                     Emit::Quiescent(client),
                     events,
@@ -7069,24 +7201,12 @@ fn account_worker_command_future<'a>(
                     account_label,
                     &group_id,
                 );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::DisbandGroup { group_id, respond } => Box::pin(async move {
-            let result = client.disband_group(&group_id).await;
-            publish_app_runtime_group_state_updated(
-                Emit::Quiescent(client),
-                events,
-                account_id_hex,
-                account_label,
-                &group_id,
-            );
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::AcknowledgeDisbandFailure { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let result = client.acknowledge_disband_failure(&group_id);
                 if matches!(result, Ok(true)) {
                     publish_app_runtime_group_state_updated(
@@ -7101,13 +7221,15 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::QuarantinedGroups { respond } => Box::pin(async move {
-            let result = Ok(client.quarantined_groups());
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::QuarantinedGroups { respond } => {
+            crate::client::boxed(move || async move {
+                let result = Ok(client.quarantined_groups());
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::RetryHydrateQuarantinedGroup { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let result = client.retry_hydrate_quarantined_group(&group_id);
                 if matches!(result, Ok(true)) {
                     // The group is live again; the engine queued a
@@ -7151,7 +7273,7 @@ fn account_worker_command_future<'a>(
             group_id,
             component_id,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = (|| {
                 client.runtime.ensure_group_hydrated(&group_id)?;
                 client.group_app_component(&group_id, component_id)
@@ -7164,7 +7286,7 @@ fn account_worker_command_future<'a>(
             component_id,
             data,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .update_app_component(&group_id, component_id, data)
                 .await;
@@ -7190,7 +7312,7 @@ fn account_worker_command_future<'a>(
             group_id,
             disappearing_message_secs,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .update_message_retention(&group_id, disappearing_message_secs)
                 .await;
@@ -7216,7 +7338,7 @@ fn account_worker_command_future<'a>(
             group_id,
             endpoints,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .replace_encrypted_media_blob_endpoints(&group_id, endpoints)
                 .await;
@@ -7244,7 +7366,7 @@ fn account_worker_command_future<'a>(
             dim,
             thumbhash,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .update_group_avatar_url(&group_id, url, dim, thumbhash)
                 .await;
@@ -7274,7 +7396,7 @@ fn account_worker_command_future<'a>(
             group_id,
             component_id,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.safe_export_secret(&group_id, component_id);
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -7284,7 +7406,7 @@ fn account_worker_command_future<'a>(
             label,
             length,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.exporter_secret(&group_id, &label, length);
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -7295,7 +7417,7 @@ fn account_worker_command_future<'a>(
             initial_admins,
             member_resolution,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let invite_unit = unit.enter(WorkerUnit::InviteOrCreate);
             let telemetry = shared.observer.performance().clone();
             let result = async {
@@ -7348,27 +7470,29 @@ fn account_worker_command_future<'a>(
                 // them (mdk#3466). Group reads answer from A, published after
                 // the commit, while this unit owns the live client.
                 let published = publish_before_unit(client);
-                Box::pin(defer_commands_until(
-                    published,
-                    async {
-                        // An undelivered Welcome stays owed; the events
-                        // report it.
-                        let _ = client
-                            .start_unpublished_welcome_delivery(Some(&telemetry))
-                            .await;
-                        drop(wave_counted);
-                        publish_pending_welcome_delivery_events(
-                            events,
-                            account_id_hex,
-                            account_label,
-                            client,
-                        );
-                    },
-                    commands,
-                    pending,
-                    None,
-                    sign_in_held,
-                ))
+                crate::client::boxed(|| {
+                    defer_commands_until(
+                        published,
+                        async {
+                            // An undelivered Welcome stays owed; the events
+                            // report it.
+                            let _ = client
+                                .start_unpublished_welcome_delivery(Some(&telemetry))
+                                .await;
+                            drop(wave_counted);
+                            publish_pending_welcome_delivery_events(
+                                events,
+                                account_id_hex,
+                                account_label,
+                                client,
+                            );
+                        },
+                        commands,
+                        pending,
+                        None,
+                        sign_in_held,
+                    )
+                })
                 .await;
             }
             true
@@ -7377,7 +7501,7 @@ fn account_worker_command_future<'a>(
             group_id,
             members,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = async {
                 let member_refs = members.iter().map(String::as_str).collect::<Vec<_>>();
                 client.remove_members(&group_id, &member_refs).await
@@ -7401,38 +7525,26 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::LeaveGroup { group_id, respond } => Box::pin(async move {
-            let result = client.leave_group(&group_id).await;
-            // Drain the kind-1210 "member left" row this commit queued. Sibling
-            // mutators (invite/remove/profile) already flush
-            // `pending_projection_updates`; without this the live timeline stays
-            // stale until some later unrelated command emits the row mis-timed.
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            // Published regardless of outcome. The engine records the durable
-            // leave request before it publishes, so a leave that failed at the
-            // relay still changed what subscribers should render: the group is
-            // now pending-leave even though `self_membership` is still `Member`.
-            // Without this, a failed leave leaves the flag invisible until some
-            // unrelated refresh. A no-op re-read is cheap — `subscribe_chat_list`
-            // fingerprint-dedupes it away when nothing actually changed.
-            publish_app_runtime_group_state_updated(
-                Emit::Quiescent(client),
-                events,
-                account_id_hex,
-                account_label,
-                &group_id,
-            );
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::CancelLeave { group_id, respond } => Box::pin(async move {
-            let result = client.cancel_leave(&group_id);
-            if result.is_ok() {
+        AccountWorkerCommand::LeaveGroup { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.leave_group(&group_id).await;
+                // Drain the kind-1210 "member left" row this commit queued. Sibling
+                // mutators (invite/remove/profile) already flush
+                // `pending_projection_updates`; without this the live timeline stays
+                // stale until some later unrelated command emits the row mis-timed.
+                publish_client_pending_projection_updates(
+                    client,
+                    events,
+                    account_id_hex,
+                    account_label,
+                );
+                // Published regardless of outcome. The engine records the durable
+                // leave request before it publishes, so a leave that failed at the
+                // relay still changed what subscribers should render: the group is
+                // now pending-leave even though `self_membership` is still `Member`.
+                // Without this, a failed leave leaves the flag invisible until some
+                // unrelated refresh. A no-op re-read is cheap — `subscribe_chat_list`
+                // fingerprint-dedupes it away when nothing actually changed.
                 publish_app_runtime_group_state_updated(
                     Emit::Quiescent(client),
                     events,
@@ -7440,36 +7552,37 @@ fn account_worker_command_future<'a>(
                     account_label,
                     &group_id,
                 );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::LeaveGroupForSignOut { group_id, respond } => Box::pin(async move {
-            let result = client.leave_group_for_sign_out(&group_id).await;
-            // As `LeaveGroup`: drain the queued "member left" row and
-            // re-render the chat whatever the outcome.
-            publish_client_pending_projection_updates(
-                client,
-                events,
-                account_id_hex,
-                account_label,
-            );
-            publish_app_runtime_group_state_updated(
-                Emit::Quiescent(client),
-                events,
-                account_id_hex,
-                account_label,
-                &group_id,
-            );
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::ForgetGroupLocal { group_id, respond } => Box::pin(async move {
-            let result = client.forget_group_local(&group_id).await;
-            if result.is_ok() {
-                scheduled_convergence.note_success(&group_id);
-            }
-            if matches!(result, Ok(true)) {
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::CancelLeave { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.cancel_leave(&group_id);
+                if result.is_ok() {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::LeaveGroupForSignOut { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.leave_group_for_sign_out(&group_id).await;
+                // As `LeaveGroup`: drain the queued "member left" row and
+                // re-render the chat whatever the outcome.
+                publish_client_pending_projection_updates(
+                    client,
+                    events,
+                    account_id_hex,
+                    account_label,
+                );
                 publish_app_runtime_group_state_updated(
                     Emit::Quiescent(client),
                     events,
@@ -7477,97 +7590,132 @@ fn account_worker_command_future<'a>(
                     account_label,
                     &group_id,
                 );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::DeleteGroupLocal { group_id, respond } => Box::pin(async move {
-            let result = client.delete_group_local(&group_id).await;
-            if matches!(result, Ok(true)) {
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::ForgetGroupLocal { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.forget_group_local(&group_id).await;
+                if result.is_ok() {
+                    scheduled_convergence.note_success(&group_id);
+                }
+                if matches!(result, Ok(true)) {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DeleteGroupLocal { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.delete_group_local(&group_id).await;
+                if matches!(result, Ok(true)) {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::GroupRecoveryStatus { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(
+                    respond,
+                    group_recovery_after_hydration(client, &group_id),
+                    client,
                 );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::GroupRecoveryStatus { group_id, respond } => Box::pin(async move {
-            let _ = reply(
-                respond,
-                group_recovery_after_hydration(client, &group_id),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::HistoryNotices { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.history_notices(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::AccountRecoveryStatus { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.account_recovery_status(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::LinkedDevices { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.linked_devices(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::ChatHistoryImports { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.chat_history_imports(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::KeyPackageRefreshOverdue { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.key_package_refresh_overdue(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::UnrecognizedSignIns { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.unrecognized_sign_ins(),
-                client,
-            );
-            true
-        }),
+                true
+            })
+        }
+        AccountWorkerCommand::HistoryNotices { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.history_notices(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::AccountRecoveryStatus { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.account_recovery_status(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::LinkedDevices { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.linked_devices(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::ChatHistoryImports { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.chat_history_imports(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::KeyPackageRefreshOverdue { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.key_package_refresh_overdue(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::UnrecognizedSignIns { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.unrecognized_sign_ins(),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::AnswerSignIn {
             slot_id_hex,
             response,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.answer_sign_in(&slot_id_hex, response).await;
             // Announce the answer before the caller re-reads the list.
             publish_account_level_changes(client, events, account_id_hex, account_label);
@@ -7577,46 +7725,54 @@ fn account_worker_command_future<'a>(
         // The worker answers a host check through its sign-in reads before it
         // dispatches a command (`sign_in_reads`), so no worker path reaches
         // this arm; it keeps today's inline check for any that would.
-        AccountWorkerCommand::CheckSignIns { respond } => Box::pin(async move {
-            let result = client.check_sign_ins_now().await;
-            publish_account_level_changes(client, events, account_id_hex, account_label);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::StartFresh { respond } => Box::pin(async move {
+        AccountWorkerCommand::CheckSignIns { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.check_sign_ins_now().await;
+                publish_account_level_changes(client, events, account_id_hex, account_label);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::StartFresh { respond } => crate::client::boxed(move || async move {
             let result = client.start_fresh();
             publish_account_level_changes(client, events, account_id_hex, account_label);
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::StartedFresh { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.started_fresh(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::CompromiseWarning { respond } => Box::pin(async move {
-            let result = client.compromise_warning();
-            // A read that gathered announces what it found.
-            publish_account_level_changes(client, events, account_id_hex, account_label);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::DismissCompromiseWarning { respond } => Box::pin(async move {
-            let result = client.dismiss_compromise_warning();
-            publish_account_level_changes(client, events, account_id_hex, account_label);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::StartedFresh { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.started_fresh(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::CompromiseWarning { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.compromise_warning();
+                // A read that gathered announces what it found.
+                publish_account_level_changes(client, events, account_id_hex, account_label);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DismissCompromiseWarning { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.dismiss_compromise_warning();
+                publish_account_level_changes(client, events, account_id_hex, account_label);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::RenameLinkedDevice {
             slot_id_hex,
             label,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.rename_linked_device(&slot_id_hex, &label).await;
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -7627,7 +7783,7 @@ fn account_worker_command_future<'a>(
             bring_history,
             keep_while_inactive,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .update_linked_device_settings(
                     &slot_id_hex,
@@ -7642,135 +7798,164 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::RemoveLinkedDevice {
             slot_id_hex,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.remove_linked_device(&slot_id_hex).await;
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::SignOutThroughSiblingsStep { respond } => Box::pin(async move {
-            let result = client.sign_out_through_siblings_step().await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::SignOutAdminLeave { group_id, respond } => Box::pin(async move {
-            let result = client.sign_out_admin_leave(&group_id);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::RemovedDeviceLeftoverChats { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.removed_device_leftover_chats(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::ChatsClosedToLinkedDevices { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.chats_closed_to_linked_devices(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::BeginRecoveryWords { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.begin_recovery_words(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::ConfirmRecoveryWords { answers, respond } => Box::pin(async move {
-            let result = client.confirm_recovery_words(&answers).await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::CancelRecoveryWords { respond } => Box::pin(async move {
-            client.cancel_recovery_words();
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, Ok(()), client);
-            true
-        }),
-        AccountWorkerCommand::TurnOffBackups { respond } => Box::pin(async move {
-            let result = client.turn_off_backups().await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::RunDueBackupPass { respond } => Box::pin(async move {
-            if !respond.is_closed() {
-                dispatch_backup_pass(client, media_http);
-                let completion = media_http
-                    .history_blobs
-                    .backup
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(watch::Sender::subscribe);
-                let _ = reply(respond, Ok(completion), client);
-            }
-            true
-        }),
-        AccountWorkerCommand::BeginBackupRestore { words, respond } => Box::pin(async move {
-            if !respond.is_closed() {
-                let result = client.begin_backup_restore(words);
-                let operation = result.as_ref().ok().and_then(|status| status.operation);
-                let delivered =
-                    respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-                if delivered.is_ok() && operation.is_some() {
-                    dispatch_backup_restore(client, media_http);
-                } else if let Some(operation) = operation {
-                    client.cancel_backup_restore(operation);
+        AccountWorkerCommand::SignOutThroughSiblingsStep { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.sign_out_through_siblings_step().await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::SignOutAdminLeave { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.sign_out_admin_leave(&group_id);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::RemovedDeviceLeftoverChats { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.removed_device_leftover_chats(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::ChatsClosedToLinkedDevices { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.chats_closed_to_linked_devices(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::BeginRecoveryWords { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.begin_recovery_words(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::ConfirmRecoveryWords { answers, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.confirm_recovery_words(&answers).await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::CancelRecoveryWords { respond } => {
+            crate::client::boxed(move || async move {
+                client.cancel_recovery_words();
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, Ok(()), client);
+                true
+            })
+        }
+        AccountWorkerCommand::TurnOffBackups { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.turn_off_backups().await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::RunDueBackupPass { respond } => {
+            crate::client::boxed(move || async move {
+                if !respond.is_closed() {
+                    dispatch_backup_pass(client, media_http);
+                    let completion = media_http
+                        .history_blobs
+                        .backup
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(watch::Sender::subscribe);
+                    let _ = reply(respond, Ok(completion), client);
                 }
-            }
-            true
-        }),
-        AccountWorkerCommand::CancelBackupRestore { operation, respond } => Box::pin(async move {
-            let result = client.cancel_backup_restore(operation);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, Ok(result), client);
-            true
-        }),
-        AccountWorkerCommand::BackupRestoreStatus { respond } => Box::pin(async move {
-            let _ = reply(respond, Ok(client.backup_restore_status()), client);
-            true
-        }),
-        AccountWorkerCommand::WatchBackupRestore { respond } => Box::pin(async move {
-            let _ = reply(respond, Ok(client.watch_backup_restore()), client);
-            true
-        }),
+                true
+            })
+        }
+        AccountWorkerCommand::BeginBackupRestore { words, respond } => {
+            crate::client::boxed(move || async move {
+                if !respond.is_closed() {
+                    let result = client.begin_backup_restore(words);
+                    let operation = result.as_ref().ok().and_then(|status| status.operation);
+                    let delivered =
+                        respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                    if delivered.is_ok() && operation.is_some() {
+                        dispatch_backup_restore(client, media_http);
+                    } else if let Some(operation) = operation {
+                        client.cancel_backup_restore(operation);
+                    }
+                }
+                true
+            })
+        }
+        AccountWorkerCommand::CancelBackupRestore { operation, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.cancel_backup_restore(operation);
+                let _ =
+                    respond_diagnosed(shared, storage_permit.as_ref(), respond, Ok(result), client);
+                true
+            })
+        }
+        AccountWorkerCommand::BackupRestoreStatus { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, Ok(client.backup_restore_status()), client);
+                true
+            })
+        }
+        AccountWorkerCommand::WatchBackupRestore { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = reply(respond, Ok(client.watch_backup_restore()), client);
+                true
+            })
+        }
         AccountWorkerCommand::HistoryImportProvenance {
             group_id,
             event_id,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.history_import_provenance(&group_id, &event_id);
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
         AccountWorkerCommand::BackupHistoryAvailability { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let result = client.backup_history_availability(&group_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
         }
-        AccountWorkerCommand::BackupSettings { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.backup_settings(),
-                client,
-            );
-            true
-        }),
+        AccountWorkerCommand::BackupSettings { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.backup_settings(),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::AcknowledgeGroupCatchingUp { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
@@ -7782,7 +7967,7 @@ fn account_worker_command_future<'a>(
             })
         }
         AccountWorkerCommand::AcknowledgeGroupCommitUndelivered { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
@@ -7793,18 +7978,20 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::GroupCommitDelivery { group_id, respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.group_commit_delivery(&group_id),
-                client,
-            );
-            true
-        }),
+        AccountWorkerCommand::GroupCommitDelivery { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.group_commit_delivery(&group_id),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::GroupChangesNotDelivered { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 // The records answer only for a live group. See the Members
                 // arm: on-demand promotion for pipeline-abort leftovers.
                 let _ = client.runtime.ensure_group_hydrated(&group_id);
@@ -7818,24 +8005,26 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::GroupPendingCommit { group_id, respond } => Box::pin(async move {
-            // See the Members arm: on-demand promotion for pipeline-abort
-            // leftovers.
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.group_pending_commit(&group_id),
-                client,
-            );
-            true
-        }),
+        AccountWorkerCommand::GroupPendingCommit { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                // See the Members arm: on-demand promotion for pipeline-abort
+                // leftovers.
+                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.group_pending_commit(&group_id),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::AcknowledgeChangeNotDelivered {
             group_id,
             commit_id_hex,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let _ = client.runtime.ensure_group_hydrated(&group_id);
             let _ = respond_diagnosed(
                 shared,
@@ -7847,7 +8036,7 @@ fn account_worker_command_future<'a>(
             true
         }),
         AccountWorkerCommand::DismissHistoryNotice { notice_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let result = client.dismiss_history_notice(&notice_id);
                 // Announce the removal before the caller re-reads anything.
                 publish_account_level_changes(client, events, account_id_hex, account_label);
@@ -7859,7 +8048,7 @@ fn account_worker_command_future<'a>(
             welcome_id,
             token,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.confirm_group_rejoin(&welcome_id, &token).await;
             publish_client_pending_projection_updates(
                 client,
@@ -7874,7 +8063,7 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::DeclineGroupRejoin {
             welcome_id,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.decline_group_rejoin(&welcome_id);
             publish_client_pending_projection_updates(
                 client,
@@ -7885,59 +8074,63 @@ fn account_worker_command_future<'a>(
             let _ = reply(respond, result, client);
             true
         }),
-        AccountWorkerCommand::AcceptGroupInvite { group_id, respond } => Box::pin(async move {
-            let result = client.accept_group_invite(&group_id);
-            if result.is_ok() {
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
-            }
-            let retry_after_response = result.is_ok();
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            if retry_after_response {
-                client
-                    .retry_pending_push_registration_shares_best_effort()
-                    .await;
-            }
-            true
-        }),
-        AccountWorkerCommand::DeclineGroupInvite { group_id, respond } => Box::pin(async move {
-            // Declining leaves the group, which cannot be undone. A requester
-            // that stopped waiting (for example after the worker response
-            // deadline) reports the outcome as unknown and may have decided to
-            // accept since; running its queued decline now would leave a group
-            // the account meant to keep.
-            if respond.is_closed() {
-                return true;
-            }
-            let result = client.decline_group_invite(&group_id).await;
-            if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::AcceptGroupInvite { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.accept_group_invite(&group_id);
+                if result.is_ok() {
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let retry_after_response = result.is_ok();
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                if retry_after_response {
+                    client
+                        .retry_pending_push_registration_shares_best_effort()
+                        .await;
+                }
+                true
+            })
+        }
+        AccountWorkerCommand::DeclineGroupInvite { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                // Declining leaves the group, which cannot be undone. A requester
+                // that stopped waiting (for example after the worker response
+                // deadline) reports the outcome as unknown and may have decided to
+                // accept since; running its queued decline now would leave a group
+                // the account meant to keep.
+                if respond.is_closed() {
+                    return true;
+                }
+                let result = client.decline_group_invite(&group_id).await;
+                if result.is_ok() {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::SetGroupArchived {
             group_id,
             archived,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             // The archive projection events (ArchiveChanged chat-list
             // update + GroupStateUpdated) are published by the single
             // caller `MarmotAppRuntime::set_group_archived` after this
@@ -7955,7 +8148,7 @@ fn account_worker_command_future<'a>(
             group_id,
             member_ref,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.promote_admin(&group_id, &member_ref).await;
             if result.is_ok() {
                 publish_client_pending_projection_updates(
@@ -7979,7 +8172,7 @@ fn account_worker_command_future<'a>(
             group_id,
             member_ref,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.demote_admin(&group_id, &member_ref).await;
             if result.is_ok() {
                 publish_client_pending_projection_updates(
@@ -7999,32 +8192,34 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::SelfDemoteAdmin { group_id, respond } => Box::pin(async move {
-            let result = client.self_demote_admin(&group_id).await;
-            if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::SelfDemoteAdmin { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.self_demote_admin(&group_id).await;
+                if result.is_ok() {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::UpdateGroupProfile {
             group_id,
             name,
             description,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .update_group_profile(&group_id, name.as_deref(), description.as_deref())
                 .await;
@@ -8051,7 +8246,7 @@ fn account_worker_command_future<'a>(
             plaintext,
             media_type,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .update_group_image(&group_id, plaintext, &media_type)
                 .await;
@@ -8077,7 +8272,7 @@ fn account_worker_command_future<'a>(
             admission,
             group_id,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let permit = reserve_media_http(media_http);
             drop(admission);
             match client.prepare_group_image_download(&group_id).await {
@@ -8103,10 +8298,10 @@ fn account_worker_command_future<'a>(
             revision,
             attachments,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let _unit = unit.enter(WorkerUnit::Send);
             if let Some(queued) = queued {
-                queued.finish(TelemetryOutcome::Success);
+                (*queued).finish(TelemetryOutcome::Success);
             }
             let telemetry = shared.observer.performance().clone();
             let execution = telemetry.observe(RuntimeOp::SendExecution);
@@ -8121,7 +8316,7 @@ fn account_worker_command_future<'a>(
             let result = client
                 .send_message_draft_with_local_projection(
                     &group_id,
-                    revision,
+                    *revision,
                     attachments,
                     |update| {
                         if first_projection {
@@ -8158,7 +8353,7 @@ fn account_worker_command_future<'a>(
             group_id,
             payload,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let _unit = unit.enter(WorkerUnit::Send);
             send_message_on_worker(
                 client,
@@ -8181,7 +8376,7 @@ fn account_worker_command_future<'a>(
             group_id,
             intent,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let _unit = unit.enter(WorkerUnit::Send);
             let send_started_at = PerformanceTimer::start();
             shared.observer.performance().record(
@@ -8191,7 +8386,7 @@ fn account_worker_command_future<'a>(
             );
             let mut first_projection = true;
             client.send_telemetry = Some(shared.observer.performance().clone());
-            let result = match intent {
+            let result = match *intent {
                 AppMessageIntent::Reaction {
                     target_message_id,
                     emoji,
@@ -8259,7 +8454,7 @@ fn account_worker_command_future<'a>(
             group_id,
             reference,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.build_media_imeta_tag(&group_id, &reference).await;
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
@@ -8269,12 +8464,12 @@ fn account_worker_command_future<'a>(
             group_id,
             request,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let started_at = Instant::now();
             let permit = reserve_media_http(media_http);
             drop(admission);
             match client
-                .prepare_encrypted_media_upload_payload(&group_id, request)
+                .prepare_encrypted_media_upload_payload(&group_id, *request)
                 .await
             {
                 Ok((http, finish)) => spawn_media_http(
@@ -8311,7 +8506,7 @@ fn account_worker_command_future<'a>(
             reference,
             enqueued_at,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let telemetry = shared.observer.performance().clone();
             telemetry.record(
                 AppPerformanceOperation::MediaDownloadQueueWait,
@@ -8322,7 +8517,7 @@ fn account_worker_command_future<'a>(
             drop(admission);
             let preparation_started = PerformanceTimer::start();
             match client
-                .prepare_encrypted_media_download(&group_id, reference)
+                .prepare_encrypted_media_download(&group_id, *reference)
                 .await
             {
                 Ok(http) => {
@@ -8365,7 +8560,7 @@ fn account_worker_command_future<'a>(
             true
         }),
         AccountWorkerCommand::SecureDeleteExpiredPlaintext { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let result = client.secure_delete_expired_plaintext_for_group(&group_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
@@ -8375,7 +8570,7 @@ fn account_worker_command_future<'a>(
             group_id,
             message_id_hex,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             // The discard holds the client while it reports its update, so
             // the update waits for the call to return and goes out at that
             // quiescent point, before the reply.
@@ -8397,125 +8592,149 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::SweepExpiredRetention { now_ms, respond } => Box::pin(async move {
-            let result = client.sweep_expired_retention(now_ms);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::RetryGroupConvergence { group_id, respond } => Box::pin(async move {
-            let _unit = unit.enter(WorkerUnit::Convergence);
-            let result = client.retry_group_convergence(&group_id).await;
-            if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::PendingWelcomeDeliveries { respond } => Box::pin(async move {
-            let result = client.pending_welcome_deliveries();
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::InviteDeliveries { group_id, respond } => Box::pin(async move {
-            let result = client.invite_deliveries(group_id.as_ref());
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::SweepExpiredRetention { now_ms, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.sweep_expired_retention(now_ms);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::RetryGroupConvergence { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let _unit = unit.enter(WorkerUnit::Convergence);
+                let result = client.retry_group_convergence(&group_id).await;
+                if result.is_ok() {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    publish_app_runtime_group_state_updated(
+                        Emit::Quiescent(client),
+                        events,
+                        account_id_hex,
+                        account_label,
+                        &group_id,
+                    );
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::PendingWelcomeDeliveries { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.pending_welcome_deliveries();
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::InviteDeliveries { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.invite_deliveries(group_id.as_ref());
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::RedeliverWelcome {
             message_id_hex,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.redeliver_welcome(&message_id_hex).await;
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::DeviceLink { op, respond } => Box::pin(async move {
-            let result = client.device_link(op).await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::PublishKeyPackage { respond } => Box::pin(async move {
-            let result = async {
-                let key_package = client.publish_key_package().await?;
-                Ok(key_package.bytes().len())
-            }
-            .await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::PublishSetupKeyPackage { respond } => Box::pin(async move {
-            let started_at = PerformanceTimer::start();
-            let result = async {
-                let key_package = client.publish_setup_key_package().await?;
-                Ok(key_package.bytes().len())
-            }
-            .await;
-            shared.observer.performance().record(
-                AppPerformanceOperation::AccountInitialKeyPackagePublish,
-                started_at.elapsed(),
-                result.is_ok(),
-            );
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::RotateKeyPackage { respond } => Box::pin(async move {
-            let result = async {
-                let key_package = client.rotate_key_package().await?;
-                Ok(key_package.bytes().len())
-            }
-            .await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::WithdrawKeyPackageSlot { respond } => Box::pin(async move {
-            let result = client.withdraw_key_package_slot().await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::KeyPackageMaintenanceStatus { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.key_package_maintenance_status(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::DurablyOwnedKeyPackages { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.durably_owned_key_packages(),
-                client,
-            );
-            true
-        }),
-        AccountWorkerCommand::MaintenanceStatus { group_id, respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.maintenance_status(&group_id),
-                client,
-            );
-            true
-        }),
+        AccountWorkerCommand::DeviceLink { op, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.device_link(op).await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::PublishKeyPackage { respond } => {
+            crate::client::boxed(move || async move {
+                let result = async {
+                    let key_package = client.publish_key_package().await?;
+                    Ok(key_package.bytes().len())
+                }
+                .await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::PublishSetupKeyPackage { respond } => {
+            crate::client::boxed(move || async move {
+                let started_at = PerformanceTimer::start();
+                let result = crate::client::boxed(|| async {
+                    let key_package = client.publish_setup_key_package().await?;
+                    Ok::<_, AppError>(key_package.bytes().len())
+                })
+                .await;
+                shared.observer.performance().record(
+                    AppPerformanceOperation::AccountInitialKeyPackagePublish,
+                    started_at.elapsed(),
+                    result.is_ok(),
+                );
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::RotateKeyPackage { respond } => {
+            crate::client::boxed(move || async move {
+                let result = async {
+                    let key_package = client.rotate_key_package().await?;
+                    Ok(key_package.bytes().len())
+                }
+                .await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::WithdrawKeyPackageSlot { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.withdraw_key_package_slot().await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::KeyPackageMaintenanceStatus { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.key_package_maintenance_status(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::DurablyOwnedKeyPackages { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.durably_owned_key_packages(),
+                    client,
+                );
+                true
+            })
+        }
+        AccountWorkerCommand::MaintenanceStatus { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.maintenance_status(&group_id),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::ScheduleManualSelfUpdate { group_id, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
@@ -8529,23 +8748,25 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::ReconnectRelay {
             canonical_url,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client.reconnect_relay(canonical_url).await;
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::PeriodicMaintenancePolicy { respond } => Box::pin(async move {
-            let _ = respond_diagnosed(
-                shared,
-                storage_permit.as_ref(),
-                respond,
-                client.periodic_maintenance_policy(),
-                client,
-            );
-            true
-        }),
+        AccountWorkerCommand::PeriodicMaintenancePolicy { respond } => {
+            crate::client::boxed(move || async move {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit.as_ref(),
+                    respond,
+                    client.periodic_maintenance_policy(),
+                    client,
+                );
+                true
+            })
+        }
         AccountWorkerCommand::SetPeriodicMaintenancePolicy { policy, respond } => {
-            Box::pin(async move {
+            crate::client::boxed(move || async move {
                 let _ = respond_diagnosed(
                     shared,
                     storage_permit.as_ref(),
@@ -8556,45 +8777,53 @@ fn account_worker_command_future<'a>(
                 true
             })
         }
-        AccountWorkerCommand::PauseMaintenance { respond } => Box::pin(async move {
-            client.pause_maintenance();
-            let _ = reply(respond, Ok(()), client);
-            true
-        }),
-        AccountWorkerCommand::ResumeMaintenance { respond } => Box::pin(async move {
-            client.resume_maintenance();
-            let _ = reply(respond, Ok(()), client);
-            true
-        }),
-        AccountWorkerCommand::RunDueMaintenance { respond } => Box::pin(async move {
-            let result = client.run_due_maintenance().await;
-            publish_settled_invitations(client, events, account_id_hex, account_label);
-            if result.is_ok() {
-                publish_client_pending_projection_updates(
-                    client,
-                    events,
-                    account_id_hex,
-                    account_label,
-                );
-                // A host that drives maintenance itself starts the history
-                // blobs it made due, as the periodic pass does.
-                dispatch_history_blobs(client, media_http);
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::SharePushRegistration { respond } => Box::pin(async move {
-            let result = client.share_push_registration().await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::PauseMaintenance { respond } => {
+            crate::client::boxed(move || async move {
+                client.pause_maintenance();
+                let _ = reply(respond, Ok(()), client);
+                true
+            })
+        }
+        AccountWorkerCommand::ResumeMaintenance { respond } => {
+            crate::client::boxed(move || async move {
+                client.resume_maintenance();
+                let _ = reply(respond, Ok(()), client);
+                true
+            })
+        }
+        AccountWorkerCommand::RunDueMaintenance { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.run_due_maintenance().await;
+                publish_settled_invitations(client, events, account_id_hex, account_label);
+                if result.is_ok() {
+                    publish_client_pending_projection_updates(
+                        client,
+                        events,
+                        account_id_hex,
+                        account_label,
+                    );
+                    // A host that drives maintenance itself starts the history
+                    // blobs it made due, as the periodic pass does.
+                    dispatch_history_blobs(client, media_http);
+                }
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::SharePushRegistration { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.share_push_registration().await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
         AccountWorkerCommand::UpsertPushRegistration {
             platform,
             raw_token,
             server_pubkey_hex,
             relay_hint,
             respond,
-        } => Box::pin(async move {
+        } => crate::client::boxed(move || async move {
             let result = client
                 .upsert_and_share_push_registration(
                     platform,
@@ -8606,62 +8835,75 @@ fn account_worker_command_future<'a>(
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::ClearPushRegistration { respond } => Box::pin(async move {
-            let result = client.clear_and_share_push_registration().await;
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::SetNativePushEnabled { enabled, respond } => Box::pin(async move {
-            let result = client
-                .app
-                .set_native_push_enabled(&client.state.label, enabled);
-            let should_retry = result.is_ok();
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            if should_retry {
-                client
-                    .retry_pending_push_registration_shares_best_effort()
-                    .await;
-            }
-            true
-        }),
+        AccountWorkerCommand::ClearPushRegistration { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.clear_and_share_push_registration().await;
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::SetNativePushEnabled { enabled, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client
+                    .app
+                    .set_native_push_enabled(&client.state.label, enabled);
+                let should_retry = result.is_ok();
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                if should_retry {
+                    client
+                        .retry_pending_push_registration_shares_best_effort()
+                        .await;
+                }
+                true
+            })
+        }
         AccountWorkerCommand::RemovePushRegistration {
             registration,
             respond,
-        } => Box::pin(async move {
-            let result = client.remove_push_registration(registration).await;
+        } => crate::client::boxed(move || async move {
+            let result = client.remove_push_registration(*registration).await;
             let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
             true
         }),
-        AccountWorkerCommand::GroupPushDebugInfo { group_id, respond } => Box::pin(async move {
-            // See the Members arm: on-demand promotion for pipeline-abort
-            // leftovers.
-            let _ = client.runtime.ensure_group_hydrated(&group_id);
-            let result = client.group_push_debug_info(&group_id);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::RetryPushRegistration { respond } => Box::pin(async move {
-            let pending = client
-                .retry_pending_push_registration_shares_best_effort()
-                .await;
-            let _ = reply(respond, pending, client);
-            true
-        }),
-        AccountWorkerCommand::DeleteAuditLog { path, respond } => Box::pin(async move {
-            let result = client.rotate_audit_log_if_active(&path);
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            true
-        }),
-        AccountWorkerCommand::ApplyAuditLogSetting { respond } => Box::pin(async move {
-            let result = client.app.audit_log_settings().map(|settings| {
-                if marmot_forensics::ForensicRecorder::is_enabled(&client.audit) != settings.enabled
-                {
-                    client.set_audit_recording(settings.enabled);
-                }
-            });
-            let _ = reply(respond, result, client);
-            true
-        }),
+        AccountWorkerCommand::GroupPushDebugInfo { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                // See the Members arm: on-demand promotion for pipeline-abort
+                // leftovers.
+                let _ = client.runtime.ensure_group_hydrated(&group_id);
+                let result = client.group_push_debug_info(&group_id);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::RetryPushRegistration { respond } => {
+            crate::client::boxed(move || async move {
+                let pending = client
+                    .retry_pending_push_registration_shares_best_effort()
+                    .await;
+                let _ = reply(respond, pending, client);
+                true
+            })
+        }
+        AccountWorkerCommand::DeleteAuditLog { path, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.rotate_audit_log_if_active(&path);
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::ApplyAuditLogSetting { respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.app.audit_log_settings().map(|settings| {
+                    if marmot_forensics::ForensicRecorder::is_enabled(&client.audit)
+                        != settings.enabled
+                    {
+                        client.set_audit_recording(settings.enabled);
+                    }
+                });
+                let _ = reply(respond, result, client);
+                true
+            })
+        }
     }
 }
 
@@ -8819,7 +9061,7 @@ async fn publish_next_local_submission(
 async fn send_message_on_worker(
     client: &mut AppClient,
     enqueued_at: PerformanceTimer,
-    queued: Option<Observation>,
+    queued: Option<Box<Observation>>,
     group_id: GroupId,
     payload: Vec<u8>,
     respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -8830,7 +9072,7 @@ async fn send_message_on_worker(
     storage_permit: Option<crate::DiagnosticsPermit>,
 ) {
     if let Some(queued) = queued {
-        queued.finish(TelemetryOutcome::Success);
+        (*queued).finish(TelemetryOutcome::Success);
     }
     let execution = shared
         .observer
@@ -9504,7 +9746,8 @@ fn convergence_settlement_delay(app: &MarmotApp) -> Duration {
 fn startup_hydration_batch_test_delay(app: &MarmotApp) -> Duration {
     if cfg!(feature = "test-policy-overrides") {
         Duration::from_millis(
-            app.config
+            app.inner
+                .config
                 .dev_startup_hydration_batch_delay_ms
                 .unwrap_or_default(),
         )
@@ -9516,7 +9759,8 @@ fn startup_hydration_batch_test_delay(app: &MarmotApp) -> Duration {
 fn scheduled_convergence_test_delay(app: &MarmotApp) -> Duration {
     if cfg!(feature = "test-policy-overrides") {
         Duration::from_millis(
-            app.config
+            app.inner
+                .config
                 .dev_scheduled_convergence_delay_ms
                 .unwrap_or_default(),
         )
@@ -10747,7 +10991,7 @@ mod tests {
                 .try_send(AccountWorkerCommand::CaptureConversation {
                     queued: None,
                     group_id: GroupId::new(vec![1; 16]),
-                    query: Default::default(),
+                    query: Box::default(),
                     store_epoch: vec![],
                     observer: None,
                     respond,
@@ -12075,7 +12319,7 @@ mod tests {
                 app: app.clone(),
                 account_label: "alice".into(),
                 account_id_hex: account.account_id_hex.clone(),
-                relay_plane: app.relay_plane.clone(),
+                relay_plane: app.inner.relay_plane.clone(),
                 events,
                 lifecycle: shared.lifecycle(),
                 shared: shared.clone(),

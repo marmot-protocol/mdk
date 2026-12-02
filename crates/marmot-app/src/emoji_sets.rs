@@ -767,6 +767,7 @@ impl MarmotApp {
         // The event budget scales with the relays queried, so one relay's
         // answers cannot crowd out another's newer versions.
         let fetched = self
+            .inner
             .relay_plane
             .fetch_public_events(
                 context.set_read_endpoints.clone(),
@@ -828,6 +829,7 @@ impl MarmotApp {
         let author = PublicKey::from_hex(&context.account_id_hex)
             .map_err(|_| invalid("invalid account identity"))?;
         let fetched = self
+            .inner
             .relay_plane
             .fetch_public_events(
                 context.endpoints.clone(),
@@ -1042,7 +1044,7 @@ impl MarmotApp {
         };
         // A cancellation in the poll that finished the downloads still wins
         // over a failed result.
-        if install_cancelled(&control.cancelled, &self.emoji_install_stop) {
+        if install_cancelled(&control.cancelled, &self.inner.emoji_install_stop) {
             return Err(AppError::EmojiSetInstallCancelled);
         }
         if kept.is_empty() {
@@ -1063,7 +1065,10 @@ impl MarmotApp {
         };
         let installed_count = kept.len().try_into().unwrap_or(u32::MAX);
         let writer = storage.clone();
-        let (cancelled, stopped) = (control.cancelled.clone(), self.emoji_install_stop.clone());
+        let (cancelled, stopped) = (
+            control.cancelled.clone(),
+            self.inner.emoji_install_stop.clone(),
+        );
         let (outcome, installed) = write_holding_guard(guard, move || {
             // The write starts here, however long the task waited for the
             // blocking pool: the last point a cancellation or shutdown can
@@ -1235,7 +1240,7 @@ impl MarmotApp {
         // before the caller's `select!` looks at the control again.
         let mut downloads = futures::stream::iter(urls)
             .map(|(index, url)| async move {
-                if install_cancelled(&control.cancelled, &self.emoji_install_stop) {
+                if install_cancelled(&control.cancelled, &self.inner.emoji_install_stop) {
                     return (index, (Err(AppEmojiSkipReason::DownloadFailed), 0));
                 }
                 (index, self.download_emoji(&url).await)
@@ -1360,6 +1365,7 @@ impl MarmotApp {
     ) -> Result<bool, AppError> {
         let max_events = MAX_REPLACEABLE_VERSIONS_PER_FETCH.saturating_mul(endpoints.len().max(1));
         let events = self
+            .inner
             .relay_plane
             .fetch_public_events(endpoints, vec![filter], max_events)
             .await
@@ -1417,6 +1423,7 @@ impl MarmotApp {
                     .limit(limit);
                 async move {
                     let read = self
+                        .inner
                         .relay_plane
                         .fetch_public_events(endpoints, vec![filter], limit.saturating_mul(relays))
                         .await;
@@ -1452,7 +1459,7 @@ impl MarmotApp {
     async fn emoji_install_stopped(&self, control: &EmojiSetInstallControl) {
         tokio::select! {
             () = control.cancelled.cancelled() => {}
-            () = self.emoji_install_stop.cancelled() => control.cancel(),
+            () = self.inner.emoji_install_stop.cancelled() => control.cancel(),
         }
     }
 
@@ -1460,11 +1467,12 @@ impl MarmotApp {
     /// when the runtime shuts down and when storage closes, so a backgrounded
     /// host never keeps downloading or writes after close.
     pub(crate) fn stop_emoji_set_installs(&self) {
-        self.emoji_install_stop.cancel();
+        self.inner.emoji_install_stop.cancel();
     }
 
     fn emoji_set_mutation_lock(&self, account_label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.emoji_set_mutation_locks
+        self.inner
+            .emoji_set_mutation_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(account_label.to_owned())

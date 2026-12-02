@@ -401,7 +401,9 @@ pub(super) async fn run(
                         let response = current
                             .rpc(&shared, &mut context, "sign_event", vec![payload])
                             .await?;
-                        protocol::signed_response(&unsigned, response).map(Reply::Signed)
+                        protocol::signed_response(&unsigned, response)
+                            .map(Box::new)
+                            .map(Reply::Signed)
                     }
                     Operation::Crypto(method, params) => {
                         current.connect(&shared, &mut context).await?;

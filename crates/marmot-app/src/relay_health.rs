@@ -464,7 +464,7 @@ impl crate::MarmotApp {
         let lists = self.account_relay_list_status(label)?;
         Ok(account_relay_health(
             &lists,
-            |urls| self.relay_plane.classify_relay_endpoints(urls),
+            |urls| self.inner.relay_plane.classify_relay_endpoints(urls),
             checks,
         ))
     }

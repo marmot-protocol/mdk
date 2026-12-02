@@ -844,7 +844,8 @@ impl SendStaging {
     ) -> Result<Self, AppError> {
         let storage = app.account_storage(account)?;
         let media = app.account_media_store(account, &storage)?;
-        let fallback_policy = crate::runtime::attachment_controls::default_policy(&app.config);
+        let fallback_policy =
+            crate::runtime::attachment_controls::default_policy(&app.inner.config);
         Self::open_with_handles(
             storage,
             media,
@@ -918,7 +919,7 @@ pub(crate) fn send_disk_policy(
     app: &MarmotApp,
     storage: &SqliteAccountStorage,
 ) -> Result<DiskPolicy, AppError> {
-    let fallback = crate::runtime::attachment_controls::default_policy(&app.config);
+    let fallback = crate::runtime::attachment_controls::default_policy(&app.inner.config);
     send_disk_policy_with_fallback(storage, &fallback)
 }
 

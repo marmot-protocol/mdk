@@ -786,7 +786,7 @@ impl AppClient {
 
     fn current_coverage_routes(&self) -> Vec<CurrentRoute> {
         let routing = self.routing.snapshot();
-        let operated = &self.app.config.deployment.recovery_operated_relays;
+        let operated = &self.app.inner.config.deployment.recovery_operated_relays;
         let current =
             |route, group_id, endpoints: &[cgka_traits::TransportEndpoint], goal_until| {
                 let admitted = self.adapter.recovery_admitted_endpoints(endpoints);
