@@ -981,8 +981,11 @@ impl TransportAdapter for RecordingAdapter {
         Ok(None)
     }
 
+    /// Measured only once a test gives Welcomes limits to be judged by, so
+    /// no other test's audit gains `welcome_event_size` rows.
     fn event_len(&self, message: &TransportMessage) -> Option<usize> {
-        Some(message.payload.len())
+        let judged = !self.inner.welcome_too_large.lock().unwrap().is_empty();
+        judged.then_some(message.payload.len())
     }
 
     async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
