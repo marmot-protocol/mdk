@@ -96,7 +96,7 @@ pub use maintenance::{
     PendingKeyPackageReplacement, PeriodicMaintenancePolicy, PostJoinHistoryFetch,
     PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome, RetainedKeyPackagePrivateMaterial,
     SendMaintenanceDisposition, SignedPublicationArtifact, SystemWallClock,
-    TransportFanoutAttemptState, TransportFanoutTarget, WallClock,
+    TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget, WallClock,
 };
 pub use message::{
     MessageRecord, MessageState, OwnApplicationConvergenceStamp, OwnCommitConvergenceStamp,

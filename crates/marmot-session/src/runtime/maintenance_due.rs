@@ -362,7 +362,7 @@ where
 
     fn transport_fanouts_due(&self, due: &mut MaintenanceDue) -> AccountResult<()> {
         let mut confirmed = None::<Vec<cgka_traits::MessageId>>;
-        for fanout in self.session.transport_fanouts()? {
+        for fanout in self.session.transport_fanout_schedules()? {
             // A detached Welcome wave owns its reserved fanout until it
             // finishes or is abandoned (`finish_transport_fanout` skips it),
             // so its unattempted targets must not wake maintenance every 15 s

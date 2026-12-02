@@ -5235,7 +5235,7 @@ where
     pub fn group_maintenance_rows(&self) -> AccountResult<GroupMaintenanceRows> {
         let mut rows = GroupMaintenanceRows::default();
         let mut names_an_evolution = false;
-        for fanout in self.session.transport_fanouts()? {
+        for fanout in self.session.group_transport_fanouts()? {
             names_an_evolution |= fanout.evolution_id.is_some();
             if let Some(group_id) = fanout.group_id.clone() {
                 rows.fanouts.entry(group_id).or_default().push(fanout);
