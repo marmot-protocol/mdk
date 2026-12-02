@@ -277,6 +277,7 @@ TakeReconnect(r) ==
         IF TrackWitnesses
            /\ ((deferredWitness = "Deferred1" /\ r = 1)
                \/ (deferredWitness = "Deferred2" /\ r = 2))
+           /\ spellSince[r] > 0 /\ cooldownActive[r] /\ probeSpell[r] # spellSince[r]
         THEN "Executed"
         ELSE deferredWitness
     /\ IF spellSince[r] > 0 /\ cooldownActive[r]
@@ -337,12 +338,11 @@ SpawnBackgroundLane(r) ==
                    connRefreshedRelay,
                    passDrainedRelay>>
 
-(* Mirrors `quantum::settle(Advanced | NoProgress)` (`relay_answered_tx`) +
-   `finish_background_lane` + `apply_lane_outcome` (`settle_reconnect_probe`). *)
-FinishLaneAnswered(r) ==
-    /\ passState = "None"
-    /\ InFlight(r)
-    /\ reachable[r]
+(* Shared answered-lane settlement body (`quantum::settle(Advanced | NoProgress)`
+   -> `relay_answered_tx` + `finish_background_lane` + `apply_lane_outcome`
+   (`settle_reconnect_probe`)). Used both during normal background completion
+   and when `drain_lanes` joins a lane that already answered before cancellation. *)
+ApplyLaneAnswered(r) ==
     /\ spellSince' = [spellSince EXCEPT ![r] = 0]
     /\ cooldownActive' = [cooldownActive EXCEPT ![r] = FALSE]
     /\ laneCount' = [laneCount EXCEPT ![r] = laneCount[r] - 1]
@@ -352,6 +352,13 @@ FinishLaneAnswered(r) ==
     /\ probeArmed' = [probeArmed EXCEPT ![r] = FALSE]
     /\ probeSpentGen' = [probeSpentGen EXCEPT ![r] = 0]
     /\ probesInSpellGen' = [probesInSpellGen EXCEPT ![r] = 0]
+
+(* Normal background lane completion with an answered outcome. *)
+FinishLaneAnswered(r) ==
+    /\ passState = "None"
+    /\ InFlight(r)
+    /\ reachable[r]
+    /\ ApplyLaneAnswered(r)
     /\ UNCHANGED <<reachable, secondSpellUsed,
                    connGen, seenConnGen,
                    queuedReconnect, reconnectSignals,
@@ -364,11 +371,11 @@ FinishLaneAnswered(r) ==
 (* Shared settlement body for `Unreachable` and `RateLimited`
    (`quantum::settle(Unreachable | RateLimited)` -> `relay_cool_down_tx` +
    `finish_background_lane` + `apply_lane_outcome`):
-   - Preserves existing `spellSince[r]` via `COALESCE`, or starts spell 2 when
-     `spellSince[r] = 0` (`secondSpellUsed`).
+   - Preserves existing `spellSince[r]` via `COALESCE`, or starts spell 2 on
+     relay 1 when `spellSince[1] = 0` (`secondSpellUsed`).
    - Spends the reconnect probe ONLY when `laneConnGen[r] = seenConnGen`. *)
 ApplyLaneCooldown(r) ==
-    /\ (spellSince[r] > 0 \/ secondSpellUsed)
+    /\ (spellSince[r] > 0 \/ (r = 1 /\ secondSpellUsed))
     /\ spellSince' = [spellSince EXCEPT ![r] = IF spellSince[r] > 0 THEN spellSince[r] ELSE 2]
     /\ cooldownActive' = [cooldownActive EXCEPT ![r] = TRUE]
     /\ laneCount' = [laneCount EXCEPT ![r] = laneCount[r] - 1]
@@ -463,6 +470,24 @@ DrainLaneCancelled(r) ==
                    deferredWitness,
                    connRefreshedRelay>>
 
+(* Mirrors `drain_lanes` (`recovery_runner.rs:1968-1984`) joining a background
+   lane that had already answered before observing cancellation, applying its
+   answered outcome through `finish_background_lane` while draining. *)
+DrainLaneAnswered(r) ==
+    /\ passState = "Draining"
+    /\ InFlight(r)
+    /\ reachable[r]
+    /\ ApplyLaneAnswered(r)
+    /\ passDrainedRelay' =
+        IF TrackWitnesses /\ passDrainedRelay = 0 THEN r ELSE passDrainedRelay
+    /\ UNCHANGED <<reachable, secondSpellUsed,
+                   connGen, seenConnGen,
+                   queuedReconnect, reconnectSignals,
+                   passState, passPreemptions,
+                   pendingReconnect, deferredWitness,
+                   midFlightSurvivedRelay,
+                   connRefreshedRelay>>
+
 (* Mirrors `drain_lanes` completing and entering `self.serve(request)`. *)
 FinishDrainLanes ==
     /\ passState = "Draining"
@@ -514,7 +539,7 @@ PassRunStepCooldown(r) ==
     /\ seenConnGen = connGen
     /\ \A q \in Relays : ~queuedReconnect[q]
     /\ ~CooldownBlocks(r)
-    /\ (spellSince[r] > 0 \/ secondSpellUsed)
+    /\ (spellSince[r] > 0 \/ (r = 1 /\ secondSpellUsed))
     /\ LET ps == ProbeSince(r)
        IN /\ IF ps # 0
              THEN /\ probesInSpellGen' =
@@ -569,6 +594,7 @@ Next ==
         \/ FinishLaneUnreachable(r)
         \/ FinishLaneRateLimited(r)
         \/ DrainLaneCancelled(r)
+        \/ DrainLaneAnswered(r)
         \/ PassRunStepAnswered(r)
         \/ PassRunStepCooldown(r)
 
@@ -584,7 +610,7 @@ Fairness ==
         /\ SF_vars(TakeReconnect(r))
         /\ SF_vars(SpawnBackgroundLane(r))
         /\ WF_vars(FinishLaneAnswered(r) \/ FinishLaneUnreachable(r) \/ FinishLaneRateLimited(r))
-        /\ WF_vars(DrainLaneCancelled(r))
+        /\ WF_vars(DrainLaneCancelled(r) \/ DrainLaneAnswered(r))
 
 (* Network reachability assumption: every relay eventually becomes reachable. *)
 EventualReachability ==
@@ -693,7 +719,9 @@ PassPreemptionEventuallyCompletes ==
 (* ---- Reachability witnesses (negated invariants; must be violated by TLC) ---- *)
 
 NoMidFlightConnRefreshSurvivesOldLane ==
-    \A r \in Relays : ~(midFlightSurvivedRelay = r /\ spellSince[r] = 0)
+    \A r \in Relays :
+        ~(midFlightSurvivedRelay = r /\ probeArmed[r] /\ InFlight(r)
+          /\ laneProbeSince[r] > 0 /\ laneConnGen[r] = seenConnGen)
 
 NoConnRestoredRefreshesSpentProbe ==
     \A r \in Relays :
@@ -709,6 +737,6 @@ NoConcurrentTwoLanes ==
     ~(laneCount[1] = 1 /\ laneCount[2] = 1)
 
 NoSecondSpellProbe ==
-    \A r \in Relays : ~(InFlight(r) /\ laneProbeSince[r] >= 2)
+    ~(InFlight(1) /\ laneProbeSince[1] >= 2)
 
 =============================================================================

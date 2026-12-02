@@ -26,7 +26,11 @@ stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ
 output = args.out.resolve() / stamp
 output.mkdir(parents=True)
 model = (worktree / "formal/liveness/RecoveryLaneScheduling.tla").read_text()
-jar = (args.jar or worktree / "target/tla/tla2tools-v1.7.4.jar").resolve()
+env_jar = os.environ.get("TLA2TOOLS_JAR")
+jar = (
+    args.jar
+    or (Path(env_jar) if env_jar else worktree / "target/tla/tla2tools-v1.7.4.jar")
+).resolve()
 jar_sha256 = hashlib.sha256(jar.read_bytes()).hexdigest()
 if jar_sha256 != "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88":
     raise SystemExit("Use the repository-pinned TLC v1.7.4 jar; run just _tla-tools first")
@@ -314,7 +318,7 @@ liveness_mutations = [
     ),
     (
         "no-drain-lanes-liveness",
-        "        /\\ WF_vars(DrainLaneCancelled(r))",
+        "        /\\ WF_vars(DrainLaneCancelled(r) \\/ DrainLaneAnswered(r))",
         "        /\\ TRUE",
         "PassPreemptionEventuallyCompletes",
     ),
