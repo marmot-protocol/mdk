@@ -82,8 +82,9 @@ no merge queue. The shipping flow is:
    `Required CI` already passed before the freeze are not retroactively invalidated by GitHub, so step 3 /
    `land-change` Step 7 also checks `origin/tree-state:state.json` before merging, and PRs blocked during a freeze
    need `Re-run all jobs` once `tree-state` returns to `"green"`).
-3. **Squash-merge (only when told to land):** `master` requires `Required CI`, any `CODEOWNERS` approvals, and a branch
-   up to date with `master`, so a ready PR can merge a minute after it opens: finish step 1 before opening it.
+3. **Squash-merge (only when told to land):** `master` requires `Required CI`, signed commits, and a branch up to date
+   with `master` (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is `REVIEW_REQUIRED` or
+   `CHANGES_REQUESTED`). A ready PR can merge a minute after it opens: finish step 1 before opening it.
    Agents stop at a green PR unless the user told them to land it (`.agents/skills/land-change`). Unless labelled
    `tree-fix` or `revert`, confirm `origin/tree-state:state.json` is `"green"` right before merging, confirm
    `headRefOid` matches the reviewed head, and run `gh pr merge <pr> --squash --match-head-commit <sha>`; never

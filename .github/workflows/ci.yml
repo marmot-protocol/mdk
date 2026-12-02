@@ -6,8 +6,8 @@ name: CI
 # record). Changes to binding inputs also generate the C header and references.
 # External/fork pull requests, `ci:full`
 # pull requests, `workflow_dispatch`, and `workflow_call` runs execute the full
-# CI matrix (`.github/CODEOWNERS` protects `.github/` so fork PRs cannot edit
-# this workflow without owner review). Post-merge verification runs
+# CI matrix (`.github/CODEOWNERS` auto-requests owners for visibility on `.github/`
+# edits, without blocking merges while `require_code_owner_review` is off). Post-merge verification runs
 # continuously on `master` (advancing `canary`). Master pushes refresh Rust
 # caches only when a rust-cache input changes.
 #
@@ -196,7 +196,7 @@ jobs:
       # with authoritative write, maintain, or admin repository permission
       # qualify for the fast static PR gate. External/fork PRs, read-only org
       # members, and unavailable permission checks all fail closed into full CI.
-      # `.github/CODEOWNERS` requires owner review for any change to `.github/`.
+      # `.github/CODEOWNERS` auto-requests owner visibility for any change to `.github/`.
       - name: Classify PR trust
         id: trust
         env:

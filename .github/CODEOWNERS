@@ -1,13 +1,12 @@
-# Changes to CI, release automation and the toolchain inputs that release
-# builds trust need approval from one of these owners (the "Safe Master"
-# ruleset requires code-owner review). These files decide what CI runs, what
-# counts as passing, and what gets published, so a PR must not be able to
-# change them and judge itself. Owner review gates merging only: a
-# same-repository PR's edited workflow still runs before anyone approves it.
+# Changes to CI, release automation, and the toolchain inputs that release
+# builds trust auto-request one of these owners for visibility/notification.
+# While `require_code_owner_review` is disabled on `master`, these entries do
+# not gate merges: a PR can edit workflows or scripts and judge itself unless
+# maintainers review `.github/` diffs by hand (or re-enable code-owner review).
 #
-# The root Cargo.toml is owned because it sets dependency sources and the
-# release profile. Ordinary source changes, including Cargo.lock, need no
-# owner review.
+# The root Cargo.toml is listed because it sets dependency sources and the
+# release profile. Ordinary source changes, including Cargo.lock, omit owner
+# notifications.
 
 /.github/                    @erskingardner @Datawav @dannym-arx @mubarakcoded
 /scripts/                    @erskingardner @Datawav @dannym-arx @mubarakcoded
@@ -22,7 +21,7 @@
 
 # Binding packaging: the scripts and settings that build, package and
 # validate published bindings, not the code they ship. Rust, Kotlin and Swift
-# source, like the rest of the workspace, needs no owner review.
+# source, like the rest of the workspace, omits owner notifications.
 /crates/marmot-c/*.sh                 @erskingardner @Datawav @dannym-arx @mubarakcoded
 /crates/marmot-c/*.pc.in              @erskingardner @Datawav @dannym-arx @mubarakcoded
 /crates/marmot-c/cbindgen.toml        @erskingardner @Datawav @dannym-arx @mubarakcoded
