@@ -1523,17 +1523,20 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
     let mut collection_start = None;
     let mut histogram_start = None;
     let mut telemetry = AppPerformanceTelemetry::default();
-    // The second sample replaces the source with a lower precise sum but unchanged
-    // rounded sum and count. It must establish a new baseline even at that precision.
-    for (step, (replace, sample_us, precise, expected_count, expected_ms)) in [
-        (false, 1_500, true, 0, 0),
-        (true, 1_250, true, 0, 0),
-        (false, 1_000, true, 1, 1),
-        (false, 1_000, true, 2, 2),
-        (false, 0, false, 0, 0),
-        (false, 1_000, false, 1, 1),
-        (false, 0, true, 0, 0),
-        (false, 500, true, 1, 0),
+    // Step 1 replaces the source with a lower precise sum but unchanged rounded
+    // sum and count, so it must establish a new baseline even at that precision.
+    // Steps 4-5 alternate to the public one-shot rounded snapshot and steps 6-7
+    // return to the periodic precise snapshot. Neither switch is a reset: the
+    // count stays cumulative and only the rounded exports omit the exact sum.
+    for (step, (replace, sample_us, precise, expected_count, expected_sum)) in [
+        (false, 1_500, true, 0, Some(0)),
+        (true, 1_250, true, 0, Some(0)),
+        (false, 1_000, true, 1, Some(1)),
+        (false, 1_000, true, 2, Some(2)),
+        (false, 0, false, 2, None),
+        (false, 1_000, false, 3, None),
+        (false, 0, true, 3, Some(3)),
+        (false, 500, true, 4, Some(3)),
     ]
     .into_iter()
     .enumerate()
@@ -1585,7 +1588,9 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
             .get(metric_names::APP_START_DURATION)
             .copied()
             .unwrap_or(started.default);
-        if matches!(step, 0 | 1 | 4 | 6) {
+        // Only the genuine source replacement at step 1 starts a new histogram.
+        // Both precision switches keep the original start time.
+        if matches!(step, 0 | 1) {
             assert!(before_capture <= app_start && app_start <= after_capture);
             histogram_start = Some(app_start);
         } else {
@@ -1623,7 +1628,15 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
             panic!("expected histogram");
         };
         assert_eq!(hist.bucket_counts.iter().sum::<u64>(), expected_count);
-        assert_eq!(hist.sum_ms, expected_ms);
+        assert_eq!(
+            started
+                .omitted_sums
+                .contains(metric_names::APP_START_DURATION),
+            expected_sum.is_none()
+        );
+        if let Some(expected_ms) = expected_sum {
+            assert_eq!(hist.sum_ms, expected_ms);
+        }
         #[cfg(feature = "otlp-export")]
         {
             use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
@@ -1671,7 +1684,10 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
                 epoch_ns(expected_start)
             );
             assert_eq!(app.data_points[0].count, expected_count);
-            assert_eq!(app.data_points[0].sum, Some(expected_ms as f64));
+            assert_eq!(
+                app.data_points[0].sum,
+                expected_sum.map(|expected_ms| expected_ms as f64)
+            );
         }
         // An absent optional source must not discard its baseline.
         let mut absent = exporter.build_batch(None).await;

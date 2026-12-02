@@ -1947,6 +1947,9 @@ fn export_performance_snapshot(
 struct ExportStartTimes {
     default: std::time::SystemTime,
     histograms: std::collections::BTreeMap<&'static str, std::time::SystemTime>,
+    // Histograms whose exact period sum is unavailable for this export. OTLP
+    // omits `sum` for these while keeping their cumulative count and start time.
+    omitted_sums: std::collections::BTreeSet<&'static str>,
 }
 
 #[cfg(any(test, feature = "otlp-export"))]
@@ -1955,6 +1958,7 @@ impl ExportStartTimes {
         Self {
             default: started,
             histograms: Default::default(),
+            omitted_sums: Default::default(),
         }
     }
 }
@@ -1967,6 +1971,10 @@ struct ExportCollectionPeriod {
     previous: RelayTelemetryExportBatch,
     baseline_sums_us: crate::app_telemetry::DurationSums,
     previous_sums_us: crate::app_telemetry::DurationSums,
+    // Every app/runtime histogram this period has seen with microsecond sums.
+    // Unlike the two maps above, this survives a genuine reset so a rounded
+    // snapshot after the reset is still recognised as a precise series.
+    precise_histograms: std::collections::BTreeSet<&'static str>,
 }
 
 /// Opt-in exporter that pushes relay telemetry to a first-party OTLP collector.
@@ -2169,7 +2177,8 @@ mod otlp {
                                 start_time_unix_nano: start_ns,
                                 time_unix_nano: now_ns,
                                 count,
-                                sum: Some(histogram.sum_ms as f64),
+                                sum: (!started.omitted_sums.contains(point.name))
+                                    .then_some(histogram.sum_ms as f64),
                                 bucket_counts,
                                 explicit_bounds: histogram
                                     .bounds_ms
@@ -3438,13 +3447,12 @@ impl RelayTelemetryExporter {
         let reset = state.as_ref().is_some_and(|period| {
             current.points.iter().any(|point| {
                 // App/runtime histograms with precise history reset individually.
-                if point.relay.is_none()
+                let precise_series = point.relay.is_none()
                     && point.failure.is_none()
                     && matches!(point.value, ExportMetricValue::Histogram(_))
                     && (sums_us.contains_key(point.name)
-                        || period.previous_sums_us.contains_key(point.name)
-                        || period.started.histograms.contains_key(point.name))
-                {
+                        || period.precise_histograms.contains(point.name));
+                if precise_series {
                     return false;
                 }
                 period
@@ -3466,67 +3474,85 @@ impl RelayTelemetryExporter {
                 previous: current.clone(),
                 baseline_sums_us: sums_us.clone(),
                 previous_sums_us: sums_us.clone(),
+                precise_histograms: sums_us.keys().copied().collect(),
             });
         }
         let period = state.as_mut().expect("initialized export baseline");
         for point in &current.points {
+            // A precision change is not a reset: keep the same source's
+            // cumulative buckets and start time when the caller supplies either
+            // a rounded snapshot (no precise sum) or a precise one.
+            let precise_series = point.relay.is_none()
+                && point.failure.is_none()
+                && matches!(point.value, ExportMetricValue::Histogram(_))
+                && (sums_us.contains_key(point.name)
+                    || period.precise_histograms.contains(point.name));
             if let Some(old) = period.previous.points.iter_mut().find(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
             }) {
-                let precise = sums_us.get(point.name);
-                let previous = period.previous_sums_us.get(point.name);
-                if point.relay.is_none()
-                    && point.failure.is_none()
-                    && matches!(point.value, ExportMetricValue::Histogram(_))
-                    && (precise.is_some()
-                        || previous.is_some()
-                        || period.started.histograms.contains_key(point.name))
-                    && (metric_reset(&point.value, &old.value)
-                        || match (precise, previous) {
-                            (Some(sum), Some(previous)) => sum < previous,
-                            (None, None) => false,
-                            _ => true,
-                        })
-                {
-                    // Rebase only this histogram, including its OTLP start time.
-                    // A legacy snapshot cannot recover the precise baseline fraction.
-                    if let Some(base) = period.baseline.points.iter_mut().find(|base| {
-                        base.name == point.name
-                            && base.relay == point.relay
-                            && base.failure == point.failure
-                    }) {
-                        *base = point.clone();
+                let precise = sums_us.get(point.name).copied();
+                let previous = period.previous_sums_us.get(point.name).copied();
+                if precise_series {
+                    // Only a monotonicity violation is a real source reset. A
+                    // missing precise sum is a rounded snapshot on the same
+                    // recorder and must not rebase the series.
+                    let reset = metric_reset(&point.value, &old.value)
+                        || matches!(
+                            (precise, previous),
+                            (Some(sum), Some(previous)) if sum < previous
+                        );
+                    if reset {
+                        // Rebase only this histogram, including its OTLP start
+                        // time. A rounded snapshot cannot recover the precise
+                        // baseline fraction, so drop the precise maps until the
+                        // next precise capture re-anchors them.
+                        if let Some(base) = period.baseline.points.iter_mut().find(|base| {
+                            base.name == point.name
+                                && base.relay == point.relay
+                                && base.failure == point.failure
+                        }) {
+                            *base = point.clone();
+                        }
+                        match precise {
+                            Some(sum) => {
+                                period.baseline_sums_us.insert(point.name, sum);
+                                period.previous_sums_us.insert(point.name, sum);
+                            }
+                            None => {
+                                period.baseline_sums_us.remove(point.name);
+                                period.previous_sums_us.remove(point.name);
+                            }
+                        }
+                        period
+                            .started
+                            .histograms
+                            .insert(point.name, std::time::SystemTime::now());
                     }
-                    period.baseline_sums_us.remove(point.name);
-                    period
-                        .started
-                        .histograms
-                        .insert(point.name, std::time::SystemTime::now());
                 }
                 *old = point.clone();
             } else {
                 period.previous.points.push(point.clone());
             }
-            match sums_us.get(point.name) {
-                Some(&sum) => {
-                    period.previous_sums_us.insert(point.name, sum);
-                    period.baseline_sums_us.entry(point.name).or_insert(sum);
-                }
-                None => {
-                    period.previous_sums_us.remove(point.name);
-                }
+            // Only a precise sum advances the precise history. A rounded
+            // snapshot has no sum and must not erase the last precise one, or
+            // the return to precise export would look like a source switch.
+            if let Some(&sum) = sums_us.get(point.name) {
+                period.previous_sums_us.insert(point.name, sum);
+                period.precise_histograms.insert(point.name);
             }
         }
-        let started = period.started.clone();
+        let mut started = period.started.clone();
+        started.omitted_sums.clear();
         let baseline = &mut period.baseline;
         let mut output = current.clone();
         for point in &mut output.points {
-            let index = baseline.points.iter().position(|old| {
+            let existing = baseline.points.iter().position(|old| {
                 old.name == point.name && old.relay == point.relay && old.failure == point.failure
             });
+            let is_new = existing.is_none();
             // Optional sources may already contain pre-consent history when first
             // supplied. Establish their baseline before exporting any cumulative data.
-            let index = index.unwrap_or_else(|| {
+            let index = existing.unwrap_or_else(|| {
                 baseline.points.push(point.clone());
                 baseline.points.len() - 1
             });
@@ -3540,13 +3566,38 @@ impl RelayTelemetryExporter {
                         *count -= base;
                     }
                     value.overflow_count -= base.overflow_count;
-                    value.sum_ms = match (
-                        sums_us.get(point.name),
-                        period.baseline_sums_us.get(point.name),
-                    ) {
-                        (Some(sum), Some(base)) => (sum - base) / 1_000,
-                        _ => value.sum_ms - base.sum_ms,
-                    };
+                    let precise = sums_us.get(point.name).copied();
+                    let precise_baseline = period.baseline_sums_us.get(point.name).copied();
+                    if let Some(sum) = precise {
+                        match precise_baseline {
+                            Some(base_sum) => {
+                                value.sum_ms = sum.saturating_sub(base_sum) / 1_000;
+                            }
+                            None if is_new => {
+                                // A new precise series starts at zero, so its
+                                // exact current sum becomes the baseline.
+                                value.sum_ms = 0;
+                                period.baseline_sums_us.insert(point.name, sum);
+                            }
+                            None => {
+                                // The period began with a rounded snapshot. The
+                                // exact baseline fraction is unknown, so use the
+                                // millisecond baseline without rebasing and anchor
+                                // later precise sums to it.
+                                let base_us = base.sum_ms.saturating_mul(1_000);
+                                value.sum_ms = sum.saturating_sub(base_us) / 1_000;
+                                period.baseline_sums_us.insert(point.name, base_us);
+                            }
+                        }
+                    } else if period.precise_histograms.contains(point.name) {
+                        // A rounded snapshot cannot supply the exact period sum.
+                        // Omit it on the wire rather than rebasing or inventing
+                        // one; the cumulative buckets and start time still stand.
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                        started.omitted_sums.insert(point.name);
+                    } else {
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                    }
                 }
                 _ => {}
             }
