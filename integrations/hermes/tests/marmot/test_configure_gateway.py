@@ -279,9 +279,9 @@ class ConfigureGatewayTests(unittest.TestCase):
         adapter_module = load_adapter_module()
         saved_env = clear_marmot_env()
         try:
-            with tempfile.TemporaryDirectory() as tempdir:
+            with tempfile.TemporaryDirectory(prefix="cg-") as tempdir:
                 home = Path(tempdir)
-                agent_home = home / "marmot-agent"
+                agent_home = home / "a"
                 socket_dir = agent_home / "dev"
                 socket_dir.mkdir(parents=True)
                 socket_path = socket_dir / "wn-agent.sock"

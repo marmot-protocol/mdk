@@ -2,7 +2,8 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-tmp_parent="$(mktemp -d)"
+# Teardown scripts reject roots inside $HOME, which fails when $TMPDIR lives under $HOME.
+tmp_parent="$(mktemp -d /tmp/hermes-dev-scripts.XXXXXX)"
 trap 'rm -rf "$tmp_parent"' EXIT
 
 dev_root="$tmp_parent/nested/hermes-marmot-test"

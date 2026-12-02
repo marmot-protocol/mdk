@@ -933,7 +933,7 @@ def _bind_private_socket(path: Path) -> socket.socket:
             raise OSError("live diagnostics endpoint")
         path.unlink()
     staged_fd, staged_name = tempfile.mkstemp(
-        prefix=".diagnostics.", suffix=".sock", dir=parent
+        prefix=".s.", suffix="", dir=parent
     )
     os.close(staged_fd)
     staged = Path(staged_name)
