@@ -65,30 +65,58 @@ where
             .into_iter()
             .filter(|record| recipient.is_none_or(|recipient| &record.recipient == recipient))
             .collect::<Vec<_>>();
+        let invites = newest_invites(records);
+        let ids = invites
+            .iter()
+            .flatten()
+            .map(|record| record.welcome_id.clone())
+            .collect::<Vec<_>>();
+        let statuses = self.session.stored_outbound_welcome_outcomes(&ids, now)?;
+        let expired_ids = statuses
+            .iter()
+            .filter_map(|(id, (status, _))| {
+                if *status == OutboundWelcomeStatus::PastDeadline
+                    && !self.session.detached_welcome_publishes.contains(id)
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let expired_fanouts = self.session.transport_fanouts_by_ids(&expired_ids)?;
         let mut outcomes = Vec::new();
-        for invite in newest_invites(records) {
+        for invite in invites {
             let mut devices = Vec::with_capacity(invite.len());
             for record in invite {
-                let status = self
-                    .session
-                    .stored_outbound_welcome_status(&record.welcome_id, now)?;
-                let Some(mut state) = derived_state(&status, &record) else {
+                let (status, deliver_until) = &statuses[&record.welcome_id];
+                let Some(mut state) = derived_state(status, &record) else {
                     continue;
                 };
-                if status == OutboundWelcomeStatus::PastDeadline
-                    && self.expired_welcome_can_still_close(&record.welcome_id)?
-                {
-                    state = WelcomeDeliveryState::Sending {
-                        last_problem: record.last_problem,
+                if *status == OutboundWelcomeStatus::PastDeadline {
+                    let can_close = if self
+                        .session
+                        .detached_welcome_publishes
+                        .contains(&record.welcome_id)
+                    {
+                        true
+                    } else {
+                        expired_fanouts
+                            .get(&record.welcome_id)
+                            .is_some_and(|fanout| {
+                                accepted_fanout_targets(fanout) >= fanout.required_acks.max(1)
+                            })
                     };
+                    if can_close {
+                        state = WelcomeDeliveryState::Sending {
+                            last_problem: record.last_problem,
+                        };
+                    }
                 }
-                let deliver_until = self
-                    .session
-                    .sent_welcome_deliver_until(&record.welcome_id)?;
                 devices.push(WelcomeDeliveryOutcome {
                     record,
                     state,
-                    deliver_until,
+                    deliver_until: *deliver_until,
                 });
             }
             if !devices.is_empty() && !past_retention(&devices, now) {
@@ -96,26 +124,6 @@ where
             }
         }
         Ok(outcomes)
-    }
-
-    /// Whether a Welcome past its deadline, not yet marked expired, may still
-    /// close as delivered, so it is not yet undeliverable: a detached pass
-    /// started before the deadline holds it, or its saved relay acceptances
-    /// meet its policy and only its delivered mark is missing. A marked one
-    /// is undeliverable for good. The watcher's
-    /// `expired_welcome_may_still_close` asks the same and also makes that
-    /// mark; this read changes nothing.
-    fn expired_welcome_can_still_close(
-        &self,
-        welcome_id: &cgka_traits::MessageId,
-    ) -> AccountResult<bool> {
-        if self.session.detached_welcome_publishes.contains(welcome_id) {
-            return Ok(true);
-        }
-        Ok(self
-            .session
-            .transport_fanout(welcome_id)?
-            .is_some_and(|fanout| accepted_fanout_targets(&fanout) >= fanout.required_acks.max(1)))
     }
 
     /// The `(group, recipient)` pairs whose Welcome delivery may have changed

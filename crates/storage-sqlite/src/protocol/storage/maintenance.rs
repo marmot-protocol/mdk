@@ -119,6 +119,37 @@ impl MaintenanceStorage for SqliteAccountStorage {
         read_id_record(self, "cgka_transport_fanout", id)
     }
 
+    fn transport_fanouts_by_ids(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, DurableTransportFanout>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(records);
+        }
+        let conn = self.lock()?;
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            // Varying IN-list lengths must not evict cached hot queries.
+            let mut statement = conn
+                .prepare(&format!(
+                    "SELECT id, record FROM cgka_transport_fanout WHERE id IN ({placeholders})"
+                ))
+                .storage()?;
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_slice())),
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                )
+                .storage()?;
+            for row in rows {
+                let (id, record) = row.storage()?;
+                records.insert(MessageId::new(id), deserialize(&record)?);
+            }
+        }
+        Ok(records)
+    }
+
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
         list_ordered_records(self, "cgka_transport_fanout")
     }

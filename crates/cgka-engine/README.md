@@ -29,6 +29,9 @@ See [device linking](../cli/README.md#device-linking).
   (`create_group`, `upgrade_group_capabilities`). Inbound `TransportMessage`s become typed `IngestOutcome`s and
   `GroupEvent`s.
 - Stages local group changes publish-before-apply: the caller publishes, then confirms or reports failure.
+- Reads sender Welcome states and deadlines with `stored_outbound_welcome_outcomes`, including for stored groups
+  that are not hydrated, and detached publication holds with `sent_welcome_publish_holds`. Both batch the retained
+  Welcome and origin-commit reads; publication holds still require a live group.
 - Stores inbound payloads as typed raw-transport or peeled-OpenMLS records so peel-deferred messages can be retried
   without polluting convergence replay.
 - Resolves same-epoch forks deterministically through stored-message distributed convergence.

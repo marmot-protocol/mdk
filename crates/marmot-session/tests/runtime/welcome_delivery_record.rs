@@ -165,7 +165,11 @@ async fn a_welcome_delivery_state_is_read_from_the_engines_row() {
 /// A raw connection to the owed-invite fixture's database in `dir`, for
 /// putting it in a state no runtime call makes.
 fn owed_invite_database(dir: &std::path::Path) -> rusqlite::Connection {
-    let connection = rusqlite::Connection::open(dir.join("alice.sqlite")).unwrap();
+    let database = dir.join("alice.sqlite");
+    // These deliberate fault/corruption writes remain outside the counted
+    // storage connection; readers must invalidate on their data-version move.
+    storage_sqlite::expect_uncounted_writes_for_test(&database);
+    let connection = rusqlite::Connection::open(database).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &connection,
         &SqlCipherKey::new("marmot welcome withdrawal key").unwrap(),

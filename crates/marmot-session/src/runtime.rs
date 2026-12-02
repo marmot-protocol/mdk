@@ -3233,6 +3233,7 @@ where
     ) -> AccountResult<AccountDeviceEffects> {
         use sha2::{Digest, Sha256};
 
+        let _reads = self.session.maintenance_read_scope();
         self.session.refresh_welcome_holds();
         self.sweep_expired_key_package_private_material()?;
         self.reconcile_confirmed_own_leaf_rotations(&[]);
@@ -3362,17 +3363,18 @@ where
         output.absorb_account_effects(expired);
 
         // Old groups have no enrollment row and are intentionally excluded.
-        let active_obligations = self.session.maintenance_obligations()?;
-        for group_id in if self.maintenance_paused {
+        let mut active_obligations = self.session.maintenance_obligations()?;
+        let live_groups = if self.maintenance_paused {
             Vec::new()
         } else {
             self.session.live_group_ids()?
-        } {
-            if self.pending_leaf_reconciliations.contains_key(&group_id) {
+        };
+        for group_id in &live_groups {
+            if self.pending_leaf_reconciliations.contains_key(group_id) {
                 continue;
             }
             let Some(Some(mut state)) =
-                skips_group_this_tick(self.session.group_maintenance(&group_id))?
+                skips_group_this_tick(self.session.group_maintenance(group_id))?
             else {
                 continue;
             };
@@ -3380,7 +3382,7 @@ where
                 continue;
             }
             let has_active = active_obligations.iter().any(|obligation| {
-                obligation.group_id == group_id
+                obligation.group_id == *group_id
                     && !matches!(
                         obligation.phase,
                         MaintenancePhase::Complete | MaintenancePhase::Failed
@@ -3392,7 +3394,7 @@ where
             if state.next_periodic_rotation_at.is_none() {
                 let baseline = Self::periodic_baseline(&state, &active_obligations, None, now);
                 state.next_periodic_rotation_at =
-                    Some(self.fresh_periodic_deadline(&group_id, baseline)?);
+                    Some(self.fresh_periodic_deadline(group_id, baseline)?);
                 self.session.put_group_maintenance(&state)?;
             }
             if state
@@ -3422,7 +3424,7 @@ where
                     eose_deadline_at: None,
                     grace_until: None,
                     quiet_since: Some(now),
-                    own_leaf_baseline_hash: Some(self.session.own_leaf_hash(&group_id)?),
+                    own_leaf_baseline_hash: Some(self.session.own_leaf_hash(group_id)?),
                     sampled_jitter_ms: self.entropy.sample_inclusive(0, 15 * 60 * 1_000),
                     not_before: None,
                     attempt_count: 0,
@@ -3430,16 +3432,18 @@ where
                     last_failure_code: None,
                 };
                 self.persist_maintenance_obligation(&obligation)?;
+                active_obligations.push(obligation);
                 self.maintenance_quiet_monotonic
                     .insert(id, self.monotonic_clock.elapsed());
             }
         }
 
         if !self.maintenance_paused {
-            self.schedule_leaf_refreshes(now)?;
+            self.schedule_leaf_refreshes(now, &live_groups, &mut active_obligations)?;
         }
 
-        let mut obligations = self.session.maintenance_obligations()?;
+        let mut obligations = active_obligations;
+        let mut delivery_rows = None;
         obligations.sort_by_key(|obligation| {
             let priority = match obligation.trigger {
                 MaintenanceTrigger::Manual => 0u8,
@@ -3658,6 +3662,7 @@ where
                                 .unwrap_or_else(|e| e.into_inner())
                                 .self_update_attempts += 1;
                             let started = self.monotonic_clock.elapsed();
+                            delivery_rows = None;
                             let resumed = boxed(|| {
                                 self.resume_outbound_fanouts_for_group(Some(&obligation.group_id))
                             })
@@ -3721,6 +3726,7 @@ where
                                 .unwrap_or_else(|e| e.into_inner())
                                 .self_update_attempts += 1;
                             let started = self.monotonic_clock.elapsed();
+                            delivery_rows = None;
                             let retried = boxed(|| self.publish_session_effects(retry)).await;
                             self.note_maintenance_duration(
                                 started,
@@ -3806,8 +3812,11 @@ where
             // Each owed or refused commit holds on its own `since`: an old
             // refusal must not let a self-update build at once on a commit
             // that confirmed a minute ago and is still owed (mdk#2333).
+            if delivery_rows.is_none() {
+                delivery_rows = Some(self.group_maintenance_rows()?);
+            }
             if self
-                .undelivered_commits_in(&obligation.group_id, None)?
+                .undelivered_commits_in(&obligation.group_id, delivery_rows.as_ref())?
                 .0
                 .iter()
                 .any(|commit| {
@@ -3827,6 +3836,9 @@ where
                 .unwrap_or_else(|e| e.into_inner())
                 .self_update_attempts += 1;
             let started = self.monotonic_clock.elapsed();
+            // Publication can confirm/retire fanouts, evolutions and refusals.
+            // Later obligations must see those writes in this same pass.
+            delivery_rows = None;
             let sent = boxed(|| {
                 self.send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
@@ -3901,19 +3913,22 @@ where
     ///
     /// This pass only schedules. A group whose state cannot be read is skipped
     /// for this tick; it never stops maintenance for the rest of the account.
-    fn schedule_leaf_refreshes(&mut self, now: Timestamp) -> AccountResult<()> {
-        let active_obligations = self.session.maintenance_obligations()?;
-        let live_groups = self.session.live_group_ids()?;
+    fn schedule_leaf_refreshes(
+        &mut self,
+        now: Timestamp,
+        live_groups: &[GroupId],
+        active_obligations: &mut Vec<MaintenanceObligation>,
+    ) -> AccountResult<()> {
         self.account_devices_activation_due
             .retain(|group_id, _| live_groups.contains(group_id));
         for group_id in live_groups {
-            if self.pending_leaf_reconciliations.contains_key(&group_id) {
+            if self.pending_leaf_reconciliations.contains_key(group_id) {
                 continue;
             }
             let elapsed = self.monotonic_clock.elapsed();
             let recheck = self
                 .component_migration_checked_at
-                .get(&group_id)
+                .get(group_id)
                 .is_none_or(|checked| {
                     elapsed.saturating_sub(*checked) >= COMPONENT_MIGRATION_RECHECK
                 });
@@ -3922,11 +3937,11 @@ where
                     .insert(group_id.clone(), elapsed);
             }
             let scheduled = if recheck {
-                self.schedule_leaf_refresh(&group_id, now, &active_obligations)
+                self.schedule_leaf_refresh(group_id, now, active_obligations)
             } else {
                 Ok(())
             }
-            .and_then(|()| self.schedule_account_devices_activation(&group_id, now, recheck));
+            .and_then(|()| self.schedule_account_devices_activation(group_id, now, recheck));
             if let Err(error) = scheduled {
                 tracing::warn!(
                     target: TRACE_TARGET,
@@ -3945,7 +3960,7 @@ where
         &mut self,
         group_id: &GroupId,
         now: Timestamp,
-        active_obligations: &[MaintenanceObligation],
+        active_obligations: &mut Vec<MaintenanceObligation>,
     ) -> AccountResult<()> {
         use sha2::{Digest, Sha256};
 
@@ -3993,6 +4008,7 @@ where
                     last_failure_code: None,
                 };
                 self.persist_maintenance_obligation(&obligation)?;
+                active_obligations.push(obligation);
                 self.maintenance_quiet_monotonic.insert(id, elapsed);
             }
         }
@@ -5727,15 +5743,26 @@ where
         &self,
         published_messages: &[PublishedApplicationMessage],
     ) -> AccountResult<()> {
+        // A transport adapter may replace the published id, so it need not
+        // equal the frozen fanout's primary key. Index the publications, then
+        // visit each group's F fanouts once for its M acknowledgements.
+        let mut groups = Vec::new();
+        let mut publications: HashMap<_, HashSet<_>> = HashMap::new();
         for published in published_messages {
-            let fanouts = self
-                .session
-                .outbound_fanouts_for_group(&published.group_id)?;
-            for fanout in fanouts {
+            if !publications.contains_key(&published.group_id) {
+                groups.push(&published.group_id);
+            }
+            publications
+                .entry(&published.group_id)
+                .or_default()
+                .insert((published.app_event_id.as_str(), &published.message_id));
+        }
+        for group_id in groups {
+            let publications = &publications[group_id];
+            for fanout in self.session.outbound_fanouts_for_group(group_id)? {
                 let outcome = fanout.outcome();
                 let matches_publication = fanout.application_message().is_some_and(|application| {
-                    application.app_event_id == published.app_event_id
-                        && outcome.message_id == published.message_id
+                    publications.contains(&(application.app_event_id.as_str(), &outcome.message_id))
                 });
                 if matches_publication
                     && outcome.accepted_targets > 0
@@ -8439,12 +8466,17 @@ where
             DurableTransportFanout {
                 id: message_id.clone(),
                 group_id: target_group_id.clone(),
-                evolution_id: self
-                    .session
-                    .group_evolutions()?
-                    .into_iter()
-                    .find(|evolution| evolution.signed_message_id.as_ref() == Some(&message_id))
-                    .map(|evolution| evolution.id),
+                // Welcomes are never group evolutions. In particular a
+                // founding Welcome must not scan every group's journal.
+                evolution_id: if matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
+                    None
+                } else {
+                    self.session
+                        .group_evolutions()?
+                        .into_iter()
+                        .find(|evolution| evolution.signed_message_id.as_ref() == Some(&message_id))
+                        .map(|evolution| evolution.id)
+                },
                 exact_message: message.clone(),
                 target: target.clone(),
                 targets: target
@@ -10415,6 +10447,8 @@ fn v5_failed_endpoint_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("runtime/query_work_tests.rs");
 
     #[test]
     fn audit_failure_projection_keeps_cumulative_uncertainty() {

@@ -8239,6 +8239,7 @@ async fn restore_fault_keeps_effects() {
             let (dir, mut runtime, group, epoch) =
                 manual_only_group_runtime(MaintenanceTiming::default()).await;
             let database = dir.path().join("alice.sqlite");
+            storage_sqlite::expect_uncounted_writes_for_test(&database);
             let key_text = "marmot maintenance timing group key";
             let key = SqlCipherKey::new(key_text).unwrap();
             let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
@@ -8531,6 +8532,7 @@ async fn periodic_fault_keeps_effects() {
         let (dir, mut runtime, group, epoch) =
             manual_only_group_runtime(MaintenanceTiming::immediate()).await;
         let database = dir.path().join("alice.sqlite");
+        storage_sqlite::expect_uncounted_writes_for_test(&database);
         let key_text = "marmot maintenance timing group key";
         let key = SqlCipherKey::new(key_text).unwrap();
         let wall = Arc::new(TestWallClock::new(100_000));
