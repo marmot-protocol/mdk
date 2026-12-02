@@ -1538,12 +1538,12 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
     let mut rng = Rng(0xD00D_F00D_CAFE_BABE);
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
-    let clock = Clock::new();
-    // Stay strictly ahead of wall clock so `record_reconciliation_items` keeps
-    // pre-floor rows intact and `transport_reconciliation_inventory_in_range`
-    // filters them purely by `now - TRANSPORT_RECONCILIATION_RETENTION_SECS`.
-    clock.advance(HOUR);
-    let now = clock.now();
+    // Freeze the test clock strictly ahead of wall clock so
+    // `record_reconciliation_items` keeps pre-floor rows intact and both the
+    // oracle and the runner's `begin_turn` read the exact same `now` without
+    // wall-clock drift.
+    let now = Clock::new().now() + HOUR;
+    let clock = Clock::frozen(now);
     let inv_floor = now - storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS;
     let domain_min = inv_floor - 40;
     let domain_max = inv_floor + 100;
@@ -1586,19 +1586,12 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
             cursor = cursor + len + gap;
         }
         // Ensure mode 0 always straddles `inv_floor` with at least one
-        // post-floor owed range well above `inv_floor` (60s margin so the
-        // E2E runner's wall-clock elapsed seconds cannot shift the floor past it).
-        if mode == 0 && owed_secs.iter().copied().max().unwrap() < inv_floor + 60 {
-            let post_start = inv_floor + 60 + rng.range(10);
+        // post-floor owed range.
+        if mode == 0 && owed_secs.iter().copied().max().unwrap() < inv_floor {
+            let post_start = inv_floor + rng.range(20);
             for sec in post_start..=post_start + 5 {
                 owed_secs.insert(sec);
             }
-        }
-        if mode == 0 {
-            // Keep E2E mode 0 clear of `[inv_floor, inv_floor + 60)` so live
-            // clock ticks during the loop cannot flip post-floor visibility;
-            // exact `inv_floor` equality is covered directly by `mode == 2`.
-            owed_secs.retain(|&s| s < inv_floor || s >= inv_floor + 60);
         }
         let ranges = maximal_ranges(&owed_secs);
         assert!(!ranges.is_empty());
@@ -1724,6 +1717,16 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
             .iter()
             .any(|item| owed_secs.contains(&item.created_at));
         let expected_compares = negentropy && any_in_owed;
+
+        if pre_floor_inv_only && !inv_items.is_empty() {
+            assert!(
+                inv_items.iter().any(|item| {
+                    app.retained_recovery_event(&route, &item.event_id, None, now)
+                        .unwrap()
+                }),
+                "trial {trial}: pre-floor inventory items must be stored in the raw table to exercise read-time filtering"
+            );
+        }
 
         let planned = super::super::compare::plan_debt(&app, &key, &ranges, now).unwrap();
         if expected_compares {

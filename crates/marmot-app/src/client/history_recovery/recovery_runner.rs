@@ -269,10 +269,11 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
         F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static;
 
-    /// Run a lightweight per-lane begin `turn` (`begin_batch` / `recheck::begin`)
-    /// on the worker with fresh live tails, routes, and storage, without
-    /// repeating account-level housekeeping mutations or recomputing/pushing
-    /// live fences.
+    /// Run a per-lane begin `turn` (`begin_batch` / `recheck::begin`) on the
+    /// worker without repeating account-level housekeeping mutations, while
+    /// still refreshing live-frame fences after a successful turn so caps
+    /// updates that rearm broken units or clear saturation never leave an
+    /// unfenced window.
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
         F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,

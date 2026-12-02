@@ -336,90 +336,212 @@ async fn a_debt_turn_parks_a_capture_older_than_the_retention_window() {
     only_the_aged_capture_parked(&fixture, &route, aged);
 }
 
-/// Per-lane `begin_turn` reads fresh routes, live tails, and storage without
-/// repeating account-level housekeeping (retention pruning) or pushing live
-/// fences, while a full `debt_turn` performs both.
+/// Per-lane `begin_turn` skips account-level housekeeping (such as retention
+/// pruning) while still refreshing live-frame fences after a successful turn so
+/// NIP-11 caps changes that rearm broken units OR clear `saturated_second` on
+/// active units immediately restore live fences before yielding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_begin_turn_skips_housekeeping_and_live_fences() {
-    let (mut fixture, route, aged) = aged_capture().await;
-    let now = unix_now_seconds();
-    let initial = fixture.client.recovery_runner_live_counts().await;
-    fixture
-        .client
-        .fence_live_frames(
-            initial.ticket,
-            &[super::super::LiveFence {
-                routes: vec![route.clone()],
-                release_before: now,
-            }],
+async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
+    // Part 1: `begin_turn` exposes current routes while skipping retention
+    // pruning housekeeping; a full `debt_turn` then prunes and releases fences.
+    {
+        let (mut fixture, route, aged) = aged_capture().await;
+        let AccountRunner {
+            runner, mut turns, ..
+        } = fixture.client.build_recovery_runner().await;
+        let host = runner.host.clone();
+        let route_check = route.clone();
+        let begun = tokio::spawn(async move {
+            host.begin_turn(move |turn| {
+                Ok(turn.routes.iter().any(|entry| entry.route == route_check))
+            })
+            .await
+            .expect("begin_turn was served")
+            .expect("begin_turn succeeded")
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        assert!(
+            begun.await.unwrap(),
+            "begin_turn must expose current routes"
+        );
+        assert!(
+            fixture
+                .storage
+                .app_storage()
+                .recovery_coverage_remainders()
+                .unwrap()
+                .is_empty(),
+            "begin_turn must not run retention pruning housekeeping"
+        );
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .contains(&route),
+            "begin_turn must still push live fences for active persisted debt"
+        );
+
+        assert_eq!(
+            debt_turn_fences(&mut fixture.client).await,
+            Vec::<u64>::new()
+        );
+        only_the_aged_capture_parked(&fixture, &route, aged);
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .is_empty(),
+            "debt_turn must clear live fences after housekeeping prunes the aged capture"
+        );
+    }
+
+    // Part 2: drive real `select::begin_batch` inside `begin_turn` with changed
+    // NIP-11 caps on an active saturated unit (zero broken units). Clearing
+    // `saturated_second` puts the unit back on the group's frontier and
+    // `begin_turn` must immediately re-arm the live fence.
+    {
+        use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
+        let mut fixture = fixture_on(
+            vec!["wss://a.example".into()],
+            None,
+            Some(Duration::from_secs(120)),
         )
         .await;
-    assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .contains(&route),
-        "pre-armed live fence should hold the route before begin_turn"
-    );
-
-    let AccountRunner {
-        runner, mut turns, ..
-    } = fixture.client.build_recovery_runner().await;
-    let host = runner.host.clone();
-    let route_check = route.clone();
-    let begun = tokio::spawn(async move {
-        host.begin_turn(move |turn| {
-            let has_route = turn.routes.iter().any(|entry| entry.route == route_check);
-            Ok((
-                has_route,
-                turn.live_counts.is_empty(),
-                turn.live_held_frames.is_empty(),
-            ))
-        })
-        .await
-        .expect("begin_turn was served")
-        .expect("begin_turn succeeded")
-    });
-    turns.recv().await.unwrap().serve(&mut fixture.client).await;
-    let (has_route, counts_empty, held_empty) = begun.await.unwrap();
-    assert!(has_route, "begin_turn must expose current routes");
-    assert!(counts_empty, "begin_turn omits live counts");
-    assert!(held_empty, "begin_turn omits held live frames");
-    assert!(
-        fixture
-            .storage
-            .app_storage()
-            .recovery_coverage_remainders()
+        let ledger = fixture.storage.app_storage();
+        let route = group_routes(&fixture.client).pop().unwrap();
+        let relay = transport_nostr::canonical_relay("wss://a.example");
+        // Settle initial route/copy housekeeping once before measuring the
+        // unit's actual first owed second so the subsequent `debt_turn` does
+        // not widen `goal_since` earlier than `saturated_second`.
+        let _ = debt_turn_fences(&mut fixture.client).await;
+        let now = unix_now_seconds();
+        ledger
+            .widen_recovery_coverage_goals(
+                std::slice::from_ref(&route),
+                now - 3600,
+                storage_sqlite::CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        let first_owed = ledger
+            .recovery_unit_debt(&route, &relay, now)
             .unwrap()
-            .is_empty(),
-        "begin_turn must not run retention pruning housekeeping"
-    );
-    assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
-            .await
-            .held
-            .contains(&route),
-        "begin_turn must not push or clear live fences"
-    );
+            .first()
+            .expect("route has uncovered debt")
+            .since_seconds;
+        let owed = storage_sqlite::RecoveryCoverageRange {
+            since_seconds: first_owed,
+            until_seconds: now - 60,
+        };
+        ledger
+            .set_recovery_unit_fences(&route, &relay, &[owed])
+            .unwrap();
+        let old_caps = storage_sqlite::RecoveryRelayCaps {
+            max_limit: Some(100),
+            negentropy: false,
+        };
+        ledger
+            .record_recovery_relay_caps(&relay, Some(old_caps), now)
+            .unwrap();
+        let policy = RecoveryRunnerPolicy::default();
+        ledger
+            .begin_recovery_unit_attempt(&route, &relay, Some(old_caps), now)
+            .unwrap();
+        ledger
+            .settle_recovery_unit_saturated(
+                &route,
+                &relay,
+                storage_sqlite::RecoveryUnitOutcome::NoProgress,
+                Some(owed.since_seconds),
+                &policy.unit,
+                now,
+            )
+            .unwrap();
+        let before = ledger.recovery_unit(&route, &relay).unwrap().unwrap();
+        assert_eq!(before.state, storage_sqlite::RecoveryUnitState::Active);
+        assert_eq!(before.saturated_second, Some(owed.since_seconds));
 
-    assert_eq!(
-        debt_turn_fences(&mut fixture.client).await,
-        Vec::<u64>::new()
-    );
-    only_the_aged_capture_parked(&fixture, &route, aged);
-    assert!(
-        fixture
-            .client
-            .recovery_runner_live_counts()
+        // While saturated at its first owed second, `debt_turn` releases the fence.
+        assert_eq!(
+            debt_turn_fences(&mut fixture.client).await,
+            Vec::<u64>::new()
+        );
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .is_empty(),
+            "saturated unit must release its live fence before caps change"
+        );
+
+        // Drive real `select::begin_batch` inside `begin_turn` with updated
+        // caps (`max_limit: 500`, zero broken units on the relay).
+        let AccountRunner {
+            runner, mut turns, ..
+        } = fixture.client.build_recovery_runner().await;
+        let host = runner.host.clone();
+        let candidate = super::super::select::Candidate {
+            key: super::super::UnitKey {
+                route: route.clone(),
+                relay: relay.clone(),
+            },
+            group_id: None,
+            best_effort: false,
+            fetch_until: Some(now),
+            owed_seconds: owed.until_seconds - owed.since_seconds + 1,
+            position: owed.since_seconds,
+            first_until: owed.until_seconds,
+            last_served_at: None,
+            due_at: 0,
+            relay_unreachable_streak: 0,
+            relay_cooldown: None,
+            relay_observed_cap: None,
+            blocked: false,
+            recheck: false,
+        };
+        let new_caps = transport_nostr_adapter::sweep::RelayCaps {
+            max_limit: Some(500),
+            negentropy: false,
+        };
+        let begun = tokio::spawn(async move {
+            host.begin_turn(move |turn| {
+                super::super::select::begin_batch(
+                    turn,
+                    &candidate,
+                    &[],
+                    Some(new_caps),
+                    false,
+                    &policy,
+                    None,
+                )
+            })
             .await
-            .held
-            .is_empty(),
-        "debt_turn must push updated live fences after housekeeping"
-    );
+            .expect("begin_turn was served")
+            .expect("begin_batch succeeded")
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        let _ = begun.await.unwrap();
+
+        let after = ledger.recovery_unit(&route, &relay).unwrap().unwrap();
+        assert_eq!(
+            after.saturated_second, None,
+            "updated NIP-11 caps must clear saturation on the active unit"
+        );
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .contains(&route),
+            "begin_turn must immediately restore the live fence when caps clear saturation"
+        );
+    }
 }
 
 /// A debt turn whose prune failed read no debt, so it is not a turn the

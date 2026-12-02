@@ -282,6 +282,7 @@ struct Clock {
     base: u64,
     start: Instant,
     offset: Arc<AtomicU64>,
+    frozen: bool,
 }
 
 impl Clock {
@@ -293,11 +294,28 @@ impl Clock {
                 .as_secs(),
             start: Instant::now(),
             offset: Arc::new(AtomicU64::new(0)),
+            frozen: false,
+        }
+    }
+
+    /// A deterministic clock that advances only via [`Self::advance`], never
+    /// drifting with wall-clock elapsed seconds.
+    fn frozen(now: u64) -> Self {
+        Self {
+            base: now,
+            start: Instant::now(),
+            offset: Arc::new(AtomicU64::new(0)),
+            frozen: true,
         }
     }
 
     fn now(&self) -> u64 {
-        self.base + self.offset.load(Ordering::SeqCst) + self.start.elapsed().as_secs()
+        let elapsed = if self.frozen {
+            0
+        } else {
+            self.start.elapsed().as_secs()
+        };
+        self.base + self.offset.load(Ordering::SeqCst) + elapsed
     }
 
     fn advance(&self, seconds: u64) {
@@ -1319,14 +1337,8 @@ impl TestHost {
             None => Box::new(self.tails.read()),
         };
         let routes = self.routes.lock().unwrap().clone();
-        let (counts, held_frames) = if housekeeping {
-            (
-                self.counts.lock().unwrap().clone(),
-                self.held_frames.lock().unwrap().clone(),
-            )
-        } else {
-            (Vec::new(), BTreeSet::new())
-        };
+        let counts = self.counts.lock().unwrap().clone();
+        let held_frames = self.held_frames.lock().unwrap().clone();
         let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
         let answer = turn(&DebtTurn {
             app: &self.app,
@@ -1339,7 +1351,7 @@ impl TestHost {
             audit: &audit,
             audits: self.audits.load(Ordering::SeqCst),
         });
-        let fence_fails = housekeeping && {
+        let fence_fails = {
             let mut failing = self.failing_fence.lock().unwrap();
             match &mut *failing {
                 Some(0) => failing.take().is_some(),
