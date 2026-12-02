@@ -418,12 +418,19 @@ fn refresh_rules_follow_target_kind_and_completeness() {
         row,
         complete,
         fetched_at: 1_000,
+        share_reference: Some(String::new()),
     };
     let fresh = 1_000 + 30 * 60 - 1;
     let stale = 1_000 + 30 * 60;
     assert!(needs_refresh(&event, None, 1_000));
     let complete = stored(shown_row(&note, None), true);
     assert!(!needs_refresh(&event, Some(&complete), u64::MAX));
+    let legacy = Stored {
+        share_reference: None,
+        ..complete.clone()
+    };
+    assert!(!needs_refresh(&event, Some(&legacy), fresh));
+    assert!(needs_refresh(&event, Some(&legacy), stale));
     let partial = stored(shown_row(&note, None), false);
     assert!(!needs_refresh(&event, Some(&partial), fresh));
     assert!(needs_refresh(&event, Some(&partial), stale));
@@ -436,6 +443,7 @@ fn refresh_rules_follow_target_kind_and_completeness() {
 fn previews_table() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(include_str!("../cache/v2.sql")).unwrap();
+    conn.execute_batch(include_str!("../cache/v5.sql")).unwrap();
     conn
 }
 
@@ -451,16 +459,155 @@ fn incomplete_fetches_never_confirm_a_row() {
     let note = signed(&keys, 1, 10, "note", Vec::new());
     let key = "event:note";
     let target = Target::EventId(note.id);
-    let fetched = std::slice::from_ref(&note);
+    let partial = Fetched::new(vec![note.clone()], false);
+    let complete = Fetched::new(vec![note], true);
 
-    persist_refresh(&conn, key, &target, fetched, false, 100).unwrap();
+    persist_refresh(&conn, key, &target, &partial, 100).unwrap();
     assert_eq!(fetched_at(&conn, key), (100, false));
-    persist_refresh(&conn, key, &target, fetched, false, 200).unwrap();
+    persist_refresh(&conn, key, &target, &partial, 200).unwrap();
     assert_eq!(fetched_at(&conn, key), (100, false), "not re-dated");
-    persist_refresh(&conn, key, &target, fetched, true, 300).unwrap();
+    persist_refresh(&conn, key, &target, &complete, 300).unwrap();
     assert_eq!(fetched_at(&conn, key), (300, true));
-    persist_refresh(&conn, key, &target, &[], true, 400).unwrap();
+    persist_refresh(&conn, key, &target, &Fetched::new(Vec::new(), true), 400).unwrap();
     assert_eq!(fetched_at(&conn, key), (400, true));
+}
+
+#[test]
+fn share_reference_follows_the_admitted_stream_version() {
+    let keys = Keys::generate();
+    let conn = previews_table();
+    let old_relay = TransportEndpoint("wss://old.example".into());
+    let source = TransportEndpoint("wss://source.example".into());
+    let another_source = TransportEndpoint("wss://mirror.example".into());
+    let announced = "wss://stream.example/streams";
+    let target = Target::Coordinate(coordinate(&keys, 30311, "live"));
+    let key = target.cache_key();
+    let old = signed(&keys, 30311, 10, "old", vec![tag(&["d", "live"])]);
+    let current = signed(
+        &keys,
+        30311,
+        20,
+        "current",
+        vec![
+            tag(&["d", "live"]),
+            tag(&[
+                "relays",
+                "wss://private.example/?key=value",
+                announced,
+                "wss://source.example/",
+            ]),
+        ],
+    );
+    let mut fetch = Fetched::from(PublicEventFetch {
+        sources: HashMap::from([(old.id, vec![old_relay])]),
+        events: vec![old],
+        complete: true,
+    });
+    let bad_source = TransportEndpoint("wss://127.0.0.1".into());
+    let private_path = TransportEndpoint("wss://private.example/capability".into());
+    let exact = Target::EventId(current.id);
+    let exact_copy =
+        encode_share_reference(&exact, &current, std::slice::from_ref(&source)).unwrap();
+    let exact_copy = parse_reference(&exact_copy).unwrap();
+    assert_eq!(exact_copy.target, exact);
+    assert_eq!(exact_copy.author_hint, Some(current.pubkey));
+    fetch.merge(
+        PublicEventFetch {
+            sources: HashMap::from([(
+                current.id,
+                vec![
+                    bad_source,
+                    private_path,
+                    source.clone(),
+                    another_source.clone(),
+                ],
+            )]),
+            events: vec![current.clone()],
+            complete: true,
+        }
+        .into(),
+    );
+    persist_refresh(&conn, &key, &target, &fetch, 100).unwrap();
+    assert_eq!(fetched_at(&conn, &key), (100, true));
+    let PublicEventPreview::Present {
+        share_reference: Some(link),
+        ..
+    } = read_preview(&conn, &key).unwrap().unwrap()
+    else {
+        panic!("expected a cached share reference");
+    };
+    let copy = parse_reference(&link).unwrap();
+    assert_eq!(copy.target, target);
+    assert_eq!(
+        copy.relay_hints,
+        vec![TransportEndpoint(announced.into()), source]
+    );
+
+    let partial = PublicEventFetch {
+        sources: HashMap::from([(current.id, vec![another_source])]),
+        events: vec![current],
+        complete: false,
+    };
+    persist_refresh(&conn, &key, &target, &partial.into(), 150).unwrap();
+    assert_eq!(fetched_at(&conn, &key), (100, true));
+    assert_eq!(
+        read_row(&conn, &key)
+            .unwrap()
+            .unwrap()
+            .share_reference
+            .as_deref(),
+        Some(link.as_str())
+    );
+
+    let empty = Fetched::new(Vec::new(), true);
+    persist_refresh(&conn, &key, &target, &empty, 200).unwrap();
+    assert!(matches!(
+        read_preview(&conn, &key).unwrap(),
+        Some(PublicEventPreview::Present { share_reference: Some(cached), .. }) if cached == link
+    ));
+}
+
+#[test]
+fn legacy_complete_event_can_gain_hints_after_an_empty_fetch() {
+    let conn = previews_table();
+    let note = signed(&Keys::generate(), 1, 10, "note", Vec::new());
+    let target = Target::EventId(note.id);
+    let key = target.cache_key();
+    write_row(&conn, &key, &shown_row(&note, None), None, true, 100).unwrap();
+
+    let empty = Fetched::new(Vec::new(), true);
+    persist_refresh(&conn, &key, &target, &empty, 2_000).unwrap();
+    let stored = read_row(&conn, &key).unwrap().unwrap();
+    assert!(needs_refresh(
+        &target,
+        Some(&stored),
+        2_000 + REFRESH_SECONDS
+    ));
+
+    let private = TransportEndpoint("wss://private.example/capability".into());
+    let partial = PublicEventFetch {
+        sources: HashMap::from([(note.id, vec![private])]),
+        events: vec![note.clone()],
+        complete: false,
+    };
+    persist_refresh(&conn, &key, &target, &partial.into(), 3_900).unwrap();
+    let stored = read_row(&conn, &key).unwrap().unwrap();
+    assert!(stored.share_reference.is_none());
+    assert!(needs_refresh(&target, Some(&stored), 3_900));
+
+    let source = TransportEndpoint("wss://source.example".into());
+    let fetch = PublicEventFetch {
+        sources: HashMap::from([(note.id, vec![source.clone()])]),
+        events: vec![note],
+        complete: false,
+    };
+    persist_refresh(&conn, &key, &target, &fetch.into(), 4_000).unwrap();
+    let stored = read_row(&conn, &key).unwrap().unwrap();
+    assert_eq!(stored.fetched_at, 2_000);
+    assert!(!needs_refresh(&target, Some(&stored), u64::MAX));
+    let share = parse_reference(&stored.share_reference.unwrap()).unwrap();
+    assert_eq!(share.target, target);
+    assert_eq!(share.relay_hints, vec![source]);
 }
 
 #[test]
@@ -468,7 +615,7 @@ fn rows_round_trip_and_trim_least_recently_used() {
     let keys = Keys::generate();
     let conn = previews_table();
     let note = signed(&keys, 1, 10, "note", Vec::new());
-    write_row(&conn, "event:a", &shown_row(&note, None), true, 100).unwrap();
+    write_row(&conn, "event:a", &shown_row(&note, None), None, true, 100).unwrap();
     let stored = read_row(&conn, "event:a").unwrap().unwrap();
     assert_eq!(stored.row, shown_row(&note, None));
     assert_eq!((stored.fetched_at, stored.complete), (100, true));
@@ -479,7 +626,7 @@ fn rows_round_trip_and_trim_least_recently_used() {
             ..
         })
     ));
-    write_row(&conn, "event:a", &deleted_row(20), true, 50).unwrap();
+    write_row(&conn, "event:a", &deleted_row(20), None, true, 50).unwrap();
     assert_eq!(
         read_row(&conn, "event:a").unwrap().unwrap().row,
         deleted_row(20)
@@ -497,6 +644,7 @@ fn rows_round_trip_and_trim_least_recently_used() {
             &conn,
             &format!("event:{index:04}"),
             &shown_row(&note, None),
+            None,
             true,
             300,
         )
@@ -520,6 +668,7 @@ fn rows_round_trip_and_trim_least_recently_used() {
             &conn,
             &format!("event:large{index}"),
             &shown_row(&large, None),
+            None,
             true,
             400,
         )
@@ -545,6 +694,7 @@ fn a_cache_full_of_deletion_markers_still_admits_new_previews() {
             &conn,
             &format!("event:{index:04}"),
             &deleted_row(5),
+            None,
             true,
             100,
         )
@@ -556,8 +706,7 @@ fn a_cache_full_of_deletion_markers_still_admits_new_previews() {
         &conn,
         &key,
         &Target::EventId(note.id),
-        std::slice::from_ref(&note),
-        true,
+        &Fetched::new(vec![note], true),
         200,
     )
     .unwrap();

@@ -30,9 +30,9 @@
 //! - Not-found results and fetch failures are never stored. A fetch where a
 //!   relay did not complete may admit what it found, but never confirms a row,
 //!   and an event-ID row it admits is rechecked after 30 minutes.
-//! - Event-ID rows from a fetch every relay answered never refetch. Coordinate rows refetch after
-//!   30 minutes. Any finished refresh starts a 30-second in-memory cooldown
-//!   per key.
+//! - Coordinate rows and event-ID rows that predate relay hint retention
+//!   refetch after 30 minutes. Other complete event-ID rows never refetch.
+//!   Any finished refresh starts a 30-second in-memory cooldown per key.
 //!
 //! Author profiles are not part of a preview; hosts read them through the
 //! cached-identity API and refresh them through the directory.
@@ -46,10 +46,12 @@ use cgka_traits::TransportEndpoint;
 use cgka_traits::storage::StorageError;
 use nostr::event::Event;
 use nostr::nips::nip01::Coordinate;
-use nostr::prelude::{EventId, Filter, Kind, PublicKey};
+use nostr::nips::nip19::{Nip19Coordinate, Nip19Event, ToBech32};
+use nostr::prelude::{EventId, Filter, Kind, PublicKey, RelayUrl};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use transport_nostr::canonical_relay;
+use transport_nostr::{PublicEventFetch, RelayEndpointPolicy, RelaySafetyPolicy, canonical_relay};
 use transport_nostr_peeler::NostrTransportEvent;
+use url::Url;
 
 use super::published_records::relay_list_state_from_event;
 use super::resources::{DirectoryAccount, DirectoryResources};
@@ -64,8 +66,7 @@ const MAX_ENTRIES: i64 = 1_024;
 const MAX_TOTAL_BYTES: i64 = 16 * 1024 * 1024;
 /// Fixed per-row cost on top of the stored JSON, for the byte budget.
 const ROW_OVERHEAD_BYTES: i64 = 256;
-/// How long a coordinate row, or an event-ID row admitted from an incomplete
-/// fetch, stays fresh.
+/// How long a row eligible for another fetch stays fresh.
 const REFRESH_SECONDS: u64 = 30 * 60;
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_COOLDOWN_ENTRIES: usize = 256;
@@ -91,7 +92,12 @@ pub const EVENT_DELETION_QUERY_LIMIT: usize = 16;
 pub enum PublicEventPreview {
     /// A verified signed event, as JSON. `fetched_at` is when a relay last
     /// confirmed it, in Unix seconds.
-    Present { event_json: String, fetched_at: u64 },
+    Present {
+        event_json: String,
+        fetched_at: u64,
+        /// NIP-21 URI with relay hints for this target, when available.
+        share_reference: Option<String>,
+    },
     /// The author published a NIP-09 deletion request for it.
     Deleted,
     /// Nothing is cached. Not durable truth: a refresh may still find it.
@@ -353,11 +359,27 @@ fn distinct_relays(
 struct Fetched {
     events: Vec<Event>,
     complete: bool,
+    sources: HashMap<EventId, Vec<TransportEndpoint>>,
+}
+
+impl From<PublicEventFetch> for Fetched {
+    fn from(read: PublicEventFetch) -> Self {
+        Self {
+            events: read.events,
+            complete: read.complete,
+            sources: read.sources,
+        }
+    }
 }
 
 impl Fetched {
+    #[cfg(test)]
     fn new(events: Vec<Event>, complete: bool) -> Self {
-        Self { events, complete }
+        Self {
+            events,
+            complete,
+            sources: HashMap::new(),
+        }
     }
 
     /// Add another read's events, once each, and its completeness.
@@ -373,6 +395,9 @@ impl Fetched {
                 .into_iter()
                 .filter(|event| seen.insert(event.id)),
         );
+        for (id, endpoints) in other.sources {
+            self.sources.entry(id).or_default().extend(endpoints);
+        }
         self.complete &= other.complete;
     }
 }
@@ -390,6 +415,8 @@ struct Stored {
     row: Row,
     complete: bool,
     fetched_at: u64,
+    // NULL predates source retention. An empty value records that a refresh had no shareable hints.
+    share_reference: Option<String>,
 }
 
 impl Stored {
@@ -398,6 +425,10 @@ impl Stored {
             Some(event) => PublicEventPreview::Present {
                 event_json: event.as_json(),
                 fetched_at: self.fetched_at,
+                share_reference: self
+                    .share_reference
+                    .clone()
+                    .filter(|value| !value.is_empty()),
             },
             None => PublicEventPreview::Deleted,
         }
@@ -493,7 +524,11 @@ fn needs_refresh(target: &Target, stored: Option<&Stored>, now: u64) -> bool {
     };
     let stale = stored.fetched_at.saturating_add(REFRESH_SECONDS) <= now;
     match target {
-        Target::EventId(_) => stored.row.event.is_some() && !stored.complete && stale,
+        Target::EventId(_) => {
+            stored.row.event.is_some()
+                && (!stored.complete || stored.share_reference.is_none())
+                && stale
+        }
         Target::Coordinate(_) => stale,
     }
 }
@@ -505,7 +540,7 @@ fn corrupt_row() -> DirectoryError {
 fn read_row(conn: &Connection, key: &str) -> Result<Option<Stored>, DirectoryError> {
     let row = conn
         .query_row(
-            "SELECT event_json, deleted_through, complete, fetched_at
+            "SELECT event_json, deleted_through, complete, fetched_at, share_reference
              FROM public_event_previews WHERE cache_key = ?1",
             [key],
             |row| {
@@ -514,11 +549,12 @@ fn read_row(conn: &Connection, key: &str) -> Result<Option<Stored>, DirectoryErr
                     row.get::<_, Option<i64>>(1)?,
                     row.get::<_, bool>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((event_json, deleted_through, complete, fetched_at)) = row else {
+    let Some((event_json, deleted_through, complete, fetched_at, share_reference)) = row else {
         return Ok(None);
     };
     let event = event_json
@@ -536,6 +572,7 @@ fn read_row(conn: &Connection, key: &str) -> Result<Option<Stored>, DirectoryErr
         },
         complete,
         fetched_at: u64::try_from(fetched_at).map_err(|_| corrupt_row())?,
+        share_reference,
     }))
 }
 
@@ -546,12 +583,12 @@ fn read_preview(
 ) -> Result<Option<PublicEventPreview>, DirectoryError> {
     let row = conn
         .query_row(
-            "SELECT event_json, fetched_at FROM public_event_previews WHERE cache_key = ?1",
+            "SELECT event_json, fetched_at, share_reference FROM public_event_previews WHERE cache_key = ?1",
             [key],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
         )
         .optional()?;
-    let Some((event_json, fetched_at)) = row else {
+    let Some((event_json, fetched_at, share_reference)) = row else {
         return Ok(None);
     };
     Ok(Some(match event_json {
@@ -559,8 +596,79 @@ fn read_preview(
         Some(event_json) => PublicEventPreview::Present {
             event_json,
             fetched_at: u64::try_from(fetched_at).map_err(|_| corrupt_row())?,
+            share_reference: share_reference.filter(|value| !value.is_empty()),
         },
     }))
+}
+
+/// Encode the admitted target using only event-specific public relay hints.
+fn encode_share_reference(
+    target: &Target,
+    event: &Event,
+    sources: &[TransportEndpoint],
+) -> Option<String> {
+    let mut advertised = event
+        .tags
+        .iter()
+        .filter(|tag| {
+            event.kind.as_u16() == 30311
+                && tag.as_slice().first().is_some_and(|name| name == "relays")
+        })
+        .flat_map(|tag| tag.as_slice().iter().skip(1))
+        .filter_map(|relay| shareable_relay(relay, true));
+    let observed = sources
+        .iter()
+        .filter_map(|source| shareable_relay(&source.0, false));
+    // A stream's publisher can point coordinate lookups to where future versions appear.
+    let preferred = if matches!(target, Target::Coordinate(_)) {
+        advertised.next()
+    } else {
+        None
+    };
+    let mut seen = HashSet::new();
+    let mut hints: Vec<_> = preferred
+        .into_iter()
+        .chain(observed)
+        .chain(advertised)
+        .filter(|relay| seen.insert(relay.clone()))
+        .take(MAX_HINT_RELAYS)
+        .collect();
+    // Reduce the optional hints if a long identifier or URL cannot fit in Bech32.
+    while !hints.is_empty() {
+        let bech32 = match target {
+            Target::EventId(_) => Nip19Event::from(event).relays(hints.clone()).to_bech32(),
+            Target::Coordinate(coordinate) => {
+                Nip19Coordinate::new(coordinate.clone(), hints.clone()).to_bech32()
+            }
+        };
+        if let Ok(bech32) = bech32 {
+            return Some(format!("nostr:{bech32}"));
+        }
+        hints.pop();
+    }
+    None
+}
+
+fn shareable_relay(candidate: &str, published: bool) -> Option<RelayUrl> {
+    let url = Url::parse(candidate).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        // A configured relay can embed a credential in its path. Only
+        // advertise paths already present in the signed public event.
+        || (!published && url.path() != "/")
+    {
+        return None;
+    }
+    RelaySafetyPolicy::default()
+        .classify_endpoints(vec![candidate.to_owned()])
+        .into_iter()
+        .next()
+        .filter(|relay| relay.policy == RelayEndpointPolicy::Allowed)
+        .and_then(|relay| relay.normalized_endpoint)
+        .filter(|relay| relay.is_ascii() && relay.len() <= usize::from(u8::MAX))
+        .and_then(|relay| RelayUrl::parse(&relay).ok())
 }
 
 fn i64_secs(value: u64) -> i64 {
@@ -573,12 +681,15 @@ fn persist_refresh(
     conn: &Connection,
     key: &str,
     target: &Target,
-    fetched: &[Event],
-    complete: bool,
+    fetched: &Fetched,
     now: u64,
 ) -> Result<(), DirectoryError> {
     let stored = read_row(conn, key)?;
-    let row = match admit(target, stored.as_ref().map(|stored| &stored.row), fetched) {
+    let row = match admit(
+        target,
+        stored.as_ref().map(|stored| &stored.row),
+        &fetched.events,
+    ) {
         Admitted::Nothing => return Ok(()),
         Admitted::Cleared => {
             conn.execute(
@@ -589,17 +700,64 @@ fn persist_refresh(
         }
         Admitted::Row(row) => row,
     };
-    if stored.as_ref().is_some_and(|stored| stored.row == row) {
-        if complete {
-            conn.execute(
-                "UPDATE public_event_previews SET complete = 1, fetched_at = ?2, touched_at = ?2
-                 WHERE cache_key = ?1",
-                params![key, i64_secs(now)],
-            )?;
+    let share_reference = row.event.as_deref().and_then(|event| {
+        let previous = stored
+            .as_ref()
+            .filter(|stored| {
+                stored
+                    .row
+                    .event
+                    .as_deref()
+                    .is_some_and(|cached| cached.id == event.id)
+            })
+            .and_then(|stored| stored.share_reference.as_ref());
+        let sources = fetched
+            .sources
+            .get(&event.id)
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(previous) = previous
+            && (sources.is_empty() || (!fetched.complete && !previous.is_empty()))
+        {
+            return Some(previous.clone());
         }
-        return Ok(());
+        encode_share_reference(target, event, sources)
+            .or_else(|| previous.cloned())
+            .or_else(|| {
+                (fetched.complete && fetched.events.iter().any(|fetched| fetched.id == event.id))
+                    .then(String::new)
+            })
+    });
+    if let Some(stored) = stored.filter(|stored| stored.row == row) {
+        if !fetched.complete && stored.share_reference == share_reference {
+            return Ok(());
+        }
+        // A partial read can add a relay hint without changing freshness.
+        let confirmed_at = fetched.complete.then(|| i64_secs(now));
+        conn.execute(
+            "UPDATE public_event_previews
+             SET complete = complete OR ?2 IS NOT NULL,
+                 fetched_at = COALESCE(?2, fetched_at),
+                 touched_at = COALESCE(?2, touched_at),
+                 bytes = bytes - length(COALESCE(share_reference, '')) + length(COALESCE(?3, '')),
+                 share_reference = ?3
+             WHERE cache_key = ?1",
+            params![key, confirmed_at, share_reference],
+        )?;
+        if stored.share_reference.as_ref().map_or(0, String::len)
+            >= share_reference.as_ref().map_or(0, String::len)
+        {
+            return Ok(());
+        }
+    } else {
+        write_row(
+            conn,
+            key,
+            &row,
+            share_reference.as_deref(),
+            fetched.complete,
+            now,
+        )?;
     }
-    write_row(conn, key, &row, complete, now)?;
     trim(conn, key)
 }
 
@@ -607,23 +765,30 @@ fn write_row(
     conn: &Connection,
     key: &str,
     row: &Row,
+    share_reference: Option<&str>,
     complete: bool,
     now: u64,
 ) -> Result<(), DirectoryError> {
     let event_json = row.event.as_ref().map(|event| event.as_json());
     let bytes = ROW_OVERHEAD_BYTES
-        + i64::try_from(key.len() + event_json.as_ref().map_or(0, String::len)).unwrap_or(i64::MAX);
+        + i64::try_from(
+            key.len()
+                + event_json.as_ref().map_or(0, String::len)
+                + share_reference.map_or(0, str::len),
+        )
+        .unwrap_or(i64::MAX);
     conn.execute(
         "INSERT INTO public_event_previews
-            (cache_key, event_json, deleted_through, complete, bytes, fetched_at, touched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+            (cache_key, event_json, deleted_through, complete, bytes, fetched_at, touched_at, share_reference)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)
          ON CONFLICT(cache_key) DO UPDATE SET
             event_json = excluded.event_json,
             deleted_through = excluded.deleted_through,
             complete = excluded.complete,
             bytes = excluded.bytes,
             fetched_at = excluded.fetched_at,
-            touched_at = excluded.touched_at",
+            touched_at = excluded.touched_at,
+            share_reference = excluded.share_reference",
         params![
             key,
             event_json,
@@ -631,6 +796,7 @@ fn write_row(
             complete,
             bytes,
             i64_secs(now),
+            share_reference,
         ],
     )?;
     Ok(())
@@ -794,7 +960,7 @@ impl<R: DirectoryResources> Directory<R> {
                         .fetch_public_events(relays, filters, max_events)
                         .await
                     {
-                        Ok(more) => fetched.merge(Fetched::new(more.events, more.complete)),
+                        Ok(more) => fetched.merge(more.into()),
                         Err(_) => fetched.complete = false,
                     }
                 }
@@ -827,14 +993,7 @@ impl<R: DirectoryResources> Directory<R> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // Admission re-reads the row inside the write lock: a concurrent
             // refresh may have stored a newer version or a deletion.
-            persist_refresh(
-                &tx,
-                &key,
-                &target,
-                &fetched.events,
-                fetched.complete,
-                unix_now_seconds(),
-            )?;
+            persist_refresh(&tx, &key, &target, &fetched, unix_now_seconds())?;
             let preview = read_preview(&tx, &key)?;
             tx.commit()?;
             Ok(preview.unwrap_or(PublicEventPreview::Missing))
@@ -892,7 +1051,7 @@ impl<R: DirectoryResources> Directory<R> {
                 read_capacity(&relays, &filters),
             )
             .await
-            .map(|read| Fetched::new(read.events, read.complete));
+            .map(Fetched::from);
         if first.as_ref().is_ok_and(|first| {
             first
                 .events
@@ -919,7 +1078,7 @@ impl<R: DirectoryResources> Directory<R> {
                     read_capacity(&supplementary, &filters),
                 )
                 .await
-                .map(|read| Fetched::new(read.events, read.complete));
+                .map(Fetched::from);
             queried.extend(supplementary);
             match (first, more) {
                 (Ok(mut first), Ok(more)) => {

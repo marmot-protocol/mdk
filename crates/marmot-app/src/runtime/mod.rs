@@ -6025,10 +6025,10 @@ impl MarmotAppRuntime {
     }
 
     /// Fetch one referenced public event from relays when it is missing or
-    /// stale, then return its local state. An event-ID preview never refetches
-    /// once every relay answered the fetch that cached it; otherwise, and for
-    /// `naddr` previews, it refetches after 30 minutes. Repeat calls within
-    /// 30 seconds of a finished fetch return local state. A reference the
+    /// stale, then return its local state. An event-ID preview refetches after
+    /// 30 minutes if relay coverage was incomplete or the preview predates
+    /// relay hint retention. `naddr` previews also refetch after 30 minutes.
+    /// Repeat calls within 30 seconds of a finished fetch return local state. A reference the
     /// operational relays miss is looked up once more on the deployment's
     /// discovery indexers and the author's NIP-65 write relays.
     pub async fn resolve_public_event_preview(
