@@ -581,7 +581,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   attempt it after that, and cancel it as `LinkFailed`. The existing device's confirmation names `own_signature_key`,
   its leaf key in the device group, and the new device records it with the link (`record_confirmed_device_link`).
   Ending the new device's wait (cancel, a withdrawn link, timeout) withdraws the engine's expectation first and keeps
-  the wait until that succeeds, retrying on each drive. Record each link in `device_links` before its commit, so a
+  the wait until that succeeds, retrying on each drive. Cancelling a Welcome wait (live or surviving post-restart)
+  persists `<account_dir>/.device-link-cancel.json` (`0o600`, atomic rename) before withdrawal and reconciles it on
+  every open (eager, deferred, and `Frozen`), `end_welcome_waits`, and Welcome `ingest_delivery` without rolling back
+  an already-admitted join. Record each link in `device_links` before its commit, so a
   crash cannot lose it. The new device records a `device_group_joins` row before it trusts the group it joined, nudges
   its first commit there (`set_device_tag_key`) on each drive rather than waiting for maintenance, and drops the row
   once that commit landed. Removed from the device group, it forgets its copy (`forget_group_local`). The roster the

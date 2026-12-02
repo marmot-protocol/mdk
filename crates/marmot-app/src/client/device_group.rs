@@ -493,6 +493,7 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("roster_unsupported"));
         }
         let now = unix_now_seconds();
+        self.reconcile_pending_device_link_cancel()?;
         self.end_welcome_waits(now)?;
         if self.stored_group(&link.device_group_id)?.is_some() {
             return Err(AppError::DeviceGroupRefused("device_group_exists"));
@@ -572,6 +573,19 @@ impl AppClient {
     /// after the wait or without the expectation, and settles as linked
     /// instead.
     pub(crate) fn end_welcome_waits(&mut self, now: u64) -> Result<(), AppError> {
+        // Reconcile best-effort here so a corrupt/unwritable cancel marker
+        // neither bricks eager opens (which call this via
+        // `reconcile_device_groups`) nor starves unrelated expired waits;
+        // Welcome ingest and `record_confirmed_device_link` enforce the gate
+        // strictly before admission.
+        if let Err(error) = self.reconcile_pending_device_link_cancel() {
+            tracing::warn!(
+                target: "marmot_app::client::device_group",
+                method = "end_welcome_waits",
+                error_kind = error.privacy_safe_kind(),
+                "could not reconcile pending device-link cancel while sweeping waits; retrying later"
+            );
+        }
         let account_storage = self.app.account_storage(&self.state.label)?;
         let storage = account_storage.app_storage();
         for record in storage.device_groups()? {
@@ -1250,6 +1264,174 @@ impl AppClient {
     pub(crate) fn take_key_package_refresh_overdue_changed(&mut self) -> bool {
         std::mem::take(&mut self.key_package_refresh_overdue_changed)
             && self.app.device_groups_enabled()
+    }
+
+    fn device_link_cancel_marker_dir(&self) -> Result<std::path::PathBuf, AppError> {
+        Ok(self.app.account_home().try_account_dir(&self.state.label)?)
+    }
+
+    /// Persist a pending device-link cancellation for `group_id` before
+    /// withdrawing its Welcome expectation, so a SQLite failure or crash is
+    /// replayed on restart before any Welcome is admitted.
+    pub(super) fn persist_device_link_cancel_marker(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), AppError> {
+        let account_dir = self.device_link_cancel_marker_dir()?;
+        fs_private::create_dir_all_private(&account_dir)?;
+        let path = account_dir.join(DEVICE_LINK_CANCEL_FILE);
+        ensure_not_non_regular_target(&path)?;
+
+        let payload = serde_json::to_vec(&PendingDeviceLinkCancel {
+            version: DEVICE_LINK_CANCEL_VERSION,
+            group_id_hex: hex::encode(group_id.as_slice()),
+        })?;
+        crate::sqlcipher::write_private_new_using(&path, &payload, |from, to| {
+            std::fs::rename(from, to)
+        })?;
+        crate::sqlcipher::sync_sqlcipher_directory(&path)?;
+        Ok(())
+    }
+
+    /// Read a pending durable device-link cancel marker from the account dir.
+    /// Rejects symlinks and non-regular files with an error; ignores malformed
+    /// JSON or invalid group ids safely without touching live groups.
+    pub(super) fn read_device_link_cancel_marker(&self) -> Result<Option<GroupId>, AppError> {
+        use std::io::Read as _;
+
+        let path = self
+            .device_link_cancel_marker_dir()?
+            .join(DEVICE_LINK_CANCEL_FILE);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        let file = match fs_private::open_existing_regular_nofollow(&path, &mut options) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+
+        let mut bytes = Vec::new();
+        file.take(MAX_DEVICE_LINK_CANCEL_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        let Some(group_id) = parse_device_link_cancel_bytes(&bytes) else {
+            tracing::warn!(
+                target: "marmot_app::client::device_group",
+                method = "read_device_link_cancel_marker",
+                "ignoring malformed device-link cancel marker"
+            );
+            return Ok(None);
+        };
+        Ok(Some(group_id))
+    }
+
+    /// Clear the durable cancel marker, optionally matching `expected_group_id`.
+    pub(super) fn clear_device_link_cancel_marker(
+        &self,
+        expected_group_id: Option<&GroupId>,
+    ) -> Result<(), AppError> {
+        if let Some(expected) = expected_group_id {
+            let Some(stored) = self.read_device_link_cancel_marker()? else {
+                return Ok(());
+            };
+            if &stored != expected {
+                return Ok(());
+            }
+        }
+        let account_dir = self.device_link_cancel_marker_dir()?;
+        let path = account_dir.join(DEVICE_LINK_CANCEL_FILE);
+        ensure_not_non_regular_target(&path)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                crate::sqlcipher::sync_sqlcipher_directory(&path)?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether `group_id` has already passed atomic engine admission or trust
+    /// promotion (so a later cancel must not roll it back).
+    pub(super) fn device_link_already_admitted(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<bool, AppError> {
+        if self.stored_group(group_id)?.is_some() {
+            return Ok(true);
+        }
+        let storage = self.app.account_storage(&self.state.label)?.app_storage();
+        if storage
+            .device_group(&hex::encode(group_id.as_slice()))?
+            .is_some_and(|record| record.trust.is_trusted())
+        {
+            return Ok(true);
+        }
+        Ok(storage
+            .device_group_move(group_id)?
+            .is_some_and(|movement| {
+                matches!(
+                    movement.phase,
+                    storage_sqlite::DeviceGroupMovePhase::Joined
+                        | storage_sqlite::DeviceGroupMovePhase::Made
+                )
+            }))
+    }
+
+    /// Replay a persisted device-link cancellation before admitting any Welcome.
+    /// If the group or move already committed atomic admission, clear the marker
+    /// without rolling back admitted state.
+    pub(crate) fn reconcile_pending_device_link_cancel(&mut self) -> Result<(), AppError> {
+        let Some(group_id) = self.read_device_link_cancel_marker()? else {
+            return Ok(());
+        };
+        if self.device_link_already_admitted(&group_id)? {
+            self.clear_device_link_cancel_marker(Some(&group_id))?;
+            return Ok(());
+        }
+        let withdrew = self.withdraw_confirmed_device_link(&group_id)?;
+        if withdrew {
+            self.note_durable_cancel_withdrawn(&group_id);
+        }
+        self.clear_device_link_cancel_marker(Some(&group_id))?;
+        Ok(())
+    }
+}
+
+const DEVICE_LINK_CANCEL_FILE: &str = ".device-link-cancel.json";
+const DEVICE_LINK_CANCEL_VERSION: u8 = 1;
+const MAX_DEVICE_LINK_CANCEL_BYTES: u64 = 4 * 1024;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct PendingDeviceLinkCancel {
+    version: u8,
+    group_id_hex: String,
+}
+
+fn parse_device_link_cancel_bytes(bytes: &[u8]) -> Option<GroupId> {
+    if bytes.len() as u64 > MAX_DEVICE_LINK_CANCEL_BYTES {
+        return None;
+    }
+    let marker: PendingDeviceLinkCancel = serde_json::from_slice(bytes).ok()?;
+    if marker.version != DEVICE_LINK_CANCEL_VERSION {
+        return None;
+    }
+    let group_bytes = hex::decode(&marker.group_id_hex).ok()?;
+    if group_bytes.is_empty() {
+        return None;
+    }
+    Some(GroupId::new(group_bytes))
+}
+
+fn ensure_not_non_regular_target(path: &std::path::Path) -> Result<(), AppError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "device-link cancel marker path must be a regular file",
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 

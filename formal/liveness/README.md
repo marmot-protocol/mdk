@@ -143,7 +143,7 @@ or a joined group the app has not promoted yet.
 | `RecordAwaiting`, `RecordExpectation`, `PublishNewConfirm` | `AppClient::record_confirmed_device_link`, then `on_new_device_linked` sends | `a_waiting_row_left_without_its_expectation_is_dropped` |
 | Per-attempt `DeliverNewConfirm`, `ConfirmAdd`, `ReleaseWelcome` | app `approve_link`, `link_device_into_group`, `follow_link_publications` | `a_link_commit_that_failed_in_transit_links_once_it_lands`; `a_first_links_undelivered_welcome_is_published_again_until_it_lands` |
 | `TryWelcome` | engine `group_lifecycle.rs` expectation validation and transactional consumption | `the_link_welcome_joins_and_consumes_its_expectation`; wrong-leaf, wrong-KeyPackage, reserved-id and expired/withdrawn-Welcome tests in `account_devices/device_group_welcome.rs` |
-| `WithdrawExpectation`, `CleanWaitingRow`, `Restart` | app `withdraw_confirmed_device_link`, `end_welcome_waits`, startup reconciliation | `an_expired_or_withdrawn_link_joins_no_welcome`; `a_waiting_row_left_without_its_expectation_is_dropped` |
+| `WithdrawExpectation`, `CleanWaitingRow`, `Restart` | app `withdraw_confirmed_device_link`, `end_welcome_waits`, `reconcile_pending_device_link_cancel` (`.device-link-cancel.json`), startup reconciliation | `an_expired_or_withdrawn_link_joins_no_welcome`; `a_waiting_row_left_without_its_expectation_is_dropped`; `cancelling_while_joining_survives_withdrawal_failure_and_restart`; `cancel_marker_after_admission_does_not_roll_back_joined_device_group`; `cancelling_after_restart_while_awaiting_welcome_refuses_late_welcome` |
 | `RecordJoin`, `PromoteTrust` | app `settle_held_device_group` writes the join record before changing trust | `a_join_the_app_never_saw_settles`; `a_restart_that_settles_trust_announces_it` |
 | `SelectFirstCommit`, `ObserveMade` | app `own_first_commit_landed`, `link_outcome` and `link_verdict` | `a_link_is_made_across_a_restart_by_the_new_devices_first_commit` |
 | `RequestReset`, `Reset`, `Retry` | app `reset_device_group_for_repair` and fresh pairing | `a_completed_link_can_disappear_from_the_approvers_selected_roster`; `a_device_whose_link_failed_links_again_into_the_same_device_group` |
@@ -158,11 +158,18 @@ modeled guards. They do not independently establish freshness across attempts:
 current-attempt join and selection evidence is assumed. The native detector
 and reset behavior remain outside this model.
 
-The model retains a pending cancel across restart as an overapproximation.
-Production's cancel flag is volatile: a crash before withdrawal finishes can
-leave the expectation usable, so its Welcome may still join or the wait may
-expire. Pending-wait progress relies on fair expiry and cleanup, not durable
-replay of cancellation.
+Pending cancel survives withdrawal failures and restarts via the durable private
+marker `<account_dir>/.device-link-cancel.json` (`0o600`, atomic temp write +
+`sync_all` + `rename` + directory sync), persisted before
+`withdraw_confirmed_device_link` runs. On every account open (`open_account`,
+covering eager, deferred, and `CursorPersistence::Frozen` opens), on
+`reconcile_device_groups` / `end_welcome_waits`, and before Welcome admission in
+`ingest_delivery`, `reconcile_pending_device_link_cancel` replays withdrawal and
+clears the marker only once withdrawal succeeds—or clears it without rolling back
+admitted state if the engine already holds `stored_group` or a move already
+reached `Joined`/`Made`. A crash before the marker's atomic rename and directory
+sync commits behaves like a crash before `Cancel` took effect; once persisted,
+cancellation does not fall back on expiry alone.
 
 Crypto-valid code comparison and matching-session authentication are assumed.
 `ConfirmAdd` abstracts successful ordinary roster admission, not a proof of
