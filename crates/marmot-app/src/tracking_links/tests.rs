@@ -78,6 +78,24 @@ fn site_rules_match_exact_hosts_and_paths() {
         Some("https://mobile.twitter.com/user/status/1")
     );
     assert_eq!(url("https://x.com/search?q=a&s=1&t=2"), None);
+    for path in [
+        "/user/status/../../search",
+        "/user/status/.%2E/%2E./search",
+        "/user/status/%2E%2e/../search",
+        r"/user/status/..\..\search",
+    ] {
+        let kept = format!("https://x.com{path}?q=a&s=1&t=2");
+        assert_eq!(url(&kept), None, "{path}");
+        assert_eq!(
+            url(&format!("{kept}&utm_source=share&ref_src=twsrc")).as_deref(),
+            Some(kept.as_str()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        cleaned("[Post](https://x.com/user/status/.%2E/%2E./search?q=a&s=1&t=2&utm_source=share)"),
+        "[Post](https://x.com/user/status/.%2E/%2E./search?q=a&s=1&t=2)"
+    );
     assert_eq!(
         url("https://x.com/home?ref_src=twsrc").as_deref(),
         Some("https://x.com/home")
@@ -359,6 +377,18 @@ fn keeps_links_whose_label_shows_the_tracking() {
         "[youtu.be/v?SI=1](https://youtu.be/v?si=1)",
         "[youtu.be/v?%73i=1](https://youtu.be/v?si=1)",
         "[youtu.be/v?si=…](https://youtu.be/v?si=1234567890)",
+        "[Query key `?si`](https://youtu.be/v?si)",
+        "[Query key `?%73I=1`](https://youtu.be/v?si)",
+        "[Query key `&si` explained](https://youtu.be/v?si)",
+        "[Query key `?si&q=1`](https://youtu.be/v?si)",
+        "[Why I strip ?si.](https://youtu.be/v?si)",
+        "[Why I strip ?si...](https://youtu.be/v?si)",
+        "[Keep `?si`.](https://youtu.be/v?si)",
+        "[Links with `?si`s](https://youtu.be/v?si)",
+        "[带有?si参数的链接](https://youtu.be/v?si)",
+        "[このリンクは?si付き](https://youtu.be/v?si=1)",
+        "[这条链接有`?si`参数](https://youtu.be/v?si)",
+        "[With `?q=1&si`](https://youtu.be/v?si)",
     ] {
         assert_eq!(cleaned(input), input, "{input:?}");
     }
@@ -366,6 +396,36 @@ fn keeps_links_whose_label_shows_the_tracking() {
         cleaned("[see https://youtu.be/v?si=1 now](https://youtu.be/v?si=1)"),
         "[see https://youtu.be/v now](https://youtu.be/v)"
     );
+}
+
+#[test]
+fn cleans_links_whose_label_shows_a_longer_key() {
+    for label in [
+        "?since=2024",
+        "&since=2024",
+        "?si_extra=1",
+        "?si-variant",
+        "?si.foo=1",
+        "?si.=1",
+    ] {
+        assert_eq!(
+            cleaned(&format!("[Query key `{label}`](https://youtu.be/v?si)")),
+            format!("[Query key `{label}`](https://youtu.be/v)"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_ampersands_do_not_display_valued_tracking_keys() {
+    for label in ["AT&T", "AT&T outage", "Why? AT&T", "M&S"] {
+        assert_eq!(
+            cleaned(&format!(
+                "[{label}](https://x.com/user/status/1?s=20&t=abc)"
+            )),
+            format!("[{label}](https://x.com/user/status/1)")
+        );
+    }
 }
 
 #[test]
