@@ -84,7 +84,7 @@ pub use fanout_tails::{CompletedOutboundFanoutTail, PreparedOutboundFanoutTail};
 use fanout_tails::{
     DetachedFanoutTarget, DetachedPublishFuture, FanoutStep, OutboundPublishFuture,
     SizeCheckFuture, apply_outbound_fanout_target_result, drain_ready_sending_now,
-    poll_fanout_steps,
+    poll_fanout_steps, spawn_detached_publish,
 };
 mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
@@ -7798,7 +7798,9 @@ where
                 detached_sending = sending
                     .into_iter()
                     .filter_map(|(index, future)| {
-                        future.into_detached().map(|detached| (index, detached))
+                        future
+                            .into_detached()
+                            .map(|detached| (index, spawn_detached_publish(detached)))
                     })
                     .collect();
             } else {

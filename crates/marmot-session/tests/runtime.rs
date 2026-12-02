@@ -502,6 +502,9 @@ struct RecordingAdapterInner {
     reported_message_ids: Mutex<VecDeque<MessageId>>,
     welcome_gate: Mutex<Option<Arc<WelcomePublishGate>>>,
     endpoint_gate: Mutex<Option<(TransportEndpoint, Arc<tokio::sync::Semaphore>)>>,
+    /// A fair lock each publish to the endpoint takes and releases once
+    /// it is past any gate, as a real adapter takes its shared state.
+    endpoint_lock: Mutex<Option<(TransportEndpoint, Arc<tokio::sync::Mutex<()>>)>>,
     /// Each publish to the endpoint adds a permit to the semaphore.
     publish_releases: Mutex<Option<(TransportEndpoint, Arc<tokio::sync::Semaphore>)>>,
     /// Endpoints that refuse every commit for its size, unsent: over a known
@@ -786,6 +789,12 @@ impl TransportAdapter for RecordingAdapter {
             && request.target.endpoints().contains(&endpoint)
         {
             gate.acquire().await.unwrap().forget();
+        }
+        let endpoint_lock = self.inner.endpoint_lock.lock().unwrap().clone();
+        if let Some((endpoint, lock)) = endpoint_lock
+            && request.target.endpoints().contains(&endpoint)
+        {
+            drop(lock.lock().await);
         }
         let welcome_gate = if matches!(&request.message.envelope, TransportEnvelope::Welcome { .. })
         {

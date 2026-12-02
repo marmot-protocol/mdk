@@ -3712,6 +3712,117 @@ async fn quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellati
     );
 }
 
+/// mdk#3234: a send detached into a tail keeps running before the host adopts
+/// the tail. It was queued for a fair lock the adapter shares with later
+/// publishes when quorum detached it; while nothing polled it, the lock went
+/// to it on release and every later publish waited behind it, including the
+/// one that kept the host from adopting the tail.
+#[tokio::test]
+async fn a_detached_send_takes_its_turn_before_the_host_adopts_its_tail() {
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("detached tail lock key").unwrap();
+    let mut alice = session(dir.path().join("alice.sqlite"), &key, b"detach-lock-alice");
+    let mut groups = Vec::new();
+    for name in ["shared relays", "slow relay only"] {
+        let created = alice
+            .create_group(CreateGroupRequest {
+                name: name.into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        let PublishWork::GroupCreated { pending, .. } = created.effects.publish[0] else {
+            panic!("expected group creation");
+        };
+        alice.confirm_published(pending).await.unwrap();
+        groups.push(created.group_id);
+    }
+    let (shared, slow_only) = (groups[0].clone(), groups[1].clone());
+
+    let slow = TransportEndpoint("wss://detach-lock-slow.example".into());
+    let fast = TransportEndpoint("wss://detach-lock-fast.example".into());
+    let routing = StaticTransportRouting::new(vec![])
+        .required_acks(1)
+        .with_group_route(
+            shared.clone(),
+            shared.as_slice().to_vec(),
+            vec![slow.clone(), fast.clone()],
+        )
+        .with_group_route(
+            slow_only.clone(),
+            slow_only.as_slice().to_vec(),
+            vec![slow.clone()],
+        );
+    let adapter = RecordingAdapter::default();
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    *adapter.inner.endpoint_lock.lock().unwrap() = Some((slow.clone(), lock.clone()));
+    let mut runtime = AccountDeviceRuntime::new(
+        alice,
+        adapter.clone(),
+        routing,
+        RecordingKeyPackages::default(),
+    )
+    .with_maintenance_sources(
+        Arc::new(TestWallClock::new(200_000)),
+        Arc::new(TestMonotonicClock::default()),
+        Arc::new(TestRandom::new(0)),
+    );
+    runtime.set_detached_outbound_fanout_tails(true);
+    let sender = hex::encode(runtime.self_id().as_slice());
+    let message = |group: &GroupId, text: &str| SendIntent::AppMessage {
+        group_id: group.clone(),
+        expected_epoch: None,
+        only_to_members: None,
+        payload: app_payload_for(&sender, text),
+    };
+
+    // The slow relay's send queues for the held lock; the fast relay meets
+    // quorum, so that send detaches into a tail the host has not adopted.
+    let held = lock.clone().lock_owned().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.send(message(&shared, "first")),
+    )
+    .await
+    .expect("quorum on the fast relay must not wait for the slow relay")
+    .unwrap();
+    assert!(runtime.has_prepared_outbound_fanout_tails());
+    drop(held);
+
+    // A later publish needs the same lock before the tail is adopted.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.send(message(&slow_only, "second")),
+    )
+    .await
+    .expect("a detached send must not keep the lock from later publishes")
+    .unwrap();
+
+    let tails = runtime.take_prepared_outbound_fanout_tails();
+    assert_eq!(tails.len(), 1, "the first send's slow relay detached");
+    for tail in tails {
+        let completed = tokio::time::timeout(Duration::from_secs(5), tail.run())
+            .await
+            .expect("the detached send finished on its own");
+        runtime.finish_outbound_fanout_tail(completed).unwrap();
+    }
+    let stored = runtime
+        .session()
+        .outbound_fanouts_for_group(&shared)
+        .unwrap();
+    assert!(
+        !stored.is_empty()
+            && stored.iter().all(|fanout| {
+            fanout.target_status(0) == Some(cgka_traits::FanoutTargetStatus::Accepted)
+        }),
+        "the detached send reached its relay"
+    );
+}
+
 /// Abandoning a detached secondary tail (cancellation/shutdown) releases its
 /// reservation while leaving the durable `Attempting` status in SQLite so the
 /// next pass retries the exact frozen event with exposure preserved.
