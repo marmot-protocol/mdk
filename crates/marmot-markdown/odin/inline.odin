@@ -462,7 +462,8 @@ inline_absorb :: proc(
 		Inline {
 			tag = tag,
 			link = LinkPayload{dest = def.dest, title = def.title, children = owned[:]},
-			has_title = def.has_title,
+			// The low bit records the title. Zero in the high bits means inline syntax.
+			link_annotation = def.source_reference << 1 | u32(def.has_title),
 			classification = classify_link_destination(def.dest),
 		},
 	)

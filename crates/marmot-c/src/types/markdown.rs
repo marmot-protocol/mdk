@@ -9,10 +9,11 @@
 use std::ffi::c_char;
 
 use marmot_uniffi::{
-    MarkdownAlignmentFfi, MarkdownAutolinkKindFfi, MarkdownBlockFfi, MarkdownCodeBlockKindFfi,
-    MarkdownDocumentFfi, MarkdownInlineFfi, MarkdownLinkDestinationKindFfi, MarkdownListItemFfi,
-    MarkdownListKindFfi, MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi,
-    MarkdownTimestampStyleFfi,
+    CleanedTrackingLinkFfi, MarkdownAlignmentFfi, MarkdownAutolinkKindFfi, MarkdownBlockFfi,
+    MarkdownCodeBlockKindFfi, MarkdownDocumentFfi, MarkdownInlineFfi,
+    MarkdownLinkDestinationKindFfi, MarkdownListItemFfi, MarkdownListKindFfi,
+    MarkdownNostrEntityFfi, MarkdownNostrHrpFfi, MarkdownTableCellFfi, MarkdownTimestampStyleFfi,
+    TrackingLinkCleanupFfi,
 };
 
 use crate::macros::{c_enum, c_mirror};
@@ -639,6 +640,28 @@ c_mirror! {
     }
 }
 
+c_mirror! {
+    /// One URL whose tracking parameters were removed.
+    MarmotCleanedTrackingLink from CleanedTrackingLinkFfi {
+        /// The URL as written in the draft.
+        str original,
+        /// The same URL without its tracking parameters.
+        str cleaned,
+    }
+}
+
+c_mirror! {
+    /// Result of `marmot_clean_tracking_links`.
+    MarmotTrackingLinkCleanup from TrackingLinkCleanupFfi,
+    free marmot_tracking_link_cleanup_free {
+        /// The draft with tracking parameters removed; equal to the input
+        /// when `links_len` is zero.
+        str text,
+        /// One entry per distinct cleaned URL, in input order.
+        vec links/links_len: MarmotCleanedTrackingLink,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +940,38 @@ mod tests {
         }
         let root = boxed(mirror);
         unsafe { marmot_markdown_document_free(root) };
+
+        #[cfg(feature = "alloc-audit")]
+        assert_eq!(crate::memory::audit::live_allocations(), start);
+    }
+
+    #[test]
+    fn tracking_link_cleanup_deep_free() {
+        let _guard = crate::memory::audit::test_lock();
+        #[cfg(feature = "alloc-audit")]
+        let start = crate::memory::audit::live_allocations();
+
+        let cleanup = boxed(MarmotTrackingLinkCleanup::from(TrackingLinkCleanupFfi {
+            text: "see https://youtu.be/v".to_owned(),
+            links: vec![CleanedTrackingLinkFfi {
+                original: "https://youtu.be/v?si=1".to_owned(),
+                cleaned: "https://youtu.be/v".to_owned(),
+            }],
+        }));
+        unsafe {
+            assert_eq!((*cleanup).links_len, 1);
+            let link = &*(*cleanup).links;
+            assert_eq!(
+                std::ffi::CStr::from_ptr(link.original).to_str(),
+                Ok("https://youtu.be/v?si=1")
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(link.cleaned).to_str(),
+                Ok("https://youtu.be/v")
+            );
+            marmot_tracking_link_cleanup_free(cleanup);
+            marmot_tracking_link_cleanup_free(std::ptr::null_mut());
+        }
 
         #[cfg(feature = "alloc-audit")]
         assert_eq!(crate::memory::audit::live_allocations(), start);

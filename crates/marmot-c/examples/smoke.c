@@ -400,6 +400,17 @@ int main(int argc, char **argv) {
     check(doc->blocks[0].DETAILS.details->body_len == 1, "details body");
     marmot_markdown_document_free(doc);
 
+    /* ---- tracking-link cleanup ---------------------------------------- */
+    MarmotTrackingLinkCleanup *cleanup = NULL;
+    st = marmot_clean_tracking_links(client, "see https://youtu.be/v?si=1&t=3", &cleanup);
+    check(st == MARMOT_STATUS_OK && cleanup != NULL, "tracking links cleaned");
+    if (cleanup == NULL) {
+        return 1;
+    }
+    check(strcmp(cleanup->text, "see https://youtu.be/v?t=3") == 0, "tracking removed from text");
+    check(cleanup->links_len == 1, "one cleaned link reported");
+    marmot_tracking_link_cleanup_free(cleanup);
+
     /* ---- offline reads ------------------------------------------------ */
     MarmotAccountSummaryList *accounts = NULL;
     st = marmot_list_accounts(client, &accounts);

@@ -884,6 +884,19 @@ locale/timezone/clock changes and resume, and refresh visible `Relative` nodes a
 time passes. See [Markdown rendering](README.md#markdown-rendering) for the style
 mapping and optional absolute-time tooltip/accessibility guidance.
 
+### `Marmot::clean_tracking_links`
+
+**Current.**
+
+Remove known tracking parameters from the links in a Markdown draft and report which URLs changed. Pure and network-free; it never runs implicitly.
+
+- Global keys (any host): `utm_*`, `fbclid`, `gclid`, `gclsrc`, `dclid`, `gbraid`, `wbraid`, `msclkid`, `twclid`, `ttclid`, `li_fat_id`, `igshid`, `mc_cid`, `mc_eid`, `yclid`, `_hsenc`, `_hsmi`, `mkt_tok`. Site keys apply only on listed hosts: YouTube `si` and `feature` (never `t`), X and Twitter `ref_src`, `ref_url`, and `s` and `t` on `/status/` links, Instagram `igsh`, Facebook `mibextid` and `rdid`, TikTok `_t`, `_r`, `is_from_webapp` and `sender_device`, Spotify `si`, LinkedIn `trk`, `trackingId`, `lipi` and `rcm`, Reddit `share_id` and `rdt`. Hosts match exactly, so other subdomains keep their parameters. Keys match after percent-decoding, ignoring ASCII case; an invalid percent escape in any key leaves the URL as typed.
+- Only links that `parse_markdown` renders change: bare `http(s)://` and `www.` links, `<...>` autolinks and link destinations, plus a bare URL in a link's label that is exactly the link's own URL, which changes together with its link. Any other URL inside a link label is part of the label and stays as typed. Every edit is verified by parsing the result again, so code, images, link titles, reference definitions that render no link and all other text stay byte-for-byte. Kept query components keep their order and encoding.
+- URLs that cannot be edited safely are left as typed: signed or token-bearing URLs (`sig`, `signature`, `token`, `X-Amz-Signature` and similar), user info, percent-encoded or non-ASCII hosts, `;` queries, parameters that run into following text, and links whose visible text shows a removed parameter (a label such as `example.com/?utm_source=x` stays truthful). Text over 65,519 bytes or with more than sixteen distinct URLs to clean or sixteen occurrences of them is returned unchanged.
+- `links` has one entry per distinct URL, ordered by where it first changed. An entry means at least one occurrence changed. `text` equals the input when `links` is empty. A second call on `text` changes nothing.
+
+Composer flow: call it off the main thread, debounced, and once more on exactly the text being sent. Show what will be removed from the result of that last call. Send `text`, or, if the user keeps the links, the original text without a further call. Build link previews from the text that will be sent. Never call it on received messages; send and reply commands do not apply it.
+
 ### `Marmot::user_profile`
 
 **Current.**
