@@ -651,9 +651,11 @@ impl Reader {
             worker
                 .commands
                 .send(AccountWorkerCommand::CaptureConversation {
-                    queued: Some(self.telemetry.observe(RuntimeOp::ConversationCaptureQueue)),
+                    queued: Some(Box::new(
+                        self.telemetry.observe(RuntimeOp::ConversationCaptureQueue),
+                    )),
                     group_id: self.group.clone(),
-                    query: query.clone(),
+                    query: Box::new(query.clone()),
                     store_epoch: self.store_epoch.clone(),
                     observer: Some(Arc::downgrade(&self.send_capture)),
                     respond,
@@ -905,14 +907,14 @@ impl MarmotAppRuntime {
             let send_ready = telemetry.observe(RuntimeOp::ConversationSendReady);
             let app = &self.accounts.app;
             let mut sources = Sources {
-                avatars: app.presentation_signals.avatars.subscribe(),
+                avatars: app.inner.presentation_signals.avatars.subscribe(),
                 events: self.events.subscribe(),
-                profiles: app.presentation_signals.profile_updates.subscribe(),
-                presentation: app.presentation_signals.updates.subscribe(),
-                drafts: app.presentation_signals.drafts.subscribe(),
+                profiles: app.inner.presentation_signals.profile_updates.subscribe(),
+                presentation: app.inner.presentation_signals.updates.subscribe(),
+                drafts: app.inner.presentation_signals.drafts.subscribe(),
                 stopping: self.shared.lifecycle().subscribe_shutdown(),
             };
-            let mut resets = app.presentation_signals.account_resets.subscribe();
+            let mut resets = app.inner.presentation_signals.account_resets.subscribe();
             let position = ConversationWindowQuery {
                 opening: query,
                 before_anchor: None,

@@ -495,8 +495,8 @@ impl AppClient {
         let account_id = self.adapter.account_id().clone();
         let host = AccountRunnerHost {
             turns: turns_tx,
-            relay_caps: self.app.relay_caps.clone(),
-            allow_loopback: self.app.config.allow_loopback_relay_endpoints,
+            relay_caps: self.app.inner.relay_caps.clone(),
+            allow_loopback: self.app.inner.config.allow_loopback_relay_endpoints,
             relay_client: Mutex::new(
                 self.relay_plane
                     .account_history_relay_client(&account_id)

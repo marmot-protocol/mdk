@@ -126,7 +126,7 @@ fn host_reads(
         Waits BackupHistoryAvailability { group_id: group_id() }
         Waits BuildMediaImetaTag {
             group_id: group_id(),
-            reference: MediaAttachmentReference {
+            reference: Box::new(MediaAttachmentReference {
                 locators: Vec::new(),
                 ciphertext_sha256: "00".repeat(32),
                 plaintext_sha256: "00".repeat(32),
@@ -138,7 +138,7 @@ fn host_reads(
                 source_epoch_identity: None,
                 dim: None,
                 thumbhash: None,
-            },
+            }),
         }
     }
 }

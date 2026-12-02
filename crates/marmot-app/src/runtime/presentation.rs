@@ -17,7 +17,7 @@ impl PresentationMaintenance {
         // so interruption between a row commit and this send recovers without another message.
         let version = storage.app_storage().chat_presentation_version()?;
         if self.last_notified.as_ref() != Some(&version) {
-            let _ = app.presentation_signals.updates.send(
+            let _ = app.inner.presentation_signals.updates.send(
                 crate::chat_presentation::signals::PresentationInvalidation {
                     account_label: client.state.label.clone(),
                     version: version.clone(),

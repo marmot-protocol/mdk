@@ -363,7 +363,7 @@ impl AppClient {
             catching_up,
             inbox_catching_up,
             survey: SurveyMark(survey),
-            storage_closed: Arc::clone(&self.app.storage_closed),
+            storage_closed: Arc::clone(&self.app.inner.storage_closed),
         })
     }
 

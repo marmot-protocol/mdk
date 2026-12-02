@@ -1141,7 +1141,7 @@ impl MarmotAppRuntime {
         let group_id_hex = query.group_id_hex.clone();
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let mut block_changes = app.block_list_updates.subscribe();
+        let mut block_changes = app.inner.block_list_updates.subscribe();
         let open_permit = self
             .shared
             .lifecycle()
@@ -1296,7 +1296,7 @@ impl MarmotAppRuntime {
         let account_label = account.label.clone();
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let mut block_changes = app.block_list_updates.subscribe();
+        let mut block_changes = app.inner.block_list_updates.subscribe();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let app_for_snapshot = app.clone();
         let account_label_for_snapshot = account_label.clone();
@@ -1448,7 +1448,7 @@ impl MarmotAppRuntime {
         let account_label = account.label.clone();
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let mut block_changes = app.block_list_updates.subscribe();
+        let mut block_changes = app.inner.block_list_updates.subscribe();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let app_for_snapshot = app.clone();
         let account_label_for_snapshot = account_label.clone();
@@ -1838,9 +1838,9 @@ impl MarmotAppRuntime {
         self.shared.lifecycle().ensure_running()?;
         let mut events = self.events.subscribe();
         let app = self.accounts.app.clone();
-        let mut profiles = app.presentation_signals.profile_updates.subscribe();
-        let mut account_resets = app.presentation_signals.account_resets.subscribe();
-        let mut catalog = app.presentation_signals.subscribe_catalog();
+        let mut profiles = app.inner.presentation_signals.profile_updates.subscribe();
+        let mut account_resets = app.inner.presentation_signals.account_resets.subscribe();
+        let mut catalog = app.inner.presentation_signals.subscribe_catalog();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
         tokio::spawn(async move {
@@ -1861,12 +1861,13 @@ impl MarmotAppRuntime {
                         // signal receiver also has pending entries and clears the cache.
                         if !account_resets.is_empty() || matches!(catalog.has_changed(), Ok(true)) {
                             resolver = notifications::NotificationResolver::default();
-                            account_resets = app.presentation_signals.account_resets.subscribe();
+                            account_resets =
+                                app.inner.presentation_signals.account_resets.subscribe();
                             catalog.borrow_and_update();
                         }
                         if !profiles.is_empty() {
                             resolver.invalidate_users();
-                            profiles = app.presentation_signals.profile_updates.subscribe();
+                            profiles = app.inner.presentation_signals.profile_updates.subscribe();
                         }
                         if let Some((_, group_id)) = runtime_group_event_route(&event) {
                             resolver.invalidate_group(group_id);
@@ -1876,7 +1877,8 @@ impl MarmotAppRuntime {
                         }
                         let app_for_lookup = app.clone();
                         #[cfg(test)]
-                        app.notification_dispatches
+                        app.inner
+                            .notification_dispatches
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let (returned_resolver, result) = match blocking_app_task(move || {
                             let result = notifications::notification_update_from_event_cached(

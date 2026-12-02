@@ -669,15 +669,15 @@ impl RuntimeSharedServices {
 
     fn for_app(app: &MarmotApp) -> Self {
         marmot_observability::wiring::telemetry_origin(
-            &app.product_analytics,
+            &app.inner.product_analytics,
             app.service_endpoints()
                 .relay_telemetry_otlp_endpoint
                 .as_deref(),
         );
         marmot_observability::wiring::silence(
-            &app.product_analytics,
-            app.config.usage_diagnostics_silent
-                || app.config.cursor_persistence == crate::CursorPersistence::Frozen,
+            &app.inner.product_analytics,
+            app.inner.config.usage_diagnostics_silent
+                || app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen,
         );
         let lifecycle = RuntimeLifecycle::new();
         let audit_otlp_sender = Arc::new(StdMutex::new(None));
@@ -706,8 +706,8 @@ impl RuntimeSharedServices {
             attachment_cancellations: watch::channel(()).0,
             backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
             attachment_permissions: attachment_permission::Permissions::default(),
-            relay_plane: app.relay_plane.clone(),
-            observer: marmot_observability::Observer::sharing(&app.product_analytics),
+            relay_plane: app.inner.relay_plane.clone(),
+            observer: marmot_observability::Observer::sharing(&app.inner.product_analytics),
             product_worker: Arc::new(StdMutex::new(None)),
             diagnostics_executor: Arc::new(StdMutex::new(None)),
             lifecycle,
@@ -2014,7 +2014,7 @@ impl MarmotAppRuntime {
     /// catch-up continue asynchronously after this method returns.
     pub async fn start(&self) -> Result<(), AppError> {
         self.shared.lifecycle().ensure_running()?;
-        attachment_controls::default_policy(&self.accounts.app.config)
+        attachment_controls::default_policy(&self.accounts.app.inner.config)
             .validate()
             .map_err(|_| {
                 AppError::InvalidEncryptedMedia("invalid attachment download policy".into())
@@ -4228,7 +4228,7 @@ impl MarmotAppRuntime {
         sender: Option<marmot_observability::AuditOtlpSender>,
     ) -> Result<(), AppError> {
         self.shared.lifecycle.ensure_running()?;
-        let _mutation = self.accounts.app.audit_export_lifecycle.mutate_all();
+        let _mutation = self.accounts.app.inner.audit_export_lifecycle.mutate_all();
         *self
             .shared
             .audit_otlp_sender
@@ -7091,6 +7091,7 @@ impl MarmotAppRuntime {
             if let Some(deadline) = self.shared.lifecycle().welcome_wave_deadline() {
                 self.accounts
                     .app
+                    .inner
                     .welcome_waves_in_flight
                     .ended_by(deadline)
                     .await;
@@ -7373,6 +7374,7 @@ async fn catch_up_account_commands_with_retry(
 impl MarmotApp {
     fn onboarding_transaction(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self
+            .inner
             .onboarding_transactions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -7484,7 +7486,7 @@ impl AccountManager {
             accounts.remove(account_id_hex);
         }
         drop(accounts);
-        self.app.presentation_signals.catalog_changed();
+        self.app.inner.presentation_signals.catalog_changed();
     }
 
     fn account_is_tearing_down(&self, account_id_hex: &str) -> bool {
@@ -7700,6 +7702,7 @@ impl AccountManager {
         let ready = {
             let adoptions = self
                 .app
+                .inner
                 .nip46_adoptions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7758,7 +7761,7 @@ impl AccountManager {
         {
             let _ = task.await;
         }
-        let audit_export = self.app.audit_export_lifecycle.clone();
+        let audit_export = self.app.inner.audit_export_lifecycle.clone();
         let account_id = account.account_id_hex.clone();
         let _audit_export_mutation =
             blocking_app_task(move || Ok(audit_export.mutate_account(&account_id))).await?;
@@ -8330,7 +8333,7 @@ impl AccountManager {
         &self,
         target_account_id: Option<&str>,
     ) -> Result<WorkerReconcileReport, AppError> {
-        self.app.presentation_signals.catalog_changed();
+        self.app.inner.presentation_signals.catalog_changed();
         let started_at = PerformanceTimer::start();
         let result = async {
             self.shared.lifecycle().ensure_running()?;
@@ -8755,7 +8758,7 @@ impl AccountManager {
         path: &str,
     ) -> Result<AuditLogDeleteOutcome, AppError> {
         let (path, owner_account_id_hex) = self.app.resolve_audit_log_path(path)?;
-        let audit_export = self.app.audit_export_lifecycle.clone();
+        let audit_export = self.app.inner.audit_export_lifecycle.clone();
         let fence_owner = owner_account_id_hex.clone();
         let _audit_export_mutation = blocking_app_task(move || {
             Ok(match fence_owner.as_deref() {
@@ -8786,6 +8789,7 @@ impl AccountManager {
                 #[cfg(test)]
                 if queued {
                     self.app
+                        .inner
                         .audit_export_lifecycle
                         .notify_delete_queued_for_test();
                 }
@@ -9255,7 +9259,7 @@ impl AccountManager {
                                 .app
                                 .account_home()
                                 .set_account_signed_out(&account.label, false)?;
-                            self.app.presentation_signals.catalog_changed();
+                            self.app.inner.presentation_signals.catalog_changed();
                         }
                         let publication =
                             self.publish_initial_key_package_for_account(&account).await;
@@ -9313,7 +9317,7 @@ impl AccountManager {
                         .app
                         .account_home()
                         .set_account_signed_out(&account.label, false)?;
-                    self.app.presentation_signals.catalog_changed();
+                    self.app.inner.presentation_signals.catalog_changed();
                 }
                 self.retry_and_reconcile_for_account(&account.account_id_hex)
                     .await?;
@@ -9329,7 +9333,7 @@ impl AccountManager {
                 })
             }
             .await;
-            self.app.presentation_signals.catalog_changed();
+            self.app.inner.presentation_signals.catalog_changed();
             result
         };
         observed
@@ -9451,7 +9455,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .add_external_signer_account(&public_key)?;
-                self.app.presentation_signals.catalog_changed();
+                self.app.inner.presentation_signals.catalog_changed();
                 let reactivating_existing = account.signed_out;
                 let mut binding = None;
                 let mut readiness = AccountSetupReadiness::Initializing;
@@ -9478,7 +9482,7 @@ impl AccountManager {
                                     .app
                                     .account_home()
                                     .set_account_signed_out(&account.label, false)?;
-                                self.app.presentation_signals.catalog_changed();
+                                self.app.inner.presentation_signals.catalog_changed();
                             }
                             self.app.account_home().set_account_setup_phase(
                                 &account.label,
@@ -9529,7 +9533,7 @@ impl AccountManager {
                                 .app
                                 .account_home()
                                 .set_account_signed_out(&account.label, false)?;
-                            self.app.presentation_signals.catalog_changed();
+                            self.app.inner.presentation_signals.catalog_changed();
                         }
                         self.retry_and_reconcile_for_account(&account.account_id_hex)
                             .await?;
@@ -9625,7 +9629,7 @@ impl AccountManager {
                 }
             }
             .await;
-            self.app.presentation_signals.catalog_changed();
+            self.app.inner.presentation_signals.catalog_changed();
             result
         };
         observed
@@ -9705,7 +9709,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .set_account_signed_out(&account.label, false)?;
-                self.app.presentation_signals.catalog_changed();
+                self.app.inner.presentation_signals.catalog_changed();
             }
             let key_package_bytes = if request.publish_initial_key_package {
                 Some(
@@ -10282,7 +10286,7 @@ impl AccountManager {
         generated: GeneratedIdentity<'_>,
     ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
         let result = self.create_nostr_account_from_setup_inner(request, generated);
-        self.app.presentation_signals.catalog_changed();
+        self.app.inner.presentation_signals.catalog_changed();
         result
     }
 

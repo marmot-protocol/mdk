@@ -1648,7 +1648,7 @@ async fn attachment_resume_disabled_acquisition_still_prunes_expired_checkpoints
             .unwrap()
             .is_some()
     );
-    client.app.config.attachment_acquisition = None;
+    client.app.inner_mut().config.attachment_acquisition = None;
     let (http, _rx) = context();
     schedule(
         &client,
@@ -1947,8 +1947,9 @@ async fn attachment_controls_interrupt_http_and_release_capacity_without_publish
             .reference
             .unwrap();
         if disable {
-            let mut policy =
-                super::super::super::super::attachment_controls::default_policy(&client.app.config);
+            let mut policy = super::super::super::super::attachment_controls::default_policy(
+                &client.app.inner.config,
+            );
             policy.automatic = false;
             store
                 .app_storage()
@@ -2176,7 +2177,8 @@ async fn attachment_revocation_prevents_retry_and_old_approval_cannot_restore_it
     });
     let dir = tempfile::tempdir().unwrap();
     let (mut client, store) = client_at(dir.path(), &reference, true).await;
-    client.app.config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::HostManaged;
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
     let runtime = client.app.runtime();
     let generation = runtime
         .begin_attachment_permission_update("alice")
@@ -2382,7 +2384,9 @@ async fn attachment_verified_http_body_publishes_after_permission_and_policy_rev
     let mut policy = store
         .app_storage()
         .attachment_download_policy(
-            &super::super::super::super::attachment_controls::default_policy(&client.app.config),
+            &super::super::super::super::attachment_controls::default_policy(
+                &client.app.inner.config,
+            ),
         )
         .unwrap();
     policy.automatic = false;
@@ -2698,7 +2702,8 @@ async fn promoted_body_revocation_order(pause_first: bool) {
     });
     let dir = tempfile::tempdir().unwrap();
     let (mut client, store) = client_at(dir.path(), &reference, true).await;
-    client.app.config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::HostManaged;
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
     let runtime = client.app.runtime();
     let generation = runtime
         .begin_attachment_permission_update("alice")

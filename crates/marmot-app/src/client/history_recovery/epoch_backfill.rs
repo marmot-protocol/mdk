@@ -71,7 +71,7 @@ impl AppClient {
                 _ => None,
             };
             if let Some((operation, outcome)) = transition {
-                self.app.product_analytics.observe(
+                self.app.inner.product_analytics.observe(
                     crate::ProductFamily::Recovery,
                     operation,
                     outcome,

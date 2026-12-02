@@ -150,6 +150,16 @@ pub(crate) fn boxed<F: Future>(start: impl FnOnce() -> F) -> std::pin::Pin<Box<F
     Box::pin(start())
 }
 
+#[cfg(test)]
+pub(crate) fn dummy_for_future_size<T>() -> T {
+    unreachable!("compile-time future-size probe; never executed")
+}
+
+#[cfg(test)]
+pub(crate) fn future_size<F: Future>(_: impl FnOnce() -> F) -> usize {
+    std::mem::size_of::<F>()
+}
+
 fn self_update_waits_for_epoch_gap(open_since_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(open_since_ms) < EPOCH_GAP_SELF_UPDATE_HOLD_MS
 }
@@ -901,10 +911,10 @@ pub struct AppClient {
     /// maintenance.
     #[cfg(test)]
     pub(crate) test_fail_epoch_gap_read: bool,
-    pub(crate) recovery_owner: recovery::AccountRecoveryOwner,
+    pub(crate) recovery_owner: Box<recovery::AccountRecoveryOwner>,
     /// Recovery's ledger side (mdk#2782): the runner's host state, the
     /// coverage recorder, epoch-gap evidence, and history notices and status.
-    pub(crate) history_recovery: history_recovery::HistoryRecovery,
+    pub(crate) history_recovery: Box<history_recovery::HistoryRecovery>,
     pub(crate) conversation_captures: Vec<std::sync::Weak<crate::runtime::SendCapture>>,
     pub(crate) runtime_telemetry: Option<PerformanceRecorder>,
     pub(crate) send_telemetry: Option<PerformanceRecorder>,
@@ -912,7 +922,7 @@ pub struct AppClient {
     /// worker; `None` on a directly owned client.
     pub(crate) read_state: Option<Box<read_state::ReadStateSlot>>,
     pub(crate) app: MarmotApp,
-    pub(crate) runtime: AppRuntime,
+    pub(crate) runtime: Box<AppRuntime>,
     /// This client's own clone of the engine's connection, for storage-only
     /// work the app schedules: the draft-commit observer and legacy message
     /// promotion. It shares the engine's close state.
@@ -1015,11 +1025,11 @@ pub struct AppClient {
     pub(crate) leaving_siblings: HashMap<cgka_traits::app_components::DeviceSlotId, u64>,
     /// Advisory claims and only the chats whose sibling membership needs a
     /// check (mdk#2628 3.5e). Transient: a restart checks known chats anew.
-    pub(crate) sibling_chat_gaps: sibling_chat_gaps::SiblingChatGaps,
+    pub(crate) sibling_chat_gaps: Box<sibling_chat_gaps::SiblingChatGaps>,
     /// Recovery words shown and not yet confirmed (mdk#2628 4.4a): in memory
     /// only, until they are confirmed or cancelled, or the client closes.
-    pub(crate) pending_recovery_words: Option<backups::PendingRecoveryWords>,
-    pub(crate) backup_restore: backup_restore::BackupRestore,
+    pub(crate) pending_recovery_words: Option<Box<backups::PendingRecoveryWords>>,
+    pub(crate) backup_restore: Box<backup_restore::BackupRestore>,
     /// The last overdue-refresh answer a maintenance pass computed, and
     /// whether hosts owe a `KeyPackageRefreshOverdueChanged`. The flag starts
     /// set, since a fresh client cannot know what hosts last read.
@@ -1046,7 +1056,7 @@ pub struct AppClient {
     /// client just opened, ending any link in progress. The same seams drain
     /// it into one `DeviceLinkChanged`.
     pub(crate) device_link_changed: bool,
-    pub(crate) link_chat_progress: link_chat_progress::LinkChatProgressState,
+    pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
     /// The client just opened, so the device-group seams announce
     /// `ChatHistoryImportsChanged` once whatever the answer (mdk#2628 4.2d).
     pub(crate) chat_history_imports_changed: bool,
@@ -1109,7 +1119,7 @@ pub struct AppClient {
     pub(super) accepted_push_announces: HashMap<GroupId, push::AcceptedPushAnnounce>,
     /// Announces and requests this device has yet to decide or answer with a
     /// repair reply, and when it last replied to each announcer's leaf.
-    pub(super) push_repairs: push::PushRepairs,
+    pub(super) push_repairs: Box<push::PushRepairs>,
     /// App-visible outputs ingested during a sync whose account-projection
     /// checkpoint failed. A retained client keeps the matching projected state
     /// and outbox acknowledgements, then returns this summary after its next
@@ -1254,7 +1264,7 @@ pub struct AppClient {
     pub(crate) pending_superseded_change_events: Vec<cgka_traits::engine::SupersededIntentReport>,
     /// Canonical create/invite work whose Welcome fanout has not run yet.
     /// The managed account worker replies first, then drives this delivery.
-    pub(crate) unpublished_welcome_delivery: Option<UnpublishedWelcomeDelivery>,
+    pub(crate) unpublished_welcome_delivery: Option<Box<UnpublishedWelcomeDelivery>>,
     /// Welcome waves started beside the writer that the account worker has
     /// not taken yet (`welcome_waves`).
     pub(crate) started_welcome_waves: Vec<welcome_waves::StartedWelcomeWave>,
@@ -1597,24 +1607,26 @@ impl AppClient {
     }
 
     pub async fn publish_key_package(&mut self) -> Result<KeyPackage, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::KeyPackage,
             "publish",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.app
-                .ensure_local_account_relay_lists(&self.state.label)
-                .await?;
-            self.refresh_routing()?;
-            // Floored at the rebuild cursor like every other activation, and reused
-            // when it matches the live one. An unfloored activation would replay
-            // every held event on every route and leave a lag's loss unbounded.
-            self.prepare_transport().await?;
-            self.publish_key_package_from_lifecycle().await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.app
+                        .ensure_local_account_relay_lists(&self.state.label)
+                        .await?;
+                    self.refresh_routing()?;
+                    // Floored at the rebuild cursor like every other activation, and reused
+                    // when it matches the live one. An unfloored activation would replay
+                    // every held event on every route and leave a lag's loss unbounded.
+                    self.prepare_transport().await?;
+                    self.publish_key_package_from_lifecycle().await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -1770,9 +1782,10 @@ impl AppClient {
         {
             previous = Default::default();
         }
-        self.maintenance_observation_generation = self.app.product_analytics.permit();
+        self.maintenance_observation_generation = self.app.inner.product_analytics.permit();
         let product_observation = self
             .app
+            .inner
             .product_analytics
             .operation(
                 crate::ProductFamily::Maintenance,
@@ -1782,6 +1795,7 @@ impl AppClient {
             .map(marmot_observability::ProductOperation::counts_only);
         let key_package_observation = self
             .app
+            .inner
             .product_analytics
             .operation(
                 crate::ProductFamily::Maintenance,
@@ -1789,7 +1803,7 @@ impl AppClient {
                 crate::ProductUnit::Attempt,
             )
             .map(marmot_observability::ProductOperation::counts_only);
-        let sweep = self.app.product_analytics.begin(
+        let sweep = self.app.inner.product_analytics.begin(
             crate::ProductFamily::Maintenance,
             "sweep",
             crate::ProductUnit::Attempt,
@@ -1805,7 +1819,7 @@ impl AppClient {
             self.maintenance_step(crate::RuntimePerformanceOperation::WorkerMaintenanceAppPasses);
         boxed(|| self.drive_sign_ins()).await;
         boxed(|| self.drive_small_state()).await;
-        self.drive_invitation_decisions().await;
+        boxed(|| self.drive_invitation_decisions()).await;
         boxed(|| self.drive_backup_takeover()).await;
         boxed(|| self.drive_device_removals()).await;
         boxed(|| self.device_rename_upkeep()).await;
@@ -1941,6 +1955,7 @@ impl AppClient {
         }
         if let Some(observation) = self
             .app
+            .inner
             .product_analytics
             .operation(
                 crate::ProductFamily::KeyPackage,
@@ -2056,25 +2071,27 @@ impl AppClient {
     }
 
     pub async fn rotate_key_package(&mut self) -> Result<KeyPackage, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::KeyPackage,
             "rotate",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.app
-                .ensure_local_account_relay_lists(&self.state.label)
-                .await?;
-            self.refresh_routing()?;
-            // Floored like publish_key_package's activation; never a full replay.
-            self.prepare_transport().await?;
-            // SQLCipher lifecycle state is authoritative. On first rollout the
-            // publisher imports only the legacy JSON `d` slot, then performs the
-            // recorded upgrade replacement under that same slot.
-            self.publish_fresh_key_package_announced().await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.app
+                        .ensure_local_account_relay_lists(&self.state.label)
+                        .await?;
+                    self.refresh_routing()?;
+                    // Floored like publish_key_package's activation; never a full replay.
+                    self.prepare_transport().await?;
+                    // SQLCipher lifecycle state is authoritative. On first rollout the
+                    // publisher imports only the legacy JSON `d` slot, then performs the
+                    // recorded upgrade replacement under that same slot.
+                    self.publish_fresh_key_package_announced().await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -2090,7 +2107,7 @@ impl AppClient {
         // after a removal held the rest back (mdk#2628 D67).
         let sign_out_step = self.sign_out_step_permit()?;
         let withdrawn = sign_out_step
-            .run(self.runtime.withdraw_key_package_slot())
+            .run(|| self.runtime.withdraw_key_package_slot())
             .await?;
         // A withdrawn slot makes the KeyPackage catch-up due (mdk#2923).
         self.key_package_lifecycle_changed = true;
@@ -2953,14 +2970,14 @@ impl AppClient {
             welcome_index_started_at.elapsed(),
             welcome_index_prepared,
         );
-        self.unpublished_welcome_delivery = Some(UnpublishedWelcomeDelivery {
+        self.unpublished_welcome_delivery = Some(Box::new(UnpublishedWelcomeDelivery {
             group_id: group_id.clone(),
             audit_context: audit_context.clone(),
             kind: UnpublishedWelcomeKind::Founding {
                 effects: prepared.effects,
                 welcome_intents: founding_welcome_intents,
             },
-        });
+        }));
         // The engine group is already canonical. If this sole remaining app
         // transaction fails, account-open reconciliation recovers the derived
         // projection. Preserve that post-canonical outcome internally so the
@@ -2969,7 +2986,7 @@ impl AppClient {
         // missing row into a typed, non-retryable creation result.
         let local_projection_started_at = PerformanceTimer::start();
         let local_projection = if cfg!(feature = "test-policy-overrides")
-            && self.app.config.dev_fail_create_local_projection
+            && self.app.inner.config.dev_fail_create_local_projection
         {
             Err(AppError::Publish(
                 "injected create local projection failure".into(),
@@ -3255,7 +3272,7 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Recovery,
             "hydration",
             crate::ProductUnit::Action,
@@ -3564,13 +3581,13 @@ impl AppClient {
         // The engine staged each Welcome with the commit, so its destination
         // is durable before the commit is exposed; the app keeps only ids.
         let (session_effects, welcomes) = prepared.into_effects_and_welcomes();
-        self.unpublished_welcome_delivery = Some(UnpublishedWelcomeDelivery {
+        self.unpublished_welcome_delivery = Some(Box::new(UnpublishedWelcomeDelivery {
             group_id: group_id.clone(),
             audit_context: audit_context.clone(),
             kind: UnpublishedWelcomeKind::Invite {
                 welcome_ids: welcomes.into_iter().map(|welcome| welcome.id).collect(),
             },
-        });
+        }));
 
         let published = match self
             .runtime
@@ -3630,7 +3647,7 @@ impl AppClient {
         let local_refresh_started_at = PerformanceTimer::start();
         let local_refresh = (|| {
             if cfg!(feature = "test-policy-overrides")
-                && self.app.config.dev_fail_invite_local_refresh
+                && self.app.inner.config.dev_fail_invite_local_refresh
             {
                 return Err(AppError::Publish(
                     "injected invite local refresh failure".into(),
@@ -3677,59 +3694,61 @@ impl AppClient {
         group_id: &GroupId,
         member_refs: &[&str],
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "remove_members",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-            self.ensure_group_commit_admitted(group_id)?;
-            let mut members = Vec::with_capacity(member_refs.len());
-            for member in member_refs {
-                members.push(self.app.member_id(member)?);
-            }
-            let audit_context = Self::local_human_action_context(
-                "remove_members",
-                vec!["members"],
-                Vec::new(),
-                Some(member_refs.len() as u64),
-            );
-            let target_hexes = members
-                .iter()
-                .map(|member| hex::encode(member.as_slice()))
-                .collect::<Vec<_>>();
-
-            self.sync_runtime_groups_for_send("remove_members").await?;
-            let wake_snapshot =
-                self.snapshot_group_push_tokens_for_members(group_id, &target_hexes);
-            let effects = self
-                .runtime
-                .send_host_change_with_audit_context(
-                    SendIntent::RemoveMembers {
-                        group_id: group_id.clone(),
-                        members,
-                    },
-                    audit_context.clone(),
-                )
-                .await?;
-            self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                .await?;
-            self.record_human_action_succeeded(group_id, &audit_context, &effects);
-            self.remember_published_reports(&effects);
-            self.refresh_group(group_id);
-            self.cleanup_stale_push_tokens_best_effort(group_id);
-            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            self.publish_targeted_group_state_wake_best_effort(
-                group_id,
-                wake_snapshot,
-                &effects.events,
-            )
-            .await;
-            Ok(send_summary_from_effects(&effects))
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+                    self.ensure_group_commit_admitted(group_id)?;
+                    let mut members = Vec::with_capacity(member_refs.len());
+                    for member in member_refs {
+                        members.push(self.app.member_id(member)?);
+                    }
+                    let audit_context = Self::local_human_action_context(
+                        "remove_members",
+                        vec!["members"],
+                        Vec::new(),
+                        Some(member_refs.len() as u64),
+                    );
+                    let target_hexes = members
+                        .iter()
+                        .map(|member| hex::encode(member.as_slice()))
+                        .collect::<Vec<_>>();
+
+                    self.sync_runtime_groups_for_send("remove_members").await?;
+                    let wake_snapshot =
+                        self.snapshot_group_push_tokens_for_members(group_id, &target_hexes);
+                    let effects = self
+                        .runtime
+                        .send_host_change_with_audit_context(
+                            SendIntent::RemoveMembers {
+                                group_id: group_id.clone(),
+                                members,
+                            },
+                            audit_context.clone(),
+                        )
+                        .await?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+                        .await?;
+                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
+                    self.remember_published_reports(&effects);
+                    self.refresh_group(group_id);
+                    self.cleanup_stale_push_tokens_best_effort(group_id);
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.publish_targeted_group_state_wake_best_effort(
+                        group_id,
+                        wake_snapshot,
+                        &effects.events,
+                    )
+                    .await;
+                    Ok(send_summary_from_effects(&effects))
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -3802,23 +3821,25 @@ impl AppClient {
         group_id: &GroupId,
         reason: AccountLeaveReason<'_>,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "leave",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            let audit_context = Self::local_human_action_context(
-                "leave_group",
-                vec!["membership"],
-                Vec::new(),
-                Some(1),
-            );
-            self.leave_group_with_audit_context(group_id, audit_context, reason)
-                .await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    let audit_context = Self::local_human_action_context(
+                        "leave_group",
+                        vec!["membership"],
+                        Vec::new(),
+                        Some(1),
+                    );
+                    self.leave_group_with_audit_context(group_id, audit_context, reason)
+                        .await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -3951,57 +3972,59 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<AppDisbandRequest, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "disband",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-            self.ensure_group_change_admitted(group_id)?;
-            let audit_context = Self::local_human_action_context(
-                "disband_group",
-                vec!["lifecycle", "membership", "admins"],
-                vec![
-                    cgka_traits::app_components::GROUP_LIFECYCLE_COMPONENT_ID,
-                    cgka_traits::app_components::GROUP_ADMIN_POLICY_COMPONENT_ID,
-                ],
-                None,
-            );
-            self.sync_runtime_groups_for_send("disband_group").await?;
-            let effects = self
-                .runtime
-                .send_host_change_with_audit_context(
-                    SendIntent::Disband {
-                        group_id: group_id.clone(),
-                    },
-                    audit_context,
-                )
-                .await?;
-            self.remember_published_reports(&effects);
-            if let Err(error) = self
-                .app
-                .delete_message_draft(&self.state.label, &hex::encode(group_id.as_slice()))
-            {
-                // The irreversible engine request is already durable. Treat draft
-                // cleanup like the other repairable post-canonical projections:
-                // report success for the request and reconcile local UI state on
-                // the next account mutation/open rather than inviting a retry.
-                tracing::warn!(
-                    target: "marmot_app::client",
-                    method = "disband_group",
-                    error_kind = error.privacy_safe_kind(),
-                    "durable disband request outpaced composer draft cleanup"
-                );
-            }
-            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            self.runtime
-                .disband_request(group_id)?
-                .map(Into::into)
-                .ok_or_else(|| AppError::UnknownGroup(hex::encode(group_id.as_slice())))
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+                    self.ensure_group_change_admitted(group_id)?;
+                    let audit_context = Self::local_human_action_context(
+                        "disband_group",
+                        vec!["lifecycle", "membership", "admins"],
+                        vec![
+                            cgka_traits::app_components::GROUP_LIFECYCLE_COMPONENT_ID,
+                            cgka_traits::app_components::GROUP_ADMIN_POLICY_COMPONENT_ID,
+                        ],
+                        None,
+                    );
+                    self.sync_runtime_groups_for_send("disband_group").await?;
+                    let effects = self
+                        .runtime
+                        .send_host_change_with_audit_context(
+                            SendIntent::Disband {
+                                group_id: group_id.clone(),
+                            },
+                            audit_context,
+                        )
+                        .await?;
+                    self.remember_published_reports(&effects);
+                    if let Err(error) = self
+                        .app
+                        .delete_message_draft(&self.state.label, &hex::encode(group_id.as_slice()))
+                    {
+                        // The irreversible engine request is already durable. Treat draft
+                        // cleanup like the other repairable post-canonical projections:
+                        // report success for the request and reconcile local UI state on
+                        // the next account mutation/open rather than inviting a retry.
+                        tracing::warn!(
+                            target: "marmot_app::client",
+                            method = "disband_group",
+                            error_kind = error.privacy_safe_kind(),
+                            "durable disband request outpaced composer draft cleanup"
+                        );
+                    }
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    self.runtime
+                        .disband_request(group_id)?
+                        .map(Into::into)
+                        .ok_or_else(|| AppError::UnknownGroup(hex::encode(group_id.as_slice())))
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -4051,6 +4074,7 @@ impl AppClient {
         self.history_recovery.forget_settled_recovery_copy(group_id);
         self.push_repairs.forget_group(group_id);
         self.app
+            .inner
             .presentation_signals
             .wake_account(&self.state.label);
         // Deletion already committed. A failed transport refresh must not make
@@ -4079,106 +4103,108 @@ impl AppClient {
     /// restored without restoring the projection. The durable deletion frontier
     /// filters historical replay until a strictly newer app message arrives.
     pub async fn delete_group_local(&mut self, group_id: &GroupId) -> Result<bool, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "delete",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            if self.runtime.disbanding_in_progress(group_id)? {
-                return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
-            }
-            // A local wipe removes this group's transport route. Any already-durable
-            // removal must publish first; retaining it after the route disappears
-            // would preserve bytes on disk without preserving liveness.
-            self.drain_existing_push_registration_removals_for_group(group_id)
-                .await?;
-            let group_id_hex = hex::encode(group_id.as_slice());
-            let original_groups = self.state.groups.clone();
-            let original_routing = self.routing.snapshot();
-            let was_live = original_groups
-                .iter()
-                .any(|group| group.group_id_hex == group_id_hex);
-
-            if was_live {
-                self.state
-                    .groups
-                    .retain(|group| group.group_id_hex != group_id_hex);
-                if let Err(error) = self.refresh_routing() {
-                    self.restore_local_group_after_failed_delete(
-                        original_groups,
-                        original_routing.clone(),
-                        false,
-                    )
-                    .await;
-                    return Err(error);
-                }
-                if let Err(error) = self.sync_runtime_groups().await {
-                    self.restore_local_group_after_failed_delete(
-                        original_groups,
-                        original_routing.clone(),
-                        true,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            }
-
-            let result = match self
-                .app
-                .delete_group_local_data(&self.state.label, &group_id_hex)
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    if was_live {
-                        self.restore_local_group_after_failed_delete(
-                            original_groups,
-                            original_routing,
-                            true,
-                        )
-                        .await;
+        observed
+            .run_async(
+                boxed(move || async move {
+                    if self.runtime.disbanding_in_progress(group_id)? {
+                        return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
                     }
-                    return Err(error);
-                }
-            };
-            // A committed deletion supersedes every previously admitted projection
-            // for this group, including a cached decision to cross an older frontier.
-            self.forget_pending_effect_projections(group_id);
-            self.pending_group_projection_updates.remove(&group_id_hex);
-            self.pending_local_group_deletion_frontier_clears
-                .remove(&group_id_hex);
-            self.pending_projection_updates
-                .retain(|update| update.group_id_hex != group_id_hex);
-            if was_live {
-                // The wipe has committed. Route restoration is a best-effort
-                // post-success step: a transient adapter failure must not report
-                // the durable delete as failed. Startup reconciliation retries it.
-                match self.ensure_local_deleted_group_route(group_id) {
-                    Ok(true) => {
+                    // A local wipe removes this group's transport route. Any already-durable
+                    // removal must publish first; retaining it after the route disappears
+                    // would preserve bytes on disk without preserving liveness.
+                    self.drain_existing_push_registration_removals_for_group(group_id)
+                        .await?;
+                    let group_id_hex = hex::encode(group_id.as_slice());
+                    let original_groups = self.state.groups.clone();
+                    let original_routing = self.routing.snapshot();
+                    let was_live = original_groups
+                        .iter()
+                        .any(|group| group.group_id_hex == group_id_hex);
+
+                    if was_live {
+                        self.state
+                            .groups
+                            .retain(|group| group.group_id_hex != group_id_hex);
+                        if let Err(error) = self.refresh_routing() {
+                            self.restore_local_group_after_failed_delete(
+                                original_groups,
+                                original_routing.clone(),
+                                false,
+                            )
+                            .await;
+                            return Err(error);
+                        }
                         if let Err(error) = self.sync_runtime_groups().await {
-                            tracing::warn!(
-                                target: "marmot_app::client",
-                                method = "delete_group_local",
-                                error_kind = error.privacy_safe_kind(),
-                                "local-delete route restoration remains pending",
-                            );
+                            self.restore_local_group_after_failed_delete(
+                                original_groups,
+                                original_routing.clone(),
+                                true,
+                            )
+                            .await;
+                            return Err(error);
                         }
                     }
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(
-                            target: "marmot_app::client",
-                            method = "delete_group_local",
-                            error_kind = error.privacy_safe_kind(),
-                            "local-delete route restoration remains pending",
-                        );
+
+                    let result = match self
+                        .app
+                        .delete_group_local_data(&self.state.label, &group_id_hex)
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if was_live {
+                                self.restore_local_group_after_failed_delete(
+                                    original_groups,
+                                    original_routing,
+                                    true,
+                                )
+                                .await;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    // A committed deletion supersedes every previously admitted projection
+                    // for this group, including a cached decision to cross an older frontier.
+                    self.forget_pending_effect_projections(group_id);
+                    self.pending_group_projection_updates.remove(&group_id_hex);
+                    self.pending_local_group_deletion_frontier_clears
+                        .remove(&group_id_hex);
+                    self.pending_projection_updates
+                        .retain(|update| update.group_id_hex != group_id_hex);
+                    if was_live {
+                        // The wipe has committed. Route restoration is a best-effort
+                        // post-success step: a transient adapter failure must not report
+                        // the durable delete as failed. Startup reconciliation retries it.
+                        match self.ensure_local_deleted_group_route(group_id) {
+                            Ok(true) => {
+                                if let Err(error) = self.sync_runtime_groups().await {
+                                    tracing::warn!(
+                                        target: "marmot_app::client",
+                                        method = "delete_group_local",
+                                        error_kind = error.privacy_safe_kind(),
+                                        "local-delete route restoration remains pending",
+                                    );
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "marmot_app::client",
+                                    method = "delete_group_local",
+                                    error_kind = error.privacy_safe_kind(),
+                                    "local-delete route restoration remains pending",
+                                );
+                            }
+                        }
                     }
-                }
-            }
-            Ok(was_live || result)
-        };
-        observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+                    Ok(was_live || result)
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -4273,10 +4299,10 @@ impl AppClient {
                 }
             };
             let effects = sign_out_step
-                .run(
+                .run(|| {
                     self.runtime
-                        .send_host_change_with_audit_context(intent, audit_context.clone()),
-                )
+                        .send_host_change_with_audit_context(intent, audit_context.clone())
+                })
                 .await?;
             self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
                 .await?;
@@ -4559,26 +4585,32 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<GroupInviteDeclineResult, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "decline_invite",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            let audit_context = Self::local_human_action_context(
-                "decline_group_invite",
-                vec!["membership"],
-                Vec::new(),
-                Some(1),
-            );
-            let summary = self
-                .leave_group_with_audit_context(group_id, audit_context, AccountLeaveReason::User)
-                .await?;
-            let group = self.set_group_invite_confirmation(group_id, false, true)?;
-            Ok(GroupInviteDeclineResult { group, summary })
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    let audit_context = Self::local_human_action_context(
+                        "decline_group_invite",
+                        vec!["membership"],
+                        Vec::new(),
+                        Some(1),
+                    );
+                    let summary = self
+                        .leave_group_with_audit_context(
+                            group_id,
+                            audit_context,
+                            AccountLeaveReason::User,
+                        )
+                        .await?;
+                    let group = self.set_group_invite_confirmation(group_id, false, true)?;
+                    Ok(GroupInviteDeclineResult { group, summary })
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -4587,28 +4619,30 @@ impl AppClient {
         group_id: &GroupId,
         member_ref: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "promote_admin",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-            let member_id = self.app.member_id(member_ref)?;
-            let mut admins = self.runtime.admin_pubkeys(group_id)?;
-            admins.push(admin_pubkey_from_member_id(&member_id)?);
-            let audit_context = Self::local_human_action_context(
-                "promote_admin",
-                vec!["admins"],
-                vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
-                Some(1),
-            );
-            let target_hex = hex::encode(member_id.as_slice());
-            self.update_admin_policy(group_id, admins, audit_context, &[target_hex])
-                .await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+                    let member_id = self.app.member_id(member_ref)?;
+                    let mut admins = self.runtime.admin_pubkeys(group_id)?;
+                    admins.push(admin_pubkey_from_member_id(&member_id)?);
+                    let audit_context = Self::local_human_action_context(
+                        "promote_admin",
+                        vec!["admins"],
+                        vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
+                        Some(1),
+                    );
+                    let target_hex = hex::encode(member_id.as_slice());
+                    self.update_admin_policy(group_id, admins, audit_context, &[target_hex])
+                        .await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -4617,60 +4651,64 @@ impl AppClient {
         group_id: &GroupId,
         member_ref: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "demote_admin",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-            let member_id = self.app.member_id(member_ref)?;
-            let target = admin_pubkey_from_member_id(&member_id)?;
-            let mut admins = self.runtime.admin_pubkeys(group_id)?;
-            admins.retain(|admin| admin != &target);
-            let audit_context = Self::local_human_action_context(
-                "demote_admin",
-                vec!["admins"],
-                vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
-                Some(1),
-            );
-            let target_hex = hex::encode(member_id.as_slice());
-            self.update_admin_policy(group_id, admins, audit_context, &[target_hex])
-                .await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+                    let member_id = self.app.member_id(member_ref)?;
+                    let target = admin_pubkey_from_member_id(&member_id)?;
+                    let mut admins = self.runtime.admin_pubkeys(group_id)?;
+                    admins.retain(|admin| admin != &target);
+                    let audit_context = Self::local_human_action_context(
+                        "demote_admin",
+                        vec!["admins"],
+                        vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
+                        Some(1),
+                    );
+                    let target_hex = hex::encode(member_id.as_slice());
+                    self.update_admin_policy(group_id, admins, audit_context, &[target_hex])
+                        .await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
     pub async fn self_demote_admin(&mut self, group_id: &GroupId) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "demote_admin",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-            let account = self.app.account_home().account(&self.state.label)?;
-            let local = admin_pubkey_from_account_id_hex(&account.account_id_hex)?;
-            let mut admins = self.runtime.admin_pubkeys(group_id)?;
-            admins.retain(|admin| admin != &local);
-            let audit_context = Self::local_human_action_context(
-                "self_demote_admin",
-                vec!["admins"],
-                vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
-                Some(1),
-            );
-            self.update_admin_policy(
-                group_id,
-                admins,
-                audit_context,
-                std::slice::from_ref(&account.account_id_hex),
-            )
-            .await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+                    let account = self.app.account_home().account(&self.state.label)?;
+                    let local = admin_pubkey_from_account_id_hex(&account.account_id_hex)?;
+                    let mut admins = self.runtime.admin_pubkeys(group_id)?;
+                    admins.retain(|admin| admin != &local);
+                    let audit_context = Self::local_human_action_context(
+                        "self_demote_admin",
+                        vec!["admins"],
+                        vec![GROUP_ADMIN_POLICY_COMPONENT_ID],
+                        Some(1),
+                    );
+                    self.update_admin_policy(
+                        group_id,
+                        admins,
+                        audit_context,
+                        std::slice::from_ref(&account.account_id_hex),
+                    )
+                    .await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -4793,46 +4831,49 @@ impl AppClient {
         group_id: &GroupId,
         disappearing_message_secs: u64,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "retention",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-            self.ensure_group_commit_admitted(group_id)?;
-            let component = AppGroupMessageRetentionComponent::new(disappearing_message_secs)
-                .to_app_component_data()?;
-            let audit_context = Self::local_human_action_context(
-                "update_message_retention",
-                vec!["message_retention"],
-                vec![GROUP_MESSAGE_RETENTION_COMPONENT_ID],
-                None,
-            );
-
-            self.sync_runtime_groups_for_send("update_message_retention")
-                .await?;
-            let effects = self
-                .runtime
-                .send_host_change_with_audit_context(
-                    SendIntent::UpdateAppComponents {
-                        group_id: group_id.clone(),
-                        updates: vec![component],
-                    },
-                    audit_context.clone(),
-                )
-                .await?;
-            self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                .await?;
-            self.record_human_action_succeeded(group_id, &audit_context, &effects);
-            self.remember_published_reports(&effects);
-            self.refresh_group(group_id);
-            self.prune_plaintext_retention_for_group(group_id)?;
-            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            Ok(send_summary_from_effects(&effects))
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+                    self.ensure_group_commit_admitted(group_id)?;
+                    let component =
+                        AppGroupMessageRetentionComponent::new(disappearing_message_secs)
+                            .to_app_component_data()?;
+                    let audit_context = Self::local_human_action_context(
+                        "update_message_retention",
+                        vec!["message_retention"],
+                        vec![GROUP_MESSAGE_RETENTION_COMPONENT_ID],
+                        None,
+                    );
+
+                    self.sync_runtime_groups_for_send("update_message_retention")
+                        .await?;
+                    let effects = self
+                        .runtime
+                        .send_host_change_with_audit_context(
+                            SendIntent::UpdateAppComponents {
+                                group_id: group_id.clone(),
+                                updates: vec![component],
+                            },
+                            audit_context.clone(),
+                        )
+                        .await?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+                        .await?;
+                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
+                    self.remember_published_reports(&effects);
+                    self.refresh_group(group_id);
+                    self.prune_plaintext_retention_for_group(group_id)?;
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    Ok(send_summary_from_effects(&effects))
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -5169,11 +5210,14 @@ impl AppClient {
                 (Family::MessageAction, "custom")
             }
         };
-        let observed = self
-            .app
-            .product_analytics
-            .observed(family, operation, ProductUnit::Action);
-        let work = async move {
+        let observed =
+            self.app
+                .inner
+                .product_analytics
+                .observed(family, operation, ProductUnit::Action);
+        observed
+            .run_async(
+                boxed(move || async move {
             self.ensure_group(group_id)?;
             // Under lazy per-group hydration (`CursorPersistence::Frozen`),
             // promote only the targeted group before reading its terminal or
@@ -5648,13 +5692,13 @@ impl AppClient {
                     maintenance_disposition: effects.maintenance_disposition,
                 },
             ))
-        };
-        observed
-            .run_async(Box::pin(work), |result| {
-                marmot_observability::send_outcome(result, |(_, summary)| {
-                    summary.accept_disposition
-                })
-            })
+                }),
+                |result| {
+                    marmot_observability::send_outcome(result, |(_, summary)| {
+                        summary.accept_disposition
+                    })
+                },
+            )
             .await
     }
 
@@ -6325,7 +6369,8 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?;
         let media = self.app.account_media_store(&self.state.label, &storage)?;
         let account_dir = self.app.account_dir(&self.state.label);
-        let fallback_policy = crate::runtime::attachment_controls::default_policy(&self.app.config);
+        let fallback_policy =
+            crate::runtime::attachment_controls::default_policy(&self.app.inner.config);
         Ok((
             EncryptedMediaUploadHttp {
                 request,
@@ -6624,63 +6669,66 @@ impl AppClient {
         plaintext: Vec<u8>,
         media_type: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "image_update",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group_application_messages_allowed(group_id)?;
-            self.ensure_group_commit_admitted(group_id)?;
-            let audit_context = Self::local_human_action_context(
-                "update_group_image",
-                vec!["image"],
-                vec![GROUP_BLOSSOM_IMAGE_COMPONENT_ID],
-                None,
-            );
-            self.sync_runtime_groups_for_send("update_group_image")
-                .await?;
-            let input = if plaintext.is_empty() {
-                AppGroupImageInput::default()
-            } else {
-                let endpoint = self.app.deployment().group_image_endpoint_for(None)?;
-                let step = self.lane_step(crate::RuntimePerformanceOperation::GroupImageUpload);
-                let upload = upload_group_image(
-                    &plaintext,
-                    media_type,
-                    &endpoint,
-                    &self.blossom_http_transport,
-                )
-                .await;
-                step.finish(&upload);
-                AppGroupImageInput::from(upload?)
-            };
-            let component = AppGroupImageComponent::new(input);
-            let data = hex::decode(&component.data_hex)?;
-            let effects = self
-                .runtime
-                .send_host_change_with_audit_context(
-                    SendIntent::UpdateAppComponents {
-                        group_id: group_id.clone(),
-                        updates: vec![AppComponentData {
-                            component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
-                            data,
-                        }],
-                    },
-                    audit_context.clone(),
-                )
-                .await?;
-            self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                .await?;
-            self.record_human_action_succeeded(group_id, &audit_context, &effects);
-            self.remember_published_reports(&effects);
-            let summary = send_summary_from_effects(&effects);
-            self.refresh_group(group_id);
-            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            Ok(summary)
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group_application_messages_allowed(group_id)?;
+                    self.ensure_group_commit_admitted(group_id)?;
+                    let audit_context = Self::local_human_action_context(
+                        "update_group_image",
+                        vec!["image"],
+                        vec![GROUP_BLOSSOM_IMAGE_COMPONENT_ID],
+                        None,
+                    );
+                    self.sync_runtime_groups_for_send("update_group_image")
+                        .await?;
+                    let input = if plaintext.is_empty() {
+                        AppGroupImageInput::default()
+                    } else {
+                        let endpoint = self.app.deployment().group_image_endpoint_for(None)?;
+                        let step =
+                            self.lane_step(crate::RuntimePerformanceOperation::GroupImageUpload);
+                        let upload = upload_group_image(
+                            &plaintext,
+                            media_type,
+                            &endpoint,
+                            &self.blossom_http_transport,
+                        )
+                        .await;
+                        step.finish(&upload);
+                        AppGroupImageInput::from(upload?)
+                    };
+                    let component = AppGroupImageComponent::new(input);
+                    let data = hex::decode(&component.data_hex)?;
+                    let effects = self
+                        .runtime
+                        .send_host_change_with_audit_context(
+                            SendIntent::UpdateAppComponents {
+                                group_id: group_id.clone(),
+                                updates: vec![AppComponentData {
+                                    component_id: GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+                                    data,
+                                }],
+                            },
+                            audit_context.clone(),
+                        )
+                        .await?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+                        .await?;
+                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
+                    self.remember_published_reports(&effects);
+                    let summary = send_summary_from_effects(&effects);
+                    self.refresh_group(group_id);
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    Ok(summary)
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -6728,38 +6776,40 @@ impl AppClient {
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Recovery,
             "convergence",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            self.ensure_group(group_id)?;
-
-            // Unlike a send, a convergence retry needs live subscriptions, and its
-            // pass re-syncs routes before checkpointing. Refuse it up front rather
-            // than publish and then fail that checkpoint.
-            self.sync_runtime_groups().await?;
-            // An explicit retry is the user's evidence: a parked or backing-off
-            // pass makes its next attempt now (mdk#2684). The worker's next
-            // schedule read re-arms the group whatever the attempt returns: an
-            // advance that errors before it re-parks the pass would otherwise
-            // leave it due with no wake.
-            if self.runtime.retry_failed_convergence_pass(group_id)? {
-                self.pending_convergence_groups.insert(group_id.clone());
-            }
-            #[cfg(test)]
-            if std::mem::take(&mut self.fail_next_convergence_retry_advance) {
-                return Err(AppError::Storage(cgka_traits::storage::StorageError::Busy(
-                    "injected convergence retry advance failure".to_owned(),
-                )));
-            }
-            let effects = self.runtime.advance_convergence(group_id).await?;
-            self.observe_convergence_retry_effects(group_id, &effects)
-                .await
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    self.ensure_group(group_id)?;
+
+                    // Unlike a send, a convergence retry needs live subscriptions, and its
+                    // pass re-syncs routes before checkpointing. Refuse it up front rather
+                    // than publish and then fail that checkpoint.
+                    self.sync_runtime_groups().await?;
+                    // An explicit retry is the user's evidence: a parked or backing-off
+                    // pass makes its next attempt now (mdk#2684). The worker's next
+                    // schedule read re-arms the group whatever the attempt returns: an
+                    // advance that errors before it re-parks the pass would otherwise
+                    // leave it due with no wake.
+                    if self.runtime.retry_failed_convergence_pass(group_id)? {
+                        self.pending_convergence_groups.insert(group_id.clone());
+                    }
+                    #[cfg(test)]
+                    if std::mem::take(&mut self.fail_next_convergence_retry_advance) {
+                        return Err(AppError::Storage(cgka_traits::storage::StorageError::Busy(
+                            "injected convergence retry advance failure".to_owned(),
+                        )));
+                    }
+                    let effects = self.runtime.advance_convergence(group_id).await?;
+                    self.observe_convergence_retry_effects(group_id, &effects)
+                        .await
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -6789,65 +6839,68 @@ impl AppClient {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             "profile_update",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            if name.is_none() && description.is_none() {
-                return Err(AppError::InvalidGroupProfile(
-                    "name or description is required".into(),
-                ));
-            }
-            validate_group_profile(name.unwrap_or(""), description.unwrap_or(""))?;
-            self.ensure_group(group_id)?;
-            self.ensure_group_commit_admitted(group_id)?;
-            let mut fields = Vec::new();
-            if name.is_some() {
-                fields.push("name");
-            }
-            if description.is_some() {
-                fields.push("description");
-            }
-            let audit_context = Self::local_human_action_context(
-                "update_group_profile",
-                fields,
-                vec![GROUP_PROFILE_COMPONENT_ID],
-                None,
-            );
-
-            self.sync_runtime_groups_for_send("update_group_profile")
-                .await?;
-            let effects = self
-                .runtime
-                .send_host_change_with_audit_context(
-                    SendIntent::UpdateGroupData {
-                        group_id: group_id.clone(),
-                        name: name.map(ToOwned::to_owned),
-                        description: description.map(ToOwned::to_owned),
-                    },
-                    audit_context.clone(),
-                )
-                .await?;
-            self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                .await?;
-            self.record_human_action_succeeded(group_id, &audit_context, &effects);
-            self.remember_published_reports(&effects);
-            let group_metadata = self.runtime.group_record(group_id).ok();
-            let projection = self.event_group_projection(group_id, group_metadata.as_ref())?;
-            add_group(
-                &mut self.state,
-                group_id,
-                &projection,
-                GroupConfirmationProjection::Preserve,
-            );
-            self.mark_group_projection_dirty(group_id);
-            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            Ok(send_summary_from_effects(&effects))
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    if name.is_none() && description.is_none() {
+                        return Err(AppError::InvalidGroupProfile(
+                            "name or description is required".into(),
+                        ));
+                    }
+                    validate_group_profile(name.unwrap_or(""), description.unwrap_or(""))?;
+                    self.ensure_group(group_id)?;
+                    self.ensure_group_commit_admitted(group_id)?;
+                    let mut fields = Vec::new();
+                    if name.is_some() {
+                        fields.push("name");
+                    }
+                    if description.is_some() {
+                        fields.push("description");
+                    }
+                    let audit_context = Self::local_human_action_context(
+                        "update_group_profile",
+                        fields,
+                        vec![GROUP_PROFILE_COMPONENT_ID],
+                        None,
+                    );
+
+                    self.sync_runtime_groups_for_send("update_group_profile")
+                        .await?;
+                    let effects = self
+                        .runtime
+                        .send_host_change_with_audit_context(
+                            SendIntent::UpdateGroupData {
+                                group_id: group_id.clone(),
+                                name: name.map(ToOwned::to_owned),
+                                description: description.map(ToOwned::to_owned),
+                            },
+                            audit_context.clone(),
+                        )
+                        .await?;
+                    self.observe_recovery_evidence_then_fail_if_publish_failed(&effects)
+                        .await?;
+                    self.record_human_action_succeeded(group_id, &audit_context, &effects);
+                    self.remember_published_reports(&effects);
+                    let group_metadata = self.runtime.group_record(group_id).ok();
+                    let projection =
+                        self.event_group_projection(group_id, group_metadata.as_ref())?;
+                    add_group(
+                        &mut self.state,
+                        group_id,
+                        &projection,
+                        GroupConfirmationProjection::Preserve,
+                    );
+                    self.mark_group_projection_dirty(group_id);
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+                    Ok(send_summary_from_effects(&effects))
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -7276,7 +7329,7 @@ impl AppClient {
     ) -> Result<AppGroupRecord, AppError> {
         // A linked device's next run records and sends the edit (mdk#3265).
         self.small_state_edited = true;
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Group,
             if archived { "archive" } else { "unarchive" },
             crate::ProductUnit::Action,
@@ -7981,6 +8034,7 @@ impl AppClient {
     ) -> Result<(), AppError> {
         let observation = self
             .app
+            .inner
             .product_analytics
             .operation(
                 crate::ProductFamily::Welcome,
@@ -8211,40 +8265,44 @@ impl AppClient {
         &mut self,
         message_id_hex: &str,
     ) -> Result<SendSummary, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Welcome,
             "retry",
             crate::ProductUnit::Attempt,
         );
-        let work = async move {
-            let message_id = cgka_traits::MessageId::new(hex::decode(message_id_hex)?);
-            let effects = self.runtime.redeliver_welcome(&message_id).await?;
-            self.note_welcome_delivery_failures(&effects);
-            // Only clear the durable pending record once every "still undelivered"
-            // signal agrees the welcome landed: no PublishFailure, no structured
-            // WelcomeDeliveryFailure, and a report that met its ack threshold.
-            // These are kept in lockstep by `publish_one` today, but asserting all
-            // three means a future refactor cannot drift one signal and clear the
-            // queue while the welcome is still unreachable (the #375 class of bug).
-            let delivered = effects.failures.is_empty()
-                && effects.welcome_failures.is_empty()
-                && effects
-                    .reports
-                    .last()
-                    .is_some_and(|report| report.met_required_acks());
-            if !delivered {
-                return Err(if effects.failures.is_empty() {
-                    AppError::Publish("welcome re-delivery did not reach the recipient".into())
-                } else {
-                    publish_failure_error(&effects.failures)
-                });
-            }
-            let storage = self.app.account_storage(&self.state.label)?;
-            self.clear_confirmed_welcome_intent(&storage.app_storage(), message_id_hex)?;
-            Ok(send_summary_from_effects(&effects))
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::confirmed_or_failure)
+            .run_async(
+                boxed(move || async move {
+                    let message_id = cgka_traits::MessageId::new(hex::decode(message_id_hex)?);
+                    let effects = self.runtime.redeliver_welcome(&message_id).await?;
+                    self.note_welcome_delivery_failures(&effects);
+                    // Only clear the durable pending record once every "still undelivered"
+                    // signal agrees the welcome landed: no PublishFailure, no structured
+                    // WelcomeDeliveryFailure, and a report that met its ack threshold.
+                    // These are kept in lockstep by `publish_one` today, but asserting all
+                    // three means a future refactor cannot drift one signal and clear the
+                    // queue while the welcome is still unreachable (the #375 class of bug).
+                    let delivered = effects.failures.is_empty()
+                        && effects.welcome_failures.is_empty()
+                        && effects
+                            .reports
+                            .last()
+                            .is_some_and(|report| report.met_required_acks());
+                    if !delivered {
+                        return Err(if effects.failures.is_empty() {
+                            AppError::Publish(
+                                "welcome re-delivery did not reach the recipient".into(),
+                            )
+                        } else {
+                            publish_failure_error(&effects.failures)
+                        });
+                    }
+                    let storage = self.app.account_storage(&self.state.label)?;
+                    self.clear_confirmed_welcome_intent(&storage.app_storage(), message_id_hex)?;
+                    Ok(send_summary_from_effects(&effects))
+                }),
+                marmot_observability::confirmed_or_failure,
+            )
             .await
     }
 
@@ -8890,4 +8948,15 @@ fn finish_maintenance_step(
     if let Some(step) = step {
         step.finish(outcome);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn leave_group_with_audit_context_future_size() -> usize {
+    future_size(|| {
+        dummy_for_future_size::<&mut AppClient>().leave_group_with_audit_context(
+            dummy_for_future_size(),
+            dummy_for_future_size(),
+            AccountLeaveReason::User,
+        )
+    })
 }

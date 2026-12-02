@@ -539,7 +539,7 @@ async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            let mut policy = crate::runtime::attachment_controls::default_policy(&app.config);
+            let mut policy = crate::runtime::attachment_controls::default_policy(&app.inner.config);
             match fault {
                 "quota"=>{policy.retained_bytes=1024;policy.transfer_limit=1024;},
                 "disk"=>policy.disk_reserve=(i64::MAX as u64)-4*512*1024*1024-1,

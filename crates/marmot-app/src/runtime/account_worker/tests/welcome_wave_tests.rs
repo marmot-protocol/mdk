@@ -788,7 +788,8 @@ async fn a_stop_settles_a_remaining_wave_that_already_returned() {
         .expect("the worker settles the first wave");
 
     release.notify_one();
-    app.welcome_waves_in_flight
+    app.inner
+        .welcome_waves_in_flight
         .ended_by(tokio::time::Instant::now() + SETTLE)
         .await;
     assert_eq!(
@@ -1639,7 +1640,8 @@ async fn app_worker_completes_quorum_secondary_relay_in_background() {
     // Release the held secondary relay and verify the worker settles and
     // retires the application-message fanout without any retry publish.
     release.notify_one();
-    app.welcome_waves_in_flight
+    app.inner
+        .welcome_waves_in_flight
         .ended_by(tokio::time::Instant::now() + SETTLE)
         .await;
     let storage = app.account_storage("alice").unwrap();

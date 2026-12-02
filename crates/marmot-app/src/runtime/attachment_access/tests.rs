@@ -1955,15 +1955,21 @@ async fn attachment_state_change_is_not_held_behind_presentation_churn() {
     let (runtime, store, job, stream) = downloading_subscription(&dir, b"churn").await;
     let mut waits = stream.waits_for_test();
     let pending = pending_next(&stream, TransferWaitForTest::Wake).await;
-    let _ = runtime.accounts.app.presentation_signals.updates.send(
-        crate::chat_presentation::signals::PresentationInvalidation {
-            account_label: "alice".into(),
-            version: storage_sqlite::ChatPresentationVersion {
-                store_epoch: Vec::new(),
-                revision: 1,
+    let _ = runtime
+        .accounts
+        .app
+        .inner
+        .presentation_signals
+        .updates
+        .send(
+            crate::chat_presentation::signals::PresentationInvalidation {
+                account_label: "alice".into(),
+                version: storage_sqlite::ChatPresentationVersion {
+                    store_epoch: Vec::new(),
+                    revision: 1,
+                },
             },
-        },
-    );
+        );
     // The pending call took the presentation wake and waits out its spacing.
     reaches(&mut waits, TransferWaitForTest::Read(FRAME_INTERVAL)).await;
     report_ready(&runtime, &store, &job, b"churn");

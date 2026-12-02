@@ -259,7 +259,7 @@ enum BindingCleanup<'a> {
 #[derive(Debug, PartialEq)]
 enum Reply {
     Text(String),
-    Signed(Event),
+    Signed(Box<Event>),
     Complete,
 }
 
@@ -273,7 +273,7 @@ impl Reply {
 
     fn into_event(self) -> Result<Event> {
         match self {
-            Self::Signed(event) => Ok(event),
+            Self::Signed(event) => Ok(*event),
             _ => Err(Nip46Error::Invalid),
         }
     }
@@ -444,7 +444,7 @@ impl Nip46Session {
         }
         let config: Config = serde_json::from_str(config_json).map_err(|_| Nip46Error::Invalid)?;
         let relay_policy =
-            RelaySafetyPolicy::with_allow_loopback(app.config.allow_loopback_relay_endpoints);
+            RelaySafetyPolicy::with_allow_loopback(app.inner.config.allow_loopback_relay_endpoints);
         let data = protocol::parse_config(config, &relay_policy)?;
         let client_public_key = data
             .keys
@@ -452,7 +452,7 @@ impl Nip46Session {
             .ok_or(Nip46Error::LoggedOut)?
             .public_key();
         {
-            let sessions = lock(&app.nip46_sessions);
+            let sessions = lock(&app.inner.nip46_sessions);
             if sessions
                 .values()
                 .any(|session| session.client_public_key().ok() == Some(client_public_key))
@@ -469,10 +469,10 @@ impl Nip46Session {
         let proxy = network_proxy::socks5_proxy().map_err(|_| Nip46Error::ProxyConfig)?;
         let shared = Arc::new(Shared {
             data: Mutex::new(data),
-            owner: Arc::downgrade(&app.nip46_owner),
-            sessions: Arc::downgrade(&app.nip46_sessions),
-            signers: Arc::downgrade(&app.external_signers),
-            home: app.account_home.clone(),
+            owner: Arc::downgrade(&app.inner.nip46_owner),
+            sessions: Arc::downgrade(&app.inner.nip46_sessions),
+            signers: Arc::downgrade(&app.inner.external_signers),
+            home: app.inner.account_home.clone(),
             relay_policy,
         });
         let (commands, receiver) = mpsc::channel(MAX_PENDING);
@@ -482,12 +482,12 @@ impl Nip46Session {
             shared: shared.clone(),
             commands,
             control,
-            close_registry: app.close_registry.clone(),
+            close_registry: app.inner.close_registry.clone(),
             close_key: close_key.clone(),
         });
         let session = Self { core };
         let closer = Arc::downgrade(&session.core);
-        app.close_registry.register(close_key, move || {
+        app.inner.close_registry.register(close_key, move || {
             if let Some(core) = closer.upgrade() {
                 core.stop(Nip46State::Cancelled, Nip46Error::Cancelled);
             }
@@ -519,10 +519,12 @@ impl Nip46Session {
                 .begin_storage_open("remote signer")
                 .map_err(|_| Nip46Error::Unavailable)?;
             let account = app
+                .inner
                 .account_home
                 .account(&record.user_public_key)
                 .map_err(|_| Nip46Error::Storage)?;
             let (stored_keys, stored_record) = app
+                .inner
                 .account_home
                 .load_nip46_session(&account.label)
                 .map_err(|_| Nip46Error::Storage)?
@@ -533,7 +535,7 @@ impl Nip46Session {
             account
         };
         let relay_policy =
-            RelaySafetyPolicy::with_allow_loopback(app.config.allow_loopback_relay_endpoints);
+            RelaySafetyPolicy::with_allow_loopback(app.inner.config.allow_loopback_relay_endpoints);
         let mut data = protocol::restore_data(keys, record, &relay_policy)?;
         data.account = Some(account.label);
         Self::spawn(app, data, relay_policy)
@@ -542,7 +544,7 @@ impl Nip46Session {
         self.core
             .shared
             .owner
-            .ptr_eq(&Arc::downgrade(&app.nip46_owner))
+            .ptr_eq(&Arc::downgrade(&app.inner.nip46_owner))
     }
     pub(crate) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.core, &other.core)

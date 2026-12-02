@@ -83,7 +83,7 @@ type States = BTreeMap<String, AccountAttentionState>;
 
 fn ensure_open(manager: &AccountManager) -> Result<(), AppError> {
     manager.shared.lifecycle().ensure_running()?;
-    if manager.app.storage_closed.load(Ordering::Acquire) {
+    if manager.app.inner.storage_closed.load(Ordering::Acquire) {
         return Err(AppError::RuntimeStopping);
     }
     Ok(())
@@ -207,14 +207,26 @@ impl MarmotAppRuntime {
         // Attach all sources before reading catalog or any account database.
         let sources = Sources {
             events: self.events.subscribe(),
-            presentation: self.accounts.app.presentation_signals.updates.subscribe(),
+            presentation: self
+                .accounts
+                .app
+                .inner
+                .presentation_signals
+                .updates
+                .subscribe(),
             resets: self
                 .accounts
                 .app
+                .inner
                 .presentation_signals
                 .account_resets
                 .subscribe(),
-            catalog: self.accounts.app.presentation_signals.subscribe_catalog(),
+            catalog: self
+                .accounts
+                .app
+                .inner
+                .presentation_signals
+                .subscribe_catalog(),
         };
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let (accounts, states) = tokio::select! {

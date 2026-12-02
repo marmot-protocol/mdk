@@ -147,7 +147,7 @@ impl AccountManager {
         read: StateRead,
         answer: impl FnOnce(&ReadState) -> Option<ReadAnswer<T>>,
     ) -> Option<Result<T, AppError>> {
-        let result = match lane.read_state.version(&self.app.storage_closed) {
+        let result = match lane.read_state.version(&self.app.inner.storage_closed) {
             Ok(Some(state)) => reissue(answer(&state)?)?,
             Ok(None) => return None,
             Err(error) => Err(error),
@@ -204,7 +204,7 @@ impl AccountManager {
         group_ids: &[GroupId],
         hydration: HydrationFailure,
     ) -> Result<Option<Arc<ReadState>>, GroupReadVersionError> {
-        let state = match lane.read_state.version(&self.app.storage_closed) {
+        let state = match lane.read_state.version(&self.app.inner.storage_closed) {
             Ok(Some(state)) => state,
             Ok(None) => return Ok(None),
             Err(error) => return Err(GroupReadVersionError::Answer(error)),
@@ -223,7 +223,7 @@ impl AccountManager {
             .await
             .map_err(GroupReadVersionError::Wait)?;
         let state = ack
-            .version(&self.app.storage_closed)
+            .version(&self.app.inner.storage_closed)
             .map_err(GroupReadVersionError::Answer)?;
         match ack.failure {
             Some(failure) if hydration == HydrationFailure::Returned => {
@@ -274,7 +274,7 @@ impl AccountManager {
         tokio::time::timeout(
             crate::APP_RUNTIME_WORKER_RESPONSE_WAIT,
             lane.read_state
-                .holding(&self.app.storage_closed, group_ids, still_stored),
+                .holding(&self.app.inner.storage_closed, group_ids, still_stored),
         )
         .await
         .map_err(|_| AppError::AccountWorkerResponseTimedOut)?
@@ -610,15 +610,15 @@ impl AccountManager {
         command
             .send(AccountWorkerCommand::CreateGroup {
                 queued_at: PerformanceTimer::start(),
-                request: GroupCreationRequest::Direct {
+                request: Box::new(GroupCreationRequest::Direct {
                     peer_account_id_hex: peer_account_id_hex.clone(),
-                },
+                }),
                 // The worker applies these only when it creates the group;
                 // reuse returns the founded group untouched.
-                options: AppCreateGroupOptions {
+                options: Box::new(AppCreateGroupOptions {
                     disappearing_message_secs: options.disappearing_message_secs,
                     ..Default::default()
-                },
+                }),
                 respond,
             })
             .await
@@ -645,8 +645,8 @@ impl AccountManager {
             command
                 .send(AccountWorkerCommand::CreateGroup {
                     queued_at: PerformanceTimer::start(),
-                    request,
-                    options,
+                    request: Box::new(request),
+                    options: Box::new(options),
                     respond,
                 })
                 .await
@@ -866,12 +866,12 @@ impl AccountManager {
         command
             .send(AccountWorkerCommand::CreateGroup {
                 queued_at: PerformanceTimer::start(),
-                request: GroupCreationRequest::Group {
+                request: Box::new(GroupCreationRequest::Group {
                     name: name.to_owned(),
                     members: members.to_vec(),
                     prepared_image_upload_id: None,
-                },
-                options,
+                }),
+                options: Box::new(options),
                 respond,
             })
             .await
@@ -898,7 +898,7 @@ impl AccountManager {
         // The groups the hydration request names come from the current
         // version; the answer reads its groups' saved-row standings and
         // members from the one version the read settles on (mdk#3273 PR 4).
-        let groups = match lane.read_state.version(&self.app.storage_closed) {
+        let groups = match lane.read_state.version(&self.app.inner.storage_closed) {
             Ok(Some(state)) => state.co_member_groups(),
             Ok(None) | Err(_) => Vec::new(),
         };
@@ -2613,9 +2613,9 @@ impl AccountManager {
             let admitted = command
                 .send(AccountWorkerCommand::SendMessageDraft {
                     enqueued_at,
-                    queued: Some(telemetry.observe(RuntimeOp::SendQueue)),
+                    queued: Some(Box::new(telemetry.observe(RuntimeOp::SendQueue))),
                     group_id: group_id.clone(),
-                    revision,
+                    revision: Box::new(revision),
                     attachments,
                     respond,
                 })
@@ -2656,7 +2656,7 @@ impl AccountManager {
             let admitted = command
                 .send(AccountWorkerCommand::SendMessage {
                     enqueued_at,
-                    queued: Some(telemetry.observe(RuntimeOp::SendQueue)),
+                    queued: Some(Box::new(telemetry.observe(RuntimeOp::SendQueue))),
                     group_id: group_id.clone(),
                     payload,
                     respond,
@@ -2763,7 +2763,7 @@ impl AccountManager {
         let (respond, response) = oneshot::channel();
         command
             .send(AccountWorkerCommand::RemovePushRegistration {
-                registration,
+                registration: Box::new(registration),
                 respond,
             })
             .await
@@ -2809,7 +2809,7 @@ impl AccountManager {
                 .send(AccountWorkerCommand::SendAppEvent {
                     enqueued_at,
                     group_id: group_id.clone(),
-                    intent,
+                    intent: Box::new(intent),
                     respond,
                 })
                 .await
@@ -2921,7 +2921,9 @@ impl AccountManager {
             .send(AccountWorkerCommand::UploadMedia {
                 admission,
                 group_id: group_id.clone(),
-                request: crate::media::file_transfer::MediaUploadPayload::Bytes(request),
+                request: Box::new(crate::media::file_transfer::MediaUploadPayload::Bytes(
+                    request,
+                )),
                 respond,
             })
             .await
@@ -2963,7 +2965,9 @@ impl AccountManager {
             .send(AccountWorkerCommand::UploadMedia {
                 admission,
                 group_id: group_id.clone(),
-                request: crate::media::file_transfer::MediaUploadPayload::Files(request, control),
+                request: Box::new(crate::media::file_transfer::MediaUploadPayload::Files(
+                    request, control,
+                )),
                 respond,
             })
             .await
@@ -2987,7 +2991,7 @@ impl AccountManager {
         command
             .send(AccountWorkerCommand::BuildMediaImetaTag {
                 group_id: group_id.clone(),
-                reference,
+                reference: Box::new(reference),
                 respond,
             })
             .await
@@ -3008,7 +3012,7 @@ impl AccountManager {
             .send(AccountWorkerCommand::DownloadMedia {
                 admission,
                 group_id: group_id.clone(),
-                reference,
+                reference: Box::new(reference),
                 enqueued_at,
                 respond,
             })
@@ -3194,7 +3198,7 @@ impl AccountManager {
                 .app
                 .local_client_with_relay_plane(
                     &account.label,
-                    &self.app.relay_plane,
+                    &self.app.inner.relay_plane,
                     Some(self.shared.lifecycle()),
                 )
                 .await?;

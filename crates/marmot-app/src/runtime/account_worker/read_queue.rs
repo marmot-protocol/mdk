@@ -385,7 +385,7 @@ impl WorkerUnitGauge {
         }
         QueueWait(
             self.current()
-                .map(|unit| telemetry.observe(unit.mutation_operation())),
+                .map(|unit| Box::new(telemetry.observe(unit.mutation_operation()))),
         )
     }
 }
@@ -425,14 +425,14 @@ pub(crate) struct QueuedCommand {
 /// The wait half of a [`QueuedCommand`], apart from its command while the
 /// worker decides whether to serve it or keep it.
 #[derive(Default)]
-pub(crate) struct QueueWait(#[cfg(feature = "app-performance-telemetry")] Option<Observation>);
+pub(crate) struct QueueWait(#[cfg(feature = "app-performance-telemetry")] Option<Box<Observation>>);
 
 impl QueueWait {
     /// The worker takes the command up: its wait ends here.
     pub(crate) fn take_up(self) {
         #[cfg(feature = "app-performance-telemetry")]
         if let Some(wait) = self.0 {
-            wait.finish(TelemetryOutcome::Success);
+            (*wait).finish(TelemetryOutcome::Success);
         }
     }
 }
@@ -940,10 +940,6 @@ impl WorkerCommands {
     }
 
     /// Hands an unadmitted command back, as `mpsc::Sender::try_send` does.
-    #[expect(
-        clippy::result_large_err,
-        reason = "keeps the shape of tokio's try_send, which returns the unsent command"
-    )]
     pub(crate) fn try_send(
         &self,
         command: AccountWorkerCommand,
@@ -1142,7 +1138,7 @@ impl WorkerLane {
             ReadReply {
                 reply,
                 #[cfg(feature = "app-performance-telemetry")]
-                wait: Some(wait),
+                wait: Some(Box::new(wait)),
             },
             response,
         )
@@ -1165,7 +1161,7 @@ impl From<WorkerCommands> for WorkerLane {
 pub(crate) struct ReadReply<T> {
     reply: oneshot::Sender<T>,
     #[cfg(feature = "app-performance-telemetry")]
-    wait: Option<ReadWait>,
+    wait: Option<Box<ReadWait>>,
 }
 
 #[cfg(feature = "app-performance-telemetry")]
@@ -1203,6 +1199,7 @@ impl<T> ReadReply<T> {
         let _ = outcome_if_open;
         #[cfg(feature = "app-performance-telemetry")]
         if let Some(wait) = self.wait.take() {
+            let wait = *wait;
             let outcome = if self.reply.is_closed() {
                 TelemetryOutcome::Cancelled
             } else {

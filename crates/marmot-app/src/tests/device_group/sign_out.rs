@@ -846,6 +846,7 @@ async fn sign_out_and_wipe_finishes_when_removed_mid_wait() {
     let removal = relay.published_events.lock().unwrap()[phone_cursor..].to_vec();
     for event in removal {
         laptop_app
+            .inner
             .relay_plane
             .handle_relay_event_for_test(NostrRelayEvent {
                 endpoint: TransportEndpoint("wss://relay.example".to_owned()),

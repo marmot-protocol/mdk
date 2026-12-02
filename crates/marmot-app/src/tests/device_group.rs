@@ -29,7 +29,7 @@ mod history;
 pub(super) mod history_delivery;
 mod idle_maintenance;
 mod inactivity;
-mod private_key_packages;
+pub(super) mod private_key_packages;
 mod removal;
 mod sign_out;
 
@@ -128,52 +128,56 @@ pub(super) struct Devices {
     pub(super) link: ConfirmedDeviceLink,
 }
 
-pub(super) async fn phone_and_laptop() -> Devices {
-    boxed(|| phone_and_laptop_on(MarmotDeployment::white_noise())).await
+pub(super) fn phone_and_laptop() -> impl std::future::Future<Output = Devices> {
+    boxed(|| phone_and_laptop_on(MarmotDeployment::white_noise()))
 }
 
 /// [`phone_and_laptop`] under `deployment`.
-pub(super) async fn phone_and_laptop_on(deployment: MarmotDeployment) -> Devices {
-    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let home = AccountHome::open(dirs[0].path());
-    let alice_id = home.create_account("alice").unwrap().account_id_hex;
-    let secret = home
-        .load_signing_keys("alice")
-        .unwrap()
-        .secret_key()
-        .to_secret_hex();
-    AccountHome::open(dirs[1].path())
-        .import_account("alice", &secret)
-        .unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let phone_app = device_group_app_on(&dirs[0], relay.clone(), deployment.clone());
-    let laptop_app = device_group_app_on(&dirs[1], relay.clone(), deployment);
-    for app in [&phone_app, &laptop_app] {
-        remember_test_member_inbox(app, &alice_id, "wss://relay.example");
-    }
-    let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
-    published_key_package(&mut phone, &relay).await;
-    let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
-    let key_package = published_key_package(&mut laptop, &relay).await;
-    let link = ConfirmedDeviceLink {
-        key_package_event_id_hex: hex::encode(
-            key_package.source.as_ref().unwrap().event_id.as_slice(),
-        ),
-        key_package_ref_hex: marmot_session::key_package_metadata(&key_package)
+pub(super) fn phone_and_laptop_on(
+    deployment: MarmotDeployment,
+) -> impl std::future::Future<Output = Devices> {
+    boxed(move || async move {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let home = AccountHome::open(dirs[0].path());
+        let alice_id = home.create_account("alice").unwrap().account_id_hex;
+        let secret = home
+            .load_signing_keys("alice")
             .unwrap()
-            .key_package_ref_hex,
-        device_group_id: GroupId::new(vec![0x5a; 16]),
-        welcome_sender_key: phone.runtime.own_signature_key(),
-    };
-    Devices {
-        _dirs: dirs,
-        relay,
-        phone_app,
-        laptop_app,
-        phone,
-        laptop,
-        link,
-    }
+            .secret_key()
+            .to_secret_hex();
+        AccountHome::open(dirs[1].path())
+            .import_account("alice", &secret)
+            .unwrap();
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let phone_app = device_group_app_on(&dirs[0], relay.clone(), deployment.clone());
+        let laptop_app = device_group_app_on(&dirs[1], relay.clone(), deployment);
+        for app in [&phone_app, &laptop_app] {
+            remember_test_member_inbox(app, &alice_id, "wss://relay.example");
+        }
+        let mut phone = boxed(|| phone_app.client("alice")).await.unwrap();
+        published_key_package(&mut phone, &relay).await;
+        let mut laptop = boxed(|| laptop_app.client("alice")).await.unwrap();
+        let key_package = published_key_package(&mut laptop, &relay).await;
+        let link = ConfirmedDeviceLink {
+            key_package_event_id_hex: hex::encode(
+                key_package.source.as_ref().unwrap().event_id.as_slice(),
+            ),
+            key_package_ref_hex: marmot_session::key_package_metadata(&key_package)
+                .unwrap()
+                .key_package_ref_hex,
+            device_group_id: GroupId::new(vec![0x5a; 16]),
+            welcome_sender_key: phone.runtime.own_signature_key(),
+        };
+        Devices {
+            _dirs: dirs,
+            relay,
+            phone_app,
+            laptop_app,
+            phone,
+            laptop,
+            link,
+        }
+    })
 }
 
 fn trust(app: &MarmotApp, group: &GroupId) -> Option<DeviceGroupTrust> {
@@ -1616,6 +1620,7 @@ async fn the_runtime_announces_a_device_group_join_and_lists_its_devices() {
         .cloned()
         .expect("the founding Welcome");
     laptop_app
+        .inner
         .relay_plane
         .handle_relay_event_for_test(NostrRelayEvent {
             endpoint: TransportEndpoint("wss://relay.example".to_owned()),
@@ -1842,11 +1847,13 @@ async fn next_device_group_change(
 /// (3.4b), so a maintenance pass sends nothing in the device group unless a
 /// test makes it owe something. In [`tagging_devices`] the phone served the
 /// laptop and asked for its own; the laptop's pass here hands those over.
-async fn settled_linked_devices() -> (Devices, GroupId) {
-    let (mut devices, group) = tagging_devices().await;
-    devices.laptop.run_due_maintenance().await.unwrap();
-    deliver_all(&mut devices.phone, &devices.relay).await;
-    (devices, group)
+pub(super) fn settled_linked_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
+    boxed(|| async {
+        let (mut devices, group) = tagging_devices().await;
+        devices.laptop.run_due_maintenance().await.unwrap();
+        deliver_all(&mut devices.phone, &devices.relay).await;
+        (devices, group)
+    })
 }
 
 /// A settled device group's maintenance pass, the session maintenance every
@@ -1855,7 +1862,7 @@ async fn settled_linked_devices() -> (Devices, GroupId) {
 /// settle until three in a row write nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settled_device_groups_maintenance_takes_no_writer() {
-    let (mut devices, _) = boxed(settled_linked_devices).await;
+    let (mut devices, _) = settled_linked_devices().await;
     let writers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for client in [&devices.phone, &devices.laptop] {
         let app = client.app.account_storage("alice").unwrap();
@@ -1918,39 +1925,46 @@ async fn with_phone_audit_log(devices: Devices) -> Devices {
     }
 }
 
-pub(super) async fn deliver_all(client: &mut AppClient, relay: &ScriptedPushRelayClient) {
-    let mut cursor = 0;
-    boxed(|| deliver_new(client, relay, &mut cursor)).await;
-    boxed(|| client.sync()).await.unwrap();
+pub(super) fn deliver_all<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = ()> + 'a {
+    boxed(move || async move {
+        let mut cursor = 0;
+        boxed(|| deliver_new(client, relay, &mut cursor)).await;
+        boxed(|| client.sync()).await.unwrap();
+    })
 }
 
 /// A phone and laptop in one device group, the laptop joined.
-async fn linked_devices() -> (Devices, GroupId) {
-    let mut devices = boxed(phone_and_laptop).await;
-    devices
-        .laptop
-        .dev_record_confirmed_device_link(devices.link.clone())
-        .unwrap();
-    let group = boxed(|| devices.phone.dev_create_device_group(devices.link.clone()))
-        .await
-        .unwrap();
-    let mut cursor = 0;
-    boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)).await;
-    // Settling the join names the group to tag from at once (mdk#2628 3.1d).
-    assert_eq!(devices.laptop.runtime.device_tag_group(), Some(&group));
-    boxed(|| devices.laptop.sync()).await.unwrap();
-    assert_eq!(
-        trust(&devices.laptop_app, &group),
-        Some(DeviceGroupTrust::Linked)
-    );
-    // Each device starts small state (mdk#2628 4.3a). The phone sends the
-    // broadcast request it owes at start, so a test's first maintenance pass
-    // publishes only what that test is about; the laptop holds its own until
-    // its leaf is tagged (mdk#3680).
-    for client in [&mut devices.phone, &mut devices.laptop] {
-        boxed(|| client.drive_small_state()).await;
-    }
-    (devices, group)
+fn linked_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
+    boxed(|| async {
+        let mut devices = phone_and_laptop().await;
+        devices
+            .laptop
+            .dev_record_confirmed_device_link(devices.link.clone())
+            .unwrap();
+        let group = boxed(|| devices.phone.dev_create_device_group(devices.link.clone()))
+            .await
+            .unwrap();
+        let mut cursor = 0;
+        boxed(|| deliver_new(&mut devices.laptop, &devices.relay, &mut cursor)).await;
+        // Settling the join names the group to tag from at once (mdk#2628 3.1d).
+        assert_eq!(devices.laptop.runtime.device_tag_group(), Some(&group));
+        boxed(|| devices.laptop.sync()).await.unwrap();
+        assert_eq!(
+            trust(&devices.laptop_app, &group),
+            Some(DeviceGroupTrust::Linked)
+        );
+        // Each device starts small state (mdk#2628 4.3a). The phone sends the
+        // broadcast request it owes at start, so a test's first maintenance pass
+        // publishes only what that test is about; the laptop holds its own until
+        // its leaf is tagged (mdk#3680).
+        for client in [&mut devices.phone, &mut devices.laptop] {
+            boxed(|| client.drive_small_state()).await;
+        }
+        (devices, group)
+    })
 }
 
 /// [`linked_devices`] once both devices tag (mdk#2628 3.1d). One
@@ -1958,9 +1972,11 @@ async fn linked_devices() -> (Devices, GroupId) {
 /// it sets its tag signature key; the phone's founding entry carries its key.
 /// Each new KeyPackage is announced before it is published, and both devices
 /// see every roster commit.
-pub(super) async fn tagging_devices() -> (Devices, GroupId) {
-    let (devices, group) = boxed(linked_devices).await;
-    boxed(|| tag_linked_devices(devices, group)).await
+pub(super) fn tagging_devices() -> impl std::future::Future<Output = (Devices, GroupId)> {
+    boxed(|| async {
+        let (devices, group) = linked_devices().await;
+        boxed(|| tag_linked_devices(devices, group)).await
+    })
 }
 
 /// Tag an already linked pair, including chats it established before private
@@ -1991,22 +2007,25 @@ async fn tag_linked_devices(mut devices: Devices, group: GroupId) -> (Devices, G
 /// Chats already held before the laptop tags and receives private stock.
 /// Creating them later would now put the phone in their founding Adds (3.5d),
 /// while these tests own the later-Add and sibling-Welcome contracts.
-async fn tagging_devices_with_chats<const N: usize>() -> (Devices, GroupId, [GroupId; N]) {
-    let (mut devices, group) = linked_devices().await;
-    let mut chats = Vec::with_capacity(N);
-    for _ in 0..N {
-        chats.push(
-            devices
-                .laptop
-                .create_group("existing chat", &[])
-                .await
-                .unwrap()
-                .operation
-                .expect("eligible fixture members"),
-        );
-    }
-    let (devices, group) = tag_linked_devices(devices, group).await;
-    (devices, group, chats.try_into().unwrap())
+pub(super) fn tagging_devices_with_chats<const N: usize>()
+-> impl std::future::Future<Output = (Devices, GroupId, [GroupId; N])> {
+    boxed(|| async {
+        let (mut devices, group) = linked_devices().await;
+        let mut chats = Vec::with_capacity(N);
+        for _ in 0..N {
+            chats.push(
+                devices
+                    .laptop
+                    .create_group("existing chat", &[])
+                    .await
+                    .unwrap()
+                    .operation
+                    .expect("eligible fixture members"),
+            );
+        }
+        let (devices, group) = tag_linked_devices(devices, group).await;
+        (devices, group, chats.try_into().unwrap())
+    })
 }
 
 fn own_slot(client: &AppClient) -> String {

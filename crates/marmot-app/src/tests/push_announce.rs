@@ -694,7 +694,7 @@ async fn a_new_join_window_owes_its_own_announce() {
     fx.bob.can_fetch().await;
     // Bob owes a repair reply to Alice's first announce, which named only her
     // own record; this test is about announces.
-    fx.bob.client.push_repairs = Default::default();
+    *fx.bob.client.push_repairs = Default::default();
     let window = gossip_state(&fx.bob, &group_hex);
     assert!(window.joined_at_ms.is_some());
     let from = gossip_sent(&fx.bob);

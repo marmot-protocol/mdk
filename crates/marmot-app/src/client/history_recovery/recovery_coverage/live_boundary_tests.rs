@@ -665,7 +665,7 @@ async fn a_reopened_session_trusts_only_generations_it_saw_begin() {
     // Opened on the same relay plane without activating: the shared adapter
     // still reports the earlier session's REQs.
     let client = marmot
-        .local_client_with_relay_plane("alice", &marmot.relay_plane.clone(), None)
+        .local_client_with_relay_plane("alice", &marmot.inner.relay_plane.clone(), None)
         .await
         .unwrap();
     let mut fixture = Fixture {

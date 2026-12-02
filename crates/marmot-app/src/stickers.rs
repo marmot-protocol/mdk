@@ -548,6 +548,7 @@ impl MarmotApp {
         let max_events =
             (MAX_DISCOVERY_PACKS * 2).saturating_mul(context.pack_read_endpoints.len().max(1));
         let fetched = self
+            .inner
             .relay_plane
             .fetch_public_events(
                 context.pack_read_endpoints.clone(),
@@ -696,7 +697,8 @@ impl MarmotApp {
     }
 
     fn sticker_mutation_lock(&self, account_label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.sticker_mutation_locks
+        self.inner
+            .sticker_mutation_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(account_label.to_owned())
@@ -790,6 +792,7 @@ async fn fetch_pack_from_endpoints(
     filter: Filter,
 ) -> Result<(bool, bool), AppError> {
     let fetched = app
+        .inner
         .relay_plane
         .fetch_public_events(
             endpoints.clone(),
@@ -939,6 +942,7 @@ async fn refresh_installed_base(
         .kind(Kind::Custom(USER_STICKER_PACKS_KIND))
         .limit(MAX_REPLACEABLE_VERSIONS_PER_FETCH);
     let fetched = app
+        .inner
         .relay_plane
         .fetch_public_events(
             context.endpoints.clone(),

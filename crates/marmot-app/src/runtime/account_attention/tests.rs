@@ -120,6 +120,7 @@ async fn independent_initial_snapshot_manual_updates_and_cancelled_recv() {
     );
     assert!(
         f.app()
+            .inner
             .chat_list_projection_warmed
             .lock()
             .unwrap()
@@ -183,6 +184,7 @@ async fn incomplete_base_rows_are_unavailable_then_retry_without_worker_or_new_e
     ));
     assert!(
         f.app()
+            .inner
             .chat_list_projection_warmed
             .lock()
             .unwrap()
@@ -213,7 +215,12 @@ async fn account_read_failure_is_not_zero_or_removal_and_recovers_without_notifi
         AccountAttentionTotal::default()
     );
     // Repair the fixture's cached closed handle without an external invalidation.
-    f.app().account_storages.lock().unwrap().remove("alice");
+    f.app()
+        .inner
+        .account_storages
+        .lock()
+        .unwrap()
+        .remove("alice");
     // Continuous traffic for another ready account must not postpone retries.
     let events = f.runtime.events.clone();
     let bob = f.bob.clone();
@@ -267,6 +274,7 @@ async fn event_lag_recovers_effective_invite_archive_and_departure_state() {
         for _ in 0..200 {
             let _ = f
                 .app()
+                .inner
                 .presentation_signals
                 .updates
                 .send(PresentationInvalidation {
@@ -515,7 +523,7 @@ async fn unreadable_catalog_is_explicit_and_retries_all_lost_dirty_work() {
         .join("account.json");
     let original = std::fs::read(&record).unwrap();
     std::fs::write(&record, b"{").unwrap();
-    f.app().presentation_signals.catalog_changed();
+    f.app().inner.presentation_signals.catalog_changed();
     let error = tokio::time::timeout(Duration::from_secs(5), sub.recv())
         .await
         .unwrap();
@@ -630,11 +638,16 @@ async fn retry_does_not_reenumerate_unrelated_account_records() {
         .join("account.json");
     let original = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"{").unwrap();
-    f.app().account_storages.lock().unwrap().remove("alice");
+    f.app()
+        .inner
+        .account_storages
+        .lock()
+        .unwrap()
+        .remove("alice");
     let recovered = next(&mut sub).await;
     assert!(ready(&recovered, &f.alice.account_id_hex).has_unread());
     // The catalog still fails explicitly when its own invalidation arrives.
-    f.app().presentation_signals.catalog_changed();
+    f.app().inner.presentation_signals.catalog_changed();
     assert!(
         tokio::time::timeout(Duration::from_secs(5), sub.recv())
             .await
@@ -649,7 +662,7 @@ async fn retry_does_not_reenumerate_unrelated_account_records() {
 async fn unknown_presentation_label_discovers_account_without_catalog_notification() {
     let f = Fixture::new();
     let mut sub = f.runtime.subscribe_account_attention().await.unwrap();
-    let catalog_signal = f.app().presentation_signals.subscribe_catalog();
+    let catalog_signal = f.app().inner.presentation_signals.subscribe_catalog();
     let carol = f.app().account_home().create_account("carol").unwrap();
     let store = f.seed(&carol, 1, true).app_storage();
     store
@@ -658,6 +671,7 @@ async fn unknown_presentation_label_discovers_account_without_catalog_notificati
     assert!(!catalog_signal.has_changed().unwrap());
     assert!(
         f.app()
+            .inner
             .presentation_signals
             .updates
             .send(PresentationInvalidation {

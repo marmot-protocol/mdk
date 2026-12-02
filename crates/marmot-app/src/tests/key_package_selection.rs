@@ -3931,7 +3931,7 @@ async fn publication_client_name_is_opt_in_and_signed_retries_keep_original_tags
         .unwrap();
     let original_event: NostrTransportEvent = serde_json::from_slice(&original.bytes).unwrap();
     assert_eq!(original_event.tag_value("client"), None);
-    app.config.key_package_client_name = Some("  whitenoise  ".into());
+    app.inner_mut().config.key_package_client_name = Some("  whitenoise  ".into());
     publisher(&app)
         .publish_prepared_key_package(&publication, &original)
         .await
@@ -3946,7 +3946,7 @@ async fn publication_client_name_is_opt_in_and_signed_retries_keep_original_tags
         .unwrap();
     let tagged_event: NostrTransportEvent = serde_json::from_slice(&tagged.bytes).unwrap();
     assert_eq!(tagged_event.tag_value("client"), Some("whitenoise"));
-    app.config.key_package_client_name = None;
+    app.inner_mut().config.key_package_client_name = None;
     publisher(&app)
         .publish_prepared_key_package(&publication, &tagged)
         .await
@@ -3955,7 +3955,7 @@ async fn publication_client_name_is_opt_in_and_signed_retries_keep_original_tags
         relay.published_events.lock().unwrap().last().unwrap(),
         &tagged_event
     );
-    app.config.key_package_client_name = Some(" \t ".into());
+    app.inner_mut().config.key_package_client_name = Some(" \t ".into());
     let blank = publisher(&app)
         .prepare_key_package(publication)
         .await
@@ -4161,7 +4161,7 @@ async fn availability_obsolete_only() {
     let (_root, mut app, account, fetcher) = legacy_only_fixture().await;
     let now = unix_now_seconds();
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
-    app.directory_test_clock = Some(clock.clone());
+    app.inner_mut().directory_test_clock = Some(clock.clone());
     let owner = app
         .account_home()
         .create_account("availability-owner")

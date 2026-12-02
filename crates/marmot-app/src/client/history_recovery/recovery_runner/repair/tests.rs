@@ -832,13 +832,14 @@ async fn a_repair_before_any_runner_re_arms_nothing() {
         )
         .unwrap();
     let app = client.app.clone();
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
     drop(client);
     let mut local = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     assert!(!local.repairs_through_runner(None));

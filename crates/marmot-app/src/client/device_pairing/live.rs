@@ -422,7 +422,7 @@ impl AppClient {
         self.forget_group_local(&group).await?;
         // The committed wipe retired only old device-sync preparation. Keep
         // all ordinary group caches and admitted carrier ownership intact.
-        self.sibling_chat_gaps = Default::default();
+        *self.sibling_chat_gaps = Default::default();
         self.received_private_key_package_generation =
             self.received_private_key_package_generation.wrapping_add(1);
         self.inactive_siblings = None;

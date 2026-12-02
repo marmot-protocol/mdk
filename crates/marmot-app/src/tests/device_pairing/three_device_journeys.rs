@@ -212,7 +212,7 @@ fn three_linked_devices_converge_after_competing_edits_and_a_durable_reopen() {
             client,
             cursor,
         } = laptop;
-        let config = app.config.clone();
+        let config = app.inner.config.clone();
         drop(client);
         drop(app);
 

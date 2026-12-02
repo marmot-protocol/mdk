@@ -231,7 +231,10 @@ fn concurrent_first_directory_opens_share_one_handle() {
             task.join().unwrap().unwrap();
         }
     });
-    assert_eq!(app.directory_cache_open_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        app.inner.directory_cache_open_count.load(Ordering::SeqCst),
+        1
+    );
     app.close_storage().unwrap();
     let fresh = MarmotApp::with_relay(dir.path(), "wss://relay.example");
     fresh.directory_cache_for_account(&account).unwrap();

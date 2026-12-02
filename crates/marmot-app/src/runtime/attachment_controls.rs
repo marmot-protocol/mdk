@@ -122,7 +122,7 @@ impl MarmotAppRuntime {
         &self,
         account_ref: &str,
     ) -> Result<AttachmentDownloadPolicy, AppError> {
-        let fallback = default_policy(&self.accounts.app.config);
+        let fallback = default_policy(&self.accounts.app.inner.config);
         validate_policy(&fallback)?;
         self.attachment_read(account_ref, move |s, _| {
             Ok(s.app_storage().attachment_download_policy(&fallback)?)
@@ -151,7 +151,7 @@ impl MarmotAppRuntime {
     pub(super) fn wake_attachment_work(&self) {
         self.shared.attachment_updates.state_changed();
         self.shared.attachment_cancellations.send_modify(|_| {});
-        self.accounts.app.presentation_signals.wake();
+        self.accounts.app.inner.presentation_signals.wake();
     }
     /// Opaque job references come from transfer snapshots (including non-ready jobs).
     /// Cancellation does not erase ready bytes; removal explicitly does.
@@ -274,9 +274,9 @@ impl MarmotAppRuntime {
     ) -> Result<storage_sqlite::AttachmentTransferFrame, AppError> {
         super::attachment_access::validate_targets(&mut targets)?;
         let group = hex::encode(group.as_slice());
-        let fallback = default_policy(&self.accounts.app.config);
-        let frozen = self.accounts.app.config.cursor_persistence == CursorPersistence::Frozen;
-        let host_managed = self.accounts.app.config.attachment_acquisition_mode
+        let fallback = default_policy(&self.accounts.app.inner.config);
+        let frozen = self.accounts.app.inner.config.cursor_persistence == CursorPersistence::Frozen;
+        let host_managed = self.accounts.app.inner.config.attachment_acquisition_mode
             == crate::AttachmentAcquisitionMode::HostManaged;
         let permissions = self.shared.attachment_permissions.clone();
         self.attachment_read(account_ref, move |s, _| {
@@ -347,7 +347,13 @@ impl MarmotAppRuntime {
         let updates = self.shared.attachment_updates.subscribe();
         // The initial read below sees every state change reported until now.
         let generation = *updates.borrow();
-        let presentation = self.accounts.app.presentation_signals.updates.subscribe();
+        let presentation = self
+            .accounts
+            .app
+            .inner
+            .presentation_signals
+            .updates
+            .subscribe();
         let storage_sqlite::AttachmentTransferFrame {
             store_epoch: identity,
             rows,

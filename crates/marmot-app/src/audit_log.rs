@@ -327,6 +327,7 @@ pub(crate) fn system_time_ms(time: SystemTime) -> Option<u64> {
 impl MarmotApp {
     pub(crate) fn audit_recorder_slot(&self, label: &str) -> AuditRecorderSlot {
         let mut recorders = self
+            .inner
             .audit_recorders
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -351,7 +352,7 @@ impl MarmotApp {
     ) -> Result<AuditLogSettings, AppError> {
         // A disable, clear, or later re-enable must invalidate an old HTTP
         // result even when the persisted switch ends up enabled again.
-        let _mutation = self.audit_export_lifecycle.mutate_all();
+        let _mutation = self.inner.audit_export_lifecycle.mutate_all();
         self.shared_storage()?
             .set_audit_log_settings(&audit_log_settings_to_storage(settings.clone()))?;
         Ok(settings)
@@ -368,7 +369,8 @@ impl MarmotApp {
     }
 
     pub(crate) fn audit_log_source(&self) -> AuditLogSource {
-        self.audit_log_source
+        self.inner
+            .audit_log_source
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -381,6 +383,7 @@ impl MarmotApp {
     ) -> Result<AuditLogSource, AppError> {
         let source = source.normalize();
         *self
+            .inner
             .audit_log_source
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = source.clone();
@@ -559,7 +562,7 @@ impl MarmotApp {
             ));
         }
         let path = fs::canonicalize(path)?;
-        let root = fs::canonicalize(&self.root)?;
+        let root = fs::canonicalize(&self.inner.root)?;
         if !path.starts_with(&root) {
             return Err(AppError::InvalidAuditLogFile(
                 "audit log file must be inside the app root".to_owned(),
@@ -628,8 +631,8 @@ impl MarmotApp {
                     })
             });
         let _mutation = match owner {
-            Some(account) => self.audit_export_lifecycle.mutate_account(&account),
-            None => self.audit_export_lifecycle.mutate_all(),
+            Some(account) => self.inner.audit_export_lifecycle.mutate_account(&account),
+            None => self.inner.audit_export_lifecycle.mutate_all(),
         };
         match fs::remove_file(path) {
             Ok(()) => Ok(()),

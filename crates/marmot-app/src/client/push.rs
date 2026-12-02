@@ -90,27 +90,29 @@ impl AppClient {
         server_pubkey_hex: &str,
         relay_hint: Option<String>,
     ) -> Result<notifications::PushRegistrationSyncResult, AppError> {
-        let observed = self.app.product_analytics.observed(
+        let observed = self.app.inner.product_analytics.observed(
             crate::ProductFamily::Notification,
             "register",
             crate::ProductUnit::Action,
         );
-        let work = async move {
-            let registration = self.app.upsert_push_registration(
-                &self.state.label,
-                platform,
-                raw_token,
-                server_pubkey_hex,
-                relay_hint,
-            )?;
-            let share = self.share_push_registration().await?;
-            Ok(notifications::PushRegistrationSyncResult {
-                registration,
-                share,
-            })
-        };
         observed
-            .run_async(Box::pin(work), marmot_observability::success_or_failure)
+            .run_async(
+                crate::client::boxed(move || async move {
+                    let registration = self.app.upsert_push_registration(
+                        &self.state.label,
+                        platform,
+                        raw_token,
+                        server_pubkey_hex,
+                        relay_hint,
+                    )?;
+                    let share = self.share_push_registration().await?;
+                    Ok(notifications::PushRegistrationSyncResult {
+                        registration,
+                        share,
+                    })
+                }),
+                marmot_observability::success_or_failure,
+            )
             .await
     }
 
@@ -1084,7 +1086,7 @@ impl AppClient {
                     publishes.push(async move {
                         let event =
                             notifications::build_notification_gift_wrap(server, &chunk).await?;
-                        let observation = self.app.product_analytics.begin(
+                        let observation = self.app.inner.product_analytics.begin(
                             crate::ProductFamily::Notification,
                             "trigger",
                             crate::ProductUnit::Attempt,

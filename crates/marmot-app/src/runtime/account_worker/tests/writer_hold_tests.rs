@@ -171,7 +171,8 @@ pub(super) fn deliver(
     group: &GroupId,
     event: &transport_nostr_peeler::NostrTransportEvent,
 ) {
-    app.relay_plane
+    app.inner
+        .relay_plane
         .route_account_delivery_for_test(cgka_traits::TransportDelivery {
             account_id: cgka_traits::MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
             group_id_hint: Some(group.clone()),

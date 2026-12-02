@@ -61,7 +61,7 @@ async fn availability_mixed_outcomes() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    app.directory_test_clock = Some(Arc::new(std::sync::atomic::AtomicU64::new(now)));
+    app.inner_mut().directory_test_clock = Some(Arc::new(std::sync::atomic::AtomicU64::new(now)));
 
     for event in fetcher.events.lock().unwrap().iter_mut() {
         if event.kind == KIND_NIP65_RELAY_LIST && event.pubkey == accounts[0].account_id_hex {
@@ -750,7 +750,7 @@ async fn availability_live_replacement_survives_pruning() {
     remember_follows(&app, &owner, vec![followed.clone()]);
     let now = crate::unix_now_seconds();
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now - 1));
-    app.directory_test_clock = Some(clock.clone());
+    app.inner_mut().directory_test_clock = Some(clock.clone());
     app.directory()
         .refresh_follow_availability(&directory_account(&owner))
         .await

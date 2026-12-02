@@ -110,6 +110,7 @@ impl AppClient {
             #[cfg(feature = "test-policy-overrides")]
             if self
                 .app
+                .inner
                 .config
                 .dev_fail_sync_before_delivery
                 .is_some_and(|limit| self.native_sync_deliveries >= limit)

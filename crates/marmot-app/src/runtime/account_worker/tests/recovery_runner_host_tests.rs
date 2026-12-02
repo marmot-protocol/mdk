@@ -915,7 +915,7 @@ async fn a_burst_of_quiet_joins_costs_recovery_linear_in_the_joins() {
     let joiner = home.create_account("joiner").unwrap();
     let config = crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true);
     let mut app = MarmotApp::with_relay_and_config(dir.path(), url.clone(), config);
-    app.relay_plane =
+    app.inner_mut().relay_plane =
         crate::MarmotRelayPlane::runtime_default_with_loopback(Duration::from_secs(1), true);
     crate::tests::remember_test_member_inbox(&app, &joiner.account_id_hex, &url);
     let runtime = super::super::super::MarmotAppRuntime::new(app.clone());

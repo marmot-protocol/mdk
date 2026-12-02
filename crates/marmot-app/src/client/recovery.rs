@@ -465,11 +465,11 @@ mod tests {
         relay.hold_replies(Some(crate::tests::every_reply));
         let mut app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             relay.clone(),
             relay.clone(),
-            app.config.allow_loopback_relay_endpoints,
+            app.inner.config.allow_loopback_relay_endpoints,
         );
         relay.connect_relays(&["wss://relay.example"]).await;
         let client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
@@ -492,11 +492,11 @@ mod tests {
         relay.hold_replies(Some(crate::tests::every_reply));
         let mut app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             relay.clone(),
             relay.clone(),
-            app.config.allow_loopback_relay_endpoints,
+            app.inner.config.allow_loopback_relay_endpoints,
         );
         relay.connect_relays(&["wss://relay.example"]).await;
         // Durable inbox loss predating the saved cursor: opening the account
@@ -653,7 +653,8 @@ mod tests {
         relay.answer_held_replies().await;
         client.synchronize_native_replay().await.unwrap();
         // Offline: the account's route set is gone from the adapter.
-        app.relay_plane
+        app.inner
+            .relay_plane
             .deactivate_account_context(client.adapter.account_id())
             .await
             .unwrap();

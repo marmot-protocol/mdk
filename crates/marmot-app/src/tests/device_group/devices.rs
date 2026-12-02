@@ -991,8 +991,8 @@ async fn each_device_reports_its_own_client_and_platform() {
     };
     assert_eq!(device(&mut laptop).platform, "");
 
-    phone.app.config.key_package_client_name = Some(" whitenoise ".into());
-    phone.app.config.device_platform = Some("iOS".into());
+    phone.app.inner_mut().config.key_package_client_name = Some(" whitenoise ".into());
+    phone.app.inner_mut().config.device_platform = Some("iOS".into());
     phone.run_due_maintenance().await.unwrap();
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     laptop.sync().await.unwrap();
@@ -1010,7 +1010,7 @@ async fn each_device_reports_its_own_client_and_platform() {
         "an unchanged report sends nothing"
     );
 
-    phone.app.config.device_platform = Some("x".repeat(65));
+    phone.app.inner_mut().config.device_platform = Some("x".repeat(65));
     phone.run_due_maintenance().await.unwrap();
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
     laptop.sync().await.unwrap();

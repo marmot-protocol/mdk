@@ -404,7 +404,7 @@ async fn a_nudge_during_a_read_brings_the_next_check_forward() {
     timeout(SETTLE, entered.notified())
         .await
         .expect("the read reaches the relays");
-    app.sign_in_nudges.nudge(&account.account_id_hex);
+    app.inner.sign_in_nudges.nudge(&account.account_id_hex);
     client.drive_sign_ins().await;
     assert!(reads.adopt(&mut client).is_none());
     release.notify_one();

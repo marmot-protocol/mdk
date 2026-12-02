@@ -125,7 +125,7 @@ async fn assert_restart_schedule(required_acks: usize, replay: InboundReplay) {
 
     // Local reopen restores persisted work without an inbound event or network-maintenance drain.
     let mut reopened = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     assert!(
@@ -296,7 +296,13 @@ async fn publication_barrier_rejects_unhydrated_inventory() {
         .expect("eligible fixture members");
     drop(client);
     let mut reopened = app
-        .local_client_with_relay_plane_and_hydration("alice", &app.relay_plane, None, true, None)
+        .local_client_with_relay_plane_and_hydration(
+            "alice",
+            &app.inner.relay_plane,
+            None,
+            true,
+            None,
+        )
         .await
         .unwrap();
     assert!(

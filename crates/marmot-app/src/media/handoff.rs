@@ -330,7 +330,7 @@ pub(crate) fn open(
     }
     control.check()?;
     let policy = storage.app_storage().attachment_download_policy(
-        &crate::runtime::attachment_controls::default_policy(&app.config),
+        &crate::runtime::attachment_controls::default_policy(&app.inner.config),
     )?;
     if let Ok(free) = super::attachment_resume::available_space(&app.account_dir(account))
         && let Admission::StorageFull { .. } = (DiskPolicy {

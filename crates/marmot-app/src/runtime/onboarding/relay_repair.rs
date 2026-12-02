@@ -178,7 +178,7 @@ impl AccountSetup<'_> {
             return manual();
         }
 
-        let classifications = self.app().relay_plane.classify_relay_endpoints(
+        let classifications = self.app().inner.relay_plane.classify_relay_endpoints(
             before
                 .iter()
                 .filter_map(|tag| tag.endpoint.clone())
@@ -308,7 +308,12 @@ impl AccountSetup<'_> {
             if !r_urls.is_empty() {
                 let mut seen = HashSet::new();
                 let mut copied = Vec::new();
-                for classified in self.app().relay_plane.classify_relay_endpoints(r_urls) {
+                for classified in self
+                    .app()
+                    .inner
+                    .relay_plane
+                    .classify_relay_endpoints(r_urls)
+                {
                     if is_onion_relay(&classified.endpoint)
                         || classified.policy != RelayEndpointPolicy::Allowed
                     {
@@ -345,6 +350,7 @@ impl AccountSetup<'_> {
         if missing_read || missing_write || missing_inbox {
             let allowed_defaults = self
                 .app()
+                .inner
                 .relay_plane
                 .classify_relay_endpoints(defaults.to_vec())
                 .into_iter()

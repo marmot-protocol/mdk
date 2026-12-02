@@ -380,7 +380,7 @@ async fn welcome_policy_single_unseal() {
         #[cfg(feature = "product-analytics-export")]
         let bob_app = {
             let mut bob_app = bob_app;
-            bob_app.product_analytics = marmot_observability::test_product_collector();
+            bob_app.inner_mut().product_analytics = marmot_observability::test_product_collector();
             bob_app.set_usage_diagnostics_consent(true).unwrap();
             bob_app
         };
@@ -484,7 +484,7 @@ async fn welcome_policy_single_unseal() {
                 assert!(summary.joined_groups.contains(&group));
                 #[cfg(feature = "product-analytics-export")]
                 {
-                    let payloads = bob_app.product_analytics.test_payloads();
+                    let payloads = bob_app.inner.product_analytics.test_payloads();
                     let outcomes = payloads
                         .iter()
                         .filter(|event| {
@@ -1222,7 +1222,7 @@ impl Scenario {
             .account_id_hex;
         let alice_app = app(alice_dir.path(), &url);
         let mut bob_app = app(bob_dir.path(), &url);
-        bob_app.audit_v5_peel_slot = Some((
+        bob_app.inner_mut().audit_v5_peel_slot = Some((
             "bob".into(),
             std::sync::Arc::new(std::sync::Mutex::new(PeelSlot::default())),
         ));
@@ -1356,7 +1356,7 @@ async fn recovery_inbox_audit_metrics() {
             scenario.bob.sync().await.unwrap();
             #[cfg(feature = "product-analytics-export")]
             {
-                scenario.alice.app.product_analytics =
+                scenario.alice.app.inner_mut().product_analytics =
                     marmot_observability::test_product_collector();
                 scenario
                     .alice
@@ -1489,6 +1489,7 @@ async fn recovery_inbox_audit_metrics() {
                     scenario
                         .alice
                         .app
+                        .inner
                         .product_analytics
                         .test_payloads()
                         .iter()
@@ -1511,7 +1512,7 @@ async fn pairing_inbox_audit_metrics() {
             let mut scenario = Scenario::new().await;
             #[cfg(feature = "product-analytics-export")]
             {
-                scenario.alice.app.product_analytics =
+                scenario.alice.app.inner_mut().product_analytics =
                     marmot_observability::test_product_collector();
                 scenario
                     .alice
@@ -1604,6 +1605,7 @@ async fn pairing_inbox_audit_metrics() {
                 scenario
                     .alice
                     .app
+                    .inner
                     .product_analytics
                     .test_payloads()
                     .iter()

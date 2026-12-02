@@ -41,6 +41,9 @@ impl fmt::Debug for MessageDraftAttachment {
 /// attachment already in the draft, kept as stored, or the id of one to
 /// remove. Retaining places a kept attachment in the save's order without
 /// its bytes crossing again.
+// Public request DTO shared directly with C/UniFFI bindings; keeping `Inline`
+// unboxed preserves the crate boundary without adding host-facing allocation churn.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq)]
 pub enum MessageDraftAttachmentInput {
     Inline(MessageDraftAttachment),
@@ -288,7 +291,7 @@ impl MarmotApp {
         &self,
         account_label: &str,
     ) -> storage_sqlite::MessageDraftCommitObserver {
-        let updates = self.presentation_signals.drafts.clone();
+        let updates = self.inner.presentation_signals.drafts.clone();
         let account_label = account_label.to_owned();
         std::sync::Arc::new(move |group| {
             let _ = updates.send(MessageDraftInvalidation {
@@ -300,7 +303,7 @@ impl MarmotApp {
     pub fn subscribe_message_draft_changes(
         &self,
     ) -> tokio::sync::broadcast::Receiver<MessageDraftInvalidation> {
-        self.presentation_signals.drafts.subscribe()
+        self.inner.presentation_signals.drafts.subscribe()
     }
     pub fn message_draft_attachment_if_revision(
         &self,
@@ -461,6 +464,7 @@ impl MarmotApp {
     pub(crate) fn notify_draft_changed(&self, account_ref: &str, group: &str) {
         if let Ok(account) = self.account_home().account(account_ref) {
             let _ = self
+                .inner
                 .presentation_signals
                 .drafts
                 .send(MessageDraftInvalidation {

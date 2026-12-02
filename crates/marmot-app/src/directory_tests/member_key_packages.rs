@@ -355,7 +355,8 @@ async fn composition_prewarm_route_reuse_preserves_original_freshness_deadline()
         .await
         .unwrap();
     let original = Instant::now() - Duration::from_secs(240);
-    app.directory_state
+    app.inner
+        .directory_state
         .member_key_package_prewarm_cache_for_test()
         .lock()
         .unwrap()
@@ -371,6 +372,7 @@ async fn composition_prewarm_route_reuse_preserves_original_freshness_deadline()
             .unwrap();
     }
     let mut cache = app
+        .inner
         .directory_state
         .member_key_package_prewarm_cache_for_test()
         .lock()
@@ -599,7 +601,7 @@ fn a_hop_judges_relay_list_freshness_when_it_ends() {
             .unwrap()
             .as_secs();
         let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
-        app.directory_test_clock = Some(clock.clone());
+        app.inner_mut().directory_test_clock = Some(clock.clone());
         // Member 0 has no inbox list, so whether its lookup finished decides
         // its verdict. Its outbox serves a newer relay list dated five
         // seconds past the five-minute skew.

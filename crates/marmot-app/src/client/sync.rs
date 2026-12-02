@@ -538,7 +538,7 @@ impl AppClient {
         // returns to quiescence without network I/O.
         self.routing.note_connectivity_restored();
         let woken_targets = woken?;
-        self.app.product_analytics.observe(
+        self.app.inner.product_analytics.observe(
             crate::ProductFamily::Connectivity,
             "reconnect",
             if woken_targets > 0 {
@@ -1634,7 +1634,7 @@ impl AppClient {
     /// projection lookups are best-effort.
     pub(crate) async fn drain_pending_session_events(&mut self) -> Result<SyncSummary, AppError> {
         if cfg!(feature = "test-policy-overrides")
-            && self.app.config.dev_fail_pending_session_event_drain
+            && self.app.inner.config.dev_fail_pending_session_event_drain
         {
             return Err(AppError::BlockingTask(
                 "injected pending session event drain failure".to_owned(),
@@ -3116,6 +3116,7 @@ impl AppClient {
             let fail_before_delivery = cfg!(feature = "test-policy-overrides")
                 && self
                     .app
+                    .inner
                     .config
                     .dev_fail_sync_before_delivery
                     .is_some_and(|limit| counts.deliveries >= limit);
@@ -3377,6 +3378,7 @@ impl AppClient {
         let checkpoint = if cfg!(feature = "test-policy-overrides")
             && self
                 .app
+                .inner
                 .config
                 .dev_fail_sync_before_boundary_save
                 .is_some_and(|limit| deliveries > 0 && deliveries > limit)
@@ -3583,7 +3585,7 @@ impl AppClient {
         } else {
             None
         };
-        let observation = client.app.product_analytics.operation(
+        let observation = client.app.inner.product_analytics.operation(
             if inbox {
                 crate::ProductFamily::Welcome
             } else {
@@ -3706,9 +3708,10 @@ impl AppClient {
             }
         ) {
             let account_id_hex = hex::encode(client.runtime.self_id().as_slice());
-            client.app.sign_in_nudges.nudge(&account_id_hex);
+            client.app.inner.sign_in_nudges.nudge(&account_id_hex);
             client
                 .app
+                .inner
                 .device_group_wakes
                 .sign_in_nudged(&account_id_hex);
         }
@@ -5656,7 +5659,11 @@ impl AppClient {
             if can_ack_application_event {
                 self.prepare_pending_application_event_ack(event);
                 if cfg!(feature = "test-policy-overrides")
-                    && self.app.config.dev_fail_ingest_after_application_event_ack
+                    && self
+                        .app
+                        .inner
+                        .config
+                        .dev_fail_ingest_after_application_event_ack
                 {
                     return Err(AppError::BlockingTask(
                         "injected failure after application-event acknowledgement".to_owned(),
@@ -5857,6 +5864,7 @@ mod live_cursor_checkpoint_tests {
             let delivery = fixture.delivery(event).await;
             fixture
                 .app
+                .inner
                 .relay_plane
                 .route_account_delivery_for_test(delivery);
             queued += 1;
@@ -6013,6 +6021,7 @@ mod live_cursor_checkpoint_tests {
             // scheduled immediately must leave its hand-off fencing the cursor.
             fixture
                 .app
+                .inner
                 .relay_plane
                 .route_account_delivery_for_test(first);
             tokio::time::timeout(std::time::Duration::from_secs(5), writing.notified())
@@ -6029,6 +6038,7 @@ mod live_cursor_checkpoint_tests {
 
             fixture
                 .app
+                .inner
                 .relay_plane
                 .route_account_delivery_for_test(second);
             assert!(
@@ -6043,6 +6053,7 @@ mod live_cursor_checkpoint_tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while fixture
                     .app
+                    .inner
                     .relay_plane
                     .relay_health()
                     .await
@@ -6102,6 +6113,7 @@ mod live_cursor_checkpoint_tests {
                 assert!(
                     fixture
                         .app
+                        .inner
                         .relay_plane
                         .subscription_rebuild_since(persisted)
                         .is_some_and(|since| since.0 > late_at),
@@ -6156,6 +6168,7 @@ mod live_cursor_checkpoint_tests {
             assert!(
                 fixture
                     .app
+                    .inner
                     .relay_plane
                     .subscription_rebuild_since(persisted)
                     .is_some_and(|since| since.0 > late_at),
@@ -8776,7 +8789,7 @@ mod tests {
         // The actual local-open stage precedes the worker's fallible runner
         // preparation. It has no network or runner yet.
         let mut client = app
-            .local_client_with_relay_plane("alice", &app.relay_plane, None)
+            .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
             .await
             .unwrap();
         for cancelled in [false, true] {
@@ -8884,7 +8897,7 @@ mod routed_loss_observation_tests {
 
         // No marker write ever lands, so the whole generation is past the
         // durable count.
-        let relay_plane = fixture.client.app.relay_plane.clone();
+        let relay_plane = fixture.client.app.inner.relay_plane.clone();
         let account = fixture.client.adapter.account_id().clone();
         assert!(relay_plane.disable_account_delivery_spill_for_test(&account));
         assert!(relay_plane.set_account_delivery_recovery_marker_for_test(
@@ -8995,7 +9008,7 @@ mod idle_checkpoint_tests {
         };
         async fn idle_checkpoint(app: &crate::MarmotApp, client: &mut crate::AppClient) -> bool {
             {
-                let mut staleness = app.chat_list_projection_stale.lock().unwrap();
+                let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
                 let generation = staleness.generation("alice");
                 staleness.record_rebuilt("alice", generation);
             }
@@ -9005,7 +9018,8 @@ mod idle_checkpoint_tests {
                     .await
                     .is_ok()
             );
-            app.chat_list_projection_stale
+            app.inner
+                .chat_list_projection_stale
                 .lock()
                 .unwrap()
                 .is_stale("alice")

@@ -29,11 +29,11 @@ async fn future_cursor_keeps_old_text() {
     .expect("setup must settle its original unfloored native duty");
 
     let mut app = fixture.receiver.app.clone();
-    app.relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         fixture.relay.clone(),
         fixture.relay.clone(),
-        app.config.allow_loopback_relay_endpoints,
+        app.inner.config.allow_loopback_relay_endpoints,
     );
     fixture.receiver.state.last_transport_timestamp = Some(unix_now_seconds() + 300);
     app.save_state(&fixture.receiver.state).unwrap();

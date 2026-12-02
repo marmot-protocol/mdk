@@ -220,9 +220,10 @@ impl SignOutStepPermit {
         self.0.is_some()
     }
 
-    /// Run `step` so that its own publishes pass the stop. A task it spawns
+    /// Run `start` so that its own publishes pass the stop. A task it spawns
     /// and every other publisher of the account stay held back.
-    pub(crate) async fn run<F: Future>(&self, step: F) -> F::Output {
+    pub(crate) async fn run<F: Future>(&self, start: impl FnOnce() -> F) -> F::Output {
+        let step = crate::client::boxed(start);
         match &self.0 {
             Some(stop) => publish_as_sign_out_step(stop.clone(), step).await,
             None => step.await,
@@ -236,13 +237,14 @@ impl crate::MarmotApp {
     /// does not unlink it.
     pub(crate) fn begin_signing_out(&self, account_id_hex: &str) -> SigningOut {
         *self
+            .inner
             .signing_out_accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(account_id_hex.to_owned())
             .or_default() += 1;
         SigningOut {
-            accounts: Arc::clone(&self.signing_out_accounts),
+            accounts: Arc::clone(&self.inner.signing_out_accounts),
             account_id_hex: account_id_hex.to_owned(),
         }
     }
@@ -252,6 +254,7 @@ impl crate::MarmotApp {
     pub(crate) fn sign_out_leaving_wait(&self) -> Duration {
         #[cfg(test)]
         if let Some(wait) = *self
+            .inner
             .test_sign_out_leaving_wait
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -265,6 +268,7 @@ impl crate::MarmotApp {
     #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) fn set_sign_out_leaving_wait(&self, wait: Duration) {
         *self
+            .inner
             .test_sign_out_leaving_wait
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wait);
@@ -272,7 +276,8 @@ impl crate::MarmotApp {
 
     /// Whether `account_id_hex` is signing out on this device.
     pub(crate) fn signing_out(&self, account_id_hex: &str) -> bool {
-        self.signing_out_accounts
+        self.inner
+            .signing_out_accounts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(account_id_hex)

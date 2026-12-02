@@ -154,6 +154,7 @@ impl crate::MarmotApp {
     /// settle it now so existing publishers recover (mdk#3801).
     pub(crate) fn note_no_stored_device_group_removal(&self, account_id_hex: &str, label: &str) {
         let entry = self
+            .inner
             .unlinked_publish_stops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -200,7 +201,8 @@ impl crate::MarmotApp {
     }
 
     fn account_publish_stop_entry(&self, account_id_hex: &str) -> AccountPublishStop {
-        self.unlinked_publish_stops
+        self.inner
+            .unlinked_publish_stops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(account_id_hex.to_owned())
@@ -272,6 +274,7 @@ impl crate::MarmotApp {
     /// out keep it and stop rechecking against later re-imports.
     pub(crate) fn forget_unlinked_publish_stop(&self, account_id_hex: &str) {
         if let Some(entry) = self
+            .inner
             .unlinked_publish_stops
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

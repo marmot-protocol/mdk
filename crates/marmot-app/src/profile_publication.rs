@@ -59,7 +59,7 @@ impl MarmotApp {
         indexer_relays: Vec<TransportEndpoint>,
         declared_relays: Vec<TransportEndpoint>,
     ) -> Result<u64, AppError> {
-        let observed = self.product_analytics.observed(
+        let observed = self.inner.product_analytics.observed(
             crate::ProductFamily::Directory,
             "publish",
             crate::ProductUnit::Attempt,

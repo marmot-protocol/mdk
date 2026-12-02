@@ -1413,7 +1413,7 @@ mod runtime {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let fetcher = Arc::new(MemberResolutionDirectoryFetcher::default());
         let mut app = MarmotApp::with_relay(dir.path(), DIRECTORY);
-        app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             relay.clone(),
             fetcher,
@@ -1669,7 +1669,7 @@ mod runtime {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deactivate_account_fences_generated_setup_before_moderation_reports() {
         let fixture = runtime_fixture(Mode::Refuse).await;
-        let slot = fixture.app.moderation_reports.slot(&fixture.label);
+        let slot = fixture.app.inner.moderation_reports.slot(&fixture.label);
         let work_guard = slot.work.lock().await;
         let accounts = fixture.runtime.accounts();
         let deactivate = accounts.deactivate_account(&fixture.account_id);

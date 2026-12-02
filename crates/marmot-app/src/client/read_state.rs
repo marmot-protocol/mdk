@@ -1341,7 +1341,7 @@ impl MemoryInputs {
             maintenance_paused: client.runtime.maintenance_is_paused(),
             routes: client.routing.version(),
             profile: client.runtime.new_protocol_profile(),
-            storage_closed: client.app.storage_closed.load(Ordering::Acquire),
+            storage_closed: client.app.inner.storage_closed.load(Ordering::Acquire),
             engine_closed: client.engine_storage.is_closed(),
             backup_restore: client.backup_restore_status(),
             uploads_in_flight: publisher.uploads_in_flight(),
@@ -1587,6 +1587,7 @@ impl ReadStatePublisher {
             // once both are.
             self.storage_open_at_publish = !(client
                 .app
+                .inner
                 .storage_closed
                 .load(std::sync::atomic::Ordering::Acquire)
                 && client.engine_storage.is_closed());
@@ -2529,7 +2530,7 @@ pub(crate) mod oracle {
     ) {
         let window = Window {
             storage_open_at_publish,
-            storage_closed: &client.app.storage_closed,
+            storage_closed: &client.app.inner.storage_closed,
         };
         if let Some(answer) = answer {
             let published = &state.account.recovery_status;
@@ -2604,7 +2605,7 @@ pub(crate) mod oracle {
         }
         let window = Window {
             storage_open_at_publish,
-            storage_closed: &client.app.storage_closed,
+            storage_closed: &client.app.inner.storage_closed,
         };
         key_packages(client, state, window);
         true
@@ -2753,7 +2754,7 @@ pub(crate) mod oracle {
     ) -> bool {
         let window = Window {
             storage_open_at_publish,
-            storage_closed: &client.app.storage_closed,
+            storage_closed: &client.app.inner.storage_closed,
         };
         // Account answers.
         assert_eq!(
@@ -3369,7 +3370,7 @@ mod tests {
                 self.0 * 1_000
             }
         }
-        client.runtime = client.runtime.with_maintenance_sources(
+        *client.runtime = client.runtime.with_maintenance_sources(
             Arc::new(BehindClock(system_clock_now().0 - 3_600)),
             Arc::new(marmot_session::SystemMonotonicClock::default()),
             Arc::new(marmot_session::OsEntropy),

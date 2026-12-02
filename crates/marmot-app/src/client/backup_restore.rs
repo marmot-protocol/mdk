@@ -610,7 +610,7 @@ impl AppClient {
             let account = self.app.account_home().account(&self.state.label)?;
             job.discovering = false;
             Some(RestoreWorkKind::Discover {
-                plane: self.app.relay_plane.clone(),
+                plane: self.app.inner.relay_plane.clone(),
                 endpoints: self.app.backup_pointer_endpoints(&account.account_id_hex),
                 account: account.account_id_hex,
                 key: job.public_key,

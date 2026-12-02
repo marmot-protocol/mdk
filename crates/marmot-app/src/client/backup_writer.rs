@@ -403,7 +403,7 @@ impl BackupPass {
     /// the newest pointer does not open.
     async fn fetch_pointer(&self) -> Result<(Vec<PointerEntry>, u64), AppError> {
         read_backup_pointer(
-            &self.app.relay_plane,
+            &self.app.inner.relay_plane,
             &self.endpoints,
             &self.account_id_hex,
             &self.key,

@@ -2068,7 +2068,7 @@ impl AccountSetup<'_> {
                 product.onboarding_pause(permit, pause);
             }
         }
-        self.app().presentation_signals.catalog_changed();
+        self.app().inner.presentation_signals.catalog_changed();
         tracing::debug!(target: "marmot_app::onboarding", method = "save_onboarding",
             ready = checkpoint.snapshot.ready, cancellation_pending = checkpoint.snapshot.cancellation_pending,
             passed_count = checkpoint.snapshot.steps.iter().filter(|s| s.status == OnboardingStatus::Passed).count(),
@@ -2129,6 +2129,7 @@ impl AccountSetup<'_> {
                 || endpoints.len() > MAX_RELAYS
                 || self
                     .app()
+                    .inner
                     .relay_plane
                     .classify_relay_endpoints(endpoints.clone())
                     .iter()
@@ -2948,7 +2949,11 @@ impl AccountSetup<'_> {
         &self,
         endpoints: Vec<String>,
     ) -> (Vec<String>, Vec<OnboardingFinding>) {
-        let classifications = self.app().relay_plane.classify_relay_endpoints(endpoints);
+        let classifications = self
+            .app()
+            .inner
+            .relay_plane
+            .classify_relay_endpoints(endpoints);
         let mut selected = Vec::new();
         let mut failures = Vec::new();
         let mut seen = HashSet::new();
@@ -3147,7 +3152,7 @@ impl AccountSetup<'_> {
                 completed.insert(key, answered.clone());
                 continue;
             }
-            let plane = self.app().relay_plane.clone();
+            let plane = self.app().inner.relay_plane.clone();
             let signer = signer.clone();
             let mut query =
                 DirectoryEventQuery::new(kind, vec![account_id.to_owned()], DISCOVERY_PAGE_LIMIT);
@@ -3408,10 +3413,14 @@ impl AccountSetup<'_> {
         if let Some(event) = list.filter(|e| e.created_at <= unix_now_seconds() + FUTURE_CLOCK_SKEW)
             && let Some(state) = crate::relay_list_state_from_event(&event)
         {
-            let safe = self.app().relay_plane.retain_safe_discovered_endpoints(
-                state.relays.into_iter().map(TransportEndpoint).collect(),
-                "onboarding discovery",
-            );
+            let safe = self
+                .app()
+                .inner
+                .relay_plane
+                .retain_safe_discovered_endpoints(
+                    state.relays.into_iter().map(TransportEndpoint).collect(),
+                    "onboarding discovery",
+                );
             for endpoint in safe {
                 if !sources.contains(&endpoint.0) {
                     sources.push(endpoint.0);
@@ -3660,7 +3669,7 @@ impl AccountSetup<'_> {
         discovery_completed: Option<&HashMap<String, CompletedInspectionSource>>,
         findings: &mut Vec<OnboardingFinding>,
     ) -> Option<OnboardingStatus> {
-        let classifications = self.app().relay_plane.classify_relay_endpoints(raw);
+        let classifications = self.app().inner.relay_plane.classify_relay_endpoints(raw);
         let allowed: HashSet<String> = classifications
             .iter()
             .filter(|classified| {
@@ -4063,6 +4072,7 @@ impl AccountSetup<'_> {
                     .any(|relay| nostr::prelude::RelayUrl::parse(relay).is_err())
                 || self
                     .app()
+                    .inner
                     .relay_plane
                     .classify_relay_endpoints(all.clone())
                     .iter()
@@ -4076,6 +4086,7 @@ impl AccountSetup<'_> {
         };
         let has_route = self
             .app()
+            .inner
             .relay_plane
             .classify_relay_endpoints(routes.to_vec())
             .iter()
@@ -4670,10 +4681,14 @@ impl AccountSetup<'_> {
                 .chain(&proposal.write_relays)
                 .cloned(),
         );
-        let endpoints = self.app().relay_plane.retain_safe_discovered_endpoints(
-            endpoints.into_iter().map(TransportEndpoint).collect(),
-            "onboarding repair",
-        );
+        let endpoints = self
+            .app()
+            .inner
+            .relay_plane
+            .retain_safe_discovered_endpoints(
+                endpoints.into_iter().map(TransportEndpoint).collect(),
+                "onboarding repair",
+            );
         self.require_live_onboarding_attempt(c)?;
         // Persist in-flight exposure BEFORE sending so a crash or interruption
         // mid-publish leaves `Some(true)` on disk and a later retry with only

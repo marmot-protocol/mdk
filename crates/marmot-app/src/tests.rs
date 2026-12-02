@@ -47,6 +47,7 @@ mod report_backfill;
 mod sign_ins;
 #[cfg(feature = "test-policy-overrides")]
 mod small_state;
+mod stack_headroom;
 mod suspension_close;
 mod unreachable_group_relays;
 mod user_blocks;
@@ -2029,7 +2030,7 @@ impl NostrRelayClient for ScriptedPushRelayClient {
 /// stored events or end-of-stored-events into `app.relay_plane` would otherwise
 /// be talking to a different transport than the client reads.
 pub(crate) async fn client_on_app_relay_plane(app: &MarmotApp, label: &str) -> crate::AppClient {
-    let relay_plane = app.relay_plane.clone();
+    let relay_plane = app.inner.relay_plane.clone();
     app.client_with_relay_plane(label, &relay_plane, None)
         .await
         .expect("client on the app relay plane")
@@ -2156,6 +2157,7 @@ pub(crate) fn epoch_gap_probe(
 
 pub(crate) async fn inject_epoch_gap_probe(app: &MarmotApp, event: NostrTransportEvent) {
     let delivered = app
+        .inner
         .relay_plane
         .handle_relay_event_for_test(NostrRelayEvent {
             endpoint: TransportEndpoint("wss://relay.example".to_owned()),
@@ -4022,11 +4024,13 @@ fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
         let runtime = MarmotAppRuntime::new(app.clone());
         runtime.reconcile_accounts().await.unwrap();
         runtime.catch_up_accounts().await.unwrap();
-        app.chat_list_projection_warmed
+        app.inner
+            .chat_list_projection_warmed
             .lock()
             .unwrap()
             .remove("alice");
-        app.chat_list_projection_stale
+        app.inner
+            .chat_list_projection_stale
             .lock()
             .unwrap()
             .invalidate("alice");
@@ -4066,14 +4070,16 @@ fn founding_create_leaves_reconstructable_welcome_index_off_response_path() {
             "the remaining post-canonical commit must already contain the durable host projection"
         );
         assert!(
-            app.chat_list_projection_stale
+            app.inner
+                .chat_list_projection_stale
                 .lock()
                 .unwrap()
                 .is_stale("alice"),
             "create refreshes only its returned row and must preserve a pre-existing full-list rebuild obligation"
         );
         assert!(
-            !app.chat_list_projection_warmed
+            !app.inner
+                .chat_list_projection_warmed
                 .lock()
                 .unwrap()
                 .contains("alice"),
@@ -6342,7 +6348,8 @@ async fn runtime_shutdown_cancels_pending_indexer_copies() {
         .await
         .expect("shutdown must cancel the stalled indexer batch");
     assert!(
-        app.public_indexer_copy_tasks
+        app.inner
+            .public_indexer_copy_tasks
             .lock()
             .unwrap()
             .by_account
@@ -6393,7 +6400,8 @@ async fn account_removal_cancels_pending_indexer_copies() {
     .expect("removal must cancel the stalled indexer batch")
     .unwrap();
     assert!(
-        app.public_indexer_copy_tasks
+        app.inner
+            .public_indexer_copy_tasks
             .lock()
             .unwrap()
             .by_account
@@ -6973,7 +6981,7 @@ async fn local_ready_result_does_not_report_an_unrequested_key_package_publicati
     #[cfg(feature = "product-analytics-export")]
     let app = {
         let mut app = app;
-        app.product_analytics = marmot_observability::test_product_collector();
+        app.inner_mut().product_analytics = marmot_observability::test_product_collector();
         app.set_usage_diagnostics_consent(true).unwrap();
         app
     };
@@ -7003,7 +7011,7 @@ async fn local_ready_result_does_not_report_an_unrequested_key_package_publicati
     );
     #[cfg(feature = "product-analytics-export")]
     {
-        let events = app.product_analytics.test_payloads();
+        let events = app.inner.product_analytics.test_payloads();
         let phases: Vec<_> = events
             .iter()
             .filter(|event| {
@@ -8525,7 +8533,7 @@ async fn member_key_package_skips_local_legacy_cache() {
         .with_test_relay_client(relay.clone());
     // A records-only mock reports unknown completion. Model an explicitly
     // completed empty lookup so this test checks missing remote evidence.
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         None,
         relay,
         Arc::new(MemberResolutionDirectoryFetcher::default()),
@@ -8757,7 +8765,7 @@ pub(crate) async fn member_resolution_fixture_with_relays(
                 &cgka_traits::SystemWallClock,
             ));
     }
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay,
         fetcher.clone(),
@@ -10455,7 +10463,7 @@ async fn commit_respects_late_delete() {
             http_builder: Ok,
             test_clock: None,
         },
-        app.relay_plane.clone(),
+        app.inner.relay_plane.clone(),
         DirectoryState::default(),
     );
     let result = directory
@@ -12318,7 +12326,7 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
     // Whether one save committed, and whether it left the chat list stale.
     let save = |client: &mut crate::AppClient, probe: &rusqlite::Connection| {
         {
-            let mut staleness = app.chat_list_projection_stale.lock().unwrap();
+            let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
             let generation = staleness.generation("alice");
             staleness.record_rebuilt("alice", generation);
         }
@@ -12327,6 +12335,7 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
             .save_state_with_pending_local_group_deletion_frontier_clears()
             .unwrap();
         let stale = app
+            .inner
             .chat_list_projection_stale
             .lock()
             .unwrap()
@@ -12490,7 +12499,7 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         .set_group_archived("alice", &group_hex, false)
         .unwrap();
     {
-        let mut staleness = app.chat_list_projection_stale.lock().unwrap();
+        let mut staleness = app.inner.chat_list_projection_stale.lock().unwrap();
         let generation = staleness.generation("alice");
         staleness.record_rebuilt("alice", generation);
     }
@@ -12501,7 +12510,8 @@ async fn an_empty_checkpoint_skips_the_write_and_its_chat_list_rebuild() {
         .operation
         .expect("eligible fixture members");
     assert!(
-        app.chat_list_projection_stale
+        app.inner
+            .chat_list_projection_stale
             .lock()
             .unwrap()
             .is_stale("alice"),
@@ -12538,7 +12548,8 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
         .unwrap();
     app.chat_list("alice", true).unwrap();
     let stale = |app: &MarmotApp| {
-        app.chat_list_projection_stale
+        app.inner
+            .chat_list_projection_stale
             .lock()
             .unwrap()
             .is_stale("alice")
@@ -12575,6 +12586,7 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
     // recreated account's list rebuilt: generations never go back.
     app.invalidate_chat_list_projection("alice");
     let snapshot = app
+        .inner
         .chat_list_projection_stale
         .lock()
         .unwrap()
@@ -12586,6 +12598,7 @@ async fn an_invalidation_during_a_chat_list_refresh_survives_it() {
             loop {
                 during.invalidate_chat_list_projection("alice");
                 if during
+                    .inner
                     .chat_list_projection_stale
                     .lock()
                     .unwrap()
@@ -12648,7 +12661,8 @@ fn folder_mentions_rechecks_owner() {
     ));
     assert!(!app.account_storage_cached_for_test(&original.label));
     assert!(
-        !app.chat_list_projection_warmed
+        !app.inner
+            .chat_list_projection_warmed
             .lock()
             .unwrap()
             .contains(&original.label)
@@ -12764,13 +12778,15 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
     assert!(app.account_storage_cached_for_test(&alice.label));
     assert!(app.directory_cache_cached_for_test(&alice.label));
     assert!(
-        app.account_state_ready
+        app.inner
+            .account_state_ready
             .lock()
             .unwrap()
             .contains(&alice.label)
     );
     assert!(
-        app.chat_list_projection_warmed
+        app.inner
+            .chat_list_projection_warmed
             .lock()
             .unwrap()
             .contains(&alice.label)
@@ -12781,13 +12797,15 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
     assert!(!app.account_storage_cached_for_test(&alice.label));
     assert!(!app.directory_cache_cached_for_test(&alice.label));
     assert!(
-        !app.account_state_ready
+        !app.inner
+            .account_state_ready
             .lock()
             .unwrap()
             .contains(&alice.label)
     );
     assert!(
-        !app.chat_list_projection_warmed
+        !app.inner
+            .chat_list_projection_warmed
             .lock()
             .unwrap()
             .contains(&alice.label)
@@ -12795,7 +12813,8 @@ fn drop_account_caches_evicts_storage_and_directory_handles_and_warm_flags() {
     // Eviction advances the chat-list generation rather than dropping it,
     // so the next incarnation's first read rebuilds (mdk#2923).
     assert!(
-        app.chat_list_projection_stale
+        app.inner
+            .chat_list_projection_stale
             .lock()
             .unwrap()
             .is_stale(&alice.label)
@@ -12919,6 +12938,7 @@ fn legacy_plaintext_directory_cache_keeps_file_when_migration_fails() {
     assert!(legacy_path.exists());
     assert!(
         !*app
+            .inner
             .legacy_directory_cache_checked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -13860,7 +13880,7 @@ fn full_account_queue_spills_durably_and_admits_every_delivery_without_loss() {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane = MarmotRelayPlane::new_with_loopback(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_loopback(
             Some(Duration::from_secs(120)),
             relay.clone(),
             true,
@@ -13906,7 +13926,7 @@ fn full_account_queue_spills_durably_and_admits_every_delivery_without_loss() {
         }
         let health = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let health = app.relay_plane.relay_health().await;
+                let health = app.inner.relay_plane.relay_health().await;
                 if health.account_delivery_spilled + health.account_delivery_spill_already_seen
                     >= (NEW + KNOWN) as u64
                 {
@@ -13989,7 +14009,7 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
         relay.hold_replies(Some(every_reply));
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let cursor_before = crate::unix_now_seconds().saturating_sub(10_000);
         app.ensure_account_state("alice").unwrap();
@@ -14041,11 +14061,13 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
             });
         let account_id = MemberId::new(hex::decode(&account.account_id_hex).unwrap());
         assert!(
-            app.relay_plane
+            app.inner
+                .relay_plane
                 .set_account_delivery_recovery_marker_for_test(&account_id, marker)
         );
         assert!(
-            app.relay_plane
+            app.inner
+                .relay_plane
                 .disable_account_delivery_spill_for_test(&account_id)
         );
 
@@ -14132,7 +14154,8 @@ fn process_local_overflow_fence_freezes_cursor_while_marker_write_retries() {
             "the regression must inspect the pre-marker crash window"
         );
         assert!(
-            app.relay_plane
+            app.inner
+                .relay_plane
                 .subscription_rebuild_since(persisted.last_transport_timestamp)
                 .is_some_and(|since| since.0 <= omitted_timestamp),
             "without a marker, the frozen cursor must still request a range containing the omitted older event"
@@ -14249,6 +14272,7 @@ fn replay_fences_cursor_on_save() {
             .subscription_id();
         fixture
             .app
+            .inner
             .relay_plane
             .handle_relay_event_for_test(NostrRelayEvent {
                 endpoint: TransportEndpoint("wss://relay.example".into()),
@@ -14350,12 +14374,16 @@ impl LiveCursorFixture {
                     }
                 })
         });
-        self.client.adapter = self.app.relay_plane.account_adapter_with_recovery_marker(
-            self.account_id.clone(),
-            self.relay.clone(),
-            None,
-            Some(store),
-        );
+        self.client.adapter = self
+            .app
+            .inner
+            .relay_plane
+            .account_adapter_with_recovery_marker(
+                self.account_id.clone(),
+                self.relay.clone(),
+                None,
+                Some(store),
+            );
         self.client.adapter.open_transport_cursor(self.persisted());
         (release, entered)
     }
@@ -14368,7 +14396,7 @@ impl LiveCursorFixture {
         let relay = Arc::new(ScriptedPushRelayClient::default());
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane = MarmotRelayPlane::new_with_loopback(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_loopback(
             Some(Duration::from_secs(120)),
             relay.clone(),
             true,
@@ -14453,7 +14481,7 @@ impl LiveCursorFixture {
         point: crate::client::CursorSeal,
         late: cgka_traits::TransportDelivery,
     ) {
-        let plane = self.app.relay_plane.clone();
+        let plane = self.app.inner.relay_plane.clone();
         let mut late = Some(late);
         *self.client.cursor_seal_probe.get_mut().unwrap() = Some(Box::new(move |at| {
             if at == point
@@ -14546,6 +14574,7 @@ impl LiveCursorFixture {
             // Queue visibility precedes the router's replay-placement acknowledgement.
             while self
                 .app
+                .inner
                 .relay_plane
                 .relay_health()
                 .await
@@ -14593,6 +14622,7 @@ impl LiveCursorFixture {
         let delivery = self.delivery(late.clone()).await;
         let promoting = self.delivery(self.probe(created_at, "promoting")).await;
         self.app
+            .inner
             .relay_plane
             .route_account_delivery_for_test(promoting);
         self.wait_for_queue_depth(1).await;
@@ -14613,7 +14643,7 @@ fn live_ingest_keeps_the_cursor_until_every_subscription_replayed_stored_history
         relay.hold_replies(Some(every_reply));
         let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
             .with_test_relay_client(relay.clone());
-        app.relay_plane =
+        app.inner_mut().relay_plane =
             MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay, true);
         let cursor_before = crate::unix_now_seconds().saturating_sub(10_000);
         app.ensure_account_state("alice").unwrap();
@@ -14668,6 +14698,7 @@ fn live_ingest_promotes_the_cursor_as_far_as_a_restart_still_fetches_the_queue()
             let delivery = fixture.delivery(fixture.probe(created_at, marker)).await;
             fixture
                 .app
+                .inner
                 .relay_plane
                 .route_account_delivery_for_test(delivery);
         }
@@ -14707,6 +14738,7 @@ fn a_delivery_arriving_before_the_live_seal_caps_the_promotion() {
         assert!(
             fixture
                 .app
+                .inner
                 .relay_plane
                 .subscription_rebuild_since(persisted)
                 .is_some_and(|since| since.0 <= late_at),
@@ -14735,6 +14767,7 @@ fn a_delivery_arriving_during_the_promoting_save_is_spilled_and_survives_a_stop(
         assert!(
             fixture
                 .app
+                .inner
                 .relay_plane
                 .subscription_rebuild_since(persisted)
                 .is_some_and(|since| since.0 > late_at),
@@ -14761,6 +14794,7 @@ fn a_delivery_arriving_during_the_promoting_save_without_a_spill_is_bounded_loss
         assert!(
             fixture
                 .app
+                .inner
                 .relay_plane
                 .disable_account_delivery_spill_for_test(&fixture.account_id)
         );
@@ -14808,6 +14842,7 @@ fn deliveries_older_than_the_promoted_floor_go_through_the_spill_and_are_all_adm
             .await;
         fixture
             .app
+            .inner
             .relay_plane
             .route_account_delivery_for_test(newest);
         fixture.wait_for_queue_depth(1).await;
@@ -14824,12 +14859,14 @@ fn deliveries_older_than_the_promoted_floor_go_through_the_spill_and_are_all_adm
             let delivery = fixture.delivery(event).await;
             fixture
                 .app
+                .inner
                 .relay_plane
                 .route_account_delivery_for_test(delivery);
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             while fixture
                 .app
+                .inner
                 .relay_plane
                 .relay_health()
                 .await
@@ -14844,6 +14881,7 @@ fn deliveries_older_than_the_promoted_floor_go_through_the_spill_and_are_all_adm
         assert_eq!(
             fixture
                 .app
+                .inner
                 .relay_plane
                 .relay_health()
                 .await
@@ -14873,6 +14911,7 @@ fn live_ingest_keeps_the_cursor_behind_a_queue_omission_after_replay() {
         assert!(
             fixture
                 .app
+                .inner
                 .relay_plane
                 .disable_account_delivery_spill_for_test(&fixture.account_id)
         );
@@ -14885,6 +14924,7 @@ fn live_ingest_keeps_the_cursor_behind_a_queue_omission_after_replay() {
         assert!(
             fixture
                 .app
+                .inner
                 .relay_plane
                 .set_account_delivery_recovery_marker_for_test(&fixture.account_id, marker)
         );
@@ -20776,7 +20816,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
     #[cfg(feature = "product-analytics-export")]
     let app = {
         let mut app = app;
-        app.product_analytics = marmot_observability::test_product_collector();
+        app.inner_mut().product_analytics = marmot_observability::test_product_collector();
         app
     };
     #[cfg(feature = "product-analytics-export")]
@@ -20936,7 +20976,7 @@ async fn assert_mixed_publish_batch_finalizes_successful_message(
                 .finalize_published_app_message_source_retention(&effects)
                 .unwrap();
         }
-        let rows = app.product_analytics.test_payloads();
+        let rows = app.inner.product_analytics.test_payloads();
         let publication: Vec<_> = rows
             .iter()
             .filter(|row| {
@@ -22235,6 +22275,7 @@ async fn assert_failed_cursor_pin(recovery: FailedDeliveryRecovery) {
     } else {
         bob_client
             .app
+            .inner_mut()
             .config
             .dev_fail_ingest_after_application_event_ack = true;
     }
@@ -22254,6 +22295,7 @@ async fn assert_failed_cursor_pin(recovery: FailedDeliveryRecovery) {
     // Lift the projection fault before quiet repair or relay redelivery.
     bob_client
         .app
+        .inner_mut()
         .config
         .dev_fail_ingest_after_application_event_ack = false;
     let summary = if matches!(recovery, FailedDeliveryRecovery::QuietProjectionRetry) {
@@ -22474,7 +22516,7 @@ pub(crate) async fn undecryptable_probe_route(
             .with_test_relay_client(relay.clone());
     app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
         .unwrap();
-    app.relay_plane =
+    app.inner_mut().relay_plane =
         MarmotRelayPlane::new_with_loopback(Some(Duration::from_secs(120)), relay.clone(), true);
 
     let mut client = client_on_app_relay_plane(&app, "alice").await;
@@ -22647,6 +22689,7 @@ fn an_unknown_route_event_is_never_routed_to_a_delivery() {
             group_at_the_undecryptable_retention_cap(&dir, filled_through).await;
 
         let delivered = app
+            .inner
             .relay_plane
             .handle_relay_event_for_test(NostrRelayEvent {
                 endpoint: TransportEndpoint("wss://relay.example".to_owned()),
@@ -22749,7 +22792,7 @@ fn a_transport_deferred_delivery_is_still_marked_seen() {
             .with_test_relay_client(relay.clone());
         app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
             .unwrap();
-        app.relay_plane = MarmotRelayPlane::new_with_loopback(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_loopback(
             Some(Duration::from_secs(120)),
             relay.clone(),
             true,
@@ -22846,7 +22889,8 @@ fn a_refused_delivery_stays_fetchable_through_the_catch_up_drain() {
                 .expect("the open client issued a group history REQ")
                 .subscription_id();
             assert_eq!(
-                app.relay_plane
+                app.inner
+                    .relay_plane
                     .handle_relay_event_for_test(NostrRelayEvent {
                         endpoint: TransportEndpoint("wss://relay.example".to_owned()),
                         subscription_id: Some(subscription_id),
@@ -23001,6 +23045,7 @@ fn close_storage_waits_for_an_open_that_is_already_in_flight() {
     .unwrap();
 
     let in_flight_open = app
+        .inner
         .storage_lifecycle
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -25795,6 +25840,7 @@ async fn runtimes_from_one_app_share_consent_and_product_events_but_not_performa
         );
         // Sealing also adds the window's coverage row, which carries no outcome.
         let mut recorded: Vec<_> = app
+            .inner
             .product_analytics
             .test_payloads()
             .iter()
@@ -25870,10 +25916,10 @@ async fn backend_maintenance_collects_without_host_tracking_and_frozen_stays_sil
             .unwrap();
         let mut client = app.client("alice").await.unwrap();
         client.run_due_maintenance().await.unwrap();
-        assert!(app.product_analytics.test_payloads().is_empty());
+        assert!(app.inner.product_analytics.test_payloads().is_empty());
         runtime.set_usage_diagnostics_consent(true).unwrap();
         client.run_due_maintenance().await.unwrap();
-        let payloads = app.product_analytics.test_payloads();
+        let payloads = app.inner.product_analytics.test_payloads();
         if frozen {
             assert!(payloads.is_empty());
         } else {
@@ -26493,7 +26539,7 @@ fn presentation_worker_refreshes_without_screen_subscribers_and_recovers_notific
             .unwrap(),
         );
         shared.put_public_directory_user(&record).unwrap();
-        let mut updates = app.presentation_signals.updates.subscribe();
+        let mut updates = app.inner.presentation_signals.updates.subscribe();
         let restarted = MarmotAppRuntime::new(app.clone());
         restarted.reconcile_accounts().await.unwrap();
         restarted.catch_up_accounts().await.unwrap();
@@ -26534,7 +26580,7 @@ fn presentation_worker_refreshes_without_screen_subscribers_and_recovers_notific
         .unwrap()
         {}
         let committed = storage.app_storage().chat_presentation_version().unwrap();
-        let mut recovered = app.presentation_signals.updates.subscribe();
+        let mut recovered = app.inner.presentation_signals.updates.subscribe();
         let third = MarmotAppRuntime::new(app.clone());
         third.reconcile_accounts().await.unwrap();
         third.catch_up_accounts().await.unwrap();

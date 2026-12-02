@@ -205,7 +205,7 @@ async fn queued_publication_projection_failure_reopens_without_republishing() {
         .unwrap();
     drop(connection);
     let mut reopened = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     reopened.prepare_transport().await.unwrap();
