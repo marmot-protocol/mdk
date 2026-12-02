@@ -624,6 +624,8 @@ tla-liveness: _tla-tools
         --out "${CARGO_TARGET_DIR:-target}/outbound-fanout"
     python3 formal/liveness/verify_inbound_recovery.py --jar "$jar" \
         --out "${CARGO_TARGET_DIR:-target}/inbound-recovery"
+    python3 formal/liveness/verify_recovery_lane_scheduling.py --jar "$jar" \
+        --out "${CARGO_TARGET_DIR:-target}/recovery-lane-scheduling"
 
 tla-liveness-counterexample: _tla-tools
     #!/usr/bin/env bash
