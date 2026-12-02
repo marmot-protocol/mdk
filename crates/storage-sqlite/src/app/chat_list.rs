@@ -854,9 +854,9 @@ impl SqliteAppStorage {
     /// than the version before [`AGENT_SESSION_PROJECTION_VERSION`] is filled
     /// too and still gets its full rebuild later. A projection exactly one
     /// version behind moves to the current one, since this was its only gap.
-    /// Costs one read once the rows are filled.
+    /// Once the rows are filled, checks readiness on the read-only connection.
     pub fn ensure_chat_list_agent_sessions(&self) -> StorageResult<()> {
-        if agent_sessions_ready_tx(&*self.lock()?)? {
+        if self.connection.with_read_only(agent_sessions_ready_tx)? {
             return Ok(());
         }
         self.connection.with_transaction(|| {
