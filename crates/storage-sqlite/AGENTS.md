@@ -40,7 +40,7 @@ reason in the PR description. A new table needs an owner in `src/base/table_owne
 
 | Path | Owns |
 | --- | --- |
-| `src/base/connection.rs` | SQLCipher key application, operational PRAGMAs, options, the shared connection and opening an account database. |
+| `src/base/connection.rs` | SQLCipher key application, operational PRAGMAs, options, the shared connection (`CloseableConnection`, plus the dedicated WAL read-only companion opened for file-backed WAL databases and closed before the read-write closing checkpoint so UI reads never block on writes or compaction while same-thread transactions keep reading uncommitted writes) and opening an account database. |
 | `src/protocol/handle.rs` | `SqliteAccountStorage`, the engine's handle: open, close and the lifecycle around the shared connection. |
 | `src/app/handle.rs` | `SqliteAppStorage`, the app side's handle over the same connection. |
 | `src/base/codec.rs` | JSON serialization helpers and SQLite error mapping. |

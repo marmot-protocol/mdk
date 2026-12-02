@@ -192,8 +192,8 @@ impl SqliteAppStorage {
     }
 
     pub fn sticker_pack(&self, coordinate: &str) -> StorageResult<Option<StoredStickerPack>> {
-        let conn = self.lock()?;
-        sticker_pack_tx(&conn, coordinate)
+        self.connection
+            .with_deferred_read_only(|conn| sticker_pack_tx(conn, coordinate))
     }
 
     /// Retained relay hints, or an empty list for an unknown pack.
@@ -240,75 +240,76 @@ impl SqliteAppStorage {
         search: Option<&str>,
         limit: usize,
     ) -> StorageResult<Vec<StoredStickerPack>> {
-        let conn = self.lock()?;
         let limit = limit.clamp(1, 200);
         let search = search
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_ascii_lowercase);
-        if installed_only {
-            let mut packs = Vec::new();
-            for coordinate in desired_installed_sticker_packs_tx(&conn)? {
-                let Some(pack) = sticker_pack_tx(&conn, &coordinate)? else {
-                    continue;
-                };
-                if search.as_ref().is_some_and(|needle| {
-                    !pack.title.to_ascii_lowercase().contains(needle)
-                        && !pack
-                            .description
-                            .as_deref()
-                            .unwrap_or_default()
-                            .to_ascii_lowercase()
-                            .contains(needle)
-                }) {
-                    continue;
+        self.connection.with_deferred_read_only(|conn| {
+            if installed_only {
+                let mut packs = Vec::new();
+                for coordinate in desired_installed_sticker_packs_tx(conn)? {
+                    let Some(pack) = sticker_pack_tx(conn, &coordinate)? else {
+                        continue;
+                    };
+                    if search.as_ref().is_some_and(|needle| {
+                        !pack.title.to_ascii_lowercase().contains(needle)
+                            && !pack
+                                .description
+                                .as_deref()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .contains(needle)
+                    }) {
+                        continue;
+                    }
+                    packs.push(pack);
+                    if packs.len() == limit {
+                        break;
+                    }
                 }
-                packs.push(pack);
-                if packs.len() == limit {
-                    break;
+                return Ok(packs);
+            }
+            let coordinates = match search.as_deref() {
+                Some(search) => {
+                    let escaped = search
+                        .replace('!', "!!")
+                        .replace('%', "!%")
+                        .replace('_', "!_");
+                    let pattern = format!("%{escaped}%");
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT coordinate FROM app_sticker_packs
+                             WHERE lower(title) LIKE ?1 ESCAPE '!'
+                                OR lower(COALESCE(description, '')) LIKE ?1 ESCAPE '!'
+                             ORDER BY created_at DESC, event_id_hex ASC
+                             LIMIT ?2",
+                        )
+                        .storage()?;
+                    stmt.query_map(params![pattern, usize_to_i64(limit)?], |row| row.get(0))
+                        .storage()?
+                        .collect::<Result<Vec<String>, _>>()
+                        .storage()?
                 }
-            }
-            return Ok(packs);
-        }
-        let coordinates = match search {
-            Some(search) => {
-                let escaped = search
-                    .replace('!', "!!")
-                    .replace('%', "!%")
-                    .replace('_', "!_");
-                let pattern = format!("%{escaped}%");
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT coordinate FROM app_sticker_packs
-                         WHERE lower(title) LIKE ?1 ESCAPE '!'
-                            OR lower(COALESCE(description, '')) LIKE ?1 ESCAPE '!'
-                         ORDER BY created_at DESC, event_id_hex ASC
-                         LIMIT ?2",
-                    )
-                    .storage()?;
-                stmt.query_map(params![pattern, usize_to_i64(limit)?], |row| row.get(0))
-                    .storage()?
-                    .collect::<Result<Vec<String>, _>>()
-                    .storage()?
-            }
-            None => {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT coordinate FROM app_sticker_packs
-                         ORDER BY created_at DESC, event_id_hex ASC
-                         LIMIT ?1",
-                    )
-                    .storage()?;
-                stmt.query_map(params![usize_to_i64(limit)?], |row| row.get(0))
-                    .storage()?
-                    .collect::<Result<Vec<String>, _>>()
-                    .storage()?
-            }
-        };
-        coordinates
-            .into_iter()
-            .map(|coordinate| sticker_pack_tx(&conn, &coordinate)?.ok_or(StorageError::NotFound))
-            .collect()
+                None => {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT coordinate FROM app_sticker_packs
+                             ORDER BY created_at DESC, event_id_hex ASC
+                             LIMIT ?1",
+                        )
+                        .storage()?;
+                    stmt.query_map(params![usize_to_i64(limit)?], |row| row.get(0))
+                        .storage()?
+                        .collect::<Result<Vec<String>, _>>()
+                        .storage()?
+                }
+            };
+            coordinates
+                .into_iter()
+                .map(|coordinate| sticker_pack_tx(conn, &coordinate)?.ok_or(StorageError::NotFound))
+                .collect()
+        })
     }
 
     /// Resolve a historical message reference against assets retained from
@@ -321,8 +322,8 @@ impl SqliteAppStorage {
         shortcode: &str,
         plaintext_sha256: &str,
     ) -> StorageResult<Option<StoredSticker>> {
-        self.lock()?
-            .query_row(
+        self.connection.with_read_only(|conn| {
+            conn.query_row(
                 "SELECT shortcode, url, sha256, mime, width, height, alt, emoji
                  FROM app_sticker_assets
                  WHERE pack_coordinate = ?1 AND shortcode = ?2 AND sha256 = ?3",
@@ -331,11 +332,12 @@ impl SqliteAppStorage {
             )
             .optional()
             .storage()
+        })
     }
 
     pub fn installed_sticker_state(&self) -> StorageResult<StoredInstalledStickerState> {
-        let conn = self.lock()?;
-        installed_sticker_state_tx(&conn)
+        self.connection
+            .with_deferred_read_only(installed_sticker_state_tx)
     }
 
     /// Apply a remote kind-10031 winner while preserving local pending

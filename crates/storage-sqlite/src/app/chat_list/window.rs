@@ -52,7 +52,7 @@ impl SqliteAppStorage {
         // A malformed query, or one a window may not evaluate (message
         // text), is a typed error, never a readiness wait.
         query.query.validate_for_window()?;
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             let missing_base: bool = conn
                 .query_row_cached(
                     "SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work)",
@@ -201,7 +201,7 @@ impl SqliteAppStorage {
         view: crate::ChatListView,
         limit: usize,
     ) -> cgka_traits::storage::StorageResult<Vec<String>> {
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             super::query::pending_search_text(conn, view, limit).storage()
         })
     }

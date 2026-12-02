@@ -41,8 +41,8 @@ impl SqliteAppStorage {
         &self,
         page: TimelinePage,
     ) -> StorageResult<ConversationPresentationPage> {
-        let conn = self.lock()?;
-        presentation_page_tx(&conn, page)
+        self.connection
+            .with_deferred_read_only(|conn| presentation_page_tx(conn, page))
     }
 }
 

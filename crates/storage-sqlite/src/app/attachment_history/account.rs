@@ -189,7 +189,7 @@ impl SqliteAppStorage {
     ) -> Result<AccountAttachmentVersion, AccountAttachmentHistoryError> {
         let now = clock()?;
         self.connection
-            .with_deferred_read(|conn| version(conn, now))
+            .with_deferred_read_only(|conn| version(conn, now))
     }
     /// Seek at most `limit` candidate slots, then apply group/sender selection without an account-wide filter scan.
     /// A filtered empty page may have a continuation. Never infer exhaustion from entries.len().
@@ -216,7 +216,7 @@ impl SqliteAppStorage {
             return Err(AccountAttachmentHistoryError::InvalidLimit);
         }
         let query = query.canonical()?;
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             let version = version(conn, now)?;
             if let Some(cursor) = cursor {
                 if cursor.version.store_epoch != version.store_epoch || cursor.query != query {

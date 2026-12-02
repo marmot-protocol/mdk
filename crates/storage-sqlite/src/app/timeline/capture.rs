@@ -51,7 +51,7 @@ impl SqliteAppStorage {
         let group_bytes = hex::decode(group)
             .map_err(|_| StorageError::Serialization("invalid conversation group id".into()))?;
         self.connection
-            .with_deferred_read(|conn| capture_tx(conn, group, &group_bytes, query))
+            .with_deferred_read_only(|conn| capture_tx(conn, group, &group_bytes, query))
     }
 }
 

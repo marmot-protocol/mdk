@@ -183,7 +183,7 @@ impl SqliteAppStorage {
         now: u64,
     ) -> Result<Vec<AttachmentHistoryEntry>, StorageError> {
         let group = canonical_group_id_hex(group);
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             let mut stmt = conn.prepare_cached("SELECT 1 AS reaction_artwork,h.message_id_hex,h.attachment_index,h.source_message_id_hex,
                 h.source_epoch,h.sender,h.timeline_at,h.received_at,h.slot_json,
                 (SELECT json_group_array(json(e.value) ORDER BY CAST(e.key AS INTEGER)) FROM json_each(a.tags_json) e
@@ -213,7 +213,7 @@ impl SqliteAppStorage {
         group_id_hex: &str,
     ) -> Result<AttachmentHistoryVersion, AttachmentHistoryError> {
         self.connection
-            .with_deferred_read(|conn| version_tx(conn, group_id_hex))
+            .with_deferred_read_only(|conn| version_tx(conn, group_id_hex))
     }
 
     /// Read at most `limit` visible delivered attachment slots (1 through
@@ -241,7 +241,7 @@ impl SqliteAppStorage {
         }
         let group_id_hex = canonical_group_id_hex(group_id_hex);
         let group_id_hex = group_id_hex.as_ref();
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             let version = version_tx(conn, group_id_hex)?;
             if let Some(cursor) = cursor {
                 if cursor.version.store_epoch != version.store_epoch

@@ -126,7 +126,7 @@ impl SqliteAppStorage {
         query: ConversationWindowQuery,
     ) -> Result<ConversationOpenSnapshot, ConversationOpenError> {
         validate_window_query(&query)?;
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             opening_tx(conn, group_id_hex, query.opening, query.before_anchor)
         })
     }
