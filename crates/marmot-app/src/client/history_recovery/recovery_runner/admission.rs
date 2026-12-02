@@ -712,16 +712,19 @@ impl<'t> Admission<'t> {
                 .is_some_and(|unit| unit_left(unit, saturated_at(unit, position))))
     }
 
-    /// Whether this source is still being pursued by the runner: not broken
-    /// without a live probe, still owing servable debt (outside any retired
+    /// Whether this source is still being pursued by the runner within
+    /// `[since, ceiling]`: not broken without a live probe, still owing
+    /// servable debt overlapping `[since, ceiling]` (outside any retired
     /// spans), and not saturated on its first owed second. An unreachable or
-    /// cooling-down source with servable debt is still pursued (transient
-    /// outage), whereas a broken-without-probe, fully-retired, or saturated
-    /// source is not.
-    pub(super) fn source_pursued(
+    /// cooling-down source with servable debt in the window is still pursued
+    /// (transient outage), whereas a broken-without-probe, window-retired, or
+    /// saturated source is not.
+    pub(super) fn source_pursued_in_window(
         &mut self,
         route: &RunnerRoute,
         relay: &'t str,
+        since: u64,
+        ceiling: u64,
     ) -> StorageResult<bool> {
         let turn = self.turn;
         let unit = turn.app.recovery_unit(&route.route, relay)?;
@@ -731,15 +734,14 @@ impl<'t> Admission<'t> {
         {
             return Ok(false);
         }
-        let debt =
-            turn.app
-                .recovery_unit_debt(&route.route, relay, turn.owed_until(route, relay))?;
-        let Some(first) = debt.first() else {
+        let debt = turn.app.recovery_unit_debt(&route.route, relay, ceiling)?;
+        if !debt.iter().any(|range| range.until_seconds >= since) {
             return Ok(false);
-        };
+        }
+        let first_owed = debt.first().map(|range| range.since_seconds);
         Ok(!unit
             .as_ref()
-            .is_some_and(|unit| saturated_at(unit, Some(first.since_seconds))))
+            .is_some_and(|unit| saturated_at(unit, first_owed)))
     }
 
     /// Whether this group's already fetched prefix can still be admitted.

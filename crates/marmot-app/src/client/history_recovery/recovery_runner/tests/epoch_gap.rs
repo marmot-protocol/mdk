@@ -1321,3 +1321,494 @@ async fn epoch_gap_group_is_excluded_from_quiet_sweep_batches() {
         "active epoch-gap group must not be pulled into a sibling quiet batch as a peer"
     );
 }
+
+/// Non-final epoch-gap visits still advance while a sibling required relay is
+/// in transient cooldown so healthy relays keep widening, but the final
+/// exhausting visit must wait for every pursued required relay before parking
+/// `NeedsDeepRepair`. Once that sibling's cooldown lifts and it either covers
+/// the visit window (delivering any missing history) or definitively stops
+/// pursuing (`Broken`), the final visit finishes and parks cleanly.
+#[tokio::test(start_paused = true)]
+async fn final_epoch_gap_visit_waits_for_cooling_sibling_relay_before_parking() {
+    for other_recovers in [true, false] {
+        let account = account();
+        account
+            .fault_connection()
+            .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+            .unwrap();
+        let clock = Clock::new();
+        let start = clock.now();
+        let route = group(1);
+        account.goal(&route, start - 100);
+        account
+            .app
+            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: "0a".into(),
+                stalled_epoch: 1,
+            }])
+            .unwrap();
+        let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+        let mut owned = required(&route, &[RELAY, OTHER_RELAY]);
+        owned.group_id = Some(vec![0x0a]);
+        let healthy = ModelRelay::new(RELAY, caps(500, false)).build();
+        let sibling = if other_recovers {
+            ModelRelay::new(OTHER_RELAY, caps(500, false))
+                .with_events(vec![event([1; 32], start - 50)])
+                .unreachable()
+                .build()
+        } else {
+            // Once reachable, this relay withholds listed ids on the busy
+            // second so it fails `NoProgress` without saturating until it
+            // hits `Broken(NoProgress)`.
+            ModelRelay::new(OTHER_RELAY, caps(2, true))
+                .with_events((0..3).map(|_| event([1; 32], start - 100)).collect())
+                .withholding_ids(usize::MAX)
+                .unreachable()
+                .build()
+        };
+        let host = TestHost::new(&account, &clock, vec![owned], &[&healthy, &sibling]);
+        host.tails.stand(&route, RELAY, start);
+        host.tails.stand(&route, OTHER_RELAY, start);
+        let policy = test_policy();
+        let max_visits = u64::from(policy.unit.break_after_no_progress);
+        let (mut owner, _) = runner(&host, policy);
+
+        // Drive visits 1..(max_visits - 1) while `OTHER_RELAY` is unreachable:
+        // non-final visits must still finish and widen so `RELAY` keeps making
+        // progress during a sibling outage.
+        for expected_visit in 1..max_visits {
+            let mut finished = false;
+            for _ in 0..16 {
+                let step = owner.step().await;
+                let state = account
+                    .app
+                    .recovery_epoch_gap_retry(ticket)
+                    .unwrap()
+                    .unwrap();
+                if state.visits == expected_visit && !state.in_progress {
+                    assert!(
+                        !state.exhausted,
+                        "non-final visit {expected_visit} must not exhaust (other_recovers={other_recovers})"
+                    );
+                    clock.advance_to(state.next_retry_at_seconds);
+                    finished = true;
+                    break;
+                }
+                if let Step::Idle { next_due: Some(at) } = step {
+                    clock.advance_to(at);
+                }
+            }
+            assert!(
+                finished,
+                "non-final visit {expected_visit} must advance while sibling is unreachable (other_recovers={other_recovers})"
+            );
+        }
+
+        // Open the final exhausting visit (`visits == max_visits`): `RELAY`
+        // covers `[start - 100, start - 1]` while `OTHER_RELAY` is still in
+        // transient cooldown (unreachable, not `Broken`).
+        let mut waiting_due = None;
+        for _ in 0..16 {
+            let step = owner.step().await;
+            let state = account
+                .app
+                .recovery_epoch_gap_retry(ticket)
+                .unwrap()
+                .unwrap();
+            let healthy_covered = account
+                .app
+                .recovery_coverage_covers(&route, &[RELAY.into()], start - 100, start - 1)
+                .unwrap();
+            if state.visits == max_visits
+                && healthy_covered
+                && let Step::Idle { next_due } = step
+            {
+                waiting_due = next_due;
+                break;
+            }
+        }
+
+        let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+        let sibling_health = account
+            .app
+            .recovery_relay_health(OTHER_RELAY)
+            .unwrap()
+            .expect("sibling relay health recorded");
+        assert!(
+            sibling_health.cooldown.is_some() || sibling_health.unreachable_streak > 0,
+            "sibling relay must be in transient cooldown/unreachable state (other_recovers={other_recovers})"
+        );
+        assert_eq!(gap.visits, max_visits);
+        assert!(
+            gap.in_progress && !gap.exhausted && gap.parked_at_ms.is_none(),
+            "final visit must wait for cooling sibling relay before parking NeedsDeepRepair (other_recovers={other_recovers})"
+        );
+        assert!(
+            account
+                .app
+                .parked_group_recovery_obligations(&[0x0a])
+                .unwrap()
+                .is_empty(),
+            "no parked obligation may surface while sibling is only cooling down (other_recovers={other_recovers})"
+        );
+        let due = waiting_due.expect("runner must stay scheduled for sibling cooldown expiry");
+
+        // Now the sibling relay becomes reachable when its cooldown expires.
+        sibling.set_reachable(true);
+        clock.advance_to(due);
+
+        if other_recovers {
+            let mut parked = false;
+            for _ in 0..16 {
+                let step = owner.step().await;
+                let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+                if gap.exhausted {
+                    parked = true;
+                    break;
+                }
+                if let Step::Idle { next_due: Some(at) } = step {
+                    clock.advance_to(at);
+                }
+            }
+            assert!(
+                parked,
+                "final visit must finish cleanly once recovered sibling covers the window"
+            );
+            assert_eq!(
+                account.admitted_events(),
+                1,
+                "recovered sibling must deliver its missing event before visit finishes"
+            );
+            assert!(
+                account
+                    .app
+                    .recovery_coverage_covers(&route, &[OTHER_RELAY.into()], start - 100, start - 1)
+                    .unwrap(),
+                "recovered sibling must cover the final visit window"
+            );
+        } else {
+            // While the sibling accumulates transient `NoProgress` failures
+            // below `break_after_no_progress`, the final visit must STILL wait
+            // until the sibling actually reaches `Broken(NoProgress)`.
+            let mut saw_mid_no_progress_wait = false;
+            let mut parked = false;
+            for _ in 0..48 {
+                let step = owner.step().await;
+                let unit = account.unit(&route, OTHER_RELAY);
+                let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+                if unit.no_progress > 0 && unit.no_progress < policy.unit.break_after_no_progress {
+                    assert!(
+                        gap.in_progress && !gap.exhausted,
+                        "final visit must keep waiting during sibling's transient NoProgress cooldown (no_progress={})",
+                        unit.no_progress
+                    );
+                    saw_mid_no_progress_wait = true;
+                }
+                if gap.exhausted {
+                    assert_eq!(
+                        unit.state,
+                        RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress),
+                        "final visit must park only once the uncovered sibling breaks"
+                    );
+                    assert!(!gap.in_progress && gap.parked_at_ms.is_some());
+                    parked = true;
+                    break;
+                }
+                if let Step::Idle { next_due: Some(at) } = step {
+                    clock.advance_to(at);
+                } else if matches!(step, Step::Idle { next_due: None }) {
+                    break;
+                }
+            }
+            assert!(
+                saw_mid_no_progress_wait,
+                "test must exercise transient NoProgress cooldown before sibling breaks"
+            );
+            assert!(
+                parked,
+                "final visit must finish and park once the uncovered sibling breaks"
+            );
+        }
+    }
+}
+
+/// On the final exhausting visit, `source_pursued_in_window` scopes debt
+/// strictly to `[since, ceiling]`: a required relay whose visit window is
+/// uncovered only because of retired spans must NOT wedge the final visit
+/// `in_progress = true` just because unrelated newer debt exists past
+/// `visit_until_seconds`.
+#[tokio::test(start_paused = true)]
+async fn final_epoch_gap_visit_ignores_newer_debt_past_visit_ceiling_when_window_is_retired() {
+    let account = account();
+    account
+        .fault_connection()
+        .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+        .unwrap();
+    let clock = Clock::new();
+    let start = clock.now();
+    let route = group(1);
+    account.goal(&route, start - 100);
+    account
+        .app
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: "0a".into(),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+    let policy = test_policy();
+    let max_visits = u64::from(policy.unit.break_after_no_progress);
+    let scopes = [storage_sqlite::RecoveryEpochGapScope {
+        route: &route,
+        since_seconds: start - 100,
+        relays: &[RELAY.to_owned(), OTHER_RELAY.to_owned()],
+    }];
+
+    // Advance durable visit count to the final exhausting visit (`visits == max_visits`)
+    // pinned to `visit_until_seconds = start`.
+    for visit in 1..max_visits {
+        assert!(
+            account
+                .app
+                .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
+                .unwrap()
+        );
+        assert!(
+            account
+                .app
+                .finish_recovery_epoch_gap_retry(ticket, visit, start, 0, false)
+                .unwrap()
+        );
+    }
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
+            .unwrap()
+    );
+
+    // Retire `[start - 100, start]` on `OTHER_RELAY` so its visit window is
+    // uncovered (`recovery_coverage_covers == false`) yet owes zero servable
+    // debt inside `[start - 100, start]`.
+    account
+        .app
+        .settle_recovery_unit(&route, OTHER_RELAY, Outcome::Refused, &policy.unit, start)
+        .unwrap();
+    assert_eq!(
+        account
+            .app
+            .retire_gone_recovery_units(&route, Some(&[OTHER_RELAY.to_owned()]), start)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        account.unit(&route, OTHER_RELAY).state,
+        RecoveryUnitState::Retired
+    );
+
+    // Move wall clock past `visit_until_seconds = start` so `OTHER_RELAY` owes
+    // unrelated newer debt in `(start, start + 59]` while staying unreachable.
+    clock.advance(60);
+    let now = clock.now();
+    assert!(
+        !account
+            .app
+            .recovery_coverage_covers(&route, &[OTHER_RELAY.into()], start - 100, start)
+            .unwrap(),
+        "retired visit window is uncovered"
+    );
+    assert!(
+        account.debt(&route, OTHER_RELAY, start).is_empty(),
+        "retired visit window owes no servable debt inside [since, visit_until]"
+    );
+    assert!(
+        !account.debt(&route, OTHER_RELAY, now - 1).is_empty(),
+        "unrelated newer debt must exist past visit_until_seconds"
+    );
+
+    let mut owned = required(&route, &[RELAY, OTHER_RELAY]);
+    owned.group_id = Some(vec![0x0a]);
+    let healthy = ModelRelay::new(RELAY, caps(500, false)).build();
+    let retired_sibling = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .unreachable()
+        .build();
+    let host = TestHost::new(&account, &clock, vec![owned], &[&healthy, &retired_sibling]);
+    host.tails.stand(&route, RELAY, now);
+    host.tails.stand(&route, OTHER_RELAY, now);
+
+    let (mut owner, _) = runner(&host, policy);
+    let mut parked = false;
+    for _ in 0..8 {
+        let _ = owner.step().await;
+        let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+        if gap.exhausted {
+            parked = true;
+            break;
+        }
+    }
+
+    let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+    assert!(
+        parked && gap.exhausted && !gap.in_progress && gap.parked_at_ms.is_some(),
+        "final visit must not wedge on unrelated newer debt past visit_until when [since, ceiling] is retired"
+    );
+    assert_eq!(gap.visits, max_visits);
+    assert!(
+        account
+            .app
+            .recovery_coverage_covers(&route, &[RELAY.into()], start - 100, start)
+            .unwrap(),
+        "healthy required relay still proved the final visit window"
+    );
+    assert!(
+        !account.debt(&route, OTHER_RELAY, now - 1).is_empty(),
+        "unrelated newer debt past visit_until remains owed for ordinary recovery"
+    );
+}
+
+/// A permanently unreachable required sibling relay must NOT wedge an answered
+/// final epoch-gap visit forever: before `visit_until_seconds + backoff_cap_seconds`
+/// the visit stays open and schedules a wake at or before the deadline; once the
+/// durable bound elapses, the answered final visit parks `NeedsDeepRepair`.
+/// Conversely, when NO required relay answered (all-offline device), elapsing
+/// the bound must NOT falsely park the gap.
+#[tokio::test(start_paused = true)]
+async fn final_epoch_gap_visit_parks_after_backoff_cap_when_sibling_stays_unreachable() {
+    for healthy_answers in [true, false] {
+        let account = account();
+        account
+            .fault_connection()
+            .execute_batch("INSERT INTO cgka_groups (id,epoch,record) VALUES (x'0a',1,x'00');")
+            .unwrap();
+        let clock = Clock::new();
+        let start = clock.now();
+        let route = group(1);
+        account.goal(&route, start - 100);
+        account
+            .app
+            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: "0a".into(),
+                stalled_epoch: 1,
+            }])
+            .unwrap();
+        let ticket = account.app.pending_recovery_demands().unwrap()[0].ticket;
+
+        let policy = test_policy();
+        let max_visits = u64::from(policy.unit.break_after_no_progress);
+        let scopes = [storage_sqlite::RecoveryEpochGapScope {
+            route: &route,
+            since_seconds: start - 100,
+            relays: &[RELAY.to_owned(), OTHER_RELAY.to_owned()],
+        }];
+
+        for visit in 1..max_visits {
+            assert!(
+                account
+                    .app
+                    .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
+                    .unwrap()
+            );
+            assert!(
+                account
+                    .app
+                    .finish_recovery_epoch_gap_retry(ticket, visit, start, 0, false)
+                    .unwrap()
+            );
+        }
+        assert!(
+            account
+                .app
+                .begin_recovery_epoch_gap_retry_scoped(ticket, &scopes, start)
+                .unwrap()
+        );
+        let deadline = start + policy.unit.backoff_cap_seconds;
+
+        let mut owned = required(&route, &[RELAY, OTHER_RELAY]);
+        owned.group_id = Some(vec![0x0a]);
+        let primary = if healthy_answers {
+            ModelRelay::new(RELAY, caps(500, false)).build()
+        } else {
+            ModelRelay::new(RELAY, caps(500, false))
+                .unreachable()
+                .build()
+        };
+        let dead_sibling = ModelRelay::new(OTHER_RELAY, caps(500, false))
+            .unreachable()
+            .build();
+        let host = TestHost::new(&account, &clock, vec![owned], &[&primary, &dead_sibling]);
+        host.tails.stand(&route, RELAY, start);
+        host.tails.stand(&route, OTHER_RELAY, start);
+
+        let (mut owner, _) = runner(&host, policy);
+
+        // Drive until the runner idles before `deadline`: in both cases the gap
+        // must stay `in_progress = true, exhausted = false` while waiting.
+        let mut waiting_due = None;
+        for _ in 0..16 {
+            let step = owner.step().await;
+            if let Step::Idle { next_due } = step {
+                waiting_due = next_due;
+                break;
+            }
+        }
+        let gap_before = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+        assert!(
+            gap_before.in_progress && !gap_before.exhausted && gap_before.parked_at_ms.is_none(),
+            "before backoff_cap_seconds, final visit must remain open (healthy_answers={healthy_answers})"
+        );
+        if healthy_answers {
+            let due = waiting_due
+                .expect("answered final visit waiting on dead sibling must stay scheduled");
+            assert!(
+                due <= deadline,
+                "final visit wake ({due}) must not overshoot backoff_cap deadline ({deadline})"
+            );
+        }
+
+        // Advance past `deadline` while `dead_sibling` stays permanently
+        // unreachable (pushing its cooldown past `deadline` too so the runner
+        // sees it off-frontier right at `deadline`).
+        clock.advance_to(deadline);
+        let mut parked = false;
+        for _ in 0..16 {
+            let step = owner.step().await;
+            let gap = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+            if gap.exhausted {
+                parked = true;
+                break;
+            }
+            if matches!(step, Step::Idle { .. }) {
+                break;
+            }
+        }
+
+        let gap_after = account.app.recovery_epoch_gap(&[0x0a]).unwrap().unwrap();
+        if healthy_answers {
+            assert!(
+                parked
+                    && gap_after.exhausted
+                    && !gap_after.in_progress
+                    && gap_after.parked_at_ms.is_some(),
+                "answered final visit must park NeedsDeepRepair once backoff_cap_seconds elapses despite a permanently dead sibling"
+            );
+            assert!(
+                !account
+                    .app
+                    .parked_group_recovery_obligations(&[0x0a])
+                    .unwrap()
+                    .is_empty(),
+                "deep-repair obligation must surface once the bounded wait expires"
+            );
+        } else {
+            assert!(
+                !parked
+                    && gap_after.in_progress
+                    && !gap_after.exhausted
+                    && gap_after.parked_at_ms.is_none(),
+                "all-offline device with no answering relay must NOT falsely park after backoff_cap_seconds"
+            );
+        }
+    }
+}
