@@ -45,6 +45,9 @@ The outbox hop skips relays that completed the same relay-list query during disc
 A partial discovery remains incomplete, and commits read fresh KeyPackages after route selection.
 Within one member lookup, later reads can reuse a relay connection that completed an earlier read.
 Each read still sends fresh queries and checks its own coverage.
+A member's own relay-list and KeyPackage reads stop waiting one second after a relay answered with records, so one
+stalled relay no longer holds a lookup to its read deadline. Such a read stays incomplete and proves no absence;
+multi-member relay-list batches and recovery reads still wait for every relay.
 
 `refresh_follow_availability` checks at most 100 direct follows, four at a time, with a 10-second target deadline and
 a five-minute overall deadline. Each target uses at most two relay fetch calls: relay-list discovery when no safe

@@ -31,6 +31,10 @@ use transport_nostr_peeler::{NostrTransportEvent, SdkSigner};
 use super::{DIRECTORY_RELAY_CONNECT_WAIT, RELAY_PLANE_SHUTDOWN_WAIT, RELAY_PLANE_TASK_ABORT_WAIT};
 
 const DIRECTORY_RELAY_FETCH_WAIT: Duration = Duration::from_secs(3);
+/// How long a settling read ([`DirectoryFetchRequest::settling`]) still waits
+/// for the other relays once one relay finished its read with records
+/// (mdk#1813). A relay still reading then is left out.
+const DIRECTORY_SETTLE_GRACE: Duration = Duration::from_secs(1);
 
 /// How long an onboarding inspection waits, once connected, for its REQs to
 /// reach EOSE, including a retry after NIP-42 authentication. Longer than the
@@ -230,12 +234,15 @@ pub struct DirectoryFetchRequest {
     /// Relay health's inbox check: classify the answer strictly (see
     /// [`Self::verifying_inbox`]).
     pub(crate) verify_inbox: bool,
+    /// Stop waiting for slow relays once one answered (see [`Self::settling`]).
+    pub(crate) settle: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirectoryFetchKey {
     endpoints: Vec<TransportEndpoint>,
     queries: Vec<DirectoryEventQuery>,
+    settle: bool,
 }
 
 #[derive(Clone)]
@@ -704,6 +711,7 @@ impl DirectoryFetchRequest {
             queries,
             inspection_budget: None,
             verify_inbox: false,
+            settle: false,
         })
     }
 
@@ -718,6 +726,17 @@ impl DirectoryFetchRequest {
         self
     }
 
+    /// End a strict read one second after the first relay that finished its
+    /// read with records, instead of waiting out every relay's deadline. A
+    /// relay still reading then is left out: the outcome is incomplete and
+    /// names only the relays that finished, so what it returned can be used
+    /// but proves no absence. A relay that finished with nothing starts no
+    /// grace, so an empty answer still waits for the others (mdk#1813).
+    pub fn settling(mut self) -> Self {
+        self.settle = true;
+        self
+    }
+
     /// Bound one-shot `inspect_directory_events` to at most `budget` across
     /// connect and EOSE so the collector returns any verified prefix on expiry.
     pub fn with_inspection_budget(mut self, budget: Duration) -> Self {
@@ -729,6 +748,7 @@ impl DirectoryFetchRequest {
         DirectoryFetchKey {
             endpoints: self.endpoints.clone(),
             queries: self.queries.clone(),
+            settle: self.settle,
         }
     }
 }
@@ -1880,9 +1900,33 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             complete: true,
             ..DirectoryFetchOutcome::default()
         };
-        while let Some(result) = tasks.join_next().await {
+        let mut settle_by = None;
+        loop {
+            let joined = match settle_by {
+                Some(settle_by) => match timeout_at(settle_by, tasks.join_next()).await {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        // Aborting a relay's task drops its client, which
+                        // stops its socket (`ScopedDirectoryClient`'s drop).
+                        tasks.abort_all();
+                        outcome.complete = false;
+                        break;
+                    }
+                },
+                None => tasks.join_next().await,
+            };
+            let Some(result) = joined else {
+                break;
+            };
             match result {
                 Ok(endpoint) => {
+                    if request.settle
+                        && settle_by.is_none()
+                        && endpoint.complete
+                        && !endpoint.records.is_empty()
+                    {
+                        settle_by = Some(Instant::now() + DIRECTORY_SETTLE_GRACE);
+                    }
                     outcome.complete &= endpoint.complete;
                     outcome.records.extend(endpoint.records);
                     outcome
@@ -2543,6 +2587,71 @@ mod tests {
             .collect::<Vec<_>>();
         actual.sort();
         assert_eq!(actual, expected);
+    }
+
+    // mdk#1813: a settling strict read ends a grace after a relay that
+    // answered with records, leaving a stalled relay out instead of waiting
+    // out its deadline. It stays incomplete and names only the relay that
+    // finished. An empty answer starts no grace, so absence still waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settling_read_stops_waiting_for_a_stalled_relay_after_an_answer() {
+        use nostr_sdk::prelude::{EventBuilder, Keys};
+
+        let keys = Keys::generate();
+        let note = EventBuilder::new(Kind::from(1_u16), "healthy")
+            .finalize(&keys)
+            .unwrap();
+        for (stored, settles) in [(vec![note.clone()], true), (Vec::new(), false)] {
+            let (healthy, healthy_server) = spawn_query_relay(stored, QueryRelayEnd::Eose).await;
+            let (stalled, stalled_server) =
+                spawn_query_relay(Vec::new(), QueryRelayEnd::Stalled).await;
+            let request = DirectoryFetchRequest::new(
+                vec![healthy.clone(), stalled],
+                vec![DirectoryEventQuery::new(
+                    1,
+                    vec![keys.public_key().to_hex()],
+                    4,
+                )],
+            )
+            .unwrap()
+            .settling();
+            let started = Instant::now();
+            let outcome = timeout(
+                Duration::from_secs(10),
+                NostrSdkDirectoryRelayFetcher::standalone()
+                    .fetch_directory_events_with_completion(request),
+            )
+            .await
+            .expect("strict fetch ends")
+            .unwrap();
+            let elapsed = started.elapsed();
+            healthy_server.abort();
+            stalled_server.abort();
+            let _ = healthy_server.await;
+            let _ = stalled_server.await;
+
+            assert!(!outcome.complete, "settles={settles}");
+            let [named] = outcome.complete_endpoints.as_slice() else {
+                panic!("settles={settles}: {:?}", outcome.complete_endpoints);
+            };
+            assert!(crate::same_relay(named.as_str(), healthy.as_str()));
+            if settles {
+                assert!(
+                    elapsed < DIRECTORY_RELAY_FETCH_WAIT,
+                    "the stalled relay was waited out: {elapsed:?}"
+                );
+                let [record] = outcome.records.as_slice() else {
+                    panic!("{:?}", outcome.records);
+                };
+                assert_eq!(record.event.id, note.id.to_hex());
+            } else {
+                assert!(
+                    elapsed >= DIRECTORY_RELAY_FETCH_WAIT,
+                    "an empty answer ended the read: {elapsed:?}"
+                );
+                assert!(outcome.records.is_empty());
+            }
+        }
     }
 
     // A public read names every relay that sent each event, so a caller can

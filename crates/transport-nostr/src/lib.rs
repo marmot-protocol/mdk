@@ -2590,13 +2590,42 @@ impl MarmotRelayPlane {
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
     ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, false)
+            .await
+    }
+
+    /// [`Self::fetch_directory_events_with_completion`] that stops waiting
+    /// for relays still reading a second after one finished with records
+    /// ([`DirectoryFetchRequest::settling`]). Only for reads whose caller
+    /// uses what an incomplete read returned: a read that settled proves no
+    /// absence, so a caller that needed one gets an incomplete answer.
+    #[doc(hidden)]
+    pub async fn fetch_directory_events_settling(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+    ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, true)
+            .await
+    }
+
+    async fn fetch_strict_directory_events(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+        settle: bool,
+    ) -> Result<DirectoryFetchOutcome, String> {
         let endpoints = self
             .inner
             .relay_safety
             .sanitize_endpoints(endpoints, "directory fetch")?;
+        let mut request = DirectoryFetchRequest::new(endpoints, queries)?;
+        if settle {
+            request = request.settling();
+        }
         self.inner
             .directory
-            .fetch_events_with_completion(DirectoryFetchRequest::new(endpoints, queries)?)
+            .fetch_events_with_completion(request)
             .await
     }
 

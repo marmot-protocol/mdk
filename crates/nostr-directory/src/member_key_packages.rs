@@ -1070,11 +1070,21 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             )
                         })
                         .collect();
-                    let outcome = directory
-                        .relay_plane
-                        .fetch_directory_events_with_completion(endpoints.clone(), queries)
-                        .await
-                        .map_err(DirectoryError::RelayDirectory);
+                    // One member's read settles on the relays that answered.
+                    // A batch waits for every relay: an incomplete batch is
+                    // read again member by member.
+                    let outcome = if members.len() == 1 {
+                        directory
+                            .relay_plane
+                            .fetch_directory_events_settling(endpoints.clone(), queries)
+                            .await
+                    } else {
+                        directory
+                            .relay_plane
+                            .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                            .await
+                    }
+                    .map_err(DirectoryError::RelayDirectory);
                     (directory, endpoints, members, outcome)
                 }))
                 .filter_map(future::ready)
@@ -1117,7 +1127,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 .collect();
                             let retry = directory
                                 .relay_plane
-                                .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                                .fetch_directory_events_settling(endpoints.clone(), queries)
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
                             Ok::<_, DirectoryError>(vec![(index, endpoints, retry, hints)])
@@ -1472,7 +1482,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     let asked = endpoints.clone();
                     let result = directory
                         .relay_plane
-                        .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                        .fetch_directory_events_settling(endpoints.clone(), queries)
                         .await
                         .map(|outcome| {
                             let coverage = MemberKeyPackageReadCoverage::of_read(&asked, &outcome);
@@ -1590,7 +1600,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         let result = async {
                             let fetched = directory
                                 .relay_plane
-                                .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                                .fetch_directory_events_settling(endpoints.clone(), queries)
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
                             let coverage =
