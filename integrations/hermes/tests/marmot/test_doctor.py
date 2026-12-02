@@ -2034,6 +2034,22 @@ class DiagnosticSocketTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(second._server)
             self.addAsyncCleanup(second.stop)
 
+    async def test_status_socket_binds_at_macos_sun_path_limit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="db-", dir="/tmp") as raw:
+            root = Path(raw)
+            suffix_len = len("/marmot/diagnostics.sock".encode("utf-8"))
+            pad = 103 - len(raw.encode("utf-8")) - 1 - suffix_len
+            self.assertGreater(pad, 0)
+            hermes_home = root / ("x" * pad)
+            hermes_home.mkdir(mode=0o700)
+            path = diag.diagnostics_socket_path(hermes_home)
+            self.assertEqual(len(str(path).encode("utf-8")), 103)
+            server = diag.DiagnosticSocketServer(path, diag.PluginObservations())
+            self.assertTrue(await server.start())
+            self.assertIsNotNone(server._server)
+            self.addAsyncCleanup(server.stop)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
 
 class InstallerDoctorDispatchTests(unittest.TestCase):
     def test_doctor_no_service_is_forwarded(self) -> None:

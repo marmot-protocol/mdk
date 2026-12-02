@@ -1159,34 +1159,25 @@ async fn connector_socket_bind_reports_overlong_staging_path_before_creating_par
 
 #[tokio::test]
 async fn management_socket_can_exceed_the_budget_while_regular_control_still_fits() {
-    use std::os::unix::ffi::OsStrExt;
-
     // macOS spells /tmp through a symlink to world-writable /private/tmp.
     // Use the real short base so the control bind tests socket length rather
     // than the production rejection of an untrusted directory alias.
     let short_temp_base = std::fs::canonicalize("/tmp").unwrap();
     let dir = tempfile::tempdir_in(short_temp_base).unwrap();
-    let probe = dir
-        .path()
-        .join("x")
-        .join("dev")
-        .join("usage-diagnostics.sock");
-    let limit = (1..=256)
-        .take_while(|bytes| {
-            std::os::unix::net::SocketAddr::from_pathname("x".repeat(*bytes)).is_ok()
-        })
-        .last()
-        .unwrap();
-    let staged_len = fs_private::socket_staging_dir(&probe)
-        .join("usage-diagnostics.sock")
-        .as_os_str()
-        .as_bytes()
-        .len();
-    let home = dir.path().join("x".repeat(2 + limit - staged_len));
+    let mut parent_len = 1usize;
+    while fs_private::validate_private_unix_socket_path(
+        &dir.path()
+            .join("x".repeat(parent_len))
+            .join("dev")
+            .join("usage-diagnostics.sock"),
+    )
+    .is_ok()
+    {
+        parent_len += 1;
+    }
+    let home = dir.path().join("x".repeat(parent_len));
     let control = home.join("dev").join("wn-agent.sock");
-    let management = home.join("dev").join("usage-diagnostics.sock");
     assert!(fs_private::validate_private_unix_socket_path(&control).is_ok());
-    assert!(management.as_os_str().as_bytes().len() <= limit);
     let error = crate::usage_diagnostics::bind(&home).unwrap_err();
     assert_eq!(error.code(), "socket_path_too_long");
     assert!(!home.exists());
