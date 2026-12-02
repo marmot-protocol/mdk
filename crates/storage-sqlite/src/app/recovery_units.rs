@@ -2528,18 +2528,8 @@ impl SqliteAppStorage {
         if units.is_empty() {
             return Ok(Vec::new());
         }
-        let mut route_slots: HashMap<(i64, &[u8]), usize> = HashMap::with_capacity(units.len());
-        let mut unit_slots: HashMap<((i64, &[u8]), &str), usize> =
-            HashMap::with_capacity(units.len());
-        let mut request_slots: Vec<(usize, usize)> = Vec::with_capacity(units.len());
-        for (route, relay, _) in units {
-            let route_key = route.storage_key();
-            let next_route = route_slots.len();
-            let route_slot = *route_slots.entry(route_key).or_insert(next_route);
-            let next_unit = unit_slots.len();
-            let unit_slot = *unit_slots.entry((route_key, *relay)).or_insert(next_unit);
-            request_slots.push((route_slot, unit_slot));
-        }
+        let (route_slots, unit_slots, request_slots) =
+            index_bulk_units(units.iter().map(|&(route, relay, _)| (route, relay)));
 
         let mut goals: Vec<Option<u64>> = vec![None; route_slots.len()];
         {
@@ -2568,10 +2558,7 @@ impl SqliteAppStorage {
                 .storage()?;
             let mut rows = stmt.query([]).storage()?;
             while let Some(row) = rows.next().storage()? {
-                let kind: i64 = row.get(0).storage()?;
-                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
-                let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
-                if let Some(&slot) = unit_slots.get(&((kind, id), relay)) {
+                if let Some(slot) = row_unit_slot(row, &unit_slots)? {
                     unit_rows[slot] = Some(unit_from_row(row).storage()?.decode()?);
                 }
             }
@@ -2604,10 +2591,7 @@ impl SqliteAppStorage {
                     .storage()?;
                 let mut rows = stmt.query([]).storage()?;
                 while let Some(row) = rows.next().storage()? {
-                    let kind: i64 = row.get(0).storage()?;
-                    let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
-                    let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
-                    if let Some(&slot) = unit_slots.get(&((kind, id), relay))
+                    if let Some(slot) = row_unit_slot(row, &unit_slots)?
                         && needs_debt[slot]
                     {
                         taken[slot].push(RecoveryCoverageRange {
@@ -2628,10 +2612,7 @@ impl SqliteAppStorage {
                     .storage()?;
                 let mut rows = stmt.query([]).storage()?;
                 while let Some(row) = rows.next().storage()? {
-                    let route_kind: i64 = row.get(0).storage()?;
-                    let route_id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
-                    let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
-                    if let Some(&slot) = unit_slots.get(&((route_kind, route_id), relay))
+                    if let Some(slot) = row_unit_slot(row, &unit_slots)?
                         && needs_debt[slot]
                     {
                         let span_kind: i64 = row.get(3).storage()?;
@@ -2692,18 +2673,8 @@ impl SqliteAppStorage {
             return Ok(Vec::new());
         }
         let conn = self.lock()?;
-        let mut route_slots: HashMap<(i64, &[u8]), usize> = HashMap::with_capacity(units.len());
-        let mut unit_slots: HashMap<((i64, &[u8]), &str), usize> =
-            HashMap::with_capacity(units.len());
-        let mut request_slots: Vec<(usize, usize)> = Vec::with_capacity(units.len());
-        for (route, relay, _, _) in units {
-            let route_key = route.storage_key();
-            let next_route = route_slots.len();
-            let route_slot = *route_slots.entry(route_key).or_insert(next_route);
-            let next_unit = unit_slots.len();
-            let unit_slot = *unit_slots.entry((route_key, *relay)).or_insert(next_unit);
-            request_slots.push((route_slot, unit_slot));
-        }
+        let (route_slots, unit_slots, request_slots) =
+            index_bulk_units(units.iter().map(|&(route, relay, _, _)| (route, relay)));
 
         let mut copy_floors: Vec<u64> = vec![0; route_slots.len()];
         {
@@ -2763,10 +2734,7 @@ impl SqliteAppStorage {
                 .storage()?;
             let mut rows = stmt.query(params![min_since, max_until]).storage()?;
             while let Some(row) = rows.next().storage()? {
-                let kind: i64 = row.get(0).storage()?;
-                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
-                let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
-                if let Some(&slot) = unit_slots.get(&((kind, id), relay))
+                if let Some(slot) = row_unit_slot(row, &unit_slots)?
                     && active_units[slot]
                 {
                     ranges_by_unit[slot].push(RecoveryCoverageRange {
@@ -2796,10 +2764,7 @@ impl SqliteAppStorage {
                 ])
                 .storage()?;
             while let Some(row) = rows.next().storage()? {
-                let kind: i64 = row.get(0).storage()?;
-                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
-                let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
-                if let Some(&slot) = unit_slots.get(&((kind, id), relay))
+                if let Some(slot) = row_unit_slot(row, &unit_slots)?
                     && active_units[slot]
                 {
                     ranges_by_unit[slot].push(RecoveryCoverageRange {
@@ -2894,4 +2859,35 @@ impl SqliteAppStorage {
             })
             .unwrap();
     }
+}
+
+type BulkRouteSlots<'a> = HashMap<(i64, &'a [u8]), usize>;
+type BulkUnitSlots<'a> = HashMap<((i64, &'a [u8]), &'a str), usize>;
+
+fn index_bulk_units<'a>(
+    keys: impl ExactSizeIterator<Item = (&'a TransportReconciliationRoute, &'a str)>,
+) -> (BulkRouteSlots<'a>, BulkUnitSlots<'a>, Vec<(usize, usize)>) {
+    let cap = keys.len();
+    let mut route_slots: BulkRouteSlots<'a> = HashMap::with_capacity(cap);
+    let mut unit_slots: BulkUnitSlots<'a> = HashMap::with_capacity(cap);
+    let mut request_slots = Vec::with_capacity(cap);
+    for (route, relay) in keys {
+        let route_key = route.storage_key();
+        let next_route = route_slots.len();
+        let route_slot = *route_slots.entry(route_key).or_insert(next_route);
+        let next_unit = unit_slots.len();
+        let unit_slot = *unit_slots.entry((route_key, relay)).or_insert(next_unit);
+        request_slots.push((route_slot, unit_slot));
+    }
+    (route_slots, unit_slots, request_slots)
+}
+
+fn row_unit_slot(
+    row: &rusqlite::Row<'_>,
+    unit_slots: &BulkUnitSlots<'_>,
+) -> StorageResult<Option<usize>> {
+    let kind: i64 = row.get(0).storage()?;
+    let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+    let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
+    Ok(unit_slots.get(&((kind, id), relay)).copied())
 }
