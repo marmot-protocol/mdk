@@ -28,7 +28,8 @@
      * terminalReached, visitStartedAfterTerminal
      * parkedWithActiveUncovered, parkedWithCooldownUncovered
      * sawProgressiveUncoverResolve, sawAllStoppedPark,
-       sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery
+       sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+       sawNonFinalCooldownAdvance
 *)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -49,7 +50,8 @@ VARIABLES unitState, unitFailures, covered, uncoverGen, bandUncoverGen,
           provedAtGen, terminalReached, visitStartedAfterTerminal,
           parkedWithActiveUncovered, parkedWithCooldownUncovered,
           sawProgressiveUncoverResolve, sawAllStoppedPark,
-          sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery
+          sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+          sawNonFinalCooldownAdvance
 
 vars == <<unitState, unitFailures, covered, uncoverGen, bandUncoverGen,
           gapState, gapVisits, gapVisitGen, gapBackoff,
@@ -59,7 +61,8 @@ vars == <<unitState, unitFailures, covered, uncoverGen, bandUncoverGen,
           provedAtGen, terminalReached, visitStartedAfterTerminal,
           parkedWithActiveUncovered, parkedWithCooldownUncovered,
           sawProgressiveUncoverResolve, sawAllStoppedPark,
-          sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+          sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+          sawNonFinalCooldownAdvance>>
 
 Live == ~crashed
 
@@ -98,16 +101,26 @@ ProvedFullNonRetiredWindow(r) ==
         /\ provedAtGen[r][b] >= gapVisitGen
         /\ provedAtGen[r][b] > 0
 
-(* Mirrors `epoch_gap::advance` (`epoch_gap.rs:112-164`):
+(* Mirrors `epoch_gap::advance` (`epoch_gap.rs:115-186`):
    a visit completes once staging drained, every required relay on the active
    route either covers the visit's non-retired window or has left the admission
-   frontier (`Cooldown` / `Broken`), and either at least one active required
-   relay answered (`VisitWindowCovered`) OR no uncovered required relay is
-   still pursued (`Broken`). *)
+   frontier (`Cooldown` / `Broken`), AND:
+   - on non-final visits (`gapVisits < MaxGapVisits`), either at least one
+     required relay answered (`VisitWindowCovered`) OR no uncovered required
+     relay is still pursued (`Broken`), so healthy relays keep widening during
+     a sibling's transient cooldown;
+   - on the final exhausting visit (`gapVisits >= MaxGapVisits`), no uncovered
+     required relay is still pursued (`~AnyPursuedUncovered`), so a transient
+     sibling `Cooldown` never parks the gap into `NeedsDeepRepair` prematurely
+     (while an all-`Broken` group still parks). *)
+IsFinalVisit == gapVisits >= MaxGapVisits
 Answered == \E r \in Relays : VisitWindowCovered(r)
 AnyPursuedUncovered == \E r \in Relays : ~VisitWindowCovered(r) /\ unitState[r] # "Broken"
 AllFrontierReady == \A r \in Relays : VisitWindowCovered(r) \/ unitState[r] \in {"Cooldown", "Broken"}
-VisitCanFinish == ~stagedReady /\ AllFrontierReady /\ (Answered \/ ~AnyPursuedUncovered)
+VisitCanFinish ==
+    /\ ~stagedReady
+    /\ AllFrontierReady
+    /\ IF IsFinalVisit THEN ~AnyPursuedUncovered ELSE (Answered \/ ~AnyPursuedUncovered)
 
 Init ==
     /\ unitState = [r \in Relays |-> "Active"]
@@ -136,6 +149,7 @@ Init ==
     /\ sawAllStoppedPark = FALSE
     /\ sawStaleSweepBlockedByUncover = FALSE
     /\ sawCrashDuringVisitRecovery = FALSE
+    /\ sawNonFinalCooldownAdvance = FALSE
 
 (* Separate durable backoff before the next bounded epoch-gap visit elapses. *)
 GapBackoffExpires ==
@@ -151,7 +165,8 @@ GapBackoffExpires ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* Begin a bounded epoch-gap visit with progressive uncover
    (`epoch_gap_visit_floor` + `begin_recovery_epoch_gap_retry_scoped` with
@@ -186,7 +201,8 @@ BeginGapVisit ==
                    terminalReached,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* Begin a sweep quantum for an uncovered, active `(route, relay)` unit
    (`quantum::begin` + `OpenAttempts::begun`), targeting the oldest owed
@@ -206,7 +222,8 @@ BeginSweep(r) ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* A sweep quantum returns genuine EOSE proof (`quantum::settle Outcome::Advanced`
    + `record_recovery_coverage` + `OpenAttempts::settled`).
@@ -237,7 +254,7 @@ SweepSucceeds(r) ==
                    terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawCrashDuringVisitRecovery>>
+                   sawCrashDuringVisitRecovery, sawNonFinalCooldownAdvance>>
 
 (* A sweep quantum fails without progress (`Outcome::NoProgress` in
    `recovery_units::settle_unit_tx`). NEVER certifies coverage. *)
@@ -259,7 +276,8 @@ SweepNoProgress(r) ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* A sweep quantum receives a definitive refusal (`Outcome::Refused`):
    immediately parks the unit as `Broken` WITHOUT incrementing `unitFailures`
@@ -279,7 +297,8 @@ SweepRefused(r) ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* A sweep quantum hits `Unreachable` or `RateLimited`: moves unit to `Cooldown`
    WITHOUT incrementing `unitFailures` and NEVER certifies coverage. *)
@@ -298,7 +317,8 @@ SweepUnreachable(r) ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* Post-begin error or preemption refunds an open attempt as `Unanswered`
    (`OpenAttempts::refund_one` / `refund`). Bounded once. *)
@@ -318,7 +338,8 @@ SweepUnanswered(r) ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* Bounded relay/unit cooldown expires, returning the unit to `Active`. *)
 CooldownExpires(r) ==
@@ -334,7 +355,8 @@ CooldownExpires(r) ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* A released receipt arrives mid-visit (`uncover_released_second_tx`) on any
    non-retired band `b`, bumping `uncoverGen` and `bandUncoverGen[b]` and
@@ -360,7 +382,8 @@ ReleaseReceiptMidVisit ==
                    terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 (* Draining staged events admits the missing commit and advances the group past
    `stalled_epoch` (`clear_satisfied_epoch_gaps`). *)
@@ -380,7 +403,7 @@ DrainStagedResolve ==
                    provedAtGen, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawAllStoppedPark, sawStaleSweepBlockedByUncover,
-                   sawCrashDuringVisitRecovery>>
+                   sawCrashDuringVisitRecovery, sawNonFinalCooldownAdvance>>
 
 (* Draining staged events completes without advancing past `stalled_epoch` yet. *)
 DrainStagedStillStalled ==
@@ -395,16 +418,20 @@ DrainStagedStillStalled ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
-(* Finish an in-progress epoch-gap visit (`epoch_gap.rs:161-176`).
-   Exhausted visits (`gapVisits >= MaxGapVisits`) park visibly; earlier visits
-   enter separate durable backoff before progressive widening. *)
+(* Finish an in-progress epoch-gap visit (`epoch_gap.rs:171-185`).
+   Exhausted visits (`IsFinalVisit`) park visibly once every pursued required
+   relay has covered the non-retired window or stopped pursuing (`Broken`);
+   earlier visits enter separate durable backoff before progressive widening,
+   still advancing when a healthy sibling answered while another is in
+   transient `Cooldown`. *)
 FinishGapVisit ==
     /\ Live
     /\ gapState = "Visiting"
     /\ VisitCanFinish
-    /\ IF gapVisits >= MaxGapVisits
+    /\ IF IsFinalVisit
        THEN /\ gapState' = "Parked"
             /\ gapBackoff' = FALSE
             /\ terminalReached' = TRUE
@@ -412,20 +439,24 @@ FinishGapVisit ==
                   (parkedWithActiveUncovered
                    \/ \E r \in Relays : ~ProvedFullNonRetiredWindow(r) /\ unitState[r] = "Active")
             /\ parkedWithCooldownUncovered' =
-                  IF TrackWitnesses
-                  THEN (parkedWithCooldownUncovered
-                        \/ \E r \in Relays : ~ProvedFullNonRetiredWindow(r) /\ unitState[r] = "Cooldown")
-                  ELSE FALSE
+                  (parkedWithCooldownUncovered
+                   \/ \E r \in Relays : ~ProvedFullNonRetiredWindow(r) /\ unitState[r] = "Cooldown")
             /\ sawAllStoppedPark' =
                   IF TrackWitnesses
                   THEN (sawAllStoppedPark \/ (~Answered /\ ~AnyPursuedUncovered))
                   ELSE FALSE
+            /\ sawNonFinalCooldownAdvance' = sawNonFinalCooldownAdvance
        ELSE /\ gapState' = "Open"
             /\ gapBackoff' = TRUE
             /\ terminalReached' = terminalReached
             /\ parkedWithActiveUncovered' = parkedWithActiveUncovered
             /\ parkedWithCooldownUncovered' = parkedWithCooldownUncovered
             /\ sawAllStoppedPark' = sawAllStoppedPark
+            /\ sawNonFinalCooldownAdvance' =
+                  IF TrackWitnesses
+                  THEN (sawNonFinalCooldownAdvance
+                        \/ (Answered /\ \E r \in Relays : ~VisitWindowCovered(r) /\ unitState[r] = "Cooldown"))
+                  ELSE FALSE
     /\ UNCHANGED <<unitState, unitFailures, covered, uncoverGen, bandUncoverGen,
                    gapVisits, gapVisitGen, stagedReady, receiptReleased,
                    openAttempt, attemptBand, attemptMark,
@@ -455,7 +486,7 @@ Crash ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover>>
+                   sawStaleSweepBlockedByUncover, sawNonFinalCooldownAdvance>>
 
 (* Process restarts and resumes from durable SQLite state. *)
 Restart ==
@@ -469,7 +500,8 @@ Restart ==
                    provedAtGen, terminalReached, visitStartedAfterTerminal,
                    parkedWithActiveUncovered, parkedWithCooldownUncovered,
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
-                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
+                   sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery,
+                   sawNonFinalCooldownAdvance>>
 
 Next ==
     \/ GapBackoffExpires
@@ -543,6 +575,7 @@ TypeOK ==
     /\ sawAllStoppedPark \in BOOLEAN
     /\ sawStaleSweepBlockedByUncover \in BOOLEAN
     /\ sawCrashDuringVisitRecovery \in BOOLEAN
+    /\ sawNonFinalCooldownAdvance \in BOOLEAN
     /\ \A b \in Bands : bandUncoverGen[b] <= uncoverGen
     /\ \A r \in Relays :
         /\ \A b \in Bands : provedAtGen[r][b] <= bandUncoverGen[b]
@@ -596,14 +629,12 @@ NoExhaustedParkWithoutFullNonRetiredWindow ==
            ((\E r \in Relays : ProvedFullNonRetiredWindow(r))
             \/ (\A r \in Relays : unitState[r] = "Broken")))
 
-(* Stricter property: forbids parking exhausted while ANY required relay is
+(* Safety invariant: forbids parking exhausted while ANY required relay is
    still pursued in `Cooldown` (neither proved every non-retired band nor
-   `Broken`). Current production `epoch_gap.rs:141-164` + `admission.rs:694-713`
-   uses the same `source_left_frontier` check on the final exhausting visit as
-   on earlier visits, so TLC violates this property and exhibits that exact
-   trace. Tracked in mdk#3941: if final-visit completion is tightened to wait
-   for cooling-down relays before parking `NeedsDeepRepair`, promote this
-   property from witness to a positive safety invariant. *)
+   `Broken`). Enforced by `epoch_gap::advance` (`epoch_gap.rs:115-186`) +
+   `Admission::source_pursued_in_window` (`admission.rs`), which gate the
+   final exhausting visit on `~AnyPursuedUncovered` while allowing non-final
+   visits to keep advancing during a sibling cooldown. *)
 StrictNoExhaustedParkWithCooldownRelay ==
     ~parkedWithCooldownUncovered
 
@@ -646,5 +677,7 @@ NoRejoinFloorPark ==
     ~(gapState = "Parked"
       /\ RejoinFloor
       /\ \E r \in Relays : ProvedFullNonRetiredWindow(r) /\ ~covered[r]["deep"])
+
+NoNonFinalCooldownAdvance == ~sawNonFinalCooldownAdvance
 
 =============================================================================

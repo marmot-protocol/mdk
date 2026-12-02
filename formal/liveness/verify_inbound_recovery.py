@@ -44,6 +44,7 @@ SAFETY = (
     "INVARIANT BoundedUnitFailures\n"
     "INVARIANT OpenAttemptImpliesActiveAndLive\n"
     "INVARIANT NoExhaustedParkWithoutFullNonRetiredWindow\n"
+    "INVARIANT StrictNoExhaustedParkWithCooldownRelay\n"
 )
 
 cases = [
@@ -226,6 +227,19 @@ safety_mutations = [
         "NoFalseCertification",
         True,
     ),
+    (
+        "final-visit-ignores-cooldown-sibling",
+        "VisitCanFinish ==\n"
+        "    /\\ ~stagedReady\n"
+        "    /\\ AllFrontierReady\n"
+        "    /\\ IF IsFinalVisit THEN ~AnyPursuedUncovered ELSE (Answered \\/ ~AnyPursuedUncovered)",
+        "VisitCanFinish ==\n"
+        "    /\\ ~stagedReady\n"
+        "    /\\ AllFrontierReady\n"
+        "    /\\ (Answered \\/ ~AnyPursuedUncovered)",
+        "StrictNoExhaustedParkWithCooldownRelay",
+        False,
+    ),
 ]
 for name, old, new, prop, rejoin_floor in safety_mutations:
     assert model.count(old) == 1, (name, model.count(old))
@@ -253,8 +267,14 @@ for name, old, new, prop, rejoin_floor in safety_mutations:
 liveness_mutations = [
     (
         "all-stopped-wedges-visit",
-        "VisitCanFinish == ~stagedReady /\\ AllFrontierReady /\\ (Answered \\/ ~AnyPursuedUncovered)",
-        "VisitCanFinish == ~stagedReady /\\ AllFrontierReady /\\ Answered",
+        "VisitCanFinish ==\n"
+        "    /\\ ~stagedReady\n"
+        "    /\\ AllFrontierReady\n"
+        "    /\\ IF IsFinalVisit THEN ~AnyPursuedUncovered ELSE (Answered \\/ ~AnyPursuedUncovered)",
+        "VisitCanFinish ==\n"
+        "    /\\ ~stagedReady\n"
+        "    /\\ AllFrontierReady\n"
+        "    /\\ IF IsFinalVisit THEN (Answered /\\ ~AnyPursuedUncovered) ELSE Answered",
         "GapEventuallyResolvesOrParks",
     ),
     (
@@ -293,8 +313,8 @@ for name, old, new, prop in liveness_mutations:
     )
 
 # Reachability witnesses (negated invariants that MUST be violated with exit 12,
-# proving key Gen-3 inbound recovery paths are genuinely reachable) plus the
-# documented strict-cooldown-sibling counterexample against epoch_gap.rs:141-164.
+# proving key Gen-3 inbound recovery paths are genuinely reachable, including
+# that non-final visits still advance while a sibling relay is in Cooldown).
 for name, prop, rejoin_floor in [
     ("progressive-uncover-resolve", "NoProgressiveUncoverResolve", False),
     ("all-stopped-park", "NoAllStoppedPark", False),
@@ -303,7 +323,7 @@ for name, prop, rejoin_floor in [
     ("refusal-parks-immediately", "NoRefusalPark", False),
     ("deep-band-widen-and-park", "NoDeepBandWidenPark", False),
     ("rejoin-floor-clamps-deep", "NoRejoinFloorPark", True),
-    ("cooldown-sibling-park-counterexample", "StrictNoExhaustedParkWithCooldownRelay", False),
+    ("non-final-visit-advances-with-cooldown-sibling", "NoNonFinalCooldownAdvance", False),
 ]:
     cases.append(
         (

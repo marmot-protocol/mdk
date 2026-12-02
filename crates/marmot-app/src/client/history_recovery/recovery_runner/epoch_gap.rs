@@ -1,13 +1,16 @@
 //! Bounded return visits authorized by unresolved durable epoch-gap demand.
 //!
 //! Reopening a retained goal lets the ordinary runner resume from its ledger
-//! cursor. A visit advances this separate durable backoff only after each source
-//! is covered or has failed off the admission frontier, at least one required
-//! source completed its sweep, and the group's releasable staging drained. Failure never certifies
-//! coverage; partial sweep progress cannot forgive the budget. Healthy periodic
-//! re-checks remain NIP-77-only. Storage begins a rejoined group's visit no
-//! lower than its rejoin's floor, so it never reopens what lay before the
-//! copy, and a visit completes from that floor.
+//! cursor. A non-final visit advances this separate durable backoff once each
+//! source is covered or has failed off the admission frontier, at least one
+//! required source completed its sweep (or all stopped pursuing), and the
+//! group's releasable staging drained; the final exhausting visit waits until
+//! every pursued required source covers its visit window or stops pursuing
+//! before parking `NeedsDeepRepair`. Failure never certifies coverage; partial
+//! sweep progress cannot forgive the budget. Healthy periodic re-checks remain
+//! NIP-77-only. Storage begins a rejoined group's visit no lower than its
+//! rejoin's floor, so it never reopens what lay before the copy, and a visit
+//! completes from that floor.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,6 +118,7 @@ pub(super) fn advance(
             // what lay before the copy is retired, never covered, so the visit
             // completes from the same floor.
             let copy_floor = app.recovery_copy_floor(&gap.group_id)?.unwrap_or(0);
+            let exhausted = gap.visits >= u64::from(policy.unit.break_after_no_progress);
             let mut complete = true;
             let mut answered = false;
             let mut any_pursued = false;
@@ -138,7 +142,9 @@ pub(super) fn advance(
                         ceiling,
                     )?;
                     answered |= covered;
-                    if !covered && admission.source_pursued(route, relay)? {
+                    if !covered
+                        && admission.source_pursued_in_window(route, relay, since, ceiling)?
+                    {
                         any_pursued = true;
                         if !admission.source_left_frontier(route, relay)? {
                             complete = false;
@@ -151,17 +157,20 @@ pub(super) fn advance(
             }
             // The host cleared genuinely resolved epochs before this turn.
             // Only this group's releasable history postpones completion;
-            // unrelated staging cannot starve its next visit. Failed sources
-            // do not obstruct a healthy sweep, and a transient outage while at
-            // least one source is still pursued leaves this visit in progress
-            // across backoff and restart. When every required source has
-            // stopped pursuing (broken without a probe, retired, or saturated),
+            // unrelated staging cannot starve its next visit. On non-final
+            // visits, failed or cooling-down sources do not obstruct a healthy
+            // sweep, and a transient outage while at least one source is still
+            // pursued leaves this visit in progress across backoff and restart.
+            // On the final exhausting visit, wait until every pursued required
+            // source has either covered its visit window or stopped pursuing
+            // (broken without a probe, retired, or saturated) so a transient
+            // sibling cooldown never parks the gap into `NeedsDeepRepair`
+            // prematurely. When every required source has stopped pursuing,
             // finish the visit so bounded backoff and eventual parking still
             // make progress instead of freezing `in_progress` forever.
-            if !complete || (!answered && any_pursued) {
+            if !complete || (exhausted && any_pursued) || (!answered && any_pursued) {
                 continue;
             }
-            let exhausted = gap.visits >= u64::from(policy.unit.break_after_no_progress);
             let shift = gap.visits.saturating_sub(1).min(63) as u32;
             let delay = policy
                 .unit
