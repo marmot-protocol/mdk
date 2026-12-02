@@ -228,9 +228,9 @@ tested in Rust, but it has no formal proof until the model includes it.
 - **Tamarin artifact:** lifecycle lemma
   - **What it means:** A canonicalization handoff, such as policy load, retained replay, missing anchor, `BeyondAnchor`,
     or app output, has the required evidence and mutation boundary.
-  - **Rust counterpart:** Engine integration tests in `crates/cgka-engine/tests/distributed_convergence.rs`, OpenMLS
-    replay tests in `crates/cgka-conformance-simulator/tests/openmls_replay_probe.rs`, and harness E2E coverage in
-    `crates/cgka-conformance-simulator/tests/canonical_scenarios.rs`.
+  - **Rust counterpart:** Engine integration tests in `crates/cgka-engine/tests/engine/distributed_convergence.rs`, OpenMLS
+    replay tests in `crates/cgka-conformance-simulator/tests/simulator/openmls_replay_probe.rs`, and harness E2E coverage in
+    `crates/cgka-conformance-simulator/tests/simulator/canonical_scenarios.rs`.
 
 - **Tamarin artifact:** delivery-order lemma
   - **What it means:** Reordered, delayed, and duplicate delivery after peeling is normalized before canonical output.

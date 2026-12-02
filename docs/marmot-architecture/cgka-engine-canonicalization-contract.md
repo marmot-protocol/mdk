@@ -558,4 +558,4 @@ contract model lives in
 model lives in
 [`formal/tamarin/distributed_convergence_v0.spthy`](../../formal/tamarin/distributed_convergence_v0.spthy) and includes
 the delivery-order robustness contract for the generated `convergence-e2e-delivery/v1` variants. The contract scenario
-tests live in `crates/cgka-conformance-simulator/tests/canonicalization_contract.rs`.
+tests live in `crates/cgka-conformance-simulator/tests/simulator/canonicalization_contract.rs`.

@@ -1401,10 +1401,10 @@ jobs:
           shared-key: relay-runtime
 
       - name: Verify relay runtime shard coverage
-        run: bash scripts/check_ci_partitions.sh count:2 -p marmot-app --test relay_runtime --test startup_hydration --features test-policy-overrides --locked --profile ci -E 'binary(relay_runtime)'
+        run: bash scripts/check_ci_partitions.sh count:2 -p marmot-app --test relay_runtime --test app --features test-policy-overrides --locked --profile ci -E 'binary(relay_runtime)'
 
       - name: Archive relay runtime tests
-        run: python3 scripts/ci_runner.py run relay-runtime-build -- cargo nextest archive -p marmot-app --test relay_runtime --test startup_hydration --features test-policy-overrides --locked --profile ci --archive-file tests.tar.zst
+        run: python3 scripts/ci_runner.py run relay-runtime-build -- cargo nextest archive -p marmot-app --test relay_runtime --test app --features test-policy-overrides --locked --profile ci --archive-file tests.tar.zst
 
       - name: Verify and describe test archive
         run: python3 scripts/ci_runner.py manifest tests.tar.zst
@@ -1497,7 +1497,7 @@ jobs:
 
       - name: Run held peer-index upgrade lookup
         if: matrix.partition == 1
-        run: python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile default --retries 0 -E 'binary(startup_hydration) & test(=existing_direct_conversation_is_not_a_miss_while_upgrade_backfill_is_held)'
+        run: python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile default --retries 0 -E 'binary(app) & test(=startup_hydration::existing_direct_conversation_is_not_a_miss_while_upgrade_backfill_is_held)'
 
       - name: Upload runner diagnostics
         if: always()
@@ -1636,7 +1636,7 @@ jobs:
           shared-key: simulator-tests
 
       - name: Verify simulator smoke shard coverage
-        run: bash scripts/check_ci_partitions.sh count:2 -p cgka-conformance-simulator --locked --profile ci -E "$(just --evaluate simulator-smoke-filter) and not binary(offline_catchup_regression)"
+        run: bash scripts/check_ci_partitions.sh count:2 -p cgka-conformance-simulator --locked --profile ci -E "$(just --evaluate simulator-smoke-filter) and not (binary(simulator) & test(/^offline_catchup_regression::/))"
 
       - name: Archive default-feature simulator tests
         run: python3 scripts/ci_runner.py run conformance-build -- cargo nextest archive -p cgka-conformance-simulator --locked --profile ci --archive-file simulator.tar.zst
@@ -1750,10 +1750,10 @@ jobs:
             case "$1" in
               smoke-*)
                 "${nextest[@]}" --profile ci --partition "count:${1#smoke-}/2" \
-                  -E "$(just --evaluate simulator-smoke-filter) and not binary(offline_catchup_regression)"
+                  -E "$(just --evaluate simulator-smoke-filter) and not (binary(simulator) & test(/^offline_catchup_regression::/))"
                 ;;
               offline-history)
-                "${nextest[@]}" --profile ci -E 'binary(=offline_catchup_regression)'
+                "${nextest[@]}" --profile ci -E 'binary(=simulator) & test(/^offline_catchup_regression::/)'
                 ;;
               process)
                 "${nextest[@]}" --profile ci \
@@ -1761,8 +1761,8 @@ jobs:
                 ;;
               models)
                 local status=0
-                for binary in route_assurance independent_reference_model lifecycle_model mutation_adequacy protocol_decision_gate semantic_reduction; do
-                  "${nextest[@]}" --profile ci -E "binary(=$binary)" || status=1
+                for module in route_assurance independent_reference_model lifecycle_model mutation_adequacy protocol_decision_gate semantic_reduction; do
+                  "${nextest[@]}" --profile ci -E "binary(=convergence_verification) & test(/^${module}::/)" || status=1
                 done
                 return "$status"
                 ;;

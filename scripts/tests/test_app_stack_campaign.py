@@ -77,7 +77,8 @@ class CampaignTests(unittest.TestCase):
     def test_process_canary_uses_the_preserved_production_node(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            task = {"id": "process-canary", "kind": "test", "binary": "app_generated_variance",
+            task = {"id": "process-canary", "kind": "test", "binary": "app_runtime_journeys",
+                    "test": "app_generated_variance::seeded_recovery_schedule_survives_real_process_kills",
                     "command": ["test-binary"], "timeout": 1200}
 
             def fake_run(_command, directory, env, _timeout):
@@ -140,14 +141,17 @@ class CampaignTests(unittest.TestCase):
         options = campaign.parse_args(["unused", *args])
         executables = {name: name for name in (*campaign.TEST_BINARIES, "cgka-conformance-campaign")}
         inventory = {
-            "app_runtime_journeys": ["public_app_01_bidirectional_messaging", "public_app_1024_message_backlog_recovers_completely"],
-            "app_runtime_interaction_journeys": [
-                "public_app_13_offline_removal_then_rejoin_preserves_history",
-                "public_app_14_two_groups_recover_without_starving_live_traffic",
-                "public_app_11_manual_self_update_advances_every_member", campaign.RACE_DIAGNOSTIC],
-            "public_app_families": ["public_backlog_recovery_restart_strict_canary"],
+            "app_runtime_journeys": [
+                "public_app_01_bidirectional_messaging",
+                "public_app_1024_message_backlog_recovers_completely",
+                "app_runtime_interaction_journeys::public_app_13_offline_removal_then_rejoin_preserves_history",
+                "app_runtime_interaction_journeys::public_app_14_two_groups_recover_without_starving_live_traffic",
+                "app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member",
+                campaign.RACE_DIAGNOSTIC,
+                "public_app_families::public_backlog_recovery_restart_strict_canary",
+                "app_generated_variance::seeded_recovery_schedule_survives_real_process_kills",
+            ],
             "process_orchestrator": [*campaign.APP_ROUTE_TESTS, "unrelated_process_test"],
-            "app_generated_variance": ["seeded_recovery_schedule_survives_real_process_kills"],
         }
         return campaign.make_plan(options, executables, inventory)
 
@@ -178,12 +182,21 @@ class CampaignTests(unittest.TestCase):
         tasks = self.plan()
         batches = campaign.execution_batches(tasks, 2)
         self.assertEqual(batches[0][1], 2)
-        self.assertTrue(all(task.get("binary") != "process_orchestrator" for task in batches[0][0]))
+        self.assertTrue(all(
+            task.get("binary") != "process_orchestrator"
+            and task.get("test") != "app_generated_variance::seeded_recovery_schedule_survives_real_process_kills"
+            for task in batches[0][0]
+        ))
         self.assertEqual(len(batches), 3)
-        self.assertEqual(batches[1][1], 1)
-        self.assertEqual(len(batches[1][0]), 1)
-        self.assertEqual(batches[2][1], 1)
-        self.assertEqual(batches[2][0][0]["test"], "seeded_recovery_schedule_survives_real_process_kills")
+        self.assertEqual([concurrency for _, concurrency in batches[1:]], [1, 1])
+        self.assertEqual([len(batch) for batch, _ in batches[1:]], [1, 1])
+        self.assertEqual(
+            {batches[1][0][0]["test"], batches[2][0][0]["test"]},
+            {
+                "four_party_cross_route_recovery_app_runtime_matches_unified_route",
+                "app_generated_variance::seeded_recovery_schedule_survives_real_process_kills",
+            },
+        )
         self.assertEqual(sum(len(batch) for batch, _ in batches), len(tasks))
 
     def test_invalid_resource_and_seed_arguments_are_rejected(self):

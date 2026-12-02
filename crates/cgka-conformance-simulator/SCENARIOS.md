@@ -9,13 +9,13 @@ what trouble it introduces, and what result the engine is supposed to produce.
 
 Portable vectors live in `vectors/*.json`. They are the cross-implementation cases.
 
-Rust-only harness scenarios live in `tests/canonical_scenarios.rs`. They cover engine behavior that still needs direct
+Rust-only harness scenarios live in `tests/simulator/canonical_scenarios.rs`. They cover engine behavior that still needs direct
 harness access.
 
 Generated families live in `src/family.rs`. They produce seeded adversarial `ScenarioSpec` cases. Promote one into
 `vectors/` only when it should become a stable named contract.
 
-Report and mechanics checks live in `tests/report_runner.rs` and `tests/canonical_scenarios.rs`. They check the
+Report and mechanics checks live in `tests/simulator/report_runner.rs` and `tests/simulator/canonical_scenarios.rs`. They check the
 simulator tooling itself.
 
 ## Portable Scenario Vectors
@@ -367,7 +367,7 @@ These are the scenarios another implementation should be able to load from JSON 
 - Expected: the Welcome supersedes the stale live OpenMLS state, evicted-era retained snapshots are skipped as peel
   sources instead of failing ingest with `UseAfterEviction`, and all three clients converge at epoch 3 with Carol's
   post-rejoin payload delivered. The Rust regression for this shape is
-  `removed_member_rejoins_via_fresh_welcome` in `tests/canonical_scenarios.rs`.
+  `removed_member_rejoins_via_fresh_welcome` in `tests/simulator/canonical_scenarios.rs`.
 
 ### `incremental-growth/v1`
 
@@ -432,14 +432,14 @@ These are the scenarios another implementation should be able to load from JSON 
   the post-join redelivery must not be misclassified as a duplicate of terminal input.
 - Expected: Dave joins at epoch 2, applies the redelivered commits to reach epoch 4, and sends the first post-join
   application message; all three clients converge on the tip. The Rust regression for this shape is
-  `late_welcome_join_catches_up_via_redelivered_commits` in `tests/canonical_scenarios.rs`, and
+  `late_welcome_join_catches_up_via_redelivered_commits` in `tests/simulator/canonical_scenarios.rs`, and
   `commit_missing_proposal_defers_and_applies_after_proposal_backfill` pins the sibling missing-proposal deferral.
 
 ## Incident-Replay Vectors
 
 These vectors were synthesized from forensic exports of real incidents by the former `incident-replay` adapter (removed
 with the audit service those exports came from), then verified against the simulator before they were committed. They live under `vectors/incidents/`, and
-`canonical_vector_fixtures_match_generated_traces` in `tests/canonical_scenarios.rs` runs them alongside the top-level
+`canonical_vector_fixtures_match_generated_traces` in `tests/simulator/canonical_scenarios.rs` runs them alongside the top-level
 portable vectors.
 
 ### `fork-recovery-incident/v1`
@@ -665,7 +665,7 @@ These are real simulator scenarios that are still tied to Rust harness details.
 - Reason: this is production-shaped Nostr-wrapper and multi-client coverage; the 250ms blocked-peeler timing boundary
   remains a deterministic engine integration test rather than a portable protocol assertion.
 
-### Asymmetric relay release (`tests/asymmetric_relay_release.rs`)
+### Asymmetric relay release (`tests/simulator/asymmetric_relay_release.rs`)
 
 - Setup: Carol is offline while Alice and Bob produce history. Relay A holds every event except a chosen set that only
   relay B holds. Carol is released on A's coverage, ingesting A's events oldest first, and B's events arrive afterwards.
@@ -679,7 +679,7 @@ These are real simulator scenarios that are still tied to Rust harness details.
 - Sweeps: ignored tests walk each window and assert where it flips, including the sender ratchet's 1,000-generation
   forward distance, the deferred-peel row cap (with `test-policy-overrides`), and chain recovery stranding events 32
   epochs above a gap commit. Run them with
-  `cargo test -p cgka-conformance-simulator --features test-policy-overrides --test asymmetric_relay_release -- --ignored`.
+  `cargo test -p cgka-conformance-simulator --features test-policy-overrides --test simulator asymmetric_relay_release:: -- --ignored`.
 - Reason: these windows decide whether the recovery runner can release a held group on one relay's coverage (#2660).
 
 ## Generated Scenario Families
@@ -779,7 +779,7 @@ SQLCipher databases. Existing engine families and private oracles are unchanged.
   checkpoints, exact terminal payload multisets for all four participants, expected active profile/admin state,
   fresh sends by every survivor, and history persistence across reopen followed by another send. These are serialized
   recovery journeys, not crash races or a proof of engine-private quiescence. Real relay timing is not seed-controlled.
-- **Maintained tests:** `tests/public_app_families.rs` pins determinism, prefix stability, required interactions,
+- **Maintained tests:** `tests/app_runtime_journeys/public_app_families.rs` pins determinism, prefix stability, required interactions,
   capability rejection for private assertions, and explicit socket canaries whose oracles reject missing/duplicate
   messages and incorrect public state. Run and campaign commands are in `APP_PATH_COVERAGE.md`.
 
@@ -1095,7 +1095,7 @@ resource error instead of spinning.
 eight-round `seed=9101`, `case_index=11` regression from mdk#1671. The latter requires a selected path that spans
 several epochs to leave every intermediate retained anchor available to the next frozen convergence generation.
 
-`tests/offline_catchup_regression.rs` replays a fixed 368-message reduction and the original 1,024-message workload
+`tests/simulator/offline_catchup_regression.rs` replays a fixed 368-message reduction and the original 1,024-message workload
 from generator 1, seed 17001, case 19, retaining all 16 commit rounds. Each uses `ProtocolProfile::Current` and
 encrypted file-backed storage, with reverse history and a natural-order control. The smaller reverse case previously
 stranded 125 messages after state converged because commit replay ran before the retained peel generation completed.
@@ -1109,7 +1109,7 @@ the large public app journey also writes `backlog-input.json` alongside its run 
 `MDK_OFFLINE_REGRESSION_ARTIFACTS` to retain expanded inputs and full engine reports in fresh private directories.
 The active decryptability probe drains bounded transport turns for messages published during convergence and
 requires publication evidence plus exact recipient delivery. Queued admission alone remains a failed probe.
-Run with `cargo test --release --locked -p cgka-conformance-simulator --test offline_catchup_regression`.
+Run with `cargo test --release --locked -p cgka-conformance-simulator --test simulator offline_catchup_regression::`.
 This engine-and-retained-relay regression does not establish app queue, SDK delivery, or relay pagination behavior.
 
 ### General Simulator Integrity Checks
@@ -1118,11 +1118,11 @@ These tests keep the simulator machinery honest.
 
 - `canonical_vector_fixtures_match_generated_traces` checks that every top-level JSON scenario vector still matches its
   expected trace or semantic outcomes.
-- `tests/report_runner.rs` checks CLI parsing, report JSON writing, fixture-candidate and restrictive failure-capsule
+- `tests/simulator/report_runner.rs` checks CLI parsing, report JSON writing, fixture-candidate and restrictive failure-capsule
   writing, exact transport capture, and pass/fail summaries.
-- `tests/failure_capsules.rs` checks the v1 schema/round trip, owner-only artifact modes, portable synthetic promotion,
+- `tests/simulator/failure_capsules.rs` checks the v1 schema/round trip, owner-only artifact modes, portable synthetic promotion,
   and exact recipient-checkpoint plus captured-commit replay. Omitting the captured commit must change the fingerprint.
-- `src/oracle.rs` and `tests/report_runner.rs` check that reports name their stimuli, expected behavior classes,
+- `src/oracle.rs` and `tests/simulator/report_runner.rs` check that reports name their stimuli, expected behavior classes,
   observed behavior classes, and weak-oracle warnings.
 - `virtual_time_is_capability_gated_serializable_and_dispatched` checks that `advance_time` round-trips through the
   portable scenario format, fails preflight for adapters without `virtual_time`, and dispatches the exact elapsed time.
@@ -1178,12 +1178,12 @@ These tests keep the simulator machinery honest.
   phase in the process summary schema.
 - `failed_campaign_capsule_contains_a_replayable_tick_witness` checks that a real report campaign exports a sensitive
   recipient checkpoint plus exact mailbox bytes and that both the replay API and report CLI reproduce its fingerprint.
-- `tests/generated_policy_cases.rs` checks that Tamarin-derived branch selector cases match the Rust selector across
+- `tests/simulator/generated_policy_cases.rs` checks that Tamarin-derived branch selector cases match the Rust selector across
   candidate orderings.
 
 ## Public app-path acceptance journeys
 
-`tests/app_runtime_journeys.rs` starts the public-runtime companion coverage with creation/bidirectional messaging,
+`tests/app_runtime_journeys/main.rs` starts the public-runtime companion coverage with creation/bidirectional messaging,
 profile edits, late join, removal, reopen/continued messaging, and a 12-message offline catch-up. Each uses a real
 local Nostr relay, encrypted participant databases, exact public payload multisets, shared public state, fresh
 messaging, and recipient restart persistence. These are ordinary smoke tests.
@@ -1221,7 +1221,7 @@ slow manual proofs.
 Commands, limits, and remaining coverage gaps are in
 [`APP_PATH_COVERAGE.md`](APP_PATH_COVERAGE.md).
 
-`tests/app_runtime_interaction_journeys.rs` adds interaction journeys the serialized public families cannot express:
+`tests/app_runtime_journeys/app_runtime_interaction_journeys.rs` adds interaction journeys the serialized public families cannot express:
 two groups on one device (traffic, a removal, and a reopen must not leak across groups, and the second invitation of the
 same member exercises a fresh KeyPackage), two admins saving different profile fields at the same instant, an invite
 racing a rename, a member removed while its device is closed (it must learn the removal from relay history, keep
@@ -1342,8 +1342,8 @@ every time. Keep production policy enabled (release, no `test-policy-overrides`)
 
 ```sh
 MDK_LARGE_APP_CASE=0 MDK_APP_JOURNEY_ARTIFACTS="$PWD/target/large-app-10-bulk-1" \
-  cargo test --release --locked -p cgka-conformance-simulator --test app_large_group \
-  large_group_app_canary -- --ignored --exact --nocapture
+  cargo test --release --locked -p cgka-conformance-simulator --test simulator \
+  app_large_group::large_group_app_canary -- --ignored --exact --nocapture
 ```
 
 Change the index to 1–5 for the other size/formation cases. The canary saves the exact input and report,
@@ -1366,7 +1366,7 @@ Set `MDK_RETAIN_FAILED_APP_FIXTURE=1` to retain stopped synthetic app roots on f
 relay events. These artifacts and roots contain sensitive replay material; keep them private, never commit them,
 and use copies for subsequent diagnosis. Retention does not claim a checkpoint taken before the failed action.
 
-`app_history_repair_diagnostic::large_app_history_prefix_diagnostic` is an ignored diagnostic target.
+`simulator/app_history_repair_diagnostic.rs::large_app_history_prefix_diagnostic` is an ignored diagnostic target.
 Set `MDK_APP_DIAGNOSTIC_INPUT` to the saved case-4 generated input, `MDK_SCENARIO_PROGRESS=1`, and
 `MDK_APP_JOURNEY_ARTIFACTS` to a nonexistent directory. It executes unchanged actions 0–254 and their
 assertions, then retains stopped roots and relay publications on either outcome. It preserves both the original

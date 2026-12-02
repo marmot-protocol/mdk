@@ -166,5 +166,5 @@ See [the first-increment generator and campaign guide](APP_RECOVERY_EXPANSION.md
 `public-app-retained-traffic/v1` add six opt-in selections per seed: invite/profile generator version 2,
 pressure version 4 and longevity version 2. The 48-cycle `public-app-longevity-extended/v1` is separately selected.
 The existing default 72-case campaign is unchanged; use `--catalog expansion`.
-`app_recovery_expansion.rs` checks replay, prefix stability, structural diversity,
+`simulator/app_recovery_expansion.rs` checks replay, prefix stability, structural diversity,
 required interactions and rejection of missing/refused recovery evidence.

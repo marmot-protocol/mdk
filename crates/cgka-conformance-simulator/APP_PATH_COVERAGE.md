@@ -3,7 +3,7 @@
 ## Large offline catch-up regression
 
 `public_app_1024_message_backlog_recovers_completely` in
-[`tests/app_runtime_journeys.rs`](tests/app_runtime_journeys.rs) is the original maintained public regression.
+[`tests/app_runtime_journeys/main.rs`](tests/app_runtime_journeys/main.rs) is the original maintained public regression.
 `public_app_1024_message_backlog_with_extra_epochs_recovers_completely` adds two public profile updates while
 the recipient is offline, before the same workload. This variant reproduced retry-budget release followed by
 blocked app redelivery in #1721; it requires the same complete recovery contract. Each run records its extra
@@ -307,7 +307,7 @@ and call the original scenario covered.
 
 ## Interaction journeys
 
-`tests/app_runtime_interaction_journeys.rs` uses the same harness and evidence layout and covers interactions the
+`tests/app_runtime_journeys/app_runtime_interaction_journeys.rs` uses the same harness and evidence layout and covers interactions the
 serialized generated families cannot express. `AppRuntimeHarness::race_mutations` issues several public commands from
 different participants at the same instant, so each device commits against its own current epoch; a rejected command
 may already have reached the relay, so only accepted publications are correlated strictly in that case.
@@ -338,12 +338,12 @@ inconclusive evidence. Required coverage of invitation recovery is the determini
 Run the default journeys the way the conformance CI job does, or serially with retained evidence:
 
 ```sh
-cargo nextest run -p cgka-conformance-simulator --locked --profile ci --test app_runtime_interaction_journeys
+cargo nextest run -p cgka-conformance-simulator --locked --profile ci --test app_runtime_journeys -E 'test(/^app_runtime_interaction_journeys::/)'
 ```
 
 ```sh
 MDK_APP_JOURNEY_ARTIFACTS="$PWD/target/app-interaction-evidence" \
-cargo test --release --locked -p cgka-conformance-simulator --test app_runtime_interaction_journeys -- \
+cargo test --release --locked -p cgka-conformance-simulator --test app_runtime_journeys app_runtime_interaction_journeys:: -- \
   --test-threads=1 --nocapture
 ```
 
@@ -370,7 +370,7 @@ Journey 08 now requires both edits in the settled state. The loser publishes its
 convergence pass, about 1.1 s after the supersession, so members can agree on the winner-only state for longer than
 the harness's 1 s quiet window; the journey settles again while a missing accepted edit's latest notice is `Reissued`,
 inside the same 60 s budget. `crates/marmot-app/tests/relay_runtime.rs` races two admins
-on a real relay for the re-issued and the conflict outcome, and `crates/cgka-engine/tests/distributed_convergence.rs`
+on a real relay for the re-issued and the conflict outcome, and `crates/cgka-engine/tests/engine/distributed_convergence.rs`
 pins the field rule, the bounded re-issue, and the horizon garbage collection.
 
 ### Fixed scheduling gap: wake the runtime for a peer's voluntary leave (#1736)
@@ -507,9 +507,9 @@ Run the ordinary generator/capability checks, then the explicit real-socket cana
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families -- --test-threads=1
+  --test app_runtime_journeys public_app_families:: -- --test-threads=1
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families -- --ignored --test-threads=1
+  --test app_runtime_journeys public_app_families:: -- --ignored --test-threads=1
 ```
 
 For broader execution, build the campaign binary, run one file-backed case per family as a canary, and then widen
@@ -611,7 +611,7 @@ messaging by the revoked administrator. Its explicit strict canary is:
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families public_admin_handoff_strict_canary -- --ignored --exact
+  --test app_runtime_journeys public_app_families::public_admin_handoff_strict_canary -- --ignored --exact
 ```
 
 The default contract tests include this family in replay, seed variation, prefix and capability checks. The socket
@@ -660,9 +660,9 @@ The first two explicit canaries are:
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families public_admin_churn_strict_canary -- --ignored --exact
+  --test app_runtime_journeys public_app_families::public_admin_churn_strict_canary -- --ignored --exact
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families public_late_join_strict_canary -- --ignored --exact
+  --test app_runtime_journeys public_app_families::public_late_join_strict_canary -- --ignored --exact
 ```
 
 For the full six-case catalogs, use the isolated campaign runner with `--storage file --case-timeout-secs 900`

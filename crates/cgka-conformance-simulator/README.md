@@ -64,14 +64,14 @@ from TLA+, single-rule mutation adequacy, and a route-assurance inventory. The T
 | Layer | Files | What it catches |
 | --- | --- | --- |
 | Scenario registry | [`SCENARIOS.md`](SCENARIOS.md) | Human-readable setup, fault shape, and expected outcome for each scenario |
-| Scripted scenarios | [`tests/canonical_scenarios.rs`](tests/canonical_scenarios.rs) | Known multi-client flows and named regressions |
+| Scripted scenarios | [`tests/simulator/canonical_scenarios.rs`](tests/simulator/canonical_scenarios.rs) | Known multi-client flows and named regressions |
 | Vector fixtures | [`vectors/`](vectors/) | Portable conformance cases that other implementations can run |
 | Generated families | [`src/family.rs`](src/family.rs) and sibling `*_family.rs`, report CLI | Seeded adversarial cases, report artifacts, fixture candidates |
 | Oracle coverage | [`src/oracle.rs`](src/oracle.rs), report CLI | Which stimuli ran, which behaviors were expected, which were observed |
 | Property tests | [`tests/proptest_invariants.rs`](tests/proptest_invariants.rs), [`PROPERTY_TESTS.md`](PROPERTY_TESTS.md) | Invariants over many generated inputs |
-| Replay probes | [`tests/openmls_replay_probe.rs`](tests/openmls_replay_probe.rs) | Byte-first OpenMLS replay and fixture materialization |
-| Independent reference model | [`src/reference_convergence.rs`](src/reference_convergence.rs), [`tests/independent_reference_model.rs`](tests/independent_reference_model.rs) | Drift in authentication/authorization filtering, dependency closure, branch scoring, dispositions, and selector order |
-| Lifecycle model checking | [`formal/liveness`](../../formal/liveness/), [`src/lifecycle_model.rs`](src/lifecycle_model.rs), [`tests/lifecycle_model.rs`](tests/lifecycle_model.rs) | Missing input-closure/fairness assumptions, frozen-pass loss across restart, unequal-history settlement, unrepaired resource failure, losing-branch joiner recovery |
+| Replay probes | [`tests/simulator/openmls_replay_probe.rs`](tests/simulator/openmls_replay_probe.rs) | Byte-first OpenMLS replay and fixture materialization |
+| Independent reference model | [`src/reference_convergence.rs`](src/reference_convergence.rs), [`tests/convergence_verification/independent_reference_model.rs`](tests/convergence_verification/independent_reference_model.rs) | Drift in authentication/authorization filtering, dependency closure, branch scoring, dispositions, and selector order |
+| Lifecycle model checking | [`formal/liveness`](../../formal/liveness/), [`src/lifecycle_model.rs`](src/lifecycle_model.rs), [`tests/convergence_verification/lifecycle_model.rs`](tests/convergence_verification/lifecycle_model.rs) | Missing input-closure/fairness assumptions, frozen-pass loss across restart, unequal-history settlement, unrepaired resource failure, losing-branch joiner recovery |
 | Mutation adequacy | [`src/mutation_adequacy.rs`](src/mutation_adequacy.rs), [`MUTATION_MATRIX.md`](MUTATION_MATRIX.md) | Verification layers that agree with production only because both omit or share the same faulty rule |
 | Route assurance | [`src/route_assurance.rs`](src/route_assurance.rs), [`CONVERGENCE_ROUTE_MATRIX.md`](CONVERGENCE_ROUTE_MATRIX.md) | Production decision routes without independent model, mutation, or campaign ownership |
 | Public app catalog | [`APP_SCENARIO_INVENTORY.md`](APP_SCENARIO_INVENTORY.md), [`APP_PATH_COVERAGE.md`](APP_PATH_COVERAGE.md) | Behavior visible only through the production app runtime, real relay, and encrypted roots |
@@ -113,15 +113,15 @@ cargo test -p cgka-conformance-simulator
 cargo test -p cgka-conformance-simulator --features conformance-slow
 
 # Adversarial reliability catalog and small headline regressions.
-cargo test -p cgka-conformance-simulator --test adversarial_reliability_campaigns
+cargo test -p cgka-conformance-simulator --test convergence_verification adversarial_reliability_campaigns::
 
 # Deliberately slow offline, mixed-traffic, and self-update campaigns.
-cargo test -p cgka-conformance-simulator --test adversarial_reliability_campaigns \
-  -- --ignored --nocapture
+cargo test -p cgka-conformance-simulator --test convergence_verification \
+  adversarial_reliability_campaigns:: -- --ignored --nocapture
 
 # Test-only one-variable policy curves around fixed retained inputs/horizons.
 cargo test -p cgka-conformance-simulator --features test-policy-overrides \
-  --test policy_sweeps
+  --test convergence_verification policy_sweeps::
 ```
 
 `test-policy-overrides` also switches the app harness's default constructor to an instant-settlement test default, so
@@ -645,7 +645,7 @@ page-cache-sensitive lower bound that can stay zero when writes hit cache, unava
 logical-write counter. Generated artifacts are private-by-construction and belong under `target/` or another ignored
 private location.
 
-Policy sweeps (`--features test-policy-overrides --test policy_sweeps`) are experiments, not configuration. They clone
+Policy sweeps (`--features test-policy-overrides --test convergence_verification policy_sweeps::`) are experiments, not configuration. They clone
 one retained symbolic input, hold current tip, anchor, time, and every non-selected policy value fixed, then vary one
 constant and emit a curve plus named rejected boundary values. The runner never writes a production policy.
 Pass-partition invariance is tested separately with the same retained horizon; witness expiry, deferred-commit
@@ -702,7 +702,7 @@ and `cgka-policy-casegen` (bounded policy cases shared with Tamarin; `just polic
 | Question | Where |
 | --- | --- |
 | Does this single engine method behave correctly? | `crates/cgka-engine/tests/*.rs` |
-| Do N engines converge under FIFO delivery? | [`tests/canonical_scenarios.rs`](tests/canonical_scenarios.rs) |
+| Do N engines converge under FIFO delivery? | [`tests/simulator/canonical_scenarios.rs`](tests/simulator/canonical_scenarios.rs) |
 | Does this hold for _any_ sequence of N intents? | [`tests/proptest_invariants.rs`](tests/proptest_invariants.rs) |
 | What happens under reorder, partition, or replay? | A new scripted scenario; extend the proptest strategies once the case is concrete |
 | Can another implementation reproduce this behavior? | A JSON fixture in [`vectors/`](vectors/) |
@@ -718,7 +718,7 @@ and `cgka-policy-casegen` (bounded policy cases shared with Tamarin; `just polic
   interrupted convergence state. Recovery when required local records are genuinely missing or corrupted is future
   work.
 - Scenarios whose contract is *which* tick settles a pass cannot become portable vectors yet: the multi-process subject
-  has no virtual clock. They stay in `tests/canonical_scenarios.rs`.
+  has no virtual clock. They stay in `tests/simulator/canonical_scenarios.rs`.
 - **Public runtime history-repair observations.** The app/process adapter records a repair that stops only because
   exhaustive coverage is unproven, or that searched only the retained window, in
   `local.history_repairs_without_coverage`; the standalone node adapter uses the same classifier and records

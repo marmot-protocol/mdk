@@ -42,10 +42,10 @@ cargo build --release --locked -p cgka-conformance-simulator \
 RUST_MIN_STACK=4194304 target/release/cgka-conformance-campaign \
   --family public-app-stateful-recovery/v1 --seed 7 --cases 1 \
   --storage file --case-timeout-secs 900 --out target/app-stateful-canary-1
-cargo test --locked -p cgka-conformance-simulator --test app_generated_variance
+cargo test --locked -p cgka-conformance-simulator --test app_runtime_journeys app_generated_variance::
 # Separate process-kill validation, including the strict public oracle:
-cargo test --release --locked -p cgka-conformance-simulator --test app_generated_variance \
-  seeded_recovery_schedule_survives_real_process_kills -- --ignored --exact
+cargo test --release --locked -p cgka-conformance-simulator --test app_runtime_journeys \
+  app_generated_variance::seeded_recovery_schedule_survives_real_process_kills -- --ignored --exact
 ```
 
 A concurrent-call refusal or a relay interruption with no live socket is an unexercised stimulus;
@@ -75,7 +75,7 @@ contain sensitive state and must remain owner-only and uncommitted.
 
 ```sh
 cargo test --release --locked -p cgka-conformance-simulator \
-  --test app_history_repair_diagnostic saved_app_recovery_diagnostic -- --ignored --exact
+  --test simulator app_history_repair_diagnostic::saved_app_recovery_diagnostic -- --ignored --exact
 ```
 
 To recheck retained process evidence without executing its workload again, build
@@ -225,7 +225,7 @@ For `large-group-pressure/v1`, six consecutive cases form one size block, ordere
 50, 64, 100, 128, then 200 members. Cases `0..17` cover the 10/16/20-member blocks, `18..35` cover 32/50/64, and
 `36..53` cover 100/128/200. Use `--cases 6` for the 10-member six-arm smoke run, `--cases 24` through the 32-member
 anchor, `--cases 36` through the 64-member anchor, and `--cases 54` only as a deliberately budgeted complete catalog.
-Run `cargo test -p cgka-conformance-simulator --test large_group_family --locked` for the ordinary 10-member
+Run `cargo test -p cgka-conformance-simulator --test simulator large_group_family:: --locked` for the ordinary 10-member
 application and retained-join canaries. Prefer the isolated file-backed campaign runner for broader execution;
 generator tests already compile all 54 shapes without running the expensive large/xlarge blocks.
 For example, select only the 100- and 200-member bulk arms with `--case-index 36 --case-index 48` and a fresh

@@ -1290,7 +1290,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   transaction and publish it from the worker at one of two points. Received and other summarized updates go out
   through the operation's summary once the operation returns. A local send publishes its own projection earlier,
   from the in-command `on_local_projection` callback, right after its record call has committed. A host may close
-  storage the moment it shows an update. `tests/group_activity_reactions.rs` closes right after a live
+  storage the moment it shows an update. `tests/app/group_activity_reactions.rs` closes right after a live
   reaction and reads the store before any runtime starts (mdk#2345). Tests that wait on a live timeline must match the
   exact expected state: a timeline also carries its own account's changes, so "any reaction" can match a stale one.
 - Keep legacy message-format promotion after account readiness and bounded to
@@ -1584,7 +1584,7 @@ than replaying those matrices here.
 ```sh
 cargo test -p marmot-app
 # Partial-summary cases on the production default, including live ingress:
-cargo nextest run -p marmot-app --test partial_sync_summary --features test-support,test-policy-overrides
+cargo nextest run -p marmot-app --test app -E 'test(/^partial_sync_summary::/)' --features test-support,test-policy-overrides
 # Accelerated recovery/retry scenarios (also enabled by workspace CI):
 cargo test -p marmot-app --features test-policy-overrides
 # Opt-in OTLP exporter wire encoding and push (heavy deps behind a feature):

@@ -159,5 +159,5 @@ order and the roles agents most often need.
 
   ```sh
   just convergence-ledger-gate
-  cargo test -p cgka-conformance-simulator --test protocol_decision_gate
+  cargo test -p cgka-conformance-simulator --test convergence_verification protocol_decision_gate::
   ```

@@ -445,7 +445,7 @@ rg -n \
   --glob '!docs/marmot-architecture/convergence-reliability-plan.md'
 
 cargo test -p cgka-engine --test convergence_policy_pin
-cargo test -p cgka-engine --features test-policy-overrides --test distributed_convergence
+cargo test -p cgka-engine --features test-policy-overrides --test engine distributed_convergence::
 just convergence-ledger-gate
 just tamarin
 just fast-ci
@@ -1043,8 +1043,10 @@ Milestone 5 verification:
 
 ```sh
 cargo test -p cgka-conformance-simulator \
-  --test app_runtime_adapter \
-  --test node_protocol \
+  --test app_runtime_journeys app_runtime_adapter::
+cargo test -p cgka-conformance-simulator \
+  --test simulator node_protocol::
+cargo test -p cgka-conformance-simulator \
   --test process_orchestrator
 cargo clippy -p cgka-conformance-simulator --all-targets -- -D warnings
 just fast-ci
