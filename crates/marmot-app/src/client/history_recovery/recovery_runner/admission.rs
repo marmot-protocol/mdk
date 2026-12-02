@@ -726,9 +726,6 @@ impl<'t> Admission<'t> {
         since: u64,
         ceiling: u64,
     ) -> StorageResult<bool> {
-        if since > ceiling {
-            return Ok(false);
-        }
         let turn = self.turn;
         let unit = turn.app.recovery_unit(&route.route, relay)?;
         if unit

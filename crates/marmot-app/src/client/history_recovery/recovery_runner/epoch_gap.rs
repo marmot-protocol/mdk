@@ -119,6 +119,10 @@ pub(super) fn advance(
             // completes from the same floor.
             let copy_floor = app.recovery_copy_floor(&gap.group_id)?.unwrap_or(0);
             let exhausted = gap.visits >= u64::from(policy.unit.break_after_no_progress);
+            let final_wait_deadline = gap
+                .visit_until_seconds
+                .saturating_add(policy.unit.backoff_cap_seconds);
+            let wait_for_siblings = exhausted && turn.now < final_wait_deadline;
             let mut complete = true;
             let mut answered = false;
             let mut any_pursued = false;
@@ -161,14 +165,21 @@ pub(super) fn advance(
             // visits, failed or cooling-down sources do not obstruct a healthy
             // sweep, and a transient outage while at least one source is still
             // pursued leaves this visit in progress across backoff and restart.
-            // On the final exhausting visit, wait until every pursued required
-            // source has either covered its visit window or stopped pursuing
-            // (broken without a probe, retired, or saturated) so a transient
-            // sibling cooldown never parks the gap into `NeedsDeepRepair`
-            // prematurely. When every required source has stopped pursuing,
-            // finish the visit so bounded backoff and eventual parking still
-            // make progress instead of freezing `in_progress` forever.
-            if !complete || (exhausted && any_pursued) || (!answered && any_pursued) {
+            // On the final exhausting visit, wait up to one full
+            // `backoff_cap_seconds` from the visit's durable start
+            // (`visit_until_seconds`) for pursued required sources to cover the
+            // visit window or stop pursuing (broken without a probe, retired,
+            // or saturated), so a transient sibling cooldown never parks the
+            // gap into `NeedsDeepRepair` prematurely while a permanently dead
+            // sibling relay cannot wedge the group indefinitely once a healthy
+            // required relay has answered. When every required source has
+            // stopped pursuing, finish the visit so bounded backoff and
+            // eventual parking still make progress instead of freezing
+            // `in_progress` forever.
+            if !complete || (any_pursued && (wait_for_siblings || !answered)) {
+                if complete && answered && any_pursued && wait_for_siblings {
+                    next = sooner(next, Some(final_wait_deadline));
+                }
                 continue;
             }
             let shift = gap.visits.saturating_sub(1).min(63) as u32;
