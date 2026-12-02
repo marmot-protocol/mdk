@@ -657,6 +657,18 @@ fn shareable_relay(candidate: &str, published: bool) -> Option<RelayUrl> {
     {
         return None;
     }
+    if let Some(url::Host::Domain(host)) = url.host() {
+        // Local DNS names are not portable relay hints.
+        let host = host.trim_end_matches('.');
+        if !host.contains('.')
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+            || host == "home.arpa"
+            || host.ends_with(".home.arpa")
+        {
+            return None;
+        }
+    }
     RelaySafetyPolicy::default()
         .classify_endpoints(vec![candidate.to_owned()])
         .into_iter()

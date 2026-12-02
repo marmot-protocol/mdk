@@ -492,6 +492,7 @@ fn share_reference_follows_the_admitted_stream_version() {
             tag(&["d", "live"]),
             tag(&[
                 "relays",
+                "wss://relay.local/",
                 "wss://private.example/?key=value",
                 announced,
                 "wss://source.example/",
@@ -570,6 +571,23 @@ fn share_reference_follows_the_admitted_stream_version() {
         read_preview(&conn, &key).unwrap(),
         Some(PublicEventPreview::Present { share_reference: Some(cached), .. }) if cached == link
     ));
+}
+
+#[test]
+fn sharing_omits_local_only_relay_hostnames() {
+    for relay in [
+        "wss://relay.local/",
+        "wss://relay",
+        "wss://Relay.Local./",
+        "wss://relay.localhost./",
+        "wss://relay.internal",
+        "wss://home.arpa",
+        "wss://relay.home.arpa.",
+    ] {
+        assert_eq!(shareable_relay(relay, false), None, "{relay}");
+        assert_eq!(shareable_relay(relay, true), None, "{relay}");
+    }
+    assert!(shareable_relay("wss://relay.local.example", false).is_some());
 }
 
 #[test]
