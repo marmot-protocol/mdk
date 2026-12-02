@@ -50,7 +50,9 @@ use super::{
     RuntimeMessageReceived, RuntimeProjectionUpdate, RuntimeSharedServices,
     runtime_shutdown_requested, wait_for_runtime_shutdown,
 };
-use crate::client::history_recovery::recovery_runner::host::{SpawnedRunner, next_runner_turn};
+use crate::client::history_recovery::recovery_runner::host::{
+    RunnerTurn, RunnerTurnKind, SpawnedRunner, next_runner_turn,
+};
 use crate::client::read_state::{ReadStateReader, ReadStateSender, UploadsInFlight};
 use crate::client::{
     CommittedSyncProgress, EncryptedMediaUploadFinish, PreparedGroupImageUploadStart,
@@ -2124,14 +2126,25 @@ async fn run_app_runtime_account_worker(
         if !client.has_pending_effect_projections()
             && let Some(turn) = recovery_runner.as_mut().and_then(SpawnedRunner::ready_turn)
         {
-            client.open_read_state_unit();
             #[cfg(feature = "app-performance-telemetry")]
             let _turn_unit = unit.time(UnitKind::RunnerTurn);
-            // A recovery turn can change what session maintenance owes, as
-            // the runner-turn arm's can.
-            maintenance_due_dirty = true;
-            crate::client::boxed(|| turn.serve(&mut client)).await;
-            publish_settled_recovery_copies(&mut client, &events, &account_id_hex, &account_label);
+            let is_debt = turn.kind() == RunnerTurnKind::Debt;
+            crate::client::boxed(|| {
+                serve_runner_turn(
+                    turn,
+                    &mut client,
+                    &events,
+                    &account_id_hex,
+                    &account_label,
+                    &mut maintenance_due_dirty,
+                )
+            })
+            .await;
+            if is_debt {
+                #[cfg(test)]
+                client.note_read_state_runner_turn();
+                client.publish_pending_read_state();
+            }
         }
         // Native and runner admission may have advanced frames. Publish their
         // committed effects before live input.
@@ -3464,15 +3477,26 @@ async fn run_app_runtime_account_worker(
             // An idle worker waits for the runner's next turn here; the
             // loop's top serves one per pass while other work is ready.
             turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
-                client.open_read_state_unit();
                 #[cfg(feature = "app-performance-telemetry")]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
-                maintenance_due_dirty = true;
-                crate::client::boxed(|| turn.serve(&mut client)).await;
-                publish_settled_recovery_copies(&mut client, &events, &account_id_hex, &account_label);
+                #[cfg(test)]
+                client.note_read_state_runner_turn();
+                crate::client::boxed(|| {
+                    serve_runner_turn(
+                        turn,
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                        &mut maintenance_due_dirty,
+                    )
+                })
+                .await;
             }
             Ok(()) = recovery_catching_up.changed() => {
-                client.open_read_state_unit();
+                #[cfg(test)]
+                client.note_read_state_runner_turn();
+                client.mark_read_state_recovery();
                 client.history_recovery.owe_recovery_status();
                 publish_account_level_changes(&mut client, &events, &account_id_hex, &account_label);
             }
@@ -10401,6 +10425,38 @@ fn publish_client_pending_applied_summary(
     // here, and no account-level seam follows them until the next command.
     publish_device_group_changes(client, events, account_id_hex, account_label);
     publish_sign_in_changes(client, events, account_id_hex, account_label);
+}
+
+/// Serve one recovery runner turn and apply the narrowest `ReadState` dirty
+/// mark that covers what the turn can write (mdk#3941):
+/// - `Bookkeeping` / `Begin`: touch only runner ledger tables, never `ReadState`.
+/// - `Debt`: may touch `account_recovery_epoch_gaps` or `account_recovery_copies`,
+///   so mark recovery inputs and announce any settled rejoin copies.
+/// - `Admit`: ingests deliveries through `note_effects_for_read_state` (opening
+///   a full unit on non-plain/structural effects or errors), with a group
+///   recheck covering the rest, matching native admission.
+async fn serve_runner_turn(
+    turn: RunnerTurn,
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+    maintenance_due_dirty: &mut bool,
+) {
+    // A recovery turn can change what session maintenance owes.
+    *maintenance_due_dirty = true;
+    let kind = turn.kind();
+    turn.serve(client).await;
+    match kind {
+        RunnerTurnKind::Bookkeeping | RunnerTurnKind::Begin => {}
+        RunnerTurnKind::Debt => {
+            client.mark_read_state_recovery();
+            publish_settled_recovery_copies(client, events, account_id_hex, account_label);
+        }
+        RunnerTurnKind::Admit => {
+            client.mark_read_state_recheck();
+        }
+    }
 }
 
 /// After a runner turn: a turn that settled a changed copy may have raised or

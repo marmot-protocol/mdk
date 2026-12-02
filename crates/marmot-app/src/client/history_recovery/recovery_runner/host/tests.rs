@@ -2287,7 +2287,7 @@ async fn a_run_of_turns_never_starves_a_repairs_cancel() {
                         let _ = done.send(());
                     })
                 }),
-                ingests: false,
+                kind: super::RunnerTurnKind::Bookkeeping,
             };
             if sender.send(turn).await.is_err() || served.await.is_err() {
                 return None;
@@ -2814,6 +2814,277 @@ async fn connectivity_restored_wakes_idle_recovery_runner() {
         .await;
 
     runner.stop(&mut client).await;
+}
+
+/// Staged admission coalesces `refresh_group_routes` and `save_state` across a
+/// batch of plain messages into one checkpoint instead of one per event, while
+/// flushing immediately on structural (`routes_dirty`) events and preserving
+/// staged rows for retry if the batch-end save fails (mdk#3941).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failure() {
+    use nostr_relay_builder::prelude::{Event as RelayEvent, WritePolicy};
+
+    #[derive(Clone, Debug, Default)]
+    struct CaptureWrites(Arc<std::sync::Mutex<Vec<RelayEvent>>>);
+
+    impl WritePolicy for CaptureWrites {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a RelayEvent,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxedFuture<'a, PolicyResult> {
+            self.0.lock().unwrap().push(event.clone());
+            Box::pin(async { PolicyResult::Accept })
+        }
+    }
+
+    let captured = CaptureWrites::default();
+    let (_relay, url) = published_relay::relay_publishing_with(
+        RelayBuilder::default().write_policy(captured.clone()),
+        Some(500),
+    )
+    .await;
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let app = process_app(bob_dir.path(), &url);
+    let mut client = app.client("bob").await.unwrap();
+    client.publish_key_package().await.unwrap();
+    client.sync().await.unwrap();
+    drop(client);
+    app.inner.relay_plane.shutdown().await;
+
+    let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
+    let group = alice
+        .create_group_with_options(
+            "coalesce-admit",
+            &[bob.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let joined = one_shot_sync(bob_dir.path(), &url).await;
+    assert_eq!(joined.joined_groups, std::slice::from_ref(&group));
+
+    // Part 1: 5 plain messages admitted in one staged batch coalesce into 1
+    // checkpoint save instead of 5.
+    for index in 0..5 {
+        alice
+            .send(&group, format!("plain-{index}").as_bytes())
+            .await
+            .unwrap();
+    }
+    let route = alice
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|candidate| candidate.group_id.as_deref() == Some(group.as_slice()))
+        .unwrap()
+        .route;
+    let app = process_app(bob_dir.path(), &url);
+    let mut client = app.client("bob").await.unwrap();
+    let storage = app.account_storage("bob").unwrap().app_storage();
+    cover_inbox(&client, &storage);
+    // Uncover AFTER `app.client("bob")` opened so `LiveCoverage` sees the
+    // uncover mark advance and deterministically breaks the live tail for
+    // `route`, guaranteeing all 5 messages are swept and admitted in one batch.
+    storage
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            unix_now_seconds() - HOUR,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let telemetry = marmot_observability::PerformanceRecorder::default();
+    client.runtime_telemetry = Some(telemetry.clone());
+    let checkpoints = || {
+        telemetry
+            .snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|op| op.operation == crate::RuntimePerformanceOperation::ProjectionCheckpoint)
+            .map_or(0, |op| op.completed)
+    };
+    let before = checkpoints();
+    client.run_recovery_runner_pass().await.unwrap();
+    let plain_checkpoints = checkpoints() - before;
+    let plain_texts = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .map(|message| message.plaintext)
+        .collect::<Vec<_>>();
+    for index in 0..5 {
+        assert!(
+            plain_texts
+                .iter()
+                .any(|text| text == &format!("plain-{index}")),
+            "missing projected message plain-{index} (got {plain_texts:?}, checkpoints={plain_checkpoints})"
+        );
+    }
+    assert_eq!(
+        plain_checkpoints, 1,
+        "a 5-message plain staged admission batch must coalesce into 1 checkpoint save, got {plain_checkpoints}"
+    );
+    assert_eq!(
+        storage.staged_recovery_total().unwrap().events,
+        0,
+        "all 5 staged rows must settle once their coalesced seen-events commit"
+    );
+
+    // Part 2: mixed single `admit_staged` batch [plain, plain, structural
+    // Welcome (`routes_dirty == true`), plain] flushes immediately on the
+    // structural Welcome and once more at batch end (2 checkpoints total, not
+    // 4), installs the new group's route, and projects every message.
+    client.publish_key_package().await.unwrap();
+    captured.0.lock().unwrap().clear();
+    alice.send(&group, b"mixed-before-0").await.unwrap();
+    alice.send(&group, b"mixed-before-1").await.unwrap();
+    let group2 = alice
+        .create_group_with_options(
+            "joined-mid-batch",
+            &[bob.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    alice.send(&group, b"mixed-after-0").await.unwrap();
+    let raw_events = captured.0.lock().unwrap().clone();
+    let AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+    let mut mixed_deliveries = Vec::new();
+    for event in raw_events {
+        let kind = event.kind.as_u16();
+        if kind != 445 && kind != 1059 {
+            continue;
+        }
+        let event: nostr::prelude::Event =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        if let Some(deliveries) = host.deliveries(&url, event).await {
+            mixed_deliveries.extend(deliveries);
+        }
+    }
+    assert_eq!(
+        mixed_deliveries.len(),
+        4,
+        "expected [plain, plain, welcome, plain] deliveries"
+    );
+    let before = checkpoints();
+    let admit_task = tokio::spawn(async move { host.admit_staged(mixed_deliveries).await });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    let outcomes = admit_task
+        .await
+        .unwrap()
+        .expect("admit_staged returned outcomes");
+    let mixed_checkpoints = checkpoints() - before;
+    assert_eq!(
+        outcomes,
+        vec![Ok(super::super::admission::Admitted::Kept); 4]
+    );
+    let mixed_texts = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .map(|message| message.plaintext)
+        .collect::<Vec<_>>();
+    for expected in ["mixed-before-0", "mixed-before-1", "mixed-after-0"] {
+        assert!(
+            mixed_texts.iter().any(|text| text == expected),
+            "missing projected message {expected}"
+        );
+    }
+    assert_eq!(
+        mixed_checkpoints, 2,
+        "mixed batch [2 plain, 1 Welcome, 1 plain] must run 2 checkpoints (Welcome + batch end), got {mixed_checkpoints}"
+    );
+    assert_eq!(
+        app.group("bob", &hex::encode(group2.as_slice()))
+            .unwrap()
+            .expect("joined group record saved")
+            .profile
+            .name,
+        "joined-mid-batch"
+    );
+    assert!(
+        client
+            .routing
+            .snapshot()
+            .group_routes
+            .iter()
+            .any(|entry| entry.group_id == group2),
+        "mid-batch Welcome must refresh group routes immediately"
+    );
+
+    // Part 3: a transient save failure at the end of a deferred plain batch
+    // keeps staged rows in `account_recovery_staged` and commits their pending
+    // `seen_events` cleanly on the retry pass (even though `seen_events_index`
+    // already saw them in memory as `AlreadyHeld`).
+    alice.send(&group, b"retry-flush-0").await.unwrap();
+    alice.send(&group, b"retry-flush-1").await.unwrap();
+    storage
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            unix_now_seconds() - HOUR,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let faults = fault_connection(&client);
+    faults
+        .execute_batch(
+            "CREATE TRIGGER fail_batch_seen_save BEFORE INSERT ON seen_events
+             BEGIN SELECT RAISE(FAIL, 'injected batch flush failure'); END;",
+        )
+        .unwrap();
+    let _ = client.run_recovery_runner_pass().await;
+    assert_eq!(
+        storage.staged_recovery_total().unwrap().events,
+        2,
+        "failed batch flush must keep both unsaved rows staged"
+    );
+    assert!(
+        client.has_pending_recovered_batch_save(),
+        "failed batch flush must leave pending seen_events unsaved in memory"
+    );
+    faults
+        .execute_batch("DROP TRIGGER fail_batch_seen_save;")
+        .unwrap();
+    // Reset the runner's in-memory failure backoff (`paused_until`) while
+    // keeping the same `AppClient` (with its in-memory `seen_events_index` and
+    // unsaved `pending_seen_event_count`) so the retry exercises `AlreadyHeld`
+    // flushing the deferred checkpoint.
+    client.seat_in_place().await;
+    client.run_recovery_runner_pass().await.unwrap();
+    assert!(
+        !client.has_pending_recovered_batch_save(),
+        "retry pass must clear pending batch save state"
+    );
+    assert_eq!(
+        storage.staged_recovery_total().unwrap().events,
+        0,
+        "retry pass must flush pending seen_events and settle both staged rows"
+    );
+    let retry_texts = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .map(|message| message.plaintext)
+        .collect::<Vec<_>>();
+    assert!(retry_texts.iter().any(|text| text == "retry-flush-0"));
+    assert!(retry_texts.iter().any(|text| text == "retry-flush-1"));
+    drop(client);
+    app.inner.relay_plane.shutdown().await;
 }
 
 /// Sleep into the next wall-clock second. The ledger's clock is wall-clock

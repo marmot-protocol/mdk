@@ -67,7 +67,7 @@ use storage_sqlite::{SelfMembership, StoredGroupStanding};
 use tokio::sync::watch;
 
 use super::AppClient;
-use super::history_recovery::history_notices::reuse::RecoveryAnswer;
+use super::history_recovery::history_notices::reuse::{RecoveryAnswer, RecoveryInputs};
 use super::history_recovery::history_notices::{
     Fact, GroupFacts, GroupNotices, LiveFacts, RecoveryRead,
 };
@@ -799,6 +799,11 @@ pub(crate) struct ReadStateSender {
 pub(crate) struct PublishCounts {
     /// Publishes that found nothing marked and read nothing.
     skipped: std::sync::atomic::AtomicU64,
+    /// Publishes that rebuilt every account answer (`account_clean == false`).
+    full_builds: std::sync::atomic::AtomicU64,
+    /// Publishes that ran a scoped build with account answers kept
+    /// (`account_clean == true`, without falling back to a full build).
+    scoped_builds: std::sync::atomic::AtomicU64,
     /// Set by the receive or native-admission path when a delivery yields
     /// incoming messages; the next publish takes it and counts whether it
     /// kept the account answers (`delivery_account_clean`) or fell back to a
@@ -813,6 +818,13 @@ pub(crate) struct PublishCounts {
     /// Publishes right after a tagged wake turn that read: work of the same
     /// turn (a recovery runner turn, say) opened the unit.
     wake_read: std::sync::atomic::AtomicU64,
+    /// Set by a recovery-runner turn or `recovery_catching_up` arm; the next
+    /// publish takes it and classifies whether it skipped, stayed scoped, or
+    /// rebuilt every account answer (mdk#3941).
+    runner_turn_pending: AtomicBool,
+    runner_turn_skipped: std::sync::atomic::AtomicU64,
+    runner_turn_scoped: std::sync::atomic::AtomicU64,
+    runner_turn_full: std::sync::atomic::AtomicU64,
     /// Whether the latest publish's recovery read saw an idle runner survey
     /// (`Some` empty set) with no later survey landed since.
     recovery_surveyed_idle: AtomicBool,
@@ -828,6 +840,16 @@ impl PublishCounts {
 
     pub(crate) fn skipped(&self) -> u64 {
         self.skipped.load(Ordering::Acquire)
+    }
+
+    /// Publishes that rebuilt every account answer (`Scope::All` or fallback).
+    pub(crate) fn full_builds(&self) -> u64 {
+        self.full_builds.load(Ordering::Acquire)
+    }
+
+    /// Publishes that ran a scoped build while keeping account answers clean.
+    pub(crate) fn scoped_builds(&self) -> u64 {
+        self.scoped_builds.load(Ordering::Acquire)
     }
 
     /// Tagged message-delivery publishes that kept the account answers.
@@ -848,6 +870,21 @@ impl PublishCounts {
     /// Publishes right after a tagged wake turn that read.
     pub(crate) fn wake_read(&self) -> u64 {
         self.wake_read.load(Ordering::Acquire)
+    }
+
+    /// Tagged runner-turn publishes that skipped without reading.
+    pub(crate) fn runner_turn_skipped(&self) -> u64 {
+        self.runner_turn_skipped.load(Ordering::Acquire)
+    }
+
+    /// Tagged runner-turn publishes that stayed scoped with account answers kept.
+    pub(crate) fn runner_turn_scoped(&self) -> u64 {
+        self.runner_turn_scoped.load(Ordering::Acquire)
+    }
+
+    /// Tagged runner-turn publishes that rebuilt every account answer (`Scope::All`).
+    pub(crate) fn runner_turn_full(&self) -> u64 {
+        self.runner_turn_full.load(Ordering::Acquire)
     }
 
     /// Whether the latest publish reflects a settled idle recovery survey.
@@ -1314,12 +1351,20 @@ struct Dirty {
     /// answers kept: a unit whose writes can move only what entries and the
     /// recovery and KeyPackage counts cover.
     recheck: bool,
+    /// Recovery read inputs only (runner `Debt` turn or `catching_up` change):
+    /// skips when `recovery.read_holds` still holds; otherwise runs a scoped
+    /// build that refreshes `read_recovery()` and notice-changed group entries
+    /// while keeping the other account answers (mdk#3941).
+    recovery: bool,
 }
 
 /// What one publish looks at.
 enum Scope {
     All,
-    Groups(HashSet<GroupId>),
+    Groups {
+        groups: HashSet<GroupId>,
+        recovery_inputs: Option<RecoveryInputs>,
+    },
 }
 
 /// The inputs a publish reads from memory, which move with no mark: a
@@ -1463,6 +1508,7 @@ impl ReadStatePublisher {
                 all: true,
                 groups: HashSet::new(),
                 recheck: false,
+                recovery: false,
             },
             // Open until the worker's loop first closes it: every publish
             // before the loop (and every publish of a client no worker
@@ -1549,6 +1595,7 @@ impl ReadStatePublisher {
         // An unsettled answer is checked again at every publish; a scoped
         // build rereads only what failed.
         let recheck = self.unsettled || self.dirty.recheck;
+        let recovery = self.dirty.recovery;
         let mut groups = if self.unit_open {
             self.dirty.groups.clone()
         } else {
@@ -1566,13 +1613,31 @@ impl ReadStatePublisher {
         if !self.unit_open {
             self.dirty.all = false;
             self.dirty.recheck = false;
+            self.dirty.recovery = false;
         }
         if all {
             Some(Scope::All)
-        } else if groups.is_empty() && !recheck {
-            None
+        } else if !groups.is_empty() || recheck {
+            Some(Scope::Groups {
+                groups,
+                recovery_inputs: None,
+            })
+        } else if recovery {
+            let recovery_inputs = client.recovery_inputs();
+            if self
+                .recovery
+                .as_ref()
+                .is_some_and(|answer| answer.read_holds(&recovery_inputs))
+            {
+                None
+            } else {
+                Some(Scope::Groups {
+                    groups,
+                    recovery_inputs: Some(recovery_inputs),
+                })
+            }
         } else {
-            Some(Scope::Groups(groups))
+            None
         }
     }
 
@@ -1608,7 +1673,12 @@ impl ReadStatePublisher {
         #[cfg(test)]
         let message_delivery = self.counts.delivery_pending.swap(false, Ordering::AcqRel);
         #[cfg(test)]
-        let scoped = matches!(scope, Some(Scope::Groups(_)));
+        let runner_turn = self
+            .counts
+            .runner_turn_pending
+            .swap(false, Ordering::AcqRel);
+        #[cfg(test)]
+        let skipped_scope = scope.is_none();
         let changed = match scope {
             None => {
                 #[cfg(any(test, feature = "test-support"))]
@@ -1619,15 +1689,28 @@ impl ReadStatePublisher {
                 }
                 false
             }
-            Some(Scope::All) => self.build(client, false, 0),
-            Some(Scope::Groups(groups)) => self.build(client, true, groups.len()),
+            Some(Scope::All) => self.build(client, false, 0, None),
+            Some(Scope::Groups {
+                groups,
+                recovery_inputs,
+            }) => self.build(client, true, groups.len(), recovery_inputs),
         };
         #[cfg(test)]
         if message_delivery {
-            self.counts.note(if scoped && self.kept_unread {
+            self.counts.note(if self.kept_unread {
                 &self.counts.delivery_account_clean
             } else {
                 &self.counts.delivery_full
+            });
+        }
+        #[cfg(test)]
+        if runner_turn {
+            self.counts.note(if skipped_scope {
+                &self.counts.runner_turn_skipped
+            } else if self.kept_unread {
+                &self.counts.runner_turn_scoped
+            } else {
+                &self.counts.runner_turn_full
             });
         }
         #[cfg(test)]
@@ -1646,10 +1729,17 @@ impl ReadStatePublisher {
 
     /// Build and publish a version: every answer, or with `account_clean`
     /// every group entry checked against its validity and the account
-    /// answers kept but their recovery status (`marked` groups named the
-    /// build, for the trace). A scoped build whose recovery read or
-    /// KeyPackage list no longer holds builds every answer instead.
-    fn build(&mut self, client: &AppClient, account_clean: bool, marked: usize) -> bool {
+    /// answers kept except their recovery status (`marked` groups named the
+    /// build, for the trace). A scoped build refreshes the recovery read in
+    /// place when its inputs moved, and falls back to building every answer
+    /// only when the owned KeyPackage list no longer holds.
+    fn build(
+        &mut self,
+        client: &AppClient,
+        account_clean: bool,
+        marked: usize,
+        recovery_inputs: Option<RecoveryInputs>,
+    ) -> bool {
         let started = Instant::now();
         let current = self.current();
         let uploads_in_flight = self.uploads_in_flight();
@@ -1661,17 +1751,7 @@ impl ReadStatePublisher {
 
         // Read before the build, so a write that lands during it ends the
         // reuse at the next publish.
-        let recovery_inputs = client.recovery_inputs();
-        // A scoped build keeps the account answers: no mark said they moved.
-        // It keeps the recovery read only while it holds, as every build does.
-        if account_clean
-            && !self
-                .recovery
-                .as_ref()
-                .is_some_and(|answer| answer.read_holds(&recovery_inputs))
-        {
-            return self.build(client, false, marked);
-        }
+        let recovery_inputs = recovery_inputs.unwrap_or_else(|| client.recovery_inputs());
         let key_package_writes = (!client.engine_storage.is_closed())
             .then(|| client.engine_storage.key_package_write_count());
         let profile = client.runtime.new_protocol_profile();
@@ -1682,8 +1762,14 @@ impl ReadStatePublisher {
                 validity.holds(key_package_writes, profile, system_now)
             })
         {
-            return self.build(client, false, marked);
+            return self.build(client, false, marked, Some(recovery_inputs));
         }
+        #[cfg(test)]
+        self.counts.note(if account_clean {
+            &self.counts.scoped_builds
+        } else {
+            &self.counts.full_builds
+        });
         let (key_packages, key_package_validity, key_packages_reused) = match self
             .key_packages
             .take()
@@ -2247,6 +2333,19 @@ impl AppClient {
         }
     }
 
+    /// Mark recovery read inputs for a check (runner `Debt` turns and
+    /// `catching_up` updates): skips with zero reads when `recovery_inputs`
+    /// still holds, and refreshes only recovery status and notice-changed
+    /// group entries when it moved (mdk#3941).
+    pub(crate) fn mark_read_state_recovery(&self) {
+        if let Some(slot) = self.read_state.as_ref() {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .dirty
+                .recovery = true;
+        }
+    }
+
     /// Open a worker unit that may write anything: every answer is marked,
     /// and the marks stay through the unit's own publishes, so a write after
     /// one of them is still published (mdk#3805). The next
@@ -2269,15 +2368,44 @@ impl AppClient {
     }
 
     /// Close and publish only when a pre-select step left an open unit, a
-    /// pending mark, or a mirror change (mdk#3805).
+    /// pending mark, or a mirror change (mdk#3805). When only `dirty.recovery`
+    /// is pending and the kept recovery read still holds, clear the mark
+    /// without invoking a no-op publish (mdk#3941).
     pub(crate) fn publish_pending_read_state(&self) {
         let pending = self.read_state.as_ref().is_some_and(|slot| {
-            let publisher = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            publisher.unit_open
+            let mut publisher = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let non_recovery_pending = publisher.unit_open
                 || publisher.dirty.all
                 || publisher.dirty.recheck
                 || !publisher.dirty.groups.is_empty()
-                || self.state.groups.revision() != publisher.mirror_revision
+                || self.state.groups.revision() != publisher.mirror_revision;
+            if non_recovery_pending {
+                return true;
+            }
+            if !publisher.dirty.recovery {
+                #[cfg(test)]
+                publisher
+                    .counts
+                    .runner_turn_pending
+                    .store(false, Ordering::Release);
+                return false;
+            }
+            let recovery_inputs = self.recovery_inputs();
+            if publisher
+                .recovery
+                .as_ref()
+                .is_some_and(|answer| answer.read_holds(&recovery_inputs))
+            {
+                publisher.dirty.recovery = false;
+                #[cfg(test)]
+                publisher
+                    .counts
+                    .runner_turn_pending
+                    .store(false, Ordering::Release);
+                false
+            } else {
+                true
+            }
         });
         if pending {
             self.close_read_state_unit();
@@ -2327,6 +2455,20 @@ impl AppClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .counts
                 .delivery_pending
+                .store(true, Ordering::Release);
+        }
+    }
+
+    /// Tag the next publish as a recovery-runner turn or `recovery_catching_up`
+    /// publish, for a test: counts whether it skipped, stayed scoped, or fell
+    /// back to a full build.
+    #[cfg(test)]
+    pub(crate) fn note_read_state_runner_turn(&self) {
+        if let Some(slot) = self.read_state.as_ref() {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .counts
+                .runner_turn_pending
                 .store(true, Ordering::Release);
         }
     }
@@ -3611,5 +3753,163 @@ mod tests {
                 .expect("no wait once storage closes"),
             Err(AppError::Storage(StorageError::Closed(_)))
         ));
+    }
+
+    /// `mark_read_state_recovery()` skips with zero reads when recovery inputs
+    /// still hold, refreshes only `read_recovery()` and notice-changed group
+    /// entries when an epoch gap parks (zero account-answer reads, unrelated
+    /// group entries kept, oracle green), and keeps `AccountAnswers` untouched
+    /// on non-notice epoch-gap writes (mdk#3941).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recovery_mark_skips_when_unchanged_and_updates_only_recovery_when_notices_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        static ACCOUNT_READS: AtomicUsize = AtomicUsize::new(0);
+        fn trace(event: rusqlite::trace::TraceEvent<'_>) {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+                && (sql.contains("app_prepared_group_image_upload")
+                    || sql.contains("chat_history_imports"))
+            {
+                ACCOUNT_READS.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        marmot_account::AccountHome::open(dir.path())
+            .create_account("alice")
+            .unwrap();
+        let app = crate::MarmotApp::with_relay(dir.path(), "wss://relay.example")
+            .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+        let mut client = app.client("alice").await.unwrap();
+        let affected = client
+            .create_group("affected-gap", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let unaffected = client
+            .create_group("unaffected-gap", &[])
+            .await
+            .unwrap()
+            .operation
+            .unwrap();
+        let (sender, reader) = read_state_channel();
+        let counts = reader.counts();
+        client.start_read_state(sender, UploadsInFlight::default());
+        let state = client.subscribe_read_state().unwrap();
+        client.close_read_state_unit();
+        client.publish_read_state_without_oracle();
+        let initial = Arc::clone(&state.borrow());
+
+        let traced = [
+            client.engine_storage.clone(),
+            app.account_storage("alice").unwrap(),
+        ];
+        let trace_all = |on: bool| {
+            for storage in &traced {
+                storage
+                    .trace_queries_for_test(
+                        if on {
+                            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT
+                        } else {
+                            rusqlite::trace::TraceEventCodes::empty()
+                        },
+                        on.then_some(trace as fn(rusqlite::trace::TraceEvent<'_>)),
+                    )
+                    .unwrap();
+            }
+        };
+
+        // 1. Unchanged recovery inputs: `mark_read_state_recovery` skips without
+        // running either a full or scoped build.
+        let (skipped_before, full_before, scoped_before) = (
+            counts.skipped(),
+            counts.full_builds(),
+            counts.scoped_builds(),
+        );
+        ACCOUNT_READS.store(0, AtomicOrdering::Relaxed);
+        client.mark_read_state_recovery();
+        trace_all(true);
+        assert!(!client.publish_read_state_without_oracle());
+        trace_all(false);
+        assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(counts.skipped(), skipped_before + 1);
+        assert_eq!(counts.full_builds(), full_before);
+        assert_eq!(counts.scoped_builds(), scoped_before);
+        assert!(Arc::ptr_eq(&initial, &state.borrow()));
+
+        // 2. Non-notice write to `account_recovery_epoch_gaps` (arming an active
+        // gap): bumps `recovery_notice_write_count`, runs a scoped build with 0
+        // account-answer reads and 0 group-entry rebuilds, and keeps the version.
+        let storage = app.account_storage("alice").unwrap();
+        let epoch = client.runtime.group_record(&affected).unwrap().epoch.0;
+        storage
+            .app_storage()
+            .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(affected.as_slice()),
+                stalled_epoch: epoch,
+            }])
+            .unwrap();
+        ACCOUNT_READS.store(0, AtomicOrdering::Relaxed);
+        client.mark_read_state_recovery();
+        trace_all(true);
+        assert!(!client.publish_read_state_without_oracle());
+        trace_all(false);
+        assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(counts.full_builds(), full_before);
+        assert_eq!(counts.scoped_builds(), scoped_before + 1);
+        assert!(Arc::ptr_eq(&initial, &state.borrow()));
+
+        // Subsequent `mark_read_state_recovery` skips again once the new count is held.
+        client.mark_read_state_recovery();
+        assert!(!client.publish_read_state_without_oracle());
+        assert_eq!(counts.skipped(), skipped_before + 2);
+
+        // 3. Parking the epoch gap updates both `AccountRecoveryStatus` and the
+        // affected group's `GroupRecoveryStatus` via a scoped build (0 full
+        // builds, 0 account-answer reads, unaffected group Arc kept, oracle green).
+        let gap_id = storage
+            .app_storage()
+            .pending_recovery_demands()
+            .unwrap()
+            .into_iter()
+            .find(|demand| demand.cause == storage_sqlite::RecoveryCause::EpochGap)
+            .expect("armed epoch gap")
+            .ticket
+            .id;
+        crate::client::history_recovery::history_notices::park_recovery_for_test(&storage, gap_id);
+        ACCOUNT_READS.store(0, AtomicOrdering::Relaxed);
+        client.mark_read_state_recovery();
+        trace_all(true);
+        assert!(client.publish_read_state_without_oracle());
+        trace_all(false);
+        let parked = Arc::clone(&state.borrow());
+        assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(counts.full_builds(), full_before);
+        assert_eq!(counts.scoped_builds(), scoped_before + 2);
+        assert!(parked.version > initial.version);
+        assert!(
+            !parked.account_recovery_status().unwrap().notices.is_empty(),
+            "parked notice must publish into AccountRecoveryStatus"
+        );
+        assert!(
+            parked
+                .group_recovery_status(&affected)
+                .unwrap()
+                .unwrap()
+                .history_may_be_incomplete,
+            "parked notice must publish into affected GroupRecoveryStatus"
+        );
+        assert!(
+            !Arc::ptr_eq(&initial.groups[&affected], &parked.groups[&affected]),
+            "affected group entry must rebuild"
+        );
+        assert!(
+            Arc::ptr_eq(&initial.groups[&unaffected], &parked.groups[&unaffected]),
+            "unrelated group entry must be kept"
+        );
+        oracle::check(&client, &parked, None, true);
+        let recovery_answer = client.read_state.as_ref().unwrap().lock().unwrap();
+        oracle::recovery(&client, &parked, recovery_answer.recovery.as_ref(), true);
     }
 }

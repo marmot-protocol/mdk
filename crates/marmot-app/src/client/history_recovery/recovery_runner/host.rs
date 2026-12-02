@@ -36,7 +36,9 @@ use super::{
     RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WakeScope, WorkerTurn,
 };
 use crate::MarmotApp;
-use crate::client::sync::{InventoryRecord, RecoveredDelivery, TRANSPORT_RECONCILIATION_QUANTUM};
+use crate::client::sync::{
+    DeliveryFlush, InventoryRecord, RecoveredDelivery, TRANSPORT_RECONCILIATION_QUANTUM,
+};
 use crate::client::{AppClient, InventoryWrite};
 use crate::relay_caps::RelayCapsCache;
 
@@ -58,14 +60,36 @@ const CANCEL_WAIT: Duration = INTERRUPT_GRACE.saturating_add(STOP_WAIT);
 type ClientFuture<'c, T> = Pin<Box<dyn Future<Output = T> + Send + 'c>>;
 type ClientTurn = Box<dyn for<'c> FnOnce(&'c mut AppClient) -> ClientFuture<'c, ()> + Send>;
 
+/// What client state a runner turn may change, so the account worker scopes
+/// its read-state dirty mark instead of rebuilding every account answer on
+/// pure bookkeeping turns (mdk#3941).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunnerTurnKind {
+    /// Ledger-only bookkeeping (`RunnerHost::turn`): stage, settle, refund,
+    /// re-check settle, relay reconnect, pause report.
+    Bookkeeping,
+    /// Per-lane `begin_turn`: reads live state, opens an attempt/batch, and
+    /// pushes live fences.
+    Begin,
+    /// Account-level `debt_turn`: housekeeping, admission planning, survey,
+    /// and epoch-gap/rejoin updates.
+    Debt,
+    /// Staged delivery admission (`admit_staged`).
+    Admit,
+}
+
 /// One runner turn, waiting for the account's client. Not `Debug`.
 pub(crate) struct RunnerTurn {
     run: ClientTurn,
-    /// It ingests a staged delivery, so it may leave effects to publish.
-    ingests: bool,
+    kind: RunnerTurnKind,
 }
 
 impl RunnerTurn {
+    /// What client state this turn may change.
+    pub(crate) fn kind(&self) -> RunnerTurnKind {
+        self.kind
+    }
+
     /// Run the turn on `client`, the account's own.
     pub(crate) async fn serve(self, client: &mut AppClient) {
         (self.run)(client).await;
@@ -93,7 +117,7 @@ pub(crate) struct AccountRunnerHost {
 impl AccountRunnerHost {
     /// Send `run` to the client's owner and wait for its answer. `None` once
     /// nobody serves the account's turns, or when `run` answers nothing.
-    async fn on_client<T, F>(&self, ingests: bool, run: F) -> Option<T>
+    async fn on_client<T, F>(&self, kind: RunnerTurnKind, run: F) -> Option<T>
     where
         T: Send + 'static,
         F: for<'c> FnOnce(&'c mut AppClient) -> ClientFuture<'c, Option<T>> + Send + 'static,
@@ -107,7 +131,7 @@ impl AccountRunnerHost {
                     }
                 })
             }),
-            ingests,
+            kind,
         };
         self.turns.send(turn).await.ok()?;
         answer.await.ok()
@@ -164,7 +188,12 @@ impl AccountRunnerHost {
         // has registered one.
         self.find_relay_client().await;
         let inbox = self.inbox;
-        self.on_client(false, move |client| {
+        let kind = if housekeeping {
+            RunnerTurnKind::Debt
+        } else {
+            RunnerTurnKind::Begin
+        };
+        self.on_client(kind, move |client| {
             Box::pin(async move {
                 let app = runner_storage(client)?;
                 let now = unix_now();
@@ -239,7 +268,7 @@ impl RunnerHost for AccountRunnerHost {
         F: FnOnce(&WorkerTurn<'_>) -> T + Send + 'static,
         T: Send + 'static,
     {
-        self.on_client(false, move |client| {
+        self.on_client(RunnerTurnKind::Bookkeeping, move |client| {
             Box::pin(async move {
                 let app = runner_storage(client)?;
                 let audit = |group: Option<&[u8]>, kind| client.record_runner_audit(group, kind);
@@ -343,13 +372,61 @@ impl RunnerHost for AccountRunnerHost {
         &self,
         deliveries: Vec<TransportDelivery>,
     ) -> Option<Vec<Result<Admitted, &'static str>>> {
-        self.on_client(true, move |client| {
+        self.on_client(RunnerTurnKind::Admit, move |client| {
             Box::pin(async move {
                 let mut outcomes = Vec::with_capacity(deliveries.len());
                 let mut inventory = Vec::with_capacity(deliveries.len());
+                let mut needs_flush = false;
+                let mut persist_failed = false;
+                let mut saw_error = false;
+                let mut last_flushed_index = 0usize;
+                let mut last_flushed_inventory_len = 0usize;
                 for delivery in deliveries {
-                    let outcome = admit(client, &delivery, &mut inventory).await;
+                    let (outcome, did_flush) = match admit_with_flush(
+                        client,
+                        &delivery,
+                        &mut inventory,
+                        DeliveryFlush::Deferred,
+                    )
+                    .await
+                    {
+                        Ok((admitted, flushed)) => (Ok(admitted), flushed),
+                        Err((kind, failed_persist)) => {
+                            saw_error = true;
+                            persist_failed = failed_persist;
+                            (Err(kind), false)
+                        }
+                    };
                     let stopped = !matches!(outcome, Ok(Admitted::Kept | Admitted::Refused));
+                    match &outcome {
+                        Ok(Admitted::Kept) => {
+                            if did_flush {
+                                needs_flush = false;
+                                last_flushed_index = outcomes.len() + 1;
+                                last_flushed_inventory_len = inventory.len();
+                            } else {
+                                needs_flush = true;
+                            }
+                        }
+                        Ok(Admitted::Refused) => {
+                            if did_flush {
+                                needs_flush = false;
+                                last_flushed_index = outcomes.len() + 1;
+                                last_flushed_inventory_len = inventory.len();
+                            } else if !needs_flush && !client.has_pending_recovered_batch_save() {
+                                last_flushed_index = outcomes.len() + 1;
+                                last_flushed_inventory_len = inventory.len();
+                            }
+                        }
+                        Ok(Admitted::NoTrace) => {
+                            if did_flush {
+                                needs_flush = false;
+                                last_flushed_index = outcomes.len() + 1;
+                                last_flushed_inventory_len = inventory.len();
+                            }
+                        }
+                        Err(_) => {}
+                    }
                     outcomes.push(outcome);
                     // Same bounded batch as comparison admission. Publish any
                     // effects or honor self-removal before another input; a
@@ -362,6 +439,28 @@ impl RunnerHost for AccountRunnerHost {
                     {
                         break;
                     }
+                }
+                if persist_failed {
+                    // The last delivery already failed `StatePersist`. Any
+                    // unflushed prefix before it shares the unsaved checkpoint,
+                    // so drop it from settled outcomes and inventory so retry
+                    // flushes them cleanly.
+                    let failed = outcomes.pop();
+                    outcomes.truncate(last_flushed_index);
+                    inventory.truncate(last_flushed_inventory_len);
+                    if let Some(failed) = failed {
+                        outcomes.push(failed);
+                    }
+                } else if (needs_flush || client.has_pending_recovered_batch_save())
+                    && let Err(error) = client.flush_recovered_delivery_batch()
+                {
+                    saw_error = true;
+                    outcomes.truncate(last_flushed_index);
+                    inventory.truncate(last_flushed_inventory_len);
+                    outcomes.push(Err(error.privacy_safe_kind()));
+                }
+                if saw_error {
+                    client.open_read_state_unit();
                 }
                 // Before the runner's settle can let any staged copy go.
                 client.record_deferred_reconciliation_items(&inventory);
@@ -405,18 +504,31 @@ impl RunnerHost for AccountRunnerHost {
 /// message's or a held event's inventory row joins `inventory`, which the
 /// command records once at its end; structural input records its own row at
 /// once, as the native path's turns do (`InventoryWrite::NativeTurn`).
+#[cfg(test)]
 async fn admit(
     client: &mut AppClient,
     delivery: &TransportDelivery,
     inventory: &mut Vec<InventoryRecord>,
 ) -> Result<Admitted, &'static str> {
-    let (summary, settled, record) = client
-        .admit_recovered_delivery(delivery, InventoryWrite::NativeTurn)
+    admit_with_flush(client, delivery, inventory, DeliveryFlush::Immediate)
         .await
-        .map_err(|error| error.privacy_safe_kind())?;
+        .map(|(admitted, _)| admitted)
+        .map_err(|(kind, _)| kind)
+}
+
+async fn admit_with_flush(
+    client: &mut AppClient,
+    delivery: &TransportDelivery,
+    inventory: &mut Vec<InventoryRecord>,
+    flush: DeliveryFlush,
+) -> Result<(Admitted, bool), (&'static str, bool)> {
+    let (summary, settled, record, flushed) = client
+        .admit_recovered_delivery_with_flush(delivery, InventoryWrite::NativeTurn, flush)
+        .await
+        .map_err(|(error, persist_failed)| (error.privacy_safe_kind(), persist_failed))?;
     inventory.extend(record);
     client.pending_applied_sync_summary.merge(summary);
-    Ok(match settled {
+    let admitted = match settled {
         RecoveredDelivery::AlreadyHeld
         | RecoveredDelivery::Ingested {
             unpersisted: false,
@@ -427,7 +539,8 @@ async fn admit(
             ..
         } if !crate::client::group_is_quarantined(&client.runtime, &group) => Admitted::Refused,
         RecoveredDelivery::Ingested { .. } => Admitted::NoTrace,
-    })
+    };
+    Ok((admitted, flushed))
 }
 
 /// The account's app storage for one turn. `None` once it is closed, which
@@ -796,7 +909,7 @@ impl SpawnedRunner {
 
     /// Serve a stopping runner's storage turn; refuse an admission.
     async fn serve_stopping(turn: RunnerTurn, client: &mut AppClient) {
-        if !turn.ingests {
+        if turn.kind != RunnerTurnKind::Admit {
             turn.serve(client).await;
         }
     }
