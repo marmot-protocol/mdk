@@ -185,8 +185,11 @@ fn request_failure(error: reqwest::Error) -> Nip11Failure {
 }
 
 /// The relay's own URL with its HTTP scheme, once the dial gate admits it.
-fn document_url(endpoint: &str, allow_loopback: bool) -> Result<Url, Nip11Failure> {
-    let classification = RelaySafetyPolicy::with_allow_loopback(allow_loopback)
+fn document_url(
+    endpoint: &str,
+    policy: &transport_nostr::RelaySafetyPolicy,
+) -> Result<Url, Nip11Failure> {
+    let classification = policy
         .classify_endpoints(vec![endpoint.to_owned()])
         .pop()
         .ok_or(Nip11Failure::Refused)?;
@@ -224,30 +227,34 @@ pub(crate) struct RelayCapsCache {
 }
 
 impl RelayCapsCache {
-    /// The relay's caps, from cache or a fresh fetch. `None` (unknown) when
-    /// the document is missing, malformed, unreachable or refused.
-    pub(crate) async fn caps(&self, endpoint: &str, allow_loopback: bool) -> Option<RelayCaps> {
-        self.document(endpoint, allow_loopback)
+    /// The relay's caps, from cache or a fresh fetch under `policy`.
+    /// `None` (unknown) when the document is missing, malformed, unreachable or refused.
+    pub(crate) async fn caps_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> Option<RelayCaps> {
+        self.document(endpoint, policy)
             .await
             .map(|document| document.caps)
     }
 
-    /// The largest WebSocket message the relay advertises, from the same
-    /// cached document as [`Self::caps`]. `None` when it advertises none or
-    /// the document is unknown.
-    pub(crate) async fn max_message_length(
+    /// The largest WebSocket message the relay advertises under `policy`, from
+    /// the same cached document as [`Self::caps_with_policy`]. `None` when it
+    /// advertises none or the document is unknown.
+    pub(crate) async fn max_message_length_with_policy(
         &self,
         endpoint: &str,
-        allow_loopback: bool,
+        policy: &RelaySafetyPolicy,
     ) -> Option<usize> {
-        self.document(endpoint, allow_loopback)
+        self.document(endpoint, policy)
             .await
             .and_then(|document| document.max_message_length)
     }
 
-    async fn document(&self, endpoint: &str, allow_loopback: bool) -> Option<Nip11Document> {
+    async fn document(&self, endpoint: &str, policy: &RelaySafetyPolicy) -> Option<Nip11Document> {
         // Refused relays cost no I/O, so they take no cache entry.
-        let url = match document_url(endpoint, allow_loopback) {
+        let url = match document_url(endpoint, policy) {
             Ok(url) => url,
             Err(failure) => {
                 log_unknown(failure);
@@ -261,7 +268,7 @@ impl RelayCapsCache {
         {
             return entry.document;
         }
-        let (document, fresh_for) = match self.fetch.document(url, allow_loopback).await {
+        let (document, fresh_for) = match self.fetch.document(url, policy.allow_loopback()).await {
             Ok(document) => (Some(document), DOCUMENT_FRESH_FOR),
             Err(failure) => {
                 log_unknown(failure);

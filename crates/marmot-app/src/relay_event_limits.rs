@@ -30,14 +30,14 @@ const _: () =
 pub(crate) struct AppRelayEventLimits {
     configured: HashMap<RelayUrl, usize>,
     caps: RelayCapsCache,
-    allow_loopback: bool,
+    relay_safety: transport_nostr::RelaySafetyPolicy,
 }
 
 impl AppRelayEventLimits {
     pub(crate) fn new(
         limits: &[RelayEventLimit],
         caps: RelayCapsCache,
-        allow_loopback: bool,
+        relay_safety: transport_nostr::RelaySafetyPolicy,
     ) -> Self {
         let mut configured = HashMap::new();
         for limit in limits {
@@ -53,7 +53,7 @@ impl AppRelayEventLimits {
         Self {
             configured,
             caps,
-            allow_loopback,
+            relay_safety,
         }
     }
 }
@@ -78,7 +78,7 @@ impl RelayEventLimits for AppRelayEventLimits {
         );
         let advertised = self
             .caps
-            .max_message_length(endpoint.as_str(), self.allow_loopback)
+            .max_message_length_with_policy(endpoint.as_str(), &self.relay_safety)
             .await;
         if let Some(lookup) = lookup {
             lookup.finish(marmot_observability::Outcome::Success);
@@ -112,7 +112,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             RelayCapsCache::default(),
-            false,
+            transport_nostr::RelaySafetyPolicy::default(),
         )
     }
 

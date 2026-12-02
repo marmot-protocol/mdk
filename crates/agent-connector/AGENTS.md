@@ -24,7 +24,9 @@ and control-plane security model: [`README.md`](README.md).
 - Logging stays privacy-safe: no account ids, group ids, message ids, relay URLs, pubkeys, payloads, ciphertext,
   plaintext, or key material. Use explicit `target`/`method` tracing fields.
 - Every invite policy fails closed without an authenticated welcomer. `--dev-allow-any-invites` requires
-  `--debug-controls`.
+  `--debug-controls`. Both `--dev-allow-any-invites` and `--debug-controls` fail closed unless configured and persisted
+  account relays are literal loopback (with `--allow-loopback-relays`) or offline (`--no-default-relays`), and reject
+  adding non-loopback account relays or creating groups with non-loopback relays.
 - Outbound media reads stay confined beneath `--media-allowed-root` directory handles (no symlink following); no roots
   means media sends are disabled.
 - Do not put release install commands or release URLs in `README.md`; they live in `integrations/README.md` and

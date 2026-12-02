@@ -127,6 +127,9 @@ pub struct RelaySafetyPolicy {
     /// production rejects relay endpoints whose LITERAL host is loopback (or
     /// any other non-public IP literal) before the URL reaches the relay pool.
     allow_loopback: bool,
+    /// When set, reject every endpoint whose literal host is not loopback
+    /// (paired with `allow_loopback = false`, this denies all relays).
+    loopback_only: bool,
 }
 
 impl Default for RelaySafetyPolicy {
@@ -134,6 +137,7 @@ impl Default for RelaySafetyPolicy {
         Self {
             max_endpoints_per_route: MAX_RELAY_ENDPOINTS_PER_ROUTE,
             allow_loopback: false,
+            loopback_only: false,
         }
     }
 }
@@ -144,6 +148,19 @@ impl RelaySafetyPolicy {
             allow_loopback,
             ..Self::default()
         }
+    }
+
+    pub fn with_loopback_only(mut self, loopback_only: bool) -> Self {
+        self.loopback_only = loopback_only;
+        self
+    }
+
+    pub fn loopback_only(&self) -> bool {
+        self.loopback_only
+    }
+
+    pub fn allow_loopback(&self) -> bool {
+        self.allow_loopback
     }
 
     pub fn classify_endpoints(&self, endpoints: Vec<String>) -> Vec<RelayEndpointClassification> {
@@ -163,7 +180,7 @@ impl RelaySafetyPolicy {
             };
         };
         let normalized_endpoint = Some(relay_url.to_string());
-        let policy = match evaluate_relay_url(&relay_url, self.allow_loopback) {
+        let policy = match evaluate_relay_url(&relay_url, self.allow_loopback, self.loopback_only) {
             Ok(()) => RelayEndpointPolicy::Allowed,
             Err(rejection) => rejection.policy(),
         };
@@ -418,7 +435,7 @@ impl RelaySafetyPolicy {
     /// rule. Every publish and discovered-list decision asks this.
     fn admitted_relay_url(&self, endpoint: &TransportEndpoint) -> Option<RelayUrl> {
         let relay_url = RelayUrl::parse(endpoint.as_str().trim()).ok()?;
-        reject_unsafe_relay_host(&relay_url, self.allow_loopback)
+        reject_unsafe_relay_host(&relay_url, self.allow_loopback, self.loopback_only)
             .is_ok()
             .then_some(relay_url)
     }
@@ -446,7 +463,7 @@ impl RelaySafetyPolicy {
             }
             let relay_url = RelayUrl::parse(raw)
                 .map_err(|err| format!("{context}: invalid relay endpoint: {err}"))?;
-            reject_unsafe_relay_host(&relay_url, self.allow_loopback)
+            reject_unsafe_relay_host(&relay_url, self.allow_loopback, self.loopback_only)
                 .map_err(|reason| format!("{context}: {reason}"))?;
             let endpoint = TransportEndpoint(relay_url.to_string());
             if !sanitized.contains(&endpoint) {
@@ -556,8 +573,13 @@ pub fn recovery_required_endpoints(admitted: &[String], operated: &[String]) -> 
 /// host other than `.onion` is accepted here: nostr-sdk owns DNS resolution and the WebSocket, so
 /// resolve-time validation cannot be pinned at this layer — an accepted LOW
 /// residual, per the dial-safety note. Error strings stay URL-free.
-fn reject_unsafe_relay_host(url: &RelayUrl, allow_loopback: bool) -> Result<(), String> {
-    evaluate_relay_url(url, allow_loopback).map_err(|rejection| rejection.reason().to_owned())
+fn reject_unsafe_relay_host(
+    url: &RelayUrl,
+    allow_loopback: bool,
+    loopback_only: bool,
+) -> Result<(), String> {
+    evaluate_relay_url(url, allow_loopback, loopback_only)
+        .map_err(|rejection| rejection.reason().to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,6 +590,7 @@ enum RelayEndpointRejection {
     NonPublicAddress,
     Localhost,
     TorRequired,
+    LoopbackOnly,
 }
 
 impl RelayEndpointRejection {
@@ -578,7 +601,8 @@ impl RelayEndpointRejection {
             Self::PlaintextPublic
             | Self::NonPublicAddress
             | Self::Localhost
-            | Self::TorRequired => RelayEndpointPolicy::Unsafe,
+            | Self::TorRequired
+            | Self::LoopbackOnly => RelayEndpointPolicy::Unsafe,
         }
     }
 
@@ -592,15 +616,32 @@ impl RelayEndpointRejection {
             Self::NonPublicAddress => "relay endpoint host is not a public address",
             Self::Localhost => "relay endpoint host must not be localhost",
             Self::TorRequired => "onion relay endpoints require a Tor transport",
+            Self::LoopbackOnly => {
+                "non-loopback relay endpoints are disallowed in loopback-only mode"
+            }
         }
     }
 }
 
-fn evaluate_relay_url(url: &RelayUrl, allow_loopback: bool) -> Result<(), RelayEndpointRejection> {
+fn evaluate_relay_url(
+    url: &RelayUrl,
+    allow_loopback: bool,
+    loopback_only: bool,
+) -> Result<(), RelayEndpointRejection> {
     let parsed = Url::parse(url.as_str()).map_err(|_| RelayEndpointRejection::Invalid)?;
     let host = parsed.host().ok_or(RelayEndpointRejection::Invalid)?;
     if is_retired_relay_host(&host) {
         return Err(RelayEndpointRejection::Retired);
+    }
+    if loopback_only {
+        return if allow_loopback
+            && matches!(parsed.scheme(), "ws" | "wss")
+            && is_loopback_host(host)
+        {
+            Ok(())
+        } else {
+            Err(RelayEndpointRejection::LoopbackOnly)
+        };
     }
     if parsed.scheme() == "ws" {
         return if allow_loopback && is_loopback_host(host) {
@@ -837,6 +878,76 @@ mod tests {
                 "{url} must stay rejected even with the dev opt-in"
             );
         }
+    }
+
+    #[test]
+    fn loopback_only_mode_blocks_public_relays_and_gates_loopback_by_allow_loopback() {
+        let offline = RelaySafetyPolicy::default().with_loopback_only(true);
+        assert!(offline.loopback_only());
+        for url in [
+            "wss://relay.example",
+            "wss://127.0.0.1:8080",
+            "ws://127.0.0.1:8080",
+            "wss://localhost:8080",
+        ] {
+            assert_eq!(
+                offline.classify_endpoint(url.into()).policy,
+                RelayEndpointPolicy::Unsafe
+            );
+            assert!(
+                offline
+                    .sanitize_endpoints(endpoints(&[url]), "test")
+                    .is_err()
+            );
+            assert!(
+                offline
+                    .retain_safe_endpoints(endpoints(&[url]), "test")
+                    .is_empty()
+            );
+        }
+
+        let local_dev = RelaySafetyPolicy::with_allow_loopback(true).with_loopback_only(true);
+        for url in [
+            "ws://127.0.0.1:8080",
+            "wss://127.0.0.1:8443",
+            "ws://localhost:8080",
+            "ws://[::1]:8080",
+        ] {
+            assert_eq!(
+                local_dev.classify_endpoint(url.into()).policy,
+                RelayEndpointPolicy::Allowed
+            );
+            assert!(
+                local_dev
+                    .sanitize_endpoints(endpoints(&[url]), "test")
+                    .is_ok()
+            );
+        }
+        for rejected in [
+            "wss://relay.example",
+            "ws://10.0.0.1:8080",
+            "wss://relay.onion",
+        ] {
+            assert_eq!(
+                local_dev.classify_endpoint(rejected.into()).policy,
+                RelayEndpointPolicy::Unsafe
+            );
+            assert!(
+                local_dev
+                    .sanitize_endpoints(endpoints(&[rejected]), "test")
+                    .is_err()
+            );
+            assert!(
+                local_dev
+                    .retain_safe_endpoints(endpoints(&[rejected]), "test")
+                    .is_empty()
+            );
+        }
+        let filtered = local_dev.retain_safe_endpoints(
+            endpoints(&["wss://relay.example", "ws://127.0.0.1:8080"]),
+            "test",
+        );
+        assert_eq!(filtered, endpoints(&["ws://127.0.0.1:8080"]));
     }
 
     #[test]

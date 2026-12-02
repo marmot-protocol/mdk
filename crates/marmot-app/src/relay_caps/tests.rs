@@ -116,7 +116,10 @@ async fn fetch(
     endpoint: &str,
     allow_loopback: bool,
 ) -> Result<RelayCaps, Nip11Failure> {
-    let url = document_url(endpoint, allow_loopback)?;
+    let url = document_url(
+        endpoint,
+        &transport_nostr::RelaySafetyPolicy::with_allow_loopback(allow_loopback),
+    )?;
     fetch.caps(url, allow_loopback).await
 }
 
@@ -125,6 +128,10 @@ fn cache_with(fetch: Nip11Fetch) -> RelayCapsCache {
         slots: Arc::default(),
         fetch,
     }
+}
+
+fn allow_loopback_policy() -> transport_nostr::RelaySafetyPolicy {
+    transport_nostr::RelaySafetyPolicy::with_allow_loopback(true)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -180,7 +187,9 @@ async fn a_malformed_or_missing_document_reads_as_unknown_caps() {
         let relay = server.relay("/");
         assert_eq!(fetch(&no_dns(), &relay, true).await, expected, "{status}");
         assert_eq!(
-            cache_with(no_dns()).caps(&relay, true).await,
+            cache_with(no_dns())
+                .caps_with_policy(&relay, &allow_loopback_policy())
+                .await,
             expected.ok(),
             "{status}"
         );
@@ -201,7 +210,12 @@ async fn a_relay_that_never_answers_times_out_to_unknown_caps() {
     assert_eq!(failure, Nip11Failure::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(server.connections(), 1);
-    assert_eq!(cache_with(short).caps(&server.relay("/"), true).await, None);
+    assert_eq!(
+        cache_with(short)
+            .caps_with_policy(&server.relay("/"), &allow_loopback_policy())
+            .await,
+        None
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -282,20 +296,23 @@ async fn caps_are_fetched_once_per_freshness_window() {
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
 
-    let first = cache.caps(&relay, true).await;
+    let policy = allow_loopback_policy();
+    let first = cache.caps_with_policy(&relay, &policy).await;
     // Another spelling of the same relay shares its entry.
-    let second = cache.caps(&server.relay("").to_uppercase(), true).await;
+    let second = cache
+        .caps_with_policy(&server.relay("").to_uppercase(), &policy)
+        .await;
     assert_eq!(first.unwrap().max_limit, Some(500));
     assert_eq!(second, first);
     assert_eq!(server.connections(), 1);
 
     // Past the window the document is fetched again.
-    let key = document_url(&relay, true).unwrap();
+    let key = document_url(&relay, &policy).unwrap();
     let slot = cache.slot(key.as_str());
     let fresh_until = slot.lock().await.as_ref().unwrap().fresh_until;
     assert!(fresh_until >= Instant::now() + DOCUMENT_FRESH_FOR - Duration::from_secs(60));
     slot.lock().await.as_mut().unwrap().fresh_until = Instant::now();
-    assert_eq!(cache.caps(&relay, true).await, first);
+    assert_eq!(cache.caps_with_policy(&relay, &policy).await, first);
     assert_eq!(server.connections(), 2);
 }
 
@@ -308,12 +325,13 @@ async fn unknown_caps_are_retried_sooner_than_a_document_is_refreshed() {
     .await;
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
+    let policy = allow_loopback_policy();
 
-    assert_eq!(cache.caps(&relay, true).await, None);
-    assert_eq!(cache.caps(&relay, true).await, None);
+    assert_eq!(cache.caps_with_policy(&relay, &policy).await, None);
+    assert_eq!(cache.caps_with_policy(&relay, &policy).await, None);
     assert_eq!(server.connections(), 1);
 
-    let key = document_url(&relay, true).unwrap();
+    let key = document_url(&relay, &policy).unwrap();
     let fresh_until = cache
         .slot(key.as_str())
         .lock()
@@ -334,8 +352,12 @@ async fn concurrent_callers_share_one_fetch() {
     .await;
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
+    let policy = allow_loopback_policy();
 
-    let (left, right) = tokio::join!(cache.caps(&relay, true), cache.caps(&relay, true));
+    let (left, right) = tokio::join!(
+        cache.caps_with_policy(&relay, &policy),
+        cache.caps_with_policy(&relay, &policy)
+    );
 
     assert_eq!(left.unwrap().max_limit, Some(500));
     assert_eq!(left, right);
@@ -422,10 +444,14 @@ async fn the_message_limit_shares_the_caps_document() {
     let cache = cache_with(no_dns());
     let relay = server.relay("/");
 
-    assert_eq!(cache.max_message_length(&relay, true).await, Some(131_072));
+    let policy = allow_loopback_policy();
+    assert_eq!(
+        cache.max_message_length_with_policy(&relay, &policy).await,
+        Some(131_072)
+    );
     assert_eq!(
         cache
-            .caps(&relay, true)
+            .caps_with_policy(&relay, &policy)
             .await
             .and_then(|caps| caps.max_limit),
         Some(500)
@@ -444,7 +470,7 @@ async fn the_message_limit_shares_the_caps_document() {
         .await;
         assert_eq!(
             cache_with(no_dns())
-                .max_message_length(&server.relay("/"), true)
+                .max_message_length_with_policy(&server.relay("/"), &policy)
                 .await,
             None,
             "{body}"
@@ -476,7 +502,7 @@ async fn an_unread_document_leaves_a_large_commit_to_the_relays_connection() {
             request_timeout: Duration::from_millis(300),
             ..no_dns()
         }),
-        true,
+        transport_nostr::RelaySafetyPolicy::with_allow_loopback(true),
     ));
     let transport_group_id = [0xD4; 32];
     let commit = crate::tests::epoch_gap_probe(
@@ -553,4 +579,50 @@ async fn an_unread_document_leaves_a_large_commit_to_the_relays_connection() {
             "{relay:?}: nothing was sent"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_only_policy_refuses_public_nip11_without_dns() {
+    let server = DocumentServer::start(Reply::Document {
+        status: 200,
+        body:
+            r#"{"supported_nips":[11],"limitation":{"max_limit":500,"max_message_length":131072}}"#
+                .to_owned(),
+    })
+    .await;
+    let loopback_relay = server.relay("/");
+    let cache = cache_with(no_dns());
+    let loopback_only =
+        transport_nostr::RelaySafetyPolicy::with_allow_loopback(true).with_loopback_only(true);
+    let offline_only = transport_nostr::RelaySafetyPolicy::default().with_loopback_only(true);
+
+    assert_eq!(
+        cache
+            .caps_with_policy("wss://relay.example", &loopback_only)
+            .await,
+        None
+    );
+    assert_eq!(
+        cache
+            .max_message_length_with_policy("wss://relay.example", &loopback_only)
+            .await,
+        None
+    );
+    assert_eq!(
+        cache.caps_with_policy(&loopback_relay, &offline_only).await,
+        None
+    );
+
+    let caps = cache
+        .caps_with_policy(&loopback_relay, &loopback_only)
+        .await
+        .expect("loopback-only with allow_loopback fetches local NIP-11");
+    assert_eq!(caps.max_limit, Some(500));
+    assert_eq!(
+        cache
+            .max_message_length_with_policy(&loopback_relay, &loopback_only)
+            .await,
+        Some(131_072)
+    );
+    assert_eq!(server.connections(), 1);
 }

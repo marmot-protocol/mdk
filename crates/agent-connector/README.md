@@ -203,6 +203,8 @@ A failed start prints one line, `wn-agent: startup failed code=<code> detail=<me
 | `io_error detail=the control socket path exists and is not a Unix socket…` | A file or directory is where the socket belongs. The daemon leaves it in place. | Move it, or choose another `--socket`. |
 | `io_error detail=the control socket is already in use…` | Another `wn-agent` is serving that socket. | Stop that daemon, or choose another `--home` or `--socket`. |
 | `unsafe_control_plane_config reason=non-default socket modes require an auth token` | `--socket-dir-mode` or `--socket-mode` differs from the defaults without a bearer token. | Pass `--auth-token-file`, or keep the default modes. |
+| `unsafe_control_plane_config reason=dev and debug controls require loopback relays or --no-default-relays` | `--dev-allow-any-invites` or `--debug-controls` was started with non-loopback/default relays, or opened an existing home with persisted/discovered non-loopback account or group/retained routes. | Remove the dev/debug flags for public relays, pass `--no-default-relays` / loopback relays with `--allow-loopback-relays`, or use an isolated dev home. |
+| `unsafe_control_plane_config reason=dev and debug controls with relays require --allow-loopback-relays` | `--dev-allow-any-invites` or `--debug-controls` was started with (or opened an existing home with cached/persisted) loopback relays without `--allow-loopback-relays`. | Pass `--allow-loopback-relays`, pass `--no-default-relays` with no `--relay` / `MARMOT_RELAYS`, or omit the dev/debug flags. |
 | `socket_path_too_long` | The socket path, with the room the private bind needs, exceeds the platform limit. | Shorten `--home` or `--socket` (see above). |
 
 A daemon that starts and answers on its socket is running locally. That alone does not show that encrypted messages
@@ -288,9 +290,13 @@ Every policy fails closed when the Welcome has no authenticated welcomer. Invite
 the Hermes, OpenClaw, or terminal-harness integration independently controls which admitted senders may invoke the
 agent and whether multi-party messages require activation.
 
-Local development may use `--dev-allow-any-invites` together with `--debug-controls`. The connector warns when this
-mode is active and accepts any authenticated welcomer, but it still rejects a welcome whose authenticated author is
-missing. Do not enable either development option in production.
+Local development may use `--dev-allow-any-invites` together with `--debug-controls`. Both `--dev-allow-any-invites`
+and `--debug-controls` enforce loopback-only relay policy (`--allow-loopback-relays` with literal loopback URLs, or
+offline with `--no-default-relays` and no `--relay` / `MARMOT_RELAYS`): they fail closed on non-loopback configured
+relays, persisted account relays, persisted group/retained routes, or discovered public relay lists, and refuse adding
+non-loopback relays or passing non-loopback relays when creating a group. When `--dev-allow-any-invites` is
+active, the connector warns and accepts any authenticated welcomer, while still rejecting a welcome whose authenticated
+author is missing. Do not enable either development option in production.
 
 ## Outbound media paths
 

@@ -166,6 +166,8 @@ root. They start or exec into the container for you:
 
 ```sh
 export OPENAI_API_KEY=...
+export MARMOT_WELCOMER_ALLOWLIST=npub1...   # inviter npub or 64-char hex account id
+export MARMOT_ALLOWED_USERS=<64-char-hex-account-id>
 just hermes-phone-test-up
 just hermes-phone-test-bootstrap
 ```
@@ -189,9 +191,10 @@ Watch logs during the phone test:
 just hermes-phone-test-logs
 ```
 
-The Compose phone-test profile sets `MARMOT_AGENT_DEV_ALLOW_ANY_INVITES=1` together with
-`MARMOT_AGENT_DEBUG_CONTROLS=1` so an authenticated phone can invite the agent before you know the phone account id.
-For a real deployment, omit both development options and add the phone account id to the `wn-agent` allowlist.
+The Compose phone-test profile keeps `wn-agent` in fail-closed `allowlist` invite mode with debug controls off by
+default; `wn-agent` rejects `--dev-allow-any-invites` and `--debug-controls` when configured or persisted account
+relays are non-loopback. Pass `MARMOT_WELCOMER_ALLOWLIST` to seed `wn-agent bootstrap --allow-welcomer` and
+`MARMOT_ALLOWED_USERS` (or `MARMOT_ALLOW_ALL_USERS=true`) to authorize inbound senders.
 
 From the phone:
 

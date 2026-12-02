@@ -1827,7 +1827,7 @@ impl MarmotApp {
     ) -> Option<transport_nostr_adapter::sweep::RelayCaps> {
         self.inner
             .relay_caps
-            .caps(endpoint, self.inner.config.allow_loopback_relay_endpoints)
+            .caps_with_policy(endpoint, &self.inner.config.relay_safety_policy())
             .await
     }
 
@@ -1999,9 +1999,9 @@ impl MarmotApp {
         // `with_deployment`; normalize once where the app keeps it.
         config.deployment = config.deployment.normalize();
         let root = root.as_ref().to_path_buf();
-        let relay_plane = MarmotRelayPlane::runtime_default_with_loopback(
+        let relay_plane = MarmotRelayPlane::runtime_default_with_relay_safety(
             APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
-            config.allow_loopback_relay_endpoints,
+            config.relay_safety_policy(),
         );
         marmot_observability::hand_in_http_builder(network_proxy::http_builder);
         let product_analytics = marmot_observability::ProductRecorder::default();
@@ -2130,9 +2130,9 @@ impl MarmotApp {
         // `deployment` is a public field, so a struct literal can skip
         // `with_deployment`; normalize once where the app keeps it.
         config.deployment = config.deployment.normalize();
-        let relay_plane = MarmotRelayPlane::runtime_default_with_loopback(
+        let relay_plane = MarmotRelayPlane::runtime_default_with_relay_safety(
             APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
-            config.allow_loopback_relay_endpoints,
+            config.relay_safety_policy(),
         );
         marmot_observability::hand_in_http_builder(network_proxy::http_builder);
         let product_analytics = marmot_observability::ProductRecorder::default();
@@ -2320,9 +2320,7 @@ impl MarmotApp {
         if let Some(client) = &self.inner.test_relay_client {
             return MarmotRelayPlane::new(None, client.clone());
         }
-        MarmotRelayPlane::full_history_with_loopback(
-            self.inner.config.allow_loopback_relay_endpoints,
-        )
+        MarmotRelayPlane::full_history_with_relay_safety(self.inner.config.relay_safety_policy())
     }
 
     async fn runtime_local_client(
@@ -8775,7 +8773,7 @@ impl MarmotApp {
         Arc::new(relay_event_limits::AppRelayEventLimits::new(
             &self.inner.config.deployment.relay_event_limits,
             self.inner.relay_caps.clone(),
-            self.inner.config.allow_loopback_relay_endpoints,
+            self.inner.config.relay_safety_policy(),
         ))
     }
 
@@ -8986,21 +8984,22 @@ impl MarmotApp {
     fn new_nostr_routing(&self, relays: Option<Vec<String>>) -> Result<NostrRoutingV1, AppError> {
         let mut nostr_group_id = [0_u8; 32];
         OsRng.fill_bytes(&mut nostr_group_id);
-        let relays = transport_nostr::RelaySafetyPolicy::with_allow_loopback(
-            self.inner.config.allow_loopback_relay_endpoints,
-        )
-        .sanitize_endpoints(
-            relays
-                .unwrap_or_else(|| self.inner.relay_urls.clone())
-                .into_iter()
-                .map(TransportEndpoint)
-                .collect(),
-            "group create",
-        )
-        .map_err(AppError::InvalidNostrRouting)?
-        .into_iter()
-        .map(|endpoint| endpoint.0)
-        .collect();
+        let relays = self
+            .inner
+            .config
+            .relay_safety_policy()
+            .sanitize_endpoints(
+                relays
+                    .unwrap_or_else(|| self.inner.relay_urls.clone())
+                    .into_iter()
+                    .map(TransportEndpoint)
+                    .collect(),
+                "group create",
+            )
+            .map_err(AppError::InvalidNostrRouting)?
+            .into_iter()
+            .map(|endpoint| endpoint.0)
+            .collect();
         NostrRoutingV1::new(nostr_group_id, relays).map_err(AppError::InvalidNostrRouting)
     }
 }

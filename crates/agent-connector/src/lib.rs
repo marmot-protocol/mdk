@@ -74,7 +74,9 @@ use crate::event_projection::InboundCatchUpDriver;
 use crate::messaging::DebugFinalSendStore;
 use crate::send_idempotency::SendIdempotencyStore;
 use crate::socket::{bind_connector_socket_with_owned_home, verify_control_socket_link};
-use crate::validation::{endpoint, validate_control_plane_config, validate_relay_url};
+use crate::validation::{
+    endpoint, validate_control_plane_config, validate_dev_relay_urls, validate_relay_url,
+};
 
 pub(crate) const AGENT_SOCKET_DIR_MODE: u32 = 0o700;
 pub(crate) const AGENT_SOCKET_MODE: u32 = 0o600;
@@ -260,6 +262,7 @@ pub struct AgentConnector {
 
 impl AgentConnector {
     pub fn open(config: AgentConnectorConfig) -> Result<Self, ConnectorError> {
+        validate_control_plane_config(&config)?;
         let media_allowed_roots =
             media_roots::MediaAllowedRoots::prepare(&config.media_allowed_roots)?;
         let account_home = AccountHome::open(&config.home);
@@ -269,7 +272,10 @@ impl AgentConnector {
             relays.clone(),
             account_home.clone(),
             MarmotAppConfig::white_noise()
-                .with_allow_loopback_relay_endpoints(config.allow_loopback_relays),
+                .with_allow_loopback_relay_endpoints(config.allow_loopback_relays)
+                .with_loopback_only_relay_endpoints(
+                    config.dev_allow_any_invites || config.debug_controls,
+                ),
         )?;
         let runtime = MarmotAppRuntime::new(app.clone());
         marmot_app::configure_product_analytics_from_environment(&runtime, "agent");
@@ -280,7 +286,7 @@ impl AgentConnector {
         let allowlists = AllowlistStore::new(&config.home);
         let inbound_marks = inbound_marks::InboundMarks::new(account_home.clone());
         let (debug_events, _) = broadcast::channel(1024);
-        Ok(Self {
+        let connector = Self {
             account_home,
             allowlists,
             agent_created_groups: agent_created_groups::AgentCreatedGroupsStore::new(&config.home),
@@ -304,7 +310,36 @@ impl AgentConnector {
             connection_errors: Arc::new(AtomicU64::new(0)),
             connections_refused: Arc::new(AtomicU64::new(0)),
             subscription_limiter: Arc::new(Semaphore::new(MAX_CONTROL_SUBSCRIPTIONS)),
-        })
+        };
+        connector.validate_dev_mode_persisted_relays()?;
+        Ok(connector)
+    }
+
+    pub(crate) fn dev_or_debug_controls_enabled(&self) -> bool {
+        self.dev_allow_any_invites || self.debug_controls
+    }
+
+    pub(crate) fn validate_dev_mode_persisted_relays(&self) -> Result<(), ConnectorError> {
+        if !self.dev_or_debug_controls_enabled() {
+            return Ok(());
+        }
+        for account in self.account_home.accounts()? {
+            let status = self.app.account_relay_list_status(&account.label)?;
+            validate_dev_relay_urls(status_relay_urls(&status), self.allow_loopback_relays)?;
+            for group in self.app.groups(&account.label)? {
+                if group.disbanded {
+                    continue;
+                }
+                let group_relays = group.nostr_routing.relays.iter().map(String::as_str).chain(
+                    group
+                        .prior_nostr_routes
+                        .iter()
+                        .flat_map(|route| route.relays.iter().map(String::as_str)),
+                );
+                validate_dev_relay_urls(group_relays, self.allow_loopback_relays)?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn serve_once(&self, listener: &UnixListener) -> Result<(), ConnectorError> {
@@ -389,6 +424,9 @@ impl AgentConnector {
             }
             Err(error) => return Err(error.into()),
         };
+        if self.dev_or_debug_controls_enabled() {
+            validate_dev_relay_urls(status_relay_urls(&published), self.allow_loopback_relays)?;
+        }
         let status = self
             .app
             .publish_missing_account_relay_lists_from_status(
@@ -406,6 +444,20 @@ impl AgentConnector {
     pub(crate) fn configured_relay_endpoints(&self) -> Vec<cgka_traits::TransportEndpoint> {
         self.relays.iter().map(|relay| endpoint(relay)).collect()
     }
+}
+
+fn status_relay_urls(status: &marmot_app::AccountRelayListStatus) -> impl Iterator<Item = &str> {
+    status
+        .default_relays
+        .iter()
+        .chain(status.bootstrap_relays.iter())
+        .chain(status.nip65.relays.iter())
+        .chain(status.nip65.read_relays.iter())
+        .chain(status.nip65.write_relays.iter())
+        .chain(status.inbox.relays.iter())
+        .chain(status.inbox.read_relays.iter())
+        .chain(status.inbox.write_relays.iter())
+        .map(String::as_str)
 }
 
 pub async fn serve_socket(config: AgentConnectorConfig) -> Result<(), ConnectorError> {

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -12,6 +12,7 @@ import {
 } from "./openclaw-loader.js";
 
 import { MarmotAgentControlClient } from "../src/client.js";
+import { resolveMarmotAccount } from "../src/config.js";
 import {
   createMarmotInboundDispatcher,
   type MarmotDispatchClient,
@@ -23,7 +24,7 @@ import {
   type InboundPluginApi,
 } from "../src/inbound-runtime.js";
 import { resetMarmotInboundRuntimeForTests } from "../src/runtime-state.js";
-import { testAllowlistAuthorizer } from "./sender-policy-fixtures.js";
+import { testAllowlistAuthorizer, testInboundActor } from "./sender-policy-fixtures.js";
 
 const RUN_CONNECTOR_E2E = process.env.MARMOT_OPENCLAW_CONNECTOR_E2E === "1";
 const maybeDescribe = RUN_CONNECTOR_E2E ? describe : describe.skip;
@@ -92,10 +93,160 @@ async function recordedFinals(
   })) as unknown as DebugRecordedFinalsResponse;
 }
 
+async function readOpenClawGatewayComposeEnv(): Promise<Record<string, string>> {
+  const compose = await readFile(join(repoRoot(), "docker-compose.yml"), "utf8");
+  const env: Record<string, string> = {};
+  let inGateway = false;
+  let inEnv = false;
+  for (const line of compose.split(/\r?\n/)) {
+    if (!inGateway) {
+      if (line === "  openclaw-gateway:") {
+        inGateway = true;
+      }
+      continue;
+    }
+    if (/^  \S/.test(line)) {
+      break;
+    }
+    if (!inEnv) {
+      if (line === "    environment:") {
+        inEnv = true;
+      }
+      continue;
+    }
+    if (/^    \S/.test(line)) {
+      break;
+    }
+    const match = line.match(/^      ([A-Z0-9_]+):\s*(.*?)\s*$/);
+    if (!match) {
+      continue;
+    }
+    let value = match[2]!;
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    const defaultMatch = value.match(/^\$\{[A-Z0-9_]+:-([^}]*)\}$/);
+    if (defaultMatch) {
+      value = defaultMatch[1]!;
+    }
+    env[match[1]!] = value;
+  }
+  return env;
+}
+
 afterEach(() => {
   resetMarmotInboundAccountsForTests();
   resetMarmotInboundRuntimeForTests();
   clearPluginRegistryLoadCache();
+});
+
+describe("openclaw-gateway Compose offline harness config", () => {
+  it("activates unmentioned inbound messages without a group_info account lookup", async () => {
+    const composeEnv = await readOpenClawGatewayComposeEnv();
+    expect(composeEnv.MARMOT_NO_DEFAULT_RELAYS).toBe("1");
+    expect(composeEnv.MARMOT_RELAYS).toBe("");
+    expect(composeEnv.MARMOT_AGENT_DEBUG_CONTROLS).toBe("1");
+    expect(composeEnv.MARMOT_AGENT_DEV_ALLOW_ANY_INVITES).toBeUndefined();
+    expect(composeEnv.MARMOT_ACCOUNT_ID_HEX).toBe(ACCOUNT_ID_HEX);
+    expect(composeEnv.MARMOT_GROUP_ACTIVATION).toBe("always");
+
+    const resolved = resolveMarmotAccount(undefined, "default", {
+      env: {
+        ...composeEnv,
+        MARMOT_ALLOWED_USERS: SENDER_ACCOUNT_ID_HEX,
+      },
+      homeDir: () => "/tmp",
+      readTextFile: () => "tok",
+    });
+    expect(resolved.marmotAccountIdHex).toBe(ACCOUNT_ID_HEX);
+    expect(resolved.groupActivation).toBe("always");
+
+    const offlineClient: MarmotDispatchClient = {
+      groupInfo: async () => {
+        throw new Error("account_not_found");
+      },
+      downloadMedia: async () => {
+        throw new Error("account_not_found");
+      },
+      timelineList: async () => {
+        throw new Error("account_not_found");
+      },
+    };
+    const runtimeChannel: OpenClawChannelRuntime = {
+      routing: {
+        resolveAgentRoute: () => ({
+          agentId: "main",
+          accountId: "default",
+          sessionKey: `agent:main:marmot:group:${GROUP_ID_HEX}`,
+        }),
+      },
+      session: {
+        resolveStorePath: () => join("/tmp", "openclaw-compose-harness-sessions.json"),
+        recordInboundSession: () => {},
+      },
+      reply: {
+        dispatchReplyWithBufferedBlockDispatcher: async (params: unknown) => {
+          const typed = params as {
+            dispatcherOptions: {
+              deliver: (payload: { text: string }, info: { kind: "final" }) => Promise<void>;
+            };
+          };
+          await typed.dispatcherOptions.deliver(
+            { text: "marmot-offline-reply" },
+            { kind: "final" },
+          );
+        },
+      },
+    };
+    const delivered: Array<{ text?: string; replyToId?: string }> = [];
+    const deliverInboundReply = async (params: {
+      payload?: { text?: string };
+      replyToId?: string;
+    }) => {
+      delivered.push({ text: params.payload?.text, replyToId: params.replyToId });
+      return { status: "handled_visible" as const, delivery: {} };
+    };
+
+    const message = {
+      accountIdHex: ACCOUNT_ID_HEX,
+      groupIdHex: GROUP_ID_HEX,
+      messageIdHex: "a1".repeat(32),
+      senderAccountIdHex: SENDER_ACCOUNT_ID_HEX,
+      sender: testInboundActor(SENDER_ACCOUNT_ID_HEX),
+      text: "hello",
+      mentionsSelf: false,
+    };
+
+    const dispatch = createMarmotInboundDispatcher({
+      cfg: {},
+      runtimeChannel,
+      client: offlineClient,
+      channelAccountId: "default",
+      groupActivation: resolved.groupActivation,
+      mentionPatterns: resolved.mentionPatterns,
+      authorizer: testAllowlistAuthorizer(ACCOUNT_ID_HEX, [SENDER_ACCOUNT_ID_HEX]),
+      deliverInboundReply: deliverInboundReply as never,
+    });
+    expect(await dispatch(message)).toBe(true);
+    expect(delivered).toEqual([{ text: "marmot-offline-reply", replyToId: "a1".repeat(32) }]);
+
+    delivered.length = 0;
+    const mentionDispatch = createMarmotInboundDispatcher({
+      cfg: {},
+      runtimeChannel,
+      client: offlineClient,
+      channelAccountId: "default",
+      groupActivation: "mention",
+      mentionPatterns: [],
+      authorizer: testAllowlistAuthorizer(ACCOUNT_ID_HEX, [SENDER_ACCOUNT_ID_HEX]),
+      deliverInboundReply: deliverInboundReply as never,
+    });
+    expect(await mentionDispatch(message)).toBe(false);
+    expect(delivered).toEqual([]);
+  });
 });
 
 maybeDescribe("OpenClaw Marmot connector E2E", () => {
@@ -235,13 +386,25 @@ maybeDescribe("OpenClaw Marmot connector E2E", () => {
             },
           },
         };
+        const composeEnv = await readOpenClawGatewayComposeEnv();
+        const resolvedCompose = resolveMarmotAccount(undefined, "default", {
+          env: {
+            ...composeEnv,
+            MARMOT_AGENT_SOCKET: socketPath,
+            MARMOT_ALLOWED_USERS: SENDER_ACCOUNT_ID_HEX,
+          },
+          homeDir: () => tempRoot,
+          readTextFile: () => "",
+        });
+        expect(resolvedCompose.groupActivation).toBe("always");
+
         const dispatch = createMarmotInboundDispatcher({
           cfg: api.config,
           runtimeChannel,
           client: client as unknown as MarmotDispatchClient,
           channelAccountId: "default",
-          groupActivation: "always",
-          mentionPatterns: [],
+          groupActivation: resolvedCompose.groupActivation,
+          mentionPatterns: resolvedCompose.mentionPatterns,
           authorizer: testAllowlistAuthorizer(ACCOUNT_ID_HEX, [SENDER_ACCOUNT_ID_HEX]),
         });
         const runInbound = () =>
