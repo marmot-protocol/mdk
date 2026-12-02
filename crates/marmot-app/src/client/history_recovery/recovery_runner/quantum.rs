@@ -468,6 +468,22 @@ pub(super) struct BatchRouteStage {
     pub(super) observed_cap: Option<u32>,
 }
 
+/// How a failed or saturated batched REQ should suppress future multi-`#h`
+/// batching during `BATCH_SATURATION_COOLDOWN_SECS`.
+pub(super) enum BatchSuppression {
+    None,
+    /// Relay rejected multi-`#h` filtering (for example, a non-rate-limit
+    /// `CLOSED`); suppress batching for the entire relay.
+    Relay,
+    /// Batched reply saturated or truncated; suppress batching only for the
+    /// listed route units (the contributors that filled the cap, or all batch
+    /// members when no route matched a returned event) so quiet groups on the
+    /// same relay keep batching. Because capped replies are newest-first, each
+    /// saturation suppresses at least one busy contributor, bounding repeated
+    /// capped batches across `K` busy routes to at most `K`.
+    Units(Vec<UnitKey>),
+}
+
 /// Outcome of attempting one multi-`#h` quiet sweep REQ for a batch of group
 /// routes on the same relay.
 pub(super) enum BatchExecution {
@@ -486,11 +502,7 @@ pub(super) enum BatchExecution {
         batch_events: u64,
         rate_limited: bool,
         observed_cap: Option<u32>,
-        /// True when the relay saturated, returned `more`, or rejected the
-        /// batched filter with a non-rate-limit `CLOSED`, so the runner should
-        /// suppress further multi-`#h` batch attempts on this relay during a
-        /// bounded cooldown instead of repeating doomed batched REQs.
-        saturated: bool,
+        suppression: BatchSuppression,
     },
     /// The relay failed to answer (unreachable, busy, cancelled, or deadline):
     /// settle primary with this end (charging `batch_bytes` once) and refund
@@ -541,7 +553,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             batch_events: 0,
             rate_limited: false,
             observed_cap: None,
-            saturated: false,
+            suppression: BatchSuppression::None,
         };
     }
 
@@ -561,7 +573,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 batch_events: 0,
                 rate_limited: false,
                 observed_cap: None,
-                saturated: false,
+                suppression: BatchSuppression::None,
             };
         };
         nostr_group_ids.push(nostr_group_id);
@@ -614,7 +626,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 batch_events: 0,
                 rate_limited: false,
                 observed_cap: None,
-                saturated: false,
+                suppression: BatchSuppression::None,
             };
         }
         Some(SliceReply::Unreachable(kind)) => {
@@ -649,7 +661,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 batch_events: 0,
                 rate_limited: false,
                 observed_cap: None,
-                saturated: true,
+                suppression: BatchSuppression::Relay,
             };
         }
         Some(SliceReply::Answered {
@@ -662,6 +674,23 @@ pub(super) async fn run_batch<H: RunnerHost>(
     if slice_count_proof(caps, batch_observed_cap, received_u32, more).is_none() {
         // Capped / truncated / saturated / unproven: NEVER certify any second.
         let learned_cap = (!more && caps.max_limit.is_none()).then_some(received_u32);
+        let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
+        let mut busy_groups: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for event in &events {
+            for group_id in matching_group_h_tags(event, &wanted) {
+                busy_groups.insert(group_id);
+            }
+        }
+        let suppressed_units: Vec<UnitKey> = if busy_groups.is_empty() {
+            entries.iter().map(|entry| entry.plan.key.clone()).collect()
+        } else {
+            entries
+                .iter()
+                .zip(&nostr_group_ids)
+                .filter(|(_, group_id)| busy_groups.contains(*group_id))
+                .map(|(entry, _)| entry.plan.key.clone())
+                .collect()
+        };
         return BatchExecution::FallbackToPrimary {
             batch_bytes: meter.bytes.into_inner(),
             batch_requests: 1,
@@ -669,7 +698,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
             batch_events: meter.events.into_inner(),
             rate_limited: meter.rate_limited.into_inner(),
             observed_cap: learned_cap,
-            saturated: true,
+            suppression: BatchSuppression::Units(suppressed_units),
         };
     }
 

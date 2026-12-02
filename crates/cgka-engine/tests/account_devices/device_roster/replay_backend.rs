@@ -15,7 +15,7 @@ fn observer(path: &std::path::Path, key: &SqlCipherKey) -> Connection {
 }
 
 fn protocol_rows(sql: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
-    let tables = sql.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'cgka_%' OR name LIKE 'openmls_%') AND name != 'cgka_convergence_passes' ORDER BY name")
+    let tables = sql.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND (name LIKE 'cgka_%' OR name LIKE 'openmls_%') AND name NOT IN ('cgka_convergence_passes', 'cgka_openmls_write_epoch') ORDER BY name")
         .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
     tables
         .into_iter()

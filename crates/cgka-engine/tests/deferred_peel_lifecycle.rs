@@ -5324,3 +5324,263 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
     ));
     assert!(carol.drain_events().is_empty());
 }
+
+/// Simulates `MarmotApp`'s two-connection layout (`engine_storage` +
+/// `app_storage`) ingesting a burst of undecryptable messages while the app
+/// connection commits app-table state after every message. Past peel contexts
+/// must be derived once for the retained snapshots, not re-derived on every
+/// message due to cross-connection `PRAGMA data_version` invalidation.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test]
+async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_warm() {
+    use cgka_traits::storage::StorageProvider;
+    use storage_sqlite::{SqlCipherKey, TransportReconciliationRoute};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("two-conn-peel-cache.sqlite");
+    let key = SqlCipherKey::raw([0x75; 32]);
+    let engine_storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let app_storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let app = app_storage.app_storage();
+
+    let (mut alice, _) = build_epoch_sealed_client(b"alice");
+    let mut bob = build_epoch_sealed_client_with_storage(b"bob", engine_storage.clone());
+    let bob_kp = bob.fresh_key_package().await.unwrap();
+
+    let (group_id, create) = alice
+        .create_group(CreateGroupRequest {
+            name: "two-conn-peel-cache".into(),
+            description: String::new(),
+            members: vec![bob_kp],
+            required_features: vec![],
+            initial_admins: vec![alice.self_id()],
+            app_components: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: encode_nostr_routing_v1(&NostrRoutingV1 {
+                    nostr_group_id: [0x5au8; 32],
+                    relays: vec!["wss://relay.example".to_owned()],
+                })
+                .unwrap(),
+            }],
+        })
+        .await
+        .unwrap();
+    let (pending, welcomes) = match create {
+        SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
+        other => panic!("expected GroupCreated, got {other:?}"),
+    };
+    let welcomes = seal_and_bind(&mut alice, &welcomes);
+    alice.confirm_published(pending).await.unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob"))
+        .await
+        .unwrap();
+    bob.drain_events();
+
+    let recon_route = TransportReconciliationRoute::Group([0x5au8; 32]);
+
+    // Advance three epochs on both Alice and Bob so Bob retains multiple past
+    // epoch snapshots that must be checked on undecryptable ingests.
+    for _ in 0..3 {
+        let (commit, pending) = evolution(
+            alice
+                .send(SendIntent::SelfUpdate {
+                    group_id: group_id.clone(),
+                })
+                .await
+                .unwrap(),
+        );
+        alice.confirm_published(pending).await.unwrap();
+        let commit = route(commit, &group_id);
+        assert!(matches!(
+            bob.ingest(commit).await.unwrap(),
+            IngestOutcome::Processed
+        ));
+    }
+    let retained_snapshots = engine_storage
+        .list_group_snapshots(&group_id)
+        .unwrap()
+        .len();
+    assert!(
+        retained_snapshots >= 2,
+        "expected retained past snapshots to exercise PastPeelContextCache, got {retained_snapshots}"
+    );
+
+    // Advance Alice one more epoch without delivering the commit to Bob so
+    // Alice's subsequent app messages fail to peel on Bob and probe every
+    // retained snapshot.
+    let (unseen_commit, pending) = evolution(
+        alice
+            .send(SendIntent::SelfUpdate {
+                group_id: group_id.clone(),
+            })
+            .await
+            .unwrap(),
+    );
+    alice.confirm_published(pending).await.unwrap();
+    let _ = unseen_commit;
+
+    let before_derivations = bob.engine_metrics().past_peel_context_derivations;
+    let before_mls_gen = engine_storage
+        .mls_group_write_generation(&group_id)
+        .unwrap();
+
+    let mut derivations_after_first = 0;
+    let mut mls_gen_after_first = 0;
+    for i in 0..15u64 {
+        let msg = route(
+            send_app(&mut alice, &group_id, &format!("undecryptable-{i}")).await,
+            &group_id,
+        );
+        assert!(matches!(
+            bob.ingest(msg).await.unwrap(),
+            IngestOutcome::TransportDeferred { .. }
+        ));
+        if i == 0 {
+            derivations_after_first =
+                bob.engine_metrics().past_peel_context_derivations - before_derivations;
+            assert!(
+                derivations_after_first >= 2,
+                "first undecryptable ingest must derive past peel contexts (got {derivations_after_first})"
+            );
+            mls_gen_after_first = engine_storage
+                .mls_group_write_generation(&group_id)
+                .unwrap();
+            assert_eq!(
+                mls_gen_after_first >> 32,
+                before_mls_gen >> 32,
+                "deriving past peel contexts on own connection must not move the foreign half"
+            );
+        }
+        // Interleave a committed app-table write on the sibling connection
+        // after every single event, matching `MarmotApp`'s sync loop.
+        app.begin_recovery_unit_attempt(&recon_route, "wss://relay.example", None, 1_000 + i)
+            .unwrap();
+    }
+
+    let derived = bob.engine_metrics().past_peel_context_derivations - before_derivations;
+    assert_eq!(
+        derived, derivations_after_first,
+        "past peel contexts must be derived once on the first undecryptable ingest and reused across messages #2..#15 despite interleaved sibling app-table writes (got {derived} total vs {derivations_after_first} after first)"
+    );
+    assert_eq!(
+        engine_storage
+            .mls_group_write_generation(&group_id)
+            .unwrap(),
+        mls_gen_after_first,
+        "sibling app writes and subsequent undecryptable ingests must keep MlsGroupCache generation stable"
+    );
+}
+
+/// Post-restart deferred-peel lifecycle normalization must persist its bounded
+/// rewrite slice inside one transaction rather than executing separate
+/// autocommit fsyncs per deferred row.
+#[cfg(feature = "test-policy-overrides")]
+#[tokio::test]
+async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() {
+    use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("normalize-tx.sqlite");
+    let key = SqlCipherKey::raw([0x76; 32]);
+    let clock = ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let client = build_counting_client_with_storage_and_clock(b"carol", storage, clock.clone());
+    let (mut alice, mut carol, storage, _, group_id, _commit2, _commit3) =
+        carol_behind_two_epochs_with(client).await;
+
+    let mut deferred_ids = Vec::new();
+    for i in 0..6u32 {
+        let msg = send_app(&mut alice, &group_id, &format!("deferred-row-{i}")).await;
+        deferred_ids.push(msg.id.clone());
+        assert!(matches!(
+            carol.ingest(msg).await.unwrap(),
+            IngestOutcome::TransportDeferred { .. }
+        ));
+    }
+    let old_clock_instance_id = storage
+        .get_message(&deferred_ids[0])
+        .unwrap()
+        .deferred_peel
+        .unwrap()
+        .clock_instance_id;
+    assert!(deferred_ids.iter().all(|id| {
+        storage
+            .get_message(id)
+            .unwrap()
+            .deferred_peel
+            .unwrap()
+            .clock_instance_id
+            == old_clock_instance_id
+    }));
+
+    // Simulate a process restart by closing storage and constructing a fresh
+    // engine (which mints a new `convergence_clock_instance_id`).
+    drop(carol);
+    storage.close().unwrap();
+    drop(storage);
+
+    let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
+    let open_observer = || {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        open_hardened_sqlcipher(&connection, &key, SqlCipherHardening::live_cache()).unwrap();
+        connection
+    };
+
+    // Fault the 4th row's UPDATE during normalization. Because the whole slice
+    // runs inside one transaction, none of the earlier rows may commit a
+    // partial rebase when a later row in the same slice fails.
+    let fault_target = deferred_ids[3].clone();
+    let observer = open_observer();
+    observer
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_mid_normalize BEFORE UPDATE ON cgka_messages
+             WHEN OLD.id = X'{}'
+             BEGIN SELECT RAISE(ABORT, 'normalize-mid-slice-fault'); END;",
+            hex::encode(fault_target.as_slice()),
+        ))
+        .unwrap();
+
+    let (mut restarted, storage, _) =
+        build_counting_client_with_storage_and_clock(b"carol", storage, clock.clone());
+    restarted.hydrate_all_stored_groups().unwrap();
+
+    let failed = restarted.retry_deferred_peels(&group_id).await;
+    assert!(
+        matches!(&failed, Err(cgka_traits::EngineError::Storage(StorageError::Backend(detail)))
+            if detail.contains("normalize-mid-slice-fault")),
+        "expected injected mid-slice fault during normalization, got {failed:?}"
+    );
+    for id in &deferred_ids {
+        let row = storage.get_message(id).unwrap();
+        assert_eq!(
+            row.deferred_peel.unwrap().clock_instance_id,
+            old_clock_instance_id,
+            "normalization failure on row 4 must roll back earlier rows in the same slice atomically"
+        );
+    }
+
+    // Remove the fault trigger and confirm the full slice rebases cleanly once
+    // the transaction is allowed to commit.
+    observer
+        .execute_batch("DROP TRIGGER fail_mid_normalize")
+        .unwrap();
+    drop(observer);
+
+    restarted.retry_deferred_peels(&group_id).await.unwrap();
+
+    let new_clock_instance_id = storage
+        .get_message(&deferred_ids[0])
+        .unwrap()
+        .deferred_peel
+        .unwrap()
+        .clock_instance_id;
+    assert_ne!(new_clock_instance_id, old_clock_instance_id);
+    for id in &deferred_ids {
+        let row = storage.get_message(id).unwrap();
+        assert_eq!(
+            row.deferred_peel.unwrap().clock_instance_id,
+            new_clock_instance_id,
+            "every deferred row in the slice must be rebased to the restarted clock instance"
+        );
+    }
+}

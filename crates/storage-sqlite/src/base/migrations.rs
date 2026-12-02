@@ -454,6 +454,8 @@ mod migration_0232_epoch_gap_gen3;
 mod migration_0233_drop_gen2_recovery_tables;
 #[path = "migrations/0234_chat_list_unread_mentions.rs"]
 mod migration_0234_chat_list_unread_mentions;
+#[path = "migrations/0235_openmls_write_epoch.rs"]
+mod migration_0235_openmls_write_epoch;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1712,6 +1714,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0234_chat_list_unread_mentions",
         suspend_foreign_keys: &[],
         apply: migration_0234_chat_list_unread_mentions::apply,
+    },
+    Migration {
+        version: 235,
+        name: "0235_openmls_write_epoch",
+        suspend_foreign_keys: &[],
+        apply: migration_0235_openmls_write_epoch::apply,
     },
 ];
 

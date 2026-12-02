@@ -688,7 +688,7 @@ struct LaneOutcome {
     connectivity_gen: u64,
     probe_spent: bool,
     would_not_compare: bool,
-    batch_saturated: bool,
+    batch_suppression: quantum::BatchSuppression,
     result: LaneResult,
 }
 
@@ -700,7 +700,7 @@ impl LaneOutcome {
             connectivity_gen,
             probe_spent: false,
             would_not_compare: false,
-            batch_saturated: false,
+            batch_suppression: quantum::BatchSuppression::None,
             result: LaneResult::Stopped,
         }
     }
@@ -712,7 +712,7 @@ impl LaneOutcome {
             connectivity_gen,
             probe_spent: false,
             would_not_compare: false,
-            batch_saturated: false,
+            batch_suppression: quantum::BatchSuppression::None,
             result: LaneResult::Idle,
         }
     }
@@ -724,7 +724,7 @@ impl LaneOutcome {
             connectivity_gen,
             probe_spent: false,
             would_not_compare: false,
-            batch_saturated: false,
+            batch_suppression: quantum::BatchSuppression::None,
             result: LaneResult::Raced(candidate),
         }
     }
@@ -976,7 +976,7 @@ impl<H: RunnerHost> LaneContext<H> {
             connectivity_gen,
             probe_spent: true,
             would_not_compare,
-            batch_saturated: false,
+            batch_suppression: quantum::BatchSuppression::None,
             result: LaneResult::Ran {
                 primary: summary,
                 settled: vec![SettledUnit {
@@ -1135,7 +1135,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     connectivity_gen: req.connectivity_gen,
                     probe_spent: false,
                     would_not_compare: false,
-                    batch_saturated: false,
+                    batch_suppression: quantum::BatchSuppression::None,
                     result: LaneResult::Ran {
                         primary: summary,
                         settled: vec![SettledUnit {
@@ -1355,7 +1355,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     connectivity_gen: req.connectivity_gen,
                     probe_spent: true,
                     would_not_compare: false,
-                    batch_saturated: false,
+                    batch_suppression: quantum::BatchSuppression::None,
                     result: LaneResult::Ran {
                         primary: summary,
                         settled: settled_units,
@@ -1369,7 +1369,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 batch_events,
                 rate_limited: batch_rate_limited,
                 observed_cap: batch_observed_cap,
-                saturated,
+                suppression,
             } => {
                 let mut primary_entry = entries.remove(0);
                 let primary_audit = audits.remove(0);
@@ -1416,7 +1416,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     started,
                     probe_since,
                     req.connectivity_gen,
-                    saturated,
+                    suppression,
                 )
                 .await
             }
@@ -1457,7 +1457,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     started,
                     probe_since,
                     req.connectivity_gen,
-                    false,
+                    quantum::BatchSuppression::None,
                 )
                 .await
             }
@@ -1475,7 +1475,7 @@ impl<H: RunnerHost> LaneContext<H> {
         started: Instant,
         probe_since: Option<u64>,
         connectivity_gen: u64,
-        batch_saturated: bool,
+        batch_suppression: quantum::BatchSuppression,
     ) -> LaneOutcome {
         let policy = self.policy;
         let open = self.open.clone();
@@ -1543,7 +1543,7 @@ impl<H: RunnerHost> LaneContext<H> {
             connectivity_gen,
             probe_spent: true,
             would_not_compare: false,
-            batch_saturated,
+            batch_suppression,
             result: LaneResult::Ran {
                 primary: summary,
                 settled: vec![SettledUnit {
@@ -1627,7 +1627,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         connectivity_gen: req.connectivity_gen,
                         probe_spent: false,
                         would_not_compare: false,
-                        batch_saturated: false,
+                        batch_suppression: quantum::BatchSuppression::None,
                         result: LaneResult::Ran {
                             primary: summary,
                             settled: vec![SettledUnit {
@@ -1751,7 +1751,7 @@ impl<H: RunnerHost> LaneContext<H> {
             connectivity_gen: req.connectivity_gen,
             probe_spent: true,
             would_not_compare,
-            batch_saturated: false,
+            batch_suppression: quantum::BatchSuppression::None,
             result: LaneResult::Ran {
                 primary: summary,
                 settled: vec![SettledUnit {
@@ -1889,12 +1889,22 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if outcome.would_not_compare {
             self.memory.would_not_compare(&outcome.relay);
         }
-        if outcome.batch_saturated {
-            let now = self.host.now_seconds();
-            self.memory.suppress_batch(
-                &outcome.relay,
-                now.saturating_add(select::BATCH_SATURATION_COOLDOWN_SECS),
-            );
+        match &outcome.batch_suppression {
+            quantum::BatchSuppression::None => {}
+            quantum::BatchSuppression::Relay => {
+                let now = self.host.now_seconds();
+                self.memory.suppress_batch_relay(
+                    &outcome.relay,
+                    now.saturating_add(select::BATCH_SATURATION_COOLDOWN_SECS),
+                );
+            }
+            quantum::BatchSuppression::Units(keys) => {
+                let now = self.host.now_seconds();
+                self.memory.suppress_batch_units(
+                    keys,
+                    now.saturating_add(select::BATCH_SATURATION_COOLDOWN_SECS),
+                );
+            }
         }
         if outcome.probe_spent && outcome.connectivity_gen == self.seen_connectivity_restored {
             self.memory

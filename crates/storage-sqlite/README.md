@@ -258,8 +258,9 @@ outbound, and app-projection rows, which the engine validates separately. The fi
 is never logged or persisted. It lets resumable reconstruction ignore unrelated writes through another app connection;
 the `mls_write_generation` contract for cached `MlsGroup` objects is unchanged.
 
-**Historical peel contexts.** `past_peel_context_generation` combines the local mutation counter with SQLite's
-external-commit data version. MLS, snapshot, checkpoint and rollback mutations advance the counter under the
+**Historical peel contexts.** `past_peel_context_generation` combines the local mutation counter with the foreign
+protocol-write epoch from `cgka_openmls_write_epoch` (cached by `PRAGMA data_version`, so sibling app-table writes do
+not invalidate cached MLS groups or peel contexts). MLS, snapshot, checkpoint and rollback mutations advance the counter under the
 acquired connection/transaction boundary, before changing rows. A blocked writer cannot preannounce a generation
 that another operation might mistake for completed work. The engine captures a missing historical context in one
 short exclusive transaction and restores live state before releasing it or awaiting transport decryption.

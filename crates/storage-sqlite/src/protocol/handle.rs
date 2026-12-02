@@ -37,6 +37,7 @@ impl SqliteAccountStorage {
         let notification_revision =
             crate::cross::handles::notification_counter(&*opened.connection.lock()?)?;
         let openmls = SqliteOpenMlsStorage::new(opened.connection.clone())?;
+        crate::protocol::provider::install_openmls_write_epoch_tracker(&opened.connection)?;
         let group_writes = crate::cross::group_writes::install(&opened.connection)?;
         Ok(Self {
             connection: opened.connection,

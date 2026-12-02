@@ -51,7 +51,8 @@ impl StorageProvider for SqliteAccountStorage {
 
     fn past_peel_context_generation(&self) -> Option<u64> {
         // Snapshot capture/replacement/release also bump this counter; foreign
-        // commits are covered by the packed SQLite data version.
+        // protocol commits are covered by the packed `cgka_openmls_write_epoch`
+        // foreign half.
         self.mls_write_generation()
     }
 
@@ -186,23 +187,65 @@ impl KeyPackageBundleStorage for SqliteAccountStorage {
     }
 }
 
+/// Install this connection's TEMP counter and trigger for
+/// `cgka_openmls_write_epoch` so [`SqliteAccountStorage::openmls_data_version`]
+/// can subtract this connection's own protocol writes from the durable
+/// generation even across rollbacks, savepoints, and statement aborts.
+pub(crate) fn install_openmls_write_epoch_tracker(
+    connection: &crate::base::connection::SharedConnection,
+) -> StorageResult<()> {
+    let conn = connection.lock()?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _mdk_own_openmls_write_epoch (
+             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+             bumps INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO temp._mdk_own_openmls_write_epoch (singleton, bumps)
+         VALUES (1, 0);
+         CREATE TEMP TRIGGER IF NOT EXISTS mdk_own_openmls_write_epoch_update
+         AFTER UPDATE ON main.cgka_openmls_write_epoch
+         BEGIN
+             UPDATE _mdk_own_openmls_write_epoch
+                SET bumps = bumps + 1
+              WHERE singleton = 1;
+         END;",
+    )
+    .storage()
+}
+
 impl SqliteAccountStorage {
     /// The upper half of the OpenMLS write generations; `None` once closed.
-    /// `PRAGMA data_version` changes whenever another connection or process
-    /// commits to this database, which the in-process write counters cannot
-    /// see, so either kind of write invalidates a cached group. Each half
+    /// Tracks committed writes by other connections or processes to the
+    /// protocol tables backing cached MLS groups, past peel contexts, and
+    /// replay snapshots (`openmls_values`, `cgka_groups`,
+    /// `cgka_group_snapshots`, `cgka_group_state_checkpoints`) via
+    /// `cgka_openmls_write_epoch`, cached by `PRAGMA data_version`. App-table
+    /// writes on sibling connections advance `PRAGMA data_version` without
+    /// moving this epoch, avoiding cross-connection cache wipes. Each half
     /// wraps at 2^32; a wrap between two reads of the same cache entry is not
     /// a realistic event.
     fn openmls_data_version(&self) -> Option<u64> {
         if self.connection.is_closed() {
             return None;
         }
-        let data_version: i64 = self
-            .connection
-            .lock()
-            .ok()?
+        let conn = self.connection.lock().ok()?;
+        let data_version: i64 = conn
             .query_row_cached("PRAGMA data_version", [], |row| row.get(0))
             .ok()?;
-        Some(data_version as u64)
+        if let Some(cached) = self.connection.cached_openmls_foreign_epoch(data_version) {
+            return Some(cached);
+        }
+        let foreign_epoch = conn
+            .query_row_cached(
+                "SELECT m.generation - t.bumps
+                   FROM main.cgka_openmls_write_epoch m, temp._mdk_own_openmls_write_epoch t
+                  WHERE m.singleton = 1 AND t.singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()? as u64;
+        self.connection
+            .cache_openmls_foreign_epoch(data_version, foreign_epoch);
+        Some(foreign_epoch)
     }
 }

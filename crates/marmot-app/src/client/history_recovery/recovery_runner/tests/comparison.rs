@@ -1033,3 +1033,59 @@ async fn recovery_runner_recheck_skips_before_this_copy_and_clamps_to_rejoin_cop
     );
     assert_eq!(handle.late_findings(), 1);
 }
+
+/// A debt window that starts earlier than `inventory.since` (for example, a
+/// 30-day catch-up window whose `first.since` is older than the retention
+/// floor) must still use NIP-77 comparison whenever the account holds items
+/// inside the owed ranges, rather than falling back to a raw full-window
+/// `REQ` sweep that re-downloads thousands of already-seen events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_debt_compares_with_nip77_when_owed_since_predates_inventory_floor() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    // `inventory.since` is `t0 - 30 * DAY`, so setting the goal at `t0 - 31 * DAY`
+    // puts `first.since < inventory.since` while held items sit above the floor.
+    let floor = t0 - 31 * DAY;
+    let inventory_floor = t0 - 30 * DAY;
+    let held = spread([1; 32], inventory_floor + DAY, t0 - HOUR, 20);
+    let pre_floor_missing = event([1; 32], floor + 60);
+    let post_floor_missing = event([1; 32], t0 - 2 * DAY);
+    account.hold(&route, &held);
+
+    let mut relay_events = held.clone();
+    relay_events.push(pre_floor_missing.clone());
+    relay_events.push(post_floor_missing.clone());
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(relay_events)
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, floor);
+    account.rechecked(&route, RELAY, t0);
+    account.record_caps(RELAY, caps(500, true), t0);
+    host.tails.stand(&route, RELAY, t0);
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let outcomes = run_until_idle(&mut runner, 4).await;
+    assert_eq!(outcomes, vec![Outcome::Advanced]);
+    assert!(account.debt(&route, RELAY, t0 - 1).is_empty());
+    assert!(
+        !relay.comparisons().is_empty(),
+        "debt overlapping held inventory above inventory.since must compare via NIP-77"
+    );
+    assert!(
+        relay.queries().is_empty(),
+        "must not fall back to raw sweep REQs when NIP-77 can skip held inventory"
+    );
+    assert_eq!(
+        relay.fetched_ids().into_iter().collect::<BTreeSet<_>>(),
+        ids(&[pre_floor_missing, post_floor_missing]),
+        "only the missing pre-floor and post-floor events should be fetched"
+    );
+}

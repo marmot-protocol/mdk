@@ -41,7 +41,7 @@ fn independent_rows(
     connection: &rusqlite::Connection,
 ) -> std::collections::BTreeMap<String, Vec<Vec<rusqlite::types::Value>>> {
     let tables = connection
-        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name != 'cgka_openmls_write_epoch' ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get::<_, String>(0))
         .unwrap()

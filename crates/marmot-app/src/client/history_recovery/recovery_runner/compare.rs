@@ -3,10 +3,13 @@
 //! (`run_comparison`).
 //!
 //! A group's debt unit compares instead of sweeping when its relay's caps
-//! show NIP-77 and the account already holds events in the owed ranges, from
-//! the inventory's floor on ([`plan_debt`]). Otherwise a sweep is cheaper:
-//! with nothing held, every id the relay names is fetched anyway. The inbox's
-//! debt ([`plan_inbox`]) and a re-check ([`super::recheck`]) always compare.
+//! show NIP-77 and the account already holds events in the owed ranges
+//! ([`plan_debt`]). Below the inventory's floor the held set is incomplete,
+//! so a comparison there may fetch already-seen events older than the floor,
+//! while still skipping everything held above it. Otherwise a sweep is
+//! cheaper: with nothing held, every id the relay names is fetched anyway.
+//! The inbox's debt ([`plan_inbox`]) and a re-check ([`super::recheck`])
+//! always compare.
 //!
 //! Each window the comparison certifies is staged with its events and covered
 //! through the quantum's mark, as a sweep slice is. What a cut window fetched
@@ -80,8 +83,10 @@ pub(super) struct CompareFacts {
 }
 
 /// A debt unit's comparison plan, when it should compare: its relay's caps
-/// as last recorded show NIP-77, the owed ranges start at or after the
-/// inventory's floor, and the account holds events in them. `None` sweeps.
+/// as last recorded show NIP-77 and the account holds events in the owed
+/// ranges. Below the inventory's floor the held set is incomplete, so
+/// pre-floor events are fetched and admitted idempotently while everything
+/// held above the floor is skipped via NIP-77. `None` sweeps.
 pub(super) fn plan_debt(
     app: &SqliteAppStorage,
     key: &UnitKey,
@@ -96,9 +101,6 @@ pub(super) fn plan_debt(
     };
     let inventory =
         app.transport_reconciliation_inventory_in_range(&key.route, now, first.since, last.until)?;
-    if first.since < inventory.since {
-        return Ok(None);
-    }
     let local = local_items(app, &key.route, &inventory.items, first.since, last.until)?;
     let held = local.iter().any(|item| {
         ranges

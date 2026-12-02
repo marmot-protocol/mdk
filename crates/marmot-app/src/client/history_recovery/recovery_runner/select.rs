@@ -156,14 +156,18 @@ pub(super) struct Memory {
     /// 5-second reconnect flaps cannot re-arm a spent probe or reset
     /// exponential backoff before a recovery attempt actually answers.
     reconnect_probes: BTreeMap<String, (u64, bool)>,
-    /// Relays whose multi-`#h` quiet-sweep batch recently saturated or was
-    /// rejected, suppressing further batched REQs on that relay until the
-    /// cooldown expires so backlogged catch-up runs direct per-route sweeps.
-    batch_suppressed: BTreeMap<String, u64>,
+    /// Relays that rejected multi-`#h` filtering (e.g. non-rate-limit
+    /// `CLOSED`), suppressing batched REQs across that relay until the
+    /// cooldown expires.
+    batch_suppressed_relays: BTreeMap<String, u64>,
+    /// Individual route units that contributed to a saturated/truncated
+    /// batched REQ, excluded from batching until their cooldown expires while
+    /// quiet routes on the same relay continue batching.
+    batch_suppressed_units: BTreeMap<UnitKey, u64>,
 }
 
-/// Duration to suppress multi-`#h` batching on a relay after a batched REQ
-/// saturates or is rejected with a non-rate-limit `CLOSED`.
+/// Duration to suppress multi-`#h` batching (relay-wide after a non-rate-limit
+/// `CLOSED`, or route-scoped after a saturated/truncated batched reply).
 pub(super) const BATCH_SATURATION_COOLDOWN_SECS: u64 = 10 * 60;
 
 impl Memory {
@@ -176,18 +180,34 @@ impl Memory {
         self.served.insert(key);
     }
 
-    /// Suppress multi-`#h` batching on `relay` until `until` after a batched
-    /// REQ saturated or was rejected.
-    pub(super) fn suppress_batch(&mut self, relay: &str, until: u64) {
-        let entry = self.batch_suppressed.entry(relay.to_owned()).or_insert(0);
+    /// Suppress multi-`#h` batching across `relay` until `until` after a
+    /// relay-level filter rejection.
+    pub(super) fn suppress_batch_relay(&mut self, relay: &str, until: u64) {
+        let entry = self
+            .batch_suppressed_relays
+            .entry(relay.to_owned())
+            .or_insert(0);
         *entry = (*entry).max(until);
     }
 
-    /// Whether multi-`#h` batching is currently permitted on `relay`.
-    pub(super) fn batch_allowed(&self, relay: &str, now: u64) -> bool {
-        self.batch_suppressed
-            .get(relay)
+    /// Suppress multi-`#h` batching for the specific route units in `keys`
+    /// until `until` after a batched REQ saturated or truncated.
+    pub(super) fn suppress_batch_units(&mut self, keys: &[UnitKey], until: u64) {
+        for key in keys {
+            let entry = self.batch_suppressed_units.entry(key.clone()).or_insert(0);
+            *entry = (*entry).max(until);
+        }
+    }
+
+    /// Whether multi-`#h` batching is currently permitted for `key`.
+    pub(super) fn batch_allowed(&self, key: &UnitKey, now: u64) -> bool {
+        self.batch_suppressed_relays
+            .get(&key.relay)
             .is_none_or(|&until| until <= now)
+            && self
+                .batch_suppressed_units
+                .get(key)
+                .is_none_or(|&until| until <= now)
     }
 
     /// A genuine OS connectivity restoration refreshes spent per-spell
@@ -195,7 +215,8 @@ impl Memory {
     /// armed-but-unspent probe grants waiting behind occupied lanes.
     pub(super) fn connectivity_restored(&mut self) {
         self.reconnect_probes.retain(|_, (_, armed)| *armed);
-        self.batch_suppressed.clear();
+        self.batch_suppressed_relays.clear();
+        self.batch_suppressed_units.clear();
     }
 
     /// An explicit repair re-armed every unit: what this runner holds back
@@ -207,14 +228,17 @@ impl Memory {
         self.uncomparable.clear();
         self.recheck_holds.clear_all();
         self.reconnect_probes.clear();
-        self.batch_suppressed.clear();
+        self.batch_suppressed_relays.clear();
+        self.batch_suppressed_units.clear();
     }
 
     pub(super) fn relay_reconnected(&mut self, relay: &str, cooldown: Option<(u64, bool)>) {
         self.best_effort.retain(|key, _| key.relay != relay);
         self.uncomparable.remove(relay);
         self.recheck_holds.retain(|key| key.relay != relay);
-        self.batch_suppressed.remove(relay);
+        self.batch_suppressed_relays.remove(relay);
+        self.batch_suppressed_units
+            .retain(|key, _| key.relay != relay);
         match cooldown {
             // Active cooldown: arm at most one probe per continuous outage
             // spell (`spell_since`). A spell already armed or spent stays as is.
@@ -779,7 +803,7 @@ pub(super) fn pick_many(
             && !primary.best_effort
             && matches!(primary.key.route, TransportReconciliationRoute::Group(_))
             && !is_epoch_gap(&primary, &epoch_gap_groups)
-            && memory.batch_allowed(&primary.key.relay, now)
+            && memory.batch_allowed(&primary.key, now)
         {
             let mut peers: Vec<Candidate> = eligible
                 .into_iter()
@@ -790,6 +814,7 @@ pub(super) fn pick_many(
                         && matches!(candidate.key.route, TransportReconciliationRoute::Group(_))
                         && class(candidate, hints) == primary_class
                         && !is_epoch_gap(candidate, &epoch_gap_groups)
+                        && memory.batch_allowed(&candidate.key, now)
                         && candidate.position <= primary.first_until
                         && primary.position <= candidate.first_until
                 })

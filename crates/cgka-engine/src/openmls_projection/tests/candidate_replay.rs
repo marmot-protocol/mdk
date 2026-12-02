@@ -1021,7 +1021,6 @@ async fn resumable_selection_and_peeling_restore_historical_state_and_match_comp
 #[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn resumable_public_background_advance_retains_progress_until_complete() {
-    use cgka_traits::storage::{OutboundIntentStorage, QueuedOutboundIntent};
     let (_root, storage, group_id, messages) = encrypted_replay_graph_fixture(6, 4, 3).await;
     let writer = SqliteAccountStorage::open_encrypted(
         _root.path().join("observer.sqlite3"),
@@ -1057,25 +1056,15 @@ async fn resumable_public_background_advance_retains_progress_until_complete() {
     engine.advance_convergence_inputs(&group_id).await.unwrap();
     clock.advance_ms(100_000);
     let mut progress = Vec::new();
+    let mut unrelated_group = storage.get_group(&group_id).unwrap();
+    unrelated_group.id = GroupId::new(vec![0xee; 16]);
     for iteration in 0..128 {
-        // A second app connection changes non-replay work between every
-        // quantum, as the full app's projection checkpoint does. SQLite's
-        // database-wide data_version changes; the actual replay state does not.
+        // A second connection commits protocol writes to an unrelated group
+        // between every quantum. The database-wide `mls_write_generation`
+        // moves; this group's replay state fingerprint does not.
         let generation = storage.mls_write_generation();
-        writer
-            .put_queued_outbound_intent(&QueuedOutboundIntent {
-                id: MessageId::new(b"foreign-connection-work".to_vec()),
-                group_id: group_id.clone(),
-                intent: SendIntent::AppMessage {
-                    expected_epoch: None,
-                    only_to_members: None,
-                    group_id: group_id.clone(),
-                    payload: vec![0],
-                },
-                created_at_ms: iteration,
-                reissue_attempts: 0,
-            })
-            .unwrap();
+        unrelated_group.name = format!("foreign-group-work-{iteration}");
+        writer.put_group(&unrelated_group).unwrap();
         assert_ne!(generation, storage.mls_write_generation());
         let settled = engine.advance_convergence_inputs(&group_id).await.unwrap();
         if let Some(work) = engine.canonical_replays.get(&group_id) {

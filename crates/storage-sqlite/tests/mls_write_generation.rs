@@ -167,3 +167,154 @@ fn a_group_generation_moves_for_its_own_writes_and_for_writes_that_reach_every_g
     write_state(&foreign, &GroupId::new(vec![3; 16]), 5);
     assert_moved(before, [true, true], "a commit from another connection");
 }
+
+#[test]
+fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() {
+    use storage_sqlite::{
+        RecoveryCoverageProof, RecoveryCoverageSlice, TransportReconciliationRoute,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account.sqlite");
+    let key = SqlCipherKey::raw([0x49; 32]);
+    let engine_side = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let app_side = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let group_id = GroupId::new(vec![9u8; 16]);
+    engine_side
+        .put_group_keeping_roster(&sample_group_with_id(group_id.clone()))
+        .unwrap();
+
+    let before_whole = engine_side.mls_write_generation().unwrap();
+    let before_group = engine_side.mls_group_write_generation(&group_id).unwrap();
+    let before_peel = engine_side.past_peel_context_generation().unwrap();
+
+    // App-side writes on the sibling connection (just like `MarmotApp`'s
+    // `app_storage` saving seen_events / recovery coverage alongside
+    // `engine_storage`) must NOT invalidate cached MlsGroups or past peel
+    // contexts.
+    let app = app_side.app_storage();
+    let route = TransportReconciliationRoute::Group([9u8; 32]);
+    let mark = app.recovery_coverage_mark().unwrap();
+    app.record_recovery_coverage_since(
+        &[RecoveryCoverageSlice {
+            route: &route,
+            relay: "wss://relay.example",
+            since_seconds: 100,
+            until_seconds: 200,
+            proof: RecoveryCoverageProof::LiveBoundary,
+        }],
+        201,
+        mark,
+    )
+    .unwrap();
+    app.begin_recovery_unit_attempt(&route, "wss://relay.example", None, 201)
+        .unwrap();
+
+    assert_eq!(
+        engine_side.mls_write_generation().unwrap(),
+        before_whole,
+        "app-table writes on a sibling connection must not move mls_write_generation"
+    );
+    assert_eq!(
+        engine_side.mls_group_write_generation(&group_id).unwrap(),
+        before_group,
+        "app-table writes on a sibling connection must not move mls_group_write_generation"
+    );
+    assert_eq!(
+        engine_side.past_peel_context_generation().unwrap(),
+        before_peel,
+        "app-table writes on a sibling connection must not move past_peel_context_generation"
+    );
+
+    // A protocol write on the sibling connection MUST still move every
+    // generation.
+    app_side
+        .put_group_keeping_roster(&sample_group_with_id(GroupId::new(vec![10u8; 16])))
+        .unwrap();
+    assert_ne!(engine_side.mls_write_generation().unwrap(), before_whole);
+    assert_ne!(
+        engine_side.mls_group_write_generation(&group_id).unwrap(),
+        before_group
+    );
+    assert_ne!(
+        engine_side.past_peel_context_generation().unwrap(),
+        before_peel
+    );
+
+    // An engine-side write inside a transaction and savepoint rollback must
+    // keep the foreign half stable across subsequent sibling app writes.
+    let after_sibling_proto = engine_side.mls_write_generation().unwrap();
+    let _: Result<(), StorageError> = engine_side.with_transaction(|s| {
+        let _: Result<(), StorageError> = s.with_group_savepoint(&group_id, "sp", |s| {
+            s.mls_storage()
+                .write_group_state(
+                    &openmls::group::GroupId::from_slice(group_id.as_slice()),
+                    &TestValue(vec![42]),
+                )
+                .unwrap();
+            Err(StorageError::Backend("rollback savepoint".into()))
+        });
+        Ok(())
+    });
+    let after_savepoint = engine_side.mls_write_generation().unwrap();
+    assert_ne!(after_savepoint, after_sibling_proto);
+    assert_eq!(
+        after_savepoint >> 32,
+        after_sibling_proto >> 32,
+        "own savepoint rollback must move only the own half, not the foreign half"
+    );
+    app.begin_recovery_unit_attempt(&route, "wss://relay2.example", None, 202)
+        .unwrap();
+    assert_eq!(
+        engine_side.mls_write_generation().unwrap(),
+        after_savepoint,
+        "sibling app write after own savepoint rollback must keep generation stable"
+    );
+
+    // An own protocol write that commits must also leave the foreign half
+    // unchanged, even when followed by another sibling app-table write.
+    let before_own_write = engine_side.mls_write_generation().unwrap();
+    engine_side
+        .mls_storage()
+        .write_group_state(
+            &openmls::group::GroupId::from_slice(group_id.as_slice()),
+            &TestValue(vec![99]),
+        )
+        .unwrap();
+    let after_own_write = engine_side.mls_write_generation().unwrap();
+    assert_eq!(
+        after_own_write >> 32,
+        before_own_write >> 32,
+        "own committed protocol write must not move the foreign half"
+    );
+    app.begin_recovery_unit_attempt(&route, "wss://relay3.example", None, 203)
+        .unwrap();
+    assert_eq!(
+        engine_side.mls_write_generation().unwrap(),
+        after_own_write,
+        "sibling app write after own committed protocol write must keep generation stable"
+    );
+
+    // A rolled-back outer transaction after an own protocol write must roll
+    // back both the persistent epoch bump and this connection's TEMP bump
+    // together so no drift occurs.
+    let before_rollback = engine_side.mls_write_generation().unwrap();
+    let rolled_back: Result<(), StorageError> = engine_side.with_transaction(|s| {
+        s.mls_storage()
+            .write_group_state(
+                &openmls::group::GroupId::from_slice(group_id.as_slice()),
+                &TestValue(vec![100]),
+            )
+            .unwrap();
+        Err(StorageError::Backend("rollback outer tx".into()))
+    });
+    assert!(rolled_back.is_err());
+    app.begin_recovery_unit_attempt(&route, "wss://relay4.example", None, 204)
+        .unwrap();
+    let after_rollback = engine_side.mls_write_generation().unwrap();
+    assert_eq!(
+        after_rollback >> 32,
+        before_rollback >> 32,
+        "rolled-back outer transaction must not drift the foreign half"
+    );
+}

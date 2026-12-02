@@ -370,9 +370,9 @@ fn replay_query_work() {
                 .all(|package| package.value.as_slice() == [0])
         );
 
-        // Each deleted row also runs its group-write and KeyPackage-write
-        // triggers (mdk#3273).
-        measured(&store, "proposal queue cleanup", 140, || {
+        // Each deleted row also runs its group-write, KeyPackage-write, and
+        // OpenMLS write-epoch triggers (mdk#3273).
+        measured(&store, "proposal queue cleanup", 260, || {
             store.openmls.clear_proposal_queue::<openmls::group::GroupId,
                 openmls::ciphersuite::hash_ref::ProposalRef>(&openmls::group::GroupId::from_slice(&[0xaa])).unwrap();
         });

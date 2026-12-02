@@ -592,6 +592,8 @@ struct ModelRelay {
     extra_batch_events: Mutex<Vec<Event>>,
     /// Force `more: true` on the next batched reply.
     force_batch_more: AtomicBool,
+    /// Force a non-rate-limit `CLOSED` on batched replies while set.
+    force_batch_closed: AtomicBool,
 }
 
 impl ModelRelay {
@@ -624,6 +626,7 @@ impl ModelRelay {
             batch_queries: Mutex::new(Vec::new()),
             extra_batch_events: Mutex::new(Vec::new()),
             force_batch_more: AtomicBool::new(false),
+            force_batch_closed: AtomicBool::new(false),
         }
     }
 
@@ -834,6 +837,9 @@ impl ModelRelay {
                 query.since,
                 query.until,
             ));
+        }
+        if self.force_batch_closed.load(Ordering::SeqCst) {
+            return SliceReply::Closed(ClosedReason::from_message("unsupported: multi-#h filter"));
         }
         matching.extend(self.extra_batch_events.lock().unwrap().iter().cloned());
         matching.sort_by_key(|event| (std::cmp::Reverse(event.created_at), event.id));
@@ -6082,6 +6088,98 @@ async fn recovery_runner_batch_saturated_reply_never_certifies_and_falls_back_pe
     assert!(account.debt(&g4, RELAY, t0 - 1).is_empty());
     assert_eq!(account.admitted_events(), 6);
     assert!(open.is_empty());
+}
+
+/// When one busy group saturates a multi-`#h` batch reply, only the busy
+/// route(s) that contributed events are excluded from batching for the
+/// cooldown — quiet groups on the same relay keep batching together instead of
+/// falling back to 1-by-1 per-route sweeps. By contrast, a relay-level
+/// non-rate-limit `CLOSED` rejection still suppresses batching relay-wide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_saturation_excludes_only_busy_routes_so_quiet_groups_keep_batching()
+{
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let busy = group(1);
+    let quiet: Vec<Route> = (2..=9u8).map(group).collect();
+    // Only `busy` has events (5 >= cap 4), so the first batch saturates due
+    // solely to `busy`; all 8 quiet groups contribute 0 events.
+    let busy_events: Vec<Event> = (0..5u64)
+        .map(|i| event([1; 32], floor + 100 + i * 60))
+        .collect();
+    let relay = ModelRelay::new(RELAY, caps(4, false))
+        .with_events(busy_events)
+        .with_group_batching()
+        .build();
+    let mut routes = vec![required(&busy, &[RELAY])];
+    routes.extend(quiet.iter().map(|r| required(r, &[RELAY])));
+    let host = TestHost::new(&account, &clock, routes, &[&relay]);
+    account.goal(&busy, floor);
+    host.tails.stand(&busy, RELAY, t0);
+    for r in &quiet {
+        account.goal(r, floor);
+        host.tails.stand(r, RELAY, t0);
+    }
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    // Step 1: batch containing [busy, quiet...] saturates on `busy`'s events
+    // and falls back to per-route sweep for `busy`.
+    let step1 = ran(runner.step().await);
+    assert_eq!(step1.key.route, busy);
+    assert_eq!(step1.outcome, Outcome::Advanced);
+    assert_eq!(relay.batch_queries().len(), 1);
+    let per_route_after_busy = relay.queries().len();
+    assert!(per_route_after_busy >= 1);
+
+    // Step 2: the 8 quiet groups must still batch together into ONE multi-#h
+    // batch REQ rather than falling back to 8 individual per-route sweeps.
+    let step2 = ran(runner.step().await);
+    assert_eq!(step2.outcome, Outcome::Advanced);
+    assert_eq!(
+        relay.batch_queries().len(),
+        2,
+        "quiet groups on the same relay must continue batching after a busy group saturates"
+    );
+    assert_eq!(
+        relay.batch_queries()[1].nostr_group_ids.len(),
+        quiet.len(),
+        "all 8 quiet groups must ride in one batched REQ"
+    );
+    assert_eq!(
+        relay.queries().len(),
+        per_route_after_busy,
+        "quiet groups must settle via the batch with zero per-route fallback sweeps"
+    );
+    for r in &quiet {
+        assert!(account.debt(r, RELAY, t0 - 1).is_empty());
+    }
+
+    // Contrast: a relay-level non-rate-limit CLOSED on a batch suppresses
+    // batching for the whole relay until the cooldown expires.
+    clock.advance(60);
+    let t1 = clock.now();
+    for r in &quiet[..4] {
+        host.tails.stand(r, RELAY, t1);
+    }
+    relay.force_batch_closed.store(true, Ordering::SeqCst);
+    let batches_before_closed = relay.batch_queries().len();
+    let step_closed = ran(runner.step().await);
+    assert_eq!(step_closed.outcome, Outcome::Advanced);
+    assert_eq!(
+        relay.batch_queries().len(),
+        batches_before_closed + 1,
+        "first attempt observes relay CLOSED"
+    );
+    let remaining = run_until_idle(&mut runner, 6).await;
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(
+        relay.batch_queries().len(),
+        batches_before_closed + 1,
+        "relay-level CLOSED must suppress batching across all routes on the relay"
+    );
 }
 
 /// An uncover or released receipt arriving while a batched quiet-sweep REQ is

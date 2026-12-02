@@ -684,6 +684,10 @@ struct SharedConnectionInner {
     /// Writes to each group's OpenMLS rows, keyed by their `group_key`
     /// column. An entry is never removed, so a count never repeats.
     openmls_group_writes: Mutex<HashMap<Vec<u8>, u64>>,
+    /// Cached `(PRAGMA data_version, foreign_openmls_epoch)` so idle calls to
+    /// `mls_write_generation` / `past_peel_context_generation` avoid querying
+    /// `cgka_openmls_write_epoch` when no other connection has committed.
+    openmls_foreign_epoch_cache: Mutex<Option<(i64, u64)>>,
     /// A WAL truncate after a compaction or page reclaim found a reader on
     /// another connection and did not finish. Only changed with this
     /// connection locked, by the attempt it describes.
@@ -746,6 +750,7 @@ impl SharedConnection {
                 openmls_writes: AtomicU64::new(0),
                 openmls_global_invalidations: AtomicU64::new(0),
                 openmls_group_writes: Mutex::new(HashMap::new()),
+                openmls_foreign_epoch_cache: Mutex::new(None),
                 wal_truncate_pending: AtomicBool::new(false),
                 serial: NEXT_CONNECTION_SERIAL.fetch_add(1, Ordering::Relaxed),
                 #[cfg(any(test, feature = "test-support"))]
@@ -1087,6 +1092,25 @@ impl SharedConnection {
             .openmls_global_invalidations
             .load(Ordering::Relaxed)
             .wrapping_add(own)
+    }
+
+    pub(crate) fn cached_openmls_foreign_epoch(&self, data_version: i64) -> Option<u64> {
+        let cache = self
+            .inner
+            .openmls_foreign_epoch_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .filter(|(cached_version, _)| *cached_version == data_version)
+            .map(|(_, epoch)| epoch)
+    }
+
+    pub(crate) fn cache_openmls_foreign_epoch(&self, data_version: i64, epoch: u64) {
+        *self
+            .inner
+            .openmls_foreign_epoch_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((data_version, epoch));
     }
 
     /// Install or remove the test fault every snapshot restore runs first.
@@ -2539,6 +2563,11 @@ mod tests {
                     .lock()?
                     .execute("UPDATE capture_test SET value=2", [])
                     .storage()?;
+                writer.put_group(&crate::base::test_support::sample_group(
+                    crate::base::test_support::gid(1),
+                    1,
+                    1,
+                ))?;
                 s.with_read_snapshot(|nested| -> StorageResult<()> {
                     assert_eq!(value(nested)?, 1);
                     assert_eq!(nested.mls_write_generation(), Some(generation));
