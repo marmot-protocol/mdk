@@ -1016,7 +1016,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   staging; it runs only when no debt unit is eligible, on required relays whose recorded caps show NIP-77. Storage makes a relay's
   re-checks due in the same write that ends a cooldown longer than an hour; do not split that into a second write.
   Each bounded admission batch checks due epoch-gap visits inside its existing planning turn when unasked work is
-  allowed (`RecoveryRunnerPolicy::allows_unasked`: always in `CursorPersistence::Advance`, and in
+  allowed (`RecoveryRunnerPolicy::effective_wake_scope` == `WakeScope::AllDebt`: always in `CursorPersistence::Advance`, and in
   `CursorPersistence::Frozen` only during an explicit repair). Merely pending
   gap work adds no worker round trip; ready history continues draining within the caller's existing bound.
   Opening a visit yields to ordinary debt selection so unrelated staging cannot postpone its fetch. Updated
@@ -1049,10 +1049,11 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   admits and answers fences, skips background epoch-gap visits, and fetches only for every route of a group that
   currently has a buffered live frame held behind a fence in the adapter (`ReplayAdmissionStatus::held_frame_routes`,
   waking on `fence_held_generation` changes as well as `fence_ticket` changes; quiet groups sharing an armed batched
-  live REQ fence wait for `Advance`), or for an explicit full-history repair (`fetches_unasked`). The runner reads live counts through its
+  live REQ fence wait for `Advance`), or for an explicit full-history repair (`WakeScope::HeldFramesOnly`, never falling back to `survey.fenced`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
   for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
-  answers `fence_live_frames` with that ticket after a successful debt turn.
+  answers `fence_live_frames` with that ticket after a successful survey/housekeeping `debt_turn` (per-lane `begin_batch`
+  and `recheck::begin` use lightweight `begin_turn` with fresh live tails/routes/storage without repeating housekeeping or fence pushes).
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
   The adapter fetches no history of its own; ordinary ordered ingress and count facts stay. Worker startup/reconnect and direct seating
   repeat this guard. Failed preparation leaves the runner absent and the existing paced subscription-refresh retry

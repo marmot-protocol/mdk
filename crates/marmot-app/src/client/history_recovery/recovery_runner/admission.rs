@@ -81,8 +81,8 @@ use storage_sqlite::{
 use super::policy::{BackoffMap, RecoveryStagingBounds};
 use super::select::suspended;
 use super::{
-    DebtTurn, PassBound, RecoveryRunner, RecoveryRunnerPolicy, RunnerHost, RunnerRoute, Step,
-    TARGET, UnitKey,
+    DebtTurn, PassBound, PrepareExit, RecoveryRunner, RecoveryRunnerPolicy, RunnerHost,
+    RunnerRoute, TARGET, UnitKey,
 };
 use crate::AppError;
 
@@ -976,13 +976,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// Returns how the pass ended, or the step to end with.
     /// Holds and waits are armed from the clock as read after the awaits
     /// that led to them, so none is born expired.
-    pub(super) async fn admit(&mut self, pass: Option<&PassBound>) -> Result<Drained, Step> {
+    pub(super) async fn admit(&mut self, pass: Option<&PassBound>) -> Result<Drained, PrepareExit> {
         loop {
             if self.cancel.is_cancelled() {
-                return Err(Step::Stopped);
+                return Err(PrepareExit::Stopped);
             }
             if pass.is_some_and(PassBound::ended) {
-                return Err(Step::Idle { next_due: None });
+                return Err(PrepareExit::Idle { next_due: None });
             }
             let now = self.host.now_seconds();
             if self.admission.paused_until > now {
@@ -991,14 +991,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let held = self.admission.held_at(now);
             let planned = held.clone();
             let policy = self.policy;
-            let allow_epoch_gap = self.policy.allows_unasked(pass);
+            let allow_epoch_gap =
+                self.policy.effective_wake_scope(pass) == super::WakeScope::AllDebt;
             let batch = match self
                 .debt_turn(pass, move |turn| {
                     plan(turn, &policy, &planned, allow_epoch_gap)
                 })
                 .await
             {
-                None => return Err(Step::Stopped),
+                None => return Err(PrepareExit::Stopped),
                 Some(Ok(batch)) => batch,
                 Some(Err(error)) => {
                     let kind = AppError::from(error).privacy_safe_kind();
@@ -1029,7 +1030,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 })
                 .unzip();
             let Some(outcomes) = self.host.admit_staged(deliveries).await else {
-                return Err(Step::Stopped);
+                return Err(PrepareExit::Stopped);
             };
             let mut tried = Vec::with_capacity(outcomes.len());
             let mut failure = None;
@@ -1069,7 +1070,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 })
                 .await
             {
-                None => return Err(Step::Stopped),
+                None => return Err(PrepareExit::Stopped),
                 Some(Ok(removed)) => removed,
                 Some(Err(error)) => {
                     let kind = AppError::from(error).privacy_safe_kind();
