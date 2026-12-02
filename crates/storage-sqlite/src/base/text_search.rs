@@ -34,7 +34,7 @@ pub(crate) fn text_contains(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(needle)
 }
 
-fn text_search_rank(haystack: &str, needle: &str) -> u8 {
+pub(crate) fn text_search_rank(haystack: &str, needle: &str) -> u8 {
     if needle.is_empty() {
         return 3;
     }

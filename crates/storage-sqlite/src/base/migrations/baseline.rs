@@ -583,21 +583,19 @@ mod tests {
                 let mut other = Connection::open(&path).unwrap();
                 other.pragma_update(None, "foreign_keys", true).unwrap();
                 other.busy_timeout(std::time::Duration::ZERO).unwrap();
-                *competing.borrow_mut() = Some(apply(&mut other, MIGRATIONS, None));
+                *competing.borrow_mut() = Some(run_all(&mut other));
             }
         };
 
-        assert_eq!(apply(&mut first, MIGRATIONS, Some(&observer)).unwrap(), 0);
         assert_eq!(
-            competing.into_inner().unwrap().unwrap(),
-            MIGRATIONS
-                .iter()
-                .filter(|migration| migration.version <= BASELINE_VERSION)
-                .count()
+            run_with_summary_observed(&mut first, MIGRATIONS, true, Some(&observer)).unwrap(),
+            0
         );
+        assert_eq!(competing.into_inner().unwrap().unwrap(), MIGRATIONS.len());
         assert_eq!(
             progress.into_inner(),
             [
+                crate::StorageOpenProgress::Phase(crate::StorageOpenPhase::MigrationInspection),
                 MigrationStarted(version),
                 MigrationBatchFinished {
                     version,

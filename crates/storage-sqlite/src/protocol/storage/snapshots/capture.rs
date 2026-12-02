@@ -138,16 +138,15 @@ fn capture_snapshot(
     scope: SnapshotScope,
 ) -> StorageResult<Snapshot> {
     let mls_group_key = mls_group_key(group_id)?;
-    let group_blob: Vec<u8> = conn
+    let group = conn
         .query_row_cached(
             "SELECT record FROM cgka_groups WHERE id = ?1",
             params![group_id.as_slice()],
-            |row| row.get(0),
+            |row| Ok(deserialize(row.get_ref(0)?.as_blob()?)),
         )
         .optional()
         .storage()?
-        .ok_or(StorageError::NotFound)?;
-    let group = deserialize(&group_blob)?;
+        .ok_or(StorageError::NotFound)??;
     let (messages, queued_outbound) = match scope {
         SnapshotScope::Full => (
             Some(messages(conn, group_id)?),
@@ -234,21 +233,21 @@ fn queued_outbound(
              ORDER BY insert_order",
         )
         .storage()?;
-    let rows = stmt
-        .query_map(params![group_id.as_slice()], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .storage()?
-        .collect::<Result<Vec<_>, _>>()
-        .storage()?;
-    rows.into_iter()
-        .map(|(insert_order, record)| {
-            Ok(OrderedQueuedOutbound {
-                insert_order,
-                record: deserialize(&record)?,
-            })
-        })
-        .collect()
+    let mut rows = stmt.query(params![group_id.as_slice()]).storage()?;
+    let mut queued = Vec::new();
+    while let Some(row) = rows.next().storage()? {
+        queued.push(OrderedQueuedOutbound {
+            insert_order: row.get(0).storage()?,
+            record: deserialize(
+                row.get_ref(1)
+                    .storage()?
+                    .as_blob()
+                    .map_err(rusqlite::Error::from)
+                    .storage()?,
+            )?,
+        });
+    }
+    Ok(queued)
 }
 
 fn convergence_policy(

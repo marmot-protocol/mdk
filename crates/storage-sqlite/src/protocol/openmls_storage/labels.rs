@@ -94,7 +94,7 @@ define_openmls_value_labels! {
     MESSAGE_SECRETS_LABEL => secret(b"MessageSecrets");
 }
 
-const VALUE_STORAGE_KEY_V1: &[u8] = b"mdk.openmls.value-key.v1";
+pub(super) const VALUE_STORAGE_KEY_V1: &[u8] = b"mdk.openmls.value-key.v1";
 
 pub(crate) fn build_key(label: &[u8], key: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(

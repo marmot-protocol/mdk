@@ -1,3 +1,4 @@
+mod directory_search;
 mod error;
 mod migrations;
 mod presentation;
@@ -282,22 +283,10 @@ impl SqliteSharedStorage {
              PRAGMA temp_store = MEMORY;",
         )
         .storage()?;
+        conn.set_prepared_statement_cache_capacity(128);
         migrations::run_all(&mut conn)?;
         crate::base::text_search::register_search_functions(&conn).storage()?;
-        conn.create_scalar_function(
-            "marmot_is_valid_u64",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
-                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
-            |ctx| match ctx.get_raw(0) {
-                rusqlite::types::ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes)
-                    .ok()
-                    .is_some_and(|s| s.parse::<u64>().is_ok())),
-                _ => Ok(false),
-            },
-        )
-        .storage()?;
+        directory_search::register(&conn).storage()?;
         Ok(Self {
             conn: Arc::new(CloseableConnection::new(conn, CLOSED_DETAIL)),
         })
@@ -654,118 +643,54 @@ impl SqliteSharedStorage {
         query: &str,
         account_ids: &[String],
     ) -> StorageResult<Vec<SearchProfile>> {
-        // Evaluate profile validity and effective search rank inside SQL so
-        // malformed `profile_json` rows (invalid JSON, non-object JSON, or
-        // non-u64 `created_at`) degrade to identity-only rank *before*
-        // `WHERE search_rank < 18 ... LIMIT` applies.
-        let build_query = |inner_where: &str, outer_suffix: &str| {
-            format!(
-                "SELECT account_id_hex, npub, profile_json, created_at_token,
-                        search_rank, malformed_profile
-                 FROM (
-                     SELECT account_id_hex,
-                            npub,
-                            CASE WHEN profile_valid THEN profile_json ELSE NULL END AS profile_json,
-                            CASE WHEN profile_valid THEN created_at_token ELSE NULL END AS created_at_token,
-                            CASE WHEN profile_valid
-                                 THEN min(
-                                     marmot_search_rank(json_extract(profile_json, '$.name'), ?1) * 6,
-                                     marmot_search_rank(json_extract(profile_json, '$.nip05'), ?1) * 6 + 1,
-                                     marmot_search_rank(json_extract(profile_json, '$.display_name'), ?1) * 6 + 2,
-                                     marmot_search_rank(json_extract(profile_json, '$.about'), ?1) * 6 + 3,
-                                     identity_rank
-                                 )
-                                 ELSE identity_rank
-                            END AS search_rank,
-                            (profile_json IS NOT NULL AND NOT profile_valid) AS malformed_profile
-                     FROM (
-                         SELECT account_id_hex,
-                                npub,
-                                profile_json,
-                                created_at_token,
-                                (created_at_token IS NOT NULL
-                                 AND marmot_is_valid_u64(created_at_token)) AS profile_valid,
-                                identity_rank
-                         FROM (
-                             SELECT account_id_hex,
-                                    npub,
-                                    profile_json,
-                                    CASE
-                                        WHEN profile_json IS NULL THEN NULL
-                                        WHEN NOT json_valid(profile_json) THEN 'invalid'
-                                        WHEN json_type(profile_json) != 'object' THEN 'invalid'
-                                        ELSE COALESCE(profile_json -> '$.created_at', '0')
-                                    END AS created_at_token,
-                                    min(
-                                        marmot_search_rank(npub, ?1) * 6 + 4,
-                                        marmot_search_rank(account_id_hex, ?1) * 6 + 5
-                                    ) AS identity_rank
-                             FROM directory_users
-                             {inner_where}
-                         )
-                     )
-                 )
-                 {outer_suffix}"
-            )
-        };
         let conn = self.lock()?;
         let read_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(SearchProfile, bool)> {
-            let created_at = row
-                .get::<_, Option<String>>(3)?
-                .and_then(|value| value.parse::<u64>().ok());
-            let malformed = row.get::<_, i64>(5)? != 0;
+            let mut profile = PublicDirectoryProfileRecord {
+                account_id_hex: row.get(0)?,
+                npub: row.get(1)?,
+                profile_json: directory_search::profile_text(row.get_ref(2)?).map(str::to_owned),
+            };
+            let evaluated = directory_search::evaluate(
+                profile.profile_json.as_deref(),
+                &profile.npub,
+                &profile.account_id_hex,
+                query,
+            );
+            if evaluated.malformed {
+                profile.profile_json = None;
+            }
             Ok((
-                (
-                    PublicDirectoryProfileRecord {
-                        account_id_hex: row.get(0)?,
-                        npub: row.get(1)?,
-                        profile_json: row.get(2)?,
-                    },
-                    created_at,
-                    row.get(4)?,
-                ),
-                malformed,
+                (profile, evaluated.created_at, evaluated.rank),
+                evaluated.malformed,
             ))
         };
         let mut profiles = Vec::new();
         let mut malformed_profiles = 0usize;
         if account_ids.is_empty() {
-            let sql = build_query(
-                "",
-                &format!(
-                    "WHERE search_rank < 18
-                     ORDER BY account_id_hex LIMIT {PUBLIC_DIRECTORY_USERS_MAX}"
-                ),
-            );
-            let mut statement = conn.prepare_cached(&sql).storage()?;
-            let rows = statement.query_map([query], read_row).storage()?;
-            for row in rows {
+            let mut statement = conn.prepare_cached(directory_search::SCAN_SQL).storage()?;
+            for row in statement
+                .query_map(params![query, PUBLIC_DIRECTORY_USERS_MAX as i64], read_row)
+                .storage()?
+            {
                 let (profile, malformed) = row.storage()?;
-                if malformed {
-                    malformed_profiles += 1;
-                }
+                malformed_profiles += usize::from(malformed);
                 profiles.push(profile);
             }
         } else {
-            for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK - 1) {
+            for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK) {
                 let placeholders = std::iter::repeat_n("?", ids.len())
                     .collect::<Vec<_>>()
                     .join(",");
-                let sql = build_query(&format!("WHERE account_id_hex IN ({placeholders})"), "");
+                let sql = format!(
+                    "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN ({placeholders})"
+                );
                 let mut statement = conn.prepare_cached(&sql).storage()?;
-                let rows = statement
-                    .query_map(
-                        params_from_iter(
-                            std::iter::once(query).chain(ids.iter().map(String::as_str)),
-                        ),
-                        read_row,
-                    )
-                    .storage()?;
-                for row in rows {
+                for row in statement
+                    .query_map(params_from_iter(ids), read_row)
+                    .storage()?
+                {
                     let (profile, malformed) = row.storage()?;
-                    if malformed {
-                        malformed_profiles += 1;
-                    }
+                    malformed_profiles += usize::from(malformed);
                     profiles.push(profile);
                 }
             }
@@ -1350,6 +1275,17 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
             .storage()?;
         }
     }
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS key_package_prune_watermarks (
+            account_id_hex TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
+         DELETE FROM key_package_prune_watermarks;
+         INSERT INTO key_package_prune_watermarks
+         SELECT account_id_hex FROM public_key_package_eviction_watermarks
+         ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
+         LIMIT -1 OFFSET 1000;",
+    )
+    .storage()?;
     tx.execute_cached(
         "INSERT INTO public_key_package_eviction_fallback (
             id, event_id_hex, event_created_at, evicted_at, kind
@@ -1357,9 +1293,7 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
          SELECT 1, event_id_hex, event_created_at, evicted_at, kind
          FROM public_key_package_eviction_watermarks
          WHERE account_id_hex IN (
-            SELECT account_id_hex FROM public_key_package_eviction_watermarks
-            ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-            LIMIT -1 OFFSET 1000
+            SELECT account_id_hex FROM key_package_prune_watermarks
          )
          ORDER BY
             CASE WHEN kind = 'exact_deletion' THEN 0 ELSE 1 END,
@@ -1389,16 +1323,12 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
          SET evicted_at = MAX(evicted_at, COALESCE((
             SELECT MAX(evicted_at) FROM public_key_package_eviction_watermarks
             WHERE account_id_hex IN (
-                SELECT account_id_hex FROM public_key_package_eviction_watermarks
-                ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-                LIMIT -1 OFFSET 1000
+                SELECT account_id_hex FROM key_package_prune_watermarks
             )), 0))
          WHERE id = 1 AND EXISTS (
             SELECT 1 FROM public_key_package_eviction_watermarks
             WHERE account_id_hex IN (
-                SELECT account_id_hex FROM public_key_package_eviction_watermarks
-                ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-                LIMIT -1 OFFSET 1000
+                SELECT account_id_hex FROM key_package_prune_watermarks
             ))",
         [],
     )
@@ -1406,9 +1336,7 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
     tx.execute_cached(
         "DELETE FROM public_key_package_eviction_watermarks
          WHERE account_id_hex IN (
-            SELECT account_id_hex FROM public_key_package_eviction_watermarks
-            ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-            LIMIT -1 OFFSET 1000
+            SELECT account_id_hex FROM key_package_prune_watermarks
          )",
         [],
     )

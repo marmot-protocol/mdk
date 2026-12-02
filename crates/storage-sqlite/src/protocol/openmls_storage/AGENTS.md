@@ -20,3 +20,10 @@ Map for the custom OpenMLS SQLite storage adapter.
   rows keep decoding until their next write replaces them. KeyPackage labels stay serde_json because the engine parses
   their raw bytes (`StoredKeyPackageBundle::value`). Schema migrations treat these blobs as opaque unless a deliberate
   storage-format migration is being written.
+
+- Construct the OpenMLS handle outside a transaction, before installing group-write accounting: its TEMP legacy-key
+  triggers must survive every engine rollback and their creation must not count as a committed product write.
+- Cache legacy-key absence only when observed outside a transaction, or refresh it after the engine owner's commit
+  through `SharedConnection::after_commit`. Rollback discards the refresh. TEMP INSERT/UPDATE triggers invalidate on
+  local legacy-key imports, including rolled-back imports; `PRAGMA data_version` detects other connections' commits.
+  Probe the complement of the current-key prefix with primary-key range seeks, never a row-wise prefix scan.
