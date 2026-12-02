@@ -56,7 +56,6 @@ cases = [
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = TRUE\n"
             "CONSTANT RejoinFloor = TRUE\n"
-            "CONSTANT HasRetiredPriorRoute = TRUE\n"
             "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY GapEventuallyResolvesOrParks\n"
@@ -82,7 +81,6 @@ cases = [
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = FALSE\n"
             "CONSTANT RejoinFloor = FALSE\n"
-            "CONSTANT HasRetiredPriorRoute = TRUE\n"
             "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY OpenAttemptsEventuallySettleOrCrash\n"
@@ -100,7 +98,6 @@ cases = [
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = FALSE\n"
             "CONSTANT RejoinFloor = FALSE\n"
-            "CONSTANT HasRetiredPriorRoute = TRUE\n"
             "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY GapEventuallyResolvesOrParks\n"
@@ -117,7 +114,6 @@ cases = [
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = FALSE\n"
             "CONSTANT RejoinFloor = FALSE\n"
-            "CONSTANT HasRetiredPriorRoute = TRUE\n"
             "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY UnitsEventuallySettleAfterVisit\n"
@@ -217,15 +213,6 @@ safety_mutations = [
         False,
     ),
     (
-        "retired-prior-route-certifies-answered",
-        "RetiredPriorRouteAnswered ==\n"
-        "    IF RetiredPriorRouteEmpty THEN FALSE ELSE FALSE",
-        "RetiredPriorRouteAnswered ==\n"
-        "    IF RetiredPriorRouteEmpty THEN TRUE ELSE FALSE",
-        "NoExhaustedParkWithoutFullNonRetiredWindow",
-        False,
-    ),
-    (
         "partial-band-certifies-visit",
         "VisitWindowCovered(r) == \\A b \\in CurrentVisitBands : covered[r][b]",
         "VisitWindowCovered(r) == \\E b \\in CurrentVisitBands : covered[r][b]",
@@ -247,7 +234,6 @@ for name, old, new, prop, rejoin_floor in safety_mutations:
         "CONSTANT FairRun = FALSE\n"
         "CONSTANT RelaysEventuallyRespond = FALSE\n"
         f"CONSTANT RejoinFloor = {'TRUE' if rejoin_floor else 'FALSE'}\n"
-        "CONSTANT HasRetiredPriorRoute = TRUE\n"
         "CONSTANT TrackWitnesses = FALSE\n"
         f"INVARIANT {prop}\n"
     )
@@ -291,7 +277,6 @@ for name, old, new, prop in liveness_mutations:
         "CONSTANT FairRun = TRUE\n"
         "CONSTANT RelaysEventuallyRespond = TRUE\n"
         "CONSTANT RejoinFloor = FALSE\n"
-        "CONSTANT HasRetiredPriorRoute = TRUE\n"
         "CONSTANT TrackWitnesses = FALSE\n"
         f"{SAFETY}"
         f"PROPERTY {prop}\n"
@@ -329,7 +314,6 @@ for name, prop, rejoin_floor in [
                 "CONSTANT FairRun = FALSE\n"
                 "CONSTANT RelaysEventuallyRespond = FALSE\n"
                 f"CONSTANT RejoinFloor = {'TRUE' if rejoin_floor else 'FALSE'}\n"
-                "CONSTANT HasRetiredPriorRoute = TRUE\n"
                 "CONSTANT TrackWitnesses = TRUE\n"
                 f"INVARIANT {prop}\n"
             ),

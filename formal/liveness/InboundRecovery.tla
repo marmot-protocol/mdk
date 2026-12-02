@@ -2,12 +2,10 @@
 (* Bounded TLA+ model of MDK's Gen-3 inbound history recovery state machine:
    RecoveryRunner + account_recovery_epoch_gaps + (route, relay) unit/coverage
    ledger with 2-band progressive visit widening (`recent` vs `deep`) +
-   rejoin copy-floor retirement (`BeforeThisCopy`) + retired prior route
-   (`since > ceiling`) + uncover fence + bounded cooldown/parking + crash/restart.
+   rejoin copy-floor retirement (`BeforeThisCopy`) + uncover fence + bounded
+   cooldown/parking + crash/restart.
 
-   Models one group's active route with two required relays (`Relays = {1, 2}`)
-   plus an optional retired prior route (`HasRetiredPriorRoute`) whose ceiling
-   ended before the visit floor (`since > ceiling`):
+   Models one group's active route with two required relays (`Relays = {1, 2}`):
    - Durable SQLite state:
      * unitState[r]     \in {"Active", "Cooldown", "Broken"} (account_recovery_units)
      * unitFailures[r]  \in 0..MaxUnitAttempts              (consecutive failures before Broken)
@@ -34,7 +32,7 @@
 *)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS FairRun, RelaysEventuallyRespond, RejoinFloor, HasRetiredPriorRoute, TrackWitnesses
+CONSTANTS FairRun, RelaysEventuallyRespond, RejoinFloor, TrackWitnesses
 
 Relays == {1, 2}
 Bands == {"recent", "deep"}
@@ -100,21 +98,13 @@ ProvedFullNonRetiredWindow(r) ==
         /\ provedAtGen[r][b] >= gapVisitGen
         /\ provedAtGen[r][b] > 0
 
-(* Mirrors `epoch_gap.rs:128-133`:
-   a retained prior route whose ceiling ended before this visit's progressive
-   floor (`since > ceiling`) is skipped (`continue`) and NEVER certifies
-   `answered` while active routes fail. *)
-RetiredPriorRouteEmpty == HasRetiredPriorRoute
-RetiredPriorRouteAnswered ==
-    IF RetiredPriorRouteEmpty THEN FALSE ELSE FALSE
-
 (* Mirrors `epoch_gap::advance` (`epoch_gap.rs:112-164`):
-   a visit completes once staging drained, every required relay on servable
-   active routes either covers the visit's non-retired window or has left the
-   admission frontier (`Cooldown` / `Broken`), and either at least one active
-   required relay answered (`VisitWindowCovered`) OR no uncovered required
-   relay is still pursued (`Broken`). *)
-Answered == (\E r \in Relays : VisitWindowCovered(r)) \/ RetiredPriorRouteAnswered
+   a visit completes once staging drained, every required relay on the active
+   route either covers the visit's non-retired window or has left the admission
+   frontier (`Cooldown` / `Broken`), and either at least one active required
+   relay answered (`VisitWindowCovered`) OR no uncovered required relay is
+   still pursued (`Broken`). *)
+Answered == \E r \in Relays : VisitWindowCovered(r)
 AnyPursuedUncovered == \E r \in Relays : ~VisitWindowCovered(r) /\ unitState[r] # "Broken"
 AllFrontierReady == \A r \in Relays : VisitWindowCovered(r) \/ unitState[r] \in {"Cooldown", "Broken"}
 VisitCanFinish == ~stagedReady /\ AllFrontierReady /\ (Answered \/ ~AnyPursuedUncovered)
@@ -346,21 +336,23 @@ CooldownExpires(r) ==
                    sawProgressiveUncoverResolve, sawAllStoppedPark,
                    sawStaleSweepBlockedByUncover, sawCrashDuringVisitRecovery>>
 
-(* A released receipt arrives mid-visit (`uncover_released_second_tx`), bumping
-   `uncoverGen` and `bandUncoverGen["recent"]` and invalidating `"recent"`
-   coverage so any in-flight sweep of `"recent"` begun at an older `attemptMark`
-   cannot certify the newly uncovered second. *)
+(* A released receipt arrives mid-visit (`uncover_released_second_tx`) on any
+   non-retired band `b`, bumping `uncoverGen` and `bandUncoverGen[b]` and
+   invalidating `b`'s coverage so any in-flight sweep of `b` begun at an older
+   `attemptMark` cannot certify the newly uncovered second (exercising the
+   stale-sweep fence on both `"recent"` and `"deep"`). *)
 ReleaseReceiptMidVisit ==
     /\ Live
     /\ gapState = "Visiting"
     /\ ~receiptReleased
     /\ uncoverGen < MaxUncoverGen
-    /\ LET nextGen == uncoverGen + 1
-       IN /\ uncoverGen' = nextGen
-          /\ bandUncoverGen' = [bandUncoverGen EXCEPT !["recent"] = nextGen]
-          /\ covered' = [r \in Relays |-> [covered[r] EXCEPT !["recent"] = FALSE]]
-          /\ provedAtGen' = [r \in Relays |-> [provedAtGen[r] EXCEPT !["recent"] = 0]]
-          /\ receiptReleased' = TRUE
+    /\ \E b \in NonRetiredBands :
+        LET nextGen == uncoverGen + 1
+        IN /\ uncoverGen' = nextGen
+           /\ bandUncoverGen' = [bandUncoverGen EXCEPT ![b] = nextGen]
+           /\ covered' = [r \in Relays |-> [covered[r] EXCEPT ![b] = FALSE]]
+           /\ provedAtGen' = [r \in Relays |-> [provedAtGen[r] EXCEPT ![b] = 0]]
+           /\ receiptReleased' = TRUE
     /\ UNCHANGED <<unitState, unitFailures,
                    gapState, gapVisits, gapVisitGen, gapBackoff,
                    stagedReady, openAttempt, attemptBand, attemptMark,
@@ -597,8 +589,7 @@ OpenAttemptImpliesActiveAndLive ==
    non-retired window (`NonRetiredBands`): no active relay is left unproved at
    park time, and either at least one active required relay genuinely proved
    every non-retired band during the final widened visit (never merely stale
-   pre-gap proof or a skipped `since > ceiling` prior route) OR every required
-   relay broke/refused. *)
+   pre-gap proof) OR every required relay broke/refused. *)
 NoExhaustedParkWithoutFullNonRetiredWindow ==
     /\ ~parkedWithActiveUncovered
     /\ (gapState = "Parked" =>
@@ -607,10 +598,12 @@ NoExhaustedParkWithoutFullNonRetiredWindow ==
 
 (* Stricter property: forbids parking exhausted while ANY required relay is
    still pursued in `Cooldown` (neither proved every non-retired band nor
-   `Broken`). Production `epoch_gap.rs:141-164` + `admission.rs:694-713`
-   deliberately allows a healthy relay that proved the full window to finish
-   and exhaust a visit while a sibling relay is off the frontier in `Cooldown`,
-   so TLC violates this property and exhibits that exact trace. *)
+   `Broken`). Current production `epoch_gap.rs:141-164` + `admission.rs:694-713`
+   uses the same `source_left_frontier` check on the final exhausting visit as
+   on earlier visits, so TLC violates this property and exhibits that exact
+   trace. Tracked in mdk#3941: if final-visit completion is tightened to wait
+   for cooling-down relays before parking `NeedsDeepRepair`, promote this
+   property from witness to a positive safety invariant. *)
 StrictNoExhaustedParkWithCooldownRelay ==
     ~parkedWithCooldownUncovered
 

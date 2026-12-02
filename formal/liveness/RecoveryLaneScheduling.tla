@@ -43,7 +43,8 @@
 *)
 EXTENDS Naturals, FiniteSets, TLC
 
-CONSTANTS FairRun, RelaysEventuallyReachable, MaxSpells, MaxReconnectSignals, TrackWitnesses
+CONSTANTS FairRun, RelaysEventuallyReachable, RelaysEventuallyAnswer,
+          MaxSpells, MaxReconnectSignals, TrackWitnesses
 
 Relays == {1, 2}
 MaxLanes == 2
@@ -270,10 +271,7 @@ TakeReconnect(r) ==
     /\ seenConnGen = connGen
     /\ queuedReconnect[r]
     /\ ~InFlight(r)
-    /\ queuedReconnect' = [q \in Relays |->
-          IF q = r THEN FALSE
-          ELSE IF InFlight(q) THEN queuedReconnect[q]
-          ELSE queuedReconnect[q]]
+    /\ queuedReconnect' = [queuedReconnect EXCEPT ![r] = FALSE]
     /\ pendingReconnect' = [pendingReconnect EXCEPT ![r] = FALSE]
     /\ deferredWitness' =
         IF TrackWitnesses
@@ -363,18 +361,13 @@ FinishLaneAnswered(r) ==
                    connRefreshedRelay,
                    passDrainedRelay>>
 
-(* Mirrors `quantum::settle(Unreachable | RateLimited)` (`relay_cool_down_tx`) +
-   `finish_background_lane` + `apply_lane_outcome`:
+(* Shared settlement body for `Unreachable` and `RateLimited`
+   (`quantum::settle(Unreachable | RateLimited)` -> `relay_cool_down_tx` +
+   `finish_background_lane` + `apply_lane_outcome`):
    - Preserves existing `spellSince[r]` via `COALESCE`, or starts spell 2 when
      `spellSince[r] = 0` (`secondSpellUsed`).
-   - Spends the reconnect probe ONLY when `laneConnGen[r] = seenConnGen`.
-   A pre-recovery lane (`laneConnGen[r] < connGen`) may still fail `Unreachable`
-   even after `reachable[r]` becomes `TRUE` (stale socket timing out after OS
-   connectivity returned). *)
-FinishLaneUnreachable(r) ==
-    /\ passState = "None"
-    /\ InFlight(r)
-    /\ (~reachable[r] \/ laneConnGen[r] < connGen)
+   - Spends the reconnect probe ONLY when `laneConnGen[r] = seenConnGen`. *)
+ApplyLaneCooldown(r) ==
     /\ (spellSince[r] > 0 \/ secondSpellUsed)
     /\ spellSince' = [spellSince EXCEPT ![r] = IF spellSince[r] > 0 THEN spellSince[r] ELSE 2]
     /\ cooldownActive' = [cooldownActive EXCEPT ![r] = TRUE]
@@ -399,6 +392,25 @@ FinishLaneUnreachable(r) ==
                    deferredWitness,
                    connRefreshedRelay,
                    passDrainedRelay>>
+
+(* Mirrors `quantum::settle(Unreachable)`: an unreachable relay, OR a stale
+   pre-recovery lane (`laneConnGen[r] < connGen`) whose old socket timed out
+   after OS connectivity returned. *)
+FinishLaneUnreachable(r) ==
+    /\ passState = "None"
+    /\ InFlight(r)
+    /\ (~reachable[r] \/ laneConnGen[r] < connGen)
+    /\ ApplyLaneCooldown(r)
+
+(* Mirrors `quantum::settle(RateLimited)`: a reachable relay on the current
+   connectivity generation can still rate-limit requests, renewing cooldown
+   without clearing the outage spell. *)
+FinishLaneRateLimited(r) ==
+    /\ passState = "None"
+    /\ InFlight(r)
+    /\ reachable[r]
+    /\ laneConnGen[r] = connGen
+    /\ ApplyLaneCooldown(r)
 
 (* ---- Runner Loop: Foreground Pass Preemption (`drain_lanes` + `serve`) ---- *)
 
@@ -495,12 +507,13 @@ PassRunStepAnswered(r) ==
                    connRefreshedRelay,
                    passDrainedRelay>>
 
-PassRunStepUnreachable(r) ==
+(* Mirrors a foreground pass step ending in `Unreachable` or `RateLimited`,
+   renewing cooldown (reachable relays can also rate-limit during a pass). *)
+PassRunStepCooldown(r) ==
     /\ passState = "Serving"
     /\ seenConnGen = connGen
     /\ \A q \in Relays : ~queuedReconnect[q]
     /\ ~CooldownBlocks(r)
-    /\ ~reachable[r]
     /\ (spellSince[r] > 0 \/ secondSpellUsed)
     /\ LET ps == ProbeSince(r)
        IN /\ IF ps # 0
@@ -554,13 +567,14 @@ Next ==
         \/ SpawnBackgroundLane(r)
         \/ FinishLaneAnswered(r)
         \/ FinishLaneUnreachable(r)
+        \/ FinishLaneRateLimited(r)
         \/ DrainLaneCancelled(r)
         \/ PassRunStepAnswered(r)
-        \/ PassRunStepUnreachable(r)
+        \/ PassRunStepCooldown(r)
 
 (* Local scheduling fairness: timers expire, runner processes ConnectivityRestored
    and queued reconnects, foreground passes finish draining and return, and
-   enabled background lanes spawn and settle. *)
+   enabled background lanes spawn and settle via some outcome. *)
 Fairness ==
     /\ SF_vars(TakeConnectivityRestored)
     /\ WF_vars(FinishDrainLanes)
@@ -569,18 +583,25 @@ Fairness ==
         /\ WF_vars(CooldownExpires(r))
         /\ SF_vars(TakeReconnect(r))
         /\ SF_vars(SpawnBackgroundLane(r))
-        /\ WF_vars(FinishLaneAnswered(r) \/ FinishLaneUnreachable(r))
+        /\ WF_vars(FinishLaneAnswered(r) \/ FinishLaneUnreachable(r) \/ FinishLaneRateLimited(r))
         /\ WF_vars(DrainLaneCancelled(r))
 
 (* Network reachability assumption: every relay eventually becomes reachable. *)
 EventualReachability ==
     \A r \in Relays : WF_vars(RelayBecomesReachable(r))
 
+(* Network answered-response assumption: a reachable relay that is repeatedly
+   attempted does not persistently rate-limit forever; it eventually answers
+   (`Advanced` / `NoProgress`) and settles its outage spell. *)
+EventualAnswer ==
+    \A r \in Relays : SF_vars(FinishLaneAnswered(r))
+
 Spec ==
     /\ Init
     /\ [][Next]_vars
     /\ (FairRun => Fairness)
     /\ (RelaysEventuallyReachable => EventualReachability)
+    /\ (RelaysEventuallyAnswer => EventualAnswer)
 
 (* ---- Safety invariants ---- *)
 
@@ -642,16 +663,17 @@ NoLostQueuedReconnectWhenIdle ==
 
 (* ---- Temporal liveness properties ---- *)
 
-(* Under local scheduling fairness alone (even without assuming unreachable
-   relays recover): if a relay is in an outage spell and remains reachable,
-   it eventually executes an attempt and settles its outage spell — even if a
-   prior lane was in flight or cancelled by a foreground pass. *)
+(* Under local scheduling fairness + EventualAnswer (even without assuming
+   unreachable relays recover): if a relay is in an outage spell and remains
+   reachable, it eventually receives an answered response and settles its
+   outage spell — even if a prior lane was in flight or cancelled by a
+   foreground pass, or if earlier reachable attempts were rate-limited. *)
 ReachableOutageEventuallySettles ==
     \A r \in Relays :
         []((spellSince[r] > 0) => (<>(~reachable[r]) \/ <>(spellSince[r] = 0)))
 
-(* Under local scheduling fairness + EventualReachability: every durable
-   outage spell eventually settles (`spellSince[r] = 0`). *)
+(* Under local scheduling fairness + EventualReachability + EventualAnswer:
+   every durable outage spell eventually settles (`spellSince[r] = 0`). *)
 OutageEventuallySettles ==
     \A r \in Relays : (spellSince[r] > 0) ~> (spellSince[r] = 0)
 
