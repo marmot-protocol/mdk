@@ -12,7 +12,23 @@ fi
 : "${MARMOT_AGENT_SOCKET_DIR_MODE:=0770}"
 : "${MARMOT_AGENT_SOCKET_MODE:=0660}"
 : "${MARMOT_OUTBOUND_MEDIA_DIR:=$MARMOT_HOME/dev/outbound-media}"
-: "${MARMOT_RELAYS:=${MARMOT_RELAY:-wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat}}"
+no_default_relays=0
+case "${MARMOT_NO_DEFAULT_RELAYS:-0}" in
+    1|true|TRUE|yes|YES)
+        no_default_relays=1
+        ;;
+esac
+if [ "$no_default_relays" = "1" ]; then
+    : "${MARMOT_RELAYS:=${MARMOT_RELAY:-}}"
+else
+    : "${MARMOT_RELAYS:=${MARMOT_RELAY:-wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat}}"
+fi
+if [ -z "${MARMOT_ALLOWED_USERS:-}" ]; then
+    unset MARMOT_ALLOWED_USERS
+fi
+if [ -z "${MARMOT_ALLOW_ALL_USERS:-}" ]; then
+    unset MARMOT_ALLOW_ALL_USERS
+fi
 : "${HERMES_MARMOT_AUTO_BOOTSTRAP:=1}"
 : "${HERMES_MARMOT_START_GATEWAY:=1}"
 : "${HERMES_MARMOT_TOOL_PROGRESS:=off}"
@@ -59,14 +75,20 @@ wn_agent_args=(
     --media-allowed-root "$MARMOT_OUTBOUND_MEDIA_DIR"
 )
 
-IFS=',' read -r -a configured_relays <<<"$MARMOT_RELAYS"
-for relay in "${configured_relays[@]}"; do
-    relay="${relay#"${relay%%[![:space:]]*}"}"
-    relay="${relay%"${relay##*[![:space:]]}"}"
-    [ -z "$relay" ] || wn_agent_args+=(--relay "$relay")
-done
+if [ "$no_default_relays" = "1" ]; then
+    wn_agent_args+=(--no-default-relays)
+fi
 
-case "${MARMOT_AGENT_DEV_ALLOW_ANY_INVITES:-1}" in
+if [ -n "$MARMOT_RELAYS" ]; then
+    IFS=',' read -r -a configured_relays <<<"$MARMOT_RELAYS"
+    for relay in "${configured_relays[@]}"; do
+        relay="${relay#"${relay%%[![:space:]]*}"}"
+        relay="${relay%"${relay##*[![:space:]]}"}"
+        [ -z "$relay" ] || wn_agent_args+=(--relay "$relay")
+    done
+fi
+
+case "${MARMOT_AGENT_DEV_ALLOW_ANY_INVITES:-0}" in
     1|true|TRUE|yes|YES)
         wn_agent_args+=(--dev-allow-any-invites)
         ;;
@@ -90,7 +112,34 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ "$HERMES_MARMOT_AUTO_BOOTSTRAP" != "0" ]; then
-    bootstrap_json="$(wn-agent bootstrap --json --home "$MARMOT_HOME" --socket "$MARMOT_AGENT_SOCKET" --auth-token-file "$MARMOT_AGENT_AUTH_TOKEN_FILE")"
+    bootstrap_args=(
+        bootstrap
+        --json
+        --home "$MARMOT_HOME"
+        --socket "$MARMOT_AGENT_SOCKET"
+        --auth-token-file "$MARMOT_AGENT_AUTH_TOKEN_FILE"
+    )
+    welcomer_count=0
+    if [ -n "${MARMOT_WELCOMER_ALLOWLIST:-}" ]; then
+        IFS=',' read -r -a configured_welcomers <<<"$MARMOT_WELCOMER_ALLOWLIST"
+        for welcomer in "${configured_welcomers[@]}"; do
+            welcomer="${welcomer#"${welcomer%%[![:space:]]*}"}"
+            welcomer="${welcomer%"${welcomer##*[![:space:]]}"}"
+            if [ -n "$welcomer" ]; then
+                bootstrap_args+=(--allow-welcomer "$welcomer")
+                welcomer_count=$((welcomer_count + 1))
+            fi
+        done
+    fi
+    invite_policy="${MARMOT_INVITE_POLICY:-}"
+    invite_policy="${invite_policy#"${invite_policy%%[![:space:]]*}"}"
+    invite_policy="${invite_policy%"${invite_policy##*[![:space:]]}"}"
+    if [ -n "$invite_policy" ]; then
+        bootstrap_args+=(--invite-policy "$invite_policy")
+    elif [ "$welcomer_count" -eq 0 ]; then
+        echo "marmot: no MARMOT_WELCOMER_ALLOWLIST configured; invites are denied by default until MARMOT_WELCOMER_ALLOWLIST is set or seeded via wn-agent bootstrap --allow-welcomer" >&2
+    fi
+    bootstrap_json="$(wn-agent "${bootstrap_args[@]}")"
     printf '%s\n' "$bootstrap_json" >"$MARMOT_HOME/bootstrap.json"
     MARMOT_ACCOUNT_ID_HEX="$(
         printf '%s\n' "$bootstrap_json" |

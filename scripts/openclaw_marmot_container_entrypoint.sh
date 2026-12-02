@@ -15,19 +15,44 @@ if [ ! -f "$MARMOT_AGENT_AUTH_TOKEN_FILE" ]; then
     ( umask 0177; head -c 32 /dev/urandom | xxd -p -c 64 > "$MARMOT_AGENT_AUTH_TOKEN_FILE" )
 fi
 
+if [ -z "${MARMOT_ALLOWED_USERS:-}" ]; then
+    unset MARMOT_ALLOWED_USERS
+fi
+if [ -z "${MARMOT_ALLOW_ALL_USERS:-}" ]; then
+    unset MARMOT_ALLOW_ALL_USERS
+fi
+
+no_default_relays=0
+case "${MARMOT_NO_DEFAULT_RELAYS:-0}" in
+    1|true|TRUE|yes|YES)
+        no_default_relays=1
+        ;;
+esac
+
 relay_args=()
-IFS=',' read -ra relays <<< "${MARMOT_RELAYS:-}"
-for relay in "${relays[@]}"; do
-    [ -n "$relay" ] && relay_args+=(--relay "$relay")
-done
+if [ -n "${MARMOT_RELAYS:-}" ]; then
+    IFS=',' read -ra relays <<< "$MARMOT_RELAYS"
+    for relay in "${relays[@]}"; do
+        relay="${relay#"${relay%%[![:space:]]*}"}"
+        relay="${relay%"${relay##*[![:space:]]}"}"
+        [ -n "$relay" ] && relay_args+=(--relay "$relay")
+    done
+fi
 
 extra_args=()
-if [ "${MARMOT_AGENT_DEV_ALLOW_ANY_INVITES:-0}" = "1" ]; then
-    extra_args+=(--dev-allow-any-invites)
+if [ "$no_default_relays" = "1" ]; then
+    extra_args+=(--no-default-relays)
 fi
-if [ "${MARMOT_AGENT_DEBUG_CONTROLS:-0}" = "1" ]; then
-    extra_args+=(--debug-controls)
-fi
+case "${MARMOT_AGENT_DEV_ALLOW_ANY_INVITES:-0}" in
+    1|true|TRUE|yes|YES)
+        extra_args+=(--dev-allow-any-invites)
+        ;;
+esac
+case "${MARMOT_AGENT_DEBUG_CONTROLS:-0}" in
+    1|true|TRUE|yes|YES)
+        extra_args+=(--debug-controls)
+        ;;
+esac
 
 # Surface wn-agent's privacy-safe connector tracing in the container logs so the
 # phone test can see welcome/group/inbound activity (override with RUST_LOG).
@@ -42,10 +67,15 @@ wn-agent \
     --media-allowed-root "$MARMOT_OUTBOUND_MEDIA_DIR" \
     "${relay_args[@]}" \
     "${extra_args[@]}" &
+wn_agent_pid="$!"
 
 # Wait for the control socket before bootstrapping.
 for _ in $(seq 1 30); do
     [ -S "$MARMOT_AGENT_SOCKET" ] && break
+    if ! kill -0 "$wn_agent_pid" 2>/dev/null; then
+        echo "error: wn-agent exited before opening control socket at $MARMOT_AGENT_SOCKET" >&2
+        exit 1
+    fi
     sleep 1
 done
 
@@ -54,12 +84,39 @@ if [ ! -S "$MARMOT_AGENT_SOCKET" ]; then
     exit 1
 fi
 
-wn-agent bootstrap \
-    --home "$MARMOT_HOME" \
-    --socket "$MARMOT_AGENT_SOCKET" \
-    --auth-token-file "$MARMOT_AGENT_AUTH_TOKEN_FILE" \
-    --label "${MARMOT_AGENT_LABEL:-openclaw-agent}" \
-    --qr || true
+if [ "$no_default_relays" = "1" ] && [ "${#relay_args[@]}" -eq 0 ]; then
+    echo "marmot: offline --no-default-relays mode skipped auto-bootstrap; using MARMOT_ACCOUNT_ID_HEX for debug injection" >&2
+else
+    bootstrap_args=(
+        bootstrap
+        --home "$MARMOT_HOME"
+        --socket "$MARMOT_AGENT_SOCKET"
+        --auth-token-file "$MARMOT_AGENT_AUTH_TOKEN_FILE"
+        --label "${MARMOT_AGENT_LABEL:-openclaw-agent}"
+        --qr
+    )
+    welcomer_count=0
+    if [ -n "${MARMOT_WELCOMER_ALLOWLIST:-}" ]; then
+        IFS=',' read -ra welcomers <<< "$MARMOT_WELCOMER_ALLOWLIST"
+        for welcomer in "${welcomers[@]}"; do
+            welcomer="${welcomer#"${welcomer%%[![:space:]]*}"}"
+            welcomer="${welcomer%"${welcomer##*[![:space:]]}"}"
+            if [ -n "$welcomer" ]; then
+                bootstrap_args+=(--allow-welcomer "$welcomer")
+                welcomer_count=$((welcomer_count + 1))
+            fi
+        done
+    fi
+    invite_policy="${MARMOT_INVITE_POLICY:-}"
+    invite_policy="${invite_policy#"${invite_policy%%[![:space:]]*}"}"
+    invite_policy="${invite_policy%"${invite_policy##*[![:space:]]}"}"
+    if [ -n "$invite_policy" ]; then
+        bootstrap_args+=(--invite-policy "$invite_policy")
+    elif [ "$welcomer_count" -eq 0 ]; then
+        echo "marmot: no MARMOT_WELCOMER_ALLOWLIST configured; invites are denied by default until MARMOT_WELCOMER_ALLOWLIST is set or seeded via wn-agent bootstrap --allow-welcomer" >&2
+    fi
+    wn-agent "${bootstrap_args[@]}" || true
+fi
 
 # OpenClaw refuses to start the gateway unless the config has been onboarded
 # (gateway.mode=local); `openclaw plugins ...` alone leaves it unset, which is
@@ -117,6 +174,9 @@ cfg.channels = cfg.channels || {};
 const { quicCandidates, streaming, blockStreaming, ...marmot } = cfg.channels.marmot || {};
 cfg.channels.marmot = { ...marmot, enabled: true };
 fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+if (!cfg.channels.marmot.senderPolicy && !process.env.MARMOT_ALLOWED_USERS && !process.env.MARMOT_ALLOW_ALL_USERS) {
+  console.error("marmot: no senderPolicy or MARMOT_ALLOWED_USERS configured; inbound messages will be denied until configured");
+}
 ' "$openclaw_config" && echo "marmot: enabled channels.marmot in OpenClaw config"
 fi
 

@@ -76,7 +76,7 @@ impl RunnerTurn {
 pub(crate) struct AccountRunnerHost {
     turns: mpsc::Sender<RunnerTurn>,
     relay_caps: RelayCapsCache,
-    allow_loopback: bool,
+    relay_safety: transport_nostr::RelaySafetyPolicy,
     relay_plane: MarmotRelayPlane,
     account_id: MemberId,
     /// The account's public key, its inbox's `#p`. An account id that is no
@@ -270,7 +270,9 @@ impl RunnerHost for AccountRunnerHost {
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
-        self.relay_caps.caps(relay, self.allow_loopback).await
+        self.relay_caps
+            .caps_with_policy(relay, &self.relay_safety)
+            .await
     }
 
     fn supports_group_batch_slice(&self, relay: &str) -> bool {
@@ -496,7 +498,7 @@ impl AppClient {
         let host = AccountRunnerHost {
             turns: turns_tx,
             relay_caps: self.app.inner.relay_caps.clone(),
-            allow_loopback: self.app.inner.config.allow_loopback_relay_endpoints,
+            relay_safety: self.app.inner.config.relay_safety_policy(),
             relay_client: Mutex::new(
                 self.relay_plane
                     .account_history_relay_client(&account_id)

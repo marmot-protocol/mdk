@@ -41,9 +41,10 @@ RUN --mount=type=cache,id=mdk-openclaw-target,target=/work/mdk/target,sharing=lo
     && mkdir -p /opt/marmot-plugin \
     && ( cd integrations/openclaw/marmot && pnpm build && pnpm pack --pack-destination /opt/marmot-plugin )
 
-# Development phone-test image only. Do not copy the permissive invite/debug
-# controls below into a production image; use an explicit invite allowlist and
-# omit both MARMOT_AGENT_DEV_ALLOW_ANY_INVITES and MARMOT_AGENT_DEBUG_CONTROLS.
+# Development phone-test image. Invite policy stays fail-closed (allowlist)
+# and debug controls stay off by default; configure MARMOT_WELCOMER_ALLOWLIST
+# and MARMOT_ALLOWED_USERS at runtime. wn-agent rejects dev/debug controls
+# against public relays.
 ENV MARMOT_HOME=/data/marmot-agent \
     OPENCLAW_HOME=/data/openclaw-home \
     MARMOT_AGENT_SOCKET=/run/marmot-agent/wn-agent.sock \
@@ -51,8 +52,6 @@ ENV MARMOT_HOME=/data/marmot-agent \
     MARMOT_AGENT_SOCKET_DIR_MODE=0770 \
     MARMOT_AGENT_SOCKET_MODE=0660 \
     MARMOT_OUTBOUND_MEDIA_DIR=/run/marmot-media/outbound \
-    MARMOT_AGENT_DEV_ALLOW_ANY_INVITES=1 \
-    MARMOT_AGENT_DEBUG_CONTROLS=1 \
     MARMOT_RELAYS=wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat \
     PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 

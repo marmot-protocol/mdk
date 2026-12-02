@@ -1871,7 +1871,7 @@ fn relay_plane_with_directory_fetcher(
         None,
         directory_fetcher,
         // These plane tests drive an in-process `MockRelay` at loopback.
-        true,
+        RelaySafetyPolicy::with_allow_loopback(true),
     )
 }
 
@@ -6527,7 +6527,7 @@ async fn cancelled_reopen_retirement_cannot_remove_a_replacement_context() {
     use futures::FutureExt;
     use nostr_sdk::prelude::Keys;
 
-    let plane = MarmotRelayPlane::from_sdk(None, true);
+    let plane = MarmotRelayPlane::from_sdk(None, RelaySafetyPolicy::with_allow_loopback(true));
     let sdk = plane.sdk_relay_client_for_test().unwrap();
     let keys = Keys::generate();
     let alice = MemberId::new(keys.public_key().to_bytes().to_vec());

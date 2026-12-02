@@ -56,8 +56,10 @@ services:
       MARMOT_AGENT_SOCKET_DIR_MODE: "0770"
       MARMOT_AGENT_SOCKET_MODE: "0660"
       MARMOT_OUTBOUND_MEDIA_DIR: /run/marmot-media/outbound
-      MARMOT_AGENT_DEV_ALLOW_ANY_INVITES: "1"
-      MARMOT_AGENT_DEBUG_CONTROLS: "1"
+      MARMOT_WELCOMER_ALLOWLIST: ${MARMOT_WELCOMER_ALLOWLIST:-}
+      MARMOT_INVITE_POLICY: ${MARMOT_INVITE_POLICY:-}
+      MARMOT_ALLOWED_USERS: ${MARMOT_ALLOWED_USERS:-}
+      MARMOT_ALLOW_ALL_USERS: ${MARMOT_ALLOW_ALL_USERS:-}
       MARMOT_RELAYS: wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat
       HERMES_MARMOT_AUTO_BOOTSTRAP: "1"
       HERMES_MARMOT_START_GATEWAY: "1"
@@ -98,8 +100,9 @@ services:
       MARMOT_AGENT_SOCKET_DIR_MODE: "0770"
       MARMOT_AGENT_SOCKET_MODE: "0660"
       MARMOT_OUTBOUND_MEDIA_DIR: /run/marmot-media/outbound
-      MARMOT_AGENT_DEV_ALLOW_ANY_INVITES: "1"
-      MARMOT_AGENT_DEBUG_CONTROLS: "1"
+      MARMOT_WELCOMER_ALLOWLIST: ${MARMOT_WELCOMER_ALLOWLIST:-}
+      MARMOT_INVITE_POLICY: ${MARMOT_INVITE_POLICY:-}
+      MARMOT_ALLOWED_USERS: ${MARMOT_ALLOWED_USERS:-}
       MARMOT_RELAYS: wss://relay.eu.whitenoise.chat,wss://relay.us.whitenoise.chat
       # The agent offers to publish a public Nostr profile name when it joins a
       # group (on by default; the user's in-chat reply is the consent). Uncomment
@@ -120,10 +123,12 @@ services:
     restart: unless-stopped
 
   # Self-contained local harness: a real OpenClaw gateway + Marmot plugin +
-  # wn-agent wired to the in-repo nostr relay (no public relays, no phone
-  # needed). wn-agent runs with --dev-allow-any-invites + --debug-controls so an
-  # inbound message can be injected over the control socket to wire/validate the
-  # inbound->agent turn dispatch and durable reply paths.
+  # wn-agent running offline (--no-default-relays, no public relays, no
+  # nostr-rs-relay). wn-agent runs with --debug-controls so an inbound message
+  # can be injected over the control socket to wire/validate the
+  # inbound->agent turn dispatch and durable reply paths; pass
+  # MARMOT_ALLOWED_USERS for the injected sender. MARMOT_GROUP_ACTIVATION defaults
+  # to `always` so unmentioned injected messages activate without a group lookup.
   openclaw-gateway:
     profiles: ["openclaw-gateway"]
     image: openclaw-marmot-gateway:local
@@ -140,17 +145,17 @@ services:
       MARMOT_AGENT_SOCKET_DIR_MODE: "0770"
       MARMOT_AGENT_SOCKET_MODE: "0660"
       MARMOT_OUTBOUND_MEDIA_DIR: /run/marmot-media/outbound
-      MARMOT_AGENT_DEV_ALLOW_ANY_INVITES: "1"
       MARMOT_AGENT_DEBUG_CONTROLS: "1"
-      MARMOT_RELAYS: ws://nostr-rs-relay:8080
+      MARMOT_NO_DEFAULT_RELAYS: "1"
+      MARMOT_RELAYS: ""
+      MARMOT_ACCOUNT_ID_HEX: ${MARMOT_ACCOUNT_ID_HEX:-1111111111111111111111111111111111111111111111111111111111111111}
+      MARMOT_GROUP_ACTIVATION: ${MARMOT_GROUP_ACTIVATION:-always}
+      MARMOT_ALLOWED_USERS: ${MARMOT_ALLOWED_USERS:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
-    depends_on:
-      nostr-rs-relay:
-        condition: service_started
     tmpfs:
       - /run/marmot-agent
       - /run/marmot-media

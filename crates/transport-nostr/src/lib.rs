@@ -1764,7 +1764,10 @@ pub struct RelayPlaneHealth {
 impl MarmotRelayPlane {
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn runtime_default(subscription_rebuild_lookback: Duration) -> Self {
-        Self::from_sdk(Some(subscription_rebuild_lookback), false)
+        Self::from_sdk(
+            Some(subscription_rebuild_lookback),
+            RelaySafetyPolicy::default(),
+        )
     }
 
     /// Production runtime plane whose relay-safety chokepoint admits loopback
@@ -1776,12 +1779,25 @@ impl MarmotRelayPlane {
         subscription_rebuild_lookback: Duration,
         allow_loopback: bool,
     ) -> Self {
-        Self::from_sdk(Some(subscription_rebuild_lookback), allow_loopback)
+        Self::runtime_default_with_relay_safety(
+            subscription_rebuild_lookback,
+            RelaySafetyPolicy::with_allow_loopback(allow_loopback),
+        )
+    }
+
+    /// Production runtime plane enforcing an explicit [`RelaySafetyPolicy`].
+    ///
+    /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
+    pub fn runtime_default_with_relay_safety(
+        subscription_rebuild_lookback: Duration,
+        relay_safety: RelaySafetyPolicy,
+    ) -> Self {
+        Self::from_sdk(Some(subscription_rebuild_lookback), relay_safety)
     }
 
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn full_history() -> Self {
-        Self::from_sdk(None, false)
+        Self::from_sdk(None, RelaySafetyPolicy::default())
     }
 
     /// Full-history plane whose relay-safety chokepoint admits loopback
@@ -1790,12 +1806,19 @@ impl MarmotRelayPlane {
     ///
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn full_history_with_loopback(allow_loopback: bool) -> Self {
-        Self::from_sdk(None, allow_loopback)
+        Self::full_history_with_relay_safety(RelaySafetyPolicy::with_allow_loopback(allow_loopback))
+    }
+
+    /// Full-history plane enforcing an explicit [`RelaySafetyPolicy`].
+    ///
+    /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
+    pub fn full_history_with_relay_safety(relay_safety: RelaySafetyPolicy) -> Self {
+        Self::from_sdk(None, relay_safety)
     }
 
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn with_subscription_rebuild_lookback(lookback: Duration) -> Self {
-        Self::from_sdk(Some(lookback), false)
+        Self::from_sdk(Some(lookback), RelaySafetyPolicy::default())
     }
 
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
@@ -1822,7 +1845,7 @@ impl MarmotRelayPlane {
             notifications,
             None,
             Arc::new(NostrSdkDirectoryRelayFetcher::standalone()),
-            allow_loopback,
+            RelaySafetyPolicy::with_allow_loopback(allow_loopback),
         )
     }
 
@@ -1842,11 +1865,14 @@ impl MarmotRelayPlane {
             notifications,
             None,
             directory_fetcher,
-            allow_loopback,
+            RelaySafetyPolicy::with_allow_loopback(allow_loopback),
         )
     }
 
-    fn from_sdk(subscription_rebuild_lookback: Option<Duration>, allow_loopback: bool) -> Self {
+    fn from_sdk(
+        subscription_rebuild_lookback: Option<Duration>,
+        relay_safety: RelaySafetyPolicy,
+    ) -> Self {
         let directory_client = directory::anonymous_directory_client();
         let relay_client = NostrSdkRelayClient::multi_account();
         let adapter = NostrTransportAdapter::new(Arc::new(relay_client.clone()));
@@ -1857,7 +1883,7 @@ impl MarmotRelayPlane {
             None,
             Some(directory_client.clone()),
             Arc::new(NostrSdkDirectoryRelayFetcher::standalone()),
-            allow_loopback,
+            relay_safety,
         )
     }
 
@@ -1868,7 +1894,7 @@ impl MarmotRelayPlane {
         injected_notifications: Option<Arc<dyn NostrRelayNotificationSource>>,
         directory_client: Option<NostrSdkClient>,
         directory_fetcher: Arc<dyn DirectoryRelayFetcher>,
-        allow_loopback: bool,
+        relay_safety: RelaySafetyPolicy,
     ) -> Self {
         let transport = Arc::new(RelayPlaneTransport {
             adapter,
@@ -1894,7 +1920,7 @@ impl MarmotRelayPlane {
         let this = Self {
             inner: Arc::new(MarmotRelayPlaneInner {
                 subscription_rebuild_lookback,
-                relay_safety: RelaySafetyPolicy::with_allow_loopback(allow_loopback),
+                relay_safety,
                 transport,
                 directory: DirectoryRelayPlane::new(directory_fetcher),
                 directory_subscription_sync: Mutex::new(()),

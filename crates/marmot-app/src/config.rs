@@ -145,6 +145,9 @@ pub struct MarmotAppConfig {
     /// harnesses set `true`. Mirrors `allow_loopback_blob_endpoints`; does not
     /// affect routing-component validity (decode still accepts `ws://`).
     pub allow_loopback_relay_endpoints: bool,
+    /// When set, reject every non-loopback relay endpoint across transport
+    /// activation, group sync, discovery, publish, and NIP-11 lookups.
+    pub loopback_only_relay_endpoints: bool,
     /// Dev/test override for the convergence settlement quiescence window, in
     /// milliseconds. `None` (the default) uses the protocol-pinned value
     /// (`settlement_quiescence_ms = 1000`). Honored only when the explicit
@@ -269,6 +272,7 @@ impl Default for MarmotAppConfig {
             cursor_persistence: CursorPersistence::Advance,
             allow_loopback_blob_endpoints: false,
             allow_loopback_relay_endpoints: false,
+            loopback_only_relay_endpoints: false,
             dev_settlement_quiescence_ms: None,
             dev_scheduled_convergence_delay_ms: None,
             dev_maintenance_timing: None,
@@ -371,6 +375,20 @@ impl MarmotAppConfig {
     pub fn with_allow_loopback_relay_endpoints(mut self, allow: bool) -> Self {
         self.allow_loopback_relay_endpoints = allow;
         self
+    }
+
+    /// Reject every non-loopback relay endpoint across transport activation,
+    /// directory discovery, group sync, publish, and NIP-11 lookups. Used by
+    /// dev/debug connector modes so only local loopback (or no) relays can be
+    /// contacted.
+    pub fn with_loopback_only_relay_endpoints(mut self, loopback_only: bool) -> Self {
+        self.loopback_only_relay_endpoints = loopback_only;
+        self
+    }
+
+    pub(crate) fn relay_safety_policy(&self) -> transport_nostr::RelaySafetyPolicy {
+        transport_nostr::RelaySafetyPolicy::with_allow_loopback(self.allow_loopback_relay_endpoints)
+            .with_loopback_only(self.loopback_only_relay_endpoints)
     }
 
     /// Configure the private moderation-report destination (per build flavor).

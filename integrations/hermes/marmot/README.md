@@ -559,6 +559,8 @@ They start or exec into the container for you. The container uses the pilot publ
 
 ```sh
 export OPENAI_API_KEY=...
+export MARMOT_WELCOMER_ALLOWLIST=npub1...   # inviter npub or 64-char hex account id
+export MARMOT_ALLOWED_USERS=<64-char-hex-account-id>
 just hermes-phone-test-up
 just hermes-phone-test-bootstrap
 ```
@@ -614,9 +616,12 @@ the `nprofile`. Run logs in another terminal while testing from the phone:
 just hermes-phone-test-logs
 ```
 
-For this manual test the container starts `wn-agent` with `MARMOT_AGENT_DEV_ALLOW_ANY_INVITES=1` and
-`MARMOT_AGENT_DEBUG_CONTROLS=1`, so the first invite from an authenticated phone can land without knowing the phone
-account id ahead of time. Use an explicit allowlist and omit both development options for a real deployment.
+The container keeps `wn-agent` in fail-closed `allowlist` invite mode with debug controls off by default; `wn-agent`
+refuses `--dev-allow-any-invites` and `--debug-controls` against public relays. Pass `MARMOT_WELCOMER_ALLOWLIST`
+(comma-separated inviter npubs or 64-char hex account ids) to seed `wn-agent bootstrap --allow-welcomer` and the
+Hermes plugin, plus `MARMOT_ALLOWED_USERS` (or explicit `MARMOT_ALLOW_ALL_USERS=true`) to authorize inbound senders.
+Operators may optionally set `MARMOT_INVITE_POLICY` (such as `any-authenticated-direct`) to override the `allowlist`
+default on bootstrap.
 
 In the phone-test container, `MARMOT_PROFILE_NAME_ONBOARDING=1` makes the Marmot Hermes adapter ask on the first
 encrypted chat message whether to publish a public Nostr profile name for the agent account. Reply with the name to

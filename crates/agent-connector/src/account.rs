@@ -6,7 +6,9 @@ use marmot_app::AccountRelayListBootstrap;
 
 use crate::AgentConnector;
 use crate::error::ConnectorError;
-use crate::validation::{unix_now_seconds, validate_profile_field, validate_profile_name};
+use crate::validation::{
+    unix_now_seconds, validate_dev_relay_urls, validate_profile_field, validate_profile_name,
+};
 
 /// Optional kind-0 fields one publish may set. Every field left as `None` keeps
 /// the value already published for the account.
@@ -82,6 +84,14 @@ impl AgentConnector {
         let account_id_hex = crate::validation::normalize_hex(account_id_hex)?;
         let account = self.local_account_for_account_id(&account_id_hex)?;
         crate::validation::validate_group_create(&name, &members, description.as_deref())?;
+        if self.dev_or_debug_controls_enabled()
+            && let Some(ref group_relays) = relays
+        {
+            validate_dev_relay_urls(
+                group_relays.iter().map(String::as_str),
+                self.allow_loopback_relays,
+            )?;
+        }
         let result = self
             .runtime
             .create_group_with_options(

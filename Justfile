@@ -394,7 +394,7 @@ openclaw-gateway-up:
     docker compose --profile openclaw-gateway up -d --build openclaw-gateway
 
 openclaw-gateway-bootstrap:
-    docker compose exec openclaw-gateway wn-agent bootstrap --qr --home /data/marmot-agent --socket /run/marmot-agent/wn-agent.sock --auth-token-file /data/marmot-agent/control.token
+    @echo "openclaw-gateway runs offline (MARMOT_NO_DEFAULT_RELAYS=1, MARMOT_ACCOUNT_ID_HEX set); no bootstrap is needed."
 
 openclaw-gateway-logs:
     docker compose logs -f openclaw-gateway

@@ -443,8 +443,7 @@ impl Nip46Session {
             return Err(Nip46Error::Invalid);
         }
         let config: Config = serde_json::from_str(config_json).map_err(|_| Nip46Error::Invalid)?;
-        let relay_policy =
-            RelaySafetyPolicy::with_allow_loopback(app.inner.config.allow_loopback_relay_endpoints);
+        let relay_policy = app.inner.config.relay_safety_policy();
         let data = protocol::parse_config(config, &relay_policy)?;
         let client_public_key = data
             .keys
@@ -534,8 +533,7 @@ impl Nip46Session {
             }
             account
         };
-        let relay_policy =
-            RelaySafetyPolicy::with_allow_loopback(app.inner.config.allow_loopback_relay_endpoints);
+        let relay_policy = app.inner.config.relay_safety_policy();
         let mut data = protocol::restore_data(keys, record, &relay_policy)?;
         data.account = Some(account.label);
         Self::spawn(app, data, relay_policy)

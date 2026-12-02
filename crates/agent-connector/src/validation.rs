@@ -201,6 +201,13 @@ pub(crate) fn validate_control_plane_config(
         ));
     }
 
+    if config.dev_allow_any_invites || config.debug_controls {
+        validate_dev_relay_urls(
+            config.relays.iter().map(String::as_str),
+            config.allow_loopback_relays,
+        )?;
+    }
+
     if config.auth_token.is_none()
         && (config.socket_dir_mode != AGENT_SOCKET_DIR_MODE
             || config.socket_mode != AGENT_SOCKET_MODE)
@@ -286,6 +293,46 @@ pub(crate) fn validate_profile_field(
         return Err(ConnectorError::InvalidProfileField(field, "too_long"));
     }
     Ok(Some(value))
+}
+
+pub(crate) fn is_loopback_relay_url(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().any(char::is_control)
+        || value.chars().count() > crate::MAX_RELAY_URL_CHARS
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "ws" | "wss")
+        && parsed
+            .host()
+            .is_some_and(cgka_traits::app_components::is_loopback_host)
+}
+
+/// Enforce that dev/debug control modes never see non-loopback relays and
+/// require `--allow-loopback-relays` whenever any loopback relay is present.
+pub(crate) fn validate_dev_relay_urls<'a>(
+    relays: impl IntoIterator<Item = &'a str>,
+    allow_loopback_relays: bool,
+) -> Result<(), ConnectorError> {
+    let mut has_relays = false;
+    for relay in relays {
+        has_relays = true;
+        if !is_loopback_relay_url(relay) {
+            return Err(ConnectorError::UnsafeControlPlaneConfig(
+                "dev and debug controls require loopback relays or --no-default-relays",
+            ));
+        }
+    }
+    if has_relays && !allow_loopback_relays {
+        return Err(ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls with relays require --allow-loopback-relays",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate one relay URL a control request wants to publish in an account

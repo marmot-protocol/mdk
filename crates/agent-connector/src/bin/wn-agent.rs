@@ -76,7 +76,7 @@ struct ServeArgs {
     no_default_relays: bool,
     #[arg(
         long,
-        help = "Dev/test only: accept invites from any authenticated welcomer; requires --debug-controls"
+        help = "Dev/test only: accept invites from any authenticated welcomer; requires --debug-controls and loopback relays (--allow-loopback-relays) or --no-default-relays"
     )]
     dev_allow_any_invites: bool,
     #[arg(
@@ -105,7 +105,11 @@ struct ServeArgs {
         help = "Mode for the Unix control socket"
     )]
     socket_mode: String,
-    #[arg(long, hide = true, help = "Enable debug-only local control requests")]
+    #[arg(
+        long,
+        hide = true,
+        help = "Enable debug-only local control requests; requires loopback relays (--allow-loopback-relays) or --no-default-relays"
+    )]
     debug_controls: bool,
     #[arg(
         long,
