@@ -4624,24 +4624,16 @@ impl TransportAdapter for ClockAdvancingFailureAdapter {
         self.inner.commit_size_refusals(message, target).await
     }
 
-    async fn size_class_over_known_limits(
-        &self,
-        message: &TransportMessage,
-        target: &TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
-        self.inner
-            .size_class_over_known_limits(message, target)
-            .await
+    fn event_len(&self, message: &TransportMessage) -> Option<usize> {
+        self.inner.event_len(message)
     }
 
-    async fn size_class_over_event_len(
-        &self,
-        event_len: usize,
-        target: &TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
-        self.inner
-            .size_class_over_event_len(event_len, target)
-            .await
+    async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
+        self.inner.warm_event_limits(endpoints).await
+    }
+
+    fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
+        self.inner.event_size_limits()
     }
 
     async fn publish_commit(

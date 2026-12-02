@@ -510,9 +510,15 @@ struct RecordingAdapterInner {
     /// Endpoints that refuse every commit for its size, unsent: over a known
     /// limit, or over the commit size floor (mdk#2332).
     commit_too_large: Mutex<Vec<TransportEndpoint>>,
-    /// Inbox relays whose known limit every Welcome is over.
+    /// Inbox relays whose limit every Welcome is over, once a warm-up has
+    /// looked it up.
     welcome_too_large: Mutex<Vec<TransportEndpoint>>,
-    park_next_welcome_preflight: Mutex<Option<tokio::sync::oneshot::Sender<MessageId>>>,
+    /// The relays whose limits warm-ups have looked up (mdk#3499).
+    looked_up: Mutex<Vec<TransportEndpoint>>,
+    /// Each warm-up's endpoints, in order.
+    warm_ups: Mutex<Vec<Vec<TransportEndpoint>>>,
+    /// Fail every warm-up's lookups, leaving the limits unknown.
+    fail_warm_ups: AtomicBool,
     /// Each commit size check's target endpoints, in order.
     commit_size_checks: Mutex<Vec<Vec<TransportEndpoint>>>,
     commit_size_check_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -655,10 +661,16 @@ impl RecordingAdapter {
         *self.inner.commit_too_large.lock().unwrap() = endpoints;
     }
 
-    /// Report every Welcome over the known limit of `endpoints`, so a
-    /// Welcome whose inbox relays are all among them fits none.
+    /// Give every Welcome a known limit at `endpoints` that it is over, once
+    /// a warm-up looks it up, so a Welcome whose inbox relays are all among
+    /// them fits none.
     fn refuse_welcomes_as_too_large(&self, endpoints: Vec<TransportEndpoint>) {
         *self.inner.welcome_too_large.lock().unwrap() = endpoints;
+    }
+
+    /// Each warm-up's endpoints, in order.
+    fn warm_ups(&self) -> Vec<Vec<TransportEndpoint>> {
+        self.inner.warm_ups.lock().unwrap().clone()
     }
 
     /// Hold every commit size check until the returned gate gets a permit.
@@ -969,40 +981,26 @@ impl TransportAdapter for RecordingAdapter {
         Ok(None)
     }
 
-    async fn size_class_over_known_limits(
-        &self,
-        message: &TransportMessage,
-        target: &TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
-        if !matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
-            return None;
-        }
-        let parked = self
-            .inner
-            .park_next_welcome_preflight
-            .lock()
-            .unwrap()
-            .take();
-        if let Some(parked) = parked {
-            parked.send(message.id.clone()).unwrap();
-            std::future::pending::<()>().await;
-        }
-        self.size_class_over_event_len(message.payload.len(), target)
-            .await
+    fn event_len(&self, message: &TransportMessage) -> Option<usize> {
+        Some(message.payload.len())
     }
 
-    async fn size_class_over_event_len(
-        &self,
-        _event_len: usize,
-        target: &TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
-        let refused = self.inner.welcome_too_large.lock().unwrap();
-        (!target.endpoints().is_empty()
-            && target
-                .endpoints()
+    async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
+        self.inner.warm_ups.lock().unwrap().push(endpoints.to_vec());
+        if self.inner.fail_warm_ups.load(Ordering::SeqCst) {
+            return;
+        }
+        let too_large = self.inner.welcome_too_large.lock().unwrap();
+        self.inner.looked_up.lock().unwrap().extend(
+            endpoints
                 .iter()
-                .all(|endpoint| refused.contains(endpoint)))
-        .then(|| cgka_traits::EventSizeClass::of_bytes(70_000))
+                .filter(|endpoint| too_large.contains(endpoint))
+                .cloned(),
+        );
+    }
+
+    fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
+        Arc::new(LookedUpLimits(self.inner.looked_up.lock().unwrap().clone()))
     }
 
     async fn read_back(
@@ -1397,23 +1395,93 @@ async fn invite_dropped_mid_seal_is_rolled_back_by_maintenance() {
     assert_eq!(staged_welcome_publishes(&adapter).len(), 2);
 }
 
+/// [`RecordingAdapter`]'s cached limits: every event is over the limit of
+/// each looked-up relay, and every other limit is unknown.
+struct LookedUpLimits(Vec<TransportEndpoint>);
+
+impl cgka_traits::EventSizeLimits for LookedUpLimits {
+    fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        self.0.contains(endpoint).then_some(0)
+    }
+}
+
+/// mdk#3499: a create is judged by the limits its warm-up looked up before
+/// the engine ran. With the inbox relay's limit found, a founder's Welcome
+/// over it refuses the create and writes nothing; when the lookup fails the
+/// limit is unknown, and the same create is admitted.
 #[tokio::test]
-async fn cancel_welcome_preflight() {
+async fn a_create_is_judged_by_the_limits_its_warm_up_found() {
+    for warm_up_fails in [false, true] {
+        let dir = relaxed_storage_dir().unwrap();
+        let key = SqlCipherKey::new("create warm-up key").unwrap();
+        let alice = current_session(dir.path().join("alice.sqlite"), &key, b"warm-up-alice");
+        let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"warm-up-bob");
+        let bob_inbox = TransportEndpoint("wss://bob-inbox.example".into());
+        let routing = StaticTransportRouting::new(vec![TransportEndpoint(
+            "wss://alice-inbox.example".into(),
+        )])
+        .with_inbox_route(bob.self_id(), vec![bob_inbox.clone()]);
+        let adapter = RecordingAdapter::default();
+        adapter.refuse_welcomes_as_too_large(vec![bob_inbox.clone()]);
+        adapter
+            .inner
+            .fail_warm_ups
+            .store(warm_up_fails, Ordering::SeqCst);
+        let mut runtime = AccountDeviceRuntime::new(
+            alice,
+            adapter.clone(),
+            routing,
+            RecordingKeyPackages::default(),
+        );
+
+        let created = runtime
+            .prepare_create_group_with_optional_app_components_and_audit_context(
+                CreateGroupRequest {
+                    name: "create warm-up".into(),
+                    description: String::new(),
+                    members: vec![bob.fresh_key_package().await.unwrap()],
+                    required_features: Vec::new(),
+                    app_components: Vec::new(),
+                    initial_admins: Vec::new(),
+                },
+                Vec::new(),
+                Default::default(),
+            )
+            .await;
+
+        assert_eq!(adapter.warm_ups(), [vec![bob_inbox]]);
+        if warm_up_fails {
+            created.unwrap();
+            assert_eq!(runtime.live_group_ids().unwrap().len(), 1);
+        } else {
+            let error = created.unwrap_err();
+            assert!(
+                matches!(
+                    error.as_engine_error(),
+                    Some(cgka_traits::EngineError::EventTooLarge {
+                        artifact: cgka_traits::OversizedArtifact::Welcome,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+            assert!(runtime.live_group_ids().unwrap().is_empty());
+        }
+    }
+}
+
+/// mdk#3499: an invite warms the limits of the group route its commit goes to
+/// and of each invitee's inbox, before the command; so does a convergence
+/// pass that drains a queued invite, which is then judged by those limits.
+#[tokio::test]
+async fn an_invite_warms_its_group_route_and_each_invitee_inbox() {
     let dir = relaxed_storage_dir().unwrap();
-    let key = SqlCipherKey::new("invite preflight cancellation key").unwrap();
-    let sealer = Arc::new(SwitchableSealer::default());
-    let mut alice = AccountDeviceSession::open(mock_session_config(
-        dir.path().join("alice.sqlite"),
-        &key,
-        b"alice",
-        sealer.clone(),
-    ))
-    .unwrap();
-    let mut bob = current_session(dir.path().join("bob.sqlite"), &key, b"bob");
-    let bob_id = bob.self_id();
-    let created = alice
+    let key = SqlCipherKey::new("invite warm-up key").unwrap();
+    let mut alice = current_session(dir.path().join("alice.sqlite"), &key, b"warm-up-alice");
+    let mut carol = current_session(dir.path().join("carol.sqlite"), &key, b"warm-up-carol");
+    let group = alice
         .create_group(CreateGroupRequest {
-            name: "invite preflight cancellation".into(),
+            name: "invite warm-up".into(),
             description: String::new(),
             members: Vec::new(),
             required_features: Vec::new(),
@@ -1421,83 +1489,62 @@ async fn cancel_welcome_preflight() {
             initial_admins: Vec::new(),
         })
         .await
-        .unwrap();
-    let group = created.group_id;
-    sealer.fail.store(true, Ordering::SeqCst);
+        .unwrap()
+        .group_id;
+    // An earlier durable intent queues the invite behind it.
     alice
-        .create_group(CreateGroupRequest {
-            name: "founding seal owed".into(),
-            description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
-            required_features: Vec::new(),
-            app_components: Vec::new(),
-            initial_admins: Vec::new(),
-        })
+        .queue_app_message_with_audit_context(
+            group.clone(),
+            b"earlier message".to_vec(),
+            None,
+            Default::default(),
+        )
         .await
         .unwrap();
-    sealer.fail.store(false, Ordering::SeqCst);
-    let routing = staged_invite_routing(&group, &TransportEndpoint("wss://group.example".into()))
-        .with_inbox_route(
-            bob_id.clone(),
-            vec![TransportEndpoint("wss://bob-inbox.example".into())],
-        );
+    let group_relay = TransportEndpoint("wss://group.example".into());
+    let carol_inbox = TransportEndpoint("wss://carol-inbox.example".into());
+    let routing = staged_invite_routing(&group, &group_relay)
+        .with_inbox_route(carol.self_id(), vec![carol_inbox.clone()]);
     let adapter = RecordingAdapter::default();
+    adapter.refuse_welcomes_as_too_large(vec![carol_inbox.clone()]);
     let mut runtime = AccountDeviceRuntime::new(
         alice,
         adapter.clone(),
         routing,
         RecordingKeyPackages::default(),
     );
-    let invite = SendIntent::Invite {
-        group_id: group.clone(),
-        key_packages: vec![bob.fresh_key_package().await.unwrap()],
-        initial_admins: Vec::new(),
-    };
 
-    let (parked, preflight) = tokio::sync::oneshot::channel();
-    *adapter.inner.park_next_welcome_preflight.lock().unwrap() = Some(parked);
-    let abandoned_welcome = tokio::select! {
-        _ = runtime.confirm_commit_without_publish_with_audit_context(
-            invite.clone(), Default::default(),
-        ) => panic!("the invite returned before parking in Welcome preflight"),
-        result = preflight => result.unwrap(),
+    let prepared = runtime
+        .confirm_commit_without_publish_with_audit_context(
+            SendIntent::Invite {
+                group_id: group.clone(),
+                key_packages: vec![carol.fresh_key_package().await.unwrap()],
+                initial_admins: Vec::new(),
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let marmot_session::PreparedSessionSend::Queued(effects) = prepared else {
+        panic!("the invite queues behind the earlier message");
     };
-
-    sealer.park.store(true, Ordering::SeqCst);
-    tokio::select! {
-        _ = runtime.run_due_maintenance() => panic!("the founding seal did not park"),
-        () = sealer.parked.notified() => {}
-    }
-    assert!(matches!(
-        runtime.epoch_state(&group),
-        Some(cgka_traits::EpochState::Stable { .. })
-    ));
-    sealer.park.store(false, Ordering::SeqCst);
-    sealer.fail.store(true, Ordering::SeqCst);
-    let maintained = runtime.run_due_maintenance().await.unwrap();
-    assert!(matches!(
-        maintained.pending.as_slice(),
-        [PendingResolution::RolledBack { .. }]
-    ));
-    assert!(adapter.commit_publishes().is_empty());
-    assert!(adapter.publishes().is_empty());
-
-    sealer.fail.store(false, Ordering::SeqCst);
-    let sent = runtime.send(invite).await.unwrap();
-    assert!(matches!(
-        sent.pending.as_slice(),
-        [PendingResolution::Confirmed { .. }]
-    ));
-    assert_eq!(adapter.commit_publishes().len(), 1);
-    let welcomes = staged_welcome_publishes(&adapter);
-    let [welcome] = welcomes.as_slice() else {
-        panic!("the replacement invite should publish one Welcome");
+    let [queued] = effects.queued.as_slice() else {
+        panic!("expected one queued invite")
     };
-    assert_ne!(welcome.id, abandoned_welcome);
-    assert!(matches!(
-        &welcome.envelope,
-        TransportEnvelope::Welcome { recipient } if *recipient == bob_id
-    ));
+    let warmed = vec![group_relay, carol_inbox];
+    assert_eq!(adapter.warm_ups(), std::slice::from_ref(&warmed));
+
+    let drained = runtime.advance_convergence(&group).await.unwrap();
+    assert_eq!(adapter.warm_ups(), [warmed.clone(), warmed]);
+    assert!(
+        drained.events.iter().any(|event| matches!(
+            event,
+            GroupEvent::QueuedIntentRefused { intent_id, .. } if *intent_id == queued.intent_id
+        )),
+        "{:?}",
+        drained.events
+    );
+    assert!(!runtime.session().is_queued_outbound_intent(queued).unwrap());
 }
 
 include!("runtime/frozen_fanout.rs");

@@ -315,6 +315,13 @@ pub fn key_package_metadata(kp: &KeyPackage) -> Result<KeyPackageMetadata, Engin
     Ok(decoded_key_package_metadata(kp)?.1)
 }
 
+/// The account a transported KeyPackage belongs to: the recipient of the
+/// Welcome that adds it. Decodes and validates the KeyPackage, as an invite
+/// would.
+pub fn key_package_member_id(kp: &KeyPackage) -> Result<cgka_traits::MemberId, EngineError> {
+    crate::identity::validated_member_id_of_leaf(decode_key_package(kp)?.leaf_node())
+}
+
 /// [`key_package_metadata`] plus the validated KeyPackage it read, for a
 /// caller that inspects the package further without decoding and verifying
 /// it a second time.

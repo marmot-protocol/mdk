@@ -252,6 +252,28 @@ impl RelayCapsCache {
             .and_then(|document| document.max_message_length)
     }
 
+    /// [`Self::max_message_length_with_policy`] from a document already
+    /// cached and still fresh, read without I/O (mdk#3499). `None` also while
+    /// the relay's document is being fetched.
+    pub(crate) fn cached_max_message_length_with_policy(
+        &self,
+        endpoint: &str,
+        policy: &RelaySafetyPolicy,
+    ) -> Option<usize> {
+        let url = document_url(endpoint, policy).ok()?;
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url.as_str())?
+            .clone();
+        let cached = slot.try_lock().ok()?;
+        let entry = cached
+            .as_ref()
+            .filter(|entry| Instant::now() < entry.fresh_until)?;
+        entry.document?.max_message_length
+    }
+
     async fn document(&self, endpoint: &str, policy: &RelaySafetyPolicy) -> Option<Nip11Document> {
         // Refused relays cost no I/O, so they take no cache entry.
         let url = match document_url(endpoint, policy) {

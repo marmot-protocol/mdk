@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cgka_traits::{
-    EventSizeClass, MemberId, MessageId, TransportAdapterError, TransportEndpoint,
+    EventSizeClass, EventSizeLimits, MemberId, MessageId, TransportAdapterError, TransportEndpoint,
     TransportEndpointFailure, TransportEndpointFailureKind, TransportPublishFailure,
+    TransportPublishTarget,
 };
 use transport_nostr_adapter::{
     NostrAcquisitionCancellation, NostrAcquisitionError, NostrAcquisitionRequest,
@@ -39,6 +40,27 @@ pub trait RelayEventLimits: Send + Sync {
         endpoint: &TransportEndpoint,
         event_bytes: usize,
     ) -> Option<usize>;
+
+    /// The endpoint's limit as [`Self::max_event_bytes`] last found it, read
+    /// without I/O (mdk#3499); `None` when unknown, or not looked up yet.
+    fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
+}
+
+/// An account adapter's cached limits, judged on the endpoints its publish
+/// reaches (mdk#3499).
+pub(crate) struct CachedEventLimits {
+    pub(crate) limits: Option<Arc<dyn RelayEventLimits>>,
+    pub(crate) relay_safety: crate::RelaySafetyPolicy,
+}
+
+impl EventSizeLimits for CachedEventLimits {
+    fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        self.limits.as_deref()?.cached_max_event_bytes(endpoint)
+    }
+
+    fn publish_endpoints(&self, target: &TransportPublishTarget) -> Vec<TransportEndpoint> {
+        self.relay_safety.reachable_publish_endpoints(target)
+    }
 }
 
 /// The largest commit sent to a relay whose event limit is unknown

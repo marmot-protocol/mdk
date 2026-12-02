@@ -7,13 +7,11 @@
 //!      (`IngestEntry` + `IngestOutcome`).
 //!   3. Default engine construction (no recorder) is a no-op — the audit
 //!      paths cost nothing when forensics is off.
-//!   4. A group creation dropped mid-await leaves no operation
-//!      context behind for later rows that carry none of their own.
+//!   4. A group creation's operation context ends when it returns, leaving
+//!      none behind for later rows that carry none of their own.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use async_trait::async_trait;
 use cgka_engine::{Engine, EngineBuilder};
+use cgka_traits::CgkaEngine;
 use cgka_traits::engine::{CreateGroupRequest, SendResult};
 use cgka_traits::error::PeelerError;
 use cgka_traits::group_context::GroupContextSnapshot;
@@ -23,7 +21,6 @@ use cgka_traits::transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
 use cgka_traits::types::{GroupId, MemberId, MessageId};
-use cgka_traits::{CgkaEngine, EventSizeClass, OutboundWelcome, WelcomeSizeCheck};
 use marmot_forensics::{
     AuditEvent, AuditEventContext, AuditEventKind, AuditHumanActionContext, AuditRecord,
     AuditTransportContext, AuditTransportWire, ForensicRecorder, JsonlRecorder, SharedRecorder,
@@ -1037,55 +1034,6 @@ async fn queued_application_audit_correlates_preparation_after_restart() {
     }
     assert_ne!(operation(queued[0]), operation(application[2]));
     assert_ne!(operation(queued[1]), operation(application[2]));
-}
-
-#[derive(Default)]
-struct ParkingWelcomeSizeCheck {
-    started: AtomicBool,
-}
-
-#[async_trait]
-impl WelcomeSizeCheck for ParkingWelcomeSizeCheck {
-    async fn oversized_welcome(&self, _welcomes: &[OutboundWelcome]) -> Option<EventSizeClass> {
-        self.started.store(true, Ordering::SeqCst);
-        std::future::pending().await
-    }
-}
-
-/// Dropping a group creation during the Welcome size check clears its audit context.
-#[tokio::test]
-async fn dropping_a_suspended_group_creation_leaves_no_operation_context_behind() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("audit.jsonl");
-    let audit = jsonl_audit(&path, "test-engine-dropped-create");
-    let mut bob = current_profile_engine(b"dropped-create-bob", Box::new(StubPeeler), None);
-    let bob_kp = bob.fresh_key_package().await.expect("bob key package");
-    let size_check = ParkingWelcomeSizeCheck::default();
-    let mut engine = current_profile_engine(b"dropped-create", Box::new(StubPeeler), Some(&audit));
-
-    let mut create = Box::pin(
-        engine.create_group_with_optional_app_components_and_audit_context(
-            group_request(vec![bob_kp]),
-            Vec::new(),
-            Some(&size_check),
-            Some(human_action_context("create_group")),
-        ),
-    );
-    assert!(futures::poll!(create.as_mut()).is_pending());
-    assert!(
-        size_check.started.load(Ordering::SeqCst),
-        "the creation suspended in the Welcome size check"
-    );
-    drop(create);
-
-    record_context_free_rows(&engine, &audit);
-    drop((engine, audit));
-
-    assert_operation_context_ends_with_operation(
-        &read_events(&path),
-        |kind| matches!(kind, AuditEventKind::CreateGroupEntry { .. }),
-        "create_group",
-    );
 }
 
 /// On a completed creation the operation context still covers every row up to
