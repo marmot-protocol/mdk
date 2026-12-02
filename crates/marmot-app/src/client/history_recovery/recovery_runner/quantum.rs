@@ -329,36 +329,6 @@ fn stage(
     Ok((Some(staged.newly_covered_seconds), events))
 }
 
-/// Seconds of `range` the ledger does not cover on the unit's relay.
-pub(super) fn uncovered_seconds(
-    app: &SqliteAppStorage,
-    key: &UnitKey,
-    range: RecoveryCoverageRange,
-) -> StorageResult<u64> {
-    let mut covered = app
-        .recovery_coverage_ranges(&key.route, &key.relay)?
-        .into_iter()
-        .map(|proved| {
-            (
-                proved.range.since_seconds.max(range.since_seconds),
-                proved.range.until_seconds.min(range.until_seconds),
-            )
-        })
-        .filter(|(since, until)| since <= until)
-        .collect::<Vec<_>>();
-    covered.sort_unstable();
-    let mut seconds = 0u64;
-    let mut next = range.since_seconds;
-    for (since, until) in covered {
-        let since = since.max(next);
-        if since <= until {
-            seconds = seconds.saturating_add(until - since + 1);
-            next = until.saturating_add(1);
-        }
-    }
-    Ok((range.until_seconds - range.since_seconds + 1).saturating_sub(seconds))
-}
-
 /// Run the quantum: each planned range in turn, until one does not finish or
 /// the deadline comes.
 pub(super) async fn run<H: RunnerHost>(
