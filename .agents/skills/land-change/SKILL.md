@@ -19,7 +19,7 @@ commit signatures, formatting, static contracts, `cargo-audit`, and commit
 trailers (advisory, except that a Rust crate change must record `just
 dependents-nextest`). Binding inputs also trigger C header and reference generation.
 There is no merge queue, and `master`
-requires only `Required CI`, any CODEOWNERS approvals, and a branch that is up
+requires only `Required CI`, signed commits, and a branch that is up
 to date with `master`. A ready PR that goes green can be merged a minute later
 with nothing else between it and `master`. Post-merge `Canary` (bare-metal
 Linux on `mdk-ci-1` plus hourly cross-platform `.github/workflows/canary.yml`)
@@ -49,8 +49,8 @@ you cannot tell which mode the user wants, ask once, now, in one line, and
 carry on building while you wait. Do not save the question for the end.
 
 Some stops apply in either mode: review that does not converge (step 3), a
-failure you cannot classify or a second flake (step 5), or a CODEOWNERS
-approval you cannot give yourself (step 7).
+failure you cannot classify or a second flake (step 5), or a blocking human
+review (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, step 5).
 
 ## 0. Start from an issue
 
@@ -356,7 +356,7 @@ to step 6 or 7 only with `isDraft: false`. Then act on `mergeStateStatus`:
 | `UNSTABLE` | A non-required check failed | Classify it with the table below; ready once it is not yours |
 | `BEHIND` | Master moved; `master` requires an up-to-date branch | Rebase on `origin/master`. Clean rebase (step 3): rerun step 2 as sized there, push. Otherwise redo steps 2 and 3, push. Check again. After the third `BEHIND` in a row, stop and report instead of rebasing again |
 | `DIRTY` | Conflicts | Rebase and resolve, redo steps 2 and 3 (resolving a conflict is never a clean rebase), push, check again |
-| `BLOCKED` | Required checks pending or failing, or a required human review | Wait for checks (below). If only a human approval is missing (`reviewDecision: REVIEW_REQUIRED`), it is ready: step 6, in either mode |
+| `BLOCKED` | Required checks pending or failing, or a human review blocks merge (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`). Auto-requested `CODEOWNERS` reviewers leave `reviewDecision` empty and do not block merge | Wait for checks (below). Stop for human review (step 6, in either mode) when GitHub reports `reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED` |
 | `UNKNOWN` | GitHub is still computing | Check again shortly |
 | `DRAFT` | A draft whose underlying state GitHub hides | Wait for checks (below), then handle it as a draft (above) |
 
@@ -435,9 +435,8 @@ If the user later tells you to merge it, go to step 7.
 Merge only in land mode, and only the head that was verified and reviewed.
 
 1. Wait until `Required CI` is green on the head and every stand-in job from
-   step 2 passed on it (step 5). If a CODEOWNERS approval is
-   required and missing, stop and report as in step 6, naming the approval;
-   you cannot give it yourself.
+   step 2 passed on it (step 5). If `gh pr view` reports `reviewDecision` as
+   `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, stop and report as in step 6 (see the `BLOCKED` row above).
 2. Unless the PR carries the `tree-fix` or `revert` label, confirm `master`
    is not in Meltdown Mode right before merging (`Required CI` is a check-time
    gate and GitHub does not retroactively invalidate an older green check or
