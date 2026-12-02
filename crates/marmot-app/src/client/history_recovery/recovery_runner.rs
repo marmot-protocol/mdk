@@ -272,15 +272,11 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     /// Run a lightweight per-lane begin `turn` (`begin_batch` / `recheck::begin`)
     /// on the worker with fresh live tails, routes, and storage, without
     /// repeating account-level housekeeping mutations or recomputing/pushing
-    /// live fences. Defaults to [`Self::debt_turn`] for hosts that do not
-    /// distinguish them.
+    /// live fences.
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
         F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.debt_turn(turn).await
-    }
+        T: Send + 'static;
 
     /// The relay's NIP-11 caps (`MarmotApp::relay_caps`); `None` when unknown.
     /// An unknown read is never evidence of a change.
@@ -952,8 +948,8 @@ fn track_begun_debt(
 
 /// Record one unit's settlement against `OpenAttempts` and `FetchAudit`.
 /// Passing `settled_outcome = Some(outcome)` marks the attempt settled; `None`
-/// leaves `OpenAttempts` untouched (for stop-time refund or after `refund_one`)
-/// and records `LocalFailure` in the audit row.
+/// leaves `OpenAttempts` untouched (retaining the attempt for stop-time refund
+/// or the unit's next begin) and records `LocalFailure` in the audit row.
 fn finish_settled_attempt(
     turn: &WorkerTurn<'_>,
     open: &OpenAttempts,
@@ -1195,10 +1191,12 @@ impl<H: RunnerHost> LaneContext<H> {
                         }
                         Err(error) => {
                             log_failure("batch_settle", error);
-                            // Refund this route's open attempt so it does not
-                            // leak until runner stop; if refund itself fails,
-                            // `refund_one` leaves it tracked in `OpenAttempts`.
-                            open.refund_one(&entry.plan.key, turn.app, &policy.unit, turn.now);
+                            // Match `settle_single_debt` and `run_recheck`: a
+                            // failed settle keeps its attempt open in
+                            // `OpenAttempts` (and retains its rolling-hour
+                            // charge so repeated local storage faults still
+                            // trip the account breaker) until runner stop or
+                            // the unit's next begin.
                             let fallback_report = quantum::QuantumReport {
                                 end: SweepEnd::SinkFailed,
                                 requests: 1,
@@ -1513,20 +1511,22 @@ impl<H: RunnerHost> LaneContext<H> {
         })
         .await;
 
-        if let quantum::BatchExecution::Proven {
-            routes: staged_routes,
-            fetched_bytes,
-        } = execution
-        {
-            return self
-                .settle_proven_batch(meta, entries, audits, staged_routes, fetched_bytes, started)
-                .await;
-        }
-
-        let mut primary_entry = entries.remove(0);
-        let primary_audit = audits.remove(0);
-        let peer_keys: Vec<UnitKey> = entries.into_iter().map(|entry| entry.plan.key).collect();
-        let (report, batch_suppression) = match execution {
+        let (primary_entry, primary_audit, peer_keys, report, batch_suppression) = match execution {
+            quantum::BatchExecution::Proven {
+                routes: staged_routes,
+                fetched_bytes,
+            } => {
+                return self
+                    .settle_proven_batch(
+                        meta,
+                        entries,
+                        audits,
+                        staged_routes,
+                        fetched_bytes,
+                        started,
+                    )
+                    .await;
+            }
             quantum::BatchExecution::FallbackToPrimary {
                 batch_bytes,
                 batch_requests,
@@ -1536,6 +1536,10 @@ impl<H: RunnerHost> LaneContext<H> {
                 observed_cap: batch_observed_cap,
                 suppression,
             } => {
+                let mut primary_entry = entries.remove(0);
+                let primary_audit = audits.remove(0);
+                let peer_keys: Vec<UnitKey> =
+                    entries.into_iter().map(|entry| entry.plan.key).collect();
                 if let Some(cap) = batch_observed_cap {
                     primary_entry.plan.observed_cap =
                         primary_entry.plan.observed_cap.max(Some(cap));
@@ -1554,15 +1558,19 @@ impl<H: RunnerHost> LaneContext<H> {
                 if batch_rate_limited && report.answers == batch_answers {
                     report.rate_limited = true;
                 }
-                (report, suppression)
+                (primary_entry, primary_audit, peer_keys, report, suppression)
             }
             quantum::BatchExecution::RelayFailed {
                 end,
                 batch_bytes,
                 batch_requests,
                 rate_limited,
-            } => (
-                quantum::QuantumReport {
+            } => {
+                let primary_entry = entries.remove(0);
+                let primary_audit = audits.remove(0);
+                let peer_keys: Vec<UnitKey> =
+                    entries.into_iter().map(|entry| entry.plan.key).collect();
+                let report = quantum::QuantumReport {
                     end,
                     requests: batch_requests,
                     answers: 0,
@@ -1576,10 +1584,15 @@ impl<H: RunnerHost> LaneContext<H> {
                     delta: primary_entry.plan.delta,
                     observed_cap: primary_entry.plan.observed_cap,
                     stop: None,
-                },
-                quantum::BatchSuppression::None,
-            ),
-            quantum::BatchExecution::Proven { .. } => unreachable!("handled above"),
+                };
+                (
+                    primary_entry,
+                    primary_audit,
+                    peer_keys,
+                    report,
+                    quantum::BatchSuppression::None,
+                )
+            }
         };
         let report = preempted_by_transport_stop(&*self.host, report);
         let end = audit::sweep_end(report.end);

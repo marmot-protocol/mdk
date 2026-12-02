@@ -6690,16 +6690,19 @@ async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_pe
 }
 
 /// If a route fails locally inside `BatchExecution::Proven`'s per-route
-/// `stage_and_settle_batch_route`, its open attempt must be refunded via
-/// `OpenAttempts::refund_one` (restoring the rolling-hour attempt budget and
-/// certifying zero seconds for that route) while sibling routes settle cleanly
-/// and inherit the batch's `fetched_bytes`. If the refund write itself fails,
-/// the route stays tracked in `OpenAttempts` for stop-time cleanup.
+/// `stage_and_settle_batch_route`, it must follow the same `OpenAttempts`
+/// contract as `settle_single_debt` and `run_recheck`: its attempt stays open
+/// (and keeps its rolling-hour charge until stop or next begin, certifying zero
+/// seconds) while sibling routes settle cleanly, clear `OpenAttempts`, and
+/// inherit the batch's `fetched_bytes`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_runner_batch_partial_settle_fault_refunds_failing_route_and_settles_siblings() {
+async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and_settles_siblings()
+{
     let route_hex = |byte: u8| hex::encode([byte; 32]);
 
-    // Phase 1: sibling route g2 fails on coverage write; g1 and g3 settle cleanly.
+    // Phase 1: sibling route g2 fails on coverage write; g1 and g3 settle cleanly
+    // while g2 stays tracked in OpenAttempts and keeps its attempt charge until
+    // runner stop or retry.
     {
         let account = account();
         let clock = Clock::new();
@@ -6753,31 +6756,24 @@ async fn recovery_runner_batch_partial_settle_fault_refunds_failing_route_and_se
             vec![range(floor, t0 - 1)],
             "failing route g2 must certify zero seconds"
         );
+        assert!(!open.contains(&unit_key(&g1, RELAY)));
+        assert!(!open.contains(&unit_key(&g3, RELAY)));
         assert!(
-            open.is_empty(),
-            "failing route g2's open attempt must be refunded instead of leaking"
+            open.contains(&unit_key(&g2, RELAY)),
+            "failed batch settle must keep g2 open in OpenAttempts like single-route settles"
         );
         let usage = account.app.recovery_account_usage(clock.now()).unwrap();
         assert_eq!(
-            usage.attempts, 2,
-            "rolling-hour budget must count only the 2 settled siblings, refunding g2"
+            usage.attempts, 3,
+            "failed settle retains its rolling-hour attempt charge so repeated local faults still trip the breaker"
         );
         assert!(
             usage.event_bytes > 0,
             "batch fetched bytes must still be charged once on a settled sibling"
         );
-        let g2_unit = account.unit(&g2, RELAY);
-        assert_eq!(
-            (
-                g2_unit.no_progress,
-                g2_unit.backoff_step,
-                g2_unit.next_attempt_at_seconds
-            ),
-            (0, 0, 0),
-            "refunded g2 must carry no false relay/unit backoff"
-        );
 
-        // Once the fault clears and local backoff elapses, g2 certifies cleanly.
+        // Once the fault clears and local backoff elapses, g2's next begin
+        // replaces its open attempt and certifies cleanly.
         faults
             .execute_batch("DROP TRIGGER fail_g2_coverage;")
             .unwrap();
@@ -6795,12 +6791,12 @@ async fn recovery_runner_batch_partial_settle_fault_refunds_failing_route_and_se
                 .recovery_account_usage(clock.now())
                 .unwrap()
                 .attempts,
-            3
+            4
         );
     }
 
-    // Phase 2: primary route g1 fails on coverage write; sibling g2 settles and
-    // inherits the batch's `remaining_bytes` charge.
+    // Phase 2: primary route g1 fails on coverage write; g1 stays open for
+    // stop-time refund while sibling g2 settles and inherits `remaining_bytes`.
     {
         let account = account();
         let clock = Clock::new();
@@ -6842,73 +6838,18 @@ async fn recovery_runner_batch_partial_settle_fault_refunds_failing_route_and_se
         assert_eq!(summary.advanced, 1);
         assert_eq!(account.debt(&g1, RELAY, t0 - 1), vec![range(floor, t0 - 1)]);
         assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
-        assert!(open.is_empty());
+        assert!(open.contains(&unit_key(&g1, RELAY)));
+        assert!(!open.contains(&unit_key(&g2, RELAY)));
         let usage = account.app.recovery_account_usage(clock.now()).unwrap();
-        assert_eq!(usage.attempts, 1);
+        assert_eq!(usage.attempts, 2);
         assert!(
             usage.event_bytes > 0,
             "sibling g2 must inherit and commit batch fetched bytes when primary g1 fails"
         );
-    }
 
-    // Phase 3: if refund_one itself fails (settle/refund UPDATE fault on g2),
-    // g2 stays tracked in OpenAttempts for stop-time cleanup while g1 settles.
-    {
-        let account = account();
-        let clock = Clock::new();
-        let t0 = clock.now();
-        let floor = t0 - HOUR;
-        let (g1, g2) = (group(1), group(2));
-        let relay = ModelRelay::new(RELAY, caps(500, false))
-            .with_group_batching()
-            .build();
-        let host = TestHost::new(
-            &account,
-            &clock,
-            vec![required(&g1, &[RELAY]), required(&g2, &[RELAY])],
-            &[&relay],
-        );
-        for route in [&g1, &g2] {
-            account.goal(route, floor);
-            host.tails.stand(route, RELAY, t0);
-        }
-        let faults = account.fault_connection();
+        // Stop-time refund reclaims g1's open attempt once storage recovers.
         faults
-            .execute_batch(&format!(
-                "CREATE TRIGGER fail_g2_settle BEFORE UPDATE OF attempt_minute ON account_recovery_units
-                 WHEN NEW.attempt_minute IS NULL AND NEW.route_id = x'{}'
-                 BEGIN SELECT RAISE(ABORT, 'injected g2 settle+refund fault'); END;",
-                route_hex(2)
-            ))
-            .unwrap();
-
-        let (mut runner, _handle) = runner(&host, test_policy());
-        let open = runner.open_attempts();
-        let summary = ran(runner.step().await);
-
-        assert_eq!(summary.quanta, 2);
-        assert_eq!(summary.advanced, 1);
-        assert!(account.debt(&g1, RELAY, t0 - 1).is_empty());
-        assert_eq!(account.debt(&g2, RELAY, t0 - 1), vec![range(floor, t0 - 1)]);
-        assert!(
-            !open.contains(&unit_key(&g1, RELAY)),
-            "settled sibling g1 must leave OpenAttempts"
-        );
-        assert!(
-            open.contains(&unit_key(&g2, RELAY)),
-            "failed refund must leave g2 tracked in OpenAttempts for stop-time cleanup"
-        );
-        assert_eq!(
-            account
-                .app
-                .recovery_account_usage(clock.now())
-                .unwrap()
-                .attempts,
-            2
-        );
-
-        faults
-            .execute_batch("DROP TRIGGER fail_g2_settle;")
+            .execute_batch("DROP TRIGGER fail_g1_coverage;")
             .unwrap();
         open.refund(&account.app, &test_policy().unit, clock.now());
         assert!(open.is_empty());
@@ -6919,7 +6860,7 @@ async fn recovery_runner_batch_partial_settle_fault_refunds_failing_route_and_se
                 .unwrap()
                 .attempts,
             1,
-            "stop-time refund must reclaim g2's attempt charge once storage recovers"
+            "stop-time refund must reclaim g1's open attempt charge"
         );
     }
 }

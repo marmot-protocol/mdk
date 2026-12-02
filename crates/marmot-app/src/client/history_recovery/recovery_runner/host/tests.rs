@@ -336,6 +336,92 @@ async fn a_debt_turn_parks_a_capture_older_than_the_retention_window() {
     only_the_aged_capture_parked(&fixture, &route, aged);
 }
 
+/// Per-lane `begin_turn` reads fresh routes, live tails, and storage without
+/// repeating account-level housekeeping (retention pruning) or pushing live
+/// fences, while a full `debt_turn` performs both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_turn_skips_housekeeping_and_live_fences() {
+    let (mut fixture, route, aged) = aged_capture().await;
+    let now = unix_now_seconds();
+    let initial = fixture.client.recovery_runner_live_counts().await;
+    fixture
+        .client
+        .fence_live_frames(
+            initial.ticket,
+            &[super::super::LiveFence {
+                routes: vec![route.clone()],
+                release_before: now,
+            }],
+        )
+        .await;
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "pre-armed live fence should hold the route before begin_turn"
+    );
+
+    let AccountRunner {
+        runner, mut turns, ..
+    } = fixture.client.build_recovery_runner().await;
+    let host = runner.host.clone();
+    let route_check = route.clone();
+    let begun = tokio::spawn(async move {
+        host.begin_turn(move |turn| {
+            let has_route = turn.routes.iter().any(|entry| entry.route == route_check);
+            Ok((
+                has_route,
+                turn.live_counts.is_empty(),
+                turn.live_held_frames.is_empty(),
+            ))
+        })
+        .await
+        .expect("begin_turn was served")
+        .expect("begin_turn succeeded")
+    });
+    turns.recv().await.unwrap().serve(&mut fixture.client).await;
+    let (has_route, counts_empty, held_empty) = begun.await.unwrap();
+    assert!(has_route, "begin_turn must expose current routes");
+    assert!(counts_empty, "begin_turn omits live counts");
+    assert!(held_empty, "begin_turn omits held live frames");
+    assert!(
+        fixture
+            .storage
+            .app_storage()
+            .recovery_coverage_remainders()
+            .unwrap()
+            .is_empty(),
+        "begin_turn must not run retention pruning housekeeping"
+    );
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .contains(&route),
+        "begin_turn must not push or clear live fences"
+    );
+
+    assert_eq!(
+        debt_turn_fences(&mut fixture.client).await,
+        Vec::<u64>::new()
+    );
+    only_the_aged_capture_parked(&fixture, &route, aged);
+    assert!(
+        fixture
+            .client
+            .recovery_runner_live_counts()
+            .await
+            .held
+            .is_empty(),
+        "debt_turn must push updated live fences after housekeeping"
+    );
+}
+
 /// A debt turn whose prune failed read no debt, so it is not a turn the
 /// retry may prune behind: the retry prunes to the open's floor, and only the
 /// aged capture parks, not the seconds the inbox's goal has slid by since the
