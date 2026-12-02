@@ -83,5 +83,17 @@ pub fn classify_link_destination(destination: &str) -> LinkDestinationKind {
 /// become ergonomic Nostr references; explicit destinations containing them
 /// are preserved with [`LinkDestinationKind::Sensitive`].
 pub fn parse(input: &str) -> Document {
-    native::parse(input)
+    native::parse(input, None)
+}
+
+/// Parse a document and report which reference definition each link and image uses.
+///
+/// The returned vector follows the AST's depth-first order, with zero for
+/// inline destinations and a one-based definition index for references.
+/// Autolinks have no entry. The indices are local to the document and can be
+/// compared across edits that preserve the sequence of reference definitions.
+pub fn parse_with_reference_indices(input: &str) -> (Document, Vec<u32>) {
+    let mut references = Vec::new();
+    let document = native::parse(input, Some(&mut references));
+    (document, references)
 }

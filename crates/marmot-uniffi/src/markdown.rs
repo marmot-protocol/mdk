@@ -19,6 +19,9 @@ const MAX_FFI_MARKDOWN_DEPTH: usize = 128;
 /// Bounds the synchronous parse of untrusted host input; the value is the
 /// plaintext frame cap the retired agent text stream used.
 const MAX_FFI_MARKDOWN_INPUT_BYTES: usize = 65_519;
+// Tracking-link cleanup examines exactly the drafts this boundary parses.
+const _: () =
+    assert!(MAX_FFI_MARKDOWN_INPUT_BYTES == marmot_app::MAX_TRACKING_LINK_CLEANUP_INPUT_BYTES);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MarkdownDocumentFfi {
@@ -534,6 +537,41 @@ impl From<MdNostrHrp> for MarkdownNostrHrpFfi {
             MdNostrHrp::Nprofile => Self::Nprofile,
             MdNostrHrp::Naddr => Self::Naddr,
             MdNostrHrp::Nrelay => Self::Nrelay,
+        }
+    }
+}
+
+/// Result of `Marmot::clean_tracking_links`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct TrackingLinkCleanupFfi {
+    /// The draft with tracking parameters removed. Equal to the input when
+    /// `links` is empty.
+    pub text: String,
+    /// One entry per distinct cleaned URL, in input order.
+    pub links: Vec<CleanedTrackingLinkFfi>,
+}
+
+/// One URL whose tracking parameters were removed.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CleanedTrackingLinkFfi {
+    /// The URL as written in the draft.
+    pub original: String,
+    /// The same URL without its tracking parameters.
+    pub cleaned: String,
+}
+
+impl From<marmot_app::TrackingLinkCleanup> for TrackingLinkCleanupFfi {
+    fn from(value: marmot_app::TrackingLinkCleanup) -> Self {
+        Self {
+            text: value.text,
+            links: value
+                .links
+                .into_iter()
+                .map(|link| CleanedTrackingLinkFfi {
+                    original: link.original,
+                    cleaned: link.cleaned,
+                })
+                .collect(),
         }
     }
 }
@@ -1195,5 +1233,21 @@ mod tests {
             }
         }
         (quotes, Some(block))
+    }
+
+    #[test]
+    fn tracking_link_cleanup_converts_every_field() {
+        let cleanup: TrackingLinkCleanupFfi =
+            marmot_app::clean_tracking_links("see https://youtu.be/v?si=1&t=3").into();
+        assert_eq!(
+            cleanup,
+            TrackingLinkCleanupFfi {
+                text: "see https://youtu.be/v?t=3".to_owned(),
+                links: vec![CleanedTrackingLinkFfi {
+                    original: "https://youtu.be/v?si=1&t=3".to_owned(),
+                    cleaned: "https://youtu.be/v?t=3".to_owned(),
+                }],
+            }
+        );
     }
 }

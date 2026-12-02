@@ -8,7 +8,7 @@ use crate::conversions::{
     CachedIdentityProjectionFfi, UserProfileMetadataFfi, normalize_member_ref_ffi,
 };
 use crate::errors::MarmotKitError;
-use crate::markdown::{self, MarkdownDocumentFfi};
+use crate::markdown::{self, MarkdownDocumentFfi, TrackingLinkCleanupFfi};
 use crate::subscriptions::UserSearchSubscription;
 use crate::{Marmot, conversions, endpoints};
 
@@ -66,6 +66,16 @@ impl Marmot {
     /// fallback rendering.
     pub fn parse_markdown(&self, text: String) -> MarkdownDocumentFfi {
         markdown::parse_markdown_document(&text)
+    }
+
+    /// Remove known tracking parameters (such as `utm_*`, `fbclid`, YouTube
+    /// `si`, X `s`/`t` on posts) from the links in a Markdown draft. Pure and
+    /// network-free. Only links the Markdown parser renders change; all other
+    /// text stays byte-for-byte. Call it off the main thread on the exact text
+    /// about to be sent, then send `text` or, if the user keeps the links,
+    /// the original. Never apply it to received messages.
+    pub fn clean_tracking_links(&self, text: String) -> TrackingLinkCleanupFfi {
+        marmot_app::clean_tracking_links(&text).into()
     }
 
     /// Full cached Nostr kind:0 profile for an account id (name, display

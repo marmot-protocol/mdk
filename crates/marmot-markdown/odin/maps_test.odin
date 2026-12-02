@@ -34,13 +34,13 @@ ref_map_growth_upsert_and_string_keys :: proc(t: ^testing.T) {
 		bytes := make([]u8, 2)
 		bytes[0], bytes[1] = u8(i >> 8), u8(i & 255)
 		keys[i] = string(bytes)
-		ref_map_set(&m, keys[i], LinkRef{keys[i], "original", true})
+		ref_map_set(&m, keys[i], LinkRef{dest = keys[i], title = "original", has_title = true})
 	}
 	testing.expect(t, m.count == len(keys))
 	for key in keys {
 		value, ok := ref_map_get(m, key)
 		testing.expect(t, ok && value.dest == key && value.title == "original" && value.has_title)
-		ref_map_set(&m, key, LinkRef{key, "replacement", false})
+		ref_map_set(&m, key, LinkRef{dest = key, title = "replacement"})
 	}
 	testing.expect(t, m.count == len(keys))
 	for key in keys {
@@ -51,7 +51,7 @@ ref_map_growth_upsert_and_string_keys :: proc(t: ^testing.T) {
 		)
 	}
 	for key in ([]string{"", "日本語", "café", "αβ"}) {
-		ref_map_set(&m, key, LinkRef{key, "Unicode or empty", true})
+		ref_map_set(&m, key, LinkRef{dest = key, title = "Unicode or empty", has_title = true})
 		value, ok := ref_map_get(m, key)
 		testing.expect(
 			t,
