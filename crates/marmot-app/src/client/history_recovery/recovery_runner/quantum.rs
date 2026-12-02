@@ -470,9 +470,7 @@ pub(super) struct BatchRouteStage {
 
 /// How a failed or saturated batched REQ should suppress future multi-`#h`
 /// batching during `BATCH_SATURATION_COOLDOWN_SECS`.
-#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) enum BatchSuppression {
-    #[default]
     None,
     /// Relay rejected multi-`#h` filtering (for example, a non-rate-limit
     /// `CLOSED`); suppress batching for the entire relay.
@@ -480,7 +478,9 @@ pub(super) enum BatchSuppression {
     /// Batched reply saturated or truncated; suppress batching only for the
     /// listed route units (the contributors that filled the cap, or all batch
     /// members when no route matched a returned event) so quiet groups on the
-    /// same relay keep batching.
+    /// same relay keep batching. Because capped replies are newest-first, each
+    /// saturation suppresses at least one busy contributor, bounding repeated
+    /// capped batches across `K` busy routes to at most `K`.
     Units(Vec<UnitKey>),
 }
 

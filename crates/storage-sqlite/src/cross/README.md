@@ -37,8 +37,10 @@ not table references the test can see.
   rewrite `chat_list_rows`; five on `account_groups` and `chat_list_rows` read those engine tables.
 - **One migration ledger:** both sides' migrations run in one strictly ordered registry (`base/migrations.rs`), and the
   legacy migration 9 reconcile adds a column to two app tables.
-- **One MLS cache generation:** every commit to the file, app writes included, changes `PRAGMA data_version`, which
-  invalidates the engine's cached MLS groups (`protocol/provider.rs`, `mls_write_generation`).
+- **Protocol cache epoch:** `cgka_openmls_write_epoch` tracks committed writes to the four protocol cache-backing
+  tables (`openmls_values`, `cgka_groups`, `cgka_group_snapshots`, `cgka_group_state_checkpoints`) and is cached by
+  `PRAGMA data_version`, so sibling app-table commits do not invalidate the engine's cached MLS groups or past peel
+  contexts (`protocol/provider.rs`, `mls_write_generation`).
 
 Step 8 decides per table which store each lands in.
 

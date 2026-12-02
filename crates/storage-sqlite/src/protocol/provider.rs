@@ -51,7 +51,8 @@ impl StorageProvider for SqliteAccountStorage {
 
     fn past_peel_context_generation(&self) -> Option<u64> {
         // Snapshot capture/replacement/release also bump this counter; foreign
-        // commits are covered by the packed SQLite data version.
+        // protocol commits are covered by the packed `cgka_openmls_write_epoch`
+        // foreign half.
         self.mls_write_generation()
     }
 
@@ -194,19 +195,6 @@ pub(crate) fn install_openmls_write_epoch_tracker(
     connection: &crate::base::connection::SharedConnection,
 ) -> StorageResult<()> {
     let conn = connection.lock()?;
-    let has_epoch_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM sqlite_master
-                 WHERE type = 'table' AND name = 'cgka_openmls_write_epoch'
-             )",
-            [],
-            |row| row.get(0),
-        )
-        .storage()?;
-    if !has_epoch_table {
-        return Ok(());
-    }
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _mdk_own_openmls_write_epoch (
              singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -217,7 +205,7 @@ pub(crate) fn install_openmls_write_epoch_tracker(
          CREATE TEMP TRIGGER IF NOT EXISTS mdk_own_openmls_write_epoch_update
          AFTER UPDATE ON main.cgka_openmls_write_epoch
          BEGIN
-             UPDATE temp._mdk_own_openmls_write_epoch
+             UPDATE _mdk_own_openmls_write_epoch
                 SET bumps = bumps + 1
               WHERE singleton = 1;
          END;",
@@ -247,16 +235,15 @@ impl SqliteAccountStorage {
         if let Some(cached) = self.connection.cached_openmls_foreign_epoch(data_version) {
             return Some(cached);
         }
-        let foreign_epoch = match conn.query_row_cached(
-            "SELECT m.generation - t.bumps
-               FROM main.cgka_openmls_write_epoch m, temp._mdk_own_openmls_write_epoch t
-              WHERE m.singleton = 1 AND t.singleton = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        ) {
-            Ok(epoch) => epoch as u64,
-            Err(_) => data_version as u64,
-        };
+        let foreign_epoch = conn
+            .query_row_cached(
+                "SELECT m.generation - t.bumps
+                   FROM main.cgka_openmls_write_epoch m, temp._mdk_own_openmls_write_epoch t
+                  WHERE m.singleton = 1 AND t.singleton = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()? as u64;
         self.connection
             .cache_openmls_foreign_epoch(data_version, foreign_epoch);
         Some(foreign_epoch)
