@@ -110,7 +110,8 @@ fn a_slice_stages_unseen_events_and_its_coverage_together() {
         staged,
         RecoveryStaged {
             staged: 2,
-            covered: true
+            covered: true,
+            newly_covered_seconds: 101,
         }
     );
     let read = app
@@ -688,4 +689,134 @@ fn stage_recovery_slice_counting_covered_counts_only_newly_inserted_covered_even
     assert!(staged_only_hole.covered);
     assert_eq!(staged_only_hole.staged, 1);
     assert_eq!(in_covered_only_hole, 0);
+}
+
+#[test]
+fn stage_recovery_slice_reports_exact_newly_covered_seconds() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let route = group(1);
+    let mark = app.recovery_coverage_mark().unwrap();
+
+    // Empty covered slice reports 0 newly covered seconds.
+    let empty = app
+        .stage_recovery_slice(
+            &RecoveryStagedSlice {
+                route: &route,
+                relay: RELAY,
+                events: &[],
+                fetched_bytes: 42,
+                covered: &[],
+                proof: RecoveryCoverageProof::SweepSlice,
+                mark,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        empty,
+        RecoveryStaged {
+            staged: 0,
+            covered: true,
+            newly_covered_seconds: 0,
+        }
+    );
+
+    // Fresh range [100, 199] -> 100 newly covered seconds.
+    let fresh = stage(&app, &route, RELAY, &[], range(100, 199), mark);
+    assert_eq!(fresh.newly_covered_seconds, 100);
+
+    // Staging the same range again -> 0 newly covered seconds.
+    let repeat = stage(&app, &route, RELAY, &[], range(100, 199), mark);
+    assert_eq!(repeat.newly_covered_seconds, 0);
+
+    // Overlapping range [150, 249] -> 50 newly covered seconds ([200, 249]).
+    let partial = stage(&app, &route, RELAY, &[], range(150, 249), mark);
+    assert_eq!(partial.newly_covered_seconds, 50);
+
+    // Pre-existing LiveBoundary coverage on [305, 324] is deduplicated across
+    // proofs for multi-range slices ([300, 309], [320, 329] -> 5 + 5 = 10s).
+    app.record_recovery_coverage(
+        &[RecoveryCoverageSlice {
+            route: &route,
+            relay: RELAY,
+            since_seconds: 305,
+            until_seconds: 324,
+            proof: RecoveryCoverageProof::LiveBoundary,
+        }],
+        NOW,
+    )
+    .unwrap();
+    let multi = app
+        .stage_recovery_slice(
+            &RecoveryStagedSlice {
+                route: &route,
+                relay: RELAY,
+                events: &[],
+                fetched_bytes: 0,
+                covered: &[range(300, 309), range(320, 329)],
+                proof: RecoveryCoverageProof::SweepSlice,
+                mark,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(multi.newly_covered_seconds, 10);
+
+    // Overlapping input ranges in `slice.covered` are deduplicated: [400, 410] U [405, 415] = 16s.
+    let overlapping_input = app
+        .stage_recovery_slice(
+            &RecoveryStagedSlice {
+                route: &route,
+                relay: RELAY,
+                events: &[],
+                fetched_bytes: 0,
+                covered: &[range(400, 410), range(405, 415)],
+                proof: RecoveryCoverageProof::SweepSlice,
+                mark,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(overlapping_input.newly_covered_seconds, 16);
+
+    // Mid-fetch uncover on [550, ..] subtracts from [500, 599], leaving 50 newly covered seconds.
+    let pre_loss_mark = app.recovery_coverage_mark().unwrap();
+    app.uncover_recovery_coverage(
+        std::slice::from_ref(&route),
+        550,
+        crate::CopyFloorReason::Loss,
+    )
+    .unwrap();
+    let after_loss = stage(&app, &route, RELAY, &[], range(500, 599), pre_loss_mark);
+    assert!(after_loss.covered);
+    assert_eq!(after_loss.newly_covered_seconds, 50);
+
+    // Stale mark (`pruned_through > mark`) records no coverage -> covered: false, newly_covered_seconds: 0.
+    let stale_mark = app.recovery_coverage_mark().unwrap();
+    app.lock()
+        .unwrap()
+        .execute(
+            "UPDATE account_recovery_coverage_uncover_state
+             SET generation = generation + 2, pruned_through = generation + 1
+             WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+    let stale = stage(
+        &app,
+        &route,
+        RELAY,
+        &[delivery(7)],
+        range(700, 799),
+        stale_mark,
+    );
+    assert_eq!(
+        stale,
+        RecoveryStaged {
+            staged: 1,
+            covered: false,
+            newly_covered_seconds: 0,
+        }
+    );
 }

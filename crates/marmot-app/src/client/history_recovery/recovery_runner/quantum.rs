@@ -7,10 +7,10 @@
 //! so a crash after a slice was staged refetches nothing and a crash before
 //! refetches that one slice.
 //!
-//! Progress is newly covered seconds on the unit's own (route, relay), as the
-//! ledger reads before and after each staged slice. Coverage other writers
-//! recorded (live traffic, another route, another relay) is not this quantum's
-//! progress, so it resets nothing.
+//! Progress is newly covered seconds on the unit's own (route, relay), as
+//! reported by staging each slice. Coverage other writers recorded (live
+//! traffic, another route, another relay) is not this quantum's progress, so
+//! it resets nothing.
 //!
 //! Every event byte the relay sends is charged to the account's rolling hour,
 //! including full replies a halving discards, replies a budget cut short,
@@ -310,7 +310,6 @@ fn stage(
     range: RecoveryCoverageRange,
     mark: RecoveryCoverageMark,
 ) -> StorageResult<(Option<u64>, u64)> {
-    let before = uncovered_seconds(turn.app, key, range)?;
     let staged = turn.app.stage_recovery_slice(
         &RecoveryStagedSlice {
             route: &key.route,
@@ -327,8 +326,7 @@ fn stage(
     if !staged.covered {
         return Ok((None, events));
     }
-    let after = uncovered_seconds(turn.app, key, range)?;
-    Ok((Some(before.saturating_sub(after)), events))
+    Ok((Some(staged.newly_covered_seconds), events))
 }
 
 /// Seconds of `range` the ledger does not cover on the unit's relay.
@@ -841,10 +839,6 @@ pub(super) fn stage_and_settle_batch_route(
     let (outcome, unit) = turn.app.with_transaction(|| {
         match &staged_input.deliveries {
             Some(deliveries) => {
-                let mut before = 0u64;
-                for &range in &staged_input.covered {
-                    before = before.saturating_add(uncovered_seconds(turn.app, &plan.key, range)?);
-                }
                 let staged = turn.app.stage_recovery_slice(
                     &RecoveryStagedSlice {
                         route: &plan.key.route,
@@ -862,12 +856,7 @@ pub(super) fn stage_and_settle_batch_route(
                     report.stop = Some(SinkStop::StaleMark);
                     report.end = SweepEnd::SinkFailed;
                 } else {
-                    let mut after = 0u64;
-                    for &range in &staged_input.covered {
-                        after =
-                            after.saturating_add(uncovered_seconds(turn.app, &plan.key, range)?);
-                    }
-                    report.newly_covered_seconds = before.saturating_sub(after);
+                    report.newly_covered_seconds = staged.newly_covered_seconds;
                 }
             }
             None => {
@@ -1045,5 +1034,160 @@ pub(super) fn end_label(end: SweepEnd) -> &'static str {
         SweepEnd::LocalBusy => "local_busy",
         SweepEnd::SinkFailed => "sink_failed",
         SweepEnd::StoreFailed => "store_failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    use storage_sqlite::{
+        CopyFloorReason, RecoveryCoverageSlice, SqliteAccountStorage, TransportReconciliationRoute,
+    };
+    use transport_nostr_adapter::sweep::SweepRange;
+
+    const RELAY: &str = "wss://a.example";
+    const NOW: u64 = 1_000_000;
+
+    fn range(since_seconds: u64, until_seconds: u64) -> RecoveryCoverageRange {
+        RecoveryCoverageRange {
+            since_seconds,
+            until_seconds,
+        }
+    }
+
+    #[test]
+    fn stage_and_batch_settle_use_staged_newly_covered_seconds_without_extra_coverage_scans() {
+        thread_local! {
+            static FULL_COVERAGE_SCANS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn watch_full_scans(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.contains("FROM account_recovery_coverage")
+                && sql.contains("ORDER BY since_seconds, proof")
+            {
+                FULL_COVERAGE_SCANS.with(|count| count.set(count.get() + 1));
+            }
+        }
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let app = storage.app_storage();
+        let route_id = [0x11; 32];
+        let route = TransportReconciliationRoute::Group(route_id);
+        let key = UnitKey {
+            route: route.clone(),
+            relay: RELAY.to_owned(),
+        };
+        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let turn = WorkerTurn {
+            app: &app,
+            now: NOW,
+            audit: &noop_audit,
+        };
+        let mark = app.recovery_coverage_mark().unwrap();
+
+        FULL_COVERAGE_SCANS.with(|count| count.set(0));
+        storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(watch_full_scans))
+            .unwrap();
+
+        // Single-slice staging: fresh, partial overlap, repeat, and mid-fetch uncover.
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(100, 199), mark).unwrap(),
+            (Some(100), 0)
+        );
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(150, 249), mark).unwrap(),
+            (Some(50), 0)
+        );
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(100, 249), mark).unwrap(),
+            (Some(0), 0)
+        );
+
+        let pre_loss_mark = app.recovery_coverage_mark().unwrap();
+        app.uncover_recovery_coverage(std::slice::from_ref(&route), 350, CopyFloorReason::Loss)
+            .unwrap();
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(300, 399), pre_loss_mark).unwrap(),
+            (Some(50), 0)
+        );
+
+        // Batched route stage+settle with partial pre-existing LiveBoundary overlap.
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            500,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: &route,
+                relay: RELAY,
+                since_seconds: 505,
+                until_seconds: 524,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            }],
+            NOW,
+        )
+        .unwrap();
+        let batch_mark = app.recovery_coverage_mark().unwrap();
+        let policy = RecoveryRunnerPolicy::default();
+        let plan = SweepPlan {
+            key: key.clone(),
+            route: SweepRoute::Group {
+                nostr_group_id: route_id,
+            },
+            best_effort: false,
+            ranges: vec![
+                SweepRange {
+                    since: 500,
+                    until: 509,
+                },
+                SweepRange {
+                    since: 520,
+                    until: 529,
+                },
+            ],
+            caps: None,
+            delta: policy.sweep.initial_delta,
+            observed_cap: None,
+            mark: batch_mark,
+            compare: None,
+            prior: None,
+        };
+        let staged_input = BatchRouteStage {
+            deliveries: Some(Vec::new()),
+            covered: vec![range(500, 509), range(520, 529)],
+            proved_seconds: 20,
+            proved_events: 0,
+            events_fetched: 0,
+            delta: policy.sweep.initial_delta,
+            observed_cap: None,
+        };
+        app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
+            .unwrap();
+        let (report, outcome, _) =
+            stage_and_settle_batch_route(&turn, &plan, &staged_input, 0, &policy).unwrap();
+        assert_eq!(report.newly_covered_seconds, 10);
+        assert_eq!(outcome, RecoveryUnitOutcome::Advanced);
+
+        // Re-running on already-covered ranges reports 0 newly covered seconds and NothingOwed.
+        app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
+            .unwrap();
+        let (repeat_report, repeat_outcome, _) =
+            stage_and_settle_batch_route(&turn, &plan, &staged_input, 0, &policy).unwrap();
+        assert_eq!(repeat_report.newly_covered_seconds, 0);
+        assert_eq!(repeat_outcome, RecoveryUnitOutcome::NothingOwed);
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        assert_eq!(
+            FULL_COVERAGE_SCANS.with(Cell::get),
+            0,
+            "quantum::stage and stage_and_settle_batch_route must not call recovery_coverage_ranges"
+        );
     }
 }

@@ -12,8 +12,8 @@
 //! dies mid-quantum still counts it; the outcomes the account is not charged
 //! for refund it at settlement.
 //!
-//! Nothing schedules on this state yet. Route ids and relay URLs are
-//! account-private and must never be logged.
+//! The recovery runner schedules and settles on this state. Route ids and relay
+//! URLs are account-private and must never be logged.
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +26,7 @@ use crate::base::connection::CachedSql;
 use crate::{SqliteAppStorage, SqliteResultExt, TransportReconciliationRoute};
 use cgka_traits::storage::StorageResult;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
 const ACTIVE: i64 = 0;
 const BROKEN: i64 = 1;
@@ -606,88 +606,6 @@ fn unit_debt_tx(
     };
     let probing = unit_tx(conn, route, relay)?.is_some_and(|unit| unit.probe);
     debt_from_goal_tx(conn, route, relay, goal, until_seconds, probing)
-}
-
-/// Seconds covered or retired (excluding `BeforeThisCopy`, which belongs to a
-/// prior copy before rejoin) on `(route, relay)` inside
-/// `[since_seconds, until_seconds]` at or above the route's clamped rejoin
-/// copy floor. Parked spans are excluded.
-fn recheck_owed_seconds_tx(
-    conn: &Connection,
-    route: &TransportReconciliationRoute,
-    relay: &str,
-    since_seconds: u64,
-    until_seconds: u64,
-) -> StorageResult<u64> {
-    let since_seconds = since_seconds.max(copy_floor_tx(conn, route, CopyFloorReason::Clamp)?);
-    if since_seconds > until_seconds {
-        return Ok(0);
-    }
-    let (kind, id) = route.storage_key();
-    let since = integer(since_seconds)?;
-    let until = integer(until_seconds)?;
-    let mut ranges = Vec::new();
-    let mut push_clipped = |raw_since: i64, raw_until: i64| -> StorageResult<()> {
-        let from = i64_to_u64(raw_since)?.max(since_seconds);
-        let to = i64_to_u64(raw_until)?.min(until_seconds);
-        if from <= to {
-            ranges.push(RecoveryCoverageRange {
-                since_seconds: from,
-                until_seconds: to,
-            });
-        }
-        Ok(())
-    };
-    {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT since_seconds, until_seconds FROM account_recovery_coverage
-                 WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3
-                   AND since_seconds <= ?5 AND until_seconds >= ?4",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map(params![kind, id, relay, since, until], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })
-            .storage()?;
-        for row in rows {
-            let (raw_since, raw_until) = row.storage()?;
-            push_clipped(raw_since, raw_until)?;
-        }
-    }
-    {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT since_seconds, until_seconds FROM account_recovery_unit_spans
-                 WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3 AND kind = ?4
-                   AND (reason IS NULL OR reason != ?7)
-                   AND since_seconds <= ?6 AND until_seconds >= ?5",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map(
-                params![
-                    kind,
-                    id,
-                    relay,
-                    RETIRED_SPAN,
-                    since,
-                    until,
-                    retirement_code(RecoverySpanRetirement::BeforeThisCopy),
-                ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .storage()?;
-        for row in rows {
-            let (raw_since, raw_until) = row.storage()?;
-            push_clipped(raw_since, raw_until)?;
-        }
-    }
-    Ok(union(ranges)
-        .into_iter()
-        .map(|range| range.until_seconds - range.since_seconds + 1)
-        .fold(0u64, u64::saturating_add))
 }
 
 /// The route's goal, if it has one.
@@ -2607,38 +2525,165 @@ impl SqliteAppStorage {
         units: &[(&TransportReconciliationRoute, &str, u64)],
     ) -> StorageResult<Vec<(Vec<RecoveryCoverageRange>, Option<RecoveryUnit>)>> {
         let conn = self.lock()?;
-        let mut goals = BTreeMap::new();
-        units
-            .iter()
-            .map(|(route, relay, until_seconds)| {
-                let goal = match goals.get(*route) {
-                    Some(goal) => *goal,
-                    None => {
-                        let goal = route_goal_tx(&conn, route)?;
-                        goals.insert(*route, goal);
-                        goal
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut route_slots: HashMap<(i64, &[u8]), usize> = HashMap::with_capacity(units.len());
+        let mut unit_slots: HashMap<((i64, &[u8]), &str), usize> =
+            HashMap::with_capacity(units.len());
+        let mut request_slots: Vec<(usize, usize)> = Vec::with_capacity(units.len());
+        for (route, relay, _) in units {
+            let route_key = route.storage_key();
+            let next_route = route_slots.len();
+            let route_slot = *route_slots.entry(route_key).or_insert(next_route);
+            let next_unit = unit_slots.len();
+            let unit_slot = *unit_slots.entry((route_key, *relay)).or_insert(next_unit);
+            request_slots.push((route_slot, unit_slot));
+        }
+
+        let mut goals: Vec<Option<u64>> = vec![None; route_slots.len()];
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT route_kind, route_id, since_seconds
+                     FROM account_recovery_coverage_goals",
+                )
+                .storage()?;
+            let mut rows = stmt.query([]).storage()?;
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                if let Some(&slot) = route_slots.get(&(kind, id)) {
+                    goals[slot] = Some(i64_to_u64(row.get::<_, i64>(2).storage()?)?);
+                }
+            }
+        }
+
+        let mut unit_rows: Vec<Option<RecoveryUnit>> = vec![None; unit_slots.len()];
+        {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {UNIT_COLUMNS} FROM account_recovery_units"
+                ))
+                .storage()?;
+            let mut rows = stmt.query([]).storage()?;
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
+                if let Some(&slot) = unit_slots.get(&((kind, id), relay)) {
+                    unit_rows[slot] = Some(unit_from_row(row).storage()?.decode()?);
+                }
+            }
+        }
+
+        let mut needs_debt = vec![false; unit_slots.len()];
+        let mut any_needs_debt = false;
+        for (&(route_slot, unit_slot), &(_, _, until_seconds)) in
+            request_slots.iter().zip(units.iter())
+        {
+            if goals[route_slot].is_some_and(|goal| goal <= until_seconds) {
+                needs_debt[unit_slot] = true;
+                any_needs_debt = true;
+            }
+        }
+
+        let mut taken: Vec<Vec<RecoveryCoverageRange>> = vec![Vec::new(); unit_slots.len()];
+        if any_needs_debt {
+            let probing: Vec<bool> = unit_rows
+                .iter()
+                .map(|unit| unit.as_ref().is_some_and(|unit| unit.probe))
+                .collect();
+
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT route_kind, route_id, relay, since_seconds, until_seconds
+                         FROM account_recovery_coverage",
+                    )
+                    .storage()?;
+                let mut rows = stmt.query([]).storage()?;
+                while let Some(row) = rows.next().storage()? {
+                    let kind: i64 = row.get(0).storage()?;
+                    let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                    let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
+                    if let Some(&slot) = unit_slots.get(&((kind, id), relay))
+                        && needs_debt[slot]
+                    {
+                        taken[slot].push(RecoveryCoverageRange {
+                            since_seconds: i64_to_u64(row.get::<_, i64>(3).storage()?)?,
+                            until_seconds: i64_to_u64(row.get::<_, i64>(4).storage()?)?,
+                        });
                     }
-                };
-                let unit = unit_tx(&conn, route, relay)?;
-                let debt = match goal.filter(|goal| goal <= until_seconds) {
-                    Some(goal) => debt_from_goal_tx(
-                        &conn,
-                        route,
-                        relay,
-                        goal,
-                        *until_seconds,
-                        unit.as_ref().is_some_and(|unit| unit.probe),
-                    )?,
+                }
+            }
+
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT route_kind, route_id, relay, kind, since_seconds, until_seconds,
+                                reason
+                         FROM account_recovery_unit_spans",
+                    )
+                    .storage()?;
+                let mut rows = stmt.query([]).storage()?;
+                while let Some(row) = rows.next().storage()? {
+                    let route_kind: i64 = row.get(0).storage()?;
+                    let route_id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                    let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
+                    if let Some(&slot) = unit_slots.get(&((route_kind, route_id), relay))
+                        && needs_debt[slot]
+                    {
+                        let span_kind: i64 = row.get(3).storage()?;
+                        let include = match span_kind {
+                            RETIRED_SPAN => true,
+                            PARKED_SPAN => !probing[slot],
+                            _ => return Err(invalid()),
+                        };
+                        if include {
+                            if let Some(reason) = row.get::<_, Option<i64>>(6).storage()? {
+                                retirement(reason)?;
+                            }
+                            taken[slot].push(RecoveryCoverageRange {
+                                since_seconds: i64_to_u64(row.get::<_, i64>(4).storage()?)?,
+                                until_seconds: i64_to_u64(row.get::<_, i64>(5).storage()?)?,
+                            });
+                        }
+                    }
+                }
+            }
+
+            for (slot, ranges) in taken.iter_mut().enumerate() {
+                if needs_debt[slot] && !ranges.is_empty() {
+                    *ranges = union(std::mem::take(ranges));
+                }
+            }
+        }
+
+        Ok(request_slots
+            .into_iter()
+            .zip(units.iter())
+            .map(|((route_slot, unit_slot), &(_, _, until_seconds))| {
+                let debt = match goals[route_slot].filter(|goal| *goal <= until_seconds) {
+                    Some(goal) => subtract(
+                        RecoveryCoverageRange {
+                            since_seconds: goal,
+                            until_seconds,
+                        },
+                        &taken[unit_slot],
+                    ),
                     None => Vec::new(),
                 };
-                Ok((debt, unit))
+                (debt, unit_rows[unit_slot].clone())
             })
-            .collect()
+            .collect())
     }
 
     /// For each `(route, relay, since_seconds, until_seconds)` unit, the count
-    /// of seconds covered or retired in `[since_seconds, until_seconds]`, in
-    /// order and from one look at the ledger.
+    /// of seconds covered or retired (excluding `BeforeThisCopy`, which belongs
+    /// to a prior copy before rejoin) in `[since_seconds, until_seconds]` at or
+    /// above the route's clamped rejoin copy floor, in order and from one look
+    /// at the ledger. Parked spans are excluded.
     pub fn recovery_recheck_owed_seconds(
         &self,
         units: &[(&TransportReconciliationRoute, &str, u64, u64)],
@@ -2647,12 +2692,147 @@ impl SqliteAppStorage {
             return Ok(Vec::new());
         }
         let conn = self.lock()?;
-        units
-            .iter()
-            .map(|(route, relay, since_seconds, until_seconds)| {
-                recheck_owed_seconds_tx(&conn, route, relay, *since_seconds, *until_seconds)
+        let mut route_slots: HashMap<(i64, &[u8]), usize> = HashMap::with_capacity(units.len());
+        let mut unit_slots: HashMap<((i64, &[u8]), &str), usize> =
+            HashMap::with_capacity(units.len());
+        let mut request_slots: Vec<(usize, usize)> = Vec::with_capacity(units.len());
+        for (route, relay, _, _) in units {
+            let route_key = route.storage_key();
+            let next_route = route_slots.len();
+            let route_slot = *route_slots.entry(route_key).or_insert(next_route);
+            let next_unit = unit_slots.len();
+            let unit_slot = *unit_slots.entry((route_key, *relay)).or_insert(next_unit);
+            request_slots.push((route_slot, unit_slot));
+        }
+
+        let mut copy_floors: Vec<u64> = vec![0; route_slots.len()];
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT routes.route_kind, routes.route_id, MAX(copies.floor_seconds)
+                     FROM account_recovery_copy_routes AS routes
+                     JOIN account_recovery_copies AS copies ON copies.group_id = routes.group_id
+                     WHERE copies.floor_seconds IS NOT NULL
+                     GROUP BY routes.route_kind, routes.route_id",
+                )
+                .storage()?;
+            let mut rows = stmt.query([]).storage()?;
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                if let Some(&slot) = route_slots.get(&(kind, id)) {
+                    copy_floors[slot] = i64_to_u64(row.get::<_, i64>(2).storage()?)?;
+                }
+            }
+        }
+
+        let mut windows: Vec<Option<(u64, u64)>> = Vec::with_capacity(units.len());
+        let mut active_units = vec![false; unit_slots.len()];
+        let mut bounds: Option<(i64, i64)> = None;
+        for (&(route_slot, unit_slot), &(_, _, since_seconds, until_seconds)) in
+            request_slots.iter().zip(units.iter())
+        {
+            let clamped_since = since_seconds.max(copy_floors[route_slot]);
+            if clamped_since > until_seconds {
+                windows.push(None);
+                continue;
+            }
+            let since_i64 = integer(clamped_since)?;
+            let until_i64 = integer(until_seconds)?;
+            active_units[unit_slot] = true;
+            bounds = Some(match bounds {
+                Some((min_s, max_u)) => (min_s.min(since_i64), max_u.max(until_i64)),
+                None => (since_i64, until_i64),
+            });
+            windows.push(Some((clamped_since, until_seconds)));
+        }
+        let Some((min_since, max_until)) = bounds else {
+            return Ok(vec![0; units.len()]);
+        };
+
+        let mut ranges_by_unit: Vec<Vec<RecoveryCoverageRange>> =
+            vec![Vec::new(); unit_slots.len()];
+
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT route_kind, route_id, relay, since_seconds, until_seconds
+                     FROM account_recovery_coverage
+                     WHERE since_seconds <= ?2 AND until_seconds >= ?1",
+                )
+                .storage()?;
+            let mut rows = stmt.query(params![min_since, max_until]).storage()?;
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
+                if let Some(&slot) = unit_slots.get(&((kind, id), relay))
+                    && active_units[slot]
+                {
+                    ranges_by_unit[slot].push(RecoveryCoverageRange {
+                        since_seconds: i64_to_u64(row.get::<_, i64>(3).storage()?)?,
+                        until_seconds: i64_to_u64(row.get::<_, i64>(4).storage()?)?,
+                    });
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT route_kind, route_id, relay, since_seconds, until_seconds
+                     FROM account_recovery_unit_spans
+                     WHERE kind = ?1
+                       AND (reason IS NULL OR reason != ?2)
+                       AND since_seconds <= ?4 AND until_seconds >= ?3",
+                )
+                .storage()?;
+            let mut rows = stmt
+                .query(params![
+                    RETIRED_SPAN,
+                    retirement_code(RecoverySpanRetirement::BeforeThisCopy),
+                    min_since,
+                    max_until,
+                ])
+                .storage()?;
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                let relay = row.get_ref(2).storage()?.as_str().map_err(|_| invalid())?;
+                if let Some(&slot) = unit_slots.get(&((kind, id), relay))
+                    && active_units[slot]
+                {
+                    ranges_by_unit[slot].push(RecoveryCoverageRange {
+                        since_seconds: i64_to_u64(row.get::<_, i64>(3).storage()?)?,
+                        until_seconds: i64_to_u64(row.get::<_, i64>(4).storage()?)?,
+                    });
+                }
+            }
+        }
+
+        for (slot, ranges) in ranges_by_unit.iter_mut().enumerate() {
+            if active_units[slot] && !ranges.is_empty() {
+                *ranges = union(std::mem::take(ranges));
+            }
+        }
+
+        Ok(request_slots
+            .into_iter()
+            .zip(windows)
+            .map(|((_, unit_slot), window)| {
+                let Some((since_seconds, until_seconds)) = window else {
+                    return 0;
+                };
+                ranges_by_unit[unit_slot]
+                    .iter()
+                    .filter_map(|range| {
+                        let from = range.since_seconds.max(since_seconds);
+                        let to = range.until_seconds.min(until_seconds);
+                        (from <= to).then(|| to - from + 1)
+                    })
+                    .fold(0u64, u64::saturating_add)
             })
-            .collect()
+            .collect())
     }
 
     /// Where a sweep of `[since, until]` on this relay resumes: the first
