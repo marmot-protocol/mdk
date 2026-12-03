@@ -1889,3 +1889,398 @@ async fn recovery_runner_pre_inventory_floor_nip77_plan_debt_interval_model() {
         "property test must exercise end-to-end runner NIP-77 execution on pre-floor debt"
     );
 }
+
+/// Periodic NIP-77 re-check clamps its start bound to `RunnerRoute::welcome_floor`
+/// (in `survey`, `owed`, and `begin`) without retiring anything below it:
+/// pre-Welcome covered history is skipped for a Welcome-joined route, post-Welcome
+/// covered history is re-checked, founder routes (`welcome_floor == None`) still
+/// re-check below it, and explicit repair (`DebtTurn::repair_until.is_some()`)
+/// bypasses `welcome_floor` down to the retention floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_recheck_honors_welcome_floor_except_founder_and_explicit_repair() {
+    use super::super::{PassBound, RepairEnd, recheck};
+
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let retention_floor = t0 - storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS;
+    let welcome_floor = t0 - 2 * HOUR;
+    let pre_since = t0 - 6 * HOUR;
+    let post_since = welcome_floor + 30 * 60;
+
+    let joined = group(1);
+    let founder = group(2);
+    let pre_joined = event([1; 32], t0 - 4 * HOUR);
+    let post_joined = event([1; 32], welcome_floor + 45 * 60);
+    let pre_founder = event([2; 32], t0 - 4 * HOUR);
+
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![
+            pre_joined.clone(),
+            post_joined.clone(),
+            pre_founder.clone(),
+        ])
+        .build();
+    let joined_route = RunnerRoute {
+        welcome_floor: Some(welcome_floor),
+        ..required(&joined, &[RELAY])
+    };
+    let founder_route = required(&founder, &[RELAY]);
+    let routes = vec![joined_route.clone(), founder_route.clone()];
+    let host = TestHost::new(&account, &clock, routes.clone(), &[&relay]);
+
+    // Step A: both routes have zero debt (goal at `post_since`, standing tail
+    // before `post_since`) and hold only pre-Welcome coverage below
+    // `welcome_floor`.
+    for route in [&joined, &founder] {
+        account.goal(route, post_since);
+        account.live_boundary(route, RELAY, pre_since, welcome_floor - 1);
+        host.tails.stand(route, RELAY, post_since);
+    }
+    account.record_caps(RELAY, caps(500, true), t0);
+
+    // `recheck::survey` must skip `joined` (nothing covered >= welcome_floor)
+    // and schedule `founder` (`welcome_floor == None`).
+    let surveyed = host.survey(test_policy()).await;
+    assert!(
+        surveyed
+            .rechecks
+            .iter()
+            .all(|candidate| candidate.key.route != joined),
+        "periodic recheck survey must skip pre-Welcome coverage below welcome_floor"
+    );
+    assert!(
+        surveyed
+            .rechecks
+            .iter()
+            .any(|candidate| candidate.key.route == founder),
+        "founder route (welcome_floor == None) must still be surveyed below welcome_floor"
+    );
+
+    // `recheck::owed` must agree with `recheck::survey` on normal turns and
+    // bypass `welcome_floor` when `DebtTurn::repair_until.is_some()`.
+    let tails = host.tails.read();
+    let empty_held = BTreeSet::new();
+    let noop_audit = |_: Option<&[u8]>, _: AuditEventKind| {};
+    let periodic_turn = DebtTurn {
+        app: &account.app,
+        routes: &routes,
+        inbox: INBOX_KEY,
+        now: t0,
+        tails: &tails,
+        live_counts: &[],
+        live_held_frames: &empty_held,
+        audit: &noop_audit,
+        audits: false,
+        repair_until: None,
+    };
+    let repair_turn = DebtTurn {
+        repair_until: Some(t0),
+        ..periodic_turn
+    };
+    let joined_key = unit_key(&joined, RELAY);
+    let founder_key = unit_key(&founder, RELAY);
+    let empty_pass = storage_sqlite::RecoveryRecheckPass::default();
+    assert_eq!(
+        recheck::owed(&periodic_turn, &joined_route, &joined_key, empty_pass).unwrap(),
+        None,
+        "periodic recheck::owed must ignore pre-Welcome coverage below welcome_floor"
+    );
+    assert!(
+        recheck::owed(&periodic_turn, &founder_route, &founder_key, empty_pass)
+            .unwrap()
+            .is_some(),
+        "founder route must owe pre-Welcome coverage in periodic recheck::owed"
+    );
+    assert!(
+        recheck::owed(&repair_turn, &joined_route, &joined_key, empty_pass)
+            .unwrap()
+            .is_some(),
+        "explicit repair (repair_until.is_some()) must owe pre-Welcome coverage"
+    );
+
+    // Running periodic steps must recheck only `founder` and never fetch `pre_joined`.
+    let (mut runner, _handle) = runner(&host, test_policy());
+    let summary = ran(runner.step().await);
+    assert!(summary.recheck);
+    assert_eq!(summary.key.route, founder);
+    assert_eq!(relay.fetched_ids(), vec![pre_founder.id]);
+    assert!(
+        idle(runner.step().await).is_some(),
+        "joined route must not run periodic recheck when only pre-Welcome history is covered"
+    );
+    assert!(
+        !relay.fetched_ids().contains(&pre_joined.id),
+        "pre-Welcome event must not be fetched by periodic recheck"
+    );
+
+    // Step B: cover post-Welcome history >= welcome_floor on `joined` (and
+    // leave the pre-Welcome coverage in place). Periodic recheck must compare
+    // strictly at or above `welcome_floor` and fetch only `post_joined`.
+    account.live_boundary(&joined, RELAY, post_since, t0 - 1);
+    host.tails.stand(&joined, RELAY, t0);
+    let surveyed = host.survey(test_policy()).await;
+    let joined_candidate = surveyed
+        .rechecks
+        .iter()
+        .find(|candidate| candidate.key.route == joined)
+        .expect("joined route must be surveyed once post-Welcome history is covered");
+    assert_eq!(joined_candidate.position, welcome_floor);
+    assert_eq!(joined_candidate.owed_seconds, (t0 - 1) - post_since + 1);
+
+    let compared_before = relay.comparisons().len();
+    let summary = ran(runner.step().await);
+    assert!(summary.recheck);
+    assert_eq!(summary.key.route, joined);
+    let joined_windows = &relay.comparisons()[compared_before..];
+    assert!(!joined_windows.is_empty());
+    assert!(
+        joined_windows
+            .iter()
+            .all(|window| window.since >= welcome_floor),
+        "periodic recheck::begin must clamp comparisons to welcome_floor"
+    );
+    let fetched: BTreeSet<EventId> = relay.fetched_ids().into_iter().collect();
+    assert!(fetched.contains(&post_joined.id));
+    assert!(
+        !fetched.contains(&pre_joined.id),
+        "periodic recheck must still skip pre-Welcome event below welcome_floor"
+    );
+
+    // Step C: explicit repair (`repair_until.is_some()`) bypasses `welcome_floor`
+    // and compares down to the retention floor, fetching `pre_joined`.
+    host.routes
+        .lock()
+        .unwrap()
+        .retain(|route| route.route == joined);
+    account.live_boundary(&joined, RELAY, retention_floor, t0 - 1);
+    let compared_before = relay.comparisons().len();
+    let end = runner
+        .repair(&PassBound::within(Duration::from_secs(60)))
+        .await;
+    assert!(
+        matches!(end, RepairEnd::Covered),
+        "explicit repair must cover and recheck down to retention floor"
+    );
+    let repair_windows = &relay.comparisons()[compared_before..];
+    assert!(
+        repair_windows
+            .iter()
+            .any(|window| window.since < welcome_floor),
+        "explicit repair must compare below welcome_floor for the Welcome-joined route"
+    );
+    assert!(
+        relay.fetched_ids().contains(&pre_joined.id),
+        "explicit repair must recover events below welcome_floor"
+    );
+}
+
+/// An initial Welcome join (`install_epoch == 0`) must NEVER retire history as
+/// `BeforeThisCopy` or set a rejoin copy floor in `account_recovery_copies`.
+/// A valid post-Welcome commit whose sender clock ran 20 minutes slow
+/// (`created_at == welcome - 20m`, below the 15-minute `welcome_floor`) is
+/// skipped by periodic recheck, yet remains cleanly reachable and recoverable
+/// whenever `Loss` or `EpochGap` widens the route's goal below `welcome_floor`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_loss() {
+    use cgka_traits::storage::GroupStorage;
+
+    let mut fixture =
+        crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on(
+            vec![RELAY.into()],
+            None,
+            Some(Duration::from_secs(120)),
+        )
+        .await;
+    let app = fixture.storage.app_storage();
+    let clock = Clock::new();
+    let now = clock.now();
+    let welcome_at = now - 2 * HOUR;
+    let welcome_floor = crate::history_floor(welcome_at).0;
+    let commit_at = welcome_at - 20 * 60;
+    assert!(
+        commit_at < welcome_floor,
+        "20m slow clock commit must lie strictly below the 15m welcome_floor"
+    );
+
+    // Initial Welcome join (`join_epoch == 0`, `install_epoch == 0`).
+    let mut record = fixture.storage.get_group(&fixture.group).unwrap();
+    record.join_epoch = cgka_traits::EpochId(0);
+    record.local_copy_install_epoch = cgka_traits::EpochId(0);
+    record.local_copy_welcome_created_at = Some(TransportTime(welcome_at));
+    fixture.storage.put_group(&record).unwrap();
+
+    // Settle initial join: must NOT write any `BeforeThisCopy` span, copy floor,
+    // or rejoin notice.
+    fixture.client.settle_recovery_rejoins(&app, now).unwrap();
+    let runner_route = fixture
+        .client
+        .recovery_runner_routes_at(now)
+        .unwrap()
+        .into_iter()
+        .find(|route| route.group_id.as_deref() == Some(fixture.group.as_slice()))
+        .expect("joined group route");
+    assert_eq!(runner_route.welcome_floor, Some(welcome_floor));
+    let route = runner_route.route.clone();
+    let Route::Group(nostr_group_id) = route else {
+        unreachable!("group route");
+    };
+    assert_eq!(
+        app.recovery_copy(fixture.group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(0))
+    );
+    assert_eq!(
+        app.recovery_copy_floor(fixture.group.as_slice()).unwrap(),
+        None,
+        "initial Welcome join must not write a rejoin copy floor"
+    );
+    assert_eq!(
+        app.recovery_route_copy_floor(&route).unwrap(),
+        0,
+        "initial Welcome join must not clamp route copy floor"
+    );
+    assert!(
+        app.recovery_unit_spans(&route, RELAY).unwrap().iter().all(
+            |span| span.retired != Some(storage_sqlite::RecoverySpanRetirement::BeforeThisCopy)
+        ),
+        "initial Welcome join must write zero BeforeThisCopy spans"
+    );
+    assert!(
+        fixture.client.history_notices().unwrap().is_empty(),
+        "initial Welcome join must raise no BeforeRejoin notice"
+    );
+
+    let skewed_for_loss = event(nostr_group_id, commit_at);
+    let skewed_for_gap = event(nostr_group_id, commit_at + 1);
+    let admitted: AdmittedLog = Arc::default();
+
+    // Seed coverage across `[commit_at - 60, now - 1]` and NIP-77 caps on RELAY.
+    let window_start = commit_at - 60;
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&route),
+        welcome_floor,
+        storage_sqlite::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.record_recovery_coverage(
+        &[RecoveryCoverageSlice {
+            route: &route,
+            relay: RELAY,
+            since_seconds: window_start,
+            until_seconds: now - 1,
+            proof: RecoveryCoverageProof::LiveBoundary,
+        }],
+        now,
+    )
+    .unwrap();
+    app.record_recovery_relay_caps(
+        RELAY,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        now,
+    )
+    .unwrap();
+
+    // Phase A: periodic recheck skips `[window_start, welcome_floor - 1]` and
+    // does not fetch the 20m clock-skewed commit.
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![skewed_for_loss.clone()])
+        .build();
+    let host = TestHost::reading(
+        app.clone(),
+        None,
+        &admitted,
+        &clock,
+        vec![runner_route.clone()],
+        &[&relay],
+    );
+    host.tails.stand(&route, RELAY, now);
+    let (mut loss_runner, _handle) = runner(&host, test_policy());
+    let _ = run_until_idle(&mut loss_runner, 4).await;
+    assert!(
+        relay
+            .comparisons()
+            .iter()
+            .all(|window| window.since >= welcome_floor),
+        "periodic recheck must stay at or above welcome_floor"
+    );
+    assert!(
+        admitted.lock().unwrap().is_empty(),
+        "periodic recheck must not fetch below welcome_floor"
+    );
+
+    // Phase B: `Loss` widens the goal below `welcome_floor`, and the runner
+    // reaches and recovers `skewed_for_loss`.
+    app.record_account_recovery_loss_bounded(
+        "alice",
+        storage_sqlite::RecoveryLossCause::NotificationConsumer,
+        11,
+        1,
+        now,
+        Some(window_start),
+    )
+    .unwrap();
+    fixture.client.synchronize_recovery_loss(&app).unwrap();
+    let _ = run_until_idle(&mut loss_runner, 6).await;
+    assert!(
+        admitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, id)| id == skewed_for_loss.id.as_bytes()),
+        "Loss below welcome_floor must reach and recover the clock-skewed commit"
+    );
+
+    // Phase C: Re-cover `[window_start, now - 1]`, hold `skewed_for_loss`, and
+    // arm an `EpochGap`. Because no `BeforeThisCopy` copy floor was written for
+    // the initial join, the `EpochGap` visit reaches down to the widened goal
+    // below `welcome_floor` and recovers `skewed_for_gap` cleanly.
+    app.record_recovery_coverage(
+        &[RecoveryCoverageSlice {
+            route: &route,
+            relay: RELAY,
+            since_seconds: window_start,
+            until_seconds: now - 1,
+            proof: RecoveryCoverageProof::LiveBoundary,
+        }],
+        now,
+    )
+    .unwrap();
+    let held_item = TransportReconciliationItem {
+        event_id: skewed_for_loss.id.to_bytes(),
+        created_at: skewed_for_loss.created_at.as_secs(),
+    };
+    app.record_reconciliation_items(std::iter::once((&route, &held_item)))
+        .unwrap();
+    let relay_gap = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(vec![skewed_for_loss, skewed_for_gap.clone()])
+        .build();
+    let host_gap = TestHost::reading(
+        app.clone(),
+        None,
+        &admitted,
+        &clock,
+        vec![runner_route],
+        &[&relay_gap],
+    );
+    host_gap.tails.stand(&route, RELAY, now);
+    fixture
+        .client
+        .arm_epoch_gap_recovery(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(fixture.group.as_slice()),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+    let (mut runner_gap, _handle_gap) = runner(&host_gap, test_policy());
+    let _ = run_until_idle(&mut runner_gap, 6).await;
+    assert!(
+        admitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, id)| id == skewed_for_gap.id.as_bytes()),
+        "EpochGap visit must reach below welcome_floor and recover the clock-skewed post-Welcome commit"
+    );
+}

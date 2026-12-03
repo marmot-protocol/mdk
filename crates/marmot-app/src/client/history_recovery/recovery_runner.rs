@@ -131,6 +131,13 @@ pub(crate) struct RunnerRoute {
     /// still send there, and its live subscription delivers that; nothing
     /// later is owed. `None` for a current route.
     pub(crate) goal_until: Option<u64>,
+    /// Non-retiring periodic re-check scheduling floor derived from a
+    /// Welcome-joined copy's `local_copy_welcome_created_at` (less the
+    /// clock-skew allowance, only when `welcome <= now`). `None` for founder
+    /// groups, the inbox, and future-skewed Welcomes. Bypassed by explicit
+    /// repair (`DebtTurn::repair_until.is_some()`); never retires history so
+    /// `EpochGap`, loss, and clock-skewed commits below it remain recoverable.
+    pub(crate) welcome_floor: Option<u64>,
 }
 
 impl RunnerRoute {
@@ -208,6 +215,11 @@ pub(crate) struct DebtTurn<'a> {
     /// Whether the recorder keeps v5 rows, so a fetch's row is worth the
     /// reads that describe it.
     pub(crate) audits: bool,
+    /// Explicit repair upper bound when this turn is serving an explicit
+    /// repair (`PassBound::repair_until`); `None` for normal background and
+    /// sync passes. Periodic re-check honors `RunnerRoute::welcome_floor` only
+    /// when this is `None`.
+    pub(crate) repair_until: Option<u64>,
 }
 
 impl DebtTurn<'_> {
@@ -886,6 +898,7 @@ where
             let tails = tails::OwedBound::Repair(until);
             run(&DebtTurn {
                 tails: &tails,
+                repair_until: Some(until),
                 ..*turn
             })
         } else {

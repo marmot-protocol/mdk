@@ -201,7 +201,10 @@ impl AccountRunnerHost {
                     return Some(Err(error));
                 }
                 let (tails, live) = client.recovery_runner_live_state(&app, now).await;
-                let mut routes = client.recovery_runner_routes();
+                let mut routes = match client.recovery_runner_routes_at(now) {
+                    Ok(routes) => routes,
+                    Err(error) => return Some(Err(error)),
+                };
                 if inbox.is_none() {
                     routes.retain(|route| route.route != TransportReconciliationRoute::Inbox);
                 }
@@ -218,6 +221,7 @@ impl AccountRunnerHost {
                         inbox: inbox.unwrap_or_default(),
                         audit: &audit,
                         audits: client.audit_v5_enabled(),
+                        repair_until: None,
                     };
                     let result = turn(&debt);
                     let fences = result.is_ok().then(|| super::admission::live_fences(&debt));

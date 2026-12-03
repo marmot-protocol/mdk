@@ -502,8 +502,15 @@ async fn a_tail_lapses_when_the_client_reports_another_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tail_lapses_when_the_connection_changes_during_the_write() {
     use std::sync::atomic::Ordering::SeqCst;
-    let fixture = fixture().await;
+    let mut fixture = fixture().await;
     owe_retained_window(&fixture);
+    // Activate a fresh unsettled generation and release its live fence without
+    // recording coverage yet, so `live_tails` actually writes non-empty slices
+    // and executes the post-write second adapter observation.
+    super::scenario_tests::reactivate_client(&mut fixture.client).await;
+    let read = fixture.client.recovery_runner_live_counts().await;
+    fixture.client.fence_live_frames(read.ticket, &[]).await;
+
     let app = fixture.storage.app_storage();
     let later = unix_now_seconds() + HOUR;
     let reads = || fixture.relay.connection_reads.load(SeqCst);
@@ -512,12 +519,18 @@ async fn a_tail_lapses_when_the_connection_changes_during_the_write() {
     let per_look = reads() - before;
     assert!(per_look > 0, "a look asks the client about each open count");
     // The recorder's first look sees the connection; every read after it
-    // sees the next one.
+    // (the post-write second observation) sees the next one.
+    let before_write = reads();
     fixture
         .relay
         .reconnect_at_read
-        .store(reads() + per_look + 1, SeqCst);
+        .store(before_write + per_look + 1, SeqCst);
     let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(
+        reads() - before_write,
+        2 * per_look,
+        "non-empty coverage write must observe the adapter twice (pre- and post-write)"
+    );
     for route in routes(&fixture.client) {
         assert_eq!(
             tails.owed_until(&route, &relay(), later),
@@ -856,5 +869,197 @@ async fn live_state_returns_consistent_tails_and_counts_on_write_and_steady_stat
     assert!(
         steady_read == first_read,
         "steady-state live_state preserves exact ticket, held routes, and LiveCount entries"
+    );
+}
+
+/// When `record_native_coverage_observing` has no coverage slices to write:
+/// - It acquires `adapter.replay_admission()` once (skipping both the write
+///   transaction and the second adapter observation), while a non-empty write
+///   still observes twice.
+/// - It keeps the post-read `recovery_coverage_lost_since(mark)` check so loss
+///   imported during the first observation still breaks affected routes' tails
+///   and withholds marking affected `durable` entries as settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors_mid_observation_loss()
+ {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    // Part A: steady-state empty slices -> 1 observation; fresh unsettled
+    // non-empty slices -> 2 observations.
+    let mut fixture = fixture().await;
+    owe_retained_window(&fixture);
+    let app = fixture.storage.app_storage();
+    let later = unix_now_seconds() + HOUR;
+    let reads = |fixture: &Fixture| fixture.relay.connection_reads.load(SeqCst);
+    let before = reads(&fixture);
+    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
+    let per_look = reads(&fixture) - before;
+    assert!(per_look > 0);
+
+    let before_steady = reads(&fixture);
+    let steady_tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(
+        reads(&fixture) - before_steady,
+        per_look,
+        "empty-slice observation must acquire adapter.replay_admission() only once"
+    );
+    for route in routes(&fixture.client) {
+        assert!(
+            steady_tails.owed_until(&route, &relay(), later) < later,
+            "empty-slice fast path keeps standing tail for {route:?}"
+        );
+    }
+
+    // Fresh unsettled generation with non-empty slices must observe twice.
+    super::scenario_tests::reactivate_client(&mut fixture.client).await;
+    let read = fixture.client.recovery_runner_live_counts().await;
+    fixture.client.fence_live_frames(read.ticket, &[]).await;
+    let before_write = reads(&fixture);
+    let _ = fixture.client.live_tails(&app, later).await;
+    assert_eq!(
+        reads(&fixture) - before_write,
+        2 * per_look,
+        "non-empty coverage write must still observe adapter.replay_admission() twice"
+    );
+
+    // Part B: empty-count generation (`durable` non-empty with `range == None`,
+    // so `slices.is_empty()`), with routed loss imported DURING the first
+    // `replay_admission()` observation.
+    let fixture = fixture_with_stored(None).await;
+    let app = fixture.storage.app_storage();
+    let group = group_route(&fixture);
+    let floor = unix_now_seconds().saturating_sub(30);
+    // `fixture_with_stored` ran `synchronize_native_replay` during setup, which
+    // already settled the empty counts; clear `live.settled` so this call has
+    // unsettled `durable` entries with `range == None` (`slices.is_empty()`).
+    fixture
+        .client
+        .history_recovery
+        .state
+        .live_coverage
+        .lock()
+        .await
+        .settled
+        .clear();
+    let before_probe = reads(&fixture);
+    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
+    let per_look = reads(&fixture) - before_probe;
+    assert!(per_look > 0);
+
+    let loss_app = app.clone();
+    let lost_group = group.clone();
+    *fixture.relay.on_connection_read.lock().unwrap() = Some(Box::new(move || {
+        loss_app
+            .uncover_recovery_coverage(
+                std::slice::from_ref(&lost_group),
+                floor,
+                storage_sqlite::CopyFloorReason::Loss,
+            )
+            .unwrap();
+    }));
+    let before_routed = reads(&fixture);
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(
+        reads(&fixture) - before_routed,
+        per_look,
+        "empty-slice observation with mid-observation loss still observes adapter once"
+    );
+    assert_eq!(
+        tails.owed_until(&group, &relay(), later),
+        later,
+        "mid-observation routed loss must break the affected route's tail"
+    );
+    assert!(
+        tails.owed_until(&INBOX, &relay(), later) < later,
+        "unaffected route keeps its tail on routed mid-observation loss"
+    );
+    {
+        let live = fixture
+            .client
+            .history_recovery
+            .state
+            .live_coverage
+            .lock()
+            .await;
+        assert!(
+            !live.settled.values().any(|routes| routes.contains(&group)),
+            "mid-observation loss must prevent marking the affected durable route settled"
+        );
+        assert!(
+            live.settled.values().any(|routes| routes.contains(&INBOX)),
+            "unaffected durable route still settles"
+        );
+    }
+
+    // Part C: account-wide loss imported DURING an empty-slice observation
+    // breaks every route's tail and marks zero durable routes settled.
+    let fixture = fixture_with_stored(None).await;
+    let app = fixture.storage.app_storage();
+    let all_routes = routes(&fixture.client);
+    let floor = unix_now_seconds().saturating_sub(30);
+    fixture
+        .client
+        .history_recovery
+        .state
+        .live_coverage
+        .lock()
+        .await
+        .settled
+        .clear();
+    let before_probe = reads(&fixture);
+    let _ = observe_live_counts(&fixture.client.adapter.replay_admission().await, true);
+    let per_look = reads(&fixture) - before_probe;
+
+    let loss_app = app.clone();
+    let import_routes = all_routes
+        .iter()
+        .map(|route| storage_sqlite::RecoveryLossImportRoute {
+            route: route.clone(),
+            required_relays: vec![relay()],
+        })
+        .collect::<Vec<_>>();
+    *fixture.relay.on_connection_read.lock().unwrap() = Some(Box::new(move || {
+        let now = unix_now_seconds();
+        loss_app
+            .record_account_recovery_loss_bounded(
+                "alice",
+                storage_sqlite::RecoveryLossCause::Queue,
+                91,
+                1,
+                now,
+                Some(floor),
+            )
+            .unwrap();
+        loss_app
+            .import_recovery_loss_to_ledger(
+                "alice",
+                &storage_sqlite::RecoveryLossImportInput {
+                    routes: &import_routes,
+                    retention_floor_seconds: retention_floor(now),
+                    now_seconds: now,
+                },
+            )
+            .unwrap();
+    }));
+    let before_wide = reads(&fixture);
+    let tails = fixture.client.live_tails(&app, later).await;
+    assert_eq!(reads(&fixture) - before_wide, per_look);
+    for route in &all_routes {
+        assert_eq!(
+            tails.owed_until(route, &relay(), later),
+            later,
+            "mid-observation account-wide loss must break every route's tail ({route:?})"
+        );
+    }
+    let live = fixture
+        .client
+        .history_recovery
+        .state
+        .live_coverage
+        .lock()
+        .await;
+    assert!(
+        live.settled.is_empty(),
+        "mid-observation account-wide loss must not mark any durable entry settled"
     );
 }

@@ -935,7 +935,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   un-cover mark before each look at the adapter and write through `record_recovery_coverage_since`; a route that
   loss imported since the last look may have reached never proves again on a generation that carries it, and loss
   that names no routes reaches every route (`LiveCoverage`); the log is read again after the look so loss imported
-  during it gives no tail; the adapter is looked at again after the write, and a
+  during it gives no tail; when slices are written, the adapter is looked at again after the write, and a
   generation it no longer reports streaming with the same count gives none either. Past the request an open,
   healthy REQ vouches only provisionally: `LiveTails`, held in memory and never written to the ledger, because nothing
   proves when an open REQ stopped delivering. A tail starts at the count's `live_from`, which for a REQ the relay pool
@@ -955,7 +955,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   the window. Read that hint from durable group metadata, not the hydration-gated live accessor: runtime opens defer
   MLS hydration, and an overly early goal cannot narrow later. Propagate metadata read errors instead of treating
   them as a missing hint; validate all standing floors before widening goals. That time is only a hint: never use it to retire,
-  un-cover or drop debt by itself. The one exception is a rejoin (a replacement install, mdk#2660 row 11): it decides
+  un-cover or drop debt by itself. Periodic NIP-77 re-checks (`recheck::survey`/`owed`/`begin`) also honor it as a
+  non-retiring scheduling floor (`RunnerRoute::welcome_floor`, bypassed by explicit repair when `DebtTurn::repair_until`
+  is set) without retiring anything below it so `EpochGap`, loss, and clock-skewed post-Welcome commits remain
+  recoverable. The one exception is a rejoin (a replacement install, mdk#2660 row 11): it decides
   the retirement, and the copy's standing floor only bounds it (`settle_recovery_rejoins`). It logs aggregate counts only.
 - Keep the recovery runner in `src/client/history_recovery/recovery_runner.rs` and its `admission`, `select`, `quantum`, `compare`,
   `recheck`, `epoch_gap`, `repair`, `policy`, `tails` and `host` modules (mdk#2660 phase 4). It owns every history
@@ -1014,7 +1017,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   A comparison or re-check quantum settles through the same table: its end maps to a sweep end (`compare::verdict`).
   A re-check settles the relay and the account budget but never its unit's retry state, records pass progress only
   under the pass revision it began on (a request that makes the pass due mid-quantum wins), never un-covers, clamps to
-  a rejoined route's copy floor (excluding `BeforeThisCopy` retired spans), and coalesces contiguous covered and
+  a rejoined route's copy floor (excluding `BeforeThisCopy` retired spans) and, outside explicit repair, to a
+  Welcome-joined route's non-retiring `welcome_floor`, and coalesces contiguous covered and
   non-`BeforeThisCopy` retired spans into minimal comparison ranges while keeping late-finding attribution exact inside
   staging; it runs only when no debt unit is eligible, on required relays whose recorded caps show NIP-77. Storage makes a relay's
   re-checks due in the same write that ends a cooldown longer than an hour; do not split that into a second write.

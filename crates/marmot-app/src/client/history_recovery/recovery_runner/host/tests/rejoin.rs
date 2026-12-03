@@ -384,3 +384,253 @@ async fn a_relay_added_after_a_rejoin_owes_only_the_new_copys_span() {
         "the added relay raises no second notice"
     );
 }
+
+/// Steady-state `settle_recovery_rejoins` and `recovery_runner_routes_at`
+/// perform zero `cgka_groups` (`engine_storage.get_group`) and zero
+/// `account_recovery_copies` SQLite reads after initial settlement; a group
+/// write (bumping `group_write_generation.committed`), carried-route change,
+/// or settlement error immediately invalidates the entry so the next turn
+/// re-reads and settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error()
+ {
+    use cgka_traits::{EpochId, TransportEndpoint};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TRACED_SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+    fn trace_sql(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(statement, _) = event {
+            let sql = statement.sql().to_ascii_lowercase();
+            TRACED_SQL.with_borrow_mut(|queries| queries.push(sql));
+        }
+    }
+    let trace_counts = |engine: &storage_sqlite::SqliteAccountStorage,
+                        app_storage: &storage_sqlite::SqliteAccountStorage,
+                        run: &mut dyn FnMut()|
+     -> (usize, usize) {
+        TRACED_SQL.with_borrow_mut(Vec::clear);
+        engine
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_sql))
+            .unwrap();
+        app_storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_sql))
+            .unwrap();
+        run();
+        engine
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        app_storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        TRACED_SQL.with_borrow(|queries| {
+            let group_reads = queries
+                .iter()
+                .filter(|sql| sql.contains("cgka_groups"))
+                .count();
+            let copy_reads = queries
+                .iter()
+                .filter(|sql| sql.contains("account_recovery_copies"))
+                .count();
+            (group_reads, copy_reads)
+        })
+    };
+
+    let (_dir, _relay, app, mut client) = super::direct_client().await;
+    let group = client
+        .create_group("cache-check", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let account = app.account_storage("alice").unwrap();
+    let engine_storage = client.engine_storage.clone();
+    let ledger = account.app_storage();
+    let now = unix_now_seconds();
+    let welcome_at = now - 2 * HOUR;
+    let mut copy = account.get_group(&group).unwrap();
+    copy.join_epoch = EpochId(0);
+    copy.local_copy_install_epoch = EpochId(0);
+    copy.local_copy_welcome_created_at = Some(cgka_traits::transport::Timestamp(welcome_at));
+    account.put_group(&copy).unwrap();
+
+    // 1. Initial settle reads `cgka_groups` and writes `account_recovery_copies`.
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert!(group_reads >= 1, "initial settle must read cgka_groups");
+    assert!(
+        copy_reads >= 1,
+        "initial settle must consult account_recovery_copies"
+    );
+
+    // 2. Steady-state calls perform 0 `cgka_groups` reads and 0
+    //    `account_recovery_copies` reads across both `settle_recovery_rejoins`
+    //    and `recovery_runner_routes_at`.
+    let mut observed_welcome_floor = None;
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        for _ in 0..3 {
+            client.settle_recovery_rejoins(&ledger, now).unwrap();
+            let route = client
+                .recovery_runner_routes_at(now)
+                .unwrap()
+                .into_iter()
+                .find(|route| route.group_id.as_deref() == Some(group.as_slice()))
+                .expect("group route");
+            observed_welcome_floor = route.welcome_floor;
+        }
+    });
+    assert_eq!(
+        group_reads, 0,
+        "steady-state settle_recovery_rejoins + recovery_runner_routes_at must do 0 cgka_groups reads"
+    );
+    assert_eq!(
+        copy_reads, 0,
+        "steady-state settle_recovery_rejoins must do 0 account_recovery_copies reads"
+    );
+    assert_eq!(
+        observed_welcome_floor,
+        Some(crate::history_floor(welcome_at).0)
+    );
+
+    // 3. Normal group write (same install epoch, bumps committed generation):
+    //    `settle_recovery_rejoins` re-reads `cgka_groups` once, skips
+    //    `account_recovery_copies`, and returns to 0 reads in steady state.
+    copy.epoch = EpochId(copy.epoch.0 + 1);
+    account.put_group(&copy).unwrap();
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert_eq!(
+        group_reads, 1,
+        "group write must cause one cgka_groups re-read"
+    );
+    assert_eq!(
+        copy_reads, 0,
+        "unchanged install_epoch + carried routes must skip account_recovery_copies"
+    );
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+        let _ = client.recovery_runner_routes_at(now).unwrap();
+    });
+    assert_eq!((group_reads, copy_reads), (0, 0));
+
+    // 4. Replacement rejoin write (bumps install_epoch + welcome_created_at):
+    //    `recovery_runner_routes_at` sees the new welcome_floor immediately on
+    //    generation mismatch, and `settle_recovery_rejoins` settles the rejoin.
+    let rejoin_welcome_at = now - HOUR;
+    copy.join_epoch = EpochId(0);
+    copy.local_copy_install_epoch = EpochId(1);
+    copy.local_copy_welcome_created_at = Some(cgka_traits::transport::Timestamp(rejoin_welcome_at));
+    account.put_group(&copy).unwrap();
+    let (group_reads, _) = trace_counts(&engine_storage, &account, &mut || {
+        let route = client
+            .recovery_runner_routes_at(now)
+            .unwrap()
+            .into_iter()
+            .find(|route| route.group_id.as_deref() == Some(group.as_slice()))
+            .expect("group route");
+        observed_welcome_floor = route.welcome_floor;
+    });
+    assert!(
+        group_reads >= 1,
+        "generation mismatch must fall back to engine_storage.get_group in recovery_runner_routes_at"
+    );
+    assert_eq!(
+        observed_welcome_floor,
+        Some(crate::history_floor(rejoin_welcome_at).0)
+    );
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert_eq!(
+        group_reads, 1,
+        "rejoin write must cause cgka_groups re-read in settle_recovery_rejoins"
+    );
+    assert!(
+        copy_reads >= 1,
+        "new install_epoch must settle account_recovery_copies"
+    );
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(RecoveryCopy::Settled(1))
+    );
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+        let _ = client.recovery_runner_routes_at(now).unwrap();
+    });
+    assert_eq!((group_reads, copy_reads), (0, 0));
+
+    // 5. Carried-route change (without touching `cgka_groups`) causes re-read
+    //    and settlement of the added relay.
+    let mut installed = client
+        .routing
+        .snapshot()
+        .group_routes
+        .into_iter()
+        .filter(|route| route.group_id == group)
+        .collect::<Vec<_>>();
+    installed[0]
+        .endpoints
+        .push(TransportEndpoint("wss://added.example".to_owned()));
+    client.routing.replace_group_routes(&group, installed);
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert_eq!(
+        group_reads, 1,
+        "carried-route change must trigger cgka_groups re-read"
+    );
+    assert!(
+        copy_reads >= 1,
+        "carried-route change must consult account_recovery_copies"
+    );
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+        let _ = client.recovery_runner_routes_at(now).unwrap();
+    });
+    assert_eq!((group_reads, copy_reads), (0, 0));
+
+    // 6. Settle error drops any stale entry before fallible work so the next
+    //    turn retries even with no further group write or route change.
+    let faults =
+        crate::client::history_recovery::recovery_coverage::scenario_tests::fault_connection(
+            &client,
+        );
+    faults
+        .execute_batch(
+            "CREATE TRIGGER fail_copy_settle BEFORE UPDATE ON account_recovery_copies
+             BEGIN SELECT RAISE(ABORT, 'injected copy settle fault'); END;",
+        )
+        .unwrap();
+    copy.join_epoch = EpochId(0);
+    copy.local_copy_install_epoch = EpochId(2);
+    copy.local_copy_welcome_created_at = Some(cgka_traits::transport::Timestamp(now - 30 * 60));
+    account.put_group(&copy).unwrap();
+    assert!(
+        client.settle_recovery_rejoins(&ledger, now).is_err(),
+        "injected trigger must fail settlement"
+    );
+    faults
+        .execute_batch("DROP TRIGGER fail_copy_settle;")
+        .unwrap();
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert_eq!(
+        group_reads, 1,
+        "failed settle must not leave stale cache entry; next turn retries"
+    );
+    assert!(copy_reads >= 1);
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(RecoveryCopy::Settled(2))
+    );
+    let (group_reads, copy_reads) = trace_counts(&engine_storage, &account, &mut || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+        let _ = client.recovery_runner_routes_at(now).unwrap();
+    });
+    assert_eq!((group_reads, copy_reads), (0, 0));
+}

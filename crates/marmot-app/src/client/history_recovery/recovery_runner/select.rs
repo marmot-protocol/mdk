@@ -1325,6 +1325,7 @@ mod tests {
             window: false,
             goal_until: None,
             unrecoverable: false,
+            welcome_floor: None,
         }
     }
 
@@ -1405,6 +1406,7 @@ mod tests {
                 live_held_frames: held,
                 audit: &noop_audit,
                 audits: false,
+                repair_until: None,
             };
             SAW_RECHECK_SQL.with(|flag| flag.set(false));
             storage
@@ -1613,6 +1615,7 @@ mod tests {
                 live_held_frames: &empty_held,
                 audit: &noop_audit,
                 audits: false,
+                repair_until: None,
             };
             survey(
                 &turn,
@@ -1656,6 +1659,7 @@ mod tests {
                 live_held_frames: &empty_held,
                 audit: &noop_audit,
                 audits: false,
+                repair_until: None,
             };
             let surveyed = survey(
                 &turn,
