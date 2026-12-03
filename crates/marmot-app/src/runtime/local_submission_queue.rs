@@ -22,6 +22,34 @@ pub(super) struct LocalSubmissionQueue {
     // pruned on lookup; sign-out/worker replacement cannot create a second
     // gate while an admission or selection still owns the original Arc.
     gates: HashMap<String, std::sync::Weak<Mutex<()>>>,
+    // Private `(account_id_hex, group_id_hex, client_token)` keys for sending
+    // media uploads currently in flight before durable admission commits.
+    in_flight_media_tokens: HashSet<(String, String, String)>,
+}
+
+/// Releases an in-flight sending media client token when its upload+admission
+/// task exits (whether it admitted durably, failed, or was cancelled).
+pub(super) struct InFlightMediaTokenGuard {
+    queue: Arc<StdMutex<LocalSubmissionQueue>>,
+    key: (String, String, String),
+}
+
+impl InFlightMediaTokenGuard {
+    pub(super) fn new(
+        queue: Arc<StdMutex<LocalSubmissionQueue>>,
+        key: (String, String, String),
+    ) -> Self {
+        Self { queue, key }
+    }
+}
+
+impl Drop for InFlightMediaTokenGuard {
+    fn drop(&mut self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .release_media_token(&self.key);
+    }
 }
 
 #[cfg(feature = "app-performance-telemetry")]
@@ -51,6 +79,22 @@ impl LocalSubmissionQueue {
         let gate = Arc::new(Mutex::new(()));
         self.gates.insert(account.to_owned(), Arc::downgrade(&gate));
         gate
+    }
+
+    pub(super) fn reserve_media_token(
+        &mut self,
+        account: &str,
+        group: &str,
+        token: &str,
+    ) -> Option<(String, String, String)> {
+        let key = (account.to_owned(), group.to_owned(), token.to_owned());
+        self.in_flight_media_tokens
+            .insert(key.clone())
+            .then_some(key)
+    }
+
+    fn release_media_token(&mut self, key: &(String, String, String)) {
+        self.in_flight_media_tokens.remove(key);
     }
 
     /// Register only a newly committed admission. A repeated token cannot reset

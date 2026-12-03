@@ -979,3 +979,263 @@ async fn an_undelivered_upload_only_result_is_released() {
     .await
     .expect("the undelivered upload and its staged file are released");
 }
+
+/// Sending token-bound media uploads reject an already-bound, rejected, or
+/// concurrently in-flight client token before staging bytes or issuing any
+/// Blossom PUT; upload-only (`send = false`) calls stay uncoupled from token
+/// state, and a pre-admission upload failure releases its in-flight token so a
+/// retry can succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_bound_media_upload_fails_fast_before_blossom_put() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("token preflight", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    drop(client);
+
+    let (url, puts, server) = upload_endpoint().await;
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("sample.bin");
+    std::fs::write(&file_path, [7u8; 4096]).unwrap();
+    let bytes_req = |server_url: &str, send: bool| crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: "sample.bin".into(),
+            media_type: "application/octet-stream".into(),
+            plaintext: vec![7u8; 4096],
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send,
+        blossom_server: Some(server_url.to_owned()),
+        message_tags: Vec::new(),
+    };
+    let file_req = |server_url: &str, send: bool| crate::MediaFileUploadRequest {
+        attachments: vec![crate::MediaFileUploadAttachmentRequest {
+            source_path: file_path.to_string_lossy().into_owned(),
+            expected_size: Some(4096),
+            file_name: "sample.bin".into(),
+            media_type: "application/octet-stream".into(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send,
+        blossom_server: Some(server_url.to_owned()),
+        message_tags: Vec::new(),
+    };
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+
+    // 1. First upload+send binds `used-token`.
+    let (_, accepted) = runtime
+        .upload_media_with_client_token("alice", &group, bytes_req(&url, true), "used-token".into())
+        .await
+        .unwrap();
+    assert!(accepted.is_some());
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Retrying with the same token fails fast before any Blossom PUT on both
+    // in-memory and file-backed paths.
+    let err = runtime
+        .upload_media_with_client_token("alice", &group, bytes_req(&url, true), "used-token".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::InvalidAppMessagePayload(msg) if msg.contains("already bound")),
+        "expected already-bound token error, got: {err:?}"
+    );
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "in-memory retry must not issue another Blossom PUT"
+    );
+
+    let control = Arc::new(crate::MediaFileTransferControl::default());
+    let err = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            file_req(&url, true),
+            control.clone(),
+            "used-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::InvalidAppMessagePayload(msg) if msg.contains("already bound")),
+        "expected already-bound token error, got: {err:?}"
+    );
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "file-backed retry must not issue another Blossom PUT"
+    );
+    assert_eq!(
+        control.processed_bytes(),
+        0,
+        "file-backed retry must fail before reading the source file"
+    );
+
+    // Upload-only (`send = false`) does not bind or check the token.
+    let (_, accepted) = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&url, false),
+            "used-token".into(),
+        )
+        .await
+        .unwrap();
+    assert!(accepted.is_none());
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // 2. A rejected submission token (`state == 3`) also fails fast with zero PUTs.
+    {
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        app_storage
+            .insert_local_submission(&storage_sqlite::LocalSubmission {
+                group_id_hex: group_hex.clone(),
+                client_token: "rejected-token".into(),
+                message_id_hex: "cc".repeat(32),
+                request_hash: vec![1; 32],
+                payload_hash: vec![2; 32],
+                payload: Some(vec![3]),
+                request_json: Some("{}".into()),
+                state: 0,
+                outcome_json: None,
+            })
+            .unwrap();
+        app_storage
+            .finish_local_submission(&group_hex, "rejected-token", None)
+            .unwrap();
+    }
+    let err = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&url, true),
+            "rejected-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::InvalidAppMessagePayload(msg) if msg.contains("rejected submission")),
+        "expected rejected-token error, got: {err:?}"
+    );
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "rejected token must not issue a Blossom PUT"
+    );
+
+    // 3. A concurrent call with the same token fails fast while the first
+    // upload is mid-PUT; once the first upload fails before admission, the
+    // token is released and retryable.
+    let held_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held_url = format!("http://{}", held_listener.local_addr().unwrap());
+    let held_puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let put_started = Arc::new(tokio::sync::Notify::new());
+    let release_put = Arc::new(tokio::sync::Notify::new());
+    let held_puts_task = held_puts.clone();
+    let put_started_task = put_started.clone();
+    let release_put_task = release_put.clone();
+    let held_server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = held_listener.accept().await.unwrap();
+            let held_puts = held_puts_task.clone();
+            let put_started = put_started_task.clone();
+            let release_put = release_put_task.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                held_puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                put_started.notify_one();
+                release_put.notified().await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let runtime_first = runtime.clone();
+    let group_first = group.clone();
+    let req_first = bytes_req(&held_url, true);
+    let in_flight = tokio::spawn(async move {
+        runtime_first
+            .upload_media_with_client_token(
+                "alice",
+                &group_first,
+                req_first,
+                "inflight-token".into(),
+            )
+            .await
+    });
+    put_started.notified().await;
+
+    let concurrent_control = Arc::new(crate::MediaFileTransferControl::default());
+    let err = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            file_req(&held_url, true),
+            concurrent_control.clone(),
+            "inflight-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::InvalidAppMessagePayload(msg) if msg.contains("already bound")),
+        "expected in-flight token rejection, got: {err:?}"
+    );
+    assert_eq!(
+        held_puts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "concurrent same-token call must not start a second Blossom PUT"
+    );
+    assert_eq!(concurrent_control.processed_bytes(), 0);
+
+    // Let the first upload fail before admission; its token must become usable again.
+    release_put.notify_one();
+    let first_err = in_flight.await.unwrap().unwrap_err();
+    assert!(
+        matches!(first_err, AppError::BlobStore(_)),
+        "expected Blossom 500 failure, got: {first_err:?}"
+    );
+
+    let (_, accepted) = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&url, true),
+            "inflight-token".into(),
+        )
+        .await
+        .unwrap();
+    assert!(accepted.is_some());
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    runtime.shutdown_and_close().await.unwrap();
+    held_server.abort();
+    let _ = held_server.await;
+    server.abort();
+    let _ = server.await;
+}
