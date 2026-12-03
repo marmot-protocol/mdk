@@ -174,7 +174,6 @@ async fn a_host_cannot_supply_account_devices_data_at_creation() {
 /// bob, who is not an admin, adds a device of his account to the group alice
 /// founded, and that device then removes bob's first one. alice accepts both
 /// Commits and the new device joins through bob's sibling Welcome.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn a_member_adds_and_removes_its_own_devices_from_the_start() {
     use super::device_roster::slot;

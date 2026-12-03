@@ -138,7 +138,7 @@ impl SqliteAccountStorage {
     #[cfg(any(test, feature = "test-support"))]
     pub fn in_memory_for_test() -> StorageResult<Self> {
         crate::cross::migrated_template::open(SqliteStorageOptions {
-            cipher_memory_security: false,
+            cipher_memory_security: crate::base::connection::strict_storage_test_enabled(),
             ..SqliteStorageOptions::default()
         })
         .and_then(Self::from_opened)

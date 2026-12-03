@@ -1384,7 +1384,6 @@ async fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
 /// as the issuer's slot, so a hand-off from that slot takes it and one in
 /// another slot's name does not. Another account, expiry and a last-resort
 /// KeyPackage are still refused.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
     use super::device_roster::{phone_and_laptop, roster_of, slot};
@@ -1445,7 +1444,6 @@ async fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
 /// held ones cannot serve only while the sibling's leaf in the device group
 /// advertises what that chat requires (mdk#2883). A sibling whose client
 /// lacks a required component would only issue more that lack it.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve_a_chat() {
     use super::device_roster::{roster_device, roster_of, slot};

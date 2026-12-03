@@ -7,20 +7,17 @@
 //! anything is recorded or published. From the receivers' side, every member
 //! and sibling accepts the Commit, an added device joins through its sibling
 //! Welcome, and a removed one sees its removal. An Add sends a sibling Welcome
-//! through the device group; those fixtures use policy-test builds. Fair scheduling gives a queued
+//! through the device group. Fair scheduling gives a queued
 //! same-account intent the one preparation attempt an admin intent gets, and
 //! never a self-update or a Leave.
 
-#[cfg(feature = "test-policy-overrides")]
 use super::device_roster::{roster_device_on, slot};
-#[cfg(feature = "test-policy-overrides")]
 use super::tagged_siblings::{
     assert_joins_from, chat_device, handed, owed, routed_members, siblings, tagged_devices,
 };
 use super::*;
 use cgka_traits::convergence_pass::ConvergencePassPhase;
 use cgka_traits::storage::{ConvergencePassStorage, OutboundIntentStorage, QueuedOutboundIntent};
-#[cfg(feature = "test-policy-overrides")]
 use openmls::prelude::ProposalOrRefType;
 
 pub(super) fn pending_proposals(device: &Device, gid: &GroupId) -> usize {
@@ -64,7 +61,6 @@ async fn key_package_without_account_devices(account: &[u8]) -> KeyPackage {
 
 /// Put an Add of `kp` in `device`'s OpenMLS proposal store, where a replayed
 /// proposal waits for a Commit.
-#[cfg(feature = "test-policy-overrides")]
 pub(super) fn store_pending_add(device: &Device, gid: &GroupId, kp: &KeyPackage) {
     let crypto = RustCrypto::default();
     let provider =
@@ -78,7 +74,6 @@ pub(super) fn store_pending_add(device: &Device, gid: &GroupId, kp: &KeyPackage)
 /// carries its own proposals by value and nothing else, and the pending
 /// proposal stays where it was while the Commit is staged, after its publish
 /// fails, and after a refused intent.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn own_account_intents_leave_pending_proposals_alone() {
     let (mut m, mut new) = siblings(1).await;
@@ -132,7 +127,6 @@ async fn own_account_intents_leave_pending_proposals_alone() {
 /// While each Commit's publish is pending, `members()` shows bob's devices as
 /// the Commit leaves them, each added device included although it shares
 /// bob's account. A failed publish puts them back.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn members_show_a_pending_own_account_commit_until_its_publish_fails() {
     let (mut m, mut new) = siblings(2).await;
@@ -191,7 +185,6 @@ async fn members_show_a_pending_own_account_commit_until_its_publish_fails() {
 /// Commit is `ordinary` in bob's stamp and in every receiver's replay; the
 /// other members and bob's siblings accept it, the new device joins through
 /// its sibling Welcome, and the removed device sees its removal.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn own_account_intents_reach_every_member_and_sibling() {
     let (mut m, mut new) = siblings(1).await;
@@ -256,7 +249,6 @@ async fn own_account_intents_reach_every_member_and_sibling() {
 }
 
 /// An admin's own-device intent is same-account too, and `ordinary`.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn an_admins_own_account_intent_is_ordinary() {
     let (alice, mut new, _) = tagged_devices(b"alice", 1).await;
@@ -386,7 +378,6 @@ async fn own_account_intents_refuse_what_is_not_same_account() {
 /// Restart keeps the publish lifecycle's rules: a staged same-account Add is
 /// rolled back at open like an Invite, and a staged same-account Remove is
 /// kept like any removal-bearing Commit.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn restart_treats_own_account_intents_like_invites_and_removals() {
     let (mut m, mut new) = siblings(1).await;
@@ -423,7 +414,6 @@ async fn restart_treats_own_account_intents_like_invites_and_removals() {
 
 /// Drop `device`'s engine and open a new one on the same storage, hydrating
 /// every stored group as a session open does.
-#[cfg(feature = "test-policy-overrides")]
 fn restart(device: Device, account: &[u8]) -> Device {
     let Device { engine, storage } = device;
     drop(engine);
@@ -503,7 +493,6 @@ async fn holds_the_slot(
 /// With inbound input waiting, a queued same-account intent gets the one
 /// preparation attempt after a pass settles in `Stable`, as an admin intent
 /// does, and inbound input proceeds after it.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn a_queued_same_account_intent_gets_the_fairness_attempt() {
     for removes in [true, false] {

@@ -115,7 +115,9 @@ reason in the PR description. A new table needs an owner in `src/base/table_owne
 - Accept raw SQLCipher keys only. Key derivation and recovery live above this crate.
 - Apply privacy/durability defaults unless callers opt out with `SqliteStorageOptions`. The only exceptions are the
   test helpers `in_memory_for_test()` (which this crate's own unit tests get from `in_memory()`) and
-  `relax_storage_for_test_process()` (this crate's own unit tests start relaxed; see README). Keep `test-support`
+  `relax_storage_for_test_process()` (this crate's own unit tests start relaxed; see README). Setting
+  `MDK_STRICT_STORAGE_DEFAULTS=1` disables both test relaxations in `test` / `test-support` builds so strict SQLCipher
+  fidelity runs keep `cipher_memory_security=ON` and `synchronous=FULL`. Keep `test-support`
   inert: nothing changes until a test calls a helper. Never call them from non-test code. The tests that pin the
   production settings (`encrypted_connection_applies_operational_defaults`, the `orders_cipher_pragmas_around_keying`
   tests) and the ignored benchmarks of file-backed storage call `use_production_storage_for_test_process()` before
