@@ -558,6 +558,52 @@ esac\n";
 }
 
 #[test]
+fn worker_cli_error_returns_err_without_saving_crash_artifact() {
+    let artifact_dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-cli-error-")
+        .tempdir()
+        .expect("create artifact dir");
+    let exe = std::env::current_exe().expect("resolve current test exe");
+    let cfg = FuzzConfig {
+        target: TargetId::NostrPeeler,
+        corpus_dir: corpus_dir(),
+        artifact_dir: artifact_dir.path().to_path_buf(),
+        iterations: 10,
+        max_seconds: 5,
+        workers: 1,
+        seed: 1476,
+    };
+
+    let err = run_fuzz_campaign_with_spawn(&cfg, |spec| {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "progress_worker_child",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(INFLIGHT_ENV, &spec.inflight_path)
+        .env(PROGRESS_ENV, &spec.progress_path)
+        .env(WORKER_MODE_ENV, "cli_error");
+        cmd
+    })
+    .expect_err("worker CLI/IO error exit must return Err instead of saving a crash artifact");
+
+    assert!(
+        err.contains("CLI/IO error"),
+        "expected CLI/IO error diagnostic, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(artifact_dir.path())
+            .expect("read artifact dir")
+            .count(),
+        0,
+        "CLI/IO worker error must not write crash artifacts"
+    );
+}
+
+#[test]
 #[ignore = "invoked in isolated child subprocess by parent timeout tests"]
 fn hanging_worker_child() {
     if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
@@ -604,6 +650,7 @@ fn progress_worker_child() {
             write_worker_progress_file(&progress, 4, 3).expect("write stalled in-progress step");
             block_until_killed();
         }
+        "cli_error" => std::process::exit(i32::from(EXIT_CODE_CLI_OR_IO_ERROR)),
         other => panic!("unexpected worker mode {other}"),
     }
 }

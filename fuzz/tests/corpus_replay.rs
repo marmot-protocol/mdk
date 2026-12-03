@@ -17,7 +17,9 @@ use marmot_fuzz::privacy::{
 };
 use marmot_fuzz::runner::replay_corpus;
 use marmot_fuzz::targets::marmot_media_events::fuzz_raw_event_json_bytes as fuzz_media_raw_json_bytes;
-use marmot_fuzz::targets::mls_ingest::fixture_determinism_snapshot;
+use marmot_fuzz::targets::mls_ingest::{
+    fixture_determinism_snapshot, fuzz_stored_message_payload_bytes,
+};
 use marmot_fuzz::targets::nostr_peeler::fuzz_raw_event_json_bytes as fuzz_peeler_raw_json_bytes;
 use marmot_fuzz::targets::uniffi_media::{
     OFFLINE_LOOPBACK_PORT, build_offline_template_for_port, fuzz_raw_public_event_json_bytes,
@@ -571,6 +573,10 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         elems_64.join(",")
     );
 
+    let elems_65_array = format!(
+        "[{}]",
+        (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    );
     let depth_17_array = format!("{}0{}", "[".repeat(17), "]".repeat(17));
     let depth_17_object = format!("{}0{}", "{\"k\":".repeat(17), "}".repeat(17));
     let depth_16_array = format!("{}0{}", "[".repeat(16), "]".repeat(16));
@@ -580,9 +586,15 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         assert!(fuzz_peeler_raw_json_bytes(payload));
         assert!(fuzz_media_raw_json_bytes(payload, 0, false));
         assert!(fuzz_raw_public_event_json_bytes(payload));
+        assert!(fuzz_stored_message_payload_bytes(payload));
     }
 
-    for over_bound in [&inner_67_json, &depth_17_array, &depth_17_object] {
+    for over_bound in [
+        &inner_67_json,
+        &elems_65_array,
+        &depth_17_array,
+        &depth_17_object,
+    ] {
         let payload = over_bound.as_bytes();
         assert!(
             !fuzz_peeler_raw_json_bytes(payload),
@@ -595,6 +607,17 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         assert!(
             !fuzz_raw_public_event_json_bytes(payload),
             "uniffi_media must reject over-bound raw JSON before verify_public_nostr_event_json"
+        );
+        assert!(
+            !fuzz_stored_message_payload_bytes(payload),
+            "mls_ingest must reject over-bound non-MDKMP legacy JSON before StoredMessagePayload::decode"
+        );
+
+        let mut mdkmp_framed = b"MDKMP".to_vec();
+        mdkmp_framed.extend_from_slice(payload);
+        assert!(
+            fuzz_stored_message_payload_bytes(&mdkmp_framed),
+            "MDKMP binary prefix must bypass legacy JSON bounds"
         );
 
         let mut peeler_in = vec![0x00_u8];
@@ -610,6 +633,13 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         let mut uniffi_in = vec![0x02_u8, 0x00];
         uniffi_in.extend_from_slice(payload);
         fuzz_uniffi_media(&uniffi_in);
+
+        // Mode 0 (wire/payload projection), steps=1, raw wire branch (2 % 3 == 2), u16 LE length.
+        let mut mls_in = vec![0x00_u8, 0x01, 0x02];
+        let payload_len = u16::try_from(payload.len()).expect("test JSON payload fits u16");
+        mls_in.extend_from_slice(&payload_len.to_le_bytes());
+        mls_in.extend_from_slice(payload);
+        fuzz_mls_ingest(&mls_in);
     }
 }
 

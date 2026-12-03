@@ -62,6 +62,7 @@ use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::cursor::BoundedCursor;
+use crate::json_bounds::validate_default_json_bounds;
 use crate::privacy::sha256_hex;
 use crate::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS};
 
@@ -929,6 +930,21 @@ fn build_transport_wire_msg(wire_bytes: Vec<u8>, route: &[u8], step_idx: u8) -> 
     }
 }
 
+/// Decode `bytes` as a `StoredMessagePayload`, enforcing streaming raw-JSON
+/// structural bounds before the legacy non-`MDKMP` JSON fallback. Returns
+/// `false` if rejected by pre-parse JSON bounds before decoding.
+pub fn fuzz_stored_message_payload_bytes(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"MDKMP") && validate_default_json_bounds(bytes).is_err() {
+        return false;
+    }
+    let _ = StoredMessagePayload::decode(bytes).map(|decoded| {
+        if let Some(msg) = decoded.as_openmls_wire() {
+            let _ = project_mls_message(&msg.payload);
+        }
+    });
+    true
+}
+
 fn fuzz_wire_projection_and_stored_payload(
     tpl: &MlsFixtureTemplate,
     cursor: &mut BoundedCursor<'_>,
@@ -943,12 +959,10 @@ fn fuzz_wire_projection_and_stored_payload(
         let two = project_mls_message(&bytes).map_err(|err| err.to_string());
         assert_eq!(one, two, "project_mls_message must be deterministic");
 
-        // Exercise StoredMessagePayload::decode both directly and via MDKMP v2 prefix.
-        let _ = StoredMessagePayload::decode(&bytes).map(|decoded| {
-            if let Some(msg) = decoded.as_openmls_wire() {
-                let _ = project_mls_message(&msg.payload);
-            }
-        });
+        // Exercise StoredMessagePayload::decode both directly (guarding the
+        // non-MDKMP legacy JSON fallback with structural bounds) and via MDKMP
+        // v2 binary framing.
+        let _ = fuzz_stored_message_payload_bytes(&bytes);
 
         let mut framed = Vec::with_capacity(5 + bytes.len());
         framed.extend_from_slice(b"MDKMP");

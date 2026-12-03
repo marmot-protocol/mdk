@@ -432,6 +432,14 @@ where
                     }
                     let failed_outcome = outcome.as_ref().and_then(|o| o.failure.clone());
                     if failed_outcome.is_some() || !status.success() {
+                        if failed_outcome.is_none()
+                            && status.code() == Some(i32::from(EXIT_CODE_CLI_OR_IO_ERROR))
+                        {
+                            kill_all_active(&mut active_workers);
+                            return Err(format!(
+                                "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
+                            ));
+                        }
                         let bytes = read_bounded_inflight(&active_workers[idx].inflight_path);
                         let failure = failed_outcome.unwrap_or_else(|| SanitizedFailure {
                             input_sha256: sha256_hex(&bytes),
