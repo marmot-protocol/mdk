@@ -918,6 +918,7 @@ fn seed_route_recovery_state(
         max_attempts_per_hour: 120,
         max_event_bytes_per_hour: 64 * 1024 * 1024,
         recheck_after_cooldown_seconds: 3_600,
+        recheck_cooldown_skew_seconds: 900,
         probe_base_seconds: 3_600,
         probe_cap_seconds: 86_400,
     };

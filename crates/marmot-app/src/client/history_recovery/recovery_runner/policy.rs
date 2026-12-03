@@ -72,10 +72,14 @@ pub(crate) const RUNNER_ADMISSION_PER_TURN: usize = 16;
 pub(crate) const RUNNER_FENCES_PER_UNIT: usize = 8;
 /// A unit's next re-check pass falls due this long after its last full one
 /// (decision 5).
-pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// A relay cooldown that lasted longer than this makes a re-check of each of
-/// the relay's units due once the relay answers.
+/// the relay's units due once the relay answers, scoped to the outage window
+/// minus [`RUNNER_RECHECK_COOLDOWN_SKEW_SECS`].
 pub(crate) const RUNNER_RECHECK_AFTER_COOLDOWN_SECS: u64 = 60 * 60;
+/// Clock-skew margin subtracted from a long cooldown's start time when scoping
+/// post-cooldown NIP-77 re-checks to `[cooldown_since - skew, now]`.
+pub(crate) const RUNNER_RECHECK_COOLDOWN_SKEW_SECS: u64 = 15 * 60;
 /// Maximum distinct relays a background runner serves concurrently. At most
 /// one quantum is ever in flight per relay URL, and actual relay I/O still
 /// shares the process-wide `RecoveryCreditPool`.
@@ -145,6 +149,7 @@ impl Default for RecoveryRunnerPolicy {
                 max_attempts_per_hour: RUNNER_MAX_QUANTA_PER_HOUR,
                 max_event_bytes_per_hour: RUNNER_MAX_EVENT_BYTES_PER_HOUR,
                 recheck_after_cooldown_seconds: RUNNER_RECHECK_AFTER_COOLDOWN_SECS,
+                recheck_cooldown_skew_seconds: RUNNER_RECHECK_COOLDOWN_SKEW_SECS,
                 probe_base_seconds: RUNNER_PROBE_BASE_SECS,
                 probe_cap_seconds: RUNNER_PROBE_CAP_SECS,
             },

@@ -1020,8 +1020,8 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   a rejoined route's copy floor (excluding `BeforeThisCopy` retired spans) and, outside explicit repair, to a
   Welcome-joined route's non-retiring `welcome_floor`, and coalesces contiguous covered and
   non-`BeforeThisCopy` retired spans into minimal comparison ranges while keeping late-finding attribution exact inside
-  staging; it runs only when no debt unit is eligible, on required relays whose recorded caps show NIP-77. Storage makes a relay's
-  re-checks due in the same write that ends a cooldown longer than an hour; do not split that into a second write.
+  staging; it runs every 24 h after initial catch-up/baseline seeding or the last full pass, only when no debt unit is eligible, on required relays whose recorded caps show NIP-77 (fresh debt units and newly observed `LiveBoundary`-only units seed a one-shot baseline completion timestamp outside explicit repair, while `repair::rearm` ensures missing required rows before `rearm_all_recovery_units` so explicit repair still re-checks brand-new units). Storage makes a relay's
+  re-checks due from `cooldown_since - recheck_cooldown_skew_seconds` (15 min) in the same write that ends a cooldown longer than an hour (preserving older in-progress positions and already-due full passes); do not split that into a second write. Each `debt_turn` and `begin_turn` reuses one `Admission` instance across epoch-gap checks, fence updates, staging reads, survey/planning, and trailing `live_fences`, invalidating only the affected caches when a turn actually mutates debt, fences, or staged rows.
   Each bounded admission batch checks due epoch-gap visits inside its existing planning turn when unasked work is
   allowed (`RecoveryRunnerPolicy::effective_wake_scope` == `WakeScope::AllDebt`: always in `CursorPersistence::Advance`, and in
   `CursorPersistence::Frozen` only during an explicit repair). Merely pending

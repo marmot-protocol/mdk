@@ -32,8 +32,9 @@ use transport_nostr_adapter::{NostrRelayEvent, NostrSdkRelayClient};
 use transport_nostr_peeler::NostrTransportEvent;
 
 use super::{
-    Admitted, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner, RecoveryRunnerHandle,
-    RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WakeScope, WorkerTurn,
+    Admission, Admitted, DebtTurn, OpenAttempts, PassBound, PassReport, RecoveryRunner,
+    RecoveryRunnerHandle, RecoveryRunnerPolicy, RepairEnd, RunnerHost, TARGET, WakeScope,
+    WorkerTurn,
 };
 use crate::MarmotApp;
 use crate::client::sync::{
@@ -181,7 +182,7 @@ impl AccountRunnerHost {
     /// saturation clears never leave an unfenced window).
     async fn run_debt_turn<T, F>(&self, housekeeping: bool, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         // Ensure sweeps/compares find the pool once the account's transport
@@ -223,8 +224,9 @@ impl AccountRunnerHost {
                         audits: client.audit_v5_enabled(),
                         repair_until: None,
                     };
-                    let result = turn(&debt);
-                    let fences = result.is_ok().then(|| super::admission::live_fences(&debt));
+                    let mut admission = Admission::new(&debt);
+                    let result = turn(&debt, &mut admission);
+                    let fences = result.is_ok().then(|| admission.live_fences());
                     (result, fences)
                 };
                 if let Some(fences) = fences {
@@ -288,7 +290,7 @@ impl RunnerHost for AccountRunnerHost {
 
     async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         self.run_debt_turn(true, turn).await
@@ -296,7 +298,7 @@ impl RunnerHost for AccountRunnerHost {
 
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         self.run_debt_turn(false, turn).await

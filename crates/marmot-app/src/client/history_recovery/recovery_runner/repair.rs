@@ -39,6 +39,7 @@ use marmot_observability::SyncFailureStage;
 use storage_sqlite::{RecoveryUnitState, TRANSPORT_RECONCILIATION_RETENTION_SECS};
 use tokio::time::Instant;
 
+use super::admission::Admission;
 use super::compare::recorded_caps;
 use super::host::SpawnedRunner;
 use super::recheck;
@@ -166,7 +167,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 return RepairEnd::Stopped;
             }
             let covered = match self
-                .debt_turn(Some(&bound), move |turn| repaired(turn, requested))
+                .debt_turn(Some(&bound), move |turn, _admission| {
+                    repaired(turn, requested)
+                })
                 .await
             {
                 None => return RepairEnd::Stopped,
@@ -200,13 +203,26 @@ fn verdict_end(bound: &PassBound, covered: bool, served: bool) -> Option<RepairE
 }
 
 /// The re-arm: every current route's goal widens to the retention floor,
-/// then every unit is re-armed. Goals first: a re-arm that lands without them
-/// owes no less. Returns when, the second every re-check must complete after.
-fn rearm(turn: &DebtTurn<'_>) -> StorageResult<u64> {
+/// every current required `(route, relay)` unit row is ensured (so brand-new
+/// `LiveBoundary`-only pairs are armed too), then every unit is re-armed.
+/// Goals first: a re-arm that lands without them owes no less. Returns when,
+/// the second every re-check must complete after.
+fn rearm(turn: &DebtTurn<'_>, admission: &mut Admission<'_>) -> StorageResult<u64> {
     let routes = turn
         .routes
         .iter()
         .map(|route| route.route.clone())
+        .collect::<Vec<_>>();
+    let required_units = turn
+        .routes
+        .iter()
+        .filter(|route| !suspended(route))
+        .flat_map(|route| {
+            route
+                .required
+                .iter()
+                .map(move |relay| (&route.route, relay.as_str()))
+        })
         .collect::<Vec<_>>();
     let floor = turn
         .now
@@ -217,8 +233,10 @@ fn rearm(turn: &DebtTurn<'_>) -> StorageResult<u64> {
             floor,
             storage_sqlite::CopyFloorReason::Repair,
         )?;
+        turn.app.ensure_recovery_units_for_repair(&required_units)?;
         turn.app.rearm_all_recovery_units()
     })?;
+    admission.invalidate_debt();
     super::audit::rearmed(
         turn.audit,
         marmot_forensics::RecoveryRunnerChange::RepairRearmed,

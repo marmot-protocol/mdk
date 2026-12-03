@@ -32,6 +32,7 @@ const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
     max_attempts_per_hour: 720,
     max_event_bytes_per_hour: 256 << 20,
     recheck_after_cooldown_seconds: 3_600,
+    recheck_cooldown_skew_seconds: 900,
     probe_base_seconds: 3_600,
     probe_cap_seconds: 86_400,
 };

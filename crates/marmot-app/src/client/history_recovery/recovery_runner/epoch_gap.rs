@@ -35,14 +35,16 @@ pub(super) struct Advanced {
 }
 
 /// Prepare due return visits and report the earliest future one. This runs in
-/// the existing runner's short worker turn, before selecting ordinary debt.
-pub(super) fn advance(
-    turn: &DebtTurn<'_>,
+/// the existing runner's short worker turn, before selecting ordinary debt,
+/// reusing the turn's `admission` cache and invalidating cached debt snapshots
+/// only when a new visit actually opens.
+pub(super) fn advance<'t>(
+    turn: &DebtTurn<'t>,
     policy: &RecoveryRunnerPolicy,
     stalled: &Stalled,
+    admission: &mut Admission<'t>,
 ) -> StorageResult<Advanced> {
     let app = turn.app;
-    let mut admission = Admission::new(turn);
     let mut next = None;
     let mut started = false;
     let mut visit_ends = BTreeMap::new();
@@ -199,7 +201,10 @@ pub(super) fn advance(
                 next = sooner(next, Some(gap.next_retry_at_seconds));
                 continue;
             }
-            started |= app.begin_recovery_epoch_gap_retry_scoped(gap.ticket, &scopes, turn.now)?;
+            if app.begin_recovery_epoch_gap_retry_scoped(gap.ticket, &scopes, turn.now)? {
+                admission.invalidate_debt();
+                started = true;
+            }
         }
     }
     Ok(Advanced {

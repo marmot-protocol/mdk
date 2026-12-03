@@ -464,11 +464,15 @@ pub(super) struct BackgroundSurvey<'a> {
 }
 
 /// Survey every unit of the current routes that owes anything after its live
-/// tail. `stalled` is what admission cannot drain now. Writes nothing.
-pub(super) fn survey(
-    turn: &DebtTurn<'_>,
+/// tail. `stalled` is what admission cannot drain now. Reuses the turn's
+/// `admission` cache. Seeds one-shot re-check baselines for newly observed
+/// `LiveBoundary`-only NIP-77 units outside explicit repair; steady-state turns
+/// write nothing.
+pub(super) fn survey<'t>(
+    turn: &DebtTurn<'t>,
     policy: &RecoveryRunnerPolicy,
     stalled: &Stalled,
+    admission: &mut Admission<'t>,
     mut background: Option<BackgroundSurvey<'_>>,
 ) -> StorageResult<Survey> {
     let app = turn.app;
@@ -477,7 +481,6 @@ pub(super) fn survey(
         .recovery_account_paused_until(&policy.unit, now)?
         .filter(|until| *until > now);
     let mut relay_healths = BTreeMap::new();
-    let mut admission = Admission::new(turn);
     let fenced = admission.fenced_routes()?;
     let mut current_windows = BackgroundWindows::new();
     // Every unit's window first, then one read of all their debts: a turn
@@ -653,7 +656,7 @@ pub(super) fn survey(
             turn,
             policy,
             stalled,
-            &mut admission,
+            admission,
             &unit_states,
             &mut relay_healths,
         )?
@@ -997,6 +1000,7 @@ pub(super) enum BegunBatch {
 #[allow(clippy::too_many_arguments)]
 fn plan_unit(
     turn: &DebtTurn<'_>,
+    admission: &mut Admission<'_>,
     key: &UnitKey,
     best_effort: bool,
     caps: Option<RelayCaps>,
@@ -1034,7 +1038,7 @@ fn plan_unit(
     {
         return Ok(None);
     }
-    if Admission::new(turn).backpressured(key, &policy.staging, true)? {
+    if admission.backpressured(key, &policy.staging, true)? {
         return Ok(None);
     }
     let mark = app.recovery_coverage_mark()?;
@@ -1118,6 +1122,7 @@ fn plan_unit(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn begin_batch(
     turn: &DebtTurn<'_>,
+    admission: &mut Admission<'_>,
     primary: &Candidate,
     peers: &[Candidate],
     caps: Option<RelayCaps>,
@@ -1140,12 +1145,15 @@ pub(super) fn begin_batch(
             return Ok((None, None));
         }
         let rearmed = if let Some(read) = caps {
-            Some(app.record_recovery_relay_caps(relay, Some(recovery_caps(read)), now)?)
+            let rearmed = app.record_recovery_relay_caps(relay, Some(recovery_caps(read)), now)?;
+            admission.invalidate_debt();
+            Some(rearmed)
         } else {
             None
         };
         let Some(primary_plan) = plan_unit(
             turn,
+            admission,
             &primary.key,
             primary.best_effort,
             caps,
@@ -1212,6 +1220,7 @@ pub(super) fn begin_batch(
             }
             let Some(peer_plan) = plan_unit(
                 turn,
+                admission,
                 &peer.key,
                 false,
                 caps,
@@ -1383,6 +1392,8 @@ mod tests {
             NOW,
         )
         .unwrap();
+        app.make_recovery_recheck_due(&recheck_route, Some(RELAY_A), None)
+            .unwrap();
 
         let tails = StaticTails;
         let stalled = Stalled::default();
@@ -1412,10 +1423,12 @@ mod tests {
             storage
                 .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(watch_recheck_sql))
                 .unwrap();
+            let mut admission = Admission::new(&turn);
             let surveyed = survey(
                 &turn,
                 policy,
                 &stalled,
+                &mut admission,
                 background.then_some(BackgroundSurvey {
                     visit_ends: &visits,
                     windows: &mut windows,
@@ -1500,7 +1513,25 @@ mod tests {
         .unwrap();
         let (backed_off, saw_sql) = run_survey(&routes, &policy, &empty_held, true);
         assert_eq!(backed_off.candidates.len(), 1);
-        assert_eq!(backed_off.rechecks.len(), 1);
+        // `recheck_route` is immediately due (`due_at == 0`), while `debt_route`
+        // got its initial 5(a) re-check baseline on its first debt attempt.
+        assert_eq!(
+            backed_off
+                .rechecks
+                .iter()
+                .filter(|c| c.due_at <= NOW)
+                .count(),
+            1
+        );
+        assert!(
+            backed_off
+                .rechecks
+                .iter()
+                .any(|c| c.key.route == recheck_route && c.due_at == 0)
+        );
+        assert!(backed_off.rechecks.iter().any(|c| {
+            c.key.route == debt_route && c.due_at == NOW + policy.recheck_interval_seconds
+        }));
         assert!(saw_sql);
 
         // 7. Cooling relay (`relay_cooldown.is_some()`) does NOT skip `recheck::survey`.
@@ -1541,11 +1572,23 @@ mod tests {
         )
         .unwrap();
         let parked_routes = vec![
-            runner_route(parked_route, 3, &[RELAY_A], &[]),
-            runner_route(recheck_route, 2, &[RELAY_A], &[]),
+            runner_route(parked_route.clone(), 3, &[RELAY_A], &[]),
+            runner_route(recheck_route.clone(), 2, &[RELAY_A], &[]),
         ];
         let (parked, saw_sql) = run_survey(&parked_routes, &policy, &empty_held, true);
-        assert_eq!(parked.rechecks.len(), 1);
+        assert_eq!(
+            parked.rechecks.iter().filter(|c| c.due_at <= NOW).count(),
+            1
+        );
+        assert!(
+            parked
+                .rechecks
+                .iter()
+                .any(|c| c.key.route == recheck_route && c.due_at == 0)
+        );
+        assert!(parked.rechecks.iter().any(|c| {
+            c.key.route == parked_route && c.due_at == NOW + policy.recheck_interval_seconds
+        }));
         assert!(saw_sql);
     }
 
@@ -1584,6 +1627,8 @@ mod tests {
             NOW,
         )
         .unwrap();
+        app.make_recovery_recheck_due(&recheck_route, Some(RELAY_A), None)
+            .unwrap();
 
         let routes = vec![
             runner_route(debt_route.clone(), 1, &[RELAY_B], &[]),
@@ -1617,10 +1662,12 @@ mod tests {
                 audits: false,
                 repair_until: None,
             };
+            let mut admission = Admission::new(&turn);
             survey(
                 &turn,
                 &policy,
                 &stalled,
+                &mut admission,
                 Some(BackgroundSurvey {
                     visit_ends: &visits,
                     windows: &mut windows,
@@ -1661,10 +1708,12 @@ mod tests {
                 audits: false,
                 repair_until: None,
             };
+            let mut admission = Admission::new(&turn);
             let surveyed = survey(
                 &turn,
                 &policy,
                 &stalled,
+                &mut admission,
                 Some(BackgroundSurvey {
                     visit_ends: &visits,
                     windows: &mut windows,

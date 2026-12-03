@@ -273,21 +273,21 @@ async fn restart_goal_survey(client: &mut AppClient) -> super::super::select::Su
     let host = runner.host.clone();
     let surveyed = tokio::spawn(async move {
         let result = host
-            .debt_turn(move |turn| {
+            .debt_turn(move |turn, _admission| {
                 let turn = super::super::DebtTurn {
                     live_counts: &counts,
                     ..*turn
                 };
+                let mut admission = super::super::Admission::new(&turn);
                 assert!(
-                    super::super::admission::live_fences(&turn)
-                        .unwrap()
-                        .is_empty(),
+                    admission.live_fences().unwrap().is_empty(),
                     "restart debt and an empty live count never fence"
                 );
                 super::super::select::survey(
                     &turn,
                     &RecoveryRunnerPolicy::default(),
                     &super::super::admission::Stalled::default(),
+                    &mut admission,
                     None,
                 )
             })
@@ -308,7 +308,7 @@ async fn debt_turn_fences(client: &mut AppClient) -> Vec<u64> {
     } = client.build_recovery_runner().await;
     let host = runner.host.clone();
     let fenced = tokio::spawn(async move {
-        host.debt_turn(super::super::admission::live_fences)
+        host.debt_turn(|_turn, admission| admission.live_fences())
             .await
             .expect("the debt turn was served")
             .expect("the fences were read")
@@ -352,7 +352,7 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
         let host = runner.host.clone();
         let route_check = route.clone();
         let begun = tokio::spawn(async move {
-            host.begin_turn(move |turn| {
+            host.begin_turn(move |turn, _admission| {
                 Ok(turn.routes.iter().any(|entry| entry.route == route_check))
             })
             .await
@@ -509,9 +509,10 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
             negentropy: false,
         };
         let begun = tokio::spawn(async move {
-            host.begin_turn(move |turn| {
+            host.begin_turn(move |turn, admission| {
                 super::super::select::begin_batch(
                     turn,
+                    admission,
                     &candidate,
                     &[],
                     Some(new_caps),
@@ -563,7 +564,7 @@ async fn a_failed_prune_leaves_its_retry_the_floor_it_read() {
         runner, mut turns, ..
     } = fixture.client.build_recovery_runner().await;
     let host = runner.host.clone();
-    let failed = tokio::spawn(async move { host.debt_turn(|_| Ok(())).await });
+    let failed = tokio::spawn(async move { host.debt_turn(|_, _| Ok(())).await });
     turns.recv().await.unwrap().serve(&mut fixture.client).await;
     assert!(
         matches!(failed.await.unwrap(), Some(Err(_))),
@@ -1277,11 +1278,12 @@ async fn failed_route_goal_writes(failed_steps: usize) {
     let survey = serve_goal_future(
         &mut client,
         &mut account.turns,
-        host.debt_turn(|turn| {
+        host.debt_turn(|turn, admission| {
             super::super::select::survey(
                 turn,
                 &RecoveryRunnerPolicy::default(),
                 &super::super::admission::Stalled::default(),
+                admission,
                 None,
             )
         }),
@@ -1345,7 +1347,7 @@ async fn unreadable_welcome_metadata_never_widens_the_goal() {
     let result = serve_goal_future(
         &mut client,
         &mut account.turns,
-        host.debt_turn(move |turn| turn.app.recovery_coverage_goal(&read_route)),
+        host.debt_turn(move |turn, _| turn.app.recovery_coverage_goal(&read_route)),
     )
     .await
     .unwrap();
@@ -1364,7 +1366,7 @@ async fn unreadable_welcome_metadata_never_widens_the_goal() {
     let goal = serve_goal_future(
         &mut client,
         &mut account.turns,
-        host.debt_turn(move |turn| turn.app.recovery_coverage_goal(&route)),
+        host.debt_turn(move |turn, _| turn.app.recovery_coverage_goal(&route)),
     )
     .await
     .unwrap()

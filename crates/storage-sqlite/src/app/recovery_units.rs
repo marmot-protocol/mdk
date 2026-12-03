@@ -118,8 +118,12 @@ pub struct RecoveryUnitPolicy {
     /// Fetched event bytes per rolling hour before the account breaker pauses.
     pub max_event_bytes_per_hour: u64,
     /// A relay cooldown spell longer than this makes every re-check on the
-    /// relay due when the spell ends.
+    /// relay due when the spell ends, starting from `cooldown_since -
+    /// recheck_cooldown_skew_seconds`.
     pub recheck_after_cooldown_seconds: u64,
+    /// Clock-skew margin subtracted from `cooldown_since` when a long relay
+    /// cooldown ends and scopes the relay's re-checks to the outage window.
+    pub recheck_cooldown_skew_seconds: u64,
     /// How long a newly broken unit waits before its first timed probe
     /// ([`SqliteAppStorage::arm_due_recovery_probes`]); each failed probe
     /// doubles the wait.
@@ -413,15 +417,18 @@ fn ensure_unit_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
     relay: &str,
+    initial_recheck_completed_at: Option<u64>,
 ) -> StorageResult<()> {
     if relay.is_empty() {
         return Err(invalid());
     }
     let (kind, id) = route.storage_key();
+    let initial_recheck_completed_at = initial_recheck_completed_at.map(integer).transpose()?;
     conn.execute_cached(
-        "INSERT OR IGNORE INTO account_recovery_units (route_kind, route_id, relay)
-         VALUES (?1, ?2, ?3)",
-        params![kind, id, relay],
+        "INSERT OR IGNORE INTO account_recovery_units
+         (route_kind, route_id, relay, recheck_completed_at_seconds)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![kind, id, relay, initial_recheck_completed_at],
     )
     .storage()?;
     Ok(())
@@ -893,7 +900,7 @@ pub(crate) fn retire_before_copy_unit_tx(
     relay: &str,
     floor_seconds: u64,
 ) -> StorageResult<()> {
-    ensure_unit_tx(conn, route, relay)?;
+    ensure_unit_tx(conn, route, relay, None)?;
     if let Some(below) = floor_seconds.checked_sub(1) {
         let clip = |range: RecoveryCoverageRange| {
             (range.since_seconds <= below).then_some(RecoveryCoverageRange {
@@ -1053,8 +1060,10 @@ fn cooldown_since_tx(conn: &Connection, relay: &str) -> StorageResult<Option<u64
 
 /// The relay's cooldown spell that began at `since` just ended, in the same
 /// transaction. One longer than the policy's bound makes every re-check on
-/// the relay due from the window floor: the relay may have accepted history
-/// while the device could not reach it.
+/// the relay due from `since.saturating_sub(policy.recheck_cooldown_skew_seconds)`:
+/// the relay may have accepted backdated history while the device could not
+/// reach it. Any pass already running from an earlier position or already due
+/// from the window floor keeps its earlier bound.
 fn cooldown_ended_tx(
     conn: &Connection,
     relay: &str,
@@ -1062,10 +1071,11 @@ fn cooldown_ended_tx(
     policy: &RecoveryUnitPolicy,
     now_seconds: u64,
 ) -> StorageResult<()> {
-    if since.is_some_and(|since| {
-        now_seconds.saturating_sub(since) > policy.recheck_after_cooldown_seconds
-    }) {
-        recheck_due_tx(conn, None, Some(relay), None)?;
+    if let Some(since) = since
+        && now_seconds.saturating_sub(since) > policy.recheck_after_cooldown_seconds
+    {
+        let from = since.saturating_sub(policy.recheck_cooldown_skew_seconds);
+        recheck_due_tx(conn, None, Some(relay), Some(from))?;
     }
     Ok(())
 }
@@ -1617,7 +1627,7 @@ pub(crate) fn retire_converted_ranges_tx(
     if added.is_empty() {
         return Ok(());
     }
-    ensure_unit_tx(conn, route, relay)?;
+    ensure_unit_tx(conn, route, relay, None)?;
     let mut spans = retired;
     spans.extend(added.into_iter().map(|range| RecoveryUnitSpan {
         range,
@@ -1649,7 +1659,7 @@ impl SqliteAppStorage {
         let minute = now_seconds / 60;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            ensure_unit_tx(&conn, route, relay)?;
+            ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
             let (kind, id) = route.storage_key();
             conn.execute_cached(
                 "UPDATE account_recovery_units SET last_served_at_seconds = ?4,
@@ -1703,7 +1713,7 @@ impl SqliteAppStorage {
         use RecoveryUnitOutcome as Outcome;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            ensure_unit_tx(&conn, route, relay)?;
+            ensure_unit_tx(&conn, route, relay, Some(now_seconds))?;
             ensure_relay_tx(&conn, relay)?;
             let (kind, id) = route.storage_key();
             let attempt_minute: Option<i64> = conn
@@ -1865,7 +1875,7 @@ impl SqliteAppStorage {
         use RecoveryUnitOutcome as Outcome;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            ensure_unit_tx(&conn, route, relay)?;
+            ensure_unit_tx(&conn, route, relay, None)?;
             ensure_relay_tx(&conn, relay)?;
             let (kind, id) = route.storage_key();
             let attempt_minute: Option<i64> = conn
@@ -2214,7 +2224,7 @@ impl SqliteAppStorage {
         }
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            ensure_unit_tx(&conn, route, relay)?;
+            ensure_unit_tx(&conn, route, relay, None)?;
             let (kind, id) = route.storage_key();
             conn.execute_cached(
                 "UPDATE account_recovery_units SET slice_width_seconds = ?4, observed_cap = ?5
@@ -2248,7 +2258,7 @@ impl SqliteAppStorage {
     ) -> StorageResult<bool> {
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
-            ensure_unit_tx(&conn, route, relay)?;
+            ensure_unit_tx(&conn, route, relay, None)?;
             let (kind, id) = route.storage_key();
             let (position, completed) = if complete {
                 (None, Some(integer(now_seconds)?))
@@ -2268,18 +2278,86 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Seed initial `recheck_completed_at_seconds = Some(now_seconds)` baselines
+    /// for newly observed `(route, relay)` units (such as `LiveBoundary`-only
+    /// pairs with no unit row yet) using batched `INSERT OR IGNORE` inside one
+    /// transaction. Existing rows (whether `recheck_completed_at_seconds` is
+    /// `NULL` or already stamped) are never modified. Returns the number of
+    /// newly inserted rows; empty `pairs` is a lock-free no-op.
+    pub fn seed_recovery_recheck_baselines(
+        &self,
+        pairs: &[(&TransportReconciliationRoute, &str)],
+        now_seconds: u64,
+    ) -> StorageResult<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        if pairs.iter().any(|(_, relay)| relay.is_empty()) {
+            return Err(invalid());
+        }
+        let now = integer(now_seconds)?;
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            let mut inserted = 0usize;
+            for &(route, relay) in pairs {
+                let (kind, id) = route.storage_key();
+                inserted += conn
+                    .execute_cached(
+                        "INSERT OR IGNORE INTO account_recovery_units
+                         (route_kind, route_id, relay, recheck_completed_at_seconds)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![kind, id, relay, now],
+                    )
+                    .storage()?;
+            }
+            Ok(inserted)
+        })
+    }
+
+    /// Ensure an `account_recovery_units` row exists for each `(route, relay)`
+    /// pair with `recheck_completed_at_seconds = NULL` (explicitly due) before
+    /// an explicit repair calls [`Self::rearm_all_recovery_units`] or before
+    /// a re-check begins on an unseeded unit. Existing rows are never modified;
+    /// empty `pairs` is a lock-free no-op.
+    pub fn ensure_recovery_units_for_repair(
+        &self,
+        pairs: &[(&TransportReconciliationRoute, &str)],
+    ) -> StorageResult<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if pairs.iter().any(|(_, relay)| relay.is_empty()) {
+            return Err(invalid());
+        }
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            for &(route, relay) in pairs {
+                ensure_unit_tx(&conn, route, relay, None)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Make the route's re-checks due now, from `from_seconds` when given (an
     /// epoch gap's bound) and from the window floor otherwise. `relay` limits
-    /// it to one relay's unit. A pass already due or running keeps whatever
-    /// it would check below `from_seconds`. Each pass's revision is bumped, so
-    /// a quantum already running records nothing over the request.
+    /// it to one relay's unit (creating its row with
+    /// `recheck_completed_at_seconds = NULL` if it did not exist yet). A pass
+    /// already due or running keeps whatever it would check below
+    /// `from_seconds`. Each pass's revision is bumped, so a quantum already
+    /// running records nothing over the request.
     pub fn make_recovery_recheck_due(
         &self,
         route: &TransportReconciliationRoute,
         relay: Option<&str>,
         from_seconds: Option<u64>,
     ) -> StorageResult<()> {
-        recheck_due_tx(&*self.lock()?, Some(route), relay, from_seconds)
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if let Some(relay) = relay {
+                ensure_unit_tx(&conn, route, relay, None)?;
+            }
+            recheck_due_tx(&conn, Some(route), relay, from_seconds)
+        })
     }
 
     /// One unit's state, if the runner has touched it.
