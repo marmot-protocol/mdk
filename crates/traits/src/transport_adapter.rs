@@ -16,6 +16,7 @@ use crate::types::{EpochId, GroupId, MemberId, MessageId};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 
 /// Transport-specific endpoint label.
 ///
@@ -2399,39 +2400,23 @@ pub trait TransportAdapter: Send + Sync {
     /// the adapter has shut down and will not produce more deliveries.
     async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError>;
 
-    /// The size class of `message` as this transport sends it, for the
-    /// sender's audit. Sends nothing. An adapter that does not measure its
-    /// events returns `None`.
-    fn event_size_class(&self, _message: &TransportMessage) -> Option<EventSizeClass> {
+    /// The byte length of `message` as this transport sends it: what relay
+    /// size limits are measured in. Sends nothing. An adapter that does not
+    /// measure its events returns `None`.
+    fn event_len(&self, _message: &TransportMessage) -> Option<usize> {
         None
     }
 
-    /// The size class of `message` when [`Self::publish`] would refuse it,
-    /// unsent, on every endpoint of `target` it would send to, because it is
-    /// over each one's known size limit. Sends nothing.
-    ///
-    /// A publication owner asks this before recording a fanout, so a change
-    /// whose artifact fits none of its relays is refused before any of it is
-    /// sent. `None` when an endpoint the adapter would send to has no known
-    /// limit or fits the message, and when it would send to none, since the
-    /// publish then fails for another reason. An adapter that knows no limits
-    /// returns `None`.
-    async fn size_class_over_known_limits(
-        &self,
-        _message: &TransportMessage,
-        _target: &TransportPublishTarget,
-    ) -> Option<EventSizeClass> {
-        None
-    }
+    /// Look up, and cache for [`Self::event_size_limits`], the size limits of
+    /// `endpoints` (mdk#3499). A session awaits this before a command whose
+    /// size checks read those limits, so no check waits on the network. A
+    /// lookup that fails leaves its limit unknown. The default does nothing.
+    async fn warm_event_limits(&self, _endpoints: &[TransportEndpoint]) {}
 
-    /// The size class of an event of `event_len` bytes that fits none of the
-    /// endpoints of `target` its publish would reach, or `None`.
-    async fn size_class_over_event_len(
-        &self,
-        _event_len: usize,
-        _target: &TransportPublishTarget,
-    ) -> Option<EventSizeClass> {
-        None
+    /// The size limits this adapter has cached, read without I/O (mdk#3499).
+    /// The default knows no limit.
+    fn event_size_limits(&self) -> Arc<dyn EventSizeLimits> {
+        Arc::new(UnknownEventSizeLimits)
     }
 
     /// The endpoints of `target` that [`Self::publish_commit`] would refuse
@@ -2497,15 +2482,61 @@ pub enum TransportReadBack {
     NoAnswer,
 }
 
+/// The event size limits an adapter has cached
+/// ([`TransportAdapter::event_size_limits`]). Reads never fetch, so a size
+/// check made while a command runs waits on nothing (mdk#3499).
+pub trait EventSizeLimits: Send + Sync {
+    /// The endpoint's cached limit in event bytes, as
+    /// [`TransportAdapter::event_len`] measures them; `None` when unknown.
+    /// Never fetches.
+    fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize>;
+
+    /// The endpoints of `target` a publish sends to, named as
+    /// [`Self::max_event_bytes`] reads them. An endpoint left out is one the
+    /// adapter never sends to, so its limit decides nothing. The default is
+    /// every endpoint of `target`.
+    fn publish_endpoints(&self, target: &TransportPublishTarget) -> Vec<TransportEndpoint> {
+        target.endpoints().to_vec()
+    }
+}
+
+impl dyn EventSizeLimits + '_ {
+    /// The size class of an event of `event_len` bytes when it is over the
+    /// cached limit of every endpoint of `target` a publish would reach: the
+    /// publish would refuse it everywhere, unsent. `None` when one of them
+    /// fits it or has an unknown limit, and when a publish reaches none,
+    /// since it then fails for another reason.
+    pub fn size_class_over(
+        &self,
+        event_len: usize,
+        target: &TransportPublishTarget,
+    ) -> Option<EventSizeClass> {
+        let endpoints = self.publish_endpoints(target);
+        let fits_one = endpoints.iter().any(|endpoint| {
+            self.max_event_bytes(endpoint)
+                .is_none_or(|limit| event_len <= limit)
+        });
+        (!endpoints.is_empty() && !fits_one).then(|| EventSizeClass::of_bytes(event_len))
+    }
+}
+
+/// [`EventSizeLimits`] that knows no limit.
+struct UnknownEventSizeLimits;
+
+impl EventSizeLimits for UnknownEventSizeLimits {
+    fn max_event_bytes(&self, _endpoint: &TransportEndpoint) -> Option<usize> {
+        None
+    }
+}
+
 /// Judges a founding create's Welcomes before the engine writes anything
 /// (mdk#2334). The engine refuses the create with
-/// [`crate::EngineError::EventTooLarge`] when this names a size class.
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+/// [`crate::EngineError::EventTooLarge`] when this names a size class. It
+/// reads cached limits only, so the create waits on no I/O (mdk#3499).
 pub trait WelcomeSizeCheck: Send + Sync {
     /// The size class of the first of `welcomes` that fits none of the
     /// endpoints its sealed publish would reach, or `None` when each fits one.
-    async fn oversized_welcome(&self, welcomes: &[OutboundWelcome]) -> Option<EventSizeClass>;
+    fn oversized_welcome(&self, welcomes: &[OutboundWelcome]) -> Option<EventSizeClass>;
 }
 
 fn envelope_label(envelope: &TransportEnvelope) -> &'static str {

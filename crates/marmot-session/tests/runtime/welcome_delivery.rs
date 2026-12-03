@@ -491,10 +491,12 @@ async fn a_too_large_welcome_is_named_and_its_sibling_invitee_is_withdrawn() {
         withdrawn,
         [
             (member_ref(&carol), "withdrawn".to_owned(), None),
+            // The adapter refuses any size there, so the class is the sealed
+            // Welcome's own.
             (
                 member_ref(&dave),
                 "welcome_too_large".to_owned(),
-                Some("from_64_to_128_kib".to_owned())
+                Some("under_64_kib".to_owned())
             ),
         ]
         .into_iter()

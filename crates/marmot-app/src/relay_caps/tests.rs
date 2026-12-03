@@ -478,6 +478,43 @@ async fn the_message_limit_shares_the_caps_document() {
     }
 }
 
+/// mdk#3499: the cached event limit fetches nothing. Before a lookup it is the
+/// configured limit, or unknown; after one, the advertised limit counts too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cached_event_limit_holds_what_a_lookup_fetched() {
+    use cgka_traits::TransportEndpoint;
+    use transport_nostr::RelayEventLimits as _;
+
+    let server = DocumentServer::start(Reply::Document {
+        status: 200,
+        body: r#"{"limitation":{"max_message_length":131072}}"#.to_owned(),
+    })
+    .await;
+    let advertising = TransportEndpoint(server.relay("/"));
+    let configured = TransportEndpoint(server.relay("/configured"));
+    let limits = crate::relay_event_limits::AppRelayEventLimits::new(
+        &[crate::RelayEventLimit {
+            relay: configured.as_str().to_owned(),
+            max_event_bytes: 1_000_000,
+        }],
+        cache_with(no_dns()),
+        transport_nostr::RelaySafetyPolicy::with_allow_loopback(true),
+    );
+
+    assert_eq!(limits.cached_max_event_bytes(&advertising), None);
+    assert_eq!(limits.cached_max_event_bytes(&configured), Some(1_000_000));
+    assert_eq!(server.connections(), 0, "a cached read fetches nothing");
+
+    // The plane's warm-up looks a limit up as for an event no limit admits.
+    assert_eq!(
+        limits.max_event_bytes(&advertising, usize::MAX).await,
+        Some(131_062)
+    );
+    assert_eq!(server.connections(), 1);
+    assert_eq!(limits.cached_max_event_bytes(&advertising), Some(131_062));
+    assert_eq!(server.connections(), 1);
+}
+
 /// mdk#2332 (D9): a relay document that times out or is missing gives a
 /// commit over the 64 KiB floor no limit, so the relay's connection decides:
 /// one the device cannot connect to holds the commit unsent and retryable, and

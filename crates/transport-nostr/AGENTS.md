@@ -26,7 +26,7 @@ drop: storage imports loss by count, so a token's count must cover every drop un
 | `src/lib.rs` | `MarmotRelayPlane`: relay sessions, per-account delivery queues and publish clients, notification forwarding, native replay admission bridge, publish accounting, `nostr_builder()`. |
 | `src/delivery_spill.rs` | The plane's side of the durable overflow tail: when a full queue spills and how it reports the disposition. |
 | `src/directory.rs` | Directory fetches (plain, strict, public, inspection) and live directory subscriptions. |
-| `src/known_limits.rs` | `RelayEventLimits` and the one refusal of relays an event is over the known limit of, shared by the adapter's publish and `KnownLimitPublishClient`, which wraps every account publisher. |
+| `src/known_limits.rs` | `RelayEventLimits` and the one refusal of relays an event is over the known limit of, shared by the adapter's publish and `KnownLimitPublishClient`, which wraps every account publisher; `CachedEventLimits`, the adapter's I/O-free `event_size_limits` that a session's size checks read after `warm_event_limits` (mdk#3499). |
 | `src/read_back.rs` | `read_back`, a pending commit's exact-event read (mdk#2332), and its per-account, per-relay hourly cap. |
 | `src/safety.rs` | `RelaySafetyPolicy`: the host-safety chokepoint every relay endpoint passes before a connect. |
 | `src/telemetry.rs` | Relay telemetry snapshots and the export rollup. |
