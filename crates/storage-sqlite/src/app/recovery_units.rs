@@ -2945,6 +2945,43 @@ impl SqliteAppStorage {
         })
     }
 
+    /// Charge fetched wire bytes from one multi-`#h` batch request to the
+    /// account's rolling hour once (`total_account_bytes`) and to each
+    /// participating group route's rolling hour (`route_bytes`, `Inbox` exempt)
+    /// in a single transaction.
+    ///
+    /// Decouples batch wire-byte charging from per-route slice staging so
+    /// proven batches retain the exact single account total even if one
+    /// sibling's subsequent stage/settle transaction fails, and capped/saturated
+    /// fallback batches attribute their wire bytes to the contributing routes
+    /// instead of blaming primary route A's route quota.
+    pub fn charge_recovery_batch_bytes(
+        &self,
+        total_account_bytes: u64,
+        route_bytes: &[(&TransportReconciliationRoute, u64)],
+        now_seconds: u64,
+    ) -> StorageResult<()> {
+        let has_route_bytes = route_bytes.iter().any(|(route, bytes)| {
+            !matches!(route, TransportReconciliationRoute::Inbox) && *bytes > 0
+        });
+        if total_account_bytes == 0 && !has_route_bytes {
+            return Ok(());
+        }
+        let minute = now_seconds / 60;
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if total_account_bytes > 0 {
+                budget_add_tx(&conn, minute, 0, total_account_bytes)?;
+            }
+            for &(route, bytes) in route_bytes {
+                if bytes > 0 {
+                    route_budget_add_tx(&conn, route, minute, 0, bytes)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Attempts and fetched event bytes spent by one route in the rolling hour
     /// ending now. `Inbox` is exempt and always reports zero.
     #[cfg(test)]

@@ -28,7 +28,7 @@ const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
     slow_route_backoff_streak: 4,
     slow_route_backoff_base_seconds: 30,
     slow_route_backoff_cap_seconds: 1_800,
-    max_route_attempts_per_hour: 240,
+    max_route_attempts_per_hour: 600,
     max_route_event_bytes_per_hour: 128 << 20,
 };
 
@@ -3736,6 +3736,64 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
             .unwrap()
             .is_empty(),
         "explicit repair rearm must clear all route pacing and route budgets"
+    );
+
+    // 10. `charge_recovery_batch_bytes`: zero no-op, single account total with
+    //     per-route shares (`Inbox` exempt), and account-only charging when
+    //     `route_bytes` is empty (e.g., `RelayFailed` mid-wire reads).
+    let usage_before_batch = app.recovery_account_usage(NOW + 40).unwrap();
+    app.charge_recovery_batch_bytes(0, &[(&slow_group, 0), (&inbox, 9_999)], NOW + 40)
+        .unwrap();
+    assert_eq!(
+        app.recovery_account_usage(NOW + 40).unwrap(),
+        usage_before_batch
+    );
+    assert_eq!(
+        app.recovery_route_usage(&slow_group, NOW + 40).unwrap(),
+        RecoveryAccountUsage::default()
+    );
+    app.charge_recovery_batch_bytes(
+        5_000,
+        &[
+            (&slow_group, 1_500),
+            (&byte_noisy_group, 3_500),
+            (&inbox, 999),
+        ],
+        NOW + 40,
+    )
+    .unwrap();
+    assert_eq!(
+        app.recovery_account_usage(NOW + 40).unwrap().event_bytes,
+        usage_before_batch.event_bytes + 5_000
+    );
+    assert_eq!(
+        app.recovery_route_usage(&slow_group, NOW + 40)
+            .unwrap()
+            .event_bytes,
+        1_500
+    );
+    assert_eq!(
+        app.recovery_route_usage(&byte_noisy_group, NOW + 40)
+            .unwrap()
+            .event_bytes,
+        3_500
+    );
+    assert_eq!(
+        app.recovery_route_usage(&inbox, NOW + 40)
+            .unwrap()
+            .event_bytes,
+        0
+    );
+    app.charge_recovery_batch_bytes(700, &[], NOW + 40).unwrap();
+    assert_eq!(
+        app.recovery_account_usage(NOW + 40).unwrap().event_bytes,
+        usage_before_batch.event_bytes + 5_700
+    );
+    assert_eq!(
+        app.recovery_route_usage(&slow_group, NOW + 40)
+            .unwrap()
+            .event_bytes,
+        1_500
     );
 }
 

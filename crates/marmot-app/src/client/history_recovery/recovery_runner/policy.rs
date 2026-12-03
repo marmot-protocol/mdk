@@ -49,7 +49,12 @@ pub(crate) const RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES: u64 = 1024 * 1024;
 pub(crate) const RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS: u64 = 60;
 /// Quanta per rolling hour a single group route may spend before pausing only
 /// itself until its oldest minute bucket rolls off. `Inbox` is exempt.
-pub(crate) const RUNNER_ROUTE_MAX_QUANTA_PER_HOUR: u64 = 240;
+///
+/// Set to `600` (`1/12` of [`RUNNER_MAX_QUANTA_PER_HOUR`]) so a continuous
+/// 10-second single-lane healthy backfill (`<= 360` quanta/hour) never hits
+/// the route attempt cap while idle, whereas fast 1-second runaway loops still
+/// isolate cleanly to the offending route.
+pub(crate) const RUNNER_ROUTE_MAX_QUANTA_PER_HOUR: u64 = 600;
 /// Fetched event bytes per rolling hour a single group route may spend before
 /// pausing only itself until its oldest minute bucket rolls off. `Inbox` is
 /// exempt.

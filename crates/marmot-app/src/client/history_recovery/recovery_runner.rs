@@ -1074,6 +1074,11 @@ struct SingleDebtSettle {
     fetch_audit: Option<audit::FetchAudit>,
     report: quantum::QuantumReport,
     peer_keys: Vec<UnitKey>,
+    /// Pre-attributed wire bytes from a fallback or failed multi-`#h` batch
+    /// (`(total_account_bytes, per_route_shares)`), charged once in
+    /// `settle_single_debt` so noisy batch peers spend their own route quota
+    /// without blaming primary route A or double-charging the account.
+    batch_charge: Option<(u64, Vec<(TransportReconciliationRoute, u64)>)>,
     end: marmot_forensics::RecoveryRunnerFetchEnd,
     started: Instant,
     would_not_compare: bool,
@@ -1136,6 +1141,7 @@ impl<H: RunnerHost> LaneContext<H> {
             fetch_audit,
             report,
             peer_keys,
+            batch_charge,
             end,
             started: _,
             would_not_compare,
@@ -1147,6 +1153,18 @@ impl<H: RunnerHost> LaneContext<H> {
             .turn(move |turn| {
                 for peer_key in &peer_keys {
                     open.refund_one(peer_key, turn.app, &policy.unit, turn.now);
+                }
+                if let Some((batch_bytes, route_bytes)) = &batch_charge {
+                    let route_refs: Vec<(&TransportReconciliationRoute, u64)> = route_bytes
+                        .iter()
+                        .map(|(route, bytes)| (route, *bytes))
+                        .collect();
+                    if let Err(error) =
+                        turn.app
+                            .charge_recovery_batch_bytes(*batch_bytes, &route_refs, turn.now)
+                    {
+                        log_failure("batch_charge_bytes", error);
+                    }
                 }
                 let settled = quantum::settle(turn, &plan, &report, &policy);
                 finish_settled_debt(
@@ -1195,6 +1213,7 @@ impl<H: RunnerHost> LaneContext<H> {
         meta: LaneMeta,
         entries: Vec<select::BegunBatchEntry>,
         audits: Vec<Option<audit::FetchAudit>>,
+        batch_bytes: u64,
         staged_routes: Vec<quantum::BatchRouteStage>,
         started: Instant,
     ) -> LaneOutcome {
@@ -1212,6 +1231,29 @@ impl<H: RunnerHost> LaneContext<H> {
         let Some(settled_units) = self
             .host
             .turn(move |turn| {
+                // Charge the single wire-byte total and each route's attributed
+                // share once before per-route stage/settle transactions so a
+                // partial sibling storage fault never drops bytes from the
+                // account budget and never double-charges surviving siblings.
+                let batch_bytes_charged = if batch_bytes > 0 {
+                    let route_refs: Vec<(&TransportReconciliationRoute, u64)> = entries
+                        .iter()
+                        .zip(&staged_routes)
+                        .map(|(entry, stage)| (&entry.plan.key.route, stage.fetched_bytes))
+                        .collect();
+                    match turn
+                        .app
+                        .charge_recovery_batch_bytes(batch_bytes, &route_refs, turn.now)
+                    {
+                        Ok(()) => true,
+                        Err(error) => {
+                            log_failure("batch_charge_bytes", error);
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
                 let mut results = Vec::with_capacity(entries.len());
                 for (index, (((entry, staged_input), fetch_audit), raced)) in entries
                     .into_iter()
@@ -1224,6 +1266,7 @@ impl<H: RunnerHost> LaneContext<H> {
                         turn,
                         &entry.plan,
                         &staged_input,
+                        batch_bytes_charged,
                         &policy,
                     );
                     match res {
@@ -1265,7 +1308,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 answers: 1,
                                 rate_limited: false,
                                 unstaged_bytes: 0,
-                                fetched_bytes: 0,
+                                fetched_bytes: staged_input.fetched_bytes,
                                 newly_covered_seconds: 0,
                                 proved_seconds: staged_input.proved_seconds,
                                 proved_events: staged_input.proved_events,
@@ -1427,6 +1470,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 fetch_audit,
                 report,
                 peer_keys: Vec::new(),
+                batch_charge: None,
                 end,
                 started,
                 would_not_compare,
@@ -1575,83 +1619,106 @@ impl<H: RunnerHost> LaneContext<H> {
         })
         .await;
 
-        let (primary_entry, primary_audit, peer_keys, report, batch_suppression) = match execution {
-            quantum::BatchExecution::Proven {
-                routes: staged_routes,
-            } => {
-                return self
-                    .settle_proven_batch(meta, entries, audits, staged_routes, started)
-                    .await;
-            }
-            quantum::BatchExecution::FallbackToPrimary {
-                batch_bytes,
-                batch_requests,
-                batch_answers,
-                batch_events,
-                rate_limited: batch_rate_limited,
-                observed_cap: batch_observed_cap,
-                suppression,
-            } => {
-                let mut primary_entry = entries.remove(0);
-                let primary_audit = audits.remove(0);
-                let peer_keys: Vec<UnitKey> =
-                    entries.into_iter().map(|entry| entry.plan.key).collect();
-                if let Some(cap) = batch_observed_cap {
-                    primary_entry.plan.observed_cap =
-                        primary_entry.plan.observed_cap.max(Some(cap));
+        let (primary_entry, primary_audit, peer_keys, report, batch_suppression, batch_charge) =
+            match execution {
+                quantum::BatchExecution::Proven {
+                    batch_bytes,
+                    routes: staged_routes,
+                } => {
+                    return self
+                        .settle_proven_batch(
+                            meta,
+                            entries,
+                            audits,
+                            batch_bytes,
+                            staged_routes,
+                            started,
+                        )
+                        .await;
                 }
-                // Run ordinary single-route sweep on primary within the
-                // remaining quantum deadline.
-                let mut report = run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
-                    let plan = &primary_entry.plan;
-                    async move { quantum::run(&*self.host, plan, deadline, &preempt, &policy).await }
-                })
-                .await;
-                report.requests = report.requests.saturating_add(batch_requests);
-                report.answers = report.answers.saturating_add(batch_answers);
-                report.events_fetched = report.events_fetched.saturating_add(batch_events);
-                report.unstaged_bytes = report.unstaged_bytes.saturating_add(batch_bytes);
-                report.fetched_bytes = report.fetched_bytes.saturating_add(batch_bytes);
-                if batch_rate_limited && report.answers == batch_answers {
-                    report.rate_limited = true;
+                quantum::BatchExecution::FallbackToPrimary {
+                    batch_bytes,
+                    primary_batch_bytes,
+                    route_bytes,
+                    batch_requests,
+                    batch_answers,
+                    batch_events,
+                    rate_limited: batch_rate_limited,
+                    observed_cap: batch_observed_cap,
+                    suppression,
+                } => {
+                    let mut primary_entry = entries.remove(0);
+                    let primary_audit = audits.remove(0);
+                    let peer_keys: Vec<UnitKey> =
+                        entries.into_iter().map(|entry| entry.plan.key).collect();
+                    if let Some(cap) = batch_observed_cap {
+                        primary_entry.plan.observed_cap =
+                            primary_entry.plan.observed_cap.max(Some(cap));
+                    }
+                    // Run ordinary single-route sweep on primary within the
+                    // remaining quantum deadline.
+                    let mut report =
+                        run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
+                            let plan = &primary_entry.plan;
+                            async move {
+                                quantum::run(&*self.host, plan, deadline, &preempt, &policy).await
+                            }
+                        })
+                        .await;
+                    report.requests = report.requests.saturating_add(batch_requests);
+                    report.answers = report.answers.saturating_add(batch_answers);
+                    report.events_fetched = report.events_fetched.saturating_add(batch_events);
+                    report.fetched_bytes = report.fetched_bytes.saturating_add(primary_batch_bytes);
+                    if batch_rate_limited && report.answers == batch_answers {
+                        report.rate_limited = true;
+                    }
+                    let batch_charge = (batch_bytes > 0).then_some((batch_bytes, route_bytes));
+                    (
+                        primary_entry,
+                        primary_audit,
+                        peer_keys,
+                        report,
+                        suppression,
+                        batch_charge,
+                    )
                 }
-                (primary_entry, primary_audit, peer_keys, report, suppression)
-            }
-            quantum::BatchExecution::RelayFailed {
-                end,
-                batch_bytes,
-                batch_requests,
-                rate_limited,
-            } => {
-                let primary_entry = entries.remove(0);
-                let primary_audit = audits.remove(0);
-                let peer_keys: Vec<UnitKey> =
-                    entries.into_iter().map(|entry| entry.plan.key).collect();
-                let report = quantum::QuantumReport {
+                quantum::BatchExecution::RelayFailed {
                     end,
-                    requests: batch_requests,
-                    answers: 0,
+                    batch_bytes,
+                    batch_requests,
                     rate_limited,
-                    unstaged_bytes: batch_bytes,
-                    fetched_bytes: batch_bytes,
-                    newly_covered_seconds: 0,
-                    proved_seconds: 0,
-                    proved_events: 0,
-                    events_fetched: 0,
-                    events_staged: 0,
-                    delta: primary_entry.plan.delta,
-                    observed_cap: primary_entry.plan.observed_cap,
-                    stop: None,
-                };
-                (
-                    primary_entry,
-                    primary_audit,
-                    peer_keys,
-                    report,
-                    quantum::BatchSuppression::None,
-                )
-            }
-        };
+                } => {
+                    let primary_entry = entries.remove(0);
+                    let primary_audit = audits.remove(0);
+                    let peer_keys: Vec<UnitKey> =
+                        entries.into_iter().map(|entry| entry.plan.key).collect();
+                    let report = quantum::QuantumReport {
+                        end,
+                        requests: batch_requests,
+                        answers: 0,
+                        rate_limited,
+                        unstaged_bytes: 0,
+                        fetched_bytes: 0,
+                        newly_covered_seconds: 0,
+                        proved_seconds: 0,
+                        proved_events: 0,
+                        events_fetched: 0,
+                        events_staged: 0,
+                        delta: primary_entry.plan.delta,
+                        observed_cap: primary_entry.plan.observed_cap,
+                        stop: None,
+                    };
+                    let batch_charge = (batch_bytes > 0).then_some((batch_bytes, Vec::new()));
+                    (
+                        primary_entry,
+                        primary_audit,
+                        peer_keys,
+                        report,
+                        quantum::BatchSuppression::None,
+                        batch_charge,
+                    )
+                }
+            };
         let report = preempted_by_transport_stop(&*self.host, report);
         let end = audit::sweep_end(report.end);
         self.settle_single_debt(SingleDebtSettle {
@@ -1661,6 +1728,7 @@ impl<H: RunnerHost> LaneContext<H> {
             fetch_audit: primary_audit,
             report,
             peer_keys,
+            batch_charge,
             end,
             started,
             would_not_compare: false,

@@ -6,7 +6,7 @@
 
 ### Added
 
-- Added `RecoveryRoutePacing`, `RecoveryRoutePacingUpdate` (`Unchanged`, `DemoteOnly`, `Slow`, `Reset`), and `RecoveryRouteSchedule` plus `SqliteAppStorage::settle_recovery_unit_with_pacing`, `settle_recovery_recheck_with_pacing`, `clear_recovery_route_pacing_and_budget`, `recovery_route_schedule`, and constant-statement (2 SQL statements) bulk `recovery_route_schedules`. Per-route attempts, event bytes, and slow pacing update inside existing begin/stage/settle transactions with `Inbox` exempt, prune alongside `account_recovery_budget`, and clear on `rearm_all_recovery_units`, `clear_recovery_route_pacing_and_budget`, `forget_group_local`, and ended-route `retire_gone_recovery_units`.
+- Added `RecoveryRoutePacing`, `RecoveryRoutePacingUpdate` (`Unchanged`, `DemoteOnly`, `Slow`, `Reset`), and `RecoveryRouteSchedule` plus `SqliteAppStorage::settle_recovery_unit_with_pacing`, `settle_recovery_recheck_with_pacing`, `charge_recovery_batch_bytes`, `clear_recovery_route_pacing_and_budget`, `recovery_route_schedule`, and constant-statement (2 SQL statements) bulk `recovery_route_schedules`. Per-route attempts, event bytes, and slow pacing update inside existing begin/stage/settle transactions with `Inbox` exempt, prune alongside `account_recovery_budget`, and clear on `rearm_all_recovery_units`, `clear_recovery_route_pacing_and_budget`, `forget_group_local`, and ended-route `retire_gone_recovery_units`.
 - Added `SqliteAppStorage::recovery_given_up_epoch_gaps` and `SqliteAppStorage::recovery_epoch_gap_given_up` to identify parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and user-dismissed (`retired = 1`) Gen-3 epoch-gap rows.
 
 ### Changed

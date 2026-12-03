@@ -32,7 +32,7 @@ const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
     slow_route_backoff_streak: 4,
     slow_route_backoff_base_seconds: 30,
     slow_route_backoff_cap_seconds: 1_800,
-    max_route_attempts_per_hour: 240,
+    max_route_attempts_per_hour: 600,
     max_route_event_bytes_per_hour: 128 << 20,
 };
 

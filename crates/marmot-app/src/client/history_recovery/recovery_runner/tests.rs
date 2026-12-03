@@ -3945,7 +3945,7 @@ fn recovery_runner_policy_holds_the_starting_values() {
             policy.unit.max_route_attempts_per_hour,
             policy.unit.max_route_event_bytes_per_hour,
         ),
-        (2, 4, 30, 30 * 60, 1024 * 1024, 60, 240, 128 * 1024 * 1024)
+        (2, 4, 30, 30 * 60, 1024 * 1024, 60, 600, 128 * 1024 * 1024)
     );
     assert_eq!(
         (
@@ -6768,6 +6768,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
         let (g1, g2, g3) = (group(1), group(2), group(3));
         let ev1 = event([1; 32], floor + 120);
         let ev2 = event([2; 32], floor + 240);
+        let expected_batch_bytes = (ev1.as_json().len() + ev2.as_json().len()) as u64;
         let relay = ModelRelay::new(RELAY, caps(500, false))
             .with_events(vec![ev1, ev2])
             .with_group_batching()
@@ -6824,9 +6825,9 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
             usage.attempts, 3,
             "failed settle retains its rolling-hour attempt charge so repeated local faults still trip the breaker"
         );
-        assert!(
-            usage.event_bytes > 0,
-            "batch fetched bytes must still be charged once on a settled sibling"
+        assert_eq!(
+            usage.event_bytes, expected_batch_bytes,
+            "batch fetched bytes must preserve the exact single total even when sibling g2 fails"
         );
 
         // Once the fault clears and local backoff elapses, g2's next begin
@@ -6861,6 +6862,7 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
         let floor = t0 - HOUR;
         let (g1, g2) = (group(1), group(2));
         let ev2 = event([2; 32], floor + 180);
+        let expected_batch_bytes = ev2.as_json().len() as u64;
         let relay = ModelRelay::new(RELAY, caps(500, false))
             .with_events(vec![ev2])
             .with_group_batching()
@@ -6899,9 +6901,9 @@ async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and
         assert!(!open.contains(&unit_key(&g2, RELAY)));
         let usage = account.app.recovery_account_usage(clock.now()).unwrap();
         assert_eq!(usage.attempts, 2);
-        assert!(
-            usage.event_bytes > 0,
-            "sibling g2 must inherit and commit batch fetched bytes when primary g1 fails"
+        assert_eq!(
+            usage.event_bytes, expected_batch_bytes,
+            "batch fetched bytes must preserve the exact single total when primary g1 fails"
         );
 
         // Stop-time refund reclaims g1's open attempt once storage recovers.
@@ -7903,98 +7905,256 @@ async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
     assert!(account.debt(&noisy_bytes, OTHER_RELAY, t0 - 1).is_empty());
 }
 
-/// A proven multi-`#h` quiet-sweep batch must split fetched wire bytes across
-/// routes proportionally to their demultiplexed events (preserving the exact
-/// single account total), so healthy primary route A neither spends its route
-/// byte quota nor gets classified low-yield for noisy peer B's events.
+/// Both proven and saturated (`FallbackToPrimary`) multi-`#h` quiet-sweep
+/// batches must split fetched wire bytes across routes proportionally to their
+/// demultiplexed events (preserving the exact single account total), so healthy
+/// primary route A neither spends its route byte quota nor gets classified
+/// low-yield for noisy peer B's events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
+    let make_peer_event = |id_byte: u8, at: u64| {
+        Event::new(
+            EventId::from_byte_array([id_byte; 32]),
+            *PUBKEY,
+            Timestamp::from_secs(at),
+            Kind::from(GROUP_MESSAGE_KIND),
+            [Tag::parse(["h", hex::encode([2u8; 32]).as_str()]).unwrap()],
+            "x".repeat(2_048),
+            Signature::from_byte_array([1; 64]),
+        )
+    };
+
+    // Phase 1: Proven multi-`#h` batch containing only peer B's large event.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        // 30s window (< 60s low-yield threshold) so peer B's large event triggers
+        // both its per-route byte cap and low-yield slow classification while
+        // primary A (0 events) remains untouched.
+        let floor = t0 - 30;
+        let healthy_primary = group(1);
+        let noisy_peer = group(2);
+
+        let peer_event = make_peer_event(0x42, floor + 10);
+        let peer_event_bytes = peer_event.as_json().len() as u64;
+
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![peer_event])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![
+                required(&healthy_primary, &[RELAY]),
+                required(&noisy_peer, &[RELAY]),
+            ],
+            &[&relay],
+        );
+        for route in [&healthy_primary, &noisy_peer] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+
+        let mut policy = test_policy();
+        policy.unit.max_route_event_bytes_per_hour = peer_event_bytes;
+        policy.unit.max_event_bytes_per_hour = peer_event_bytes * 100;
+        policy.slow_route_low_yield_bytes = peer_event_bytes;
+        policy.slow_route_low_yield_max_new_seconds = 60;
+
+        let (mut runner, _handle) = runner(&host, policy);
+        let summary = ran(runner.step().await);
+        assert_eq!(summary.key.route, healthy_primary);
+        assert_eq!(summary.quanta, 2);
+        assert_eq!(relay.batch_queries().len(), 1);
+        assert!(relay.queries().is_empty());
+
+        // Account receives the exact single batch total (no double charging).
+        let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(account_usage.event_bytes, peer_event_bytes);
+
+        // Healthy primary A (0 matched events) spends 0 route bytes and is neither
+        // paused nor marked slow.
+        let primary_sched = account
+            .app
+            .recovery_route_schedule(&healthy_primary, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(
+            primary_sched.paused_until_seconds, None,
+            "healthy primary A must not inherit noisy peer B's batched bytes"
+        );
+        assert_eq!(
+            primary_sched.pacing.slow_streak, 0,
+            "healthy primary A must not be classified low-yield for peer B's events"
+        );
+
+        // Noisy peer B receives all batched bytes -> pauses at its route byte cap
+        // AND increments `slow_streak` for low-yield `< 60s` coverage.
+        let peer_sched = account
+            .app
+            .recovery_route_schedule(&noisy_peer, &policy.unit, clock.now())
+            .unwrap();
+        assert!(
+            peer_sched
+                .paused_until_seconds
+                .is_some_and(|until| until > clock.now()),
+            "noisy peer B must be charged its demultiplexed batched bytes"
+        );
+        assert_eq!(
+            peer_sched.pacing.slow_streak, 1,
+            "noisy peer B must be classified low-yield from its own demultiplexed bytes"
+        );
+    }
+
+    // Phase 2: Saturated (`FallbackToPrimary`) multi-`#h` batch where noisy
+    // peer B fills the relay cap (`received == cap == 2`) and primary A falls
+    // back to a single-route sweep returning 0 events. Peer B must receive the
+    // saturated batch's route byte charge while primary A stays unpaused and
+    // non-slow, and the account records the exact single batch byte total.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        let floor = t0 - 30;
+        let healthy_primary = group(1);
+        let noisy_peer = group(2);
+
+        let peer_ev1 = make_peer_event(0x51, floor + 10);
+        let peer_ev2 = make_peer_event(0x52, floor + 20);
+        let total_peer_bytes = (peer_ev1.as_json().len() + peer_ev2.as_json().len()) as u64;
+
+        let relay = ModelRelay::new(RELAY, caps(2, false))
+            .with_events(vec![peer_ev1, peer_ev2])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![
+                required(&healthy_primary, &[RELAY]),
+                required(&noisy_peer, &[RELAY]),
+            ],
+            &[&relay],
+        );
+        for route in [&healthy_primary, &noisy_peer] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+
+        let mut policy = test_policy();
+        policy.unit.max_route_event_bytes_per_hour = total_peer_bytes;
+        policy.unit.max_event_bytes_per_hour = total_peer_bytes * 100;
+        policy.slow_route_low_yield_bytes = total_peer_bytes;
+        policy.slow_route_low_yield_max_new_seconds = 60;
+
+        let (mut runner, _handle) = runner(&host, policy);
+        let summary = ran(runner.step().await);
+        assert_eq!(summary.key.route, healthy_primary);
+        assert_eq!(summary.outcome, Outcome::Advanced);
+        assert_eq!(relay.batch_queries().len(), 1);
+        assert_eq!(
+            relay.queries().len(),
+            1,
+            "saturated batch must fall back to a single-route sweep on primary A"
+        );
+        assert!(account.debt(&healthy_primary, RELAY, t0 - 1).is_empty());
+
+        let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(
+            account_usage.event_bytes, total_peer_bytes,
+            "saturated fallback batch must charge the exact single wire total to the account"
+        );
+        assert_eq!(
+            account
+                .app
+                .recovery_account_paused_until(&policy.unit, clock.now())
+                .unwrap(),
+            None
+        );
+
+        let primary_sched = account
+            .app
+            .recovery_route_schedule(&healthy_primary, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(
+            primary_sched.paused_until_seconds, None,
+            "healthy primary A must not absorb noisy peer B's saturated batch bytes on fallback"
+        );
+        assert_eq!(
+            primary_sched.pacing.slow_streak, 0,
+            "healthy primary A must not be marked slow for noisy peer B's saturated batch"
+        );
+
+        let peer_sched = account
+            .app
+            .recovery_route_schedule(&noisy_peer, &policy.unit, clock.now())
+            .unwrap();
+        assert!(
+            peer_sched
+                .paused_until_seconds
+                .is_some_and(|until| until > clock.now()),
+            "noisy peer B must be charged its saturated batch bytes and pause at its route cap"
+        );
+    }
+}
+
+/// Explicit repair must clear route-level pacing and budget accumulated during
+/// its passes on EVERY post-rearm exit, including a transient storage failure
+/// reading the post-pass `repaired` verdict (`RepairEnd::Failed`), while
+/// keeping `account_recovery_budget` intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_clears_route_pacing_and_budget_even_on_verdict_failure() {
     let account = account();
     let clock = Clock::new();
     let t0 = clock.now();
-    // 30s window (< 60s low-yield threshold) so peer B's large event triggers
-    // both its per-route byte cap and low-yield slow classification while
-    // primary A (0 events) remains untouched.
-    let floor = t0 - 30;
-    let healthy_primary = group(1);
-    let noisy_peer = group(2);
-
-    let big_payload = "x".repeat(2_048);
-    let peer_event = Event::new(
-        EventId::from_byte_array([0x42; 32]),
-        *PUBKEY,
-        Timestamp::from_secs(floor + 10),
-        Kind::from(GROUP_MESSAGE_KIND),
-        [Tag::parse(["h", hex::encode([2u8; 32]).as_str()]).unwrap()],
-        big_payload,
-        Signature::from_byte_array([1; 64]),
-    );
-    let peer_event_bytes = peer_event.as_json().len() as u64;
-
+    let route = group(1);
     let relay = ModelRelay::new(RELAY, caps(500, false))
-        .with_events(vec![peer_event])
-        .with_group_batching()
+        .reading_before_reply(2_048)
         .build();
     let host = TestHost::new(
         &account,
         &clock,
-        vec![
-            required(&healthy_primary, &[RELAY]),
-            required(&noisy_peer, &[RELAY]),
-        ],
+        vec![required(&route, &[RELAY])],
         &[&relay],
     );
-    for route in [&healthy_primary, &noisy_peer] {
-        account.goal(route, floor);
-        host.tails.stand(route, RELAY, t0);
-    }
+    host.tails.stand(&route, RELAY, t0);
 
     let mut policy = test_policy();
-    policy.unit.max_route_event_bytes_per_hour = peer_event_bytes;
-    policy.unit.max_event_bytes_per_hour = peer_event_bytes * 100;
-    policy.slow_route_low_yield_bytes = peer_event_bytes;
-    policy.slow_route_low_yield_max_new_seconds = 60;
+    policy.unit.max_route_event_bytes_per_hour = 2_048;
+    policy.unit.max_event_bytes_per_hour = 2_048 * 100;
+
+    // Debt turns during `repair`:
+    // 0: `rearm`
+    // 1: Step 1 `admit`
+    // 2: Step 1 `survey` -> runs 1 quantum spending route attempts & bytes
+    // 3: Step 2 `admit`
+    // 4: Step 2 `survey` -> nothing owed left, ends `run_pass_within`
+    // 5: verdict `repaired(turn, requested)` -> inject transient storage error
+    host.fail_debt_preparations(5, 1);
 
     let (mut runner, _handle) = runner(&host, policy);
-    let summary = ran(runner.step().await);
-    assert_eq!(summary.key.route, healthy_primary);
-    assert_eq!(summary.quanta, 2);
-    assert_eq!(relay.batch_queries().len(), 1);
-    assert!(relay.queries().is_empty());
-
-    // Account receives the exact single batch total (no double charging).
-    let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
-    assert_eq!(account_usage.event_bytes, peer_event_bytes);
-
-    // Healthy primary A (0 matched events) spends 0 route bytes and is neither
-    // paused nor marked slow.
-    let primary_sched = account
-        .app
-        .recovery_route_schedule(&healthy_primary, &policy.unit, clock.now())
-        .unwrap();
-    assert_eq!(
-        primary_sched.paused_until_seconds, None,
-        "healthy primary A must not inherit noisy peer B's batched bytes"
-    );
-    assert_eq!(
-        primary_sched.pacing.slow_streak, 0,
-        "healthy primary A must not be classified low-yield for peer B's events"
-    );
-
-    // Noisy peer B receives all batched bytes -> pauses at its route byte cap
-    // AND increments `slow_streak` for low-yield `< 60s` coverage.
-    let peer_sched = account
-        .app
-        .recovery_route_schedule(&noisy_peer, &policy.unit, clock.now())
-        .unwrap();
+    let bound = PassBound {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+        stop: CancellationToken::new(),
+        repair_until: None,
+    };
+    let end = runner.repair(&bound).await;
     assert!(
-        peer_sched
-            .paused_until_seconds
-            .is_some_and(|until| until > clock.now()),
-        "noisy peer B must be charged its demultiplexed batched bytes"
+        matches!(end, RepairEnd::Failed(_)),
+        "expected repair to exit via RepairEnd::Failed on transient verdict-read failure"
     );
-    assert_eq!(
-        peer_sched.pacing.slow_streak, 1,
-        "noisy peer B must be classified low-yield from its own demultiplexed bytes"
+    let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+    assert!(
+        account_usage.attempts >= 1 && account_usage.event_bytes >= 2_048,
+        "repair pass must have run and retained its account-wide budget charge, got {account_usage:?}"
+    );
+    assert!(
+        account
+            .app
+            .recovery_route_schedules(&policy.unit, clock.now())
+            .unwrap()
+            .is_empty(),
+        "repair must clear per-route pacing and budget even when exiting via RepairEnd::Failed"
     );
 }

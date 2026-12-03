@@ -37,6 +37,7 @@ use nostr::prelude::{Event, Kind};
 use storage_sqlite::{
     RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRoutePacingUpdate,
     RecoveryStagedSlice, RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
+    TransportReconciliationRoute,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -506,12 +507,25 @@ pub(super) enum BatchSuppression {
 /// routes on the same relay.
 pub(super) enum BatchExecution {
     /// The single batched REQ proved completeness (`received < cap`, `!more`).
-    Proven { routes: Vec<BatchRouteStage> },
+    /// `batch_bytes` is the exact single wire-byte total for the batch (equal
+    /// to the sum of per-route `fetched_bytes` shares).
+    Proven {
+        batch_bytes: u64,
+        routes: Vec<BatchRouteStage>,
+    },
     /// The batched REQ was capped/saturated, closed, or unsupported: ZERO
     /// seconds were certified. Fall back cleanly to per-route sweep on primary
     /// and refund peers as `Unanswered`.
+    ///
+    /// `route_bytes` carries the per-route attributed shares of `batch_bytes`
+    /// when a capped/saturated reply returned events (empty when no events were
+    /// returned or the relay closed/skipped batching). `primary_batch_bytes` is
+    /// the primary route's attributed share for low-yield classification and
+    /// audit reporting.
     FallbackToPrimary {
         batch_bytes: u64,
+        primary_batch_bytes: u64,
+        route_bytes: Vec<(TransportReconciliationRoute, u64)>,
         batch_requests: u32,
         batch_answers: u32,
         batch_events: u64,
@@ -520,8 +534,9 @@ pub(super) enum BatchExecution {
         suppression: BatchSuppression,
     },
     /// The relay failed to answer (unreachable, busy, cancelled, or deadline):
-    /// settle primary with this end (charging `batch_bytes` once) and refund
-    /// peers as `Unanswered`.
+    /// settle primary with this end (charging `batch_bytes` once to the account
+    /// budget without blaming primary's route quota) and refund peers as
+    /// `Unanswered`.
     RelayFailed {
         end: SweepEnd,
         batch_bytes: u64,
@@ -563,6 +578,8 @@ pub(super) async fn run_batch<H: RunnerHost>(
     if !metered.supports_group_batch_slice() {
         return BatchExecution::FallbackToPrimary {
             batch_bytes: 0,
+            primary_batch_bytes: 0,
+            route_bytes: Vec::new(),
             batch_requests: 0,
             batch_answers: 0,
             batch_events: 0,
@@ -583,6 +600,8 @@ pub(super) async fn run_batch<H: RunnerHost>(
         let SweepRoute::Group { nostr_group_id } = entry.plan.route else {
             return BatchExecution::FallbackToPrimary {
                 batch_bytes: 0,
+                primary_batch_bytes: 0,
+                route_bytes: Vec::new(),
                 batch_requests: 0,
                 batch_answers: 0,
                 batch_events: 0,
@@ -636,6 +655,8 @@ pub(super) async fn run_batch<H: RunnerHost>(
         None => {
             return BatchExecution::FallbackToPrimary {
                 batch_bytes: meter.bytes.into_inner(),
+                primary_batch_bytes: 0,
+                route_bytes: Vec::new(),
                 batch_requests: 0,
                 batch_answers: 0,
                 batch_events: 0,
@@ -671,6 +692,8 @@ pub(super) async fn run_batch<H: RunnerHost>(
         Some(SliceReply::Closed(_)) => {
             return BatchExecution::FallbackToPrimary {
                 batch_bytes: meter.bytes.into_inner(),
+                primary_batch_bytes: 0,
+                route_bytes: Vec::new(),
                 batch_requests: 1,
                 batch_answers: 0,
                 batch_events: 0,
@@ -691,11 +714,31 @@ pub(super) async fn run_batch<H: RunnerHost>(
         let learned_cap = (!more && caps.max_limit.is_none()).then_some(received_u32);
         let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
         let mut busy_groups: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut group_bytes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         for event in &events {
-            for group_id in matching_group_h_tags(event, &wanted) {
-                busy_groups.insert(group_id);
+            let matching = matching_group_h_tags(event, &wanted);
+            if !matching.is_empty() {
+                let bytes = event_bytes(std::slice::from_ref(event));
+                for group_id in matching {
+                    busy_groups.insert(group_id);
+                    let entry = group_bytes.entry(group_id).or_default();
+                    *entry = entry.saturating_add(bytes);
+                }
             }
         }
+        let batch_bytes = meter.bytes.into_inner();
+        let raw_weights: Vec<u64> = nostr_group_ids
+            .iter()
+            .map(|id| group_bytes.get(id).copied().unwrap_or(0))
+            .collect();
+        let route_shares = allocate_batch_bytes(batch_bytes, &raw_weights);
+        let primary_batch_bytes = route_shares.first().copied().unwrap_or(0);
+        let route_bytes: Vec<(TransportReconciliationRoute, u64)> = entries
+            .iter()
+            .zip(route_shares)
+            .filter(|(_, bytes)| *bytes > 0)
+            .map(|(entry, bytes)| (entry.plan.key.route.clone(), bytes))
+            .collect();
         let suppressed_units: Vec<UnitKey> = if busy_groups.is_empty() {
             entries.iter().map(|entry| entry.plan.key.clone()).collect()
         } else {
@@ -707,7 +750,9 @@ pub(super) async fn run_batch<H: RunnerHost>(
                 .collect()
         };
         return BatchExecution::FallbackToPrimary {
-            batch_bytes: meter.bytes.into_inner(),
+            batch_bytes,
+            primary_batch_bytes,
+            route_bytes,
             batch_requests: 1,
             batch_answers: 1,
             batch_events: meter.events.into_inner(),
@@ -803,15 +848,18 @@ pub(super) async fn run_batch<H: RunnerHost>(
         });
     }
 
-    let total_bytes = meter.bytes.into_inner();
+    let batch_bytes = meter.bytes.into_inner();
     for (route, bytes) in routes
         .iter_mut()
-        .zip(allocate_batch_bytes(total_bytes, &raw_weights))
+        .zip(allocate_batch_bytes(batch_bytes, &raw_weights))
     {
         route.fetched_bytes = bytes;
     }
 
-    BatchExecution::Proven { routes }
+    BatchExecution::Proven {
+        batch_bytes,
+        routes,
+    }
 }
 
 /// Extract distinct 32-byte `#h` tag values from a kind-445 event that belong
@@ -838,13 +886,25 @@ fn matching_group_h_tags(event: &Event, wanted: &BTreeSet<[u8; 32]>) -> Vec<[u8;
 
 /// Atomically stage and settle one route from a proven batched quiet sweep
 /// inside `SqliteAppStorage::with_transaction`.
+///
+/// When `bytes_already_charged` is `true`, the caller has already charged the
+/// batch's wire total and per-route shares via
+/// `SqliteAppStorage::charge_recovery_batch_bytes`, so `stage_recovery_slice`
+/// receives `fetched_bytes = 0` while `report.fetched_bytes` still carries this
+/// route's share for low-yield pacing and audit reporting.
 pub(super) fn stage_and_settle_batch_route(
     turn: &WorkerTurn<'_>,
     plan: &SweepPlan,
     staged_input: &BatchRouteStage,
+    bytes_already_charged: bool,
     policy: &RecoveryRunnerPolicy,
 ) -> StorageResult<(QuantumReport, RecoveryUnitOutcome, Option<RecoveryUnit>)> {
     let fetched_bytes = staged_input.fetched_bytes;
+    let charge_bytes = if bytes_already_charged {
+        0
+    } else {
+        fetched_bytes
+    };
     let mut report = QuantumReport {
         end: SweepEnd::Finished,
         requests: 1,
@@ -870,7 +930,7 @@ pub(super) fn stage_and_settle_batch_route(
                         route: &plan.key.route,
                         relay: &plan.key.relay,
                         events: deliveries,
-                        fetched_bytes,
+                        fetched_bytes: charge_bytes,
                         covered: &staged_input.covered,
                         proof: RecoveryCoverageProof::SweepSlice,
                         mark: plan.mark,
@@ -888,7 +948,7 @@ pub(super) fn stage_and_settle_batch_route(
             None => {
                 report.stop = Some(SinkStop::Unrouted);
                 report.end = SweepEnd::SinkFailed;
-                report.unstaged_bytes = fetched_bytes;
+                report.unstaged_bytes = charge_bytes;
             }
         }
         settle(turn, plan, &report, policy)
@@ -1229,7 +1289,7 @@ mod tests {
         app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
             .unwrap();
         let (report, outcome, _) =
-            stage_and_settle_batch_route(&turn, &plan, &staged_input, &policy).unwrap();
+            stage_and_settle_batch_route(&turn, &plan, &staged_input, false, &policy).unwrap();
         assert_eq!(report.newly_covered_seconds, 10);
         assert_eq!(outcome, RecoveryUnitOutcome::Advanced);
 
@@ -1237,7 +1297,7 @@ mod tests {
         app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
             .unwrap();
         let (repeat_report, repeat_outcome, _) =
-            stage_and_settle_batch_route(&turn, &plan, &staged_input, &policy).unwrap();
+            stage_and_settle_batch_route(&turn, &plan, &staged_input, false, &policy).unwrap();
         assert_eq!(repeat_report.newly_covered_seconds, 0);
         assert_eq!(repeat_outcome, RecoveryUnitOutcome::NothingOwed);
 
@@ -1249,11 +1309,15 @@ mod tests {
             0,
             "quantum::stage and stage_and_settle_batch_route must not call recovery_coverage_ranges"
         );
+    }
 
-        // Pure byte-allocation checks: sum always equals total; zero-event peers pay 0.
+    #[test]
+    fn allocate_batch_bytes_splits_proportionally_and_preserves_total() {
+        assert_eq!(allocate_batch_bytes(10_000, &[]), Vec::<u64>::new());
         assert_eq!(allocate_batch_bytes(10_000, &[0, 4_000]), vec![0, 10_000]);
         assert_eq!(allocate_batch_bytes(10, &[1, 2]), vec![3, 7]);
         assert_eq!(allocate_batch_bytes(10, &[0, 0, 0]), vec![4, 3, 3]);
         assert_eq!(allocate_batch_bytes(0, &[500, 500]), vec![0, 0]);
+        assert_eq!(allocate_batch_bytes(10, &[1, 1, 1]), vec![4, 3, 3]);
     }
 }

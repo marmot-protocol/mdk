@@ -471,7 +471,6 @@ pub(super) struct BackgroundSurvey<'a> {
     pub(super) local_holds: &'a BTreeSet<UnitKey>,
 }
 
-/// Durable per-route demotion flag and earliest eligible second for `route`.
 /// Durable demotion flag and earliest route-eligible timestamp (`0` when
 /// eligible now) for one route from `schedules`. `Inbox`, open conversation
 /// windows (`route.window`), and explicit `repair_full_history` passes are

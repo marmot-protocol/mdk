@@ -161,10 +161,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             repair_until: Some(requested),
             ..bound.clone()
         };
-        loop {
+        let end = loop {
             let report = self.run_pass_within(&bound).await;
             if self.cancel.is_cancelled() {
-                return RepairEnd::Stopped;
+                break RepairEnd::Stopped;
             }
             let covered = match self
                 .debt_turn(Some(&bound), move |turn, _admission| {
@@ -172,24 +172,26 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 })
                 .await
             {
-                None => return RepairEnd::Stopped,
-                Some(Err(error)) => return RepairEnd::Failed(error),
+                None => break RepairEnd::Stopped,
+                Some(Err(error)) => break RepairEnd::Failed(error),
                 Some(Ok(covered)) => covered,
             };
             if let Some(end) = verdict_end(&bound, covered, report.quanta > 0) {
-                // Clear route-level pacing/budget accumulated by explicit
-                // repair so background recovery is not left throttled
-                // afterward (`account_recovery_budget` stays intact).
-                if let Some(Err(error)) = self
-                    .host
-                    .turn(|turn| turn.app.clear_recovery_route_pacing_and_budget())
-                    .await
-                {
-                    super::log_failure("repair_clear_route_pacing", error);
-                }
-                return end;
+                break end;
             }
+        };
+        // Clear route-level pacing/budget accumulated by explicit repair on
+        // every post-rearm exit (including `Stopped` and transient verdict-read
+        // `Failed` exits) so background recovery is not left throttled
+        // afterward (`account_recovery_budget` stays intact).
+        if let Some(Err(error)) = self
+            .host
+            .turn(|turn| turn.app.clear_recovery_route_pacing_and_budget())
+            .await
+        {
+            super::log_failure("repair_clear_route_pacing", error);
         }
+        end
     }
 }
 

@@ -1096,14 +1096,16 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `PARKED_SPAN`, and the survey's `probe_due` wakes an idle runner only for uncapped, non-quiesced probes.
   Durable per-route slow-group pacing and rolling-hour budgets (`account_recovery_route_pacing`, `account_recovery_route_budget`,
   migration 0236; `Inbox`, open conversation windows `route.window`, and explicit `repair_full_history` exempt, with repair clearing
-  route pacing/budget on exit) isolate noisy or slow-crawling groups (pacing aggregates per route across its relays): progressing
-  `DeadlineReached` quanta (`DemoteOnly`) increment `slow_streak` to demote background routes to class 4 behind healthy class 3,
-  exclude them from quiet-sweep `batch_peers`, and cap each demoted group via `InFlightLanes` to at most 1 concurrent relay lane
-  after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2` without imposing sleep backoff; `NoProgress` or low-yield (`>= 1 MiB && < 60 s`) quanta
-  (`Slow`) additionally start exponential backoff (`30 s -> 30 m`) after `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`; proven quiet-sweep
-  batches split fetched wire bytes across routes proportionally to their demultiplexed events while preserving the single account
-  total; and per-route hourly caps (`240` quanta / `128 MiB`) pause only the offending group route without tripping the account
-  breaker. Parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and
+  route pacing/budget on every post-rearm exit) isolate noisy or slow-crawling groups (pacing aggregates per route across its relays):
+  progressing `DeadlineReached` debt quanta and progressing incomplete high-byte/deadline re-check quanta (`DemoteOnly`) increment
+  `slow_streak` to demote background routes to class 4 behind healthy class 3, exclude them from quiet-sweep `batch_peers`, and cap
+  each demoted group via `InFlightLanes` to at most 1 concurrent relay lane after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2` without
+  imposing sleep backoff; `NoProgress`, non-moving re-check, or low-yield (`>= 1 MiB && < 60 s`) debt quanta (`Slow`) additionally
+  start exponential backoff (`30 s -> 30 m`) after `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`; proven and saturated (`FallbackToPrimary`)
+  quiet-sweep batches charge their single account total and per-route demultiplexed shares once via `charge_recovery_batch_bytes`
+  (preserving the single account total even across partial sibling storage faults, and attributing saturated batch bytes to busy
+  contributors instead of primary A); and per-route hourly caps (`600` quanta / `128 MiB`) pause only the offending group route
+  without tripping the account breaker. Parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and
   user-dismissed (`retired = 1`) `EpochGap` groups whose `local_epoch <= stalled_epoch` are quiesced on `#h` routes
   outside explicit repair (`given_up_groups`: zero periodic/post-cooldown NIP-77 rechecks, zero background `#h` sweeps,
   excluded from `catching_up` and `live_fences` so `Inbox` replacement Welcomes and live `#h` Commits remain unfenced;

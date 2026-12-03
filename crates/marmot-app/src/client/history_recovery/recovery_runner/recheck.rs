@@ -463,9 +463,9 @@ fn classify_route_pacing(
         | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
         Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress => {
             let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes && !complete;
-            if !moved || low_yield {
+            if !moved {
                 RecoveryRoutePacingUpdate::Slow
-            } else if report.end == SweepEnd::DeadlineReached {
+            } else if report.end == SweepEnd::DeadlineReached || low_yield {
                 RecoveryRoutePacingUpdate::DemoteOnly
             } else if complete {
                 RecoveryRoutePacingUpdate::Reset
