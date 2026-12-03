@@ -55,8 +55,8 @@ Given a failing input file `<crash-file>`:
 
 The script runs:
 
-1. Delta-debugging minimization (`marmot-fuzz minimize`) using fresh subprocess replays (`replay-one`) so out-of-process state cannot mask a failure.
-2. Fresh-process reproduction verification on the minimized artifact.
+1. Delta-debugging minimization (`marmot-fuzz minimize`) using fresh subprocess replays (`replay-one`) matching the initial failure class and exit code while rejecting CLI/IO errors (`2`).
+2. Kill-bounded fresh-process reproduction verification (`marmot-fuzz replay-one --timeout-seconds ...`, treating target failure `1` or timeout `124` as confirmed reproduction and rejecting exit `2`).
 3. Privacy and size gate verification (`marmot-fuzz privacy-check`).
 4. Prints the staged artifact path so a developer can fix the underlying bug and promote the minimized synthetic reproducer into `fuzz/corpus/<target>/regressions/<regression-slug>.bin` alongside a deterministic unit test.
 

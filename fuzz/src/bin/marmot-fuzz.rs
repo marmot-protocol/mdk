@@ -16,9 +16,13 @@ use marmot_fuzz::privacy::{
     check_corpus_bytes, check_corpus_path, check_fixture_path, check_report_json,
 };
 use marmot_fuzz::runner::{
-    FuzzConfig, WorkerLaunchSpec, replay_corpus, run_fuzz_campaign, run_fuzz_worker,
+    FuzzConfig, ReplayOneOutcome, WorkerLaunchSpec, replay_corpus, run_fuzz_campaign,
+    run_fuzz_worker, run_replay_one_bounded,
 };
-use marmot_fuzz::{MAX_SECONDS_PER_TARGET, MAX_WORKERS, TargetId, install_sanitized_panic_hook};
+use marmot_fuzz::{
+    EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_OK, EXIT_CODE_TARGET_FAILURE, EXIT_CODE_TIMEOUT,
+    MAX_SECONDS_PER_TARGET, MAX_WORKERS, TargetId, install_sanitized_panic_hook,
+};
 
 #[derive(Parser)]
 #[command(name = "marmot-fuzz", about = "Bounded parser fuzzing runner for MDK")]
@@ -38,12 +42,15 @@ enum Command {
         #[arg(long)]
         report_out: Option<PathBuf>,
     },
-    /// Replay a single input file once and exit non-zero on panic/assertion.
+    /// Replay a single input file once and exit non-zero on panic/assertion or timeout.
     ReplayOne {
         #[arg(long)]
         target: String,
         #[arg(long)]
         input: PathBuf,
+        /// Optional subprocess wall-clock cap; exceeded replays are killed and exit 124.
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
     },
     /// Run a bounded deterministic mutating campaign against one target or all targets.
     Fuzz {
@@ -79,6 +86,8 @@ enum Command {
         seed: u64,
         #[arg(long)]
         inflight_path: PathBuf,
+        #[arg(long)]
+        progress_path: PathBuf,
         #[arg(long)]
         result_path: PathBuf,
     },
@@ -170,26 +179,66 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
             Ok(if failed {
-                ExitCode::from(1)
+                ExitCode::from(EXIT_CODE_TARGET_FAILURE)
             } else {
-                ExitCode::SUCCESS
+                ExitCode::from(EXIT_CODE_OK)
             })
         }
-        Command::ReplayOne { target, input } => {
+        Command::ReplayOne {
+            target,
+            input,
+            timeout_seconds,
+        } => {
             let target: TargetId = target.parse()?;
-            let bytes =
-                fs::read(&input).map_err(|err| format!("read input {}: {err}", input.display()))?;
-            match target.run_caught(&bytes) {
-                Ok(()) => Ok(ExitCode::SUCCESS),
-                Err(failure) => {
-                    eprintln!(
-                        "replay-one failed: target={} sha256={} len={} class={}",
-                        target.as_str(),
-                        failure.input_sha256,
-                        failure.input_len,
-                        failure.error_class
-                    );
-                    Ok(ExitCode::from(1))
+            if let Some(timeout_secs) = timeout_seconds {
+                if timeout_secs == 0 {
+                    return Err("--timeout-seconds must be >= 1".to_owned());
+                }
+                let _ = fs::File::open(&input)
+                    .map_err(|err| format!("read input {}: {err}", input.display()))?;
+                let bounded_secs = timeout_secs.clamp(1, MAX_SECONDS_PER_TARGET);
+                let exe = std::env::current_exe()
+                    .map_err(|err| format!("resolve current executable path: {err}"))?;
+                let mut cmd = std::process::Command::new(exe);
+                cmd.args(["replay-one", "--target", target.as_str(), "--input"])
+                    .arg(&input);
+                match run_replay_one_bounded(cmd, Duration::from_secs(bounded_secs))? {
+                    ReplayOneOutcome::Passed => Ok(ExitCode::from(EXIT_CODE_OK)),
+                    ReplayOneOutcome::TargetFailure { stderr, .. } => {
+                        if !stderr.trim().is_empty() {
+                            eprintln!("{}", stderr.trim_end());
+                        }
+                        Ok(ExitCode::from(EXIT_CODE_TARGET_FAILURE))
+                    }
+                    ReplayOneOutcome::TimedOut => {
+                        eprintln!(
+                            "replay-one timed out: target={} timeout_seconds={bounded_secs} class=timeout",
+                            target.as_str()
+                        );
+                        Ok(ExitCode::from(EXIT_CODE_TIMEOUT))
+                    }
+                    ReplayOneOutcome::CliOrIoError { stderr, .. } => {
+                        if !stderr.trim().is_empty() {
+                            eprintln!("{}", stderr.trim_end());
+                        }
+                        Ok(ExitCode::from(EXIT_CODE_CLI_OR_IO_ERROR))
+                    }
+                }
+            } else {
+                let bytes = fs::read(&input)
+                    .map_err(|err| format!("read input {}: {err}", input.display()))?;
+                match target.run_caught(&bytes) {
+                    Ok(()) => Ok(ExitCode::from(EXIT_CODE_OK)),
+                    Err(failure) => {
+                        eprintln!(
+                            "replay-one failed: target={} sha256={} len={} class={}",
+                            target.as_str(),
+                            failure.input_sha256,
+                            failure.input_len,
+                            failure.error_class
+                        );
+                        Ok(ExitCode::from(EXIT_CODE_TARGET_FAILURE))
+                    }
                 }
             }
         }
@@ -244,6 +293,7 @@ fn run() -> Result<ExitCode, String> {
             soft_deadline_ms,
             seed,
             inflight_path,
+            progress_path,
             result_path,
         } => {
             let target: TargetId = target.parse()?;
@@ -254,12 +304,13 @@ fn run() -> Result<ExitCode, String> {
                 soft_deadline_ms,
                 seed,
                 inflight_path,
+                progress_path,
                 result_path,
             })?;
             Ok(if ok {
-                ExitCode::SUCCESS
+                ExitCode::from(EXIT_CODE_OK)
             } else {
-                ExitCode::from(1)
+                ExitCode::from(EXIT_CODE_TARGET_FAILURE)
             })
         }
         Command::Minimize {
@@ -353,7 +404,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("marmot-fuzz error: {err}");
-            ExitCode::from(2)
+            ExitCode::from(EXIT_CODE_CLI_OR_IO_ERROR)
         }
     }
 }

@@ -21,7 +21,7 @@ hex.workspace = true
 keyring-core.workspace = true
 marmot-account.workspace = true
 marmot-app = { workspace = true, features = ["test-support"] }
-marmot-uniffi.workspace = true
+marmot-uniffi = { workspace = true, features = ["test-support"] }
 nostr.workspace = true
 rand.workspace = true
 rusqlite.workspace = true

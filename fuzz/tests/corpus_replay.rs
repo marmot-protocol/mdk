@@ -16,17 +16,21 @@ use marmot_fuzz::privacy::{
     check_corpus_bytes, check_corpus_path, check_fixture_path, check_report_json,
 };
 use marmot_fuzz::runner::replay_corpus;
+use marmot_fuzz::targets::marmot_media_events::fuzz_raw_event_json_bytes as fuzz_media_raw_json_bytes;
 use marmot_fuzz::targets::mls_ingest::fixture_determinism_snapshot;
+use marmot_fuzz::targets::nostr_peeler::fuzz_raw_event_json_bytes as fuzz_peeler_raw_json_bytes;
 use marmot_fuzz::targets::uniffi_media::{
-    imeta_tag_for_reference, install_mock_keyring, offline_media_deployment, synthetic_v2_reference,
+    OFFLINE_LOOPBACK_PORT, build_offline_template_for_port, fuzz_raw_public_event_json_bytes,
+    imeta_tag_for_reference, install_mock_keyring, offline_media_deployment,
+    offline_relay_url_for_port, open_offline_marmot_for_port, synthetic_v2_reference,
+    synthetic_v2_reference_for_port,
 };
 use marmot_fuzz::targets::{
     fuzz_marmot_media_events, fuzz_mls_ingest, fuzz_nostr_peeler, fuzz_uniffi_media,
 };
 use marmot_fuzz::{MAX_INPUT_BYTES, TargetId};
 use marmot_uniffi::{
-    CreateGroupOptionsFfi, EncryptedMediaVersionFfi, Marmot, MarmotKitError, MediaLocatorFfi,
-    MessageTagFfi, parse_media_imeta_tag,
+    EncryptedMediaVersionFfi, MarmotKitError, MediaLocatorFfi, MessageTagFfi, parse_media_imeta_tag,
 };
 use storage_sqlite::StoredAppEvent;
 use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, NostrTransportEvent};
@@ -306,7 +310,7 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
 
     // Exercise real offline AccountHome + solo V2 group + seeded mixed
     // accepted/rejected imeta tags through `Marmot::build_media_imeta_tag`
-    // and `Marmot::list_media`.
+    // and `Marmot::list_media` without DNS or socket I/O.
     install_mock_keyring();
     let dir = tempfile::Builder::new()
         .prefix("marmot-fuzz-uniffi-")
@@ -317,30 +321,20 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
         .expect("open offline AccountHome")
         .create_nostr_account()
         .expect("create synthetic offline account");
-    let relays = vec!["wss://relay.invalid".to_owned()];
 
-    let kit = Marmot::new(
-        dir.path().to_string_lossy().into_owned(),
-        relays.clone(),
-        deployment.clone(),
-    )
-    .expect("construct offline Marmot kit");
+    let kit = open_offline_marmot_for_port(dir.path(), OFFLINE_LOOPBACK_PORT, deployment.clone());
     kit.start().await.expect("start offline kit");
-    let created = kit
-        .create_group_with_options(
+    let group_id_hex = kit
+        .create_group(
             account.label.clone(),
             "offline-test-group".to_owned(),
             Vec::new(),
-            CreateGroupOptionsFfi {
-                description: None,
-                initial_image: None,
-                disappearing_message_secs: 0,
-                initial_admins: Vec::new(),
-            },
+            None,
         )
         .await
-        .expect("create offline solo group");
-    let group_id_hex = created.group_id_hex.expect("solo group id");
+        .expect("create offline solo group")
+        .group_id_hex
+        .expect("solo offline group creation yields group_id_hex");
 
     // (a) Valid V2 reference builds cleanly and round-trips through parse_media_imeta_tag.
     let valid_v2 = synthetic_v2_reference(0x19, "photo.png", "image/png");
@@ -360,8 +354,14 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
     );
 
     // (b) V1 reference on a V2 group fails closed with InvalidMediaReference.
+    // Use a public IPv4 literal (parsed purely in memory with zero DNS/sockets)
+    // so V1 loopback rejection does not shadow the V1-vs-V2 policy check.
     let mut wrong_v1 = valid_v2.clone();
     wrong_v1.version = EncryptedMediaVersionFfi::V1;
+    wrong_v1.locators = vec![MediaLocatorFfi {
+        kind: "blossom-v1".to_owned(),
+        value: format!("https://1.1.1.1/{}.bin", wrong_v1.ciphertext_sha256),
+    }];
     let v1_err = kit
         .build_media_imeta_tag(account.label.clone(), group_id_hex.clone(), wrong_v1)
         .await
@@ -388,19 +388,25 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
     assert!(!err_text.contains("canary-media-host-99.example"));
     assert!(!err_text.contains("canary_secret_file_77.bin"));
 
-    kit.shutdown().await;
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close offline kit before seeding app event");
     drop(kit);
 
     // (d) Seed stored app message carrying accepted (0), rejected (1), accepted (2)
     // imeta tags and verify Marmot::list_media preserves attachment_index & metadata.
     let app = MarmotApp::try_with_relays_and_account_home_and_config(
         dir.path(),
-        relays.clone(),
+        vec![offline_relay_url_for_port(OFFLINE_LOOPBACK_PORT)],
         AccountHome::open_with_keychain(dir.path(), deployment.keychain_service.clone())
             .expect("reopen AccountHome"),
-        MarmotAppConfig::default().with_deployment(deployment.clone().into()),
+        MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_public_avatar_acquisition(false)
+            .with_deployment(deployment.clone().into()),
     )
-    .expect("open MarmotApp for synthetic message seed");
+    .expect("open MarmotApp for synthetic message seed")
+    .with_offline_noop_relay_client_for_test();
     let second_v2 = synthetic_v2_reference(0x4b, "report.pdf", "application/pdf");
     app.record_app_event_for_test(
         &account.label,
@@ -428,12 +434,7 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
     app.close_storage().expect("close MarmotApp storage");
     drop(app);
 
-    let kit = Marmot::new(
-        dir.path().to_string_lossy().into_owned(),
-        relays,
-        deployment,
-    )
-    .expect("reopen Marmot kit for list_media");
+    let kit = open_offline_marmot_for_port(dir.path(), OFFLINE_LOOPBACK_PORT, deployment);
     let media = kit
         .list_media(account.label, group_id_hex.clone(), Some(10))
         .expect("list_media succeeds against offline stored message");
@@ -455,8 +456,161 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
         MediaAttachmentReference::from(second_v2)
     );
 
-    kit.shutdown().await;
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close offline kit");
     drop(kit);
+}
+
+#[tokio::test]
+async fn uniffi_media_offline_fixture_makes_zero_tcp_connections() {
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking loopback listener");
+    let port = listener.local_addr().expect("listener local addr").port();
+
+    let drain_connections = || -> usize {
+        let mut accepted = 0_usize;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    accepted += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected listener accept error: {err}"),
+            }
+        }
+        accepted
+    };
+
+    let tpl = build_offline_template_for_port(port, None);
+    assert_eq!(
+        drain_connections(),
+        0,
+        "offline fixture template creation must open 0 TCP connections"
+    );
+
+    let dir = tpl.materialize();
+    let kit = open_offline_marmot_for_port(dir.path(), port, tpl.deployment().clone());
+
+    kit.start().await.expect("start offline kit");
+    assert_eq!(
+        drain_connections(),
+        0,
+        "Marmot::start under offline noop relay client with AllowLoopback must open 0 TCP connections"
+    );
+
+    let valid_v2 = synthetic_v2_reference_for_port(port, 0x29, "diagram.png", "image/png");
+    let tag = kit
+        .build_media_imeta_tag(
+            tpl.account_label().to_owned(),
+            tpl.group_id_hex().to_owned(),
+            valid_v2.clone(),
+        )
+        .await
+        .expect("build_media_imeta_tag succeeds offline");
+    let reparsed = parse_media_imeta_tag(tag, valid_v2.source_epoch)
+        .expect("built tag round-trips through parse_media_imeta_tag");
+    assert_eq!(
+        MediaAttachmentReference::from(reparsed),
+        MediaAttachmentReference::from(valid_v2)
+    );
+    assert_eq!(
+        drain_connections(),
+        0,
+        "build_media_imeta_tag must open 0 TCP connections"
+    );
+
+    let media = kit
+        .list_media(
+            tpl.account_label().to_owned(),
+            tpl.group_id_hex().to_owned(),
+            Some(8),
+        )
+        .expect("list_media succeeds offline");
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0].attachment_index, 0);
+    assert_eq!(media[1].attachment_index, 2);
+    assert_eq!(
+        drain_connections(),
+        0,
+        "list_media must open 0 TCP connections"
+    );
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close offline kit");
+    drop(kit);
+    assert_eq!(
+        drain_connections(),
+        0,
+        "shutdown_and_close must open 0 TCP connections"
+    );
+}
+
+#[test]
+fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
+    let elems_67: Vec<String> = std::iter::once("\"t\"".to_owned())
+        .chain((0..66).map(|i| format!("\"v{i}\"")))
+        .collect();
+    let inner_67_json = format!(
+        "{{\"id\":\"{0}\",\"pubkey\":\"{0}\",\"created_at\":1700000000,\"kind\":9,\"tags\":[[{1}]],\"content\":\"hi\"}}",
+        "11".repeat(32),
+        elems_67.join(",")
+    );
+
+    let elems_64: Vec<String> = std::iter::once("\"t\"".to_owned())
+        .chain((0..63).map(|i| format!("\"v{i}\"")))
+        .collect();
+    let inner_64_json = format!(
+        "{{\"id\":\"{0}\",\"pubkey\":\"{0}\",\"created_at\":1700000000,\"kind\":9,\"tags\":[[{1}]],\"content\":\"hi\"}}",
+        "11".repeat(32),
+        elems_64.join(",")
+    );
+
+    let depth_17_array = format!("{}0{}", "[".repeat(17), "]".repeat(17));
+    let depth_17_object = format!("{}0{}", "{\"k\":".repeat(17), "}".repeat(17));
+    let depth_16_array = format!("{}0{}", "[".repeat(16), "]".repeat(16));
+
+    for valid in [&inner_64_json, &depth_16_array] {
+        let payload = valid.as_bytes();
+        assert!(fuzz_peeler_raw_json_bytes(payload));
+        assert!(fuzz_media_raw_json_bytes(payload, 0, false));
+        assert!(fuzz_raw_public_event_json_bytes(payload));
+    }
+
+    for over_bound in [&inner_67_json, &depth_17_array, &depth_17_object] {
+        let payload = over_bound.as_bytes();
+        assert!(
+            !fuzz_peeler_raw_json_bytes(payload),
+            "nostr_peeler must reject over-bound raw JSON before deserialization"
+        );
+        assert!(
+            !fuzz_media_raw_json_bytes(payload, 0, false),
+            "marmot_media_events must reject over-bound raw JSON before decode_received_event"
+        );
+        assert!(
+            !fuzz_raw_public_event_json_bytes(payload),
+            "uniffi_media must reject over-bound raw JSON before verify_public_nostr_event_json"
+        );
+
+        let mut peeler_in = vec![0x00_u8];
+        peeler_in.extend_from_slice(payload);
+        fuzz_nostr_peeler(&peeler_in);
+
+        // Selector 2 -> fuzz_decode_received_event; epoch (8B) + loopback (1B) + raw branch (true = 1B).
+        let mut media_in = vec![0x02_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        media_in.extend_from_slice(payload);
+        fuzz_marmot_media_events(&media_in);
+
+        // Selector 2 -> fuzz_public_event_and_reference_conversions; take_len=0 consumes 1 byte (0x00).
+        let mut uniffi_in = vec![0x02_u8, 0x00];
+        uniffi_in.extend_from_slice(payload);
+        fuzz_uniffi_media(&uniffi_in);
+    }
 }
 
 #[test]

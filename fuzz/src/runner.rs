@@ -1,9 +1,9 @@
 //! Bounded corpus replay and killable subprocess multi-worker mutating fuzz runner.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use fs_private::{create_dir_all_private, set_private_file_mode, write_private};
@@ -13,11 +13,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::privacy::{SanitizedFailure, SanitizedReport, is_ignored_corpus_file, sha256_hex};
 use crate::{
-    MAX_INPUT_BYTES, MAX_SECONDS_PER_TARGET, MAX_WORKERS, TargetId, engine_version,
-    install_sanitized_panic_hook,
+    EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_TIMEOUT, MAX_INPUT_BYTES, MAX_SECONDS_PER_TARGET,
+    MAX_WORKERS, TargetId, engine_version,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Default per-input hang window before promoting a stalled single input to
+/// a `timeout` crash artifact.
+pub const DEFAULT_PER_INPUT_TIMEOUT_SECS: u64 = 15;
+const MAX_CAPTURED_STDERR_BYTES: usize = 4096;
 
 /// Configuration for a bounded mutation fuzzing campaign.
 #[derive(Clone, Debug)]
@@ -40,7 +44,28 @@ pub struct WorkerLaunchSpec {
     pub soft_deadline_ms: u64,
     pub seed: u64,
     pub inflight_path: PathBuf,
+    pub progress_path: PathBuf,
     pub result_path: PathBuf,
+}
+
+/// Outcome of executing a single-input replay inside a kill-bounded subprocess.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayOneOutcome {
+    Passed,
+    TargetFailure {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    TimedOut,
+    CliOrIoError {
+        exit_code: i32,
+        stderr: String,
+    },
+}
+
+pub(crate) enum ChildStderrOutcome {
+    Exited { status: ExitStatus, stderr: String },
+    PollDeadlineReached,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -52,7 +77,6 @@ struct WorkerOutcome {
 
 /// Replay all checked-in seeds and regressions for `target` under `corpus_root`.
 pub fn replay_corpus(target: TargetId, corpus_root: &Path) -> Result<SanitizedReport, String> {
-    install_sanitized_panic_hook();
     let files = collect_corpus_files(corpus_root, target)?;
     if files.is_empty() {
         return Err(format!(
@@ -121,16 +145,199 @@ pub fn run_fuzz_campaign_with_exe(
     run_fuzz_campaign_with_spawn(config, |spec| default_worker_command(worker_exe, spec))
 }
 
+struct ActiveWorker {
+    child: Option<Child>,
+    inflight_path: PathBuf,
+    progress_path: PathBuf,
+    result_path: PathBuf,
+    iterations: u64,
+    last_completed: u64,
+    last_progress_at: Instant,
+}
+
+/// Execute a fresh-process command with captured private stderr up to
+/// `poll_deadline`, killing and reaping the child if `poll_deadline` expires.
+pub(crate) fn run_child_capture_stderr(
+    mut command: Command,
+    stderr_path: &Path,
+    poll_deadline: Instant,
+) -> Result<ChildStderrOutcome, String> {
+    ensure_private_parent(stderr_path)?;
+    let mut stderr_opts = OpenOptions::new();
+    stderr_opts.write(true).create(true).truncate(true);
+    set_private_file_mode(&mut stderr_opts);
+    let stderr_file = stderr_opts.open(stderr_path).map_err(|err| {
+        format!(
+            "open private stderr capture file {}: {err}",
+            stderr_path.display()
+        )
+    })?;
+
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .map_err(|err| format!("spawn subprocess: {err}"))?;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let raw = fs::read(stderr_path).unwrap_or_default();
+                let bounded_len = raw.len().min(MAX_CAPTURED_STDERR_BYTES);
+                let stderr = String::from_utf8_lossy(&raw[..bounded_len]).into_owned();
+                return Ok(ChildStderrOutcome::Exited { status, stderr });
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= poll_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(ChildStderrOutcome::PollDeadlineReached);
+                }
+                let remaining = poll_deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("poll subprocess: {err}"));
+            }
+        }
+    }
+}
+
+/// Execute a single-input replay subprocess bounded by `timeout`, killing it
+/// cleanly on expiry and mapping exit code `2` to [`ReplayOneOutcome::CliOrIoError`].
+pub fn run_replay_one_bounded(
+    command: Command,
+    timeout: Duration,
+) -> Result<ReplayOneOutcome, String> {
+    let temp = tempfile::Builder::new()
+        .prefix("marmot-fuzz-replay-")
+        .tempdir()
+        .map_err(|err| format!("create private replay temp dir: {err}"))?;
+    let stderr_path = temp.path().join("replay-one.stderr");
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+    match run_child_capture_stderr(command, &stderr_path, deadline)? {
+        ChildStderrOutcome::PollDeadlineReached => Ok(ReplayOneOutcome::TimedOut),
+        ChildStderrOutcome::Exited { status, stderr } => {
+            if status.success() {
+                return Ok(ReplayOneOutcome::Passed);
+            }
+            match status.code() {
+                Some(code) if code == i32::from(EXIT_CODE_CLI_OR_IO_ERROR) => {
+                    Ok(ReplayOneOutcome::CliOrIoError {
+                        exit_code: code,
+                        stderr,
+                    })
+                }
+                Some(code) if code == i32::from(EXIT_CODE_TIMEOUT) => {
+                    Ok(ReplayOneOutcome::TimedOut)
+                }
+                exit_code => Ok(ReplayOneOutcome::TargetFailure { exit_code, stderr }),
+            }
+        }
+    }
+}
+
+/// Write monotonic worker `(started, completed)` step counts to a private
+/// 16-byte progress file in a single write syscall.
+pub fn write_worker_progress_file(path: &Path, started: u64, completed: u64) -> Result<(), String> {
+    ensure_private_parent(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    set_private_file_mode(&mut opts);
+    let mut file = opts
+        .open(path)
+        .map_err(|err| format!("open worker progress file {}: {err}", path.display()))?;
+    write_progress_record(&mut file, started, completed);
+    Ok(())
+}
+
+fn write_progress_record(file: &mut File, started: u64, completed: u64) {
+    let mut record = [0_u8; 16];
+    record[..8].copy_from_slice(&started.to_le_bytes());
+    record[8..].copy_from_slice(&completed.to_le_bytes());
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.write_all(&record);
+    let _ = file.flush();
+}
+
+fn read_worker_progress(path: &Path) -> Option<(u64, u64)> {
+    let raw = fs::read(path).ok()?;
+    if raw.len() < 16 {
+        return None;
+    }
+    let started = u64::from_le_bytes(raw[..8].try_into().ok()?);
+    let completed = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    Some((started, completed))
+}
+
+fn promote_timeout_failure(
+    config: &FuzzConfig,
+    workers: usize,
+    corpus_seeds: usize,
+    started: Instant,
+    active_workers: &mut [ActiveWorker],
+    stalled_idx: usize,
+) -> Result<(SanitizedReport, Option<PathBuf>), String> {
+    let inflight_path = active_workers[stalled_idx].inflight_path.clone();
+    kill_all_active(active_workers);
+    for worker in active_workers.iter_mut() {
+        if let Some(outcome) = read_worker_outcome(&worker.result_path) {
+            worker.iterations = worker.iterations.max(outcome.iterations);
+        }
+    }
+    let bytes = read_bounded_inflight(&inflight_path);
+    let failure = SanitizedFailure {
+        input_sha256: sha256_hex(&bytes),
+        input_len: bytes.len(),
+        error_class: "timeout".to_owned(),
+    };
+    let crash_path = save_crash_artifact(&config.artifact_dir, config.target, &failure, &bytes)?;
+    let finished_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
+    let report = SanitizedReport {
+        schema_version: 1,
+        mode: "fuzz".to_owned(),
+        target: config.target.as_str().to_owned(),
+        engine_version: engine_version().to_owned(),
+        seed: config.seed,
+        workers,
+        corpus_seeds,
+        iterations: finished_iterations.max(1),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        status: "failed".to_owned(),
+        failure: Some(failure),
+    };
+    Ok((report, Some(crash_path)))
+}
+
 /// Execute a bounded fuzzing campaign with a custom worker command builder,
-/// enforcing `--max-seconds` by polling `try_wait()` and killing any hung workers.
+/// enforcing `--max-seconds` and [`DEFAULT_PER_INPUT_TIMEOUT_SECS`] by polling
+/// `try_wait()` and per-input progress files and killing any stalled workers.
 pub fn run_fuzz_campaign_with_spawn<F>(
     config: &FuzzConfig,
+    build_command: F,
+) -> Result<(SanitizedReport, Option<PathBuf>), String>
+where
+    F: FnMut(&WorkerLaunchSpec) -> Command,
+{
+    let max_seconds = config.max_seconds.clamp(1, MAX_SECONDS_PER_TARGET);
+    let per_input_timeout =
+        Duration::from_secs(DEFAULT_PER_INPUT_TIMEOUT_SECS).min(Duration::from_secs(max_seconds));
+    run_fuzz_campaign_with_spawn_and_hang_window(config, per_input_timeout, build_command)
+}
+
+/// Execute a bounded fuzzing campaign with a custom worker command builder and
+/// explicit per-input stall timeout window.
+pub fn run_fuzz_campaign_with_spawn_and_hang_window<F>(
+    config: &FuzzConfig,
+    per_input_timeout: Duration,
     mut build_command: F,
 ) -> Result<(SanitizedReport, Option<PathBuf>), String>
 where
     F: FnMut(&WorkerLaunchSpec) -> Command,
 {
-    install_sanitized_panic_hook();
     let seed_files = collect_corpus_files(&config.corpus_dir, config.target)?;
     if seed_files.is_empty() {
         return Err(format!(
@@ -143,6 +350,9 @@ where
     let corpus_seeds = seed_files.len();
     let workers = config.workers.clamp(1, MAX_WORKERS);
     let max_seconds = config.max_seconds.clamp(1, MAX_SECONDS_PER_TARGET);
+    let per_input_timeout = per_input_timeout
+        .max(Duration::from_millis(1))
+        .min(Duration::from_secs(max_seconds));
     let per_worker_iters = divide_iterations(config.iterations.max(1), workers);
     let grace_ms = if max_seconds >= 5 { 2_000 } else { 150 };
     let soft_deadline_ms = max_seconds
@@ -158,13 +368,6 @@ where
     let started = Instant::now();
     let hard_deadline = started + Duration::from_secs(max_seconds);
 
-    struct ActiveWorker {
-        child: Option<Child>,
-        inflight_path: PathBuf,
-        result_path: PathBuf,
-        iterations: u64,
-    }
-
     let mut active_workers: Vec<ActiveWorker> = Vec::with_capacity(per_worker_iters.len());
     for (worker_idx, iter_budget) in per_worker_iters.into_iter().enumerate() {
         let worker_seed =
@@ -172,6 +375,9 @@ where
         let inflight_path = supervisor_dir
             .path()
             .join(format!("worker-{worker_idx}-inflight.bin"));
+        let progress_path = supervisor_dir
+            .path()
+            .join(format!("worker-{worker_idx}-progress.bin"));
         let result_path = supervisor_dir
             .path()
             .join(format!("worker-{worker_idx}-result.json"));
@@ -182,6 +388,7 @@ where
             soft_deadline_ms,
             seed: worker_seed,
             inflight_path: inflight_path.clone(),
+            progress_path: progress_path.clone(),
             result_path: result_path.clone(),
         };
         let mut command = build_command(&spec);
@@ -190,14 +397,17 @@ where
             .stderr(Stdio::null())
             .spawn()
             .map_err(|err| {
-                kill_all_active(&mut active_workers, |w| w.child.as_mut());
+                kill_all_active(&mut active_workers);
                 format!("spawn fuzz worker {worker_idx}: {err}")
             })?;
         active_workers.push(ActiveWorker {
             child: Some(child),
             inflight_path,
+            progress_path,
             result_path,
             iterations: 0,
+            last_completed: 0,
+            last_progress_at: Instant::now(),
         });
     }
 
@@ -214,7 +424,11 @@ where
                     active_workers[idx].child = None;
                     let outcome = read_worker_outcome(&active_workers[idx].result_path);
                     if let Some(ref parsed) = outcome {
-                        active_workers[idx].iterations = parsed.iterations;
+                        active_workers[idx].iterations =
+                            active_workers[idx].iterations.max(parsed.iterations);
+                        if parsed.iterations > active_workers[idx].last_completed {
+                            active_workers[idx].last_completed = parsed.iterations;
+                        }
                     }
                     let failed_outcome = outcome.as_ref().and_then(|o| o.failure.clone());
                     if failed_outcome.is_some() || !status.success() {
@@ -230,16 +444,25 @@ where
                 }
                 Ok(None) => {
                     any_running = true;
+                    if let Some((_started_step, completed_step)) =
+                        read_worker_progress(&active_workers[idx].progress_path)
+                        && completed_step > active_workers[idx].last_completed
+                    {
+                        active_workers[idx].last_completed = completed_step;
+                        active_workers[idx].iterations =
+                            active_workers[idx].iterations.max(completed_step);
+                        active_workers[idx].last_progress_at = Instant::now();
+                    }
                 }
                 Err(err) => {
-                    kill_all_active(&mut active_workers, |w| w.child.as_mut());
+                    kill_all_active(&mut active_workers);
                     return Err(format!("poll fuzz worker process: {err}"));
                 }
             }
         }
 
         if let Some((failure, bytes)) = first_failure {
-            kill_all_active(&mut active_workers, |w| w.child.as_mut());
+            kill_all_active(&mut active_workers);
             let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
             let crash_path =
                 save_crash_artifact(&config.artifact_dir, config.target, &failure, &bytes)?;
@@ -278,29 +501,46 @@ where
         }
 
         let now = Instant::now();
+        if let Some(stalled_idx) = active_workers.iter().position(|w| {
+            w.child.is_some()
+                && now.saturating_duration_since(w.last_progress_at) >= per_input_timeout
+        }) {
+            return promote_timeout_failure(
+                config,
+                workers,
+                corpus_seeds,
+                started,
+                &mut active_workers,
+                stalled_idx,
+            );
+        }
+
         if now >= hard_deadline {
-            let mut timed_out_inflight: Option<PathBuf> = None;
+            let stalled_idx = active_workers.iter().position(|w| {
+                w.child.is_some()
+                    && (w.last_completed == 0
+                        || now.saturating_duration_since(w.last_progress_at) >= per_input_timeout)
+            });
+            if let Some(stalled_idx) = stalled_idx {
+                return promote_timeout_failure(
+                    config,
+                    workers,
+                    corpus_seeds,
+                    started,
+                    &mut active_workers,
+                    stalled_idx,
+                );
+            }
+
+            // Running workers made recent per-input progress and simply
+            // reached the campaign wall-clock bound cleanly.
+            kill_all_active(&mut active_workers);
             for worker in &mut active_workers {
-                if let Some(mut child) = worker.child.take() {
-                    if timed_out_inflight.is_none() {
-                        timed_out_inflight = Some(worker.inflight_path.clone());
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some(outcome) = read_worker_outcome(&worker.result_path) {
+                    worker.iterations = worker.iterations.max(outcome.iterations);
                 }
             }
-            let bytes = timed_out_inflight
-                .as_deref()
-                .map(read_bounded_inflight)
-                .unwrap_or_default();
-            let failure = SanitizedFailure {
-                input_sha256: sha256_hex(&bytes),
-                input_len: bytes.len(),
-                error_class: "timeout".to_owned(),
-            };
-            let crash_path =
-                save_crash_artifact(&config.artifact_dir, config.target, &failure, &bytes)?;
-            let finished_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
+            let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
             let report = SanitizedReport {
                 schema_version: 1,
                 mode: "fuzz".to_owned(),
@@ -309,15 +549,23 @@ where
                 seed: config.seed,
                 workers,
                 corpus_seeds,
-                iterations: finished_iterations.max(1),
+                iterations: total_iterations,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                status: "failed".to_owned(),
-                failure: Some(failure),
+                status: "ok".to_owned(),
+                failure: None,
             };
-            return Ok((report, Some(crash_path)));
+            return Ok((report, None));
         }
 
-        let remaining = hard_deadline.saturating_duration_since(now);
+        let next_stall_deadline = active_workers
+            .iter()
+            .filter(|w| w.child.is_some())
+            .map(|w| w.last_progress_at + per_input_timeout)
+            .min()
+            .unwrap_or(hard_deadline);
+        let remaining = hard_deadline
+            .min(next_stall_deadline)
+            .saturating_duration_since(now);
         std::thread::sleep(remaining.min(POLL_INTERVAL));
     }
 }
@@ -326,7 +574,6 @@ where
 /// Returns `Ok(true)` when completed without failure, or `Ok(false)` when a
 /// panic/assertion failure was caught (having written `spec.result_path`).
 pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
-    install_sanitized_panic_hook();
     let seed_inputs = load_seed_buffers(&spec.corpus_dir, spec.target)?;
     if seed_inputs.is_empty() {
         return Err(format!(
@@ -337,6 +584,7 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
     }
 
     ensure_private_parent(&spec.inflight_path)?;
+    ensure_private_parent(&spec.progress_path)?;
     ensure_private_parent(&spec.result_path)?;
 
     let mut inflight_opts = OpenOptions::new();
@@ -348,6 +596,17 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
             spec.inflight_path.display()
         )
     })?;
+
+    let mut progress_opts = OpenOptions::new();
+    progress_opts.write(true).create(true).truncate(true);
+    set_private_file_mode(&mut progress_opts);
+    let mut progress_file = progress_opts.open(&spec.progress_path).map_err(|err| {
+        format!(
+            "open private progress file {}: {err}",
+            spec.progress_path.display()
+        )
+    })?;
+    write_progress_record(&mut progress_file, 0, 0);
 
     let deadline = Instant::now() + Duration::from_millis(spec.soft_deadline_ms.max(1));
     let mut rng = StdRng::seed_from_u64(spec.seed);
@@ -380,10 +639,18 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
         let _ = inflight_file.set_len(buf.len() as u64);
         let _ = inflight_file.flush();
 
-        executed += 1;
-        if let Err(err) = spec.target.run_caught(&buf) {
-            failure = Some(err);
-            break;
+        let current_step = executed + 1;
+        write_progress_record(&mut progress_file, current_step, executed);
+
+        executed = current_step;
+        match spec.target.run_caught(&buf) {
+            Ok(()) => {
+                write_progress_record(&mut progress_file, executed, executed);
+            }
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
         }
     }
 
@@ -418,17 +685,16 @@ fn default_worker_command(worker_exe: &Path, spec: &WorkerLaunchSpec) -> Command
         "--inflight-path",
     ])
     .arg(&spec.inflight_path)
+    .arg("--progress-path")
+    .arg(&spec.progress_path)
     .arg("--result-path")
     .arg(&spec.result_path);
     cmd
 }
 
-fn kill_all_active<T, F>(workers: &mut [T], mut child_of: F)
-where
-    F: FnMut(&mut T) -> Option<&mut Child>,
-{
+fn kill_all_active(workers: &mut [ActiveWorker]) {
     for worker in workers {
-        if let Some(child) = child_of(worker) {
+        if let Some(mut child) = worker.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }

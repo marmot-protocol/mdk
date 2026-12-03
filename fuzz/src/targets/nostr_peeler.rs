@@ -22,8 +22,9 @@ use transport_nostr_peeler::{
     sealed_welcome_event_len,
 };
 
+use crate::MAX_INPUT_BYTES;
 use crate::cursor::BoundedCursor;
-use crate::{MAX_COLLECTION_ELEMENTS, MAX_INPUT_BYTES};
+use crate::json_bounds::validate_default_json_bounds;
 
 const SENDER_SECRET: [u8; 32] = [0x21; 32];
 const RECEIVER_SECRET: [u8; 32] = [0x42; 32];
@@ -96,13 +97,20 @@ pub fn fuzz_nostr_peeler(raw: &[u8]) {
 }
 
 fn fuzz_raw_event_json(cursor: &BoundedCursor<'_>) {
-    let raw_json = cursor.rest();
-    let Ok(event) = serde_json::from_slice::<NostrTransportEvent>(raw_json) else {
-        return;
-    };
-    if event.tags.len() > MAX_COLLECTION_ELEMENTS {
-        return;
+    let _ = fuzz_raw_event_json_bytes(cursor.rest());
+}
+
+/// Check structural raw-JSON bounds (`<= MAX_INPUT_BYTES`, nesting depth
+/// `<= MAX_NESTING_DEPTH`, collection elements `<= MAX_COLLECTION_ELEMENTS`)
+/// before invoking `serde_json::from_slice::<NostrTransportEvent>`. Returns
+/// `false` if the structural bound check rejected `raw_json`.
+pub fn fuzz_raw_event_json_bytes(raw_json: &[u8]) -> bool {
+    if validate_default_json_bounds(raw_json).is_err() {
+        return false;
     }
+    let Ok(event) = serde_json::from_slice::<NostrTransportEvent>(raw_json) else {
+        return true;
+    };
 
     let _ = event.computed_id();
     for tag_name in ["h", "p", "e", "relays", "expiration"] {
@@ -147,6 +155,7 @@ fn fuzz_raw_event_json(cursor: &BoundedCursor<'_>) {
             let _ = peeler.peel_group_message(&prepared, &ctx);
         }
     }
+    true
 }
 
 fn fuzz_structured_event_and_duplicate_tags(cursor: &mut BoundedCursor<'_>) {

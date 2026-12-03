@@ -2,12 +2,14 @@
 //! deterministic runner/minimization utilities for MDK.
 
 pub mod cursor;
+pub mod json_bounds;
 pub mod minimize;
 pub mod privacy;
 pub mod runner;
 pub mod targets;
 
 use std::fmt;
+use std::io::Write;
 use std::str::FromStr;
 
 use crate::privacy::{SanitizedFailure, classify_panic_payload, sha256_hex};
@@ -25,13 +27,36 @@ pub const MAX_WORKERS: usize = 2;
 /// Hard maximum wall-clock duration per fuzz target in seconds (`3 min`).
 pub const MAX_SECONDS_PER_TARGET: u64 = 180;
 
+/// Process exit code when a target or command completes cleanly.
+pub const EXIT_CODE_OK: u8 = 0;
+/// Process exit code when a target panics or fails a fuzz invariant.
+pub const EXIT_CODE_TARGET_FAILURE: u8 = 1;
+/// Process exit code for CLI usage, configuration, or I/O errors.
+pub const EXIT_CODE_CLI_OR_IO_ERROR: u8 = 2;
+/// Process exit code when a bounded replay times out and is forcefully killed.
+pub const EXIT_CODE_TIMEOUT: u8 = 124;
+
 /// Install a process-wide payload-free panic hook once so panics never print
 /// compared values, media refs, keys, URLs, or attacker-controlled bytes to
 /// stderr before `catch_unwind` constructs a [`SanitizedFailure`].
 pub fn install_sanitized_panic_hook() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
-        std::panic::set_hook(Box::new(|_info| {}));
+        std::panic::set_hook(Box::new(|info| {
+            let class = classify_panic_payload(info.payload());
+            let mut stderr = std::io::stderr();
+            if let Some(loc) = info.location() {
+                let _ = writeln!(
+                    stderr,
+                    "marmot-fuzz panic: class={class} at {}:{}:{}",
+                    loc.file(),
+                    loc.line(),
+                    loc.column()
+                );
+            } else {
+                let _ = writeln!(stderr, "marmot-fuzz panic: class={class}");
+            }
+        }));
     });
 }
 

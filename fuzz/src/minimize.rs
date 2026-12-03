@@ -1,12 +1,13 @@
 //! Bounded delta-debugging minimizer for crash and invariant reproducers.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use fs_private::write_private;
 
-use crate::{MAX_INPUT_BYTES, TargetId};
+use crate::runner::{ChildStderrOutcome, run_child_capture_stderr};
+use crate::{EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_TIMEOUT, MAX_INPUT_BYTES, TargetId};
 
 /// Default maximum evaluation steps per minimization pass so CI/triage remains
 /// bounded even on near-maximum 64 KiB inputs.
@@ -16,12 +17,21 @@ pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 15;
 /// Default overall minimization wall-clock budget before returning best bytes.
 pub const DEFAULT_MINIMIZE_MAX_SECS: u64 = 45;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProbeOutcome {
-    Completed(bool),
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FailureSignature {
+    TargetFailure {
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+        error_class: Option<String>,
+    },
     TimedOut,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Passed,
+    Failed(FailureSignature),
+    CliOrIoError(i32),
     BudgetExpired,
 }
 
@@ -182,24 +192,31 @@ where
         .tempdir()
         .map_err(|err| format!("create private temp dir for minimization: {err}"))?;
     let probe_path = temp.path().join("probe.bin");
+    let stderr_path = temp.path().join("probe.stderr");
     let overall_deadline = Instant::now() + max_duration.max(Duration::from_millis(1));
     let probe_timeout = probe_timeout.max(Duration::from_millis(1));
 
-    match run_probe_bounded(
+    let expected_signature = match run_probe_bounded(
         build_command(&probe_path),
         &probe_path,
+        &stderr_path,
         bounded,
         probe_timeout,
         overall_deadline,
     )? {
-        ProbeOutcome::Completed(true) | ProbeOutcome::TimedOut => {}
-        ProbeOutcome::Completed(false) => {
+        ProbeOutcome::Failed(sig) => sig,
+        ProbeOutcome::Passed => {
             return Err("initial input did not fail in fresh subprocess replay".to_owned());
+        }
+        ProbeOutcome::CliOrIoError(code) => {
+            return Err(format!(
+                "minimization initial probe failed with CLI/IO error (exit code {code})"
+            ));
         }
         ProbeOutcome::BudgetExpired => {
             return Err("minimization overall budget expired on initial probe".to_owned());
         }
-    }
+    };
 
     let mut error: Option<String> = None;
     let mut budget_expired = false;
@@ -211,12 +228,19 @@ where
             match run_probe_bounded(
                 build_command(&probe_path),
                 &probe_path,
+                &stderr_path,
                 candidate,
                 probe_timeout,
                 overall_deadline,
             ) {
-                Ok(ProbeOutcome::Completed(crashed)) => crashed,
-                Ok(ProbeOutcome::TimedOut) => true,
+                Ok(ProbeOutcome::Failed(sig)) => sig == expected_signature,
+                Ok(ProbeOutcome::Passed) => false,
+                Ok(ProbeOutcome::CliOrIoError(code)) => {
+                    error = Some(format!(
+                        "minimization probe failed with CLI/IO error (exit code {code})"
+                    ));
+                    false
+                }
                 Ok(ProbeOutcome::BudgetExpired) => {
                     budget_expired = true;
                     false
@@ -236,18 +260,29 @@ where
         match run_probe_bounded(
             build_command(&probe_path),
             &probe_path,
+            &stderr_path,
             &minimized,
             probe_timeout,
             overall_deadline,
         )? {
-            ProbeOutcome::Completed(false) => {
+            ProbeOutcome::Failed(sig) if sig == expected_signature => {}
+            ProbeOutcome::BudgetExpired => {}
+            ProbeOutcome::Failed(_) => {
+                return Err(
+                    "minimized input changed failure signature in fresh subprocess replay"
+                        .to_owned(),
+                );
+            }
+            ProbeOutcome::CliOrIoError(code) => {
+                return Err(format!(
+                    "minimized input verification hit CLI/IO error (exit code {code})"
+                ));
+            }
+            ProbeOutcome::Passed => {
                 return Err(
                     "minimized input failed verification in fresh subprocess replay".to_owned(),
                 );
             }
-            ProbeOutcome::Completed(true)
-            | ProbeOutcome::TimedOut
-            | ProbeOutcome::BudgetExpired => {}
         }
     }
 
@@ -255,8 +290,9 @@ where
 }
 
 fn run_probe_bounded(
-    mut command: Command,
+    command: Command,
     probe_path: &Path,
+    stderr_path: &Path,
     bytes: &[u8],
     probe_timeout: Duration,
     overall_deadline: Instant,
@@ -271,33 +307,67 @@ fn run_probe_bounded(
     let probe_deadline = Instant::now() + probe_timeout;
     let poll_deadline = probe_deadline.min(overall_deadline);
 
-    let mut child = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("spawn subprocess replay: {err}"))?;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(ProbeOutcome::Completed(!status.success())),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= poll_deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if now >= overall_deadline && overall_deadline <= probe_deadline {
-                        return Ok(ProbeOutcome::BudgetExpired);
-                    }
-                    return Ok(ProbeOutcome::TimedOut);
-                }
-                let remaining = poll_deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(POLL_INTERVAL));
+    match run_child_capture_stderr(command, stderr_path, poll_deadline)? {
+        ChildStderrOutcome::Exited { status, stderr } => {
+            if status.success() {
+                return Ok(ProbeOutcome::Passed);
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("poll subprocess replay: {err}"));
+            match status.code() {
+                Some(code) if code == i32::from(EXIT_CODE_CLI_OR_IO_ERROR) => {
+                    Ok(ProbeOutcome::CliOrIoError(code))
+                }
+                Some(code) if code == i32::from(EXIT_CODE_TIMEOUT) => {
+                    Ok(ProbeOutcome::Failed(FailureSignature::TimedOut))
+                }
+                exit_code => Ok(ProbeOutcome::Failed(FailureSignature::TargetFailure {
+                    exit_code,
+                    signal: exit_signal(status),
+                    error_class: extract_error_class(&stderr),
+                })),
+            }
+        }
+        ChildStderrOutcome::PollDeadlineReached => {
+            if overall_deadline <= probe_deadline {
+                Ok(ProbeOutcome::BudgetExpired)
+            } else {
+                Ok(ProbeOutcome::Failed(FailureSignature::TimedOut))
             }
         }
     }
+}
+
+fn extract_error_class(stderr: &str) -> Option<String> {
+    let mut fallback = None;
+    for line in stderr.lines() {
+        let Some(pos) = line.find("class=") else {
+            continue;
+        };
+        let token = line[pos + "class=".len()..]
+            .split(char::is_whitespace)
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if token.is_none() {
+            continue;
+        }
+        if line.contains("replay-one failed:") {
+            return token;
+        }
+        if fallback.is_none() {
+            fallback = token;
+        }
+    }
+    fallback
+}
+
+#[cfg(unix)]
+fn exit_signal(status: ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: ExitStatus) -> Option<i32> {
+    None
 }

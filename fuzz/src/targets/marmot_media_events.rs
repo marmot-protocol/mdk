@@ -10,6 +10,7 @@ use marmot_app::{
 };
 
 use crate::cursor::BoundedCursor;
+use crate::json_bounds::validate_default_json_bounds;
 use crate::{MAX_COLLECTION_ELEMENTS, MAX_INPUT_BYTES};
 
 /// Bounded entrypoint for Seam 3 (`marmot-app` media/event parsing).
@@ -233,6 +234,31 @@ fn fuzz_media_outcomes_tags_and_json_parity(cursor: &mut BoundedCursor<'_>) {
     );
 }
 
+/// Check structural raw-JSON bounds (`<= MAX_INPUT_BYTES`, nesting depth
+/// `<= MAX_NESTING_DEPTH`, collection elements `<= MAX_COLLECTION_ELEMENTS`)
+/// before invoking `marmot_app::decode_received_event`. Returns `false` if the
+/// structural bound check rejected `payload`.
+pub fn fuzz_raw_event_json_bytes(payload: &[u8], source_epoch: u64, allow_loopback: bool) -> bool {
+    if validate_default_json_bounds(payload).is_err() {
+        return false;
+    }
+    let sender_hex = hex::encode([0x11_u8; 32]);
+    let group_id = GroupId::new(vec![0x33_u8; 16]);
+    let _ = decode_received_event(
+        payload,
+        &sender_hex,
+        None,
+        &group_id,
+        source_epoch,
+        None,
+        &hex::encode([0x44_u8; 32]),
+        1_700_000_005,
+        Some(1_700_000_000),
+        allow_loopback,
+    );
+    true
+}
+
 fn fuzz_decode_received_event(cursor: &mut BoundedCursor<'_>) {
     let sender_hex = hex::encode([0x11_u8; 32]);
     let other_hex = hex::encode([0x22_u8; 32]);
@@ -241,20 +267,8 @@ fn fuzz_decode_received_event(cursor: &mut BoundedCursor<'_>) {
     let allow_loopback = cursor.take_bool();
 
     if cursor.take_bool() {
-        // Raw JSON bytes directly to decode_received_event.
-        let payload = cursor.rest();
-        let _ = decode_received_event(
-            payload,
-            &sender_hex,
-            None,
-            &group_id,
-            source_epoch,
-            None,
-            &hex::encode([0x44_u8; 32]),
-            1_700_000_005,
-            Some(1_700_000_000),
-            allow_loopback,
-        );
+        // Raw JSON bytes directly to decode_received_event after structural bounds check.
+        let _ = fuzz_raw_event_json_bytes(cursor.rest(), source_epoch, allow_loopback);
         return;
     }
 
