@@ -874,24 +874,23 @@ is reset/rejoin with fresh state. Tamarin's scope is unchanged.
 - [x] Mutate app-message witness admission/removal to determine which scenarios actually depend on it.
 - [x] Mutate cutoff admission and frozen-member persistence.
 - [x] Mutate scheduler deadlines and re-arm classification.
-- [x] Mutate output invalidation and publication acknowledgement.
-- [x] Mutate retained-history and expiration boundaries.
-- [x] Mutate group-profile projection and pairwise-loser terminalization.
+- [x] Mutate publication acknowledgement.
+- [ ] Direct source-level mutation gate for output invalidation, retained-history/expiration boundaries, and pass orchestration (synthetic sentinels retired; relies on regression suites and standalone `.github/workflows/sanitizers-nightly.yml` until verified green).
 - [x] Maintain a matrix showing which verification layer kills each mutation.
 
-The macro-generated `SemanticMutation::ALL` catalog contains eleven one-rule simulator mutants with minimal deterministic
-witnesses. The campaign requires every mutant to change the adopted observation; none is a production compile feature.
-It kills raw-depth-first selection, non-deduplicated witnesses, witness removal, exclusive cutoff, crash-lost durable
-frozen state, suppressed post-settlement re-arm, retained losing output, uncleared accepted publication, and inclusive
-expiration, as well as stale group-profile projection and terminalized pairwise losers. Frozen-state, scheduler, and
-frozen-state and scheduler mutants execute alternate transitions through the shared independent Rust lifecycle model.
-The route-choice mutant is a bounded sibling-model witness only; it distinguishes the adopted abstract rule from a
-terminal-loser rule but is not production route-equivalence evidence. The publication mutant drives a real
-`ReferenceModelSubject` and compares structural pending work before and after acknowledgement. The
-machine-checked
-[`MUTATION_MATRIX.md`](../../crates/cgka-conformance-simulator/MUTATION_MATRIX.md) has exactly one row per executable
-mutant and maps each to its primary independent layer plus a production-shaped regression. There are no surviving
-targeted mutations or tracked adequacy gaps at this checkpoint.
+The macro-generated `SemanticMutation::ALL` catalog contains seven surviving single-rule semantic sentinels with minimal
+deterministic witnesses. None uses a production compile feature. The four selector sentinels call real
+`cgka_engine::convergence::{select_canonical_branch, is_branch_eligible}` against reference-differential expectations
+for raw-depth-first selection, non-deduplicated witnesses, witness removal, and exclusive rewind cutoffs; frozen-state and
+scheduler sentinels execute alternate transitions through the shared Stateright `LifecycleModel`; and the publication
+sentinel drives a real `EngineHarnessSubject` to compare structural pending work before and after acknowledgement.
+Four previously synthetic sentinels (`output_invalidation`, `retained_history_expiration_boundary`,
+`group_profile_projection`, and `provisional_winner_terminalization`) were retired because they inspected hardcoded
+literals, post-capture output rewrites, or simulator-only state rather than real decision logic. The machine-checked
+[`MUTATION_MATRIX.md`](../../crates/cgka-conformance-simulator/MUTATION_MATRIX.md) has one row per surviving sentinel,
+maps each to its primary independent layer plus a production-shaped regression, and records the retired sentinels;
+[`CONVERGENCE_ROUTE_MATRIX.md`](../../crates/cgka-conformance-simulator/CONVERGENCE_ROUTE_MATRIX.md) tracks the remaining
+`partial` and `gap` route-level mutation coverage honestly.
 
 ### 4.4 Protocol decision gate
 

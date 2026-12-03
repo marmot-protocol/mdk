@@ -183,8 +183,11 @@ command matrix beside durable evidence.
 - **`src/reference_convergence.rs`** — Production-independent selector/canonicalizer oracle; no production engine
   imports.
 - **`src/lifecycle_model.rs`** — Stateright mirror of the core pre-parking base subset (`self_updates_remaining: 3`, freeze/settle, crash/restart, resource failure, pending admin, losing-joiner repair) of `formal/liveness/ConvergenceLifecycle.tla` (which owns the extended bounded temporal specification); transitions carry stable action ids projectable into Scenario IR.
-- **`src/mutation_adequacy.rs`** — Single-rule semantic mutants, simulator-only. Production code is never compiled with
-  a mutation feature. `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`.
+- **`src/mutation_adequacy.rs`** — Surviving single-rule semantic sentinels calling real `cgka_engine::convergence`,
+  `EngineHarnessSubject`, or Stateright `LifecycleModel`. Production code is never compiled with a mutation feature.
+  `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`. (A standalone scheduled
+  sanitizers/`cargo-mutants` workflow is defined in `.github/workflows/sanitizers-nightly.yml` and not yet cited as
+  active assurance evidence.)
 - **`src/route_assurance.rs`** — Ownership for every production convergence decision route plus reopenable claim
   records. Source-marker and `CONVERGENCE_ROUTE_MATRIX.md` drift tests force review when a route changes. Records
   evidence only; never participates in selection.
@@ -295,9 +298,9 @@ relay sync.
 Keep these aligned with [`README.md`](README.md), [`SCENARIOS.md`](SCENARIOS.md), and
 [`PROPERTY_TESTS.md`](PROPERTY_TESTS.md) when filling a gap.
 
-- **`HarnessIntent` does not generate Invite / UpgradeCapabilities / UpdateGroupProfile.** It stays the small
-  shrinkable send/leave strategy. `chat-journey/v1` generates legal invites and profile changes as canonical IR and
-  relies on saved-input semantic reduction; upgrade lifecycle remains separate.
+- **`HarnessIntent` does not generate `UpgradeCapabilities`.** It now covers `Send`, `SelfUpdate`,
+  `UpdateGroupProfile`, `PromoteAdmin`, `Invite`, `Remove`, and `Leave` across all client indices (`0..n_clients`);
+  upgrade lifecycle remains separate in `prop_upgrade_confirm_or_fail_round_trip`.
 - **Partition policy is scripted, not strategy-driven.** Proptest drives FIFO / Reverse / SeededRandom only.
 - **Storage-loss families are future work.** Generated coverage is broad but not exhaustive.
 - **Welcome-joined members retain their own join commit** as a permanently deferred transport input. Latecomer arms

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -246,8 +247,15 @@ class PackagingPolicyTests(unittest.TestCase):
             "Cargo.lock",
             "integrations/hermes/marmot/**",
             "integrations/openclaw/marmot/**",
+            "docker-compose.yml",
+            "Dockerfile.hermes-marmot",
+            "Dockerfile.openclaw-marmot",
+            "scripts/hermes_marmot_container_entrypoint.sh",
+            "scripts/openclaw_marmot_container_entrypoint.sh",
         ):
             self.assertIn(f"- {expected_path}", pr_block)
+        self.assertIn("bash -n scripts/hermes_marmot_container_entrypoint.sh", wn_agent)
+        self.assertIn("bash -n scripts/openclaw_marmot_container_entrypoint.sh", wn_agent)
         for excluded_crate in ("crates/cgka-engine/**", "crates/marmot-app/**", "crates/storage-sqlite/**"):
             self.assertNotIn(excluded_crate, pr_block)
         self.assertIn(
@@ -2147,6 +2155,140 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                     env={**os.environ, "OVERALL": doc["overall"]},
                 )
                 self.assertEqual(gate.returncode == 0, gate_ok)
+
+
+class SanitizersNightlyPolicyTests(unittest.TestCase):
+    def test_sanitizers_nightly_is_scheduled_read_only_and_no_rust_cache(self) -> None:
+        workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
+        trigger = workflow.split("\npermissions:\n", 1)[0]
+        self.assertIn("\n  schedule:\n", trigger)
+        self.assertIn("\n  workflow_dispatch:\n", trigger)
+        self.assertNotIn("pull_request:", trigger)
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertEqual(len(re.findall(r"(?m)^ +[a-z-]+: write$", workflow)), 0)
+        self.assertNotIn("secrets.", workflow)
+        # Deliberately omit Rust build caches here; ./.github/actions/setup-odin
+        # caches only the checksum-pinned Odin archive on master.
+        self.assertNotIn("Swatinem/rust-cache", workflow)
+        self.assertNotIn("actions/cache", workflow)
+        self.assertIn("./.github/actions/setup-odin", workflow)
+        self.assertIn("cargo-nextest@0.9.132", workflow)
+        self.assertIn("cargo-mutants@26.2.0", workflow)
+        self.assertIn('-- "${nextest_args[@]}"', workflow)
+
+        files = re.findall(r"(?m)^\s+file:\s+(\S+)$", workflow)
+        filters = re.findall(r'(?m)^\s+nextest_filter:\s+"([^"]+)"$', workflow)
+        self.assertEqual(len(files), 5)
+        self.assertEqual(len(filters), 5)
+        for rel_path in files:
+            with self.subTest(file=rel_path):
+                self.assertTrue((ROOT / rel_path).is_file(), f"missing mutant target {rel_path}")
+
+
+def _parse_workflow_yaml(paths: list[Path]) -> None:
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        for path in paths:
+            try:
+                loaded = yaml.safe_load(path.read_text())
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{path}: expected top-level YAML mapping")
+        return
+
+    ruby = shutil.which("ruby")
+    if ruby is None:
+        raise RuntimeError(
+            "workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH"
+        )
+    script = """
+require "yaml"
+abort("expected at least one path") if ARGV.empty?
+ARGV.each do |path|
+  count = 0
+  Psych.parse_stream(File.read(path)) do |doc|
+    count += 1
+    unless doc.is_a?(Psych::Nodes::Document) && doc.children.first.is_a?(Psych::Nodes::Mapping)
+      abort "#{path}: expected top-level YAML mapping"
+    end
+  end
+  abort "#{path}: empty YAML stream" if count == 0
+end
+"""
+    proc = subprocess.run(
+        [ruby, "-e", script, *(str(p) for p in paths)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise ValueError(detail)
+
+
+class WorkflowYamlSyntaxTests(unittest.TestCase):
+    def test_all_github_workflows_parse_as_valid_yaml_mappings(self) -> None:
+        workflows = sorted(
+            [
+                *(ROOT / ".github/workflows").glob("*.yml"),
+                *(ROOT / ".github/workflows").glob("*.yaml"),
+            ]
+        )
+        self.assertTrue(workflows, "expected workflow files under .github/workflows")
+        _parse_workflow_yaml(workflows)
+
+    def test_workflow_yaml_parser_rejects_misindented_step_inside_run_block(self) -> None:
+        bad_workflow = textwrap.dedent(
+            """\
+            name: broken
+            on: workflow_dispatch
+            jobs:
+              pack:
+                runs-on: ubuntu-latest
+                steps:
+                  - name: Build
+                    run: |
+                      set -euo pipefail
+                      echo "building"
+
+                  - name: Check OpenClaw container entrypoint syntax
+                    run: bash -n scripts/openclaw_marmot_container_entrypoint.sh
+                      cat > manifest.json <<EOF
+                      {
+                        "name": "openclaw-marmot-plugin"
+                      }
+                      EOF
+                      ( cd pkg && pnpm pack )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.yml"
+            bad_path.write_text(bad_workflow)
+            with self.assertRaises(ValueError):
+                _parse_workflow_yaml([bad_path])
+
+    def test_workflow_yaml_parser_normalizes_pyyaml_error_to_value_error(self) -> None:
+        class FakeYAMLError(Exception):
+            pass
+
+        class FakeYamlModule:
+            YAMLError = FakeYAMLError
+
+            @staticmethod
+            def safe_load(_content: str) -> object:
+                raise FakeYAMLError("mapping values are not allowed here")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.yml"
+            bad_path.write_text("name: broken\n")
+            with unittest.mock.patch.dict(sys.modules, {"yaml": FakeYamlModule}):
+                with self.assertRaises(ValueError):
+                    _parse_workflow_yaml([bad_path])
 
 
 if __name__ == "__main__":
