@@ -2311,7 +2311,7 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         run_section = workflow.split("- name: Replay corpora and run bounded targets offline", 1)[1]
         shell_body = run_section.split("run: |", 1)[1].split("\n      - name:", 1)[0]
         self.assertNotIn("${{", shell_body)
-        self.assertIn("target_max_seconds=90", shell_body)
+        self.assertIn("target_max_seconds=60", shell_body)
         self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
         self.assertIn("run_net_isolated timeout 45 ./target/debug/marmot-fuzz minimize", shell_body)
         self.assertIn("--probe-timeout-seconds 10", shell_body)

@@ -9,9 +9,11 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::message::StoredMessagePayload;
 use cgka_traits::types::GroupId;
 use marmot_account::AccountHome;
 use marmot_app::{MarmotApp, MarmotAppConfig, MediaAttachmentReference};
+use marmot_fuzz::cursor::BoundedCursor;
 use marmot_fuzz::minimize::{DEFAULT_MINIMIZE_MAX_EVALS, minimize_bytes, minimize_bytes_bounded};
 use marmot_fuzz::privacy::{
     check_corpus_bytes, check_corpus_path, check_fixture_path, check_report_json,
@@ -111,7 +113,19 @@ fn mls_ingest_corpus_replay_storage_immutability_and_determinism() {
         "unexpected failure: {:?}",
         report.failure
     );
-    assert!(report.corpus_seeds >= 4);
+    assert!(report.corpus_seeds >= 5);
+
+    // Ensure the checked-in v2 StoredMessagePayload seed carries an actual
+    // decodable MDKMP v2 envelope before mutation.
+    let v2_seed = include_bytes!("../corpus/mls_ingest/seeds/05_mode0_stored_payload_v2.bin");
+    assert!(v2_seed.len() >= 7);
+    let v2_len = usize::from(u16::from_le_bytes([v2_seed[3], v2_seed[4]]));
+    let embedded_v2 = &v2_seed[5..5 + v2_len];
+    assert!(embedded_v2.starts_with(b"MDKMP"));
+    assert!(
+        StoredMessagePayload::decode(embedded_v2).is_ok(),
+        "checked-in v2 StoredMessagePayload seed must decode before mutation"
+    );
 
     // Exercise all four weighted MLS sub-modes explicitly (0: wire decode,
     // 12: replay/canonicalization, 15: fail-closed + group_b isolation,
@@ -292,6 +306,12 @@ async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
     assert!(report.corpus_seeds >= 4);
 
     fuzz_uniffi_media(&[0x00, 0x01, 0x02, 0x03]);
+    let seed_03 = include_bytes!("../corpus/uniffi_media/seeds/03_mode2_public_event_and_hex.bin");
+    let mut c03 = BoundedCursor::new(seed_03);
+    assert_eq!(c03.take_u8() % 4, 2);
+    assert_eq!(c03.take_string(300), "deadbeef");
+    assert_eq!(c03.rest(), br#"{"id":"00","kind":1}"#);
+    fuzz_uniffi_media(seed_03);
     fuzz_uniffi_media(include_bytes!(
         "../corpus/uniffi_media/seeds/04_mode3_offline_marmot_media.bin"
     ));
@@ -630,8 +650,8 @@ fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
         media_in.extend_from_slice(payload);
         fuzz_marmot_media_events(&media_in);
 
-        // Selector 2 -> fuzz_public_event_and_reference_conversions; take_len=0 consumes 1 byte (0x00).
-        let mut uniffi_in = vec![0x02_u8, 0x00];
+        // Selector 2 -> fuzz_public_event_and_reference_conversions; take_string(300) consumes a 2-byte LE u16 length (0).
+        let mut uniffi_in = vec![0x02_u8, 0x00, 0x00];
         uniffi_in.extend_from_slice(payload);
         fuzz_uniffi_media(&uniffi_in);
 

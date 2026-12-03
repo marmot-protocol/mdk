@@ -890,6 +890,11 @@ fn build_mutated_mls_wire(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'
         _ => return cursor.take_bytes(2048),
     };
     let mut out = base.clone();
+    mutate_wire_bytes(&mut out, cursor);
+    out
+}
+
+fn mutate_wire_bytes(out: &mut Vec<u8>, cursor: &mut BoundedCursor<'_>) {
     let mutations = cursor.take_len(4);
     for _ in 0..mutations {
         if out.is_empty() {
@@ -909,7 +914,6 @@ fn build_mutated_mls_wire(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'
             }
         }
     }
-    out
 }
 
 fn build_transport_wire_msg(wire_bytes: Vec<u8>, route: &[u8], step_idx: u8) -> TransportMessage {
@@ -950,7 +954,7 @@ fn fuzz_wire_projection_and_stored_payload(
     cursor: &mut BoundedCursor<'_>,
 ) {
     let steps = cursor.take_len(MAX_SEQUENCE_STEPS).max(1);
-    for _ in 0..steps {
+    for step_idx in 0..steps {
         if cursor.remaining() == 0 {
             break;
         }
@@ -959,15 +963,31 @@ fn fuzz_wire_projection_and_stored_payload(
         let two = project_mls_message(&bytes).map_err(|err| err.to_string());
         assert_eq!(one, two, "project_mls_message must be deterministic");
 
-        // Exercise StoredMessagePayload::decode both directly (guarding the
-        // non-MDKMP legacy JSON fallback with structural bounds) and via MDKMP
-        // v2 binary framing.
+        // Exercise StoredMessagePayload::decode directly on raw bytes (legacy
+        // JSON or pre-encoded MDKMP v2 payloads), and separately construct +
+        // mutate a valid v2 binary StoredMessagePayload envelope so the binary
+        // decoder exercises its stored fields rather than stopping at version=1.
         let _ = fuzz_stored_message_payload_bytes(&bytes);
 
-        let mut framed = Vec::with_capacity(5 + bytes.len());
-        framed.extend_from_slice(b"MDKMP");
-        framed.extend_from_slice(&bytes);
-        let _ = StoredMessagePayload::decode(&framed);
+        let msg = build_transport_wire_msg(
+            bytes,
+            &tpl.route_a,
+            u8::try_from(step_idx).unwrap_or(u8::MAX),
+        );
+        let stored_payload = match cursor.take_u8() % 3 {
+            0 => StoredMessagePayload::openmls_wire(msg),
+            1 => StoredMessagePayload::raw_transport(msg),
+            _ => StoredMessagePayload::outbound_welcome(
+                msg,
+                Some(MessageId::new(vec![0xab; 16])),
+                Some(vec![0xcd; 32]),
+                Some(Timestamp(FIXED_TIMESTAMP_SECS + 3600)),
+            ),
+        };
+        if let Ok(mut encoded) = stored_payload.encode() {
+            mutate_wire_bytes(&mut encoded, cursor);
+            let _ = fuzz_stored_message_payload_bytes(&encoded);
+        }
     }
 }
 

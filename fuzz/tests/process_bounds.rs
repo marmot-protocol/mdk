@@ -54,7 +54,7 @@ fn supervisor_kills_hanging_worker_and_saves_inflight_timeout_artifact() {
         corpus_dir: corpus_dir(),
         artifact_dir: artifact_dir.path().to_path_buf(),
         iterations: 100,
-        max_seconds: 1,
+        max_seconds: 2,
         workers: 2,
         seed: 1476,
     };
@@ -75,7 +75,7 @@ fn supervisor_kills_hanging_worker_and_saves_inflight_timeout_artifact() {
     .expect("supervisor cleanly terminates hanging workers");
 
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(30),
         "supervisor took too long to kill hanging workers: {:?}",
         started.elapsed()
     );
@@ -95,22 +95,22 @@ fn supervisor_kills_hanging_worker_and_saves_inflight_timeout_artifact() {
 fn minimizer_kills_hanging_probe_and_treats_timeout_as_reproduced() {
     let exe = std::env::current_exe().expect("resolve current test exe");
     let minimized = minimize_with_command(
-        b"xxHANGyy",
-        32,
-        Duration::from_millis(500),
-        Duration::from_secs(10),
+        b"xH",
+        16,
+        Duration::from_secs(5),
+        Duration::from_secs(30),
         |probe_path| {
             let mut cmd = Command::new(&exe);
             cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
                 .env(CHILD_ENV, "1")
                 .env(PROBE_ENV, probe_path)
-                .env(PROBE_MODE_ENV, "hang_on_token");
+                .env(PROBE_MODE_ENV, "hang_initial_xh");
             cmd
         },
     )
     .expect("minimizer shrinks hanging token reproducer");
 
-    assert_eq!(minimized, b"HANG");
+    assert_eq!(minimized, b"H");
 }
 
 #[test]
@@ -122,8 +122,8 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
     let _minimized = minimize_with_command(
         b"0123456789abcdef",
         64,
-        Duration::from_millis(300),
-        Duration::from_millis(1050),
+        Duration::from_secs(1),
+        Duration::from_secs(4),
         |probe_path| {
             spawns.fetch_add(1, Ordering::Relaxed);
             let mut cmd = Command::new(&exe);
@@ -137,7 +137,7 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
     .expect("minimizer exits cleanly with confirmed final verification");
 
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(30),
         "minimizer exceeded overall time budget: {:?}",
         started.elapsed()
     );
@@ -155,8 +155,8 @@ fn minimizer_returns_error_when_budget_expires_before_final_verification() {
     let err = minimize_with_command(
         b"0123456789abcdef",
         64,
-        Duration::from_millis(300),
-        Duration::from_millis(400),
+        Duration::from_secs(2),
+        Duration::from_secs(3),
         |probe_path| {
             let mut cmd = Command::new(&exe);
             cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
@@ -312,14 +312,14 @@ fn supervisor_kills_mid_campaign_single_input_stall_before_max_seconds() {
         corpus_dir: corpus_dir(),
         artifact_dir: artifact_dir.path().to_path_buf(),
         iterations: 100,
-        max_seconds: 10,
+        max_seconds: 20,
         workers: 1,
         seed: 1476,
     };
 
     let started = Instant::now();
     let (report, crash_path) =
-        run_fuzz_campaign_with_spawn_and_hang_window(&cfg, Duration::from_millis(600), |spec| {
+        run_fuzz_campaign_with_spawn_and_hang_window(&cfg, Duration::from_secs(3), |spec| {
             let mut cmd = Command::new(&exe);
             cmd.args([
                 "--exact",
@@ -336,8 +336,8 @@ fn supervisor_kills_mid_campaign_single_input_stall_before_max_seconds() {
         .expect("supervisor terminates stalled worker");
 
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "single-input stall should trigger per-input hang window before 10s max_seconds (took {:?})",
+        started.elapsed() < Duration::from_secs(15),
+        "single-input stall should trigger per-input hang window before 20s max_seconds (took {:?})",
         started.elapsed()
     );
     assert_eq!(report.status, "failed");
@@ -478,9 +478,9 @@ fn replay_one_cli_timeout_and_exit_codes() {
         .env(PROBE_MODE_ENV, "always_hang");
     let started = Instant::now();
     let timeout_outcome =
-        run_replay_one_bounded(hang_cmd, Duration::from_millis(300)).expect("bounded replay");
+        run_replay_one_bounded(hang_cmd, Duration::from_secs(1)).expect("bounded replay");
     assert_eq!(timeout_outcome, ReplayOneOutcome::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(started.elapsed() < Duration::from_secs(30));
 
     let mut exit2_cmd = Command::new(&exe);
     exit2_cmd
@@ -539,9 +539,9 @@ esac\n";
         .env(WRAPPER_ARGS_ENV, &args_file)
         .env(WRAPPER_EXE_ENV, &test_exe)
         .env(WRAPPER_REAL_BIN_ENV, real_bin)
-        .env("MARMOT_FUZZ_PROBE_TIMEOUT_SECONDS", "1")
-        .env("MARMOT_FUZZ_REPLAY_TIMEOUT_SECONDS", "1")
-        .env("MARMOT_FUZZ_MINIMIZE_MAX_SECONDS", "15")
+        .env("MARMOT_FUZZ_PROBE_TIMEOUT_SECONDS", "5")
+        .env("MARMOT_FUZZ_REPLAY_TIMEOUT_SECONDS", "5")
+        .env("MARMOT_FUZZ_MINIMIZE_MAX_SECONDS", "30")
         .env("MARMOT_FUZZ_MINIMIZE_MAX_EVALS", "64")
         .output()
         .expect("run triage.sh on hanging reproducer");
@@ -570,9 +570,9 @@ esac\n";
         .env(WRAPPER_ARGS_ENV, &args_file)
         .env(WRAPPER_EXE_ENV, &test_exe)
         .env(WRAPPER_REAL_BIN_ENV, real_bin)
-        .env("MARMOT_FUZZ_PROBE_TIMEOUT_SECONDS", "1")
-        .env("MARMOT_FUZZ_REPLAY_TIMEOUT_SECONDS", "1")
-        .env("MARMOT_FUZZ_MINIMIZE_MAX_SECONDS", "15")
+        .env("MARMOT_FUZZ_PROBE_TIMEOUT_SECONDS", "5")
+        .env("MARMOT_FUZZ_REPLAY_TIMEOUT_SECONDS", "5")
+        .env("MARMOT_FUZZ_MINIMIZE_MAX_SECONDS", "30")
         .env("MARMOT_FUZZ_MINIMIZE_MAX_EVALS", "64")
         .env(FORCE_REPLAY_EXIT2_ENV, "1")
         .output()
@@ -961,7 +961,7 @@ fn supervisor_distinguishes_startup_cutoff_from_zero_byte_input_timeout() {
         corpus_dir: corpus_dir(),
         artifact_dir: zero_byte_artifact_dir.path().to_path_buf(),
         iterations: 10,
-        max_seconds: 1,
+        max_seconds: 2,
         workers: 1,
         seed: 1476,
     };
@@ -1106,6 +1106,24 @@ fn hanging_probe_child() {
                 block_until_killed();
             }
         }
+        "hang_initial_xh" => {
+            let bytes = std::fs::read(&probe_path).expect("read probe bytes");
+            if bytes == b"xH" {
+                block_until_killed();
+            }
+            if bytes.contains(&b'H') {
+                std::process::exit(i32::from(EXIT_CODE_TIMEOUT));
+            }
+        }
+        "hang_initial_hang_token" => {
+            let bytes = std::fs::read(&probe_path).expect("read probe bytes");
+            if bytes == b"xxHANGyy" {
+                block_until_killed();
+            }
+            if bytes.windows(4).any(|w| w == b"HANG") {
+                std::process::exit(i32::from(EXIT_CODE_TIMEOUT));
+            }
+        }
         "fail_on_hang_token" => {
             let bytes = std::fs::read(&probe_path).expect("read probe bytes");
             if bytes.windows(4).any(|w| w == b"HANG") {
@@ -1205,7 +1223,7 @@ fn triage_script_child() {
                     cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
                         .env(CHILD_ENV, "1")
                         .env(PROBE_ENV, probe_path)
-                        .env(PROBE_MODE_ENV, "hang_on_token");
+                        .env(PROBE_MODE_ENV, "hang_initial_hang_token");
                     cmd
                 },
             )

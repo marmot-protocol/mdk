@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use fs_private::write_private;
 
-use crate::runner::{ChildStderrOutcome, run_child_capture_stderr};
+use crate::runner::{ChildStderrOutcome, parse_error_class_line, run_child_capture_stderr};
 use crate::{EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_TIMEOUT, MAX_INPUT_BYTES, TargetId};
 
 /// Default maximum evaluation steps per minimization pass so CI/triage remains
@@ -365,23 +365,14 @@ fn run_probe_bounded(
 fn extract_error_class(stderr: &str) -> Option<String> {
     let mut fallback = None;
     for line in stderr.lines() {
-        let Some(pos) = line.find("class=") else {
+        let Some((is_replay, token)) = parse_error_class_line(line) else {
             continue;
         };
-        let token = line[pos + "class=".len()..]
-            .split(char::is_whitespace)
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if token.is_none() {
-            continue;
-        }
-        if line.contains("replay-one failed:") {
-            return token;
+        if is_replay {
+            return Some(token);
         }
         if fallback.is_none() {
-            fallback = token;
+            fallback = Some(token);
         }
     }
     fallback

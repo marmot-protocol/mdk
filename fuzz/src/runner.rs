@@ -192,6 +192,17 @@ fn truncate_utf8_suffix(s: &str, max_bytes: usize) -> &str {
     &s[start..]
 }
 
+pub(crate) fn parse_error_class_line(line: &str) -> Option<(bool, String)> {
+    let pos = line.find("class=")?;
+    let token = line[pos + "class=".len()..]
+        .split(char::is_whitespace)
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)?;
+    Some((line.contains("replay-one failed:"), token))
+}
+
 fn record_stderr_diag_line(
     line_bytes: &[u8],
     best_replay_line: &mut Option<String>,
@@ -203,10 +214,10 @@ fn record_stderr_diag_line(
     let line = String::from_utf8_lossy(line_bytes)
         .trim_end_matches('\r')
         .to_owned();
-    if !line.contains("class=") {
+    let Some((is_replay, _token)) = parse_error_class_line(&line) else {
         return;
-    }
-    if line.contains("replay-one failed:") {
+    };
+    if is_replay {
         if best_replay_line.is_none() {
             *best_replay_line = Some(line);
         }
@@ -431,6 +442,33 @@ fn has_input_in_flight(worker: &ActiveWorker) -> bool {
     }
 }
 
+fn build_fuzz_report(
+    config: &FuzzConfig,
+    workers: usize,
+    corpus_seeds: usize,
+    started: Instant,
+    iterations: u64,
+    failure: Option<SanitizedFailure>,
+) -> SanitizedReport {
+    SanitizedReport {
+        schema_version: 1,
+        mode: "fuzz".to_owned(),
+        target: config.target.as_str().to_owned(),
+        engine_version: engine_version().to_owned(),
+        seed: config.seed,
+        workers,
+        corpus_seeds,
+        iterations,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        status: if failure.is_some() {
+            "failed".to_owned()
+        } else {
+            "ok".to_owned()
+        },
+        failure,
+    }
+}
+
 fn promote_timeout_failure(
     config: &FuzzConfig,
     workers: usize,
@@ -454,19 +492,14 @@ fn promote_timeout_failure(
     };
     let crash_path = save_crash_artifact(&config.artifact_dir, config.target, &failure, &bytes)?;
     let finished_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
-    let report = SanitizedReport {
-        schema_version: 1,
-        mode: "fuzz".to_owned(),
-        target: config.target.as_str().to_owned(),
-        engine_version: engine_version().to_owned(),
-        seed: config.seed,
+    let report = build_fuzz_report(
+        config,
         workers,
         corpus_seeds,
-        iterations: finished_iterations.max(1),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        status: "failed".to_owned(),
-        failure: Some(failure),
-    };
+        started,
+        finished_iterations.max(1),
+        Some(failure),
+    );
     Ok((report, Some(crash_path)))
 }
 
@@ -646,19 +679,14 @@ where
 
         if !any_running {
             let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
-            let report = SanitizedReport {
-                schema_version: 1,
-                mode: "fuzz".to_owned(),
-                target: config.target.as_str().to_owned(),
-                engine_version: engine_version().to_owned(),
-                seed: config.seed,
+            let report = build_fuzz_report(
+                config,
                 workers,
                 corpus_seeds,
-                iterations: total_iterations,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                status: "ok".to_owned(),
-                failure: None,
-            };
+                started,
+                total_iterations,
+                None,
+            );
             return Ok((report, None));
         }
 
@@ -910,20 +938,25 @@ fn finalize_worker_failure(
 ) -> Result<(SanitizedReport, Option<PathBuf>), String> {
     let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
     let crash_path = save_crash_artifact(&config.artifact_dir, config.target, &failure, bytes)?;
-    let report = SanitizedReport {
-        schema_version: 1,
-        mode: "fuzz".to_owned(),
-        target: config.target.as_str().to_owned(),
-        engine_version: engine_version().to_owned(),
-        seed: config.seed,
+    let report = build_fuzz_report(
+        config,
         workers,
         corpus_seeds,
-        iterations: total_iterations.max(1),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        status: "failed".to_owned(),
-        failure: Some(failure),
-    };
+        started,
+        total_iterations.max(1),
+        Some(failure),
+    );
     Ok((report, Some(crash_path)))
+}
+
+fn worker_aborted_failure(inflight_path: &Path) -> (SanitizedFailure, Vec<u8>) {
+    let bytes = read_bounded_inflight(inflight_path);
+    let failure = SanitizedFailure {
+        input_sha256: sha256_hex(&bytes),
+        input_len: bytes.len(),
+        error_class: "worker_aborted".to_owned(),
+    };
+    (failure, bytes)
 }
 
 fn classify_natural_worker_exit(
@@ -947,13 +980,7 @@ fn classify_natural_worker_exit(
                     "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
                 ))
             } else {
-                let bytes = read_bounded_inflight(inflight_path);
-                let failure = SanitizedFailure {
-                    input_sha256: sha256_hex(&bytes),
-                    input_len: bytes.len(),
-                    error_class: "worker_aborted".to_owned(),
-                };
-                Ok(Some((failure, bytes)))
+                Ok(Some(worker_aborted_failure(inflight_path)))
             }
         }
         WorkerOutcomeRead::Missing => {
@@ -964,13 +991,7 @@ fn classify_natural_worker_exit(
             } else if status.success() {
                 Err("fuzz worker exited 0 without writing a result file".to_owned())
             } else if inflight_path.exists() {
-                let bytes = read_bounded_inflight(inflight_path);
-                let failure = SanitizedFailure {
-                    input_sha256: sha256_hex(&bytes),
-                    input_len: bytes.len(),
-                    error_class: "worker_aborted".to_owned(),
-                };
-                Ok(Some((failure, bytes)))
+                Ok(Some(worker_aborted_failure(inflight_path)))
             } else {
                 Err(format!(
                     "fuzz worker exited abnormally ({status}) before starting any input"
@@ -987,13 +1008,7 @@ fn classify_natural_worker_exit(
                     "fuzz worker exited 0 with invalid result file: {reason}"
                 ))
             } else if inflight_path.exists() {
-                let bytes = read_bounded_inflight(inflight_path);
-                let failure = SanitizedFailure {
-                    input_sha256: sha256_hex(&bytes),
-                    input_len: bytes.len(),
-                    error_class: "worker_aborted".to_owned(),
-                };
-                Ok(Some((failure, bytes)))
+                Ok(Some(worker_aborted_failure(inflight_path)))
             } else {
                 Err(format!(
                     "fuzz worker exited abnormally ({status}) with invalid result file: {reason}"
@@ -1122,19 +1137,14 @@ fn classify_cutoff_outcomes(
     }
 
     let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
-    let report = SanitizedReport {
-        schema_version: 1,
-        mode: "fuzz".to_owned(),
-        target: config.target.as_str().to_owned(),
-        engine_version: engine_version().to_owned(),
-        seed: config.seed,
+    let report = build_fuzz_report(
+        config,
         workers,
         corpus_seeds,
-        iterations: total_iterations,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        status: "ok".to_owned(),
-        failure: None,
-    };
+        started,
+        total_iterations,
+        None,
+    );
     Ok((report, None))
 }
 

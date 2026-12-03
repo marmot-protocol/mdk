@@ -17,10 +17,10 @@ on:
         type: string
         default: "10000"
       max_seconds:
-        description: Hard per-target time cap in seconds (<= 180; capped to 90 when target=all)
+        description: Hard per-target time cap in seconds (<= 180; capped to 60 when target=all)
         required: false
         type: string
-        default: "90"
+        default: "60"
       seed:
         description: Deterministic campaign seed
         required: false
@@ -78,7 +78,7 @@ jobs:
         env:
           INPUT_TARGET: ${{ inputs.target || 'all' }}
           INPUT_ITERATIONS: ${{ inputs.iterations || '10000' }}
-          INPUT_MAX_SECONDS: ${{ inputs.max_seconds || '90' }}
+          INPUT_MAX_SECONDS: ${{ inputs.max_seconds || '60' }}
           INPUT_SEED: ${{ inputs.seed || '1476' }}
           CARGO_NET_OFFLINE: "true"
           HTTP_PROXY: http://127.0.0.1:0
@@ -100,8 +100,8 @@ jobs:
           fi
           target_max_seconds=$((10#$INPUT_MAX_SECONDS))
           if [[ "$INPUT_TARGET" == "all" ]]; then
-            if (( target_max_seconds > 90 )); then
-              target_max_seconds=90
+            if (( target_max_seconds > 60 )); then
+              target_max_seconds=60
             fi
           elif (( target_max_seconds > 180 )); then
             target_max_seconds=180
