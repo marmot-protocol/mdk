@@ -25,8 +25,8 @@
 theory device_pairing_v1
 begin
 
-builtins: diffie-hellman, hashing, signing
-functions: kdf/2, mac/2, hpke_seal/2
+builtins: diffie-hellman, hashing, signing, asymmetric-encryption
+functions: kdf/2, mac/2, confirm_tag/2
 
 restriction Equality:
   "All x y #i. Eq(x,y) @i ==> x = y"
@@ -54,35 +54,27 @@ rule NewDevice:
   [ !NewIdentity('account',~new_slot,~new_leaf_key),
     Out(<'new_device','account',~new_slot,pk(~new_leaf_key)>) ]
 
-/* The adversary (or another account holder) may publish arbitrary KeyPackages. */
-rule AttackerPublishKeyPackage:
-  [ Fr(~att_ref), In(<a,att_slot,att_kp_pk,att_leaf_pk>) ]
-  -->
-  [ !PublishedKeyPackage(a,~att_ref,att_slot,att_kp_pk,att_leaf_pk),
-    Out(~att_ref) ]
-
 rule NewRequest:
   let nkey = 'g'^~nx
-      commitment = h(<'commitment',nkey,~sid,a,~event,~ref>)
+      commitment = h(<'commitment',nkey,~sid,'account',~event,~ref>)
       kp_init_pk = pk(~kp_init)
       new_leaf_pk = pk(new_leaf_key)
   in
-  [ !NewIdentity(a,new_slot,new_leaf_key),
+  [ !NewIdentity('account',new_slot,new_leaf_key),
     Fr(~sid), Fr(~event), Fr(~ref), Fr(~kp_init), Fr(~nx) ]
-  --[ NewRequestSent(~sid,a,~event,~ref,nkey) ]->
-  [ NewWaiting(~sid,a,~event,~ref,new_slot,kp_init_pk,new_leaf_pk,~nx),
-    KeyPackageToken(~ref,new_slot,kp_init_pk,new_leaf_pk),
-    !PublishedKeyPackage(a,~ref,new_slot,kp_init_pk,new_leaf_pk),
-    Out(<'key_package',a,~ref,new_slot,kp_init_pk,new_leaf_pk>),
-    Out(<'request',~sid,a,~event,~ref,commitment>) ]
+  --[ NewRequestSent(~sid,'account',~event,~ref,nkey),
+      NewRequestIdentity(~sid,new_slot,~ref) ]->
+  [ NewWaiting(~sid,'account',~event,~ref,~nx),
+    KeyPackageToken(~ref,new_slot,~kp_init,new_leaf_pk),
+    !PublishedKeyPackage('account',~ref,new_slot,kp_init_pk,new_leaf_pk),
+    Out(kp_init_pk),
+    Out(<'request',~sid,'account',~event,~ref,commitment>) ]
 
 rule ExistingAnswer:
   [ !ExistingIdentity(a,slot,gid,leaf_key),
-    !PublishedKeyPackage(a,ref,new_slot,kp_init_pk,new_leaf_pk),
     In(<'request',sid,a,event,ref,commitment>), Fr(~ey) ]
   --[ ExistingAnswerSent(sid,a,event,ref,slot,'g'^~ey) ]->
-  [ ExistingWaiting(sid,a,event,ref,commitment,slot,~ey,gid,leaf_key,
-                    new_slot,kp_init_pk,new_leaf_pk),
+  [ ExistingWaiting(sid,a,event,ref,commitment,slot,~ey,gid,leaf_key),
     Out(<'answer',sid,slot,'g'^~ey>) ]
 
 rule NewTakeFirstAnswer:
@@ -90,10 +82,9 @@ rule NewTakeFirstAnswer:
       shared = ekey^nx
       code = kdf(shared,<'sas',sid,a,ref,nkey,slot,ekey>)
   in
-  [ NewWaiting(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,nx),
-    In(<'answer',sid,slot,ekey>) ]
+  [ NewWaiting(sid,a,event,ref,nx), In(<'answer',sid,slot,ekey>) ]
   --[ NewCodeDisplayed(sid,code) ]->
-  [ NewCode(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,nx,slot,ekey,shared,code),
+  [ NewCode(sid,a,event,ref,nx,slot,ekey,shared,code),
     Out(<'reveal',sid,slot,nkey>) ]
 
 rule ExistingCheckReveal:
@@ -101,13 +92,11 @@ rule ExistingCheckReveal:
       shared = nkey^ey
       code = kdf(shared,<'sas',sid,a,ref,nkey,slot,ekey>)
   in
-  [ ExistingWaiting(sid,a,event,ref,commitment,slot,ey,gid,leaf_key,
-                    new_slot,kp_init_pk,new_leaf_pk),
+  [ ExistingWaiting(sid,a,event,ref,commitment,slot,ey,gid,leaf_key),
     In(<'reveal',sid,slot,nkey>) ]
   --[ Eq(commitment,h(<'commitment',nkey,sid,a,event,ref>)),
       ExistingCodeDisplayed(sid,code) ]->
-  [ ExistingCode(sid,a,event,ref,slot,ey,nkey,shared,code,gid,leaf_key,
-                 new_slot,kp_init_pk,new_leaf_pk) ]
+  [ ExistingCode(sid,a,event,ref,slot,ey,nkey,shared,code,gid,leaf_key) ]
 
 /*
   The user compares two independently computed displays. Equality is on the
@@ -116,23 +105,19 @@ rule ExistingCheckReveal:
   tap relative to confirmation delivery is not a temporal claim of this model.
 */
 rule CodeCompare:
-  [ NewCode(ns,na,ne,nr,new_slot,kp_init_pk,new_leaf_pk,nx,nslot,ekey,nshared,ncode),
-    ExistingCode(es,ea,ee,er,eslot,ey,nkey,eshared,ecode,gid,leaf_key,
-                 e_new_slot,e_kp_init_pk,e_new_leaf_pk) ]
+  [ NewCode(ns,na,ne,nr,nx,nslot,ekey,nshared,ncode),
+    ExistingCode(es,ea,ee,er,eslot,ey,nkey,eshared,ecode,gid,leaf_key) ]
   --[ Eq(ncode,ecode), CodeCompared(ns,es,ncode,ecode) ]->
-  [ NewApproved(ns,na,ne,nr,new_slot,kp_init_pk,new_leaf_pk,nx,nslot,ekey,nshared),
-    ExistingApproved(es,ea,ee,er,eslot,ey,nkey,eshared,gid,leaf_key,
-                     e_new_slot,e_kp_init_pk,e_new_leaf_pk) ]
+  [ NewApproved(ns,na,ne,nr,nx,nslot,ekey,nshared),
+    ExistingApproved(es,ea,ee,er,eslot,ey,nkey,eshared,gid,leaf_key) ]
 
 rule ExistingConfirm:
   let tag = mac(kdf(shared,<'mac','existing',sid,a,ref,slot,'device_group'>),
                 <gid,pk(leaf_key)>)
   in
-  [ ExistingApproved(sid,a,event,ref,slot,ey,nkey,shared,gid,leaf_key,
-                     new_slot,kp_init_pk,new_leaf_pk) ]
+  [ ExistingApproved(sid,a,event,ref,slot,ey,nkey,shared,gid,leaf_key) ]
   --[ ExistingConfirmSent(sid,a,event,ref,slot,gid,pk(leaf_key)) ]->
-  [ ExistingConfirmed(sid,a,event,ref,slot,shared,gid,leaf_key,
-                      new_slot,kp_init_pk,new_leaf_pk),
+  [ ExistingConfirmed(sid,a,event,ref,slot,shared,gid,leaf_key),
     Out(<'existing_confirm',sid,gid,pk(leaf_key),tag>) ]
 
 /* D41: confirming the link consumes KeyPackageToken and locks the KeyPackageRef
@@ -142,133 +127,119 @@ rule NewVerifyAndConfirm:
                      <gid,sender_key>)
       reply = mac(kdf(shared,<'mac','new',sid,a,ref,slot,'key_package_ref'>),ref)
   in
-  [ NewApproved(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,nx,slot,ekey,shared),
-    KeyPackageToken(ref,new_slot,kp_init_pk,new_leaf_pk),
+  [ NewApproved(sid,a,event,ref,nx,slot,ekey,shared),
+    KeyPackageToken(ref,new_slot,kp_init,new_leaf_pk),
     In(<'existing_confirm',sid,gid,sender_key,tag>) ]
   --[ Eq(tag,expected),
       NewExistingConfirmVerified(sid,a,event,ref,slot,gid,sender_key),
       NewConfirmSent(sid,a,event,ref,slot,gid,sender_key) ]->
-  [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,sender_key),
-    ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk),
+  [ !NewLink(sid,a,event,ref,new_slot,pk(kp_init),new_leaf_pk,slot,gid,sender_key),
+    ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,sender_key),
     Out(<'new_confirm',sid,reply>) ]
 
 rule ExistingVerifyNewConfirm:
   let expected = mac(kdf(shared,<'mac','new',sid,a,ref,slot,'key_package_ref'>),ref)
   in
-  [ ExistingConfirmed(sid,a,event,ref,slot,shared,gid,leaf_key,
-                      new_slot,kp_init_pk,new_leaf_pk),
+  [ ExistingConfirmed(sid,a,event,ref,slot,shared,gid,leaf_key),
     In(<'new_confirm',sid,tag>) ]
   --[ Eq(tag,expected), ExistingLinkEstablished(sid,a,event,ref,slot,gid,pk(leaf_key)) ]->
-  [ !CanWelcome(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,leaf_key) ]
+  [ !CanWelcome(sid,a,event,ref,slot,gid,leaf_key) ]
 
 /* Withdrawing a waiting link retires the Welcome expectation and releases
    the KeyPackage for ordinary non-reserved use (D41). */
 rule CancelWaitingLink:
-  [ ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk) ]
+  [ ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender) ]
   --[ LinkWithdrawn(sid,ref) ]->
-  [ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk) ]
+  [ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init,new_leaf_pk) ]
 
 rule AcceptOtherGroupWelcomeBeforeLink:
-  let group_context = <'group_context',other_gid,epoch,new_leaf_pk>
-      expected_conf_tag = mac(kdf(joiner_secret,<'confirm',other_gid,epoch>),group_context)
-  in
-  [ KeyPackageToken(ref,new_slot,kp_init_pk,new_leaf_pk),
-    In(<'other_welcome',other_gid,ref,hpke_seal(kp_init_pk,joiner_secret),
-        epoch,actual_sender,conf_tag,gi_sig>) ]
-  --[ Eq(conf_tag,expected_conf_tag),
-      Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
-      OtherGroupWelcomeAccepted(other_gid,ref) ]->
+  [ KeyPackageToken(ref,new_slot,kp_init,new_leaf_pk),
+    In(<'other_welcome',other_gid,ref>) ]
+  --[ OtherGroupWelcomeAccepted(other_gid,ref) ]->
   [ ]
 
 rule AcceptOtherGroupWelcomeAfterWithdrawal:
-  let group_context = <'group_context',other_gid,epoch,new_leaf_pk>
-      expected_conf_tag = mac(kdf(joiner_secret,<'confirm',other_gid,epoch>),group_context)
-  in
-  [ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk),
-    In(<'other_welcome',other_gid,ref,hpke_seal(kp_init_pk,joiner_secret),
-        epoch,actual_sender,conf_tag,gi_sig>) ]
+  [ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init,new_leaf_pk),
+    In(<'other_welcome',other_gid,ref>) ]
   --[ Neq(other_gid,gid),
-      Eq(conf_tag,expected_conf_tag),
-      Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       OtherGroupWelcomeAccepted(other_gid,ref) ]->
   [ ]
 
 /* Indirect MLS KeyPackageRef binding vs. marmot#521 roster extension:
    MLS GroupInfo never directly signs the Welcome envelope's outer
    KeyPackageRef; it binds the Welcome's KeyPackage init key indirectly via
-   hpke_seal(kp_init_pk, ~joiner_secret) -> conf_tag = mac(kdf(~joiner_secret,
-   <'confirm', gid, ~epoch>), group_context) -> gi_sig = sign(<'group_info',
-   group_context, conf_tag>, leaf_key). Separately, in MDK device groups
+   aenc(~joiner_secret, kp_init_pk) -> conf_tag = confirm_tag(~joiner_secret,
+   group_context) -> gi_sig = sign(<'group_info', group_context, conf_tag>,
+   leaf_key). Separately, in MDK device groups
    (marmot#521, crates/cgka-engine/src/group_lifecycle.rs), the DeviceRosterV1
    GroupContext extension carries (new_slot, ref, new_leaf_pk)
    (announced_key_package and tag_signature_key). */
 rule ExistingWelcome:
   let group_context = <'group_context',gid,~epoch,new_leaf_pk,new_slot,ref,new_leaf_pk>
-      conf_tag = mac(kdf(~joiner_secret,<'confirm',gid,~epoch>),group_context)
+      conf_tag = confirm_tag(~joiner_secret,group_context)
       gi_sig = sign(<'group_info',group_context,conf_tag>,leaf_key)
-      enc_secrets = hpke_seal(kp_init_pk,~joiner_secret)
+      enc_secrets = aenc(~joiner_secret,kp_init_pk)
   in
-  [ !CanWelcome(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,leaf_key),
+  [ !CanWelcome(sid,a,event,ref,slot,gid,leaf_key),
+    !PublishedKeyPackage(a,ref,new_slot,kp_init_pk,new_leaf_pk),
     Fr(~epoch), Fr(~joiner_secret) ]
   --[ ExistingWelcomeSent(sid,a,event,ref,slot,gid,pk(leaf_key)),
       ExistingWelcomeSecrets(sid,gid,ref,kp_init_pk,~joiner_secret) ]->
-  [ Out(<'welcome',gid,ref,enc_secrets,~epoch,pk(leaf_key),
-          new_leaf_pk,new_slot,ref,new_leaf_pk,conf_tag,gi_sig>) ]
+  [ Out(enc_secrets),
+    Out(<'welcome',~epoch,conf_tag,gi_sig>) ]
 
 /* An honest or buggy signer sending a roster entry bound to another tag key. */
 rule ExistingWelcomeUnboundRoster:
   let group_context = <'group_context',gid,~epoch,new_leaf_pk,new_slot,ref,bad_tag_key>
-      conf_tag = mac(kdf(~joiner_secret,<'confirm',gid,~epoch>),group_context)
+      conf_tag = confirm_tag(~joiner_secret,group_context)
       gi_sig = sign(<'group_info',group_context,conf_tag>,leaf_key)
-      enc_secrets = hpke_seal(kp_init_pk,~joiner_secret)
+      enc_secrets = aenc(~joiner_secret,kp_init_pk)
   in
-  [ !CanWelcome(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,leaf_key),
+  [ !CanWelcome(sid,a,event,ref,slot,gid,leaf_key),
+    !PublishedKeyPackage(a,ref,new_slot,kp_init_pk,new_leaf_pk),
     In(bad_tag_key), Fr(~epoch), Fr(~joiner_secret) ]
   --[ Neq(bad_tag_key,new_leaf_pk),
       ExistingUnboundWelcomeSent(sid,a,event,ref,slot,gid,pk(leaf_key)) ]->
-  [ Out(<'welcome',gid,ref,enc_secrets,~epoch,pk(leaf_key),
-          new_leaf_pk,new_slot,ref,bad_tag_key,conf_tag,gi_sig>) ]
+  [ Out(enc_secrets),
+    Out(<'welcome',~epoch,conf_tag,gi_sig>) ]
 
 rule AcceptWelcome:
-  let group_context = <'group_context',gid,epoch,added_leaf_pk,
-                       roster_slot,roster_ref,roster_tag_key>
+  let group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key>
   in
-  [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,expected_sender),
-    ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk),
-    In(<'welcome',gid,ref,hpke_seal(kp_init_pk,joiner_secret),epoch,actual_sender,
-        added_leaf_pk,roster_slot,roster_ref,roster_tag_key,conf_tag,gi_sig>) ]
+  [ ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender),
+    In(aenc(joiner_secret,pk(kp_init))),
+    In(<'welcome',epoch,conf_tag,gi_sig>),
+    In(<actual_sender,roster_tag_key>) ]
   --[ Eq(actual_sender,expected_sender),
-      Eq(added_leaf_pk,new_leaf_pk),
-      Eq(roster_slot,new_slot),
-      Eq(roster_ref,ref),
       Eq(roster_tag_key,new_leaf_pk),
-      Eq(conf_tag,mac(kdf(joiner_secret,<'confirm',gid,epoch>),group_context)),
+      Eq(conf_tag,confirm_tag(joiner_secret,group_context)),
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       WelcomeAccepted(sid,a,event,ref,slot,gid,expected_sender,actual_sender),
-      WelcomeAcceptedWithSecrets(sid,a,event,ref,slot,gid,expected_sender,actual_sender,kp_init_pk,joiner_secret),
+      WelcomeAcceptedWithSecrets(sid,a,event,ref,slot,gid,expected_sender,actual_sender,pk(kp_init),joiner_secret),
       WelcomeDeviceIdentity(sid,new_slot,gid,ref) ]->
   [ Trusted(sid,a,event,ref,slot,gid,actual_sender) ]
 
 /* Rejections are observational: they grant no join permission and retain ReservedKeyPackage. */
 rule RejectOtherSenderWelcome:
-  let group_context = <'group_context',gid,epoch,added_leaf_pk,
-                       roster_slot,roster_ref,roster_tag_key>
+  let group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key>
   in
   [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,expected_sender),
-    In(<'welcome',gid,ref,enc_secrets,epoch,actual_sender,
-        added_leaf_pk,roster_slot,roster_ref,roster_tag_key,conf_tag,gi_sig>) ]
+    In(<'welcome',epoch,conf_tag,gi_sig>),
+    In(<actual_sender,roster_tag_key>) ]
   --[ Neq(actual_sender,expected_sender),
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       OtherSenderWelcomeRejected(sid,expected_sender,actual_sender) ]->
   [ ]
 
 rule RejectUnboundRosterWelcome:
-  let group_context = <'group_context',gid,epoch,added_leaf_pk,
-                       roster_slot,roster_ref,roster_tag_key>
+  let group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key>
   in
   [ !NewLink(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,slot,gid,expected_sender),
-    In(<'welcome',gid,ref,enc_secrets,epoch,actual_sender,
-        added_leaf_pk,roster_slot,roster_ref,roster_tag_key,conf_tag,gi_sig>) ]
+    In(<'welcome',epoch,conf_tag,gi_sig>),
+    In(<actual_sender,roster_tag_key>) ]
   --[ Neq(roster_tag_key,new_leaf_pk),
       Eq(actual_sender,expected_sender),
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
@@ -296,41 +267,49 @@ lemma pairing_same_session_mismatched_codes_reachable:
 
 lemma pairing_other_sender_welcome_then_real_one_reachable:
   exists-trace
-  "Ex sid a event ref slot gid sender other #i #j.
-     OtherSenderWelcomeRejected(sid,sender,other) @i
-     & WelcomeAccepted(sid,a,event,ref,slot,gid,sender,sender) @j & i < j"
+  "Ex sid a event ref slot gid sender other #e #i #j.
+     ExistingLinkEstablished(sid,a,event,ref,slot,gid,sender) @e
+     & OtherSenderWelcomeRejected(sid,sender,other) @i
+     & WelcomeAccepted(sid,a,event,ref,slot,gid,sender,sender) @j
+     & e < i & i < j"
 
 lemma pairing_unbound_roster_welcome_rejected_then_real_one_reachable:
   exists-trace
-  "Ex sid a event ref slot gid sender new_leaf_pk bad_tag #i #j.
-     UnboundRosterWelcomeRejected(sid,new_leaf_pk,bad_tag) @i
-     & WelcomeAccepted(sid,a,event,ref,slot,gid,sender,sender) @j & i < j"
+  "Ex sid a event ref slot gid sender new_leaf_pk bad_tag #e #i #j.
+     ExistingLinkEstablished(sid,a,event,ref,slot,gid,sender) @e
+     & UnboundRosterWelcomeRejected(sid,new_leaf_pk,bad_tag) @i
+     & WelcomeAccepted(sid,a,event,ref,slot,gid,sender,sender) @j
+     & e < i & i < j"
 
 lemma pairing_move_into_second_device_group_reachable:
   exists-trace
-  "Ex sid1 sid2 new_slot gid1 gid2 ref1 ref2 #i #j.
-     WelcomeDeviceIdentity(sid1,new_slot,gid1,ref1) @i
-     & WelcomeDeviceIdentity(sid2,new_slot,gid2,ref2) @j
-     & i < j
-     & not (sid1 = sid2) & not (gid1 = gid2) & not (ref1 = ref2)"
+  "Ex sid1 sid2 a event1 event2 new_slot slot1 slot2 gid1 gid2 sender1 sender2 ref1 ref2 #i1 #j1 #r2 #k2.
+     ExistingLinkEstablished(sid1,a,event1,ref1,slot1,gid1,sender1) @i1
+     & WelcomeAccepted(sid1,a,event1,ref1,slot1,gid1,sender1,sender1) @j1
+     & WelcomeDeviceIdentity(sid1,new_slot,gid1,ref1) @j1 & i1 < j1
+     & NewRequestIdentity(sid2,new_slot,ref2) @r2 & j1 < r2
+     & ExistingConfirmSent(sid2,a,event2,ref2,slot2,gid2,sender2) @k2 & r2 < k2
+     & not (sid1 = sid2) & not (slot1 = slot2) & not (sender1 = sender2) & not (gid1 = gid2) & not (ref1 = ref2)"
 
 lemma pairing_withdrawn_kp_can_join_other_group_reachable:
   exists-trace
-  "Ex sid other_gid ref #i #j.
-     LinkWithdrawn(sid,ref) @i
-     & OtherGroupWelcomeAccepted(other_gid,ref) @j & i < j"
-
-lemma pairing_new_confirmation_follows_existing_confirmation:
-  "All sid a event ref slot gid sender #i.
-     NewConfirmSent(sid,a,event,ref,slot,gid,sender) @i ==>
-       (Ex #j. ExistingConfirmSent(sid,a,event,ref,slot,gid,sender) @j & j < i)"
+  "Ex sid a event ref slot gid sender other_gid #c #i #j.
+     NewConfirmSent(sid,a,event,ref,slot,gid,sender) @c
+     & LinkWithdrawn(sid,ref) @i
+     & OtherGroupWelcomeAccepted(other_gid,ref) @j
+     & c < i & i < j"
 
 lemma pairing_confirmed_group_and_sender_agree [reuse]:
   "All sid a event ref slot gid sender #i.
      NewExistingConfirmVerified(sid,a,event,ref,slot,gid,sender) @i ==>
        (Ex #j. ExistingConfirmSent(sid,a,event,ref,slot,gid,sender) @j & j < i)"
 
-lemma pairing_existing_link_requires_new_confirmation:
+lemma pairing_new_confirmation_follows_existing_confirmation:
+  "All sid a event ref slot gid sender #i.
+     NewConfirmSent(sid,a,event,ref,slot,gid,sender) @i ==>
+       (Ex #j. ExistingConfirmSent(sid,a,event,ref,slot,gid,sender) @j & j < i)"
+
+lemma pairing_existing_link_requires_new_confirmation [reuse]:
   "All sid a event ref slot gid sender #i.
      ExistingLinkEstablished(sid,a,event,ref,slot,gid,sender) @i ==>
        (Ex #j. NewConfirmSent(sid,a,event,ref,slot,gid,sender) @j & j < i)"

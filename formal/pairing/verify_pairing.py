@@ -30,13 +30,13 @@ def mutations(source):
     without_mac_sender = replace_once(without_mac_sender, "<gid,sender_key>)", "gid)")
     without_welcome_guard = replace_once(
         source,
-        "Eq(actual_sender,expected_sender),\n      Eq(added_leaf_pk,new_leaf_pk),",
-        "Eq(added_leaf_pk,new_leaf_pk),",
+        "Eq(actual_sender,expected_sender),\n      Eq(roster_tag_key,new_leaf_pk),",
+        "Eq(roster_tag_key,new_leaf_pk),",
     )
     early = """rule NewConfirmBeforePeerVerification:
   let reply = mac(kdf(shared,<'mac','new',sid,a,ref,slot,'key_package_ref'>),ref)
   in
-  [ NewApproved(sid,a,event,ref,new_slot,kp_init_pk,new_leaf_pk,nx,slot,ekey,shared),
+  [ NewApproved(sid,a,event,ref,nx,slot,ekey,shared),
     !ExistingIdentity(a,slot,gid,leaf_key) ]
   --[ NewConfirmSent(sid,a,event,ref,slot,gid,pk(leaf_key)) ]->
   [ Out(<'new_confirm',sid,reply>) ]
@@ -48,29 +48,52 @@ def mutations(source):
     without_indirect_conf_tag = replace_once(
         source,
         "Eq(roster_tag_key,new_leaf_pk),\n"
-        "      Eq(conf_tag,mac(kdf(joiner_secret,<'confirm',gid,epoch>),group_context)),",
+        "      Eq(conf_tag,confirm_tag(joiner_secret,group_context)),",
         "Eq(roster_tag_key,new_leaf_pk),",
     )
     without_roster_key_binding = replace_once(
         source,
         "Eq(roster_tag_key,new_leaf_pk),\n"
-        "      Eq(conf_tag,mac(kdf(joiner_secret,<'confirm',gid,epoch>),group_context)),",
-        "Eq(conf_tag,mac(kdf(joiner_secret,<'confirm',gid,epoch>),group_context)),",
+        "      Eq(conf_tag,confirm_tag(joiner_secret,group_context)),",
+        "Eq(conf_tag,confirm_tag(joiner_secret,group_context)),",
     )
     without_d41_reservation = replace_once(
         source,
-        "[ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk),\n    In(<'other_welcome',",
-        "[ ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk),\n    In(<'other_welcome',",
+        "[ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init,new_leaf_pk),\n    In(<'other_welcome',",
+        "[ ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender),\n    In(<'other_welcome',",
     )
+    accept_after_withdrawal = """rule AcceptWelcomeAfterWithdrawal:
+  let group_context = <'group_context',gid,epoch,new_leaf_pk,
+                       new_slot,ref,roster_tag_key>
+  in
+  [ WithdrawnReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender),
+    In(aenc(joiner_secret,pk(kp_init))),
+    In(<'welcome',epoch,conf_tag,gi_sig>),
+    In(<actual_sender,roster_tag_key>) ]
+  --[ Eq(actual_sender,expected_sender),
+      Eq(roster_tag_key,new_leaf_pk),
+      Eq(conf_tag,confirm_tag(joiner_secret,group_context)),
+      Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
+      WelcomeAccepted(sid,a,event,ref,slot,gid,expected_sender,actual_sender),
+      WelcomeAcceptedWithSecrets(sid,a,event,ref,slot,gid,expected_sender,actual_sender,pk(kp_init),joiner_secret),
+      WelcomeDeviceIdentity(sid,new_slot,gid,ref) ]->
+  [ Trusted(sid,a,event,ref,slot,gid,actual_sender) ]
+
+"""
     allow_welcome_after_withdrawal = replace_once(
         source,
-        "[ ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk) ]\n"
+        "[ ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender) ]\n"
         "  --[ LinkWithdrawn(sid,ref) ]->\n"
-        "  [ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk) ]",
-        "[ ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk) ]\n"
+        "  [ ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init,new_leaf_pk) ]",
+        "[ ReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender) ]\n"
         "  --[ LinkWithdrawn(sid,ref) ]->\n"
-        "  [ ReservedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk),\n"
-        "    ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init_pk,new_leaf_pk) ]",
+        "  [ WithdrawnReservedKeyPackage(sid,a,event,ref,new_slot,kp_init,new_leaf_pk,slot,gid,expected_sender),\n"
+        "    ReleasedKeyPackage(sid,gid,ref,new_slot,kp_init,new_leaf_pk) ]",
+    )
+    allow_welcome_after_withdrawal = replace_once(
+        allow_welcome_after_withdrawal,
+        "rule AcceptWelcome:",
+        accept_after_withdrawal + "rule AcceptWelcome:",
     )
     return (
         (
@@ -215,9 +238,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tamarin", default=os.environ.get("TAMARIN", "tamarin-prover"))
     parser.add_argument("--timeout-seconds", type=int, default=600)
+    parser.add_argument("--lemma-timeout-seconds", type=int, default=180)
     parser.add_argument("--control-timeout-seconds", type=int, default=180)
     args = parser.parse_args()
-    if min(args.timeout_seconds, args.control_timeout_seconds) <= 0:
+    if min(args.timeout_seconds, args.lemma_timeout_seconds, args.control_timeout_seconds) <= 0:
         parser.error("timeouts must be positive")
     os.umask(0o077)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -257,19 +281,28 @@ def main():
             flush=True,
         )
 
-    record(
-        "baseline",
-        check(
+    baseline_deadline = time.monotonic() + args.timeout_seconds
+    baseline_passed = True
+    for lemma in names:
+        remaining = baseline_deadline - time.monotonic()
+        if remaining <= 0:
+            baseline_passed = False
+            break
+        lemma_dir = baseline / lemma
+        lemma_dir.mkdir()
+        budget = min(args.lemma_timeout_seconds, max(1, int(remaining)))
+        res = check(
             args.tamarin,
             model,
-            baseline,
-            None,
-            dict.fromkeys(names, "verified"),
-            args.timeout_seconds,
-        ),
-    )
+            lemma_dir,
+            lemma,
+            {lemma: "verified"},
+            budget,
+        )
+        record(f"baseline:{lemma}", res)
+        baseline_passed = baseline_passed and res["passed"]
     selected_mutations = mutations(source)
-    if results["baseline"]["passed"]:
+    if baseline_passed and len(results) == len(names):
         for label, mutant, lemma in selected_mutations:
             folder = output / label
             folder.mkdir()
@@ -286,8 +319,10 @@ def main():
                     args.control_timeout_seconds,
                 ),
             )
-    passed = len(results) == 1 + len(selected_mutations) and all(
-        result["passed"] for result in results.values()
+    passed = (
+        baseline_passed
+        and len(results) == len(names) + len(selected_mutations)
+        and all(result["passed"] for result in results.values())
     )
     report = {"passed": passed, "model": str(model), "results": results}
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")

@@ -27,9 +27,12 @@ Honest device-local ephemeral, KeyPackage init, and MLS leaf-signing secrets
 are not compromised.
 
 The theory uses one configured account, unbounded fresh honest role instances
-and Tamarin's built-in DH, hash and signing theories. HKDF, HMAC, and HPKE
-sealing (`hpke_seal/2`) are public uninterpreted function symbols: an attacker
-may compute them when it knows their inputs. Multiple honest existing identities
+and Tamarin's built-in DH, hash, signing, and asymmetric-encryption
+(`aenc`/`adec`) theories. HKDF, HMAC, and the MLS confirmation tag
+(`kdf/2`, `mac/2`, `confirm_tag/2`) are public
+uninterpreted function symbols, while `aenc(~joiner_secret, kp_init_pk)` models
+HPKE sealing so only the holder of `~kp_init` can decrypt `~joiner_secret` and
+anyone may encrypt to known inputs. Multiple honest existing identities
 may share a device-group id with distinct leaf-signing keys, and an honest new
 device keeps a persistent slot and MLS leaf-signing key across multiple pairing
 sessions (including moving from a first device group into a second device group).
@@ -52,7 +55,7 @@ constant-time code, MLS cryptography or parsing of bytes.
 | `pairing_same_session_mismatched_codes_reachable` | Substituted network keys can produce different codes for the same session. |
 | `pairing_other_sender_welcome_then_real_one_reachable` | A valid attacker-signed same-id Welcome can be rejected before the real one joins. |
 | `pairing_unbound_roster_welcome_rejected_then_real_one_reachable` | A confirmed-sender Welcome whose roster binds the new device's slot/ref to another key is rejected before the real one joins. |
-| `pairing_move_into_second_device_group_reachable` | One honest new-device identity can link into a first device group and subsequently pair/move into a second device group. |
+| `pairing_move_into_second_device_group_reachable` | One honest new-device identity can complete Welcome admission into a first device group and subsequently initiate a fresh pairing that reaches an authenticated existing-device confirmation into a second device group. |
 | `pairing_withdrawn_kp_can_join_other_group_reachable` | A KeyPackage released by withdrawing a waiting link can subsequently join another group. |
 | `pairing_new_confirmation_follows_existing_confirmation` | A new-device confirmation has a prior matching existing-device confirmation. |
 | `pairing_confirmed_group_and_sender_agree` | The existing confirmation verified by the new device agrees on session, account, publication event, KeyPackageRef, approver slot, group and signer. |
@@ -98,7 +101,12 @@ that crash boundary is not modeled here.
 `!NewLink` is persistent historical evidence of an authenticated link, not a
 model of a retained database row. Linear `KeyPackageToken`,
 `ReservedKeyPackage`, and `ReleasedKeyPackage` enforce D41 one-shot KeyPackage
-exclusivity across a waiting link, withdrawal, and ordinary non-reserved joins.
+exclusivity across a waiting link, withdrawal, and ordinary non-reserved joins
+(`AcceptOtherGroupWelcomeBeforeLink` and `AcceptOtherGroupWelcomeAfterWithdrawal`
+allow any unauthenticated non-link Welcome referencing `ref`, proving D41 even
+against minimal-prerequisite other-group Welcomes). `!PublishedKeyPackage` is
+consulted at `ExistingWelcome` and `ExistingWelcomeUnboundRoster` rather than
+during the DH/SAS steps so the confirmation handshake stays minimal.
 Rejected Welcomes do not consume `ReservedKeyPackage`. `AcceptWelcome` models
 indirect MLS `KeyPackageRef` binding explicitly: HPKE seals `joiner_secret` to
 the KeyPackage's `kp_init_pk`, `GroupInfo` signs `confirmation_tag` over
@@ -126,16 +134,17 @@ regression and pairing model/control gate. The same checks run in the existing
 formal CI job. To select only the pairing theory and controls, run
 `python3 formal/pairing/verify_pairing.py --out target/formal-pairing`.
 
-The gate runs the whole theory, requires a verified result for every declared
-lemma, then requires the named falsification for each control below. It keeps
+The gate verifies every declared lemma on the baseline theory in declaration
+order, then requires the named falsification for each control below. It keeps
 the original source untouched and writes synthetic mutant theories, prover
 logs, command/timing/hash receipts and a report in a fresh timestamped output
 directory. Compact named outcomes and hashes are also printed in the job log;
 formal CI uploads the complete synthetic evidence even when a check fails.
 A timeout, tool error, missing summary, omitted lemma, incomplete
 proof or unexpected control result fails the gate. Default budgets are 600
-seconds for the whole theory and 180 seconds per control; command-line options
-may change those wall-time budgets, not the theory or proof domain.
+seconds total for the baseline theory (capped at 180 seconds per lemma) and
+180 seconds per control; command-line options may change those wall-time budgets,
+not the theory or proof domain.
 On timeout the runner sends SIGTERM, waits at most two seconds, then escalates
 to SIGKILL with a bounded reap wait. Its separate process-control regression
 uses a synthetic prover that demonstrably ignores SIGTERM; a killed process
@@ -143,12 +152,14 @@ is never counted as proof. If even the final reap wait expires, the receipt
 records `SIGKILL-unreaped` with no exit status and fails the check; it does not
 claim that an unresponsive process has exited.
 
-The confirmed-group/sender lemma is marked `reuse`; later lemmas can use its
-conclusion. The gate requires that lemma's own proof in the same whole-theory
-run, so it is not an unchecked authentication assumption. The seven
-exists-trace lemmas establish reachability and keep the safety antecedents
-from being the only evidence. Tamarin may exit zero with an incomplete or
-falsified lemma; successful process exit alone is not the gate.
+Both `pairing_confirmed_group_and_sender_agree` and
+`pairing_existing_link_requires_new_confirmation` are marked `reuse`; later
+lemmas can use their conclusions. The gate requires both lemmas' own proofs in
+the baseline verification run, so they are not unchecked authentication
+assumptions. The seven exists-trace
+lemmas establish reachability and keep the safety antecedents from being the
+only evidence. Tamarin may exit zero with an incomplete or falsified lemma;
+successful process exit alone is not the gate.
 
 Sensitivity checks mutate the symbolic model in isolated scratch files:
 
@@ -176,8 +187,11 @@ Sensitivity checks mutate the symbolic model in isolated scratch files:
   `ReservedKeyPackage` instead of `ReleasedKeyPackage`. Another group's Welcome
   consuming a waiting link's reserved KeyPackage must falsify
   `pairing_d41_reserved_kp_blocks_other_group`.
-- Retain `ReservedKeyPackage` on the RHS of `CancelWaitingLink`. Accepting a
-  device-group Welcome after withdrawal must falsify
+- Emit a distinct `WithdrawnReservedKeyPackage` fact from `CancelWaitingLink`
+  and add `AcceptWelcomeAfterWithdrawal` to accept a device-group Welcome from
+  it (acyclic equivalent of leaving the expectation live after withdrawal
+  without creating a `CancelWaitingLink` self-loop). Accepting a device-group
+  Welcome after withdrawal must falsify
   `pairing_withdrawn_link_rejects_welcome`.
 
 These seven mutation types require eight named falsifications. The ordering
