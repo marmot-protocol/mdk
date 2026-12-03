@@ -466,6 +466,19 @@ jobs:
         # itself does not accept --locked after the subcommand.
         run: cargo --locked audit
 
+      - name: Install cargo-hakari
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-hakari@0.9.39
+
+      - name: Workspace-hack is current
+        # Fails when a dependency or feature change was not followed by
+        # `just workspace-hack`, or a member does not take the workspace-hack
+        # as a dev-dependency; see .config/hakari.toml.
+        run: |
+          cargo hakari generate --diff
+          python3 scripts/check_workspace_hack_deps.py
+
   terminal-harness-installers:
     name: Terminal harness installer tests
     needs: changes
@@ -1836,7 +1849,7 @@ jobs:
         run: just convergence-lane-policy
 
       - name: Validate convergence failure-corpus lifecycle
-        run: python3 scripts/ci_runner.py run conformance-extras -- cargo nextest run -p convergence-campaign-runner --test failure_corpus --locked
+        run: python3 scripts/ci_runner.py run conformance-extras -- cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^failure_corpus::/)'
 
       - name: Run focused convergence regressions
         run: just focused-convergence-regressions

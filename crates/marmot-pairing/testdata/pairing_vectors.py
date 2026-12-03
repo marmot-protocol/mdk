@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent implementation of the pairing derivations, for known-answer vectors.
 
-Writes pairing-v1.json next to this file. The Rust tests in tests/vectors.rs
+Writes pairing-v1.json next to this file. The Rust tests in tests/pairing/vectors.rs
 check every value against marmot-pairing. This script shares no code with the
 crate: it uses Python's `cryptography` package for X25519 and HKDF-SHA256 and
 the standard library for SHA-256 and HMAC-SHA256.

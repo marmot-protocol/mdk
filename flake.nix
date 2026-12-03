@@ -56,6 +56,7 @@
             zstd
             cargo-nextest
             cargo-audit
+            cargo-hakari
             # Its upstream tests fail in the Nix sandbox; the binary itself works.
             (cargo-llvm-cov.overrideAttrs { doCheck = false; })
             rust-cbindgen
@@ -85,6 +86,9 @@
           # `packed`.
           export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked
           export CARGO_PROFILE_TEST_SPLIT_DEBUGINFO=unpacked
+          # Compress the line tables linked into test binaries and libraries
+          # (about a seventh of each); backtraces read them as before.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clink-arg=-Wl,--compress-debug-sections=zlib"
         '';
         runScript = pkgs.writeShellScript "development-shell" ''
           if [ "$#" -eq 0 ]; then

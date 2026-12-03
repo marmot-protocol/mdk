@@ -23,6 +23,7 @@ libc.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 tempfile.workspace = true
+workspace-hack.workspace = true
 
 [features]
 # Exports the catalog conformance suite so a `MediaCatalog` implementation in

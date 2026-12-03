@@ -88,7 +88,7 @@ cd "$WORKSPACE_DIR"
 if [[ "$MODE" == native ]]; then
   rustup target add "$MACOS_TARGET"
   CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$MACOS_ARCHIVE_RUSTFLAGS" \
-    cargo build --locked --release --timings -p "$CRATE_NAME" --target "$MACOS_TARGET" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$MACOS_TARGET" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   exit 0
 fi
 
@@ -100,14 +100,14 @@ if [[ "$MODE" == all ]]; then
   rustup target add "$MACOS_TARGET"
 
   echo "==> Building host dylib (used for binding generation)"
-  cargo build --locked --release --timings -p "$CRATE_NAME" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   # On an Apple Silicon host this is nominally the same triple as the host build,
   # but passing --target keeps it in its own target dir and makes the
   # deployment-target flags apply, so keep it explicit.
   echo "==> Building macOS target ($MACOS_TARGET)"
   CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$MACOS_ARCHIVE_RUSTFLAGS" \
-    cargo build --locked --release --timings -p "$CRATE_NAME" --target "$MACOS_TARGET" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+    cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$MACOS_TARGET" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
   cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \

@@ -1,9 +1,8 @@
 //! Shared helpers for the integration test suite.
 //!
-//! Each `tests/*.rs` file is a separate crate, but `mod common;` brings this
-//! module in by source — so the helpers below stay in one place. Different
-//! test files use different subsets of these helpers, so we silence
-//! per-crate dead-code warnings here.
+//! `markdown/main.rs` declares this module once for every test module.
+//! Different test modules use different subsets of these helpers, so dead-code
+//! warnings for the rest stay silenced here.
 
 #![allow(dead_code)]
 

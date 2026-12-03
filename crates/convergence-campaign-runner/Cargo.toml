@@ -6,17 +6,22 @@ license.workspace = true
 publish.workspace = true
 description = "Container-first and VM-delegating distributed convergence campaign runner."
 
+# The binaries' unit tests run in the library's test binary (see lib.rs), so
+# none links a test binary of its own.
 [[bin]]
 name = "cgka-distributed-campaign"
 path = "src/main.rs"
+test = false
 
 [[bin]]
 name = "cgka-conformance-node"
 path = "src/bin/cgka-conformance-node.rs"
+test = false
 
 [[bin]]
 name = "cgka-conformance-relay"
 path = "src/bin/cgka-conformance-relay.rs"
+test = false
 
 [dependencies]
 cgka-conformance-simulator.workspace = true
@@ -35,3 +40,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt-multi-thread", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true

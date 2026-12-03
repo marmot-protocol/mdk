@@ -764,6 +764,15 @@ fn wait_with_usage(
 mod tests {
     use super::*;
 
+    /// The libtest name of a fixture in this module, which runs in the library's
+    /// test binary as `campaign_bin::tests` (see lib.rs).
+    fn fixture_test_name(fixture: &str) -> String {
+        let (_crate, module) = module_path!()
+            .split_once("::")
+            .expect("tests module has a crate prefix");
+        format!("{module}::{fixture}")
+    }
+
     #[test]
     fn selects_explicit_case_indices_without_a_prefix() {
         let out = tempfile::tempdir().unwrap();
@@ -1034,7 +1043,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "tests::interrupted_minimization_worker_fixture",
+                fixture_test_name("interrupted_minimization_worker_fixture").as_str(),
             ])
             .env("CGKA_INTERRUPTED_WORKER_INPUT", &paths.generated_input)
             .env("CGKA_INTERRUPTED_WORKER_OUT", &out)
@@ -1256,7 +1265,7 @@ mod tests {
             .args([
                 "--ignored",
                 "--exact",
-                "tests::large_group_pressure_8001_30_worker_fixture",
+                fixture_test_name("large_group_pressure_8001_30_worker_fixture").as_str(),
             ])
             .env("CGKA_LARGE_GROUP_WORKER_INPUT", &paths.generated_input)
             .env("CGKA_LARGE_GROUP_WORKER_OUT", &out)

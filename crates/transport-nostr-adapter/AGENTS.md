@@ -33,11 +33,11 @@ for reconnect/backoff and relay status mechanics.
 | `src/finite_req.rs` | Finite requests (#2885): history REQs sent through `Relay::send_msg` under reserved ids, whose replies a transport wrapper takes off the connection before nostr-sdk's reader and the caller's task verifies and counts. |
 | `src/sdk_client.rs` | Optional `nostr-sdk` relay client implementation and SDK planning tests. |
 | `src/telemetry.rs` | Relay delivery telemetry: cross-relay arrival spread (phase 1) and subscription sync timing / initial-sync gate (phase 2); local-time, aggregate, privacy-safe. |
-| `tests/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
-| `tests/acquisition_contract.rs` | Request validation and optional-boundary shape tests. |
-| `tests/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |
-| `tests/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included. |
-| `tests/relay_limit_subscriptions.rs` | `sdk`-gated subscription behavior against `tests/support/limit_relay.rs`, a proxy enforcing strfry 1.1.3's per-connection limits (REQ and NEG caps, filter shape, 500 limit clamp). |
+| `tests/adapter/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
+| `tests/adapter/acquisition_contract.rs` | Request validation and optional-boundary shape tests. |
+| `tests/adapter/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |
+| `tests/adapter/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included. |
+| `tests/adapter/relay_limit_subscriptions.rs` | `sdk`-gated subscription behavior against `tests/support/limit_relay.rs`, a proxy enforcing strfry 1.1.3's per-connection limits (REQ and NEG caps, filter shape, 500 limit clamp). |
 
 ## Invariants
 
@@ -385,5 +385,5 @@ cargo test -p transport-nostr-adapter --features sdk
 Run the ignored unchanged-subscription latency diagnostic manually, outside the ordinary suite:
 
 ```sh
-cargo test -p transport-nostr-adapter --locked --test inbound_routing unchanged_sync_latency -- --ignored --exact --nocapture
+cargo test -p transport-nostr-adapter --locked --test adapter inbound_routing::unchanged_sync_latency -- --ignored --exact --nocapture
 ```

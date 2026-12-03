@@ -15,7 +15,7 @@
     "crates/agent-connector/src/usage_diagnostics.rs": {
       "short_timeout": 2
     },
-    "crates/agent-connector/tests/identity_security.rs": {
+    "crates/agent-connector/tests/connector/identity_security.rs": {
       "sleep": 3
     },
     "crates/cgka-conformance-simulator/src/app_runtime/process_io.rs": {
@@ -25,7 +25,7 @@
       "sleep": 2
     },
     "crates/cgka-conformance-simulator/src/bin/cgka-conformance-campaign.rs": {
-      "sleep": 1
+      "sleep": 3
     },
     "crates/cgka-conformance-simulator/src/family.rs": {
       "sleep": 1
@@ -78,9 +78,6 @@
     "crates/cgka-engine/tests/engine/apply_history_cost.rs": {
       "sleep": 2
     },
-    "crates/cgka-engine/tests/engine/deferred_peel_lifecycle.rs": {
-      "short_timeout": 1
-    },
     "crates/cgka-engine/tests/engine/group_creation.rs": {
       "sleep": 1
     },
@@ -97,7 +94,11 @@
     "crates/cli/tests/cli.rs": {
       "sleep": 22
     },
+    "crates/convergence-campaign-runner/src/bin/cgka-conformance-node.rs": {
+      "sleep": 1
+    },
     "crates/convergence-campaign-runner/src/bin/cgka-conformance-relay.rs": {
+      "sleep": 1,
       "short_timeout": 1
     },
     "crates/fs-private/tests/publication.rs": {
@@ -353,7 +354,7 @@
       "sleep": 1
     },
     "crates/marmot-app/tests/relay_runtime.rs": {
-      "sleep": 78,
+      "sleep": 76,
       "short_timeout": 9
     },
     "crates/marmot-app/tests/relay_runtime/attachment_retention.rs": {
@@ -365,7 +366,7 @@
     "crates/marmot-app/tests/relay_telemetry_otlp.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-c/tests/secret_store_client.rs": {
+    "crates/marmot-c/tests/c_abi/secret_store_client.rs": {
       "sleep": 1
     },
     "crates/marmot-forensics/src/local_delivery.rs": {
@@ -383,26 +384,26 @@
     "crates/marmot-observability/src/relay_telemetry_export.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-session/tests/runtime.rs": {
+    "crates/marmot-session/tests/session/runtime.rs": {
       "sleep": 2
     },
-    "crates/marmot-session/tests/runtime/account_devices_advertising.rs": {
+    "crates/marmot-session/tests/session/runtime/account_devices_advertising.rs": {
       "sleep": 2
     },
-    "crates/marmot-session/tests/runtime/frozen_fanout.rs": {
+    "crates/marmot-session/tests/session/runtime/frozen_fanout.rs": {
       "sleep": 4,
       "short_timeout": 3
     },
-    "crates/marmot-session/tests/runtime/interrupted_attempt.rs": {
+    "crates/marmot-session/tests/session/runtime/interrupted_attempt.rs": {
       "sleep": 1
     },
-    "crates/marmot-session/tests/runtime/key_package_slot.rs": {
+    "crates/marmot-session/tests/session/runtime/key_package_slot.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-session/tests/runtime/key_package_slot_withdrawal.rs": {
+    "crates/marmot-session/tests/session/runtime/key_package_slot_withdrawal.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-session/tests/session_lifecycle.rs": {
+    "crates/marmot-session/tests/session/session_lifecycle.rs": {
       "sleep": 3
     },
     "crates/marmot-uniffi/src/commands/chat_list.rs": {
@@ -414,10 +415,10 @@
     "crates/marmot-uniffi/src/tokio_runtime.rs": {
       "sleep": 1
     },
-    "crates/marmot-uniffi/tests/runtime_threads.rs": {
+    "crates/marmot-uniffi/tests/bindings/smoke.rs": {
       "sleep": 1
     },
-    "crates/marmot-uniffi/tests/smoke.rs": {
+    "crates/marmot-uniffi/tests/runtime_threads.rs": {
       "sleep": 1
     },
     "crates/storage-sqlite/src/app/attachment_acquisition/tests/outgoing_files.rs": {
@@ -451,19 +452,19 @@
     "crates/transport-nostr-adapter/src/sweep/tests.rs": {
       "sleep": 3
     },
-    "crates/transport-nostr-adapter/tests/inbound_routing.rs": {
+    "crates/transport-nostr-adapter/tests/adapter/inbound_routing.rs": {
       "sleep": 8,
       "short_timeout": 18
     },
-    "crates/transport-nostr-adapter/tests/relay_limit_subscriptions.rs": {
+    "crates/transport-nostr-adapter/tests/adapter/relay_limit_subscriptions.rs": {
       "sleep": 4,
       "short_timeout": 1
     },
+    "crates/transport-nostr-adapter/tests/adapter/time_sliced_sweep.rs": {
+      "sleep": 1
+    },
     "crates/transport-nostr-adapter/tests/support/limit_relay.rs": {
       "sleep": 4
-    },
-    "crates/transport-nostr-adapter/tests/time_sliced_sweep.rs": {
-      "sleep": 1
     },
     "crates/transport-nostr/src/directory.rs": {
       "sleep": 3,

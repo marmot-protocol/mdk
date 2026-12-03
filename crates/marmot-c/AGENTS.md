@@ -100,7 +100,7 @@ across the boundary. That deserves its own focused design + tests rather than a 
 
 ## Test ownership
 
-- Keep shared command preflight proof at the real valid-state archive owner in `tests/out_pointer_preflight.rs`.
+- Keep shared command preflight proof at the real valid-state archive owner in `tests/c_abi/out_pointer_preflight.rs`.
   The generated `c_cmd!` record wrappers share that guard; per-export NULL smokes do not each prove mutation ordering.
   The queued-read owner must retain an actual queued item and an independently identified produced fence; an empty
   stream timeout or constructor success alone does not prove that a failed output delivery preserves an item.
@@ -123,7 +123,7 @@ just c-parity-gate
 just binding-docs-gate
 ```
 
-Device-group host-entry owner: `marmot-c/tests/secret_store_client.rs` runs an authenticated two-device link through a
+Device-group host-entry owner: `marmot-c/tests/c_abi/secret_store_client.rs` runs an authenticated two-device link through a
 local WebSocket relay through exported C calls, one device opened with the ordinary constructor and one with the
 experimental alias, and no timing overrides. Keep shared option/open paths and the C options layout
 unchanged, and never forward `test-policy-overrides` from the packagers.

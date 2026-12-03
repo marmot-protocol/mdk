@@ -7,7 +7,10 @@ publish.workspace = true
 
 [lib]
 name = "marmot_c"
-crate-type = ["cdylib", "staticlib", "lib"]
+# A plain rlib, so test, check and clippy builds skip the native libraries.
+# c-bindings.sh and c-smoke.sh request them with `cargo rustc --lib
+# --crate-type cdylib,staticlib,lib`. Keep `lib` in that set: without it Cargo
+# applies thin LTO to the release library and the shipped bytes change.
 
 [features]
 app-performance-telemetry = ["marmot-uniffi/app-performance-telemetry"]
@@ -37,3 +40,4 @@ marmot-app = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 keyring-core.workspace = true
 nostr-relay-builder.workspace = true
+workspace-hack.workspace = true

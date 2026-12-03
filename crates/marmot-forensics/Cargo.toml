@@ -19,3 +19,4 @@ libc.workspace = true
 [dev-dependencies]
 jsonschema.workspace = true
 tempfile.workspace = true
+workspace-hack.workspace = true

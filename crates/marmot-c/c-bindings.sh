@@ -64,7 +64,7 @@ fi
 if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-}" == "true" ]]; then
   FEATURE_ARGS+=(--features app-performance-telemetry)
 fi
-cargo build --release --locked -p "$CRATE_NAME" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+cargo rustc --release --locked -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 # Darwin has no libdl: dlopen lives in libSystem.
 case "$(uname -s)" in

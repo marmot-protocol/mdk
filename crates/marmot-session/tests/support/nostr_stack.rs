@@ -1,4 +1,4 @@
-//! Shared no-network Nostr stack harness for the `nostr_stack` integration binary.
+//! Shared no-network Nostr stack harness for the `nostr_stack` tests.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

@@ -242,3 +242,13 @@ pub use vector::{
 };
 
 pub use stateful_generator::{PUBLIC_APP_LARGE_GROUP_FAMILY, generate_public_app_large_group_case};
+
+// The campaign binary's unit tests run in this library's test binary, so it needs no test
+// harness of its own (`test = false` in Cargo.toml); `extern crate self` lets
+// its `cgka_conformance_simulator::` paths resolve here.
+#[cfg(test)]
+extern crate self as cgka_conformance_simulator;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "bin/cgka-conformance-campaign.rs"]
+mod campaign_bin;
