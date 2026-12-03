@@ -165,10 +165,18 @@ hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e5
 # merged 4.17.0 amalgamation until a crates.io release contains that lineage.
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
 
-# Dev and test builds keep full debug info for workspace crates and skip it for
-# dependencies, trimming local compile time and target/ size. CI already builds
-# everything with CARGO_PROFILE_{DEV,TEST}_DEBUG=0, so CI artifacts are
-# unchanged. `test` inherits these overrides from `dev`.
+# Dev and test builds give workspace crates line tables only, so panics and
+# backtraces keep file:line. Full variable-level debug info cost a quarter of
+# a cold build's CPU; opt in for a debugger session with
+# CARGO_PROFILE_DEV_DEBUG=full (tests: CARGO_PROFILE_TEST_DEBUG=full).
+# Dependencies get no debug info. CI already builds everything with
+# CARGO_PROFILE_{DEV,TEST}_DEBUG=0, so CI artifacts are unchanged. `test`
+# inherits these settings from `dev`. The Nix dev shell also keeps the DWARF
+# out of linked binaries (`split-debuginfo`, set in flake.nix because
+# Windows' MSVC target accepts only `packed`).
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 debug = false
 
