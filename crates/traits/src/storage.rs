@@ -16,7 +16,7 @@ use crate::engine::{GroupEvent, SendIntent};
 use crate::group::Group;
 use crate::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
-    MaintenanceObligation, PeriodicMaintenancePolicy,
+    MaintenanceObligation, PeriodicMaintenancePolicy, TransportFanoutSchedule,
 };
 use crate::message::{DeferredMessageMetadata, MessageRecord, MessageState};
 use crate::transport_adapter::OutboundFanout;
@@ -1476,6 +1476,25 @@ pub trait MaintenanceStorage {
     }
 
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
+
+    /// The fanouts that belong to a group, in [`Self::list_transport_fanouts`]
+    /// order. A Welcome's fanout belongs to none.
+    fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
+        let mut fanouts = self.list_transport_fanouts()?;
+        fanouts.retain(|fanout| fanout.group_id.is_some());
+        Ok(fanouts)
+    }
+
+    /// Every fanout's [`DurableTransportFanout::schedule`], in
+    /// [`Self::list_transport_fanouts`] order.
+    fn list_transport_fanout_schedules(&self) -> StorageResult<Vec<TransportFanoutSchedule>> {
+        Ok(self
+            .list_transport_fanouts()?
+            .iter()
+            .map(DurableTransportFanout::schedule)
+            .collect())
+    }
+
     fn delete_transport_fanout(&self, id: &MessageId) -> StorageResult<()>;
 
     fn periodic_maintenance_policy(&self) -> StorageResult<PeriodicMaintenancePolicy>;

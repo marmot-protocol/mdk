@@ -54,7 +54,7 @@ use cgka_traits::ingest::IngestOutcome;
 use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, EntropySource, GroupMaintenanceState,
     KeyPackageLifecycleState, MaintenanceObligation, PeriodicMaintenancePolicy,
-    TransportFanoutTarget, WallClock,
+    TransportFanoutSchedule, TransportFanoutTarget, WallClock,
 };
 pub(crate) use cgka_traits::message::WelcomeExpiry;
 use cgka_traits::peeler::{InboxSealer, TransportPeeler};
@@ -966,6 +966,16 @@ impl AccountDeviceSession {
 
     pub fn transport_fanouts(&self) -> SessionResult<Vec<DurableTransportFanout>> {
         Ok(self.storage.list_transport_fanouts()?)
+    }
+
+    /// The fanouts that belong to a group; a Welcome's belongs to none.
+    pub fn group_transport_fanouts(&self) -> SessionResult<Vec<DurableTransportFanout>> {
+        Ok(self.storage.list_group_transport_fanouts()?)
+    }
+
+    /// Every fanout's retry schedule, without decoding its exact event.
+    pub fn transport_fanout_schedules(&self) -> SessionResult<Vec<TransportFanoutSchedule>> {
+        Ok(self.storage.list_transport_fanout_schedules()?)
     }
 
     pub fn delete_transport_fanout(&self, id: &MessageId) -> SessionResult<()> {
