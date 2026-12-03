@@ -204,7 +204,9 @@ Widen only for these changes:
   `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`. It compiles every dependent and the
   feature-gated test targets (`test-crash-hooks`, `test-policy-overrides`) that default builds skip.
 - Shared build inputs (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `Justfile`, `vendor/`) or
-  `.github/workflows/`: `just fast-ci` once.
+  `.github/workflows/`: `just fast-ci` once. After adding, removing, or changing the features of a dependency, run
+  `just workspace-hack` first and commit what it changes (`crates/workspace-hack`, see `.config/hakari.toml`); a new
+  crate takes `workspace-hack.workspace = true` under `[dev-dependencies]`.
 - Convergence, delivery, branch-selection, or multi-client behavior: `just simulator-smoke` (the Canary smoke
   selection).
 - Formal model: `just tamarin`.

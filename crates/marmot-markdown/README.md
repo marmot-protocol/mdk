@@ -154,7 +154,7 @@ odin test crates/marmot-markdown/odin
 ```
 
 Golden fixtures under `tests/golden/` lock parser output. After an intentional output change, regenerate them with
-`MARMOT_MD_UPDATE_GOLDEN=1 cargo test -p marmot-markdown --test golden`, review the diff, and re-run without the variable.
+`MARMOT_MD_UPDATE_GOLDEN=1 cargo test -p marmot-markdown --test markdown golden::`, review the diff, and re-run without the variable.
 
 ## Port acceptance measurements
 

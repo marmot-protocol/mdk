@@ -605,3 +605,13 @@ mod usage_diagnostics;
 pub use usage_diagnostics::{
     UsageDiagnosticsCommand, UsageDiagnosticsReport, manage_usage_diagnostics,
 };
+
+// The `wn-agent` binary's unit tests run in this library's test binary, so it needs no test
+// harness of its own (`test = false` in Cargo.toml); `extern crate self` lets
+// its `agent_connector::` paths resolve here.
+#[cfg(test)]
+extern crate self as agent_connector;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "bin/wn-agent.rs"]
+mod wn_agent_bin;

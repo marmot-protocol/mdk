@@ -10,5 +10,8 @@ publish = false
 [dependencies]
 serde = { workspace = true }
 
+[dev-dependencies]
+workspace-hack.workspace = true
+
 [lints.rust]
 unsafe_code = "forbid"

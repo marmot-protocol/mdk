@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           sudo prlimit --pid "$$" --memlock=unlimited:unlimited
           cargo nextest run -p storage-sqlite --locked
-          cargo nextest run -p marmot-session --test session_lifecycle --test runtime --features test-policy-overrides --locked
+          cargo nextest run -p marmot-session --test session --features test-policy-overrides --locked -E 'test(/^(session_lifecycle|runtime)::/)'
           cargo nextest run -p marmot-app --test app --features test-policy-overrides --locked
 
   engine-production-policy:

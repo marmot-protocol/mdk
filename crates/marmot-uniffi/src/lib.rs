@@ -866,3 +866,12 @@ mod tests {
         );
     }
 }
+
+// The `uniffi-bindgen` binary's unit tests run in this library's test binary
+// (with the `cli` feature the binary requires), so it needs no test harness of
+// its own (`test = false` in Cargo.toml).
+#[cfg(all(test, feature = "cli"))]
+// The binary loads `swift_awaits_completion.rs` itself, a second copy here.
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "bin/uniffi-bindgen.rs"]
+mod uniffi_bindgen_bin;

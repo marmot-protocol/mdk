@@ -121,7 +121,7 @@ are ignored because they need a Linux container daemon and the prebuilt image:
 
 ```sh
 CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
-  cargo test -p convergence-campaign-runner --test container_runtime -- --ignored
+  cargo test -p convergence-campaign-runner --test campaign -- container_runtime:: --ignored
 ```
 
 The scheduled real-container lane runs both the network-shaping smoke and the shared four-party cross-route
@@ -132,6 +132,6 @@ automatically deleted temporary directory:
 ```sh
 CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
 CGKA_DISTRIBUTED_ARTIFACTS_DIR="$PWD/target/cgka-distributed-container-evidence" \
-  cargo test -p convergence-campaign-runner --test container_runtime \
-    four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
+  cargo test -p convergence-campaign-runner --test campaign \
+    container_runtime::four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
 ```

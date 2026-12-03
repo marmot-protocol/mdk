@@ -122,7 +122,7 @@ container daemon and a prebuilt image. Run them explicitly with:
 
 ```sh
 CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
-  cargo test -p convergence-campaign-runner --test container_runtime -- --ignored
+  cargo test -p convergence-campaign-runner --test campaign -- container_runtime:: --ignored
 ```
 
 The named four-party checkpoint can retain its exact distributed evidence outside the test's temporary directory:
@@ -130,8 +130,8 @@ The named four-party checkpoint can retain its exact distributed evidence outsid
 ```sh
 CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
 CGKA_DISTRIBUTED_ARTIFACTS_DIR="$PWD/target/cgka-distributed-container-evidence" \
-  cargo test -p convergence-campaign-runner --test container_runtime \
-    four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
+  cargo test -p convergence-campaign-runner --test campaign \
+    container_runtime::four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
 ```
 
 The default CI lane validates command construction and the process boundary without requiring Docker. Scheduled lanes

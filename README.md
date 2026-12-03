@@ -172,6 +172,7 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`convergence-campaign-runner`](crates/convergence-campaign-runner/README.md) | Distributed container/VM campaigns |
 | | [`formal/tamarin`](formal/tamarin/README.md) | Tamarin models for convergence and lifecycle |
 | | [`formal/pairing`](formal/pairing/README.md) | Symbolic pairing authentication and Welcome binding |
+| Build | [`workspace-hack`](crates/workspace-hack/README.md) | Generated: one feature set per third-party dependency across every build |
 
 ## Development
 
@@ -197,8 +198,8 @@ From this checkout, enter the environment in [`flake.nix`](flake.nix):
 nix --extra-experimental-features 'nix-command flakes' develop
 ```
 
-The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-llvm-cov,
-cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
+The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-hakari,
+cargo-llvm-cov, cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
 It also includes the pinned Odin compiler for `marmot-markdown`.
 Rustup reads the toolchain and required components from
 [`rust-toolchain.toml`](rust-toolchain.toml). Cargo keeps its usual `target/`
@@ -284,6 +285,7 @@ just flake-report                                                   # rank tests
 just flake-stress <package> '<filter>' [count]                      # rerun a filter with no retries to prove a flake fix
 just dependents-nextest [base]                                      # test changed crates and every crate depending on them
 just test-timing-ratchet                                            # fail when test files gain sleeps or sub-second timeouts
+just workspace-hack                                                 # regenerate the workspace-hack after a dependency or feature change
 just pr-trailers-check                                              # validate Local-Checks, Local-Review, and Release-Impact trailers
 just bisect-agent-contract                                          # run unit and synthetic-repo tests for the revert-only Bisect Agent
 just rc-release-contract                                            # test 3-layer SemVer RC classifier, publisher, and promotion guards
@@ -306,6 +308,21 @@ Notes:
 - **WASM.** `just wasm-check` is a compile-only gate for `cgka-traits`, `cgka-engine`, and `transport-nostr-peeler` on
   `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`; set `CC_wasm32_unknown_unknown` to a Clang with a
   wasm32 backend if needed). It does not claim browser support for storage, the runtime, bindings, or the CLI.
+- **Debug info and incremental builds.** Dev and test builds keep only line tables (file:line backtraces) for workspace
+  crates, build dependencies at opt-level 1 without debug info, and skip incremental compilation, whose caches were
+  most of a local `target/`. Build with `CARGO_PROFILE_DEV_DEBUG=full` when you need locals in a debugger, and with
+  `CARGO_INCREMENTAL=1` for a tight edit-rebuild loop on one crate. The Nix shell also compresses linked line tables.
+- **Bindings libraries.** Test builds skip the bindings' staticlibs (and `marmot-c`'s cdylib); `marmot-uniffi` keeps
+  its cdylib for the Swift smokes. Packaging scripts request `cargo rustc --lib --crate-type cdylib,staticlib,lib`.
+- **Workspace-hack.** Every crate takes the generated [`workspace-hack`](crates/workspace-hack/README.md) as a
+  dev-dependency, so test builds of any subset of the workspace reuse the same third-party artifacts; library and
+  release builds of selected packages (`-p`) are unaffected (a `--workspace` build without tests compiles the hack
+  too; pass `--exclude workspace-hack` there). After changing a dependency or its features, run `just workspace-hack`
+  and commit the result; the `Rust audit` CI job fails otherwise.
+- **Integration tests.** A crate's test files are modules of a few multi-module harnesses (`tests/<harness>/main.rs`),
+  so each crate links its test stack a few times instead of once per file. Select a file with
+  `cargo nextest run -p <crate> --test <harness> -E 'test(/^<file>::/)'`. A file whose tests need a process to
+  themselves (a global allocator or tracing subscriber) or a dedicated CI lane stays a standalone `tests/<file>.rs`.
 - **Commits** must be cryptographically signed.
 
 ## Releases

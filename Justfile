@@ -343,6 +343,18 @@ cargo-audit-policy-gate:
     python3 scripts/check_cargo_audit_ci.py
     python3 scripts/test_check_cargo_audit_ci.py
 
+# Regenerate crates/workspace-hack after a dependency or feature change (see
+# .config/hakari.toml). A new crate also needs
+# `workspace-hack.workspace = true` under [dev-dependencies].
+workspace-hack:
+    cargo hakari generate
+
+# Fail when a member does not take crates/workspace-hack as a dev-dependency.
+# CI's `Rust audit` job also checks the crate is current with
+# `cargo hakari generate --diff`, which needs cargo-hakari installed.
+workspace-hack-gate:
+    python3 scripts/check_workspace_hack_deps.py
+
 ci-path-classifier-gate:
     python3 scripts/test_classify_ci_changes.py
     python3 scripts/test_ci_workflow_policy.py
@@ -500,10 +512,10 @@ convergence-verification-ci:
 # Validate the versioned execution-lane policy, all resource/retention/flake
 # budgets, and the release evidence-bundle completeness contract.
 convergence-lane-policy:
-    cargo nextest run -p convergence-campaign-runner --test lane_policy --locked
+    cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^lane_policy::/)'
 
 convergence-failure-corpus:
-    cargo nextest run -p convergence-campaign-runner --test failure_corpus --locked
+    cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^failure_corpus::/)'
     cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
 
 # Run each post-fix regression through an independent exact selector. Nextest
@@ -784,6 +796,6 @@ release-profile-gate:
 # passes, and the release pin proof. Run it once for shared build-input or
 # workflow changes; ordinary pushes use the scoped checks in AGENTS.md.
 # GitHub CI invokes the static gates directly and runs the full test matrix.
-fast-ci: fmt-check naming-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate ci-path-classifier-gate flake-report-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin
+fast-ci: fmt-check naming-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin
 
-ci: fmt-check naming-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate ci-path-classifier-gate flake-report-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test
+ci: fmt-check naming-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test

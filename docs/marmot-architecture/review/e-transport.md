@@ -127,7 +127,7 @@ What that means for each artifact (`crates/marmot-account/src/runtime.rs:4632-49
   key with up to 50 values, and no `limit` (`crates/transport-nostr-adapter/src/lib.rs:132-140`, `:3921-3967`;
   `sdk_client.rs:2716-2738`). The inbox is one REQ for `kinds: [1059]`, `#p: [self]`. That fits the White Noise limits,
   provided "3 tag constraints" means three tag keys and not three values. The CI harness assumes keys
-  (`crates/transport-nostr-adapter/tests/relay_limit_subscriptions.rs:205-227`).
+  (`crates/transport-nostr-adapter/tests/adapter/relay_limit_subscriptions.rs:205-227`).
 - **Count.** 100 groups on one relay family need 3 REQs per connection, and 1,000 need 21. Groups on different relay
   sets, or with different floors, fragment the batches, in the worst case to one REQ per group, which a 20-subscription
   public relay refuses after about 19 groups.

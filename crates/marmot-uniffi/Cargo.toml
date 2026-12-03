@@ -7,7 +7,13 @@ publish.workspace = true
 
 [lib]
 name = "marmot_uniffi"
-crate-type = ["cdylib", "staticlib", "lib"]
+# The rlib plus the cdylib that the Swift smokes and `uniffi-bindgen` library
+# mode load, all from one `cargo build`. The multi-GB debug staticlib is left out
+# of test, check and clippy builds; the packaging scripts request the full set
+# with `cargo rustc --lib --crate-type cdylib,staticlib,lib`. Keep `lib` in that
+# set: without it Cargo applies thin LTO, which rejects Apple's
+# `-C embed-bitcode=no`, and the shipped bytes change.
+crate-type = ["lib", "cdylib"]
 
 [features]
 app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
@@ -42,8 +48,11 @@ nostr-relay-builder.workspace = true
 futures.workspace = true
 libc.workspace = true
 tracing-subscriber.workspace = true
+workspace-hack.workspace = true
 
+# Its unit tests run in the library's test binary with `cli` (see lib.rs).
 [[bin]]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["cli"]
+test = false

@@ -43,3 +43,4 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-relay-builder.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
+workspace-hack.workspace = true

@@ -22,6 +22,7 @@ zeroize.workspace = true
 [dev-dependencies]
 # This crate's own integration tests pin keys through `test-support`.
 marmot-pairing = { workspace = true, features = ["test-support"] }
+workspace-hack.workspace = true
 
 [features]
 # Pins ephemeral keys and session ids for dependents' tests. Release builds

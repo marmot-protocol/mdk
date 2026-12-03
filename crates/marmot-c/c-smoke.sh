@@ -48,7 +48,7 @@ if [[ "${APP_PERFORMANCE_TELEMETRY:-0}" == "1" || "${APP_PERFORMANCE_TELEMETRY:-
     FEATURE_ARGS+=(--features app-performance-telemetry)
     CFLAGS+=(-DMARMOT_SMOKE_APP_PERFORMANCE_TELEMETRY)
 fi
-cargo build --profile "$PROFILE" -p marmot-c ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+cargo rustc --profile "$PROFILE" -p marmot-c --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
