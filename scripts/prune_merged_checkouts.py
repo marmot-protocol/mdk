@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Remove checkouts of this repository whose pull request has merged.
+"""Clean up checkouts of this repository whose pull request has merged.
 
 An agent stops at a green PR, so nobody is around to delete its checkout (and
 its target/) when the PR merges later. This covers ovnfs checkouts and linked
-git worktrees (from `git worktree add` or worktrunk's `wt switch --create`).
-It removes every one whose branch head is exactly the head of a merged PR and
-that holds no other work: no uncommitted changes, no untracked or ignored file
-the source folder does not hold identically (regenerable build outputs
-excepted), no stash, and, for an ovnfs checkout, which has its own branches, no
-local branch commits that are neither on a remote nor part of the merged head.
-A failed git or GitHub query keeps the checkout, and the removal is refused if
-the checkout changed after it was inspected: ovnfs checks its touched time, and
-a worktree is first moved aside, where nothing reaches it by its path, then
-inspected again and kept if a process works in it. A worktree also loses its
-branch, as long as that still points at the merged head. The checkout this
-runs in, the source folder and locked worktrees are never removed.
+git worktrees (from `git worktree add` or worktrunk's `wt switch --create`)
+whose branch head is exactly the head of a merged PR and that hold no other
+work: no uncommitted changes, no untracked or ignored file the source folder
+does not hold identically (regenerable build outputs excepted), no stash, and,
+for an ovnfs checkout, which has its own branches, no local branch commits that
+are neither on a remote nor part of the merged head. A failed git or GitHub
+query keeps the checkout.
+
+Such an ovnfs checkout is removed; ovnfs refuses if it changed after it was
+inspected. A worktree has no such check, so only its target/ is deleted, unless
+a build or test uses it, and the command that removes the rest is printed. The
+checkout this runs in, the source folder and locked worktrees are left alone.
 
 Usage: python3 scripts/prune_merged_checkouts.py [--dry-run]
 """
@@ -22,16 +22,18 @@ Usage: python3 scripts/prune_merged_checkouts.py [--dry-run]
 from __future__ import annotations
 
 import argparse
-import contextlib
 from dataclasses import dataclass
 import filecmp
 import fnmatch
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
+
+import target_size_guard
 
 # Read-only git calls must not refresh the index: that write would change the
 # checkout's touched time, which guards the removal.
@@ -208,80 +210,33 @@ def worktrees(cwd: Path) -> tuple[Path | None, list[Checkout]]:
     ]
 
 
-def in_use(path: Path) -> bool | None:
-    """Whether a process works in `path` or holds a file open under it; None when that cannot be told."""
-    prefix = str(path.resolve())
-
-    def under(link: str) -> bool:
-        return link == prefix or link.startswith(prefix + os.sep)
-
-    if os.path.isdir("/proc/self/fd"):
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
-            links = [f"/proc/{pid}/cwd"]
-            with contextlib.suppress(OSError):
-                links += [f"/proc/{pid}/fd/{fd}" for fd in os.listdir(f"/proc/{pid}/fd")]
-            for link in links:
-                with contextlib.suppress(OSError):
-                    if under(os.readlink(link)):
-                        return True
-        return False
-    # Without /proc (macOS), the working dirs lsof lists; it always lists its own.
-    if shutil.which("lsof") is None:
-        return None
-    out = run("lsof", "-w", "-d", "cwd", "-Fn").stdout
-    if not out:
-        return None
-    return any(under(line[1:]) for line in out.splitlines() if line.startswith("n"))
-
-
-def remove_worktree(checkout: Checkout, state: State) -> str | None:
-    """Remove a worktree and its branch; None when that worked, otherwise what was kept and why.
-
-    git and wt check only tracked and untracked files before removing, so the
-    worktree is moved aside, where nothing reaches it by its path, and checked
-    there again: unchanged since `state`, and no process in it.
-    """
-    path, source = checkout.path, checkout.source
-    if in_use(path) is not False:
-        return "kept: a process may be using it"
-    aside = path.with_name(f".{path.name}.pruning")
-    moved = run("git", "worktree", "move", str(path), str(aside), cwd=source)
-    if moved.returncode != 0:
-        return f"kept: {moved.stderr.strip() or 'could not move it aside'}"
-
-    def restore(why: str) -> str:
-        back = run("git", "worktree", "move", str(aside), str(path), cwd=source)
-        return f"kept{'' if back.returncode == 0 else f' at {aside}'}: {why}"
-
-    if in_use(aside) is not False or inspect(aside, source, worktree=True) != state:
-        return restore("it changed or came into use while being removed")
-    if shutil.which("wt") is not None:
-        # wt runs the user's remove hooks; the branch is deleted below, against the inspected head.
-        out = run("wt", "remove", str(aside), "--foreground", "--no-delete-branch", cwd=source)
-    else:
-        out = run("git", "worktree", "remove", str(aside), cwd=source)
-    if out.returncode != 0:
-        return restore(out.stderr.strip() or "removal refused")
-    # A squash merge leaves the branch unmerged by ancestry; delete it only while it still points at the merged head.
-    branch = run("git", "update-ref", "-d", f"refs/heads/{state.branch}", state.head, cwd=source)
-    if branch.returncode != 0:
-        return f"removed, but kept branch {state.branch}: {branch.stderr.strip()}"
-    return None
-
-
-def remove(checkout: Checkout, state: State) -> str | None:
-    """Remove the checkout; None when that worked, otherwise what was kept and why."""
-    if checkout.is_worktree:
-        return remove_worktree(checkout, state)
+def remove(checkout: Checkout) -> str | None:
+    """Remove an ovnfs checkout; None when that worked, otherwise why it was kept."""
     # Squash merges leave the branch commits unreachable from master, hence --force;
     # --if-touched refuses if anything changed in the checkout since it was listed.
     out = run(
         "ovnfs", "rm", checkout.name, "--force",
         f"--if-id={checkout.id}", f"--if-touched={checkout.touched}",
     )
-    return None if out.returncode == 0 else f"kept: {out.stderr.strip() or 'removal refused'}"
+    return None if out.returncode == 0 else out.stderr.strip() or "ovnfs refused"
+
+
+def clear_worktree(checkout: Checkout, branch: str, dry_run: bool) -> None:
+    """Delete a merged worktree's target/ and print the command that removes the rest."""
+    target = target_size_guard.target_dir({}, checkout.path)
+    if target is not None:
+        busy = target_size_guard.delete(
+            target,
+            lambda: print(f"prune-checkouts: {'would delete' if dry_run else 'delete'} {target}"),
+            dry_run,
+        )
+        if busy:
+            print(f"prune-checkouts: keep {target}: {busy}")
+    if shutil.which("wt") is not None:
+        command = shlex.join(["wt", "remove", "-D", branch])
+    else:
+        command = f"{shlex.join(['git', 'worktree', 'remove', str(checkout.path)])} && {shlex.join(['git', 'branch', '-D', branch])}"
+    print(f"prune-checkouts: {checkout.name} ({branch}) merged; remove it with: {command}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,12 +266,15 @@ def main(argv: list[str] | None = None) -> int:
         if reason:
             print(f"prune-checkouts: keep {checkout.name}: {reason}")
             continue
+        if checkout.is_worktree:
+            clear_worktree(checkout, state.branch, args.dry_run)
+            continue
         print(f"prune-checkouts: {'would remove' if args.dry_run else 'remove'} {checkout.name} ({state.branch} merged)")
         if args.dry_run:
             continue
-        outcome = remove(checkout, state)
-        if outcome:
-            print(f"prune-checkouts: {checkout.name}: {outcome}")
+        refused = remove(checkout)
+        if refused:
+            print(f"prune-checkouts: kept {checkout.name}: {refused}")
     return 0
 
 

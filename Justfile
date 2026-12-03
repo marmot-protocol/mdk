@@ -111,9 +111,9 @@ flake-report-contract:
 target-size-guard *args:
     python3 scripts/target_size_guard.py {{args}}
 
-# Remove this repository's ovnfs checkouts and git worktrees (`wt` or plain)
-# whose PR has merged and that hold no other work. Needs an authenticated
-# `gh`; `--dry-run` lists without removing.
+# Remove this repository's ovnfs checkouts whose PR has merged and that hold no
+# other work; for such a git worktree, delete its target/ and print the command
+# that removes it. Needs an authenticated `gh`; `--dry-run` lists without deleting.
 prune-checkouts *args:
     python3 scripts/prune_merged_checkouts.py {{args}}
 

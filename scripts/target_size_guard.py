@@ -14,6 +14,7 @@ Usage: python3 scripts/target_size_guard.py [--limit-gb N] [--dry-run] [--thrott
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import contextlib
 import fcntl
 import os
@@ -90,6 +91,19 @@ def build_locks(path: Path):
         yield True
 
 
+def delete(target: Path, announce: Callable[[], None], dry_run: bool = False) -> str | None:
+    """Delete `target` unless a build or test uses it, calling `announce` first; why it stays, or None."""
+    if running_from(target):
+        return "a process runs from it"
+    with build_locks(target) as free:
+        if not free:
+            return "a cargo build holds it"
+        announce()
+        if not dry_run:
+            shutil.rmtree(target, ignore_errors=True)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
@@ -112,16 +126,13 @@ def main(argv: list[str] | None = None) -> int:
             stamp.touch()
         return 0
     what = f"mdk: {target} is {size / GB:.0f} GB, over the {args.limit_gb:g} GB limit"
-    if running_from(target):
-        print(f"{what}; a process runs from it, leaving it for now", file=sys.stderr)
-        return 0
-    with build_locks(target) as free:
-        if not free:
-            print(f"{what}; a cargo build holds it, leaving it for now", file=sys.stderr)
-            return 0
-        print(f"{what}; {'would remove' if args.dry_run else 'removing'} it", file=sys.stderr)
-        if not args.dry_run:
-            shutil.rmtree(target, ignore_errors=True)
+    busy = delete(
+        target,
+        lambda: print(f"{what}; {'would remove' if args.dry_run else 'removing'} it", file=sys.stderr),
+        args.dry_run,
+    )
+    if busy:
+        print(f"{what}; {busy}, leaving it for now", file=sys.stderr)
     return 0
 
 

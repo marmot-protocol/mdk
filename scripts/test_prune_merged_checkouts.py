@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import replace
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -123,7 +125,7 @@ class WorktreeTests(unittest.TestCase):
         self.main = self.root / "main"
         self.main.mkdir()
         git(self.main, "init", "-q", "-b", "master")
-        (self.main / ".gitignore").write_text("target/\n.env\n")
+        (self.main / ".gitignore").write_text("target/\n")
         (self.main / "a").write_text("1")
         git(self.main, "add", "a", ".gitignore")
         git(self.main, "commit", "-q", "-m", "a")
@@ -132,17 +134,29 @@ class WorktreeTests(unittest.TestCase):
         git(self.tree, "commit", "-q", "--allow-empty", "-m", "fix")
         self.head = git(self.tree, "rev-parse", "HEAD")
 
+    @staticmethod
+    def build(tree: Path) -> Path:
+        """Give `tree` a target/ as cargo leaves it."""
+        target = tree / "target"
+        (target / "debug").mkdir(parents=True)
+        (target / ".rustc_info.json").write_text("{}")
+        (target / "debug" / "x").write_text("x")
+        return target
+
     def verdict(self) -> str | None:
         return prune.verdict(prune.inspect(self.tree, self.main, worktree=True), {self.head})
 
-    def prune(self, cwd: Path | None = None) -> None:
+    def prune(self, cwd: Path | None = None) -> str:
         old = os.getcwd()
         os.chdir(cwd or self.main)
         self.addCleanup(os.chdir, old)
         no_wt = lambda tool: None if tool in ("wt", "ovnfs") else f"/bin/{tool}"  # noqa: E731
+        out = io.StringIO()
         with mock.patch.object(prune.shutil, "which", no_wt), \
-                mock.patch.object(prune, "merged_heads", return_value={self.head}):
+                mock.patch.object(prune, "merged_heads", return_value={self.head}), \
+                contextlib.redirect_stdout(out):
             prune.main([])
+        return out.getvalue()
 
     def test_the_main_worktree_is_found_from_a_linked_one_and_a_lock_is_seen(self):
         git(self.main, "worktree", "lock", str(self.tree))
@@ -151,13 +165,14 @@ class WorktreeTests(unittest.TestCase):
             (self.main, [prune.Checkout(str(self.tree), self.tree, self.main, locked=True)]),
         )
 
-    def test_run_from_another_worktree_it_removes_the_merged_one_and_keeps_its_own(self):
+    def test_run_from_another_worktree_it_clears_the_merged_one_and_keeps_its_own(self):
         other = self.root / "other"
         git(self.main, "worktree", "add", "-q", "-b", "other", str(other))
         git(other, "commit", "-q", "--allow-empty", "-m", "other")
+        fix_target, other_target = self.build(self.tree), self.build(other)
         self.prune(cwd=other)
-        self.assertEqual(sorted(self.root.iterdir()), [self.main, other])
-        self.assertEqual(git(self.main, "branch", "--list", "fix"), "")
+        self.assertFalse(fix_target.exists())
+        self.assertTrue(other_target.is_dir())
 
     def test_the_source_folders_branches_and_stashes_do_not_keep_it(self):
         git(self.main, "commit", "-q", "--allow-empty", "-m", "unpublished on master")
@@ -170,45 +185,13 @@ class WorktreeTests(unittest.TestCase):
         git(self.tree, "stash", "-q")
         self.assertEqual(self.verdict(), "stashed changes")
 
-    def test_a_merged_worktree_and_its_branch_are_removed_without_wt(self):
-        (self.tree / "target").mkdir()
-        (self.tree / "target" / "x").write_text("x")
-        self.prune()
-        self.assertEqual(list(self.root.iterdir()), [self.main])
-        self.assertEqual(git(self.main, "branch", "--list", "fix"), "")
-
-    def remove_after(self, change) -> str | None:
-        """Inspect the worktree, apply `change` as a concurrent writer would, then remove it with plain git."""
-        state = prune.inspect(self.tree, self.main, worktree=True)
-        change()
-        with mock.patch.object(prune.shutil, "which", return_value=None):
-            return prune.remove(prune.Checkout(str(self.tree), self.tree, self.main), state)
-
-    def test_files_written_after_inspection_keep_it_even_those_git_does_not_check(self):
-        def hidden_untracked():
-            git(self.tree, "config", "status.showUntrackedFiles", "no")
-            (self.tree / "notes.md").write_text("x")
-
-        for name, change in {
-            "ignored": lambda: (self.tree / ".env").write_text("SECRET=1"),
-            "hidden untracked": hidden_untracked,
-        }.items():
-            with self.subTest(name):
-                self.assertIn("kept", self.remove_after(change))
-                self.assertTrue(self.tree.is_dir())
-                self.assertEqual(git(self.main, "rev-parse", "fix"), self.head)
-
-    def test_a_commit_made_after_inspection_keeps_it_and_its_branch(self):
-        self.assertIn("kept", self.remove_after(lambda: git(self.tree, "commit", "-q", "--allow-empty", "-m", "new")))
-        self.assertTrue(self.tree.is_dir())
-        self.assertEqual(git(self.main, "rev-parse", "fix"), git(self.tree, "rev-parse", "HEAD"))
-
-    def test_a_worktree_a_process_works_in_is_kept(self):
-        sleeper = subprocess.Popen(["sleep", "60"], cwd=self.tree)
-        self.addCleanup(sleeper.wait)
-        self.addCleanup(sleeper.kill)
-        self.assertIn("kept", self.remove_after(lambda: None))
-        self.assertTrue(self.tree.is_dir())
+    def test_a_merged_worktree_loses_only_its_target_and_gets_a_removal_command(self):
+        target = self.build(self.tree)
+        out = self.prune()
+        self.assertFalse(target.exists())
+        self.assertEqual((self.tree / "a").read_text(), "1")
+        self.assertEqual(git(self.main, "rev-parse", "fix"), self.head)
+        self.assertIn(f"git worktree remove {self.tree} && git branch -D fix", out)
 
 
 class RemovalTests(unittest.TestCase):

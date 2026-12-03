@@ -87,7 +87,7 @@ against the same two files.
 
 Work on a new branch off `origin/master` in your own checkout (ovnfs, or a
 git worktree from `wt` or `git worktree add` without it), never on master
-itself, and run `just prune-checkouts` first to remove the checkouts of PRs
+itself, and run `just prune-checkouts` first to clean up the checkouts of PRs
 that merged since (see the root `AGENTS.md`, Local disk hygiene). Sign
 every commit as you make it (master rejects unsigned ones), so nothing is
 rewritten after review.
