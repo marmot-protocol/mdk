@@ -1352,20 +1352,28 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `read_state_tests::every_reply_and_event_leaves_the_worker_through_a_named_exit` fails on a new raw send.
   A publish reads only what is marked (mdk#3805). The worker loop closes its unit and publishes at the top of each
   turn, and also flushes pending marks via `publish_pending_read_state()` before native admission and before
-  `read_state_deadline`/`select!` so pre-select marks do not spill into plain deliveries or pure wakes; every
-  pre-select step and select arm that may write opens one first (`open_read_state_unit`, which marks every
-  answer and keeps the marks through the unit's own publishes). Input marks narrower: a delivery or admitted native
-  input marks a recheck (`mark_read_state_recheck`), a batch of application messages for mirrored groups marks their
-  groups, and any other batch opens the unit (`note_effects_for_read_state`). A publish with nothing marked, no moved
-  memory input (`MemoryInputs`), no group-mirror change (`GroupMirror`'s change log), both clocks inside the published
-  window (a clock set back counts) and every kept answer settled reads nothing. A group-only mark or a recheck checks
-  every entry against its validity in memory and keeps the account answers, unless the recovery read or the
-  KeyPackage list no longer holds; a failed account answer rebuilds every answer at each publish and a non-reusable
-  entry is checked at each publish, until each settles. A new arm or step that may write opens the unit; only a pure
-  wake may leave it closed. Broadcast a written summary through `emit_window` (one publish, then each event reads
-  nothing). Any client no worker loop drives keeps its unit open, so its publishes rebuild as before. Writers of the
-  KeyPackage inputs off the worker stay fenced from it (below), which is what lets an unmarked publish skip the
-  KeyPackage write count.
+  `read_state_deadline`/`select!` so pre-select marks do not spill into plain deliveries or pure wakes (skipping when
+  only `dirty.recovery` is set and the kept recovery read still holds). Every pre-select step and select arm that may
+  write opens a unit first (`open_read_state_unit`, which marks every answer and keeps the marks through the unit's own
+  publishes), with two narrower paths: input admission and recovery runner turns (`RunnerTurnKind`, mdk#3941). Input
+  marks narrower: a delivery or admitted native input marks a recheck (`mark_read_state_recheck`), a batch of
+  application messages for mirrored groups marks their groups, and any other batch opens the unit
+  (`note_effects_for_read_state`). Runner turns mark per kind (`serve_runner_turn`): `Bookkeeping` and `Begin` leave
+  the unit closed and mark nothing, relying on the invariant that they write only runner-ledger tables (staging, unit
+  attempts, relay caps, settle deletes) that no `ReadState` answer reads — any new writer there must preserve that or
+  widen its mark; `Debt` (and `recovery_catching_up.changed()`) sets `dirty.recovery` via `mark_read_state_recovery()`;
+  `Admit` marks through `note_effects_for_read_state` + `mark_read_state_recheck` (opening a full unit on structural
+  effects or errors). A publish with nothing marked, no moved memory input (`MemoryInputs`), no group-mirror change
+  (`GroupMirror`'s change log), both clocks inside the published window (a clock set back counts) and every kept answer
+  settled reads nothing. A recovery-only mark (`dirty.recovery`), group-only mark, or recheck keeps the non-recovery
+  account answers unless the KeyPackage list no longer holds; when only the recovery read moved, every scoped build
+  refreshes `read_recovery()` in place and rebuilds only the group entries whose history notices changed, instead of
+  falling back to a full rebuild. A failed account answer rebuilds every answer at each publish and a non-reusable
+  entry is checked at each publish, until each settles. Any other new arm or step that may write opens the unit; only a
+  pure wake (or a runner-ledger-only `Bookkeeping`/`Begin` turn) may leave it closed. Broadcast a written summary
+  through `emit_window` (one publish, then each event reads nothing). Any client no worker loop drives keeps its unit
+  open, so its publishes rebuild as before. Writers of the KeyPackage inputs off the worker stay fenced from it
+  (below), which is what lets an unmarked publish skip the KeyPackage write count.
   A full build rebuilds every account answer except the owned-KeyPackage list and the recovery answer (R9).
   Those two and each group entry are reused only while the typed validity built with them holds, and reuse checks
   nothing else. A group entry (`EntryValidity`) holds while its change generation, mirror record and maintenance
