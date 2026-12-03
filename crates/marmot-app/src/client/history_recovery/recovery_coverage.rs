@@ -826,7 +826,10 @@ impl AppClient {
     /// reads in steady state), and falls back to `engine_storage.get_group`
     /// only on cache miss or generation mismatch, propagating non-`NotFound`
     /// metadata read errors.
-    fn group_route_metadata(&self, group_id: &[u8]) -> StorageResult<(bool, Option<u64>)> {
+    fn group_route_metadata(
+        &self,
+        group_id: &[u8],
+    ) -> StorageResult<(bool, Option<u64>, Option<u64>)> {
         let gid = cgka_traits::GroupId::new(group_id.to_vec());
         if let Some(committed_generation) = self
             .engine_storage
@@ -839,14 +842,19 @@ impl AppClient {
                 .get(group_id)
             && settled.committed_generation == committed_generation
         {
-            return Ok((settled.unrecoverable, settled.welcome_created_at));
+            return Ok((
+                settled.unrecoverable,
+                settled.welcome_created_at,
+                Some(settled.local_epoch),
+            ));
         }
         match self.engine_storage.get_group(&gid) {
             Ok(group) => Ok((
                 group.unrecoverable,
                 group.local_copy_welcome_created_at.map(|ts| ts.0),
+                Some(group.epoch.0),
             )),
-            Err(StorageError::NotFound) => Ok((false, None)),
+            Err(StorageError::NotFound) => Ok((false, None, None)),
             Err(error) => Err(error),
         }
     }
@@ -868,22 +876,23 @@ impl AppClient {
         now: u64,
     ) -> StorageResult<Vec<super::recovery_runner::RunnerRoute>> {
         let windows = self.open_conversation_groups();
-        let mut metadata_cache: HashMap<Vec<u8>, (bool, Option<u64>)> = HashMap::new();
+        let mut metadata_cache: HashMap<Vec<u8>, (bool, Option<u64>, Option<u64>)> = HashMap::new();
         self.current_coverage_routes()
             .into_iter()
             .map(|current| {
-                let (unrecoverable, welcome_created_at) = match current.group_id.as_deref() {
-                    Some(group_id) => {
-                        if let Some(&cached) = metadata_cache.get(group_id) {
-                            cached
-                        } else {
-                            let metadata = self.group_route_metadata(group_id)?;
-                            metadata_cache.insert(group_id.to_vec(), metadata);
-                            metadata
+                let (unrecoverable, welcome_created_at, local_epoch) =
+                    match current.group_id.as_deref() {
+                        Some(group_id) => {
+                            if let Some(&cached) = metadata_cache.get(group_id) {
+                                cached
+                            } else {
+                                let metadata = self.group_route_metadata(group_id)?;
+                                metadata_cache.insert(group_id.to_vec(), metadata);
+                                metadata
+                            }
                         }
-                    }
-                    None => (false, None),
-                };
+                        None => (false, None, None),
+                    };
                 Ok(super::recovery_runner::RunnerRoute {
                     unrecoverable,
                     window: current
@@ -892,6 +901,7 @@ impl AppClient {
                         .is_some_and(|group_id| windows.contains(group_id)),
                     route: current.route,
                     group_id: current.group_id,
+                    local_epoch,
                     required: current.required,
                     best_effort: current.best_effort,
                     goal_until: current.goal_until,
@@ -1119,6 +1129,7 @@ impl AppClient {
                     group_id.to_vec(),
                     super::SettledRecoveryCopy {
                         install_epoch: install,
+                        local_epoch: group.epoch.0,
                         committed_generation,
                         welcome_created_at,
                         unrecoverable: group.unrecoverable,

@@ -111,6 +111,10 @@ pub(crate) struct RunnerRoute {
     /// The MLS group it carries, shared by a group's current and retained
     /// routes; `None` when the route is its own group.
     pub(crate) group_id: Option<Vec<u8>>,
+    /// The group's current local MLS epoch, when known (from the cached copy
+    /// metadata or `engine_storage.get_group`). Used to verify whether a
+    /// parked/dismissed `EpochGap` row is still at or above the local epoch.
+    pub(crate) local_epoch: Option<u64>,
     /// The relays that owe the route its history (decision 3): its operated
     /// relays when it lists any, otherwise all of them.
     pub(crate) required: Vec<String>,
@@ -714,8 +718,51 @@ enum LaneResult {
 #[derive(Clone)]
 struct LaneMeta {
     relay: String,
+    /// Distinct group keys served by this lane (primary + batch peers, empty
+    /// for `Inbox`), tracked with reference counts so demoted slow groups stay
+    /// capped at 1 concurrent relay lane.
+    groups: Vec<Vec<u8>>,
     probe_since: Option<u64>,
     connectivity_gen: u64,
+}
+
+/// Active background lanes' relay URLs and refcounted group keys.
+#[derive(Default)]
+struct InFlightLanes {
+    relays: BTreeSet<String>,
+    groups: BTreeMap<Vec<u8>, usize>,
+}
+
+impl InFlightLanes {
+    fn insert(&mut self, meta: &LaneMeta) {
+        debug_assert!(!self.relays.contains(&meta.relay));
+        self.relays.insert(meta.relay.clone());
+        for group in &meta.groups {
+            *self.groups.entry(group.clone()).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, meta: &LaneMeta) {
+        self.relays.remove(&meta.relay);
+        for group in &meta.groups {
+            if let Some(count) = self.groups.get_mut(group) {
+                if *count <= 1 {
+                    self.groups.remove(group);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.relays.clear();
+        self.groups.clear();
+    }
+
+    fn group_keys(&self) -> BTreeSet<Vec<u8>> {
+        self.groups.keys().cloned().collect()
+    }
 }
 
 /// Outcome returned by one relay lane to the runner loop so `Memory`,
@@ -1223,6 +1270,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 answers: 1,
                                 rate_limited: false,
                                 unstaged_bytes: 0,
+                                fetched_bytes: 0,
                                 newly_covered_seconds: 0,
                                 proved_seconds: staged_input.proved_seconds,
                                 proved_events: staged_input.proved_events,
@@ -1576,6 +1624,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 report.answers = report.answers.saturating_add(batch_answers);
                 report.events_fetched = report.events_fetched.saturating_add(batch_events);
                 report.unstaged_bytes = report.unstaged_bytes.saturating_add(batch_bytes);
+                report.fetched_bytes = report.fetched_bytes.saturating_add(batch_bytes);
                 if batch_rate_limited && report.answers == batch_answers {
                     report.rate_limited = true;
                 }
@@ -1597,6 +1646,7 @@ impl<H: RunnerHost> LaneContext<H> {
                     answers: 0,
                     rate_limited,
                     unstaged_bytes: batch_bytes,
+                    fetched_bytes: batch_bytes,
                     newly_covered_seconds: 0,
                     proved_seconds: 0,
                     proved_events: 0,
@@ -1868,8 +1918,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     ) -> LaneRequest {
         let compares = self.memory.compares(&work.primary.key.relay);
         let probe_since = self.memory.probe_since(&work.primary);
+        let groups: Vec<Vec<u8>> = std::iter::once(&work.primary)
+            .chain(&work.batch_peers)
+            .filter_map(select::demoted_group_key)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let meta = LaneMeta {
             relay: work.primary.key.relay.clone(),
+            groups,
             probe_since,
             connectivity_gen: self.seen_connectivity_restored,
         };
@@ -1958,9 +2015,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     fn finish_background_lane(
         &mut self,
         outcome: LaneOutcome,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
     ) -> bool {
-        in_flight_relays.remove(&outcome.meta.relay);
+        in_flight.remove(&outcome.meta);
         matches!(self.apply_lane_outcome(outcome), Step::Stopped)
     }
 
@@ -1968,10 +2025,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         joined: Result<LaneOutcome, tokio::task::JoinError>,
         lanes_empty: bool,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
     ) -> bool {
         match joined {
-            Ok(outcome) => self.finish_background_lane(outcome, in_flight_relays),
+            Ok(outcome) => self.finish_background_lane(outcome, in_flight),
             Err(error) => {
                 tracing::warn!(
                     target: TARGET,
@@ -1980,7 +2037,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     "recovery relay lane task ended abnormally"
                 );
                 if lanes_empty {
-                    in_flight_relays.clear();
+                    in_flight.clear();
                 }
                 false
             }
@@ -1990,7 +2047,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn drain_lanes(
         &mut self,
         lanes: &mut JoinSet<LaneOutcome>,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
         lane_cancel: &CancellationToken,
     ) {
         if lanes.is_empty() {
@@ -1999,20 +2056,20 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         lane_cancel.cancel();
         while let Some(joined) = lanes.join_next().await {
             if let Ok(outcome) = joined {
-                self.finish_background_lane(outcome, in_flight_relays);
+                self.finish_background_lane(outcome, in_flight);
             }
         }
-        in_flight_relays.clear();
+        in_flight.clear();
     }
 
     async fn serve_request(
         &mut self,
         request: Request,
         lanes: &mut JoinSet<LaneOutcome>,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
         lane_cancel: &mut CancellationToken,
     ) -> bool {
-        self.drain_lanes(lanes, in_flight_relays, lane_cancel).await;
+        self.drain_lanes(lanes, in_flight, lane_cancel).await;
         if self.cancel.is_cancelled() {
             return true;
         }
@@ -2029,14 +2086,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         // deadlock on bounded `RunnerHost` turn channels), and `JoinSet::drop`
         // aborts any remaining tasks if the runner task itself is aborted.
         let mut lanes: JoinSet<LaneOutcome> = JoinSet::new();
-        let mut in_flight_relays: BTreeSet<String> = BTreeSet::new();
+        let mut in_flight = InFlightLanes::default();
         let mut lane_cancel = self.cancel.child_token();
         let max_lanes = self.policy.max_concurrent_relay_lanes.max(1);
 
         loop {
             if let Ok(request) = self.passes.try_recv() {
                 if self
-                    .serve_request(request, &mut lanes, &mut in_flight_relays, &mut lane_cancel)
+                    .serve_request(request, &mut lanes, &mut in_flight, &mut lane_cancel)
                     .await
                 {
                     break;
@@ -2049,12 +2106,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
             let next_due = if lanes.len() < max_lanes {
                 match self
-                    .plan_background_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+                    .plan_background_lanes(&mut lanes, &mut in_flight, &lane_cancel)
                     .await
                 {
                     PrepareExit::Stopped => break,
                     PrepareExit::Idle { next_due } => {
-                        self.retry_reconnects_by_excluding(&in_flight_relays, next_due)
+                        self.retry_reconnects_by_excluding(&in_flight.relays, next_due)
                     }
                 }
             } else {
@@ -2074,13 +2131,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 biased;
                 () = self.cancel.cancelled() => break,
                 Some(joined) = lanes.join_next(), if !lanes.is_empty() => {
-                    if self.handle_joined_lane(joined, lanes.is_empty(), &mut in_flight_relays) {
+                    if self.handle_joined_lane(joined, lanes.is_empty(), &mut in_flight) {
                         break;
                     }
                 }
                 Some(request) = self.passes.recv() => {
                     if self
-                        .serve_request(request, &mut lanes, &mut in_flight_relays, &mut lane_cancel)
+                        .serve_request(request, &mut lanes, &mut in_flight, &mut lane_cancel)
                         .await
                     {
                         break;
@@ -2102,7 +2159,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 () = sleep_for(sleep) => {}
             }
         }
-        self.drain_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+        self.drain_lanes(&mut lanes, &mut in_flight, &lane_cancel)
             .await;
         tracing::debug!(target: TARGET, method = "run", "recovery runner stopped");
     }
@@ -2115,7 +2172,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn prepare_pick(
         &mut self,
         pass: Option<&PassBound>,
-        active: Option<(&mut JoinSet<LaneOutcome>, &mut BTreeSet<String>)>,
+        active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
     ) -> Result<PreparedPick, PrepareExit> {
         if pass.is_none() {
             let woken = self.wake.borrow_and_update().has_changed();
@@ -2179,11 +2236,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 } else {
                     epoch_gap::Advanced::default()
                 };
+                let given_up_groups = admission.given_up_groups()?;
                 let mut survey = select::survey(
                     turn,
                     &policy,
                     &stalled,
                     admission,
+                    &given_up_groups,
                     local_holds
                         .as_ref()
                         .map(|local_holds| select::BackgroundSurvey {
@@ -2253,7 +2312,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn plan_background_lanes(
         &mut self,
         lanes: &mut JoinSet<LaneOutcome>,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
         lane_cancel: &CancellationToken,
     ) -> PrepareExit {
         let PreparedPick {
@@ -2261,10 +2320,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             hints,
             admission_due,
             now,
-        } = match self
-            .prepare_pick(None, Some((lanes, in_flight_relays)))
-            .await
-        {
+        } = match self.prepare_pick(None, Some((lanes, in_flight))).await {
             Ok(prepared) => prepared,
             Err(exit) => return exit,
         };
@@ -2276,13 +2332,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if available_slots == 0 {
             return PrepareExit::Idle { next_due: None };
         }
+        let excluded_demoted_groups = in_flight.group_keys();
         let (picked, next_due) = match select::pick_many(
             survey,
             &mut self.memory,
             &hints,
             now,
             true,
-            in_flight_relays,
+            &in_flight.relays,
+            &excluded_demoted_groups,
             available_slots,
             self.policy.max_quiet_sweep_batch_routes,
         ) {
@@ -2297,12 +2355,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         for work in picked {
-            let relay = work.primary.key.relay.clone();
             let fenced = hints.held.contains(&work.primary.key.route);
-            debug_assert!(!in_flight_relays.contains(&relay));
-            in_flight_relays.insert(relay);
             let ctx = self.lane_context();
             let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
+            in_flight.insert(&req.meta);
             lanes.spawn(ctx.execute(req));
         }
         PrepareExit::Idle { next_due }
@@ -2381,6 +2437,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Err(exit) => return exit.into_step(),
         };
         let empty = BTreeSet::new();
+        let empty_groups = BTreeSet::new();
         let work = match select::pick_many(
             survey,
             &mut self.memory,
@@ -2388,6 +2445,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             now,
             new_round,
             &empty,
+            &empty_groups,
             1,
             self.policy.max_quiet_sweep_batch_routes,
         ) {
@@ -2456,15 +2514,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn take_reconnects_with_lanes(
         &mut self,
         pass: Option<&PassBound>,
-        mut active: Option<(&mut JoinSet<LaneOutcome>, &mut BTreeSet<String>)>,
+        mut active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
     ) -> Result<(), PrepareExit> {
         let mut relays = match active.as_ref() {
-            Some((_, in_flight_relays)) => {
+            Some((_, in_flight)) => {
                 let mut guard = self.reconnected();
                 let mut ready = BTreeSet::new();
                 let mut busy = BTreeSet::new();
                 for relay in std::mem::take(&mut *guard) {
-                    if in_flight_relays.contains(&relay) {
+                    if in_flight.relays.contains(&relay) {
                         busy.insert(relay);
                     } else {
                         ready.insert(relay);
@@ -2477,7 +2535,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         };
         while let Some(relay) = relays.pop_first() {
             let caps_outcome = match active.as_mut() {
-                Some((lanes, in_flight_relays)) => {
+                Some((lanes, in_flight)) => {
                     let host = Arc::clone(&self.host);
                     let relay_for_caps = relay.clone();
                     let read = host.relay_caps(&relay_for_caps);
@@ -2490,7 +2548,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                                 if self.handle_joined_lane(
                                     joined,
                                     lanes.is_empty(),
-                                    in_flight_relays,
+                                    in_flight,
                                 ) {
                                     break Err(PrepareExit::Stopped);
                                 }

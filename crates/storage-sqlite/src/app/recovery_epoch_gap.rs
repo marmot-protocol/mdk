@@ -404,6 +404,55 @@ impl SqliteAppStorage {
         rows.into_iter().map(decode_gap).collect()
     }
 
+    /// Bulk-read every group whose epoch gap is parked (`exhausted = 1` or
+    /// `parked_at_ms IS NOT NULL`) or user-dismissed (`retired = 1`), returning
+    /// `(group_id, stalled_epoch)` in one query. Callers compare `stalled_epoch`
+    /// against each group's current local epoch so a group that has advanced
+    /// past `stalled_epoch` never stays quiesced.
+    pub fn recovery_given_up_epoch_gaps(&self) -> StorageResult<Vec<(Vec<u8>, u64)>> {
+        let conn = self.lock()?;
+        let rows = conn
+            .prepare_cached(
+                "SELECT group_id, stalled_epoch
+                 FROM account_recovery_epoch_gaps
+                 WHERE exhausted = 1 OR parked_at_ms IS NOT NULL OR retired = 1
+                 ORDER BY group_id",
+            )
+            .storage()?
+            .query_map([], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        rows.into_iter()
+            .map(|(group_id, stalled_epoch)| Ok((group_id, i64_to_u64(stalled_epoch)?)))
+            .collect()
+    }
+
+    /// Whether `group_id` has a parked (`exhausted = 1` or
+    /// `parked_at_ms IS NOT NULL`) or user-dismissed (`retired = 1`) epoch gap
+    /// still covering `local_epoch` (or any epoch when `local_epoch` is `None`).
+    pub fn recovery_epoch_gap_given_up(
+        &self,
+        group_id: &[u8],
+        local_epoch: Option<u64>,
+    ) -> StorageResult<bool> {
+        let min_epoch = integer(local_epoch.unwrap_or(0))?;
+        self.lock()?
+            .query_row_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM account_recovery_epoch_gaps
+                     WHERE group_id = ?1
+                       AND stalled_epoch >= ?2
+                       AND (exhausted = 1 OR parked_at_ms IS NOT NULL OR retired = 1)
+                 )",
+                params![group_id, min_epoch],
+                |row| row.get(0),
+            )
+            .storage()
+    }
+
     /// One group's non-retired Gen-3 epoch gap, if any.
     pub fn recovery_epoch_gap(&self, group_id: &[u8]) -> StorageResult<Option<RecoveryEpochGap>> {
         let row = self

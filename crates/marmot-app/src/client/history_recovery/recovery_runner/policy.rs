@@ -23,6 +23,42 @@ pub(crate) const RUNNER_BREAK_AFTER_NO_PROGRESS: u32 = 6;
 /// relay cooldowns.
 pub(crate) const RUNNER_PROBE_BASE_SECS: u64 = 60 * 60;
 pub(crate) const RUNNER_PROBE_CAP_SECS: u64 = 24 * 60 * 60;
+/// Maximum failed timed probes a broken unit runs before going quiescent until
+/// fresh delivery loss, explicit repair, or retention pruning overtakes it
+/// (`1h + 2h + 4h + 8h + 16h + 5 * 24h ≈ 6.3 days`).
+pub(crate) const RUNNER_MAX_BROKEN_PROBES: u32 = 10;
+/// Consecutive slow or low-yield quanta on a group route before the runner
+/// demotes that route behind healthy background groups and caps it to 1
+/// concurrent relay lane. `Inbox` is exempt.
+pub(crate) const RUNNER_SLOW_ROUTE_DEMOTE_STREAK: u32 = 2;
+/// Consecutive slow or low-yield quanta on a group route before durable
+/// exponential route-level backoff begins. `Inbox` is exempt.
+pub(crate) const RUNNER_SLOW_ROUTE_BACKOFF_STREAK: u32 = 4;
+/// Initial durable backoff delay (seconds) for a slow group route once
+/// [`RUNNER_SLOW_ROUTE_BACKOFF_STREAK`] is reached; each further slow quantum
+/// doubles the delay up to [`RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS`].
+pub(crate) const RUNNER_SLOW_ROUTE_BACKOFF_BASE_SECS: u64 = 30;
+/// Maximum durable backoff delay (seconds) for a slow group route (30 minutes).
+pub(crate) const RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS: u64 = 30 * 60;
+/// Fetched byte threshold at or above which a settled group-route quantum that
+/// covers fewer than [`RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS`] new seconds
+/// counts as slow/low-yield.
+pub(crate) const RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES: u64 = 1024 * 1024;
+/// Newly covered second threshold below which a group-route quantum that
+/// fetched at least [`RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES`] counts as slow.
+pub(crate) const RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS: u64 = 60;
+/// Quanta per rolling hour a single group route may spend before pausing only
+/// itself until its oldest minute bucket rolls off. `Inbox` is exempt.
+pub(crate) const RUNNER_ROUTE_MAX_QUANTA_PER_HOUR: u64 = 240;
+/// Fetched event bytes per rolling hour a single group route may spend before
+/// pausing only itself until its oldest minute bucket rolls off. `Inbox` is
+/// exempt.
+///
+/// Set to half the account-wide `256 MiB` rolling-hour cap so no single noisy
+/// group can trip the account breaker while legitimate multi-visit non-NIP-77
+/// epoch-gap sweeps over dense held history (empirically ~39–106 MiB across
+/// 1–3 visits in `selective_history_tests`) complete without pausing an hour.
+pub(crate) const RUNNER_ROUTE_MAX_EVENT_BYTES_PER_HOUR: u64 = 128 * 1024 * 1024;
 /// How long a unit whose relay was unreachable waits before its next attempt.
 pub(crate) const RUNNER_UNREACHABLE_RETRY_SECS: u64 = 30;
 /// Unreachable results in a row before the relay cools down.
@@ -132,6 +168,11 @@ pub(crate) struct RecoveryRunnerPolicy {
     pub(crate) max_concurrent_relay_lanes: usize,
     /// Maximum quiet group routes per multi-`#h` batched slice REQ (`>= 1`).
     pub(crate) max_quiet_sweep_batch_routes: usize,
+    /// Minimum fetched bytes for the low-yield slow-route classification.
+    pub(crate) slow_route_low_yield_bytes: u64,
+    /// Newly covered seconds threshold below which a quantum fetching at least
+    /// `slow_route_low_yield_bytes` counts as slow/low-yield.
+    pub(crate) slow_route_low_yield_max_new_seconds: u64,
 }
 
 impl Default for RecoveryRunnerPolicy {
@@ -152,6 +193,13 @@ impl Default for RecoveryRunnerPolicy {
                 recheck_cooldown_skew_seconds: RUNNER_RECHECK_COOLDOWN_SKEW_SECS,
                 probe_base_seconds: RUNNER_PROBE_BASE_SECS,
                 probe_cap_seconds: RUNNER_PROBE_CAP_SECS,
+                max_broken_probes: RUNNER_MAX_BROKEN_PROBES,
+                slow_route_demote_streak: RUNNER_SLOW_ROUTE_DEMOTE_STREAK,
+                slow_route_backoff_streak: RUNNER_SLOW_ROUTE_BACKOFF_STREAK,
+                slow_route_backoff_base_seconds: RUNNER_SLOW_ROUTE_BACKOFF_BASE_SECS,
+                slow_route_backoff_cap_seconds: RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS,
+                max_route_attempts_per_hour: RUNNER_ROUTE_MAX_QUANTA_PER_HOUR,
+                max_route_event_bytes_per_hour: RUNNER_ROUTE_MAX_EVENT_BYTES_PER_HOUR,
             },
             quantum: RUNNER_QUANTUM,
             request_timeout: RUNNER_REQUEST_TIMEOUT,
@@ -168,6 +216,8 @@ impl Default for RecoveryRunnerPolicy {
             wake_scope: WakeScope::AllDebt,
             max_concurrent_relay_lanes: RUNNER_MAX_CONCURRENT_RELAY_LANES,
             max_quiet_sweep_batch_routes: RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES,
+            slow_route_low_yield_bytes: RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES,
+            slow_route_low_yield_max_new_seconds: RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS,
         }
     }
 }

@@ -87,6 +87,7 @@ fn required(route: &Route, relays: &[&str]) -> RunnerRoute {
     RunnerRoute {
         route: route.clone(),
         group_id: None,
+        local_epoch: None,
         required: relays.iter().map(|relay| (*relay).to_owned()).collect(),
         best_effort: Vec::new(),
         unrecoverable: false,
@@ -1241,7 +1242,15 @@ impl TestHost {
 
     async fn survey(&self, policy: RecoveryRunnerPolicy) -> Survey {
         self.debt_turn(move |turn, admission| {
-            survey(turn, &policy, &Stalled::default(), admission, None)
+            let given_up = admission.given_up_groups()?;
+            survey(
+                turn,
+                &policy,
+                &Stalled::default(),
+                admission,
+                &given_up,
+                None,
+            )
         })
         .await
         .unwrap()
@@ -1331,7 +1340,7 @@ impl TestHost {
             } else {
                 &self.app
             };
-            if let Err(error) = app.arm_due_recovery_probes(now) {
+            if let Err(error) = app.arm_due_recovery_probes(now, policy::RUNNER_MAX_BROKEN_PROBES) {
                 return Some(Err(error));
             }
         }
@@ -1374,7 +1383,7 @@ impl TestHost {
             Ok(_) if fence_fails => {
                 let closed = &self.closed.get().expect("a closed database").app;
                 Err(closed
-                    .arm_due_recovery_probes(now)
+                    .arm_due_recovery_probes(now, policy::RUNNER_MAX_BROKEN_PROBES)
                     .expect_err("a closed database fails"))
             }
             answer => answer,
@@ -3278,6 +3287,8 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         first_until: owed_seconds.saturating_sub(1),
         last_served_at: None,
         due_at: 0,
+        route_demoted: false,
+        route_due_at: 0,
         relay_unreachable_streak: 0,
         relay_cooldown: None,
         relay_observed_cap: None,
@@ -3293,6 +3304,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         answers: 1,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes: 0,
         newly_covered_seconds: HOUR,
         proved_seconds: HOUR,
         proved_events: 0,
@@ -3331,6 +3343,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         &PriorityHints::default(),
         0,
         true,
+        &BTreeSet::new(),
         &BTreeSet::new(),
         1,
         1,
@@ -3916,9 +3929,23 @@ fn recovery_runner_policy_holds_the_starting_values() {
     assert_eq!(
         (
             policy.unit.probe_base_seconds,
-            policy.unit.probe_cap_seconds
+            policy.unit.probe_cap_seconds,
+            policy.unit.max_broken_probes,
         ),
-        (HOUR, 24 * HOUR)
+        (HOUR, 24 * HOUR, 10)
+    );
+    assert_eq!(
+        (
+            policy.unit.slow_route_demote_streak,
+            policy.unit.slow_route_backoff_streak,
+            policy.unit.slow_route_backoff_base_seconds,
+            policy.unit.slow_route_backoff_cap_seconds,
+            policy.slow_route_low_yield_bytes,
+            policy.slow_route_low_yield_max_new_seconds,
+            policy.unit.max_route_attempts_per_hour,
+            policy.unit.max_route_event_bytes_per_hour,
+        ),
+        (2, 4, 30, 30 * 60, 1024 * 1024, 60, 240, 128 * 1024 * 1024)
     );
     assert_eq!(
         (
@@ -4029,7 +4056,20 @@ async fn recovery_runner_admits_nothing_newer_ahead_of_a_laggards_older_commit()
     assert!(!early.is_empty());
     assert!(early.iter().all(|(at, _)| *at <= reached));
 
-    run_until_idle(&mut runner, 20).await;
+    // B takes six 10-minute deadline-reached quanta to cover the full hour,
+    // triggering durable slow-route backoff (30 s, 60 s) after the fourth;
+    // advance the paused clock across those route-backoff holds without
+    // jumping 24 h into periodic re-checks.
+    for _ in 0..20 {
+        match runner.step().await {
+            Step::Ran(_) | Step::Raced => {}
+            Step::Idle {
+                next_due: Some(due),
+            } if due < t0 + HOUR => clock.advance_to(due),
+            Step::Idle { .. } => break,
+            Step::Stopped => panic!("the runner stopped"),
+        }
+    }
     let behind = host.behind.lock().unwrap().clone();
     assert!(
         behind
@@ -5296,6 +5336,8 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
         first_until: t0 - 1,
         last_served_at: None,
         due_at: 0,
+        route_demoted: false,
+        route_due_at: 0,
         relay_unreachable_streak: 0,
         relay_cooldown: None,
         relay_observed_cap: None,
@@ -7348,4 +7390,428 @@ async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
         gaps[0].visits >= 1,
         "explicit repair under Frozen must still advance epoch-gap visits"
     );
+}
+
+/// A slow `DeadlineReached` group (even when `newly_covered_seconds > 0`)
+/// demotes behind healthy groups after 2 slow quanta, stays excluded from
+/// quiet-sweep batching, caps to at most 1 concurrent relay lane across 3
+/// relays while 2 healthy groups finish unhindered on the remaining lanes, and
+/// enters durable exponential backoff after 4 slow quanta; `Inbox` is exempt.
+#[tokio::test(start_paused = true)]
+async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane() {
+    const THIRD_RELAY: &str = "wss://c.example";
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let slow_route = group(1);
+    let healthy_1 = group(2);
+    let healthy_2 = group(3);
+    let slow_group_id = vec![1u8; 16];
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .with_group_batching()
+        .build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .with_group_batching()
+        .build();
+    let relay_c = ModelRelay::new(THIRD_RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .with_group_batching()
+        .build();
+
+    let mut slow_runner_route = required(&slow_route, &[RELAY, OTHER_RELAY, THIRD_RELAY]);
+    slow_runner_route.group_id = Some(slow_group_id.clone());
+
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![slow_runner_route.clone()],
+        &[&relay_a, &relay_b, &relay_c],
+    );
+    // `slow_route` owes 1 hour with fixed 60s slices: each 1s quantum proves
+    // two 400ms slices (`newly_covered_seconds == 120 > 0`, `Outcome::Advanced`)
+    // and then hits `SweepEnd::DeadlineReached` on the 3rd slice.
+    account.goal(&slow_route, t0 - HOUR);
+    for relay in [RELAY, OTHER_RELAY, THIRD_RELAY] {
+        host.tails.stand(&slow_route, relay, t0);
+    }
+
+    let mut policy = test_policy();
+    policy.quantum = Duration::from_secs(1);
+    policy.request_timeout = Duration::from_millis(800);
+    policy.max_concurrent_relay_lanes = 3;
+    policy.sweep.initial_delta = 60;
+    policy.sweep.max_delta = 60;
+
+    // 1. Two slow `DeadlineReached` quanta (both `Outcome::Advanced` with
+    //    `newly_covered_seconds > 0`) demote `slow_route` without starting
+    //    backoff yet.
+    let (mut owner, _handle) = runner(&host, policy);
+    for expected_streak in 1..=2 {
+        let ran_unit = ran(owner.step().await);
+        assert_eq!(ran_unit.key.route, slow_route);
+        assert_eq!(
+            ran_unit.outcome,
+            Outcome::Advanced,
+            "slow crawl still advances coverage before hitting deadline"
+        );
+        let sched = account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(sched.pacing.slow_streak, expected_streak);
+        assert_eq!(sched.pacing.backoff_step, 0);
+        assert_eq!(sched.pacing.next_attempt_at_seconds, 0);
+    }
+    assert!(
+        account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap()
+            .is_demoted(&policy.unit),
+        "2 consecutive slow DeadlineReached quanta must demote the route"
+    );
+
+    // 2. Healthy sibling groups strictly outrank the demoted group on a shared
+    //    relay AND the demoted group is excluded from quiet-sweep `batch_peers`.
+    account.goal(&healthy_1, t0 - 30);
+    account.goal(&healthy_2, t0 - 30);
+    host.tails.stand(&healthy_1, RELAY, t0);
+    host.tails.stand(&healthy_1, OTHER_RELAY, t0);
+    host.tails.stand(&healthy_2, RELAY, t0);
+    host.tails.stand(&healthy_2, THIRD_RELAY, t0);
+
+    let mut h1_route = required(&healthy_1, &[RELAY, OTHER_RELAY]);
+    h1_route.group_id = Some(vec![2u8; 16]);
+    let mut h2_route = required(&healthy_2, &[RELAY, THIRD_RELAY]);
+    h2_route.group_id = Some(vec![3u8; 16]);
+    *host.routes.lock().unwrap() = vec![
+        slow_runner_route.clone(),
+        h1_route.clone(),
+        h2_route.clone(),
+    ];
+
+    {
+        let surveyed = host.survey(policy).await;
+        let mut memory = select::Memory::default();
+        let PickMany::Units { units, .. } = select::pick_many(
+            surveyed,
+            &mut memory,
+            &PriorityHints::default(),
+            clock.now(),
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            1,
+            policy.max_quiet_sweep_batch_routes,
+        ) else {
+            panic!("expected eligible units");
+        };
+        assert_eq!(units.len(), 1);
+        assert_ne!(
+            units[0].primary.key.route, slow_route,
+            "healthy groups (class 3) must run ahead of demoted slow group (class 4)"
+        );
+        assert!(
+            units[0]
+                .batch_peers
+                .iter()
+                .all(|peer| peer.key.route != slow_route),
+            "demoted slow group must be excluded from quiet-sweep batch_peers"
+        );
+    }
+
+    // 3. Multi-lane 1-lane cap: with all 3 relays gated and ONLY `slow_route`
+    //    present, the spawned runner with `max_concurrent_relay_lanes = 3`
+    //    must hold at most 1 concurrent lane for the demoted group; then adding
+    //    the 2 healthy groups on the other 2 relays lets them finish unhindered
+    //    while `slow_route` remains held in lane 1.
+    *host.routes.lock().unwrap() = vec![slow_runner_route.clone()];
+    relay_a.gate.hold_from(0);
+    relay_b.gate.hold_from(0);
+    relay_c.gate.hold_from(0);
+
+    let credits = recovery_credits::private_recovery_credit_pool_for_test();
+    let mut lane_policy = policy;
+    lane_policy.quantum = Duration::from_secs(60);
+    lane_policy.request_timeout = Duration::from_secs(30);
+    let (bg_runner, bg_handle) =
+        RecoveryRunner::new(Arc::clone(&host), lane_policy, Arc::clone(&credits));
+    let bg_task = bg_runner.spawn();
+
+    for _ in 0..64 {
+        if relay_a.gate.waiting() + relay_b.gate.waiting() + relay_c.gate.waiting() >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        relay_a.gate.waiting() + relay_b.gate.waiting() + relay_c.gate.waiting(),
+        1,
+        "demoted slow group must be capped to at most 1 concurrent relay lane across 3 relays"
+    );
+    // `relay_c` is furthest behind (`position == t0 - HOUR`) because steps 1-2
+    // advanced `relay_a` and `relay_b`, so `relay_c` holds the single allowed lane.
+    assert_eq!(
+        relay_c.gate.waiting(),
+        1,
+        "furthest-behind relay should hold the demoted group's single lane"
+    );
+
+    // Open relays A and B and expose the 2 healthy groups there while relay C
+    // keeps `slow_route` pinned in lane 1: both healthy groups must finish.
+    let mut h1_a = required(&healthy_1, &[RELAY]);
+    h1_a.group_id = Some(vec![2u8; 16]);
+    let mut h2_b = required(&healthy_2, &[OTHER_RELAY]);
+    h2_b.group_id = Some(vec![3u8; 16]);
+    host.tails.stand(&healthy_2, OTHER_RELAY, t0);
+    *host.routes.lock().unwrap() = vec![slow_runner_route.clone(), h1_a, h2_b];
+    relay_a.gate.open();
+    relay_b.gate.open();
+    bg_handle.bump();
+
+    for _ in 0..64 {
+        if account.debt(&healthy_1, RELAY, t0 - 1).is_empty()
+            && account.debt(&healthy_2, OTHER_RELAY, t0 - 1).is_empty()
+        {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        relay_c.gate.waiting(),
+        1,
+        "slow group must still be held in its single lane on relay C"
+    );
+    assert!(
+        account.debt(&healthy_1, RELAY, t0 - 1).is_empty(),
+        "healthy group 1 must finish unhindered on relay A"
+    );
+    assert!(
+        account.debt(&healthy_2, OTHER_RELAY, t0 - 1).is_empty(),
+        "healthy group 2 must finish unhindered on relay B"
+    );
+
+    relay_c.gate.open();
+    bg_handle.shutdown();
+    bg_task.await.unwrap();
+
+    // 4. Slow quanta #3 and #4 enter durable exponential route backoff at 4
+    //    consecutive slow quanta (`next_attempt_at_seconds = now + 30`).
+    *host.routes.lock().unwrap() = vec![slow_runner_route.clone()];
+    // Reset `slow_route` pacing to streak = 2 cleanly so the spawned lane's
+    // aborted/completed slice doesn't skew exact streak count.
+    account.app.rearm_all_recovery_units().unwrap();
+    let (mut owner2, _handle2) = runner(&host, policy);
+    for expected_streak in 1..=4 {
+        let ran_unit = ran(owner2.step().await);
+        assert_eq!(ran_unit.key.route, slow_route);
+        assert_eq!(ran_unit.outcome, Outcome::Advanced);
+        let sched = account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(sched.pacing.slow_streak, expected_streak);
+        if expected_streak < 4 {
+            assert_eq!(sched.pacing.backoff_step, 0);
+        } else {
+            assert_eq!(sched.pacing.backoff_step, 1);
+            assert_eq!(
+                sched.pacing.next_attempt_at_seconds,
+                clock.now() + policy.unit.slow_route_backoff_base_seconds
+            );
+        }
+    }
+    let next_due = idle(owner2.step().await).expect("route backoff must schedule wake");
+    assert_eq!(
+        next_due,
+        clock.now() + policy.unit.slow_route_backoff_base_seconds
+    );
+
+    // 5. `Inbox` is exempt from slow-route demotion and backoff even after 4
+    //    `DeadlineReached` quanta.
+    let inbox = Route::Inbox;
+    let inbox_relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_latency(Duration::from_millis(400))
+        .build();
+    let inbox_account = super::tests::account();
+    let inbox_host = TestHost::new(
+        &inbox_account,
+        &clock,
+        vec![required(&inbox, &[RELAY])],
+        &[&inbox_relay],
+    );
+    inbox_account
+        .app
+        .record_recovery_relay_caps(RELAY, Some(recovery_caps(caps(500, true))), t0)
+        .unwrap();
+    // Create 12 disjoint owed ranges separated by 1s covered gaps so each 1s
+    // quantum certifies two 400ms ranges and hits `DeadlineReached` on the 3rd.
+    let inbox_floor = t0 - 200;
+    inbox_account.goal(&inbox, inbox_floor);
+    for i in 0..12u64 {
+        let gap = inbox_floor + i * 10 + 5;
+        inbox_account.live_boundary(&inbox, RELAY, gap, gap);
+    }
+    inbox_host.tails.stand(&inbox, RELAY, t0);
+    let (mut inbox_runner, _h) = runner(&inbox_host, policy);
+    for _ in 0..4 {
+        let ran_unit = ran(inbox_runner.step().await);
+        assert_eq!(ran_unit.key.route, inbox);
+        assert_eq!(ran_unit.outcome, Outcome::Advanced);
+    }
+    assert_eq!(
+        inbox_account
+            .app
+            .recovery_route_schedule(&inbox, &policy.unit, clock.now())
+            .unwrap(),
+        storage_sqlite::RecoveryRouteSchedule::default(),
+        "Inbox must remain completely exempt from slow-route demotion and backoff"
+    );
+}
+
+/// A noisy group that exhausts its per-route hourly attempt or byte cap pauses
+/// only itself without tripping the account breaker, while healthy sibling
+/// groups continue advancing cleanly.
+#[tokio::test(start_paused = true)]
+async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let noisy_attempts = group(1);
+    let healthy_a = group(2);
+    let noisy_bytes = group(3);
+    let healthy_b = group(4);
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .reading_before_reply(2_048)
+        .build();
+
+    let mut policy = test_policy();
+    policy.quantum = Duration::from_secs(1);
+    policy.request_timeout = Duration::from_millis(800);
+    policy.sweep.initial_delta = 60;
+    policy.sweep.max_delta = 60;
+    policy.unit.max_attempts_per_hour = 1_000;
+    policy.unit.max_event_bytes_per_hour = 100 * 1024 * 1024;
+    policy.unit.max_route_attempts_per_hour = 2;
+    policy.unit.max_route_event_bytes_per_hour = 2_048;
+    // Keep slow-route backoff streak high so this test isolates hourly caps.
+    policy.unit.slow_route_backoff_streak = 100;
+
+    // Part A: `noisy_attempts` hits `max_route_attempts_per_hour = 2` while
+    // `healthy_a` finishes its debt cleanly.
+    account.goal(&noisy_attempts, t0 - HOUR);
+    account.goal(&healthy_a, t0 - 30);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&noisy_attempts, &[RELAY])],
+        &[&relay_a, &relay_b],
+    );
+    host.tails.stand(&noisy_attempts, RELAY, t0);
+    host.tails.stand(&healthy_a, RELAY, t0);
+
+    let (mut owner, _handle) = runner(&host, policy);
+    assert_eq!(ran(owner.step().await).key.route, noisy_attempts);
+    assert_eq!(ran(owner.step().await).key.route, noisy_attempts);
+
+    let sched = account
+        .app
+        .recovery_route_schedule(&noisy_attempts, &policy.unit, clock.now())
+        .unwrap();
+    assert!(
+        sched
+            .paused_until_seconds
+            .is_some_and(|until| until > clock.now()),
+        "noisy route must be paused at its per-route hourly attempts cap"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_account_paused_until(&policy.unit, clock.now())
+            .unwrap(),
+        None,
+        "per-route attempt cap must never trip the account-wide breaker"
+    );
+    assert!(
+        !account.debt(&noisy_attempts, RELAY, t0 - 1).is_empty(),
+        "noisy route still has remaining debt when paused"
+    );
+
+    // Expose `healthy_a`: runner skips paused `noisy_attempts` and drains `healthy_a`.
+    host.routes
+        .lock()
+        .unwrap()
+        .push(required(&healthy_a, &[RELAY]));
+    let ran_healthy = ran(owner.step().await);
+    assert_eq!(ran_healthy.key.route, healthy_a);
+    assert_eq!(ran_healthy.outcome, Outcome::Advanced);
+    assert!(account.debt(&healthy_a, RELAY, t0 - 1).is_empty());
+
+    // Part B: `noisy_bytes` hits `max_route_event_bytes_per_hour = 2_048` in
+    // one slice while `healthy_b` still advances on `OTHER_RELAY`.
+    account.goal(&noisy_bytes, t0 - 120);
+    account.goal(&healthy_b, t0 - 30);
+    host.tails.stand(&noisy_bytes, OTHER_RELAY, t0);
+    host.tails.stand(&healthy_b, RELAY, t0);
+    *host.routes.lock().unwrap() = vec![required(&noisy_bytes, &[OTHER_RELAY])];
+
+    let mut byte_policy = policy;
+    byte_policy.quantum = Duration::from_secs(10);
+    byte_policy.request_timeout = Duration::from_secs(5);
+    byte_policy.unit.max_route_attempts_per_hour = 100;
+    let (mut byte_runner, _h) = runner(&host, byte_policy);
+    // Run 1 slice on `noisy_bytes` (60s covered, 60s left; 2_048 bytes read).
+    // Stop after 1 slice by setting `noisy_bytes` to 2 slices with `latency = 400ms`
+    // or simply check after the quantum completes and reopen fresh debt on `noisy_bytes`.
+    assert_eq!(ran(byte_runner.step().await).key.route, noisy_bytes);
+    let byte_sched = account
+        .app
+        .recovery_route_schedule(&noisy_bytes, &byte_policy.unit, clock.now())
+        .unwrap();
+    assert!(
+        byte_sched
+            .paused_until_seconds
+            .is_some_and(|until| until > clock.now()),
+        "noisy_bytes must pause at its per-route hourly byte cap"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_account_paused_until(&byte_policy.unit, clock.now())
+            .unwrap(),
+        None,
+        "per-route byte cap must never trip the account-wide breaker"
+    );
+
+    // Reopen debt on `noisy_bytes` and add `healthy_b`: `noisy_bytes` stays
+    // paused while `healthy_b` completes cleanly.
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&noisy_bytes),
+            t0 - 120,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    *host.routes.lock().unwrap() = vec![
+        required(&noisy_bytes, &[OTHER_RELAY]),
+        required(&healthy_b, &[RELAY]),
+    ];
+    let ran_b = ran(byte_runner.step().await);
+    assert_eq!(ran_b.key.route, healthy_b);
+    assert_eq!(ran_b.outcome, Outcome::Advanced);
+    assert!(account.debt(&healthy_b, RELAY, t0 - 1).is_empty());
+    let paused_due = idle(byte_runner.step().await).expect("paused noisy_bytes schedules rolloff");
+    assert_eq!(paused_due, byte_sched.paused_until_seconds.unwrap());
 }

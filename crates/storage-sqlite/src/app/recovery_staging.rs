@@ -247,7 +247,7 @@ impl SqliteAppStorage {
                     staged_in_covered += inserted;
                 }
             }
-            charge_event_bytes_tx(&conn, slice.fetched_bytes, now_seconds)?;
+            charge_event_bytes_tx(&conn, slice.route, slice.fetched_bytes, now_seconds)?;
             let uncovered_before = match bounds {
                 Some((min_since, max_until)) => {
                     let before =

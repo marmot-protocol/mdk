@@ -35,8 +35,8 @@ use cgka_traits::storage::StorageResult;
 use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
 use nostr::prelude::{Event, Kind};
 use storage_sqlite::{
-    RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryStagedSlice,
-    RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
+    RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRoutePacingUpdate,
+    RecoveryStagedSlice, RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -91,6 +91,9 @@ pub(super) struct QuantumReport {
     pub(super) rate_limited: bool,
     /// Event bytes the relay returned that no staged slice charged.
     pub(super) unstaged_bytes: u64,
+    /// Total event bytes fetched across this quantum (staged + unstaged), used
+    /// for low-yield slow-route classification.
+    pub(super) fetched_bytes: u64,
     /// Seconds it newly covered on its own (route, relay).
     pub(super) newly_covered_seconds: u64,
     /// Seconds and events in the slices it proved: the route's rate.
@@ -242,6 +245,7 @@ struct StageSink<'a, H> {
     meter: &'a Meter,
     newly_covered_seconds: u64,
     staged_events: u64,
+    staged_bytes: u64,
     stop: Option<SinkStop>,
 }
 
@@ -281,10 +285,12 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
             }
             // The transaction committed, bytes and events included.
             Some(Ok((None, staged))) => {
+                self.staged_bytes = self.staged_bytes.saturating_add(fetched_bytes);
                 self.staged_events = self.staged_events.saturating_add(staged);
                 SinkStop::StaleMark
             }
             Some(Ok((Some(newly), staged))) => {
+                self.staged_bytes = self.staged_bytes.saturating_add(fetched_bytes);
                 self.newly_covered_seconds = self.newly_covered_seconds.saturating_add(newly);
                 self.staged_events = self.staged_events.saturating_add(staged);
                 return Ok(());
@@ -344,6 +350,7 @@ pub(super) async fn run<H: RunnerHost>(
         answers: 0,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes: 0,
         newly_covered_seconds: 0,
         proved_seconds: 0,
         proved_events: 0,
@@ -369,6 +376,7 @@ pub(super) async fn run<H: RunnerHost>(
         meter: &meter,
         newly_covered_seconds: 0,
         staged_events: 0,
+        staged_bytes: 0,
         stop: None,
     };
     for range in &plan.ranges {
@@ -416,9 +424,11 @@ pub(super) async fn run<H: RunnerHost>(
     report.events_fetched = meter.events.load(Ordering::Relaxed);
     report.events_staged = sink.staged_events;
     report.stop = sink.stop;
+    let staged_bytes = sink.staged_bytes;
     report.rate_limited = meter.rate_limited.into_inner();
     if !plan.best_effort {
         report.unstaged_bytes = meter.bytes.into_inner();
+        report.fetched_bytes = staged_bytes.saturating_add(report.unstaged_bytes);
     }
     report
 }
@@ -796,6 +806,7 @@ pub(super) fn stage_and_settle_batch_route(
         answers: 1,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes,
         newly_covered_seconds: 0,
         proved_seconds: staged_input.proved_seconds,
         proved_events: staged_input.proved_events,
@@ -889,6 +900,35 @@ pub(super) fn classify(
     }
 }
 
+/// Classify a settled group-route debt quantum for durable per-route slow-group
+/// pacing (`Inbox` is exempt at the storage layer).
+fn classify_route_pacing(
+    outcome: RecoveryUnitOutcome,
+    report: &QuantumReport,
+    policy: &RecoveryRunnerPolicy,
+) -> RecoveryRoutePacingUpdate {
+    use RecoveryUnitOutcome as Outcome;
+    match outcome {
+        Outcome::Unreachable
+        | Outcome::RateLimited
+        | Outcome::Unanswered
+        | Outcome::LocalFailure
+        | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
+        Outcome::NoProgress => RecoveryRoutePacingUpdate::Slow,
+        Outcome::Advanced | Outcome::NothingOwed => {
+            let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes
+                && report.newly_covered_seconds < policy.slow_route_low_yield_max_new_seconds;
+            if report.end == SweepEnd::DeadlineReached || low_yield {
+                RecoveryRoutePacingUpdate::Slow
+            } else if report.end == SweepEnd::Finished {
+                RecoveryRoutePacingUpdate::Reset
+            } else {
+                RecoveryRoutePacingUpdate::Unchanged
+            }
+        }
+    }
+}
+
 /// Settle the quantum: charge the bytes no staged slice charged, apply its
 /// outcome to the unit's retry state, and record its slicing. Returns the
 /// outcome and the unit as it now stands. A best-effort relay keeps no retry
@@ -936,6 +976,7 @@ pub(super) fn settle(
         SweepEnd::SaturatedSecond { second } if plan.compare.is_none() => Some(second),
         _ => None,
     };
+    let route_pacing = classify_route_pacing(outcome, report, policy);
     let unit = turn.app.with_transaction(|| {
         if report.unstaged_bytes > 0 {
             // A slice that proves nothing: the bytes alone.
@@ -952,11 +993,12 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        turn.app.settle_recovery_unit_saturated(
+        turn.app.settle_recovery_unit_with_pacing(
             &key.route,
             &key.relay,
             outcome,
             saturated_second,
+            route_pacing,
             &policy.unit,
             turn.now,
         )
