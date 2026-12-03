@@ -50,6 +50,19 @@ pub fn minimize_bytes_bounded<F>(
     input: &[u8],
     max_evals: usize,
     deadline: Option<Instant>,
+    fails: F,
+) -> Vec<u8>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    minimize_bytes_inner(input, max_evals, deadline, true, fails)
+}
+
+fn minimize_bytes_inner<F>(
+    input: &[u8],
+    max_evals: usize,
+    deadline: Option<Instant>,
+    verify_baseline: bool,
     mut fails: F,
 ) -> Vec<u8>
 where
@@ -57,7 +70,7 @@ where
 {
     let bounded = &input[..input.len().min(MAX_INPUT_BYTES)];
     let mut best = bounded.to_vec();
-    if best.is_empty() || !fails(&best) {
+    if best.is_empty() {
         return best;
     }
 
@@ -75,6 +88,9 @@ where
         fails(candidate)
     };
 
+    if verify_baseline && !run(&best) {
+        return best;
+    }
     if past_deadline() {
         return best;
     }
@@ -192,7 +208,6 @@ where
         .tempdir()
         .map_err(|err| format!("create private temp dir for minimization: {err}"))?;
     let probe_path = temp.path().join("probe.bin");
-    let stderr_path = temp.path().join("probe.stderr");
     let started = Instant::now();
     let overall_deadline = started + max_duration.max(Duration::from_millis(1));
     let probe_timeout = probe_timeout.max(Duration::from_millis(1));
@@ -206,7 +221,6 @@ where
     let expected_signature = match run_probe_bounded(
         build_command(&probe_path),
         &probe_path,
-        &stderr_path,
         bounded,
         probe_timeout,
         overall_deadline,
@@ -228,36 +242,41 @@ where
     let mut error: Option<String> = None;
     let mut shrink_budget_expired = false;
     let minimized = if Instant::now() < shrink_deadline {
-        minimize_bytes_bounded(bounded, max_evals, Some(shrink_deadline), |candidate| {
-            if error.is_some() || shrink_budget_expired {
-                return false;
-            }
-            match run_probe_bounded(
-                build_command(&probe_path),
-                &probe_path,
-                &stderr_path,
-                candidate,
-                probe_timeout,
-                shrink_deadline,
-            ) {
-                Ok(ProbeOutcome::Failed(sig)) => sig == expected_signature,
-                Ok(ProbeOutcome::Passed) => false,
-                Ok(ProbeOutcome::CliOrIoError(code)) => {
-                    error = Some(format!(
-                        "minimization probe failed with CLI/IO error (exit code {code})"
-                    ));
-                    false
+        minimize_bytes_inner(
+            bounded,
+            max_evals,
+            Some(shrink_deadline),
+            false,
+            |candidate| {
+                if error.is_some() || shrink_budget_expired {
+                    return false;
                 }
-                Ok(ProbeOutcome::BudgetExpired) => {
-                    shrink_budget_expired = true;
-                    false
+                match run_probe_bounded(
+                    build_command(&probe_path),
+                    &probe_path,
+                    candidate,
+                    probe_timeout,
+                    shrink_deadline,
+                ) {
+                    Ok(ProbeOutcome::Failed(sig)) => sig == expected_signature,
+                    Ok(ProbeOutcome::Passed) => false,
+                    Ok(ProbeOutcome::CliOrIoError(code)) => {
+                        error = Some(format!(
+                            "minimization probe failed with CLI/IO error (exit code {code})"
+                        ));
+                        false
+                    }
+                    Ok(ProbeOutcome::BudgetExpired) => {
+                        shrink_budget_expired = true;
+                        false
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                        false
+                    }
                 }
-                Err(err) => {
-                    error = Some(err);
-                    false
-                }
-            }
-        })
+            },
+        )
     } else {
         bounded.to_vec()
     };
@@ -276,7 +295,6 @@ where
     match run_probe_bounded(
         build_command(&probe_path),
         &probe_path,
-        &stderr_path,
         &minimized,
         probe_timeout,
         overall_deadline,
@@ -301,7 +319,6 @@ where
 fn run_probe_bounded(
     command: Command,
     probe_path: &Path,
-    stderr_path: &Path,
     bytes: &[u8],
     probe_timeout: Duration,
     overall_deadline: Instant,
@@ -316,7 +333,7 @@ fn run_probe_bounded(
     let probe_deadline = Instant::now() + probe_timeout;
     let poll_deadline = probe_deadline.min(overall_deadline);
 
-    match run_child_capture_stderr(command, stderr_path, poll_deadline)? {
+    match run_child_capture_stderr(command, poll_deadline)? {
         ChildStderrOutcome::Exited { status, stderr } => {
             if status.success() {
                 return Ok(ProbeOutcome::Passed);

@@ -9,7 +9,8 @@ pub mod runner;
 pub mod targets;
 
 use std::fmt;
-use std::io::Write;
+use std::io::{Read as _, Write};
+use std::path::Path;
 use std::str::FromStr;
 
 use crate::privacy::{SanitizedFailure, classify_panic_payload, sha256_hex};
@@ -35,6 +36,15 @@ pub const EXIT_CODE_TARGET_FAILURE: u8 = 1;
 pub const EXIT_CODE_CLI_OR_IO_ERROR: u8 = 2;
 /// Process exit code when a bounded replay times out and is forcefully killed.
 pub const EXIT_CODE_TIMEOUT: u8 = 124;
+
+/// Read at most `max_bytes` bytes from `path` without allocating for arbitrary file sizes.
+pub fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
 
 /// Install a process-wide payload-free panic hook once so panics never print
 /// compared values, media refs, keys, URLs, or attacker-controlled bytes to

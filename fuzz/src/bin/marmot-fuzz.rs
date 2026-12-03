@@ -21,7 +21,8 @@ use marmot_fuzz::runner::{
 };
 use marmot_fuzz::{
     EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_OK, EXIT_CODE_TARGET_FAILURE, EXIT_CODE_TIMEOUT,
-    MAX_SECONDS_PER_TARGET, MAX_WORKERS, TargetId, install_sanitized_panic_hook,
+    MAX_INPUT_BYTES, MAX_SECONDS_PER_TARGET, MAX_WORKERS, TargetId, install_sanitized_panic_hook,
+    read_file_bounded,
 };
 
 #[derive(Parser)]
@@ -225,7 +226,7 @@ fn run() -> Result<ExitCode, String> {
                     }
                 }
             } else {
-                let bytes = fs::read(&input)
+                let bytes = read_file_bounded(&input, MAX_INPUT_BYTES)
                     .map_err(|err| format!("read input {}: {err}", input.display()))?;
                 match target.run_caught(&bytes) {
                     Ok(()) => Ok(ExitCode::from(EXIT_CODE_OK)),
@@ -322,8 +323,8 @@ fn run() -> Result<ExitCode, String> {
             max_seconds,
         } => {
             let target: TargetId = target.parse()?;
-            let bytes =
-                fs::read(&input).map_err(|err| format!("read input {}: {err}", input.display()))?;
+            let bytes = read_file_bounded(&input, MAX_INPUT_BYTES)
+                .map_err(|err| format!("read input {}: {err}", input.display()))?;
             let exe = std::env::current_exe()
                 .map_err(|err| format!("resolve current executable path: {err}"))?;
             let probe_timeout =
@@ -380,10 +381,19 @@ fn run() -> Result<ExitCode, String> {
                 }
             }
             if let Some(report_path) = report {
-                let raw = fs::read_to_string(&report_path)
+                let bytes = read_file_bounded(&report_path, MAX_INPUT_BYTES + 1)
                     .map_err(|err| format!("read report {}: {err}", report_path.display()))?;
-                if let Err(errs) = check_report_json(&raw) {
-                    violations.extend(errs);
+                if bytes.len() > MAX_INPUT_BYTES {
+                    violations.push(format!(
+                        "report exceeds MAX_INPUT_BYTES ({MAX_INPUT_BYTES}): {}",
+                        report_path.display()
+                    ));
+                } else {
+                    let raw = String::from_utf8(bytes)
+                        .map_err(|err| format!("read report {}: {err}", report_path.display()))?;
+                    if let Err(errs) = check_report_json(&raw) {
+                        violations.extend(errs);
+                    }
                 }
             }
             if !violations.is_empty() {

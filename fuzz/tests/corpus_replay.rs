@@ -6,12 +6,13 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use cgka_traits::app_event::MarmotAppEvent;
 use cgka_traits::types::GroupId;
 use marmot_account::AccountHome;
 use marmot_app::{MarmotApp, MarmotAppConfig, MediaAttachmentReference};
-use marmot_fuzz::minimize::{DEFAULT_MINIMIZE_MAX_EVALS, minimize_bytes};
+use marmot_fuzz::minimize::{DEFAULT_MINIMIZE_MAX_EVALS, minimize_bytes, minimize_bytes_bounded};
 use marmot_fuzz::privacy::{
     check_corpus_bytes, check_corpus_path, check_fixture_path, check_report_json,
 };
@@ -800,4 +801,59 @@ fn report_privacy_check_enforces_schema_types_and_value_constraints() {
     })
     .to_string();
     assert!(check_report_json(&failed_without_failure).is_err());
+}
+
+#[test]
+fn minimize_bytes_bounded_respects_zero_eval_and_expired_deadline_before_baseline() {
+    let mut zero_eval_calls = 0_usize;
+    let out = minimize_bytes_bounded(b"abcdef", 0, None, |_| {
+        zero_eval_calls += 1;
+        true
+    });
+    assert_eq!(zero_eval_calls, 0);
+    assert_eq!(out, b"abcdef");
+
+    let expired = Some(Instant::now() - Duration::from_secs(1));
+    let mut expired_calls = 0_usize;
+    let out_expired = minimize_bytes_bounded(b"abcdef", 64, expired, |_| {
+        expired_calls += 1;
+        true
+    });
+    assert_eq!(expired_calls, 0);
+    assert_eq!(out_expired, b"abcdef");
+}
+
+#[test]
+fn privacy_and_replay_reject_oversized_corpus_file_with_bounded_read() {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-oversized-read-")
+        .tempdir()
+        .expect("create corpus tempdir");
+    let seeds_dir = dir.path().join("nostr_peeler").join("seeds");
+    std::fs::create_dir_all(&seeds_dir).expect("create seeds dir");
+
+    let mut payload = vec![b'A'; MAX_INPUT_BYTES + 4096];
+    let marker = b"nsec1syntheticmarker";
+    payload[MAX_INPUT_BYTES..MAX_INPUT_BYTES + marker.len()].copy_from_slice(marker);
+    std::fs::write(seeds_dir.join("oversized.bin"), &payload).expect("write oversized corpus file");
+
+    let privacy_errs =
+        check_corpus_path(dir.path()).expect_err("oversized corpus file must fail privacy check");
+    assert_eq!(privacy_errs.len(), 1, "unexpected errors: {privacy_errs:?}");
+    assert!(
+        privacy_errs[0].contains("MAX_INPUT_BYTES"),
+        "expected MAX_INPUT_BYTES error, got: {:?}",
+        privacy_errs
+    );
+    assert!(
+        !privacy_errs.iter().any(|msg| msg.contains("nsec1")),
+        "bounded read should stop before scanning past MAX_INPUT_BYTES: {privacy_errs:?}"
+    );
+
+    let replay_err = replay_corpus(TargetId::NostrPeeler, dir.path())
+        .expect_err("oversized corpus seed must fail replay");
+    assert!(
+        replay_err.contains("MAX_INPUT_BYTES"),
+        "expected MAX_INPUT_BYTES replay error, got: {replay_err}"
+    );
 }

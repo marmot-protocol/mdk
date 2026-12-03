@@ -17,10 +17,10 @@ on:
         type: string
         default: "10000"
       max_seconds:
-        description: Hard per-target time cap in seconds (<= 180)
+        description: Hard per-target time cap in seconds (<= 180; capped to 90 when target=all)
         required: false
         type: string
-        default: "120"
+        default: "90"
       seed:
         description: Deterministic campaign seed
         required: false
@@ -40,7 +40,7 @@ jobs:
   fuzz-nightly:
     name: Bounded Parser Fuzzing
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
 
@@ -78,7 +78,7 @@ jobs:
         env:
           INPUT_TARGET: ${{ inputs.target || 'all' }}
           INPUT_ITERATIONS: ${{ inputs.iterations || '10000' }}
-          INPUT_MAX_SECONDS: ${{ inputs.max_seconds || '120' }}
+          INPUT_MAX_SECONDS: ${{ inputs.max_seconds || '90' }}
           INPUT_SEED: ${{ inputs.seed || '1476' }}
           CARGO_NET_OFFLINE: "true"
           HTTP_PROXY: http://127.0.0.1:0
@@ -93,6 +93,19 @@ jobs:
               --preserve-env=PATH,TMPDIR,RUNNER_TEMP,CARGO_NET_OFFLINE,HTTP_PROXY,HTTPS_PROXY,NO_PROXY \
               "$@"
           }
+
+          if ! [[ "$INPUT_MAX_SECONDS" =~ ^[0-9]+$ ]] || (( 10#$INPUT_MAX_SECONDS < 1 )); then
+            echo "::error::max_seconds must be a positive integer" >&2
+            exit 2
+          fi
+          target_max_seconds=$((10#$INPUT_MAX_SECONDS))
+          if [[ "$INPUT_TARGET" == "all" ]]; then
+            if (( target_max_seconds > 90 )); then
+              target_max_seconds=90
+            fi
+          elif (( target_max_seconds > 180 )); then
+            target_max_seconds=180
+          fi
 
           upload_root="${RUNNER_TEMP}/fuzz-upload"
           artifact_root="${RUNNER_TEMP}/fuzz-artifacts"
@@ -119,7 +132,7 @@ jobs:
           for target in "${targets[@]}"; do
             staged_replay="${staged_reports}/replay-${target}.json"
             set +e
-            run_net_isolated ./target/debug/marmot-fuzz replay \
+            run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay \
               --target "$target" \
               --report-out "$staged_replay"
             replay_rc=$?
@@ -136,11 +149,11 @@ jobs:
 
             staged_fuzz="${staged_reports}/fuzz-${target}.json"
             set +e
-            run_net_isolated ./target/debug/marmot-fuzz fuzz \
+            run_net_isolated timeout "$((target_max_seconds + 10))" ./target/debug/marmot-fuzz fuzz \
               --target "$target" \
               --artifact-dir "$artifact_root" \
               --iterations "$INPUT_ITERATIONS" \
-              --max-seconds "$INPUT_MAX_SECONDS" \
+              --max-seconds "$target_max_seconds" \
               --jobs 2 \
               --seed "$INPUT_SEED" \
               --report-out "$staged_fuzz"
@@ -161,17 +174,19 @@ jobs:
               for crash_file in "$artifact_root/crash-${target}-"*.bin; do
                 min_name="$(basename "${crash_file%.bin}.min.bin")"
                 staged_min="${staged_reproducers}/${min_name}"
-                if run_net_isolated timeout 60 ./target/debug/marmot-fuzz minimize \
+                if run_net_isolated timeout 45 ./target/debug/marmot-fuzz minimize \
                     --target "$target" \
                     --input "$crash_file" \
                     --output "$staged_min" \
+                    --probe-timeout-seconds 10 \
                     --max-evals 64 \
-                    --max-seconds 45 \
+                    --max-seconds 35 \
                   && ./target/debug/marmot-fuzz privacy-check --path "$staged_min" > /dev/null; then
                   install -m 600 "$staged_min" "$upload_root/reproducers/${min_name}"
                 else
                   echo "::warning::skipped unverified crash reproducer for ${target}"
                 fi
+                break
               done
               shopt -u nullglob
             fi

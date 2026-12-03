@@ -166,13 +166,13 @@ fn check_bytes_with_limit(
     max_bytes: usize,
     limit_name: &str,
 ) -> Result<(), Vec<String>> {
-    let mut violations = Vec::new();
     if bytes.len() > max_bytes {
-        violations.push(format!(
+        return Err(vec![format!(
             "input length {} exceeds {limit_name} ({max_bytes})",
             bytes.len()
-        ));
+        )]);
     }
+    let mut violations = Vec::new();
     let lossy = String::from_utf8_lossy(bytes);
     let lower = lossy.to_ascii_lowercase();
     for marker in SENSITIVE_MARKERS {
@@ -214,8 +214,14 @@ fn check_path_with_limit(
     limit_name: &str,
 ) -> Result<usize, Vec<String>> {
     if path.is_file() {
-        let bytes = fs::read(path)
+        let bytes = crate::read_file_bounded(path, max_bytes.saturating_add(1))
             .map_err(|err| vec![format!("failed reading {}: {err}", path.display())])?;
+        if bytes.len() > max_bytes {
+            return Err(vec![format!(
+                "{}: input length exceeds {limit_name} ({max_bytes})",
+                path.display()
+            )]);
+        }
         check_bytes_with_limit(&bytes, max_bytes, limit_name).map_err(|errs| {
             errs.into_iter()
                 .map(|msg| format!("{}: {msg}", path.display()))

@@ -1,7 +1,8 @@
 //! Bounded corpus replay and killable subprocess multi-worker mutating fuzz runner.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::privacy::{SanitizedFailure, SanitizedReport, is_ignored_corpus_file, sha256_hex};
 use crate::{
     EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_TIMEOUT, MAX_INPUT_BYTES, MAX_SECONDS_PER_TARGET,
-    MAX_WORKERS, TargetId, engine_version,
+    MAX_WORKERS, TargetId, engine_version, read_file_bounded,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -22,6 +23,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// a `timeout` crash artifact.
 pub const DEFAULT_PER_INPUT_TIMEOUT_SECS: u64 = 15;
 const MAX_CAPTURED_STDERR_BYTES: usize = 4096;
+const MAX_WORKER_RESULT_BYTES: usize = 8192;
 
 /// Configuration for a bounded mutation fuzzing campaign.
 #[derive(Clone, Debug)]
@@ -75,6 +77,19 @@ struct WorkerOutcome {
     failure: Option<SanitizedFailure>,
 }
 
+enum WorkerOutcomeRead {
+    Valid(WorkerOutcome),
+    Missing,
+    Invalid(String),
+    IoError(String),
+}
+
+enum CutoffTermination {
+    ExitedOnOwn(ExitStatus),
+    KilledBySupervisor,
+    PollError(String),
+}
+
 /// Replay all checked-in seeds and regressions for `target` under `corpus_root`.
 pub fn replay_corpus(target: TargetId, corpus_root: &Path) -> Result<SanitizedReport, String> {
     let files = collect_corpus_files(corpus_root, target)?;
@@ -91,13 +106,12 @@ pub fn replay_corpus(target: TargetId, corpus_root: &Path) -> Result<SanitizedRe
     let mut replayed = 0_u64;
 
     for path in &files {
-        let bytes = fs::read(path)
+        let bytes = read_file_bounded(path, MAX_INPUT_BYTES + 1)
             .map_err(|err| format!("failed reading seed {}: {err}", path.display()))?;
         if bytes.len() > MAX_INPUT_BYTES {
             return Err(format!(
-                "corpus file {} ({} bytes) exceeds MAX_INPUT_BYTES ({MAX_INPUT_BYTES})",
+                "corpus file {} exceeds MAX_INPUT_BYTES ({MAX_INPUT_BYTES})",
                 path.display(),
-                bytes.len()
             ));
         }
         replayed += 1;
@@ -151,40 +165,159 @@ struct ActiveWorker {
     progress_path: PathBuf,
     result_path: PathBuf,
     iterations: u64,
+    last_started: u64,
     last_completed: u64,
     last_progress_at: Instant,
 }
 
-/// Execute a fresh-process command with captured private stderr up to
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn truncate_utf8_suffix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn record_stderr_diag_line(
+    line_bytes: &[u8],
+    best_replay_line: &mut Option<String>,
+    fallback_class_line: &mut Option<String>,
+) {
+    if line_bytes.is_empty() {
+        return;
+    }
+    let line = String::from_utf8_lossy(line_bytes)
+        .trim_end_matches('\r')
+        .to_owned();
+    if !line.contains("class=") {
+        return;
+    }
+    if line.contains("replay-one failed:") {
+        if best_replay_line.is_none() {
+            *best_replay_line = Some(line);
+        }
+    } else if fallback_class_line.is_none() {
+        *fallback_class_line = Some(line);
+    }
+}
+
+fn drain_bounded_stderr<R: std::io::Read>(mut reader: R) -> String {
+    const HALF: usize = MAX_CAPTURED_STDERR_BYTES / 2;
+    const MAX_TRACKED_LINE_BYTES: usize = 512;
+    const TRUNC_MARKER: &str = "\n...[truncated]...\n";
+
+    let mut head: Vec<u8> = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut truncated = false;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut best_replay_line: Option<String> = None;
+    let mut fallback_class_line: Option<String> = None;
+
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &chunk[..n] {
+            if b == b'\n' {
+                record_stderr_diag_line(&line_buf, &mut best_replay_line, &mut fallback_class_line);
+                line_buf.clear();
+            } else if line_buf.len() < MAX_TRACKED_LINE_BYTES {
+                line_buf.push(b);
+            }
+
+            if !truncated {
+                if head.len() < MAX_CAPTURED_STDERR_BYTES {
+                    head.push(b);
+                } else {
+                    truncated = true;
+                    tail = VecDeque::with_capacity(HALF);
+                    tail.extend(head.drain(HALF..));
+                    if tail.len() == HALF {
+                        tail.pop_front();
+                    }
+                    tail.push_back(b);
+                }
+            } else {
+                if tail.len() == HALF {
+                    tail.pop_front();
+                }
+                tail.push_back(b);
+            }
+        }
+    }
+    record_stderr_diag_line(&line_buf, &mut best_replay_line, &mut fallback_class_line);
+
+    if !truncated {
+        let lossy = String::from_utf8_lossy(&head);
+        return truncate_utf8_prefix(&lossy, MAX_CAPTURED_STDERR_BYTES).to_owned();
+    }
+
+    let diag = best_replay_line.or(fallback_class_line);
+    let diag_reserve = diag.as_ref().map_or(0, |d| 1 + d.len());
+    let body_budget = MAX_CAPTURED_STDERR_BYTES
+        .saturating_sub(TRUNC_MARKER.len())
+        .saturating_sub(diag_reserve);
+    let head_budget = body_budget / 2;
+    let tail_budget = body_budget - head_budget;
+
+    let head_lossy = String::from_utf8_lossy(&head);
+    let head_part = truncate_utf8_prefix(&head_lossy, head_budget);
+
+    let tail_bytes: Vec<u8> = tail.into_iter().collect();
+    let tail_lossy = String::from_utf8_lossy(&tail_bytes);
+    let tail_part = truncate_utf8_suffix(&tail_lossy, tail_budget);
+
+    let mut out = String::with_capacity(MAX_CAPTURED_STDERR_BYTES);
+    out.push_str(head_part);
+    out.push_str(TRUNC_MARKER);
+    out.push_str(tail_part);
+    if let Some(d) = diag.as_deref()
+        && !out.lines().any(|line| line.trim_end_matches('\r') == d)
+        && out.len() + 1 + d.len() <= MAX_CAPTURED_STDERR_BYTES
+    {
+        out.push('\n');
+        out.push_str(d);
+    }
+    out
+}
+
+/// Execute a fresh-process command with bounded piped stderr capture up to
 /// `poll_deadline`, killing and reaping the child if `poll_deadline` expires.
 pub(crate) fn run_child_capture_stderr(
     mut command: Command,
-    stderr_path: &Path,
     poll_deadline: Instant,
 ) -> Result<ChildStderrOutcome, String> {
-    ensure_private_parent(stderr_path)?;
-    let mut stderr_opts = OpenOptions::new();
-    stderr_opts.write(true).create(true).truncate(true);
-    set_private_file_mode(&mut stderr_opts);
-    let stderr_file = stderr_opts.open(stderr_path).map_err(|err| {
-        format!(
-            "open private stderr capture file {}: {err}",
-            stderr_path.display()
-        )
-    })?;
-
     let mut child = command
         .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("spawn subprocess: {err}"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "missing piped child stderr".to_owned())?;
+    let stderr_reader = std::thread::spawn(move || drain_bounded_stderr(stderr_pipe));
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let raw = fs::read(stderr_path).unwrap_or_default();
-                let bounded_len = raw.len().min(MAX_CAPTURED_STDERR_BYTES);
-                let stderr = String::from_utf8_lossy(&raw[..bounded_len]).into_owned();
+                let stderr = stderr_reader.join().unwrap_or_default();
                 return Ok(ChildStderrOutcome::Exited { status, stderr });
             }
             Ok(None) => {
@@ -192,6 +325,7 @@ pub(crate) fn run_child_capture_stderr(
                 if now >= poll_deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(stderr_reader);
                     return Ok(ChildStderrOutcome::PollDeadlineReached);
                 }
                 let remaining = poll_deadline.saturating_duration_since(now);
@@ -200,6 +334,7 @@ pub(crate) fn run_child_capture_stderr(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(stderr_reader);
                 return Err(format!("poll subprocess: {err}"));
             }
         }
@@ -212,13 +347,8 @@ pub fn run_replay_one_bounded(
     command: Command,
     timeout: Duration,
 ) -> Result<ReplayOneOutcome, String> {
-    let temp = tempfile::Builder::new()
-        .prefix("marmot-fuzz-replay-")
-        .tempdir()
-        .map_err(|err| format!("create private replay temp dir: {err}"))?;
-    let stderr_path = temp.path().join("replay-one.stderr");
     let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
-    match run_child_capture_stderr(command, &stderr_path, deadline)? {
+    match run_child_capture_stderr(command, deadline)? {
         ChildStderrOutcome::PollDeadlineReached => Ok(ReplayOneOutcome::TimedOut),
         ChildStderrOutcome::Exited { status, stderr } => {
             if status.success() {
@@ -250,27 +380,55 @@ pub fn write_worker_progress_file(path: &Path, started: u64, completed: u64) -> 
     let mut file = opts
         .open(path)
         .map_err(|err| format!("open worker progress file {}: {err}", path.display()))?;
-    write_progress_record(&mut file, started, completed);
-    Ok(())
+    write_progress_record(&mut file, started, completed, path)
 }
 
-fn write_progress_record(file: &mut File, started: u64, completed: u64) {
+/// Persist monotonic `(started, completed)` counts at offset 0 of an open progress handle.
+pub fn write_progress_record(
+    file: &mut File,
+    started: u64,
+    completed: u64,
+    progress_path: &Path,
+) -> Result<(), String> {
     let mut record = [0_u8; 16];
     record[..8].copy_from_slice(&started.to_le_bytes());
     record[8..].copy_from_slice(&completed.to_le_bytes());
-    let _ = file.seek(SeekFrom::Start(0));
-    let _ = file.write_all(&record);
-    let _ = file.flush();
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        format!(
+            "seek worker progress file {}: {err}",
+            progress_path.display()
+        )
+    })?;
+    file.write_all(&record).map_err(|err| {
+        format!(
+            "write worker progress file {}: {err}",
+            progress_path.display()
+        )
+    })?;
+    file.flush().map_err(|err| {
+        format!(
+            "flush worker progress file {}: {err}",
+            progress_path.display()
+        )
+    })
 }
 
 fn read_worker_progress(path: &Path) -> Option<(u64, u64)> {
-    let raw = fs::read(path).ok()?;
+    let raw = read_file_bounded(path, 16).ok()?;
     if raw.len() < 16 {
         return None;
     }
     let started = u64::from_le_bytes(raw[..8].try_into().ok()?);
     let completed = u64::from_le_bytes(raw[8..16].try_into().ok()?);
     Some((started, completed))
+}
+
+fn has_input_in_flight(worker: &ActiveWorker) -> bool {
+    if let Some((started, completed)) = read_worker_progress(&worker.progress_path) {
+        started > completed
+    } else {
+        worker.inflight_path.exists()
+    }
 }
 
 fn promote_timeout_failure(
@@ -284,7 +442,7 @@ fn promote_timeout_failure(
     let inflight_path = active_workers[stalled_idx].inflight_path.clone();
     kill_all_active(active_workers);
     for worker in active_workers.iter_mut() {
-        if let Some(outcome) = read_worker_outcome(&worker.result_path) {
+        if let WorkerOutcomeRead::Valid(outcome) = read_worker_outcome(&worker.result_path) {
             worker.iterations = worker.iterations.max(outcome.iterations);
         }
     }
@@ -406,6 +564,7 @@ where
             progress_path,
             result_path,
             iterations: 0,
+            last_started: 0,
             last_completed: 0,
             last_progress_at: Instant::now(),
         });
@@ -422,44 +581,47 @@ where
             match child.try_wait() {
                 Ok(Some(status)) => {
                     active_workers[idx].child = None;
-                    let outcome = read_worker_outcome(&active_workers[idx].result_path);
-                    if let Some(ref parsed) = outcome {
+                    let outcome_read = read_worker_outcome(&active_workers[idx].result_path);
+                    if let WorkerOutcomeRead::Valid(ref parsed) = outcome_read {
                         active_workers[idx].iterations =
                             active_workers[idx].iterations.max(parsed.iterations);
                         if parsed.iterations > active_workers[idx].last_completed {
                             active_workers[idx].last_completed = parsed.iterations;
                         }
                     }
-                    let failed_outcome = outcome.as_ref().and_then(|o| o.failure.clone());
-                    if failed_outcome.is_some() || !status.success() {
-                        if failed_outcome.is_none()
-                            && status.code() == Some(i32::from(EXIT_CODE_CLI_OR_IO_ERROR))
-                        {
-                            kill_all_active(&mut active_workers);
-                            return Err(format!(
-                                "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
-                            ));
+                    match classify_natural_worker_exit(
+                        status,
+                        outcome_read,
+                        &active_workers[idx].inflight_path,
+                    ) {
+                        Ok(None) => {}
+                        Ok(Some(failure_and_bytes)) => {
+                            first_failure = Some(failure_and_bytes);
+                            break;
                         }
-                        let bytes = read_bounded_inflight(&active_workers[idx].inflight_path);
-                        let failure = failed_outcome.unwrap_or_else(|| SanitizedFailure {
-                            input_sha256: sha256_hex(&bytes),
-                            input_len: bytes.len(),
-                            error_class: "worker_aborted".to_owned(),
-                        });
-                        first_failure = Some((failure, bytes));
-                        break;
+                        Err(err) => {
+                            kill_all_active(&mut active_workers);
+                            return Err(err);
+                        }
                     }
                 }
                 Ok(None) => {
                     any_running = true;
-                    if let Some((_started_step, completed_step)) =
+                    if let Some((started_step, completed_step)) =
                         read_worker_progress(&active_workers[idx].progress_path)
-                        && completed_step > active_workers[idx].last_completed
                     {
-                        active_workers[idx].last_completed = completed_step;
-                        active_workers[idx].iterations =
-                            active_workers[idx].iterations.max(completed_step);
-                        active_workers[idx].last_progress_at = Instant::now();
+                        let worker = &mut active_workers[idx];
+                        if started_step > worker.last_started {
+                            if worker.last_started == 0 && completed_step == 0 {
+                                worker.last_progress_at = Instant::now();
+                            }
+                            worker.last_started = started_step;
+                        }
+                        if completed_step > worker.last_completed {
+                            worker.last_completed = completed_step;
+                            worker.iterations = worker.iterations.max(completed_step);
+                            worker.last_progress_at = Instant::now();
+                        }
                     }
                 }
                 Err(err) => {
@@ -503,6 +665,7 @@ where
         let now = Instant::now();
         if let Some(stalled_idx) = active_workers.iter().position(|w| {
             w.child.is_some()
+                && has_input_in_flight(w)
                 && now.saturating_duration_since(w.last_progress_at) >= per_input_timeout
         }) {
             return promote_timeout_failure(
@@ -518,6 +681,7 @@ where
         if now >= hard_deadline {
             let stalled_idx = active_workers.iter().position(|w| {
                 w.child.is_some()
+                    && has_input_in_flight(w)
                     && (w.last_completed == 0
                         || now.saturating_duration_since(w.last_progress_at) >= per_input_timeout)
             });
@@ -533,47 +697,21 @@ where
             }
 
             // Running workers made recent per-input progress and simply
-            // reached the campaign wall-clock bound cleanly. Still preserve any
-            // failure written by a worker before cleanup killed it.
-            kill_all_active(&mut active_workers);
-            let mut late_failure: Option<(SanitizedFailure, Vec<u8>)> = None;
-            for worker in &mut active_workers {
-                if let Some(outcome) = read_worker_outcome(&worker.result_path) {
-                    worker.iterations = worker.iterations.max(outcome.iterations);
-                    if late_failure.is_none()
-                        && let Some(failure) = outcome.failure
-                    {
-                        let bytes = read_bounded_inflight(&worker.inflight_path);
-                        late_failure = Some((failure, bytes));
-                    }
-                }
-            }
-            if let Some((failure, bytes)) = late_failure {
-                return finalize_worker_failure(
-                    config,
-                    workers,
-                    corpus_seeds,
-                    started,
-                    &active_workers,
-                    failure,
-                    &bytes,
-                );
-            }
-            let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
-            let report = SanitizedReport {
-                schema_version: 1,
-                mode: "fuzz".to_owned(),
-                target: config.target.as_str().to_owned(),
-                engine_version: engine_version().to_owned(),
-                seed: config.seed,
+            // reached the campaign wall-clock bound cleanly. Preserve exit
+            // statuses from workers that exited on their own plus any late
+            // failures written before cleanup killed still-running workers.
+            let terminations: Vec<Option<CutoffTermination>> = active_workers
+                .iter_mut()
+                .map(terminate_active_for_cutoff)
+                .collect();
+            return classify_cutoff_outcomes(
+                config,
                 workers,
                 corpus_seeds,
-                iterations: total_iterations,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                status: "ok".to_owned(),
-                failure: None,
-            };
-            return Ok((report, None));
+                started,
+                &mut active_workers,
+                terminations,
+            );
         }
 
         let next_stall_deadline = active_workers
@@ -606,16 +744,6 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
     ensure_private_parent(&spec.progress_path)?;
     ensure_private_parent(&spec.result_path)?;
 
-    let mut inflight_opts = OpenOptions::new();
-    inflight_opts.write(true).create(true).truncate(true);
-    set_private_file_mode(&mut inflight_opts);
-    let mut inflight_file = inflight_opts.open(&spec.inflight_path).map_err(|err| {
-        format!(
-            "open private inflight file {}: {err}",
-            spec.inflight_path.display()
-        )
-    })?;
-
     let mut progress_opts = OpenOptions::new();
     progress_opts.write(true).create(true).truncate(true);
     set_private_file_mode(&mut progress_opts);
@@ -625,7 +753,7 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
             spec.progress_path.display()
         )
     })?;
-    write_progress_record(&mut progress_file, 0, 0);
+    write_progress_record(&mut progress_file, 0, 0, &spec.progress_path)?;
 
     let deadline = Instant::now() + Duration::from_millis(spec.soft_deadline_ms.max(1));
     let mut rng = StdRng::seed_from_u64(spec.seed);
@@ -633,6 +761,7 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
     let tokens = seam_tokens(spec.target);
     let mut executed = 0_u64;
     let mut failure: Option<SanitizedFailure> = None;
+    let mut inflight_file: Option<File> = None;
 
     for step in 0..spec.iterations {
         if Instant::now() >= deadline {
@@ -653,15 +782,35 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
             buf.truncate(MAX_INPUT_BYTES);
         }
 
-        write_inflight_input(&mut inflight_file, &buf, &spec.inflight_path)?;
+        let file = match inflight_file.as_mut() {
+            Some(file) => file,
+            None => {
+                let mut inflight_opts = OpenOptions::new();
+                inflight_opts.write(true).create(true).truncate(true);
+                set_private_file_mode(&mut inflight_opts);
+                let opened = inflight_opts.open(&spec.inflight_path).map_err(|err| {
+                    format!(
+                        "open private inflight file {}: {err}",
+                        spec.inflight_path.display()
+                    )
+                })?;
+                inflight_file.insert(opened)
+            }
+        };
+        write_inflight_input(file, &buf, &spec.inflight_path)?;
 
         let current_step = executed + 1;
-        write_progress_record(&mut progress_file, current_step, executed);
+        write_progress_record(
+            &mut progress_file,
+            current_step,
+            executed,
+            &spec.progress_path,
+        )?;
 
         executed = current_step;
         match spec.target.run_caught(&buf) {
             Ok(()) => {
-                write_progress_record(&mut progress_file, executed, executed);
+                write_progress_record(&mut progress_file, executed, executed, &spec.progress_path)?;
             }
             Err(err) => {
                 failure = Some(err);
@@ -777,17 +926,255 @@ fn finalize_worker_failure(
     Ok((report, Some(crash_path)))
 }
 
-fn read_worker_outcome(path: &Path) -> Option<WorkerOutcome> {
-    let raw = fs::read(path).ok()?;
-    serde_json::from_slice(&raw).ok()
+fn classify_natural_worker_exit(
+    status: ExitStatus,
+    outcome_read: WorkerOutcomeRead,
+    inflight_path: &Path,
+) -> Result<Option<(SanitizedFailure, Vec<u8>)>, String> {
+    let is_cli_io_err = status.code() == Some(i32::from(EXIT_CODE_CLI_OR_IO_ERROR));
+    match outcome_read {
+        WorkerOutcomeRead::IoError(err) => {
+            Err(format!("host I/O error reading fuzz worker result: {err}"))
+        }
+        WorkerOutcomeRead::Valid(outcome) => {
+            if let Some(failure) = outcome.failure {
+                return Ok(Some((failure, read_bounded_inflight(inflight_path))));
+            }
+            if status.success() {
+                Ok(None)
+            } else if is_cli_io_err {
+                Err(format!(
+                    "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
+                ))
+            } else {
+                let bytes = read_bounded_inflight(inflight_path);
+                let failure = SanitizedFailure {
+                    input_sha256: sha256_hex(&bytes),
+                    input_len: bytes.len(),
+                    error_class: "worker_aborted".to_owned(),
+                };
+                Ok(Some((failure, bytes)))
+            }
+        }
+        WorkerOutcomeRead::Missing => {
+            if is_cli_io_err {
+                Err(format!(
+                    "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
+                ))
+            } else if status.success() {
+                Err("fuzz worker exited 0 without writing a result file".to_owned())
+            } else if inflight_path.exists() {
+                let bytes = read_bounded_inflight(inflight_path);
+                let failure = SanitizedFailure {
+                    input_sha256: sha256_hex(&bytes),
+                    input_len: bytes.len(),
+                    error_class: "worker_aborted".to_owned(),
+                };
+                Ok(Some((failure, bytes)))
+            } else {
+                Err(format!(
+                    "fuzz worker exited abnormally ({status}) before starting any input"
+                ))
+            }
+        }
+        WorkerOutcomeRead::Invalid(reason) => {
+            if is_cli_io_err {
+                Err(format!(
+                    "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
+                ))
+            } else if status.success() {
+                Err(format!(
+                    "fuzz worker exited 0 with invalid result file: {reason}"
+                ))
+            } else if inflight_path.exists() {
+                let bytes = read_bounded_inflight(inflight_path);
+                let failure = SanitizedFailure {
+                    input_sha256: sha256_hex(&bytes),
+                    input_len: bytes.len(),
+                    error_class: "worker_aborted".to_owned(),
+                };
+                Ok(Some((failure, bytes)))
+            } else {
+                Err(format!(
+                    "fuzz worker exited abnormally ({status}) with invalid result file: {reason}"
+                ))
+            }
+        }
+    }
+}
+
+fn terminate_active_for_cutoff(worker: &mut ActiveWorker) -> Option<CutoffTermination> {
+    let mut child = worker.child.take()?;
+    match child.try_wait() {
+        Ok(Some(status)) => Some(CutoffTermination::ExitedOnOwn(status)),
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Some(CutoffTermination::PollError(format!(
+                "poll fuzz worker process: {err}"
+            )))
+        }
+        Ok(None) => {
+            let _ = child.kill();
+            match child.wait() {
+                Ok(status) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        if status.code().is_some() || status.signal().is_some_and(|sig| sig != 9) {
+                            Some(CutoffTermination::ExitedOnOwn(status))
+                        } else {
+                            Some(CutoffTermination::KilledBySupervisor)
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Some(CutoffTermination::KilledBySupervisor)
+                    }
+                }
+                Err(err) => Some(CutoffTermination::PollError(format!(
+                    "wait fuzz worker process: {err}"
+                ))),
+            }
+        }
+    }
+}
+
+fn classify_cutoff_outcomes(
+    config: &FuzzConfig,
+    workers: usize,
+    corpus_seeds: usize,
+    started: Instant,
+    active_workers: &mut [ActiveWorker],
+    terminations: Vec<Option<CutoffTermination>>,
+) -> Result<(SanitizedReport, Option<PathBuf>), String> {
+    let mut outcome_reads: Vec<WorkerOutcomeRead> = Vec::with_capacity(active_workers.len());
+    for worker in active_workers.iter_mut() {
+        let read = read_worker_outcome(&worker.result_path);
+        if let WorkerOutcomeRead::Valid(ref outcome) = read {
+            worker.iterations = worker.iterations.max(outcome.iterations);
+        }
+        outcome_reads.push(read);
+    }
+
+    let mut late_failure: Option<(SanitizedFailure, Vec<u8>)> = None;
+    let mut first_error: Option<String> = None;
+
+    for (idx, (term, outcome_read)) in terminations.into_iter().zip(outcome_reads).enumerate() {
+        match term {
+            Some(CutoffTermination::ExitedOnOwn(status)) => {
+                match classify_natural_worker_exit(
+                    status,
+                    outcome_read,
+                    &active_workers[idx].inflight_path,
+                ) {
+                    Ok(Some(failure_and_bytes)) => {
+                        if late_failure.is_none() {
+                            late_failure = Some(failure_and_bytes);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+            Some(CutoffTermination::KilledBySupervisor) | None => match outcome_read {
+                WorkerOutcomeRead::Valid(outcome) => {
+                    if late_failure.is_none()
+                        && let Some(failure) = outcome.failure
+                    {
+                        let bytes = read_bounded_inflight(&active_workers[idx].inflight_path);
+                        late_failure = Some((failure, bytes));
+                    }
+                }
+                WorkerOutcomeRead::IoError(err) => {
+                    if first_error.is_none() {
+                        first_error =
+                            Some(format!("host I/O error reading fuzz worker result: {err}"));
+                    }
+                }
+                WorkerOutcomeRead::Missing | WorkerOutcomeRead::Invalid(_) => {}
+            },
+            Some(CutoffTermination::PollError(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    if let Some((failure, bytes)) = late_failure {
+        return finalize_worker_failure(
+            config,
+            workers,
+            corpus_seeds,
+            started,
+            active_workers,
+            failure,
+            &bytes,
+        );
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
+    let report = SanitizedReport {
+        schema_version: 1,
+        mode: "fuzz".to_owned(),
+        target: config.target.as_str().to_owned(),
+        engine_version: engine_version().to_owned(),
+        seed: config.seed,
+        workers,
+        corpus_seeds,
+        iterations: total_iterations,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        status: "ok".to_owned(),
+        failure: None,
+    };
+    Ok((report, None))
+}
+
+fn read_worker_outcome(path: &Path) -> WorkerOutcomeRead {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return WorkerOutcomeRead::Missing;
+        }
+        Err(err) => {
+            return WorkerOutcomeRead::IoError(format!(
+                "open worker outcome {}: {err}",
+                path.display()
+            ));
+        }
+    };
+    let mut raw = Vec::with_capacity(MAX_WORKER_RESULT_BYTES.min(4096));
+    let limit = u64::try_from(MAX_WORKER_RESULT_BYTES + 1).unwrap_or(u64::MAX);
+    if let Err(err) = file.take(limit).read_to_end(&mut raw) {
+        return WorkerOutcomeRead::IoError(format!(
+            "read worker outcome {}: {err}",
+            path.display()
+        ));
+    }
+    if raw.len() > MAX_WORKER_RESULT_BYTES {
+        return WorkerOutcomeRead::Invalid(format!(
+            "worker outcome {} exceeds {MAX_WORKER_RESULT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    match serde_json::from_slice(&raw) {
+        Ok(outcome) => WorkerOutcomeRead::Valid(outcome),
+        Err(err) => {
+            WorkerOutcomeRead::Invalid(format!("parse worker outcome {}: {err}", path.display()))
+        }
+    }
 }
 
 fn read_bounded_inflight(path: &Path) -> Vec<u8> {
-    let mut bytes = fs::read(path).unwrap_or_default();
-    if bytes.len() > MAX_INPUT_BYTES {
-        bytes.truncate(MAX_INPUT_BYTES);
-    }
-    bytes
+    read_file_bounded(path, MAX_INPUT_BYTES).unwrap_or_default()
 }
 
 fn save_crash_artifact(
@@ -856,11 +1243,8 @@ fn load_seed_buffers(corpus_root: &Path, target: TargetId) -> Result<Vec<Vec<u8>
     let files = collect_corpus_files(corpus_root, target)?;
     let mut out = Vec::with_capacity(files.len());
     for path in files {
-        let mut bytes = fs::read(&path)
+        let bytes = read_file_bounded(&path, MAX_INPUT_BYTES)
             .map_err(|err| format!("failed reading seed {}: {err}", path.display()))?;
-        if bytes.len() > MAX_INPUT_BYTES {
-            bytes.truncate(MAX_INPUT_BYTES);
-        }
         out.push(bytes);
     }
     Ok(out)
@@ -996,5 +1380,84 @@ fn seam_tokens(target: TargetId) -> &'static [&'static [u8]] {
             b"\"kind\":9",
             b"\"kind\":1111",
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn exit_status_with_code(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw((code & 0xff) << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status_with_code(code: i32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code as u32)
+    }
+
+    #[test]
+    fn hard_deadline_cutoff_retains_natural_exit_2_as_cli_io_error() {
+        let dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-cutoff-exit2-")
+            .tempdir()
+            .expect("create tempdir");
+        let artifact_dir = dir.path().join("artifacts");
+        let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus");
+        let cfg = FuzzConfig {
+            target: TargetId::NostrPeeler,
+            corpus_dir,
+            artifact_dir: artifact_dir.clone(),
+            iterations: 10,
+            max_seconds: 1,
+            workers: 1,
+            seed: 1476,
+        };
+        let make_worker = |tag: &str| {
+            vec![ActiveWorker {
+                child: None,
+                inflight_path: dir.path().join(format!("{tag}-inflight.bin")),
+                progress_path: dir.path().join(format!("{tag}-progress.bin")),
+                result_path: dir.path().join(format!("{tag}-result.json")),
+                iterations: 3,
+                last_started: 3,
+                last_completed: 3,
+                last_progress_at: Instant::now(),
+            }]
+        };
+
+        let mut exit2_workers = make_worker("exit2");
+        let exit2_status = exit_status_with_code(i32::from(EXIT_CODE_CLI_OR_IO_ERROR));
+        let err = classify_cutoff_outcomes(
+            &cfg,
+            1,
+            4,
+            Instant::now(),
+            &mut exit2_workers,
+            vec![Some(CutoffTermination::ExitedOnOwn(exit2_status))],
+        )
+        .expect_err("natural exit 2 right at cutoff must return CLI/IO error instead of ok");
+        assert!(
+            err.contains("CLI/IO error"),
+            "expected CLI/IO error message, got: {err}"
+        );
+
+        let mut killed_workers = make_worker("killed");
+        let (report, crash_path) = classify_cutoff_outcomes(
+            &cfg,
+            1,
+            4,
+            Instant::now(),
+            &mut killed_workers,
+            vec![Some(CutoffTermination::KilledBySupervisor)],
+        )
+        .expect("supervisor-terminated progressing worker without failure stays clean cutoff");
+        assert_eq!(report.status, "ok");
+        assert!(report.failure.is_none());
+        assert!(crash_path.is_none());
+        assert_eq!(report.iterations, 3);
     }
 }

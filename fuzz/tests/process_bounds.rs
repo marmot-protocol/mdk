@@ -12,7 +12,7 @@ use marmot_fuzz::privacy::sha256_hex;
 use marmot_fuzz::runner::{
     FuzzConfig, ReplayOneOutcome, run_fuzz_campaign_with_exe, run_fuzz_campaign_with_spawn,
     run_fuzz_campaign_with_spawn_and_hang_window, run_replay_one_bounded, write_inflight_input,
-    write_worker_progress_file,
+    write_progress_record, write_worker_progress_file,
 };
 use marmot_fuzz::{
     EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_OK, EXIT_CODE_TARGET_FAILURE, EXIT_CODE_TIMEOUT, TargetId,
@@ -25,6 +25,7 @@ const RESULT_ENV: &str = "MARMOT_FUZZ_RESULT";
 const WORKER_MODE_ENV: &str = "MARMOT_FUZZ_WORKER_MODE";
 const PROBE_ENV: &str = "MARMOT_FUZZ_PROBE";
 const PROBE_MODE_ENV: &str = "MARMOT_FUZZ_PROBE_MODE";
+const PROBE_LOG_ENV: &str = "MARMOT_FUZZ_PROBE_LOG";
 const WRAPPER_ARGS_ENV: &str = "MARMOT_FUZZ_ARGS_FILE";
 const WRAPPER_EXE_ENV: &str = "MARMOT_FUZZ_TEST_EXE";
 const WRAPPER_REAL_BIN_ENV: &str = "MARMOT_FUZZ_REAL_BIN";
@@ -698,6 +699,302 @@ fn inflight_write_error_propagates_without_invoking_target() {
 }
 
 #[test]
+fn minimizer_reuses_verified_baseline_without_reprobing_original() {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-min-reuse-")
+        .tempdir()
+        .expect("create tempdir");
+    let probe_log = dir.path().join("probes.log");
+    let exe = std::env::current_exe().expect("resolve current test exe");
+
+    let minimized = minimize_with_command(
+        b"xxHANGyy",
+        32,
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+        |probe_path| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
+                .env(CHILD_ENV, "1")
+                .env(PROBE_ENV, probe_path)
+                .env(PROBE_MODE_ENV, "fail_on_hang_token")
+                .env(PROBE_LOG_ENV, &probe_log);
+            cmd
+        },
+    )
+    .expect("minimizer shrinks baseline without re-probing original input");
+
+    assert_eq!(minimized, b"HANG");
+    let logged = std::fs::read_to_string(&probe_log).expect("read probe log");
+    let probes: Vec<&str> = logged.lines().collect();
+    assert!(
+        probes.len() >= 2,
+        "expected at least 2 probe calls, got {probes:?}"
+    );
+    assert_eq!(probes[0], "xxHANGyy");
+    assert!(
+        probes[1].len() < "xxHANGyy".len(),
+        "second probe must test a strictly smaller candidate rather than re-probing baseline: {:?}",
+        probes
+    );
+}
+
+#[test]
+fn bounded_stderr_drains_verbose_child_and_preserves_error_class() {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-verbose-stderr-")
+        .tempdir()
+        .expect("create tempdir");
+    let probe_file = dir.path().join("hang.bin");
+    write_private(&probe_file, b"xxHANGyy").expect("write probe file");
+    let exe = std::env::current_exe().expect("resolve current test exe");
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
+        .env(CHILD_ENV, "1")
+        .env(PROBE_ENV, &probe_file)
+        .env(PROBE_MODE_ENV, "verbose_signature_match");
+    let outcome =
+        run_replay_one_bounded(cmd, Duration::from_secs(5)).expect("bounded replay finishes");
+    match outcome {
+        ReplayOneOutcome::TargetFailure { exit_code, stderr } => {
+            assert_eq!(exit_code, Some(i32::from(EXIT_CODE_TARGET_FAILURE)));
+            assert!(
+                stderr.len() <= 4096,
+                "captured stderr exceeded 4096 bytes ({})",
+                stderr.len()
+            );
+            assert!(
+                stderr.contains("class=panic_bounds_check"),
+                "preserved diagnostic line missing from truncated stderr: {stderr}"
+            );
+        }
+        other => panic!("expected TargetFailure, got {other:?}"),
+    }
+
+    let minimized = minimize_with_command(
+        b"xxHANGyy",
+        32,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        |probe_path| {
+            let mut c = Command::new(&exe);
+            c.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
+                .env(CHILD_ENV, "1")
+                .env(PROBE_ENV, probe_path)
+                .env(PROBE_MODE_ENV, "verbose_signature_match");
+            c
+        },
+    )
+    .expect("minimization preserves class across verbose stderr output");
+    assert_eq!(minimized, b"HANG");
+}
+
+#[test]
+fn progress_write_error_propagates_without_modifying_file() {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-progress-ro-")
+        .tempdir()
+        .expect("create tempdir");
+    let progress_path = dir.path().join("progress.bin");
+    write_private(&progress_path, b"0123456789abcdef").expect("seed initial progress");
+
+    let mut read_only = std::fs::File::open(&progress_path).expect("open read-only progress");
+    let err = write_progress_record(&mut read_only, 2, 1, &progress_path)
+        .expect_err("read-only handle must fail write_progress_record");
+    assert!(
+        err.contains("write worker progress file"),
+        "expected progress write error message, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&progress_path).expect("read unchanged progress"),
+        b"0123456789abcdef"
+    );
+}
+
+#[test]
+fn worker_exit_zero_requires_valid_result_and_distinguishes_host_io_error() {
+    let exe = std::env::current_exe().expect("resolve current test exe");
+
+    for (mode, expected_substr) in [
+        ("exit_zero_no_result", "without writing a result file"),
+        ("exit_zero_invalid_result", "invalid result file"),
+    ] {
+        let artifact_dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-exit0-bad-")
+            .tempdir()
+            .expect("create artifact dir");
+        let cfg = FuzzConfig {
+            target: TargetId::NostrPeeler,
+            corpus_dir: corpus_dir(),
+            artifact_dir: artifact_dir.path().to_path_buf(),
+            iterations: 10,
+            max_seconds: 5,
+            workers: 1,
+            seed: 1476,
+        };
+        let err = run_fuzz_campaign_with_spawn(&cfg, |spec| {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "progress_worker_child",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(INFLIGHT_ENV, &spec.inflight_path)
+            .env(PROGRESS_ENV, &spec.progress_path)
+            .env(RESULT_ENV, &spec.result_path)
+            .env(WORKER_MODE_ENV, mode);
+            cmd
+        })
+        .expect_err("worker exiting 0 without valid result must fail");
+        assert!(
+            err.contains(expected_substr),
+            "mode={mode}: expected substring '{expected_substr}' in error '{err}'"
+        );
+        assert_eq!(
+            std::fs::read_dir(artifact_dir.path())
+                .expect("read artifact dir")
+                .count(),
+            0,
+            "mode={mode} must not save crash artifacts"
+        );
+    }
+
+    let host_io_artifact_dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-host-io-")
+        .tempdir()
+        .expect("create artifact dir");
+    let host_io_cfg = FuzzConfig {
+        target: TargetId::NostrPeeler,
+        corpus_dir: corpus_dir(),
+        artifact_dir: host_io_artifact_dir.path().to_path_buf(),
+        iterations: 10,
+        max_seconds: 5,
+        workers: 1,
+        seed: 1476,
+    };
+    let host_err = run_fuzz_campaign_with_spawn(&host_io_cfg, |spec| {
+        std::fs::create_dir_all(&spec.result_path).expect("pre-create dir at result_path");
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "progress_worker_child",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(INFLIGHT_ENV, &spec.inflight_path)
+        .env(PROGRESS_ENV, &spec.progress_path)
+        .env(RESULT_ENV, &spec.result_path)
+        .env(WORKER_MODE_ENV, "exit_zero_no_result");
+        cmd
+    })
+    .expect_err("unreadable result directory must fail as host I/O error");
+    assert!(
+        host_err.contains("host I/O error"),
+        "expected host I/O error diagnostic, got: {host_err}"
+    );
+    assert_eq!(
+        std::fs::read_dir(host_io_artifact_dir.path())
+            .expect("read artifact dir")
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn supervisor_distinguishes_startup_cutoff_from_zero_byte_input_timeout() {
+    let exe = std::env::current_exe().expect("resolve current test exe");
+
+    for startup_mode in ["startup_no_inflight", "startup_zero_progress_no_inflight"] {
+        let artifact_dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-startup-cutoff-")
+            .tempdir()
+            .expect("create artifact dir");
+        let cfg = FuzzConfig {
+            target: TargetId::NostrPeeler,
+            corpus_dir: corpus_dir(),
+            artifact_dir: artifact_dir.path().to_path_buf(),
+            iterations: 10,
+            max_seconds: 1,
+            workers: 1,
+            seed: 1476,
+        };
+        let (report, crash_path) = run_fuzz_campaign_with_spawn(&cfg, |spec| {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "progress_worker_child",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(INFLIGHT_ENV, &spec.inflight_path)
+            .env(PROGRESS_ENV, &spec.progress_path)
+            .env(WORKER_MODE_ENV, startup_mode);
+            cmd
+        })
+        .expect("startup cutoff returns clean report instead of false timeout crash");
+        assert_eq!(
+            report.status, "ok",
+            "startup mode {startup_mode} must not report failure: {:?}",
+            report.failure
+        );
+        assert!(report.failure.is_none());
+        assert!(crash_path.is_none());
+        assert_eq!(
+            std::fs::read_dir(artifact_dir.path())
+                .expect("read artifact dir")
+                .count(),
+            0
+        );
+    }
+
+    let zero_byte_artifact_dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-zero-byte-timeout-")
+        .tempdir()
+        .expect("create artifact dir");
+    let zero_cfg = FuzzConfig {
+        target: TargetId::NostrPeeler,
+        corpus_dir: corpus_dir(),
+        artifact_dir: zero_byte_artifact_dir.path().to_path_buf(),
+        iterations: 10,
+        max_seconds: 1,
+        workers: 1,
+        seed: 1476,
+    };
+    let (report, crash_path) = run_fuzz_campaign_with_spawn(&zero_cfg, |spec| {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "progress_worker_child",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(INFLIGHT_ENV, &spec.inflight_path)
+        .env(PROGRESS_ENV, &spec.progress_path)
+        .env(WORKER_MODE_ENV, "hang_on_zero_byte_input");
+        cmd
+    })
+    .expect("zero-byte active candidate timeout saves reproducer");
+    assert_eq!(report.status, "failed");
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("zero-byte timeout populates failure");
+    assert_eq!(failure.error_class, "timeout");
+    assert_eq!(failure.input_len, 0);
+    let artifact = crash_path.expect("zero-byte timeout crash artifact must be saved");
+    assert_eq!(
+        std::fs::read(&artifact).expect("read zero-byte crash artifact"),
+        b""
+    );
+}
+
+#[test]
 #[ignore = "invoked in isolated child subprocess by parent timeout tests"]
 fn hanging_worker_child() {
     if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
@@ -763,6 +1060,22 @@ fn progress_worker_child() {
             block_until_killed();
         }
         "cli_error" => std::process::exit(i32::from(EXIT_CODE_CLI_OR_IO_ERROR)),
+        "exit_zero_no_result" => std::process::exit(0),
+        "exit_zero_invalid_result" => {
+            let result_path = PathBuf::from(std::env::var_os(RESULT_ENV).expect("result path env"));
+            write_private(&result_path, b"{not-valid-json").expect("write invalid worker outcome");
+            std::process::exit(0);
+        }
+        "startup_no_inflight" => block_until_killed(),
+        "startup_zero_progress_no_inflight" => {
+            write_worker_progress_file(&progress, 0, 0).expect("write startup zero progress");
+            block_until_killed();
+        }
+        "hang_on_zero_byte_input" => {
+            write_private(&inflight, b"").expect("write zero-byte inflight");
+            write_worker_progress_file(&progress, 1, 0).expect("write zero-byte in-progress step");
+            block_until_killed();
+        }
         other => panic!("unexpected worker mode {other}"),
     }
 }
@@ -775,12 +1088,48 @@ fn hanging_probe_child() {
     }
     let probe_path = PathBuf::from(std::env::var_os(PROBE_ENV).expect("probe path env"));
     let mode = std::env::var(PROBE_MODE_ENV).expect("probe mode env");
+    if let Some(log_path) = std::env::var_os(PROBE_LOG_ENV) {
+        use std::io::Write as _;
+        let bytes = std::fs::read(&probe_path).expect("read probe bytes for log");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .expect("open probe log");
+        writeln!(file, "{}", String::from_utf8_lossy(&bytes)).expect("append probe log");
+    }
     match mode.as_str() {
         "always_hang" => block_until_killed(),
         "hang_on_token" => {
             let bytes = std::fs::read(&probe_path).expect("read probe bytes");
             if bytes.windows(4).any(|w| w == b"HANG") {
                 block_until_killed();
+            }
+        }
+        "fail_on_hang_token" => {
+            let bytes = std::fs::read(&probe_path).expect("read probe bytes");
+            if bytes.windows(4).any(|w| w == b"HANG") {
+                eprintln!("replay-one failed: target=nostr_peeler class=panic_bounds_check");
+                std::process::exit(i32::from(EXIT_CODE_TARGET_FAILURE));
+            }
+        }
+        "verbose_signature_match" => {
+            use std::io::Write as _;
+            let bytes = std::fs::read(&probe_path).expect("read probe bytes");
+            if bytes.windows(4).any(|w| w == b"HANG") {
+                let mut err = std::io::stderr().lock();
+                for idx in 0..2400 {
+                    let _ = writeln!(err, "verbose-pre-filler-{idx:04}-0123456789abcdef");
+                }
+                let _ = writeln!(
+                    err,
+                    "replay-one failed: target=nostr_peeler class=panic_bounds_check"
+                );
+                for idx in 0..2400 {
+                    let _ = writeln!(err, "verbose-post-filler-{idx:04}-0123456789abcdef");
+                }
+                let _ = err.flush();
+                std::process::exit(i32::from(EXIT_CODE_TARGET_FAILURE));
             }
         }
         "always_exit2" => std::process::exit(i32::from(EXIT_CODE_CLI_OR_IO_ERROR)),

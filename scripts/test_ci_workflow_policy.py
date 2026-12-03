@@ -2157,7 +2157,6 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(gate.returncode == 0, gate_ok)
 
 
-<<<<<<< HEAD
 class SanitizersNightlyPolicyTests(unittest.TestCase):
     def test_sanitizers_nightly_is_scheduled_read_only_and_no_rust_cache(self) -> None:
         workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
@@ -2301,20 +2300,23 @@ class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("secrets.", workflow)
         self.assertIn("permissions:\n  contents: read", workflow)
         self.assertNotIn("write", workflow)
-        self.assertIn("timeout-minutes: 30", workflow)
+        self.assertIn("timeout-minutes: 15", workflow)
         self.assertIn("          save-if: false", workflow)
         self.assertIn("          shared-key: rust-test", workflow)
         self.assertIn("unshare --net", workflow)
         self.assertIn("--jobs 2", workflow)
-        self.assertIn("timeout 60", workflow)
-        self.assertIn("--max-evals 64", workflow)
-        self.assertIn("--max-seconds 45", workflow)
         self.assertIn("retention-days: 7", workflow)
         # Ensure dispatch inputs stay bound in env rather than interpolated in shell scripts,
         # and reports/reproducers are staged and privacy-checked before entering $upload_root.
         run_section = workflow.split("- name: Replay corpora and run bounded targets offline", 1)[1]
         shell_body = run_section.split("run: |", 1)[1].split("\n      - name:", 1)[0]
         self.assertNotIn("${{", shell_body)
+        self.assertIn("target_max_seconds=90", shell_body)
+        self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
+        self.assertIn("run_net_isolated timeout 45 ./target/debug/marmot-fuzz minimize", shell_body)
+        self.assertIn("--probe-timeout-seconds 10", shell_body)
+        self.assertIn("--max-evals 64", shell_body)
+        self.assertIn("--max-seconds 35", shell_body)
         self.assertIn('"$artifact_root/staged/reports"', shell_body)
         self.assertIn('"$artifact_root/staged/reproducers"', shell_body)
         self.assertNotIn('--report-out "$upload_root', shell_body)
