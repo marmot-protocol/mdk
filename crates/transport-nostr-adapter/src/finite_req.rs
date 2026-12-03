@@ -148,8 +148,10 @@ pub struct FiniteReply {
     /// first one over the item budget included.
     pub raw_items: usize,
     /// The relay asked for authentication and the request was asked again
-    /// after it: the reply joins two attempts' pages, so no count of it is
-    /// one page's.
+    /// after it. When the refused or auth-hinted first attempt received EVENT
+    /// frames, the reply joins two attempts' pages; when the first attempt
+    /// received zero EVENT frames, the retry ran with the full budget as one
+    /// clean authenticated page.
     pub retried: bool,
     /// Valid copies read, duplicates and the first one over a budget
     /// included.
@@ -219,6 +221,17 @@ impl FiniteReply {
             end,
         }
     }
+}
+
+/// One finite request's reply together with whether a post-AUTH retry joined
+/// EVENT frames from the unauthenticated attempt.
+#[derive(Debug)]
+pub(crate) struct FiniteFetchOutcome {
+    pub(crate) reply: FiniteReply,
+    /// `true` only when a post-AUTH retry ran and the first attempt received
+    /// at least one EVENT frame (`first.raw_items > 0`), meaning `reply` joins
+    /// two attempts' pages and ran its retry on a reduced leftover budget.
+    pub(crate) merged_pre_auth_page: bool,
 }
 
 /// The finite requests of one client, shared by its clones and its
@@ -906,6 +919,23 @@ impl FiniteRequests {
             .await
     }
 
+    /// [`Self::fetch`], returning [`FiniteFetchOutcome`] so crate-internal
+    /// callers can distinguish a clean zero-item post-AUTH retry from a reply
+    /// that merged pre-AUTH and post-AUTH pages.
+    pub(crate) async fn fetch_outcome(
+        &self,
+        relay: &Relay,
+        filters: Vec<Filter>,
+        limits: FiniteLimits,
+        cancel: &CancellationToken,
+    ) -> FiniteFetchOutcome {
+        // Subscribed before the REQ, so an authentication the SDK finishes
+        // while the relay answers is still in the stream.
+        let mut auth = self.watch_auth(relay);
+        self.fetch_watching_outcome(relay, filters, limits, cancel, &mut auth)
+            .await
+    }
+
     /// [`Self::fetch`], reading the authentication outcome from `auth`, a
     /// watch the caller started earlier (before connecting, say, to see an
     /// authentication that finished then). A retry takes the watch, so a
@@ -918,6 +948,19 @@ impl FiniteRequests {
         cancel: &CancellationToken,
         auth: &mut Option<AuthWatch>,
     ) -> FiniteReply {
+        self.fetch_watching_outcome(relay, filters, limits, cancel, auth)
+            .await
+            .reply
+    }
+
+    async fn fetch_watching_outcome(
+        &self,
+        relay: &Relay,
+        filters: Vec<Filter>,
+        limits: FiniteLimits,
+        cancel: &CancellationToken,
+        auth: &mut Option<AuthWatch>,
+    ) -> FiniteFetchOutcome {
         // One total deadline covers both local queue admission and wire
         // execution (including any NIP-42 retry) so caller budgets never double.
         let deadline = Instant::now() + limits.timeout;
@@ -930,7 +973,10 @@ impl FiniteRequests {
             _ => false,
         };
         let Some(mut watch) = auth.take_if(|_| auth_required && self.0.can_authenticate) else {
-            return first;
+            return FiniteFetchOutcome {
+                reply: first,
+                merged_pre_auth_page: false,
+            };
         };
         match authenticated(
             &mut watch.notifications,
@@ -943,10 +989,20 @@ impl FiniteRequests {
         {
             Ok(()) => {}
             // The refusal stands.
-            Err(None) => return first,
+            Err(None) => {
+                return FiniteFetchOutcome {
+                    reply: first,
+                    merged_pre_auth_page: false,
+                };
+            }
             // Authentication was still under way: the request is undecided,
             // not refused.
-            Err(Some(end)) => return FiniteReply { end, ..first },
+            Err(Some(end)) => {
+                return FiniteFetchOutcome {
+                    reply: FiniteReply { end, ..first },
+                    merged_pre_auth_page: false,
+                };
+            }
         }
         // The retry spends what the refused attempt left of the budget.
         let left = FiniteLimits {
@@ -955,7 +1011,11 @@ impl FiniteRequests {
             ..limits
         };
         let retry = self.request(relay, &filters, left, deadline, cancel).await;
-        first.then(retry)
+        let merged_pre_auth_page = first.raw_items > 0;
+        FiniteFetchOutcome {
+            reply: first.then(retry),
+            merged_pre_auth_page,
+        }
     }
 
     async fn request(
@@ -2609,19 +2669,21 @@ mod tests {
             let (url, server) = refusing_relay(asks, a.clone(), b.clone()).await;
             let (finite, client) = client_on(Some(Keys::generate()), &url).await;
             let relay = client.relay(&url).await.unwrap().unwrap();
-            let reply = finite
-                .fetch(
+            let outcome = finite
+                .fetch_outcome(
                     &relay,
                     vec![Filter::new().kind(Kind::TextNote)],
                     limits(max_items, 1 << 20),
                     &CancellationToken::new(),
                 )
                 .await;
+            let reply = outcome.reply;
             let case = format!("{asks:?}, budget {max_items}");
             assert_eq!(reply.end, end, "{case}");
             assert_eq!(reply.events, kept, "{case}");
             assert_eq!(reply.raw_items, 2, "{case}");
             assert!(reply.retried, "{case}");
+            assert!(outcome.merged_pre_auth_page, "{case}");
             assert!(!reply.auth, "{case}: the retry's reply holds nothing back");
             client.shutdown().await;
             server.abort();
@@ -2747,16 +2809,18 @@ mod tests {
 
         let (finite, client) = client_on(Some(keys.clone()), &url).await;
         let sdk_relay = client.relay(&url).await.unwrap().unwrap();
-        let reply = finite
-            .fetch(
+        let outcome = finite
+            .fetch_outcome(
                 &sdk_relay,
                 vec![filter.clone()],
                 limits(10, 1 << 20),
                 &cancel,
             )
             .await;
-        assert_eq!(reply.end, FiniteEnd::Eose);
-        assert_eq!(reply.events, vec![stored]);
+        assert_eq!(outcome.reply.end, FiniteEnd::Eose);
+        assert_eq!(outcome.reply.events, vec![stored]);
+        assert!(outcome.reply.retried);
+        assert!(!outcome.merged_pre_auth_page);
         client.shutdown().await;
 
         let (finite, client) = client_on(None, &url).await;
