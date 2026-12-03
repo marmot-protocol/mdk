@@ -288,7 +288,7 @@ just flake-stress <package> '<filter>' [count]                      # rerun a fi
 just dependents-nextest [base]                                      # test changed crates and every crate depending on them
 just test-timing-ratchet                                            # fail when test files gain sleeps or sub-second timeouts
 just workspace-hack                                                 # regenerate the workspace-hack after a dependency or feature change
-just prune-checkouts [--dry-run]                                    # remove ovnfs checkouts whose PR has merged
+just prune-checkouts [--dry-run]                                    # remove ovnfs checkouts and git worktrees whose PR has merged
 just target-size-guard [--dry-run]                                  # delete target/ once it passes 50 GB (the dev shell runs it)
 just pr-trailers-check                                              # validate Local-Checks, Local-Review, and Release-Impact trailers
 just bisect-agent-contract                                          # run unit and synthetic-repo tests for the revert-only Bisect Agent

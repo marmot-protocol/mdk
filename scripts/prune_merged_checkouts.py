@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Remove ovnfs checkouts of this repository whose pull request has merged.
+"""Remove checkouts of this repository whose pull request has merged.
 
 An agent stops at a green PR, so nobody is around to delete its checkout (and
-its target/) when the PR merges later. This removes every checkout of this
-repository whose branch head is exactly the head of a merged PR and that holds
-no other work: no uncommitted changes, no untracked or ignored file the source
-folder does not hold identically (regenerable build outputs excepted), no
-stash, and no local branch commits that are neither on a remote nor part of
-the merged head. A failed git or GitHub query keeps the checkout, and the
-removal is refused if the checkout changed after it was inspected. The
-checkout this runs in is never removed.
+its target/) when the PR merges later. This covers ovnfs checkouts and linked
+git worktrees (from `git worktree add` or worktrunk's `wt switch --create`).
+It removes every one whose branch head is exactly the head of a merged PR and
+that holds no other work: no uncommitted changes, no untracked or ignored file
+the source folder does not hold identically (regenerable build outputs
+excepted), no stash, and, for an ovnfs checkout, which has its own branches, no
+local branch commits that are neither on a remote nor part of the merged head.
+A failed git or GitHub query keeps the checkout, and the removal is refused if
+the checkout changed after it was inspected. A worktree also loses its branch,
+which then points at the merged head. The checkout this runs in, the source
+folder and locked worktrees are never removed.
 
 Usage: python3 scripts/prune_merged_checkouts.py [--dry-run]
 """
@@ -34,11 +37,18 @@ GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 
 @dataclass(frozen=True)
 class Checkout:
+    """An ovnfs checkout (with its `id` and `touched` time) or a linked git worktree (without)."""
+
     name: str
-    id: str
     path: Path
     source: Path
-    touched: str
+    id: str | None = None
+    touched: str | None = None
+    locked: bool = False
+
+    @property
+    def is_worktree(self) -> bool:
+        return self.id is None
 
 
 @dataclass(frozen=True)
@@ -123,24 +133,37 @@ def held_files(status: str, checkout: Path, source: Path) -> str:
     return "\n".join(held)
 
 
-def inspect(path: Path, source: Path) -> State:
+def inspect(path: Path, source: Path, worktree: bool = False) -> State:
+    """The state of the checkout at `path`.
+
+    A linked worktree shares its branches and stash with the source folder, so
+    only stash entries made on its own branch count, and the other branches,
+    which outlive it, do not.
+    """
+
     def git(*args: str) -> str | None:
         out = run("git", *args, cwd=path)
         return out.stdout if out.returncode == 0 else None
 
     branch_out = run("git", "symbolic-ref", "--quiet", "--short", "HEAD", cwd=path)
+    # Empty on a detached HEAD (exit 1) or a failure: both keep the checkout.
+    branch = branch_out.stdout.strip() or None
     head = git("rev-parse", "HEAD")
-    stash = run("git", "rev-parse", "--quiet", "--verify", "refs/stash", cwd=path)
+    stashes = git("stash", "list", "--format=%gs")
+    if stashes is None:
+        stashed = None
+    elif worktree:
+        stashed = any(s.startswith((f"WIP on {branch}:", f"On {branch}:")) for s in stashes.splitlines())
+    else:
+        stashed = bool(stashes.strip())
     # Untracked and ignored files are listed explicitly, whatever the config says.
     status = git("status", "--porcelain", "-z", "--untracked-files=all", "--ignored=traditional")
     return State(
-        # Empty on a detached HEAD (exit 1) or a failure: both keep the checkout.
-        branch=branch_out.stdout.strip() or None,
+        branch=branch,
         head=head.strip() if head else None,
         held=None if status is None else held_files(status, path, source),
-        # `rev-parse --verify` exits 1 when there is no stash, 128 on failure.
-        stashed={0: True, 1: False}.get(stash.returncode),
-        unpublished=git("rev-list", "--branches", "--not", "--remotes", "HEAD"),
+        stashed=stashed,
+        unpublished="" if worktree else git("rev-list", "--branches", "--not", "--remotes", "HEAD"),
     )
 
 
@@ -153,32 +176,83 @@ def merged_heads(branch: str, cwd: Path) -> set[str] | None:
 
 
 def checkouts() -> list[Checkout]:
+    """Every ovnfs checkout, of any source folder."""
+    if shutil.which("ovnfs") is None:
+        return []
     out = run("ovnfs", "ls", "--json")
     if out.returncode != 0:
         return []
     return [
-        Checkout(c["name"], c["id"], Path(c["path"]), Path(c["source"]).resolve(), c["touched"])
+        Checkout(c["name"], Path(c["path"]), Path(c["source"]).resolve(), c["id"], c["touched"])
         for c in json.loads(out.stdout).get("checkouts", [])
     ]
+
+
+def worktrees(source: Path) -> list[Checkout]:
+    """The linked git worktrees of the repository at `source`, without its main worktree."""
+    out = run("git", "worktree", "list", "--porcelain", "-z", cwd=source)
+    if out.returncode != 0:
+        return []
+    found = []
+    # Records are NUL-separated "key value" fields ending in an empty field; the first is the main worktree.
+    for record in out.stdout.split("\0\0")[1:]:
+        fields = dict(field.partition(" ")[::2] for field in record.split("\0") if field)
+        if "worktree" in fields:
+            path = Path(fields["worktree"])
+            found.append(Checkout(str(path), path, source, locked="locked" in fields))
+    return found
+
+
+def main_worktree(here: Path) -> Path:
+    """The source folder of the repository `here` belongs to, which is `here` outside a worktree."""
+    common = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=here).stdout.strip()
+    return Path(common).parent.resolve() if common else here
+
+
+def remove(checkout: Checkout, state: State) -> str | None:
+    """Remove the checkout; None when that worked, otherwise what was kept and why."""
+    if not checkout.is_worktree:
+        # Squash merges leave the branch commits unreachable from master, hence --force;
+        # --if-touched refuses if anything changed in the checkout since it was listed.
+        out = run(
+            "ovnfs", "rm", checkout.name, "--force",
+            f"--if-id={checkout.id}", f"--if-touched={checkout.touched}",
+        )
+    elif shutil.which("wt") is not None:
+        # wt runs the user's remove hooks; -D deletes the branch, which a squash merge
+        # leaves unmerged by ancestry. Without --force it refuses a dirty worktree.
+        out = run("wt", "remove", str(checkout.path), "--foreground", "-D", cwd=checkout.source)
+    else:
+        # Without --force git refuses a worktree that gained changes or untracked files.
+        out = run("git", "worktree", "remove", str(checkout.path), cwd=checkout.source)
+        if out.returncode == 0:
+            # Delete the branch only while it still points at the merged head.
+            branch = run("git", "update-ref", "-d", f"refs/heads/{state.branch}", state.head, cwd=checkout.source)
+            if branch.returncode != 0:
+                return f"removed, but kept branch {state.branch}: {branch.stderr.strip()}"
+    return None if out.returncode == 0 else f"kept: {out.stderr.strip() or 'removal refused'}"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
-    for tool in ("ovnfs", "gh"):
-        if shutil.which(tool) is None:
-            print(f"prune-checkouts: {tool} is not installed; nothing to prune")
-            return 0
+    if shutil.which("gh") is None:
+        print("prune-checkouts: gh is not installed; nothing to prune")
+        return 0
 
     here = Path(run("git", "rev-parse", "--show-toplevel").stdout.strip() or ".").resolve()
     all_checkouts = checkouts()
     current = next((c for c in all_checkouts if c.path.resolve() == here), None)
-    source = current.source if current else here
-    for checkout in all_checkouts:
-        if checkout.source != source or checkout == current or not checkout.path.is_dir():
+    source = current.source if current else main_worktree(here)
+    candidates = [c for c in all_checkouts if c.source == source] + worktrees(source)
+    for checkout in candidates:
+        if checkout.path.resolve() in (here, source) or not checkout.path.is_dir():
             continue
-        state = inspect(checkout.path, checkout.source)
+        if checkout.locked:
+            print(f"prune-checkouts: keep {checkout.name}: locked")
+            continue
+        state = inspect(checkout.path, checkout.source, worktree=checkout.is_worktree)
         # Ask GitHub only about a checkout that holds nothing else.
         reason = verdict(state, {state.head}) or verdict(state, merged_heads(state.branch, checkout.path))
         if reason:
@@ -187,14 +261,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"prune-checkouts: {'would remove' if args.dry_run else 'remove'} {checkout.name} ({state.branch} merged)")
         if args.dry_run:
             continue
-        # Squash merges leave the branch commits unreachable from master, hence --force;
-        # --if-touched refuses if anything changed in the checkout since it was listed.
-        removed = run(
-            "ovnfs", "rm", checkout.name, "--force",
-            f"--if-id={checkout.id}", f"--if-touched={checkout.touched}",
-        )
-        if removed.returncode != 0:
-            print(f"prune-checkouts: kept {checkout.name}: {removed.stderr.strip() or 'ovnfs refused'}")
+        outcome = remove(checkout, state)
+        if outcome:
+            print(f"prune-checkouts: {checkout.name}: {outcome}")
     return 0
 
 

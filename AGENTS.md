@@ -64,10 +64,13 @@ before adding behavior or bindings.
 
 Build output is the one thing on a shared machine that grows without bound, so clean up after yourself:
 
-- Work in an ovnfs checkout (one per task). Once its PR merges, remove it: `ovnfs rm --force <name>` (squash merges
-  leave the branch commits unreachable, hence `--force`). Agents usually stop at a green PR before it merges, so start
-  every task by running `just prune-checkouts`, which removes this repository's checkouts whose PR merged at their
-  current head and that hold no other work.
+- Work in a separate checkout per task: an ovnfs checkout when ovnfs is installed, otherwise a git worktree
+  (`wt switch --create <branch>` with [worktrunk](https://worktrunk.dev), or `git worktree add -b <branch> <path>`).
+  Once its PR merges, remove it: `ovnfs rm --force <name>`, `wt remove -D <branch>`, or `git worktree remove <path>`
+  then `git branch -D <branch>` (squash merges leave the branch commits unreachable, hence the forced deletion).
+  Agents usually stop at a green PR before it merges, so start every task by running `just prune-checkouts`, which
+  removes this repository's ovnfs checkouts and worktrees whose PR merged at their current head and that hold no other
+  work, along with a worktree's branch.
 - The dev shell (`flake.nix`) deletes `target/` (or `CARGO_TARGET_DIR`) on entry once it passes 50 GB
   (`MDK_TARGET_LIMIT_GB`); a running build or test keeps it. Reaching the limit means something built far more
   variants than it needed: find out what instead of raising the limit.

@@ -114,14 +114,78 @@ class InspectTests(unittest.TestCase):
         self.assertIsNotNone(prune.verdict(state, set()))
 
 
+class WorktreeTests(unittest.TestCase):
+    """Linked git worktrees, as `git worktree add` or worktrunk's `wt switch --create` make them."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.root)])
+        self.main = self.root / "main"
+        self.main.mkdir()
+        git(self.main, "init", "-q", "-b", "master")
+        (self.main / ".gitignore").write_text("target/\n")
+        (self.main / "a").write_text("1")
+        git(self.main, "add", "a", ".gitignore")
+        git(self.main, "commit", "-q", "-m", "a")
+        self.tree = self.root / "fix"
+        git(self.main, "worktree", "add", "-q", "-b", "fix", str(self.tree))
+        git(self.tree, "commit", "-q", "--allow-empty", "-m", "fix")
+        self.head = git(self.tree, "rev-parse", "HEAD")
+
+    def verdict(self) -> str | None:
+        return prune.verdict(prune.inspect(self.tree, self.main, worktree=True), {self.head})
+
+    def prune(self) -> None:
+        cwd = os.getcwd()
+        os.chdir(self.main)
+        self.addCleanup(os.chdir, cwd)
+        no_wt = lambda tool: None if tool in ("wt", "ovnfs") else f"/bin/{tool}"  # noqa: E731
+        with mock.patch.object(prune.shutil, "which", no_wt), \
+                mock.patch.object(prune, "merged_heads", return_value={self.head}):
+            prune.main([])
+
+    def test_the_main_worktree_is_not_a_candidate_and_a_lock_is_seen(self):
+        git(self.main, "worktree", "lock", str(self.tree))
+        self.assertEqual(
+            prune.worktrees(self.main), [prune.Checkout(str(self.tree), self.tree, self.main, locked=True)]
+        )
+
+    def test_the_source_folders_branches_and_stashes_do_not_keep_it(self):
+        git(self.main, "commit", "-q", "--allow-empty", "-m", "unpublished on master")
+        (self.main / "a").write_text("2")
+        git(self.main, "stash", "-q")
+        self.assertIsNone(self.verdict())
+
+    def test_a_stash_made_on_its_branch_keeps_it(self):
+        (self.tree / "a").write_text("2")
+        git(self.tree, "stash", "-q")
+        self.assertEqual(self.verdict(), "stashed changes")
+
+    def test_a_merged_worktree_and_its_branch_are_removed_without_wt(self):
+        (self.tree / "target").mkdir()
+        (self.tree / "target" / "x").write_text("x")
+        self.prune()
+        self.assertFalse(self.tree.exists())
+        self.assertEqual(git(self.main, "branch", "--list", "fix"), "")
+
+    def test_a_file_added_after_inspection_refuses_the_removal(self):
+        state = prune.inspect(self.tree, self.main, worktree=True)
+        (self.tree / "notes.md").write_text("x")
+        checkout = prune.Checkout(str(self.tree), self.tree, self.main)
+        with mock.patch.object(prune.shutil, "which", return_value=None):
+            self.assertIn("kept", prune.remove(checkout, state))
+        self.assertTrue((self.tree / "notes.md").exists())
+        self.assertEqual(git(self.main, "rev-parse", "fix"), self.head)
+
+
 class RemovalTests(unittest.TestCase):
     def test_removal_is_pinned_to_the_listed_instance_and_its_touched_time(self):
-        listed = prune.Checkout("fix", "ID1", Path("/co/fix"), Path("/src"), "2026-01-01T00:00:00Z")
+        listed = prune.Checkout("fix", Path("/co/fix"), Path("/src"), "ID1", "2026-01-01T00:00:00Z")
         calls = []
 
         def fake_run(*args, cwd=None):
             calls.append(args)
-            out = "/src\n" if args[:2] == ("git", "rev-parse") else ""
+            out = "/src/.git\n" if "--git-common-dir" in args else "/src\n" if args[:2] == ("git", "rev-parse") else ""
             return subprocess.CompletedProcess(args, 0, out, "")
 
         with mock.patch.object(prune, "run", fake_run), \
