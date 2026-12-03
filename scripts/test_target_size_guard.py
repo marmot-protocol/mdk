@@ -74,6 +74,23 @@ class TargetSizeGuardTests(unittest.TestCase):
             self.assertIn("cargo build holds it", self.guard("--limit-gb", "0"))
         self.assertTrue(self.target.is_dir())
 
+    def test_without_proc_ps_decides_whether_a_binary_in_it_runs(self):
+        binary = self.target / "debug" / "deps" / "suite-abc"
+        for ps, kept in {
+            ("echo", str(binary)): "a process runs from it",
+            ("false",): "cannot tell whether a process runs from it",
+            ("mdk-no-such-ps",): "cannot tell whether a process runs from it",
+            ("echo", "/bin/zsh"): None,
+        }.items():
+            with self.subTest(ps=ps), \
+                    mock.patch.object(target_size_guard, "PROC", str(self.repo / "no-proc")), \
+                    mock.patch.object(target_size_guard, "PS", ps):
+                out = self.guard("--limit-gb", "0", "--dry-run")
+                if kept:
+                    self.assertIn(f"{kept}, leaving it for now", out)
+                else:
+                    self.assertIn("would remove", out)
+
     def test_from_a_crate_dir_the_workspace_target_is_measured(self):
         crate = self.repo / "crates" / "x"
         crate.mkdir(parents=True)

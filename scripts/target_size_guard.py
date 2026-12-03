@@ -65,16 +65,35 @@ def size_bytes(path: Path) -> int:
     return int(out.split()[0]) * 1024 if out else 0
 
 
-def running_from(path: Path) -> bool:
-    """Whether a process executes a binary under `path`, such as a test still running."""
+# Where running processes are listed: /proc on Linux, else (macOS) ps, whose
+# `comm` column there is each process's full executable path.
+PROC = "/proc"
+PS = ("ps", "-axo", "comm=")
+
+
+def executables() -> list[str] | None:
+    """The executable path of every running process; None when they cannot be listed."""
+    if os.path.isdir(PROC):
+        paths = []
+        for pid in os.listdir(PROC):
+            if pid.isdigit():
+                with contextlib.suppress(OSError):
+                    paths.append(os.readlink(f"{PROC}/{pid}/exe"))
+        return paths
+    try:
+        out = subprocess.run(PS, capture_output=True, text=True)
+    except OSError:
+        return None
+    return [line.strip() for line in out.stdout.splitlines()] if out.returncode == 0 else None
+
+
+def running_from(path: Path) -> bool | None:
+    """Whether a process executes a binary under `path`, such as a test still running; None when unknown."""
+    paths = executables()
+    if paths is None:
+        return None
     prefix = str(path.resolve()) + os.sep
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        with contextlib.suppress(OSError):
-            if os.readlink(f"/proc/{pid}/exe").startswith(prefix):
-                return True
-    return False
+    return any(p.startswith(prefix) for p in paths)
 
 
 @contextlib.contextmanager
@@ -93,8 +112,9 @@ def build_locks(path: Path):
 
 def delete(target: Path, announce: Callable[[], None], dry_run: bool = False) -> str | None:
     """Delete `target` unless a build or test uses it, calling `announce` first; why it stays, or None."""
-    if running_from(target):
-        return "a process runs from it"
+    running = running_from(target)
+    if running is not False:
+        return "a process runs from it" if running else "cannot tell whether a process runs from it"
     with build_locks(target) as free:
         if not free:
             return "a cargo build holds it"
