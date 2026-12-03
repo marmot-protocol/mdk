@@ -1,0 +1,96 @@
+name: Storage Fidelity Nightly
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-fidelity-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  non-relaxed-sqlcipher:
+    name: Non-relaxed SQLCipher defaults
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MDK_STRICT_STORAGE_DEFAULTS: "1"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: false
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Raise memlock limit and run strict SQLCipher storage/session/app suites
+        run: |
+          set -euo pipefail
+          sudo prlimit --pid "$$" --memlock=unlimited:unlimited
+          cargo nextest run -p storage-sqlite --locked
+          cargo nextest run -p marmot-session --test session_lifecycle --test runtime --features test-policy-overrides --locked
+          cargo nextest run -p marmot-app --test app --features test-policy-overrides --locked
+
+  engine-production-policy:
+    name: Engine production policy suite (no test-policy-overrides)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: false
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Run default-feature cgka-engine policy pin and engine suite
+        run: |
+          set -euo pipefail
+          cargo test -p cgka-engine --test convergence_policy_pin --locked
+          cargo nextest run -p cgka-engine --lib --test engine --locked

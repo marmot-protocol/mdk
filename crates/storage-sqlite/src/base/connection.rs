@@ -2272,6 +2272,24 @@ fn apply_sqlcipher_key(
 #[cfg(any(test, feature = "test-support"))]
 static TEST_PROCESS_STORAGE_RELAXED: AtomicBool = AtomicBool::new(cfg!(test));
 
+/// Set to `"1"` or `"true"` in test processes to disable test-only storage
+/// relaxation (`relax_storage_for_test_process()` and `in_memory_for_test()`'s
+/// disabled `cipher_memory_security`), keeping production
+/// `cipher_memory_security=ON` and `synchronous=FULL` active across storage,
+/// session, and app suites.
+#[cfg(any(test, feature = "test-support"))]
+const STRICT_STORAGE_TEST_ENV: &str = "MDK_STRICT_STORAGE_DEFAULTS";
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn strict_storage_test_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(STRICT_STORAGE_TEST_ENV)
+            .ok()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Skip SQLCipher's memory security and full fsync for every database this
 /// process opens from now on, whatever options the open passes. Test support
 /// only: call it before the process opens its first database, since SQLCipher
@@ -2300,7 +2318,7 @@ pub(crate) fn use_production_storage_for_test_process() {
 fn test_process_storage_relaxed() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
-        TEST_PROCESS_STORAGE_RELAXED.load(Ordering::Acquire)
+        !strict_storage_test_enabled() && TEST_PROCESS_STORAGE_RELAXED.load(Ordering::Acquire)
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -4948,6 +4966,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(RELAXED_STORAGE_CHILD, "1")
+                .env_remove(STRICT_STORAGE_TEST_ENV)
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4997,6 +5016,81 @@ mod tests {
         let conn = store.lock().unwrap();
         assert_eq!(pragma_i64(&conn, "synchronous"), 1);
         assert_eq!(pragma_string(&conn, "cipher_memory_security"), "0");
+    }
+
+    const STRICT_STORAGE_CHILD: &str = "STORAGE_SQLITE_STRICT_STORAGE_CHILD";
+
+    /// When `MDK_STRICT_STORAGE_DEFAULTS=1` is set in a test process,
+    /// `relax_storage_for_test_process()` is ignored so SQLCipher memory
+    /// security and `synchronous=FULL` remain active.
+    #[test]
+    fn strict_storage_env_ignores_test_process_relaxation() {
+        if std::env::var_os(STRICT_STORAGE_CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "base::connection::tests::strict_storage_env_ignores_test_process_relaxation",
+                    "--nocapture",
+                ])
+                .env(STRICT_STORAGE_CHILD, "1")
+                .env(STRICT_STORAGE_TEST_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        relax_storage_for_test_process();
+        let mem = SqliteAccountStorage::in_memory_for_test().unwrap();
+        assert_eq!(
+            pragma_string(&mem.lock().unwrap(), "cipher_memory_security"),
+            "1"
+        );
+        drop(mem);
+        let key = SqlCipherKey::raw([0x42; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
+        let connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_sqlcipher_setup_event),
+        );
+        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
+            connection,
+            &key,
+            SqliteStorageOptions::default(),
+        )
+        .unwrap();
+        let hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        hardened.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_sqlcipher_setup_event),
+        );
+        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
+
+        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
+        assert_eq!(
+            statements.iter().filter(|step| **step == "key").count(),
+            2,
+            "{statements:?}"
+        );
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|step| **step == "cipher_memory_security")
+                .count(),
+            2,
+            "{statements:?}"
+        );
+        let conn = store.lock().unwrap();
+        assert_eq!(pragma_i64(&conn, "synchronous"), 2);
+        assert_eq!(pragma_string(&conn, "cipher_memory_security"), "1");
     }
 
     #[test]
