@@ -2,8 +2,8 @@ set shell := ["bash", "-cu"]
 
 diagnostics-features := "marmot-app/otlp-export,marmot-uniffi/otlp-export,marmot-c/otlp-export,wn-cli/otlp-export,agent-connector/otlp-export,marmot-app/product-analytics-export,marmot-uniffi/product-analytics-export,marmot-c/product-analytics-export,wn-cli/product-analytics-export,agent-connector/product-analytics-export,marmot-app/app-performance-telemetry,marmot-uniffi/app-performance-telemetry,marmot-c/app-performance-telemetry,wn-cli/app-performance-telemetry,agent-connector/app-performance-telemetry"
 test-features := "wn-cli/test-policy-overrides,cgka-engine/test-policy-overrides,cgka-engine/test-crash-hooks"
-simulator-dedicated-filter := "not binary(adversarial_reliability_campaigns) and not binary(policy_sweeps) and not binary(independent_reference_model) and not binary(lifecycle_model) and not binary(mutation_adequacy) and not binary(protocol_decision_gate) and not binary(process_orchestrator)"
-simulator-smoke-filter := simulator-dedicated-filter + " and not (binary(canonical_scenarios) & (test(=convergence_chaos_family_generates_specs_with_semantic_expectations) | test(=convergence_chaos_family_seed_changes_scenarios) | test(=convergence_e2e_delivery_family_runs_generated_variants) | test(=bounded_convergence_pressure_family_settles_every_seeded_permutation)))"
+simulator-dedicated-filter := "not (binary(convergence_verification) & not test(/^route_assurance::/) & not test(/^semantic_reduction::/)) and not binary(process_orchestrator)"
+simulator-smoke-filter := simulator-dedicated-filter + " and not (binary(simulator) & (test(=canonical_scenarios::convergence_chaos_family_generates_specs_with_semantic_expectations) | test(=canonical_scenarios::convergence_chaos_family_seed_changes_scenarios) | test(=canonical_scenarios::convergence_e2e_delivery_family_runs_generated_variants) | test(=canonical_scenarios::bounded_convergence_pressure_family_settles_every_seeded_permutation)))"
 
 simulator-process-filter := "test(=engine_app_runtime_and_process_adapters_reach_equivalent_public_state) | test(=process_kill_disconnect_reconnect_and_restart_agree_with_uninterrupted_execution) | test(=four_party_cross_route_recovery_app_runtime_matches_unified_route) | test(=four_party_cross_route_recovery_processes_match_unified_route)"
 
@@ -130,20 +130,20 @@ test-timing-ratchet *args:
 # stable `MDK_BENCH ...` lines separating chat-projection readiness from full
 # account-command readiness. Release profile so timings reflect shipped code.
 bench-startup:
-    cargo test --release -p marmot-app --test startup_scaling -- --ignored --nocapture --test-threads=1
+    cargo test --release -p marmot-app --test app -- startup_scaling:: --ignored --nocapture --test-threads=1
 
 # Create-DM scaling benchmark: cold-starts an account holding 300 and 1000
 # existing chats, times fresh one-peer DM creation, and prints stable
 # `MDK_BENCH ...` lines with group-create stage averages.
 bench-create-direct-message:
-    cargo test --release -p marmot-app --test create_dm_scaling -- --ignored --nocapture --test-threads=1
+    cargo test --release -p marmot-app --test app -- create_dm_scaling:: --ignored --nocapture --test-threads=1
 
 # Founding-image critical-path benchmark (mdk#1485): reports no-image,
 # typical-image, exact byte-limit, and stalled-Blossom rows. The successful
 # rows include the prior serialized-path model and the new canonical-create
 # response boundary as stable `MDK_BENCH ...` fields.
 bench-group-image-create:
-    cargo test --release -p marmot-app --test group_image_create -- --ignored --nocapture --test-threads=1
+    cargo test --release -p marmot-app --test app -- group_image_create:: --ignored --nocapture --test-threads=1
 
 # Storage-format v1 -> v2 operational benchmark (mdk#1414). Builds a
 # file-backed schema-v46 database with legacy Welcome-heavy rows, samples the
@@ -441,7 +441,7 @@ simulator-full: simulator-filter-contract
 # default, so the crate must not run wholesale under this feature.
 # Public app self-update journey with the maintenance quiet window and jitter zeroed.
 simulator-fast-maintenance:
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_interaction_journeys -E 'test(=public_app_11_manual_self_update_advances_every_member)'
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --locked --profile ci --test app_runtime_journeys -E 'test(=app_runtime_interaction_journeys::public_app_11_manual_self_update_advances_every_member)'
 
 # Production-policy public app catalog, including explicitly ignored journeys.
 app-stack-campaign out *args:
@@ -469,31 +469,31 @@ simulator-filter-contract:
         -E '{{simulator-smoke-filter}}' --message-format json | list_tests >"$work_dir/smoke"
     comm -23 "$work_dir/full" "$work_dir/smoke" >"$work_dir/actual"
     printf '%s\n' \
-        'cgka-conformance-simulator::canonical_scenarios::bounded_convergence_pressure_family_settles_every_seeded_permutation' \
-        'cgka-conformance-simulator::canonical_scenarios::convergence_chaos_family_generates_specs_with_semantic_expectations' \
-        'cgka-conformance-simulator::canonical_scenarios::convergence_chaos_family_seed_changes_scenarios' \
-        'cgka-conformance-simulator::canonical_scenarios::convergence_e2e_delivery_family_runs_generated_variants' \
+        'cgka-conformance-simulator::simulator::canonical_scenarios::bounded_convergence_pressure_family_settles_every_seeded_permutation' \
+        'cgka-conformance-simulator::simulator::canonical_scenarios::convergence_chaos_family_generates_specs_with_semantic_expectations' \
+        'cgka-conformance-simulator::simulator::canonical_scenarios::convergence_chaos_family_seed_changes_scenarios' \
+        'cgka-conformance-simulator::simulator::canonical_scenarios::convergence_e2e_delivery_family_runs_generated_variants' \
         >"$work_dir/expected"
     diff -u "$work_dir/expected" "$work_dir/actual"
 
 # Full adversarial reliability gate: all catalog families, test-policy A/B,
 # resource sweeps, sustained headline workloads, and the isolated process runner.
 adversarial-reliability-ci:
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test adversarial_reliability_campaigns --locked
-    cargo test -p cgka-conformance-simulator --features test-policy-overrides --test adversarial_reliability_campaigns --locked -- --ignored
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test policy_sweeps --locked
-    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test offline_catchup_family --locked -E 'test(=test_override_reproduces_256_row_capacity_refetch)'
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked -E 'test(/^adversarial_reliability_campaigns::/)'
+    cargo test -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked -- adversarial_reliability_campaigns:: --ignored
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test convergence_verification --locked -E 'test(/^policy_sweeps::/)'
+    cargo nextest run -p cgka-conformance-simulator --features test-policy-overrides --test simulator --locked -E 'test(=offline_catchup_family::test_override_reproduces_256_row_capacity_refetch)'
     rm -rf -- target/cgka-adversarial-reliability-ci
     cargo run -p cgka-conformance-simulator --features test-policy-overrides --bin cgka-conformance-campaign --locked -- --cases 1 --case-timeout-secs 300 --out target/cgka-adversarial-reliability-ci --storage file
 
 # Independent convergence model, lifecycle/fairness, mutation adequacy, and
 # protocol decision gates.
 convergence-verification-ci:
-    cargo nextest run -p cgka-conformance-simulator --test route_assurance --locked
-    cargo nextest run -p cgka-conformance-simulator --test independent_reference_model --locked
-    cargo nextest run -p cgka-conformance-simulator --test lifecycle_model --locked
-    cargo nextest run -p cgka-conformance-simulator --test mutation_adequacy --locked
-    cargo nextest run -p cgka-conformance-simulator --test protocol_decision_gate --locked
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^route_assurance::/)'
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^independent_reference_model::/)'
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^lifecycle_model::/)'
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^mutation_adequacy::/)'
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^protocol_decision_gate::/)'
     just tla-liveness
     just tla-liveness-counterexample
 
@@ -504,19 +504,19 @@ convergence-lane-policy:
 
 convergence-failure-corpus:
     cargo nextest run -p convergence-campaign-runner --test failure_corpus --locked
-    cargo nextest run -p cgka-conformance-simulator --test semantic_reduction --locked
+    cargo nextest run -p cgka-conformance-simulator --test convergence_verification --locked -E 'test(/^semantic_reduction::/)'
 
 # Run each post-fix regression through an independent exact selector. Nextest
 # exits nonzero when a selector matches no tests, so renames and deletions fail
 # closed instead of silently reporting a zero-test success.
 focused-convergence-regressions:
-    cargo nextest run -p cgka-engine --test fork_detection --locked -E 'test(=restarted_committer_without_source_anchor_halts_through_convergence)'
-    cargo nextest run -p cgka-engine --test fork_detection --locked -E 'test(=verified_welcome_repair_survives_the_next_convergence_drain)'
-    cargo nextest run -p cgka-engine --test record_write_atomicity --locked -E 'test(=leave_persistence_failure_rolls_back_every_transactional_write)'
+    cargo nextest run -p cgka-engine --test engine --locked -E 'test(=fork_detection::restarted_committer_without_source_anchor_halts_through_convergence)'
+    cargo nextest run -p cgka-engine --test engine --locked -E 'test(=fork_detection::verified_welcome_repair_survives_the_next_convergence_drain)'
+    cargo nextest run -p cgka-engine --test engine --locked -E 'test(=record_write_atomicity::leave_persistence_failure_rolls_back_every_transactional_write)'
     # #1365's armed epoch gap: arming durable epoch-gap debt wakes the recovery runner with no later traffic. The
     # old owner's tick test went with the old owner (#2660 phase 4).
     cargo nextest run -p marmot-app --lib --locked -E 'test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically)'
-    cargo nextest run -p cgka-engine --test fork_detection --locked -E 'test(=stale_commit_outside_rewind_horizon_is_not_treated_as_recoverable_fork)'
+    cargo nextest run -p cgka-engine --test engine --locked -E 'test(=fork_detection::stale_commit_outside_rewind_horizon_is_not_treated_as_recoverable_fork)'
 
 # Capability-level entry points used by the scheduled workflows. PR checks
 # remain split into separately named steps for useful failure attribution.
@@ -655,7 +655,7 @@ coverage:
     just coverage-conformance
 
 coverage-html:
-    cargo llvm-cov -p cgka-conformance-simulator --test canonical_scenarios --test proptest_invariants --test report_runner --ignore-filename-regex 'src/bin/' --html --open
+    cargo llvm-cov -p cgka-conformance-simulator --test simulator --test proptest_invariants --ignore-filename-regex 'src/bin/' --html --open
 
 coverage-traits:
     cargo llvm-cov -p cgka-traits --all-targets --summary-only
@@ -667,10 +667,10 @@ coverage-engine:
     cargo llvm-cov -p cgka-engine --all-targets --summary-only
 
 coverage-conformance:
-    cargo llvm-cov -p cgka-conformance-simulator --test canonical_scenarios --test proptest_invariants --test report_runner --ignore-filename-regex 'src/bin/' --summary-only
+    cargo llvm-cov -p cgka-conformance-simulator --test simulator --test proptest_invariants --ignore-filename-regex 'src/bin/' --summary-only
 
 coverage-conformance-html:
-    cargo llvm-cov -p cgka-conformance-simulator --test canonical_scenarios --test proptest_invariants --test report_runner --ignore-filename-regex 'src/bin/' --html --open
+    cargo llvm-cov -p cgka-conformance-simulator --test simulator --test proptest_invariants --ignore-filename-regex 'src/bin/' --html --open
 
 dead-code-audit:
     @rg -n '#\[allow\(([^]]*dead_code|dead_code)' crates docs plans Cargo.toml || true

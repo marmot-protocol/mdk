@@ -15,7 +15,7 @@ and how lemmas map to Rust tests.
 | `README.md` | Human explanation of what the model proves and how proofs map to tests. |
 
 Rust consumers: `crates/cgka-conformance-simulator/src/policy_cases.rs`, `src/bin/cgka-policy-casegen.rs`,
-`tests/generated_policy_cases.rs`, and `tests/policy_case_tamarin_drift.rs` (generated `Init_Generated_Family_*` rules
+`tests/simulator/generated_policy_cases.rs`, and `tests/simulator/policy_case_tamarin_drift.rs` (generated `Init_Generated_Family_*` rules
 and `generated_*_executable` lemmas must match the committed model).
 
 ## Rules
@@ -28,7 +28,7 @@ and `generated_*_executable` lemmas must match the committed model).
   one category.
 - Keep the README selector order in step with `crates/cgka-engine/src/convergence.rs`.
 - If `policy_cases.json` changes, run `just policy-casegen` and
-  `cargo test -p cgka-conformance-simulator --test generated_policy_cases --test policy_case_tamarin_drift`.
+  `cargo nextest run -p cgka-conformance-simulator --test simulator -E 'test(/^generated_policy_cases::/) | test(/^policy_case_tamarin_drift::/)'`.
 - If the `.spthy` file changes, run `just tamarin` (requires `tamarin-prover` on `PATH`; warnings fail the target).
 
 ## Boundaries

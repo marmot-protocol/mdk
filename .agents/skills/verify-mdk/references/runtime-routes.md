@@ -12,9 +12,9 @@ source-checked starting points, not recipes exercised by that validation.
 
 | Requested behavior | Starting point | Acceptance evidence and limits |
 | --- | --- | --- |
-| Public messaging, invite, removal, and continuing communication | `crates/cgka-conformance-simulator/tests/app_runtime_journeys.rs`; `crates/cgka-conformance-simulator/APP_SCENARIO_INVENTORY.md` in that crate | Public journeys 01, 03, and 04. Default app harness uses separate participant processes, private SQLCipher roots, and a separate local relay. This does not exercise CLI parsing, native app UI, or public-relay deployment limits. |
+| Public messaging, invite, removal, and continuing communication | `crates/cgka-conformance-simulator/tests/app_runtime_journeys/main.rs`; `crates/cgka-conformance-simulator/APP_SCENARIO_INVENTORY.md` in that crate | Public journeys 01, 03, and 04. Default app harness uses separate participant processes, private SQLCipher roots, and a separate local relay. This does not exercise CLI parsing, native app UI, or public-relay deployment limits. |
 | Orderly restart and small offline backlog | Same binary, journeys 05 and 06; `crates/cgka-conformance-simulator/APP_PATH_COVERAGE.md` | Inspect exact timelines/state and continued communication across the selected offline/reopen sequence. Read the actual steps: do not describe orderly shutdown as an abrupt crash or a repair-driven journey as autonomous recovery. |
-| Abrupt process kills or scheduled relay faults | `crates/cgka-conformance-simulator/RUNNING_CAMPAIGNS.md`, `crates/cgka-conformance-simulator/tests/app_generated_variance.rs`, `crates/cgka-conformance-simulator/tests/process_orchestrator.rs` | Select the documented fault-capable route and inspect kill/reopen or socket-cut observations. Action-boundary kills do not establish mid-transaction crash behavior. Broader campaigns remain subject to local-run limits. |
+| Abrupt process kills or scheduled relay faults | `crates/cgka-conformance-simulator/RUNNING_CAMPAIGNS.md`, `crates/cgka-conformance-simulator/tests/app_runtime_journeys/app_generated_variance.rs`, `crates/cgka-conformance-simulator/tests/process_orchestrator.rs` | Select the documented fault-capable route and inspect kill/reopen or socket-cut observations. Action-boundary kills do not establish mid-transaction crash behavior. Broader campaigns remain subject to local-run limits. |
 | CLI commands, JSON, and daemon lifecycle/forwarding | `crates/cli/AGENTS.md`, `crates/cli/tests/cli.rs`, `crates/cli/README.md` | Actual `wn`/`wnd` commands and their effects. The quick CLI smoke uses test-policy overrides and a mock relay; it is not production-timing or native-app acceptance. |
 | Exact engine-private state, persistence, or wire contracts | Nearest engine/storage/peeler `AGENTS.md`; simulator `crates/cgka-conformance-simulator/SCENARIOS.md` and `crates/cgka-conformance-simulator/PROPERTY_TESTS.md` | Use the real owner and the cheapest adequate harness. Public projections cannot stand in for private dispositions, wire-byte assertions, or exact MLS state. |
 | C ABI or generated-language behavior | `crates/marmot-c/AGENTS.md`, `crates/marmot-uniffi/AGENTS.md`, their binding smoke recipes | Execute the binding boundary relevant to the claim. A Rust conversion test does not establish a generated Swift/Kotlin ABI or device lifecycle. Follow platform prerequisites and existing bindings documentation. |
@@ -28,7 +28,7 @@ scenarios between adapters without dropping expectations.
 ## Public journey recipe
 
 Run from the repository root. Choose one of these exact test names after
-reading its acceptance conditions in `crates/cgka-conformance-simulator/tests/app_runtime_journeys.rs`:
+reading its acceptance conditions in `crates/cgka-conformance-simulator/tests/app_runtime_journeys/main.rs`:
 
 - `public_app_01_bidirectional_messaging`
 - `public_app_03_late_join_and_messaging`

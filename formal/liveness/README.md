@@ -65,7 +65,7 @@ reconciliation, epoch-gap visits, retained-send wakes, and Welcome retries on op
 The Rust/Stateright mirror is
 [`crates/cgka-conformance-simulator/src/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/src/lifecycle_model.rs),
 tested by
-[`crates/cgka-conformance-simulator/tests/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/tests/lifecycle_model.rs).
+[`crates/cgka-conformance-simulator/tests/convergence_verification/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/tests/convergence_verification/lifecycle_model.rs).
 It is the trace/action-identity bridge, not the authority for infinite-run liveness. Stable ids such as
 `model-step-0:self_update` project into canonical Scenario IR, and a test checks that the committed counterexample
 compiles to the same action sequence.

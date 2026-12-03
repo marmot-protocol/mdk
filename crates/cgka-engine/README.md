@@ -245,8 +245,8 @@ dispositions.
 messages; at each size Bob makes five self-update commits and each is timed from Alice's ingest until her epoch matches:
 
 ```sh
-cargo test -p cgka-engine --release --test apply_history_cost -- --ignored --nocapture
-APPLY_AGE_COMMITS=6 cargo test -p cgka-engine --release --test apply_history_cost -- --ignored --nocapture
+cargo test -p cgka-engine --release --test engine apply_history_cost:: -- --ignored --nocapture
+APPLY_AGE_COMMITS=6 cargo test -p cgka-engine --release --test engine apply_history_cost:: -- --ignored --nocapture
 ```
 
 `APPLY_AGE_COMMITS=6` ages the history below the five-commit rewind horizon first, the common case for a long-lived

@@ -131,8 +131,8 @@ SPECIALIST_EXACT_PATHS = {
     ".github/workflows/simulator-nightly.yml",
     "Dockerfile.convergence-campaign",
     "crates/cgka-conformance-simulator/src/policy_cases.rs",
-    "crates/cgka-conformance-simulator/tests/generated_policy_cases.rs",
-    "crates/cgka-conformance-simulator/tests/policy_case_tamarin_drift.rs",
+    "crates/cgka-conformance-simulator/tests/simulator/generated_policy_cases.rs",
+    "crates/cgka-conformance-simulator/tests/simulator/policy_case_tamarin_drift.rs",
     "docs/marmot-architecture/convergence-constant-inventory.txt",
     "scripts/check_c_binding_parity.py",
     "scripts/check_campaign_toolchain.sh",
@@ -254,8 +254,8 @@ def classify(paths: list[str], *, force_all: bool = False) -> dict[str, bool]:
         in {
             "Justfile",
             "crates/cgka-conformance-simulator/src/policy_cases.rs",
-            "crates/cgka-conformance-simulator/tests/generated_policy_cases.rs",
-            "crates/cgka-conformance-simulator/tests/policy_case_tamarin_drift.rs",
+            "crates/cgka-conformance-simulator/tests/simulator/generated_policy_cases.rs",
+            "crates/cgka-conformance-simulator/tests/simulator/policy_case_tamarin_drift.rs",
         }
         for path in normalized
     )

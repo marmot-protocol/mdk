@@ -42,28 +42,28 @@
     "crates/cgka-conformance-simulator/src/scenario_input_ledger.rs": {
       "sleep": 1
     },
-    "crates/cgka-conformance-simulator/tests/app_history_repair_diagnostic.rs": {
-      "sleep": 2
-    },
-    "crates/cgka-conformance-simulator/tests/app_large_group.rs": {
+    "crates/cgka-conformance-simulator/tests/app_runtime_journeys/app_runtime_adapter.rs": {
       "sleep": 1
     },
-    "crates/cgka-conformance-simulator/tests/app_runtime_adapter.rs": {
-      "sleep": 1
-    },
-    "crates/cgka-conformance-simulator/tests/app_runtime_interaction_journeys.rs": {
+    "crates/cgka-conformance-simulator/tests/app_runtime_journeys/app_runtime_interaction_journeys.rs": {
       "sleep": 8
     },
-    "crates/cgka-conformance-simulator/tests/app_runtime_journeys.rs": {
+    "crates/cgka-conformance-simulator/tests/app_runtime_journeys/main.rs": {
       "sleep": 2
     },
-    "crates/cgka-conformance-simulator/tests/issue_494_admin_promote_delivery.rs": {
-      "sleep": 3
+    "crates/cgka-conformance-simulator/tests/simulator/app_history_repair_diagnostic.rs": {
+      "sleep": 2
     },
-    "crates/cgka-conformance-simulator/tests/node_protocol.rs": {
+    "crates/cgka-conformance-simulator/tests/simulator/app_large_group.rs": {
       "sleep": 1
     },
-    "crates/cgka-conformance-simulator/tests/sqlite_storage_modes.rs": {
+    "crates/cgka-conformance-simulator/tests/simulator/issue_494_admin_promote_delivery.rs": {
+      "sleep": 3
+    },
+    "crates/cgka-conformance-simulator/tests/simulator/node_protocol.rs": {
+      "sleep": 1
+    },
+    "crates/cgka-conformance-simulator/tests/simulator/sqlite_storage_modes.rs": {
       "sleep": 1
     },
     "crates/cgka-conformance-simulator/tests/support/recovery_runner_proofs.rs": {
@@ -75,19 +75,19 @@
     "crates/cgka-engine/src/deadline.rs": {
       "short_timeout": 2
     },
-    "crates/cgka-engine/tests/apply_history_cost.rs": {
+    "crates/cgka-engine/tests/engine/apply_history_cost.rs": {
       "sleep": 2
     },
-    "crates/cgka-engine/tests/deferred_peel_lifecycle.rs": {
+    "crates/cgka-engine/tests/engine/deferred_peel_lifecycle.rs": {
       "short_timeout": 1
     },
-    "crates/cgka-engine/tests/group_creation.rs": {
+    "crates/cgka-engine/tests/engine/group_creation.rs": {
       "sleep": 1
     },
-    "crates/cgka-engine/tests/publish_lifecycle.rs": {
+    "crates/cgka-engine/tests/engine/publish_lifecycle.rs": {
       "sleep": 1
     },
-    "crates/cgka-engine/tests/record_write_atomicity.rs": {
+    "crates/cgka-engine/tests/engine/record_write_atomicity.rs": {
       "sleep": 2
     },
     "crates/cli/src/daemon/tests.rs": {
@@ -331,19 +331,25 @@
     "crates/marmot-app/src/user_blocks.rs": {
       "short_timeout": 1
     },
-    "crates/marmot-app/tests/audit_logs.rs": {
+    "crates/marmot-app/tests/app/audit_logs.rs": {
       "sleep": 5
     },
-    "crates/marmot-app/tests/create_dm_scaling.rs": {
+    "crates/marmot-app/tests/app/create_dm_scaling.rs": {
       "sleep": 1
     },
-    "crates/marmot-app/tests/cursor_persistence.rs": {
+    "crates/marmot-app/tests/app/cursor_persistence.rs": {
       "sleep": 2
     },
-    "crates/marmot-app/tests/epoch_stall_backfill_audit.rs": {
+    "crates/marmot-app/tests/app/epoch_stall_backfill_audit.rs": {
       "sleep": 7
     },
-    "crates/marmot-app/tests/next_event_backfill.rs": {
+    "crates/marmot-app/tests/app/next_event_backfill.rs": {
+      "sleep": 1
+    },
+    "crates/marmot-app/tests/app/startup_hydration.rs": {
+      "sleep": 1
+    },
+    "crates/marmot-app/tests/app/stickers.rs": {
       "sleep": 1
     },
     "crates/marmot-app/tests/relay_runtime.rs": {
@@ -358,12 +364,6 @@
     },
     "crates/marmot-app/tests/relay_telemetry_otlp.rs": {
       "short_timeout": 1
-    },
-    "crates/marmot-app/tests/startup_hydration.rs": {
-      "sleep": 1
-    },
-    "crates/marmot-app/tests/stickers.rs": {
-      "sleep": 1
     },
     "crates/marmot-c/tests/secret_store_client.rs": {
       "sleep": 1

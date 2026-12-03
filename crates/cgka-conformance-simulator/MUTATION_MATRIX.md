@@ -1,7 +1,7 @@
 # Convergence mutation matrix
 
 All mutants are simulator-only alternate rules over minimal deterministic
-witnesses. `tests/mutation_adequacy.rs` requires every row to change the adopted
+witnesses. `tests/convergence_verification/mutation_adequacy.rs` requires every row to change the adopted
 observation and keeps this table exactly aligned with the executable catalog.
 
 | Mutation id | Changed rule | Primary killing layer | Production-shaped sentinel |

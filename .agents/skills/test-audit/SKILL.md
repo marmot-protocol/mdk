@@ -145,7 +145,7 @@ the tests do.
   template that the same fresh open migrated and turns off SQLCipher memory
   security, so tests that assert production settings
   (`crates/storage-sqlite/tests/test_support_defaults.rs`) and the encrypted
-  rail (`crates/cgka-engine/tests/sqlite_storage.rs`) keep their own stores.
+  rail (`crates/cgka-engine/tests/engine/sqlite_storage.rs`) keep their own stores.
 - **Fault, observation and replay seams:** a feature that serves a contract
   no public boundary can reach, such as `test-crash-hooks` (a crash between
   two writes), `test-conformance-snapshot` (a parked convergence pass's

@@ -130,7 +130,7 @@ MDK PR.
 | App settings, file identities, listing | [`crates/marmot-app/src/lib.rs`](../../crates/marmot-app/src/lib.rs), [`crates/marmot-app/src/config.rs`](../../crates/marmot-app/src/config.rs), [`crates/storage-sqlite/src/shared.rs`](../../crates/storage-sqlite/src/shared.rs) |
 | Runtime tracker scheduling | [`crates/marmot-app/src/runtime/`](../../crates/marmot-app/src/runtime) |
 | UniFFI bridge | [`crates/marmot-uniffi/src/lib.rs`](../../crates/marmot-uniffi/src/lib.rs), [`crates/marmot-uniffi/src/conversions/`](../../crates/marmot-uniffi/src/conversions) |
-| Tests | [`crates/marmot-forensics/src/audit.rs`](../../crates/marmot-forensics/src/audit.rs), [`crates/cgka-engine/tests/audit_log.rs`](../../crates/cgka-engine/tests/audit_log.rs), [`crates/marmot-app/tests/audit_logs.rs`](../../crates/marmot-app/tests/audit_logs.rs) |
+| Tests | [`crates/marmot-forensics/src/audit.rs`](../../crates/marmot-forensics/src/audit.rs), [`crates/cgka-engine/tests/engine/audit_log.rs`](../../crates/cgka-engine/tests/engine/audit_log.rs), [`crates/marmot-app/tests/app/audit_logs.rs`](../../crates/marmot-app/tests/app/audit_logs.rs) |
 
 ## Enablement and lifecycle
 
@@ -1931,8 +1931,8 @@ Focused checks for this surface:
 
 ```sh
 cargo test -p marmot-forensics
-cargo test -p cgka-engine --test audit_log
-cargo test -p marmot-app --test audit_logs
+cargo test -p cgka-engine --test engine audit_log::
+cargo test -p marmot-app --test app audit_logs::
 ```
 
 The wider repo checks are still:
