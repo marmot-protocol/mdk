@@ -678,3 +678,126 @@ fn corpora_and_minimizer_enforce_bounds_and_privacy_checks() {
     });
     assert_eq!(min, b"BADA");
 }
+
+#[test]
+fn privacy_check_scans_markdown_and_hidden_files_under_corpus() {
+    for rel_name in ["notes.md", ".hidden-marker"] {
+        let dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-corpus-scan-")
+            .tempdir()
+            .expect("create corpus tempdir");
+        let file = dir.path().join(rel_name);
+        std::fs::write(&file, b"synthetic marker nsec1leaked").expect("write test corpus file");
+        let errs = check_corpus_path(dir.path())
+            .expect_err("privacy check must scan markdown and hidden files under corpus root");
+        assert!(
+            errs.iter().any(|msg| msg.contains("nsec1")),
+            "expected sensitive marker violation for {rel_name}, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn report_privacy_check_enforces_schema_types_and_value_constraints() {
+    let valid_ok = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "nostr_peeler",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 100,
+        "elapsed_ms": 250,
+        "status": "ok",
+    })
+    .to_string();
+    assert!(check_report_json(&valid_ok).is_ok());
+
+    let valid_sha = "a".repeat(64);
+    let valid_failed = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "mls_ingest",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 10,
+        "elapsed_ms": 50,
+        "status": "failed",
+        "failure": {
+            "input_sha256": valid_sha,
+            "input_len": 12,
+            "error_class": "panic_runtime",
+        },
+    })
+    .to_string();
+    assert!(check_report_json(&valid_failed).is_ok());
+
+    let string_failure = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "nostr_peeler",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 100,
+        "elapsed_ms": 250,
+        "status": "ok",
+        "failure": "free-form text",
+    })
+    .to_string();
+    assert!(check_report_json(&string_failure).is_err());
+
+    let freeform_target = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "free-form text",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 100,
+        "elapsed_ms": 250,
+        "status": "ok",
+    })
+    .to_string();
+    assert!(check_report_json(&freeform_target).is_err());
+
+    let bad_error_class = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "mls_ingest",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 10,
+        "elapsed_ms": 50,
+        "status": "failed",
+        "failure": {
+            "input_sha256": valid_sha,
+            "input_len": 12,
+            "error_class": "free-form panic message",
+        },
+    })
+    .to_string();
+    assert!(check_report_json(&bad_error_class).is_err());
+
+    let failed_without_failure = serde_json::json!({
+        "schema_version": 1,
+        "mode": "replay",
+        "target": "mls_ingest",
+        "engine_version": "0.21.0-dev",
+        "seed": 0,
+        "workers": 1,
+        "corpus_seeds": 4,
+        "iterations": 4,
+        "elapsed_ms": 5,
+        "status": "failed",
+    })
+    .to_string();
+    assert!(check_report_json(&failed_without_failure).is_err());
+}

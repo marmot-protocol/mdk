@@ -9,6 +9,8 @@ description = "Bounded native fuzzing harnesses, synthetic seed corpora, and tri
 [[bin]]
 name = "marmot-fuzz"
 path = "src/bin/marmot-fuzz.rs"
+# All tests live under `fuzz/tests/` and lib tests; keep the CLI binary test-free (#3968).
+test = false
 
 [dependencies]
 base64.workspace = true
@@ -32,3 +34,6 @@ storage-sqlite = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio.workspace = true
 transport-nostr-peeler.workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true

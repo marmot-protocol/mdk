@@ -42,6 +42,19 @@ pub struct SanitizedReport {
     pub failure: Option<SanitizedFailure>,
 }
 
+const REPORT_REQUIRED_KEYS: &[&str] = &[
+    "schema_version",
+    "mode",
+    "target",
+    "engine_version",
+    "seed",
+    "workers",
+    "corpus_seeds",
+    "iterations",
+    "elapsed_ms",
+    "status",
+];
+
 const REPORT_ALLOWED_KEYS: &[&str] = &[
     "schema_version",
     "mode",
@@ -57,6 +70,28 @@ const REPORT_ALLOWED_KEYS: &[&str] = &[
 ];
 
 const FAILURE_ALLOWED_KEYS: &[&str] = &["input_sha256", "input_len", "error_class"];
+
+const ALLOWED_MODES: &[&str] = &["replay", "fuzz"];
+const ALLOWED_TARGETS: &[&str] = &[
+    "all",
+    "nostr_peeler",
+    "mls_ingest",
+    "marmot_media_events",
+    "uniffi_media",
+];
+const ALLOWED_STATUSES: &[&str] = &["ok", "failed"];
+const ALLOWED_ERROR_CLASSES: &[&str] = &[
+    "panic_non_string",
+    "panic_bounds_check",
+    "panic_arithmetic_overflow",
+    "panic_unwrap",
+    "panic_invariant_assertion",
+    "panic_utf8_boundary",
+    "panic_allocation",
+    "panic_runtime",
+    "timeout",
+    "worker_aborted",
+];
 
 const SENSITIVE_MARKERS: &[&str] = &[
     "nsec1",
@@ -212,9 +247,6 @@ fn check_path_with_limit(
                 stack.push(entry_path);
                 continue;
             }
-            if is_ignored_corpus_file(&entry_path) {
-                continue;
-            }
             match check_path_with_limit(&entry_path, max_bytes, limit_name) {
                 Ok(count) => checked += count,
                 Err(errs) => violations.extend(errs),
@@ -253,17 +285,125 @@ pub fn check_report_json(raw: &str) -> Result<(), Vec<String>> {
             violations.push(format!("unexpected report key '{key}'"));
         }
     }
-    if let Some(failure) = obj.get("failure").and_then(serde_json::Value::as_object) {
-        for key in failure.keys() {
-            if !FAILURE_ALLOWED_KEYS.contains(&key.as_str()) {
-                violations.push(format!("unexpected failure key '{key}'"));
+    for req in REPORT_REQUIRED_KEYS {
+        if !obj.contains_key(*req) {
+            violations.push(format!("missing required report key '{req}'"));
+        }
+    }
+    if obj
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        violations.push("report schema_version must equal 1".to_owned());
+    }
+    check_enum_string_field(obj, "mode", ALLOWED_MODES, &mut violations);
+    check_enum_string_field(obj, "target", ALLOWED_TARGETS, &mut violations);
+    check_engine_version_field(obj, &mut violations);
+    for int_key in [
+        "seed",
+        "workers",
+        "corpus_seeds",
+        "iterations",
+        "elapsed_ms",
+    ] {
+        if obj
+            .get(int_key)
+            .and_then(serde_json::Value::as_u64)
+            .is_none()
+        {
+            violations.push(format!(
+                "report field '{int_key}' must be an unsigned integer"
+            ));
+        }
+    }
+    check_enum_string_field(obj, "status", ALLOWED_STATUSES, &mut violations);
+    let status = obj.get("status").and_then(serde_json::Value::as_str);
+
+    match obj.get("failure") {
+        None | Some(serde_json::Value::Null) => {
+            if status == Some("failed") {
+                violations.push("failed report must include a failure object".to_owned());
             }
+        }
+        Some(serde_json::Value::Object(failure)) => {
+            if status == Some("ok") {
+                violations.push("ok report must not include a failure object".to_owned());
+            }
+            for key in failure.keys() {
+                if !FAILURE_ALLOWED_KEYS.contains(&key.as_str()) {
+                    violations.push(format!("unexpected failure key '{key}'"));
+                }
+            }
+            for req in FAILURE_ALLOWED_KEYS {
+                if !failure.contains_key(*req) {
+                    violations.push(format!("missing required failure key '{req}'"));
+                }
+            }
+            let valid_sha = failure
+                .get("input_sha256")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| {
+                    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                });
+            if !valid_sha {
+                violations.push(
+                    "failure.input_sha256 must be a 64-character lowercase hex digest".to_owned(),
+                );
+            }
+            if failure
+                .get("input_len")
+                .and_then(serde_json::Value::as_u64)
+                .is_none()
+            {
+                violations.push("failure.input_len must be an unsigned integer".to_owned());
+            }
+            if !failure
+                .get("error_class")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| ALLOWED_ERROR_CLASSES.contains(&s))
+            {
+                violations.push("failure.error_class must be an allowed error class".to_owned());
+            }
+        }
+        Some(_) => {
+            violations.push("report field 'failure' must be an object or null".to_owned());
         }
     }
     if violations.is_empty() {
         Ok(())
     } else {
         Err(violations)
+    }
+}
+
+fn check_enum_string_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    allowed: &[&str],
+    violations: &mut Vec<String>,
+) {
+    match obj.get(key).and_then(serde_json::Value::as_str) {
+        Some(val) if allowed.contains(&val) => {}
+        _ => violations.push(format!("report field '{key}' has invalid value")),
+    }
+}
+
+fn check_engine_version_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    violations: &mut Vec<String>,
+) {
+    let valid = obj
+        .get("engine_version")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+        });
+    if !valid {
+        violations.push("report field 'engine_version' has invalid format".to_owned());
     }
 }
 

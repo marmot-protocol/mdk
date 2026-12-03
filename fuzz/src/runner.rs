@@ -471,23 +471,15 @@ where
 
         if let Some((failure, bytes)) = first_failure {
             kill_all_active(&mut active_workers);
-            let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
-            let crash_path =
-                save_crash_artifact(&config.artifact_dir, config.target, &failure, &bytes)?;
-            let report = SanitizedReport {
-                schema_version: 1,
-                mode: "fuzz".to_owned(),
-                target: config.target.as_str().to_owned(),
-                engine_version: engine_version().to_owned(),
-                seed: config.seed,
+            return finalize_worker_failure(
+                config,
                 workers,
                 corpus_seeds,
-                iterations: total_iterations.max(1),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                status: "failed".to_owned(),
-                failure: Some(failure),
-            };
-            return Ok((report, Some(crash_path)));
+                started,
+                &active_workers,
+                failure,
+                &bytes,
+            );
         }
 
         if !any_running {
@@ -541,12 +533,31 @@ where
             }
 
             // Running workers made recent per-input progress and simply
-            // reached the campaign wall-clock bound cleanly.
+            // reached the campaign wall-clock bound cleanly. Still preserve any
+            // failure written by a worker before cleanup killed it.
             kill_all_active(&mut active_workers);
+            let mut late_failure: Option<(SanitizedFailure, Vec<u8>)> = None;
             for worker in &mut active_workers {
                 if let Some(outcome) = read_worker_outcome(&worker.result_path) {
                     worker.iterations = worker.iterations.max(outcome.iterations);
+                    if late_failure.is_none()
+                        && let Some(failure) = outcome.failure
+                    {
+                        let bytes = read_bounded_inflight(&worker.inflight_path);
+                        late_failure = Some((failure, bytes));
+                    }
                 }
+            }
+            if let Some((failure, bytes)) = late_failure {
+                return finalize_worker_failure(
+                    config,
+                    workers,
+                    corpus_seeds,
+                    started,
+                    &active_workers,
+                    failure,
+                    &bytes,
+                );
             }
             let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
             let report = SanitizedReport {
@@ -642,10 +653,7 @@ pub fn run_fuzz_worker(spec: &WorkerLaunchSpec) -> Result<bool, String> {
             buf.truncate(MAX_INPUT_BYTES);
         }
 
-        let _ = inflight_file.seek(SeekFrom::Start(0));
-        let _ = inflight_file.write_all(&buf);
-        let _ = inflight_file.set_len(buf.len() as u64);
-        let _ = inflight_file.flush();
+        write_inflight_input(&mut inflight_file, &buf, &spec.inflight_path)?;
 
         let current_step = executed + 1;
         write_progress_record(&mut progress_file, current_step, executed);
@@ -707,6 +715,66 @@ fn kill_all_active(workers: &mut [ActiveWorker]) {
             let _ = child.wait();
         }
     }
+}
+
+/// Persist the current fuzz candidate to the worker's in-flight file before
+/// recording step progress or executing the target.
+pub fn write_inflight_input(
+    file: &mut File,
+    bytes: &[u8],
+    inflight_path: &Path,
+) -> Result<(), String> {
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        format!(
+            "seek private inflight file {}: {err}",
+            inflight_path.display()
+        )
+    })?;
+    file.write_all(bytes).map_err(|err| {
+        format!(
+            "write private inflight file {}: {err}",
+            inflight_path.display()
+        )
+    })?;
+    file.set_len(bytes.len() as u64).map_err(|err| {
+        format!(
+            "truncate private inflight file {}: {err}",
+            inflight_path.display()
+        )
+    })?;
+    file.flush().map_err(|err| {
+        format!(
+            "flush private inflight file {}: {err}",
+            inflight_path.display()
+        )
+    })
+}
+
+fn finalize_worker_failure(
+    config: &FuzzConfig,
+    workers: usize,
+    corpus_seeds: usize,
+    started: Instant,
+    active_workers: &[ActiveWorker],
+    failure: SanitizedFailure,
+    bytes: &[u8],
+) -> Result<(SanitizedReport, Option<PathBuf>), String> {
+    let total_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
+    let crash_path = save_crash_artifact(&config.artifact_dir, config.target, &failure, bytes)?;
+    let report = SanitizedReport {
+        schema_version: 1,
+        mode: "fuzz".to_owned(),
+        target: config.target.as_str().to_owned(),
+        engine_version: engine_version().to_owned(),
+        seed: config.seed,
+        workers,
+        corpus_seeds,
+        iterations: total_iterations.max(1),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        status: "failed".to_owned(),
+        failure: Some(failure),
+    };
+    Ok((report, Some(crash_path)))
 }
 
 fn read_worker_outcome(path: &Path) -> Option<WorkerOutcome> {

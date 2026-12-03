@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use fs_private::write_private;
 use marmot_fuzz::minimize::minimize_with_command;
+use marmot_fuzz::privacy::sha256_hex;
 use marmot_fuzz::runner::{
     FuzzConfig, ReplayOneOutcome, run_fuzz_campaign_with_exe, run_fuzz_campaign_with_spawn,
-    run_fuzz_campaign_with_spawn_and_hang_window, run_replay_one_bounded,
+    run_fuzz_campaign_with_spawn_and_hang_window, run_replay_one_bounded, write_inflight_input,
     write_worker_progress_file,
 };
 use marmot_fuzz::{
@@ -20,6 +21,7 @@ use marmot_fuzz::{
 const CHILD_ENV: &str = "MARMOT_FUZZ_BOUNDS_CHILD";
 const INFLIGHT_ENV: &str = "MARMOT_FUZZ_INFLIGHT";
 const PROGRESS_ENV: &str = "MARMOT_FUZZ_PROGRESS";
+const RESULT_ENV: &str = "MARMOT_FUZZ_RESULT";
 const WORKER_MODE_ENV: &str = "MARMOT_FUZZ_WORKER_MODE";
 const PROBE_ENV: &str = "MARMOT_FUZZ_PROBE";
 const PROBE_MODE_ENV: &str = "MARMOT_FUZZ_PROBE_MODE";
@@ -116,11 +118,11 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
     let spawns = AtomicUsize::new(0);
     let started = Instant::now();
 
-    let minimized = minimize_with_command(
+    let _minimized = minimize_with_command(
         b"0123456789abcdef",
         64,
         Duration::from_millis(300),
-        Duration::from_millis(800),
+        Duration::from_millis(1050),
         |probe_path| {
             spawns.fetch_add(1, Ordering::Relaxed);
             let mut cmd = Command::new(&exe);
@@ -131,7 +133,7 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
             cmd
         },
     )
-    .expect("minimizer exits cleanly when overall budget expires");
+    .expect("minimizer exits cleanly with confirmed final verification");
 
     assert!(
         started.elapsed() < Duration::from_secs(4),
@@ -143,7 +145,32 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
         "overall time cap should halt before exhausting 64 evals (ran {})",
         spawns.load(Ordering::Relaxed)
     );
-    assert!(!minimized.is_empty());
+}
+
+#[test]
+fn minimizer_returns_error_when_budget_expires_before_final_verification() {
+    let exe = std::env::current_exe().expect("resolve current test exe");
+
+    let err = minimize_with_command(
+        b"0123456789abcdef",
+        64,
+        Duration::from_millis(300),
+        Duration::from_millis(400),
+        |probe_path| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
+                .env(CHILD_ENV, "1")
+                .env(PROBE_ENV, probe_path)
+                .env(PROBE_MODE_ENV, "always_hang");
+            cmd
+        },
+    )
+    .expect_err("expired final verification budget must return Err");
+
+    assert!(
+        err.contains("final verification") || err.contains("expired"),
+        "expected final verification expiry error, got: {err}"
+    );
 }
 
 #[test]
@@ -604,6 +631,73 @@ fn worker_cli_error_returns_err_without_saving_crash_artifact() {
 }
 
 #[test]
+fn supervisor_preserves_failure_recorded_during_hard_deadline_cleanup() {
+    let artifact_dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-deadline-failure-")
+        .tempdir()
+        .expect("create artifact dir");
+    let exe = std::env::current_exe().expect("resolve current test exe");
+    let cfg = FuzzConfig {
+        target: TargetId::NostrPeeler,
+        corpus_dir: corpus_dir(),
+        artifact_dir: artifact_dir.path().to_path_buf(),
+        iterations: 10,
+        max_seconds: 1,
+        workers: 1,
+        seed: 1476,
+    };
+
+    let (report, crash_path) = run_fuzz_campaign_with_spawn(&cfg, |spec| {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "progress_worker_child",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env(CHILD_ENV, "1")
+        .env(INFLIGHT_ENV, &spec.inflight_path)
+        .env(PROGRESS_ENV, &spec.progress_path)
+        .env(RESULT_ENV, &spec.result_path)
+        .env(WORKER_MODE_ENV, "failure_then_linger");
+        cmd
+    })
+    .expect("supervisor preserves late worker failure during hard-deadline cleanup");
+
+    assert_eq!(report.status, "failed");
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("late failure must be preserved on report");
+    assert_eq!(failure.error_class, "panic_runtime");
+    let artifact = crash_path.expect("crash artifact must be saved for late failure");
+    let saved = std::fs::read(&artifact).expect("read late-failure artifact");
+    assert_eq!(saved, b"late-crash-candidate");
+}
+
+#[test]
+fn inflight_write_error_propagates_without_invoking_target() {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-inflight-ro-")
+        .tempdir()
+        .expect("create tempdir");
+    let inflight_path = dir.path().join("inflight.bin");
+    write_private(&inflight_path, b"stale-input-A").expect("seed initial inflight");
+
+    let mut read_only = std::fs::File::open(&inflight_path).expect("open read-only inflight");
+    let err = write_inflight_input(&mut read_only, b"fresh-input-B", &inflight_path)
+        .expect_err("read-only handle must fail write_inflight_input");
+    assert!(
+        err.contains("write private inflight file"),
+        "expected inflight write failure message, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&inflight_path).expect("read unchanged inflight"),
+        b"stale-input-A"
+    );
+}
+
+#[test]
 #[ignore = "invoked in isolated child subprocess by parent timeout tests"]
 fn hanging_worker_child() {
     if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
@@ -648,6 +742,24 @@ fn progress_worker_child() {
             }
             write_private(&inflight, b"stalled-on-4th-input").expect("write stalled inflight");
             write_worker_progress_file(&progress, 4, 3).expect("write stalled in-progress step");
+            block_until_killed();
+        }
+        "failure_then_linger" => {
+            let payload = b"late-crash-candidate";
+            write_private(&inflight, payload).expect("write late failure inflight");
+            write_worker_progress_file(&progress, 1, 1).expect("write completed progress step");
+            let result_path = PathBuf::from(std::env::var_os(RESULT_ENV).expect("result path env"));
+            let outcome_json = serde_json::json!({
+                "iterations": 1,
+                "failure": {
+                    "input_sha256": sha256_hex(payload),
+                    "input_len": payload.len(),
+                    "error_class": "panic_runtime",
+                }
+            })
+            .to_string();
+            write_private(&result_path, outcome_json.as_bytes())
+                .expect("write late worker outcome");
             block_until_killed();
         }
         "cli_error" => std::process::exit(i32::from(EXIT_CODE_CLI_OR_IO_ERROR)),

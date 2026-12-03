@@ -193,8 +193,15 @@ where
         .map_err(|err| format!("create private temp dir for minimization: {err}"))?;
     let probe_path = temp.path().join("probe.bin");
     let stderr_path = temp.path().join("probe.stderr");
-    let overall_deadline = Instant::now() + max_duration.max(Duration::from_millis(1));
+    let started = Instant::now();
+    let overall_deadline = started + max_duration.max(Duration::from_millis(1));
     let probe_timeout = probe_timeout.max(Duration::from_millis(1));
+    // Reserve one full probe timeout (plus small process/poll headroom when the
+    // budget permits) so shrinking leaves time for mandatory final verification.
+    let final_reserve = probe_timeout.saturating_add(Duration::from_millis(100).min(probe_timeout));
+    let shrink_deadline = overall_deadline
+        .checked_sub(final_reserve)
+        .unwrap_or(started);
 
     let expected_signature = match run_probe_bounded(
         build_command(&probe_path),
@@ -219,10 +226,10 @@ where
     };
 
     let mut error: Option<String> = None;
-    let mut budget_expired = false;
-    let minimized =
-        minimize_bytes_bounded(bounded, max_evals, Some(overall_deadline), |candidate| {
-            if error.is_some() || budget_expired {
+    let mut shrink_budget_expired = false;
+    let minimized = if Instant::now() < shrink_deadline {
+        minimize_bytes_bounded(bounded, max_evals, Some(shrink_deadline), |candidate| {
+            if error.is_some() || shrink_budget_expired {
                 return false;
             }
             match run_probe_bounded(
@@ -231,7 +238,7 @@ where
                 &stderr_path,
                 candidate,
                 probe_timeout,
-                overall_deadline,
+                shrink_deadline,
             ) {
                 Ok(ProbeOutcome::Failed(sig)) => sig == expected_signature,
                 Ok(ProbeOutcome::Passed) => false,
@@ -242,7 +249,7 @@ where
                     false
                 }
                 Ok(ProbeOutcome::BudgetExpired) => {
-                    budget_expired = true;
+                    shrink_budget_expired = true;
                     false
                 }
                 Err(err) => {
@@ -250,43 +257,45 @@ where
                     false
                 }
             }
-        });
+        })
+    } else {
+        bounded.to_vec()
+    };
 
     if let Some(err) = error {
         return Err(err);
     }
 
-    if !budget_expired && Instant::now() < overall_deadline {
-        match run_probe_bounded(
-            build_command(&probe_path),
-            &probe_path,
-            &stderr_path,
-            &minimized,
-            probe_timeout,
-            overall_deadline,
-        )? {
-            ProbeOutcome::Failed(sig) if sig == expected_signature => {}
-            ProbeOutcome::BudgetExpired => {}
-            ProbeOutcome::Failed(_) => {
-                return Err(
-                    "minimized input changed failure signature in fresh subprocess replay"
-                        .to_owned(),
-                );
-            }
-            ProbeOutcome::CliOrIoError(code) => {
-                return Err(format!(
-                    "minimized input verification hit CLI/IO error (exit code {code})"
-                ));
-            }
-            ProbeOutcome::Passed => {
-                return Err(
-                    "minimized input failed verification in fresh subprocess replay".to_owned(),
-                );
-            }
-        }
+    if Instant::now() >= overall_deadline {
+        return Err(
+            "minimized input final verification budget expired before fresh subprocess replay"
+                .to_owned(),
+        );
     }
 
-    Ok(minimized)
+    match run_probe_bounded(
+        build_command(&probe_path),
+        &probe_path,
+        &stderr_path,
+        &minimized,
+        probe_timeout,
+        overall_deadline,
+    )? {
+        ProbeOutcome::Failed(sig) if sig == expected_signature => Ok(minimized),
+        ProbeOutcome::BudgetExpired => Err(
+            "minimized input final verification budget expired before confirming reproduction in fresh subprocess"
+                .to_owned(),
+        ),
+        ProbeOutcome::Failed(_) => Err(
+            "minimized input changed failure signature in fresh subprocess replay".to_owned(),
+        ),
+        ProbeOutcome::CliOrIoError(code) => Err(format!(
+            "minimized input verification hit CLI/IO error (exit code {code})"
+        )),
+        ProbeOutcome::Passed => Err(
+            "minimized input failed verification in fresh subprocess replay".to_owned(),
+        ),
+    }
 }
 
 fn run_probe_bounded(

@@ -3201,6 +3201,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "transport-nostr-peeler",
+ "workspace-hack",
 ]
 
 [[package]]
