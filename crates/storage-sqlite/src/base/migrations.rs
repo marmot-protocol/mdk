@@ -456,6 +456,8 @@ mod migration_0233_drop_gen2_recovery_tables;
 mod migration_0234_chat_list_unread_mentions;
 #[path = "migrations/0235_openmls_write_epoch.rs"]
 mod migration_0235_openmls_write_epoch;
+#[path = "migrations/0236_recovery_route_pacing.rs"]
+mod migration_0236_recovery_route_pacing;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1720,6 +1722,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0235_openmls_write_epoch",
         suspend_foreign_keys: &[],
         apply: migration_0235_openmls_write_epoch::apply,
+    },
+    Migration {
+        version: 236,
+        name: "0236_recovery_route_pacing",
+        suspend_foreign_keys: &[],
+        apply: migration_0236_recovery_route_pacing::apply,
     },
 ];
 

@@ -1812,3 +1812,315 @@ async fn final_epoch_gap_visit_parks_after_backoff_cap_when_sibling_stays_unreac
         }
     }
 }
+
+/// A parked (`exhausted = 1`) or user-dismissed (`retired = 1`) `EpochGap`
+/// quiesces periodic/post-cooldown NIP-77 rechecks and background `#h` offline-
+/// gap sweeps (and drops out of `catching_up` and live fences), while `Inbox`
+/// stays active, explicit `repair_full_history` unparks `exhausted = 1`, and
+/// advancing `local_epoch > stalled_epoch` automatically resumes `#h` recovery.
+#[tokio::test(start_paused = true)]
+async fn parked_and_retired_epoch_gap_quiesces_rechecks_and_background_debt_until_repair_or_epoch_advance()
+ {
+    let account = account();
+    let parked_gid = vec![0x11u8; 16];
+    let retired_gid = vec![0x22u8; 16];
+    let healthy_gid = vec![0x33u8; 16];
+    account
+        .fault_connection()
+        .execute_batch(
+            "INSERT INTO cgka_groups (id,epoch,record) VALUES (x'11111111111111111111111111111111',5,x'00');
+             INSERT INTO cgka_groups (id,epoch,record) VALUES (x'22222222222222222222222222222222',7,x'00');
+             INSERT INTO cgka_groups (id,epoch,record) VALUES (x'33333333333333333333333333333333',2,x'00');",
+        )
+        .unwrap();
+
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let parked_route = group(1);
+    let retired_route = group(2);
+    let healthy_route = group(3);
+    let inbox_route = Route::Inbox;
+
+    let relay = ModelRelay::new(RELAY, caps(500, true)).build();
+    account
+        .app
+        .record_recovery_relay_caps(RELAY, Some(recovery_caps(caps(500, true))), t0)
+        .unwrap();
+
+    // Every route has covered history (for due NIP-77 rechecks) plus a fresh
+    // uncovered tail `[t0 - 120, t0 - 1]` (background offline-gap debt).
+    for route in [&parked_route, &retired_route, &healthy_route, &inbox_route] {
+        account.goal(route, floor);
+        account.live_boundary(route, RELAY, floor, t0 - 121);
+        account
+            .app
+            .make_recovery_recheck_due(route, Some(RELAY), None)
+            .unwrap();
+    }
+
+    // Arm & park `parked_gid` at stalled_epoch = 5 (`exhausted = 1`).
+    account
+        .app
+        .arm_epoch_backfill_intents(&[
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(&parked_gid),
+                stalled_epoch: 5,
+            },
+            storage_sqlite::StoredEpochBackfillIntent {
+                group_id_hex: hex::encode(&retired_gid),
+                stalled_epoch: 7,
+            },
+        ])
+        .unwrap();
+    let parked_ticket = account
+        .app
+        .recovery_epoch_gap(&parked_gid)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    let required_relays = vec![RELAY.to_owned()];
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                parked_ticket,
+                &[storage_sqlite::RecoveryEpochGapScope {
+                    route: &parked_route,
+                    since_seconds: t0 - 120,
+                    relays: &required_relays,
+                }],
+                t0,
+            )
+            .unwrap()
+    );
+    assert!(
+        account
+            .app
+            .finish_recovery_epoch_gap_retry(parked_ticket, 1, t0, 30, true)
+            .unwrap()
+    );
+
+    // Arm, park, and user-dismiss `retired_gid` at stalled_epoch = 7 (`retired = 1`).
+    let retired_ticket = account
+        .app
+        .recovery_epoch_gap(&retired_gid)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        account
+            .app
+            .begin_recovery_epoch_gap_retry_scoped(
+                retired_ticket,
+                &[storage_sqlite::RecoveryEpochGapScope {
+                    route: &retired_route,
+                    since_seconds: t0 - 120,
+                    relays: &required_relays,
+                }],
+                t0,
+            )
+            .unwrap()
+    );
+    assert!(
+        account
+            .app
+            .finish_recovery_epoch_gap_retry(retired_ticket, 1, t0, 30, true)
+            .unwrap()
+    );
+    let parked_retired_ticket = account
+        .app
+        .recovery_epoch_gap(&retired_gid)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        account
+            .app
+            .retire_parked_recovery_obligation(
+                parked_retired_ticket.id,
+                parked_retired_ticket.revision,
+                t0 * 1_000,
+            )
+            .unwrap()
+    );
+
+    let make_route = |route: &Route, gid: &Vec<u8>, epoch: u64| RunnerRoute {
+        group_id: Some(gid.clone()),
+        local_epoch: Some(epoch),
+        ..required(route, &[RELAY])
+    };
+    let routes = vec![
+        make_route(&parked_route, &parked_gid, 5),
+        make_route(&retired_route, &retired_gid, 7),
+        make_route(&healthy_route, &healthy_gid, 2),
+        required(&inbox_route, &[RELAY]),
+    ];
+    let host = TestHost::new(&account, &clock, routes, &[&relay]);
+    for route in [&parked_route, &retired_route, &healthy_route, &inbox_route] {
+        host.tails.stand(route, RELAY, t0);
+    }
+    // Live REQ captures on the parked and retired routes must NOT fence them.
+    host.set_counts(vec![LiveCount {
+        routes: vec![parked_route.clone(), retired_route.clone()],
+        relay: RELAY.to_owned(),
+        since: t0 - 120,
+        oldest_seen: Some(t0 - 10),
+    }]);
+
+    let policy = test_policy();
+
+    // 1. Survey excludes parked and retired groups from `catching_up` and from
+    //    `live_fences`, while keeping `healthy_route` and `Inbox` active.
+    let surveyed = host.survey(policy).await;
+    assert!(surveyed.catching_up.contains(&healthy_route));
+    assert!(surveyed.catching_up.contains(&inbox_route));
+    assert!(
+        !surveyed.catching_up.contains(&parked_route),
+        "parked EpochGap must be excluded from catching_up"
+    );
+    assert!(
+        !surveyed.catching_up.contains(&retired_route),
+        "dismissed EpochGap must be excluded from catching_up"
+    );
+    assert!(
+        host.fences().await.is_empty(),
+        "parked and dismissed EpochGap groups must never fence live #h frames"
+    );
+
+    // 2. Background runner drains ONLY `healthy_route` and `Inbox` (both debt
+    //    and due NIP-77 rechecks), running ZERO sweeps and ZERO rechecks on
+    //    `parked_route` and `retired_route`, even after advancing 2 days.
+    async fn drain_summaries(
+        owner: &mut RecoveryRunner<TestHost>,
+        max_steps: usize,
+    ) -> Vec<QuantumSummary> {
+        let mut ran_units = Vec::new();
+        for _ in 0..max_steps {
+            match owner.step().await {
+                Step::Ran(summary) => ran_units.push(summary),
+                Step::Raced => {}
+                Step::Idle { .. } | Step::Stopped => break,
+            }
+        }
+        ran_units
+    }
+    let (mut owner, _handle) = runner(&host, policy);
+    let ran_first = drain_summaries(&mut owner, 20).await;
+    assert!(
+        ran_first
+            .iter()
+            .all(|unit| unit.key.route != parked_route && unit.key.route != retired_route),
+        "background runner must never sweep or recheck parked/dismissed EpochGap groups"
+    );
+    assert!(account.debt(&healthy_route, RELAY, t0 - 1).is_empty());
+    assert!(account.debt(&inbox_route, RELAY, t0 - 1).is_empty());
+    assert!(
+        !account.debt(&parked_route, RELAY, t0 - 1).is_empty(),
+        "parked EpochGap background debt must stay untouched"
+    );
+    assert!(
+        !account.debt(&retired_route, RELAY, t0 - 1).is_empty(),
+        "dismissed EpochGap background debt must stay untouched"
+    );
+
+    // Advance 2 days past periodic recheck cadence: still zero sweeps/rechecks
+    // for parked/retired routes.
+    clock.advance(2 * DAY);
+    let ran_after_2d = drain_summaries(&mut owner, 20).await;
+    assert!(
+        ran_after_2d
+            .iter()
+            .all(|unit| unit.key.route != parked_route && unit.key.route != retired_route),
+        "periodic 24h rechecks must stay quiescent on parked/dismissed EpochGap groups"
+    );
+
+    // 3. Explicit `repair_full_history` unparks `exhausted = 1` (`parked_route`)
+    //    while keeping user-dismissed `retired = 1` (`retired_route`) intact,
+    //    and sweeps/rechecks everything during the explicit repair pass.
+    let end = owner
+        .repair(&PassBound::within(Duration::from_secs(60)))
+        .await;
+    assert!(matches!(end, RepairEnd::Covered));
+    assert!(
+        account
+            .app
+            .recovery_route_schedules(&policy.unit, clock.now())
+            .unwrap()
+            .is_empty(),
+        "explicit repair must clear route-level budget and pacing on exit"
+    );
+    let parked_after_repair = account
+        .app
+        .recovery_epoch_gap(&parked_gid)
+        .unwrap()
+        .expect("parked gap row remains unparked");
+    assert!(!parked_after_repair.exhausted);
+    assert!(parked_after_repair.parked_at_ms.is_none());
+    assert_eq!(
+        account.app.recovery_given_up_epoch_gaps().unwrap(),
+        vec![(retired_gid.clone(), 7)],
+        "explicit repair unparks exhausted=1 while keeping user-dismissed retired=1"
+    );
+
+    // Add fresh background offline-gap debt & due rechecks on both routes:
+    // unparked `parked_route` resumes background recovery while dismissed
+    // `retired_route` (still at local_epoch == 7) returns to quiescence.
+    let t_after = clock.now();
+    for route in [&parked_route, &retired_route] {
+        account
+            .app
+            .uncover_recovery_coverage(
+                std::slice::from_ref(route),
+                t_after - 60,
+                storage_sqlite::CopyFloorReason::Loss,
+            )
+            .unwrap();
+        account
+            .app
+            .make_recovery_recheck_due(route, Some(RELAY), None)
+            .unwrap();
+        host.tails.stand(route, RELAY, t_after);
+    }
+    let ran_post_repair = drain_summaries(&mut owner, 20).await;
+    assert!(
+        ran_post_repair
+            .iter()
+            .any(|unit| unit.key.route == parked_route),
+        "unparked group must resume normal #h recovery after explicit repair"
+    );
+    assert!(
+        ran_post_repair
+            .iter()
+            .all(|unit| unit.key.route != retired_route),
+        "dismissed group must stay quiescent in background mode while local_epoch <= stalled_epoch"
+    );
+
+    // 4. Once a live Commit advances `retired_route`'s `local_epoch` past
+    //    `stalled_epoch` (`8 > 7`), `#h` recovery (debt + recheck) resumes
+    //    automatically.
+    for route in host.routes.lock().unwrap().iter_mut() {
+        if route.group_id.as_deref() == Some(retired_gid.as_slice()) {
+            route.local_epoch = Some(8);
+        }
+    }
+    let surveyed_resumed = host.survey(policy).await;
+    assert!(
+        surveyed_resumed.catching_up.contains(&retired_route),
+        "advancing local_epoch > stalled_epoch must immediately resume catching_up"
+    );
+    let ran_resumed = drain_summaries(&mut owner, 20).await;
+    assert!(
+        ran_resumed
+            .iter()
+            .any(|unit| unit.key.route == retired_route && !unit.recheck),
+        "advancing local_epoch > stalled_epoch must automatically resume #h debt sweeps"
+    );
+    assert!(
+        ran_resumed
+            .iter()
+            .any(|unit| unit.key.route == retired_route && unit.recheck),
+        "advancing local_epoch > stalled_epoch must automatically resume #h NIP-77 rechecks"
+    );
+    assert!(account.debt(&retired_route, RELAY, t_after - 1).is_empty());
+}

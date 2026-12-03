@@ -474,6 +474,13 @@ fn staging_trims_the_units_parked_spans() {
         recheck_cooldown_skew_seconds: 900,
         probe_base_seconds: 3_600,
         probe_cap_seconds: 86_400,
+        max_broken_probes: 10,
+        slow_route_demote_streak: 2,
+        slow_route_backoff_streak: 4,
+        slow_route_backoff_base_seconds: 30,
+        slow_route_backoff_cap_seconds: 1_800,
+        max_route_attempts_per_hour: 600,
+        max_route_event_bytes_per_hour: 128 << 20,
     };
     app.widen_recovery_coverage_goals(
         std::slice::from_ref(&route),

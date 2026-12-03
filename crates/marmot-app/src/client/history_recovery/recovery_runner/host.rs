@@ -113,6 +113,8 @@ pub(crate) struct AccountRunnerHost {
     /// The account's relay pool. An account whose transport has not
     /// registered yet has none, so each debt turn looks again until it does.
     relay_client: Mutex<Option<NostrSdkRelayClient>>,
+    /// Maximum failed timed probes a broken unit runs before going quiescent.
+    max_broken_probes: u32,
 }
 
 impl AccountRunnerHost {
@@ -189,6 +191,7 @@ impl AccountRunnerHost {
         // has registered one.
         self.find_relay_client().await;
         let inbox = self.inbox;
+        let max_broken_probes = self.max_broken_probes;
         let kind = if housekeeping {
             RunnerTurnKind::Debt
         } else {
@@ -198,7 +201,10 @@ impl AccountRunnerHost {
             Box::pin(async move {
                 let app = runner_storage(client)?;
                 let now = unix_now();
-                if housekeeping && let Err(error) = prepare_debt_housekeeping(client, &app, now) {
+                if housekeeping
+                    && let Err(error) =
+                        prepare_debt_housekeeping(client, &app, now, max_broken_probes)
+                {
                     return Some(Err(error));
                 }
                 let (tails, live) = client.recovery_runner_live_state(&app, now).await;
@@ -249,6 +255,7 @@ fn prepare_debt_housekeeping(
     client: &mut AppClient,
     app: &SqliteAppStorage,
     now: u64,
+    max_broken_probes: u32,
 ) -> StorageResult<()> {
     // An advance queues local reassessment; a sweep alone ends no gap.
     client.queue_epoch_gap_handoffs();
@@ -262,8 +269,9 @@ fn prepare_debt_housekeeping(
     // After the goals, so a rejoin retires what they owe.
     client.settle_recovery_rejoins(app, now)?;
     client.prune_runner_retention(app, now)?;
-    // Broken units whose probe time passed owe their park again.
-    app.arm_due_recovery_probes(now)?;
+    // Broken units whose probe time passed owe their park again, up to the
+    // configured finite probe cap.
+    app.arm_due_recovery_probes(now, max_broken_probes)?;
     Ok(())
 }
 
@@ -614,6 +622,13 @@ impl AppClient {
         // needlessly serializing on channel capacity.
         let (turns_tx, turns) = mpsc::channel(1 + super::policy::RUNNER_MAX_CONCURRENT_RELAY_LANES);
         let account_id = self.adapter.account_id().clone();
+        let policy = RecoveryRunnerPolicy {
+            wake_scope: match self.app.cursor_persistence() {
+                crate::CursorPersistence::Advance => WakeScope::AllDebt,
+                crate::CursorPersistence::Frozen => WakeScope::HeldFramesOnly,
+            },
+            ..RecoveryRunnerPolicy::default()
+        };
         let host = AccountRunnerHost {
             turns: turns_tx,
             relay_caps: self.app.inner.relay_caps.clone(),
@@ -627,13 +642,7 @@ impl AppClient {
             inbox: <[u8; 32]>::try_from(account_id.as_slice()).ok(),
             account_id,
             catching_up: self.routing.recovery_runner_catching_up(),
-        };
-        let policy = RecoveryRunnerPolicy {
-            wake_scope: match self.app.cursor_persistence() {
-                crate::CursorPersistence::Advance => WakeScope::AllDebt,
-                crate::CursorPersistence::Frozen => WakeScope::HeldFramesOnly,
-            },
-            ..RecoveryRunnerPolicy::default()
+            max_broken_probes: policy.unit.max_broken_probes,
         };
         let (runner, handle) = RecoveryRunner::waking_on_with_connectivity(
             Arc::new(host),

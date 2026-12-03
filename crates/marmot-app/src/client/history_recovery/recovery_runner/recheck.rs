@@ -40,17 +40,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cgka_traits::storage::StorageResult;
 use storage_sqlite::{
-    RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRecheckPass, RecoverySpanRetirement,
-    RecoveryStagedSlice, RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
-    TRANSPORT_RECONCILIATION_RETENTION_SECS, TransportReconciliationRoute,
+    RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRecheckPass, RecoveryRoutePacingUpdate,
+    RecoveryRouteSchedule, RecoverySpanRetirement, RecoveryStagedSlice, RecoveryUnit,
+    RecoveryUnitOutcome, SqliteAppStorage, TRANSPORT_RECONCILIATION_RETENTION_SECS,
+    TransportReconciliationRoute,
 };
 use transport_nostr_adapter::compare::CompareEnd;
-use transport_nostr_adapter::sweep::{RelayCaps, SweepRange};
+use transport_nostr_adapter::sweep::{RelayCaps, SweepEnd, SweepRange};
 
 use super::admission::{Admission, Stalled};
 use super::compare::{CompareFacts, ComparePlan, local_items, recorded_caps};
 use super::quantum::{QuantumReport, classify};
-use super::select::{Candidate, RelaySurveyHealth, relay_health, suspended};
+use super::select::{Candidate, RelaySurveyHealth, relay_health, route_pacing_for, suspended};
 use super::{
     DebtTurn, RecoveryRunnerPolicy, RunnerRoute, UnitKey, WorkerTurn, fetch_route, recovery_caps,
 };
@@ -103,11 +104,14 @@ fn due_at(pass: RecoveryRecheckPass, policy: &RecoveryRunnerPolicy) -> u64 {
 /// have no unit row yet are seeded once via `seed_recovery_recheck_baselines`
 /// so their first periodic re-check defers by one full interval; steady-state
 /// turns take zero SQLite write locks.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn survey(
     turn: &DebtTurn<'_>,
     policy: &RecoveryRunnerPolicy,
     stalled: &Stalled,
     admission: &mut Admission<'_>,
+    given_up_groups: &BTreeSet<Vec<u8>>,
+    route_schedules: &BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule>,
     unit_states: &BTreeMap<UnitKey, RecoveryUnit>,
     relay_healths: &mut BTreeMap<String, RelaySurveyHealth>,
 ) -> StorageResult<Vec<Candidate>> {
@@ -117,6 +121,13 @@ pub(super) fn survey(
     let mut entries = Vec::new();
     let mut due_queries = Vec::new();
     for route in turn.routes {
+        if route
+            .group_id
+            .as_deref()
+            .is_some_and(|group_id| given_up_groups.contains(group_id))
+        {
+            continue;
+        }
         for (relay, best_effort) in route.relays() {
             if best_effort {
                 continue;
@@ -188,6 +199,12 @@ pub(super) fn survey(
         let health = relay_health(app, relay_healths, &key.relay, now)?;
         let held_back =
             stalled.holds(route) || admission.backpressured(&key, &policy.staging, false)?;
+        let (route_demoted, route_due_at) = route_pacing_for(
+            &route.route,
+            route_schedules,
+            &policy.unit,
+            turn.repair_until.is_some() || route.window,
+        );
         candidates.push(Candidate {
             key,
             group_id: route.group_id.clone(),
@@ -198,6 +215,8 @@ pub(super) fn survey(
             first_until: position,
             last_served_at: unit.and_then(|unit| unit.last_served_at_seconds),
             due_at: due,
+            route_demoted,
+            route_due_at,
             relay_unreachable_streak: health.unreachable_streak,
             relay_cooldown: health.cooldown,
             relay_observed_cap: None,
@@ -329,6 +348,21 @@ pub(super) fn begin(
     }) else {
         return Ok(None);
     };
+    if turn.repair_until.is_none()
+        && let Some(group_id) = route.group_id.as_deref()
+        && app.recovery_epoch_gap_given_up(group_id, route.local_epoch)?
+    {
+        return Ok(None);
+    }
+    if turn.repair_until.is_none()
+        && !route.window
+        && app
+            .recovery_route_schedule(&key.route, &policy.unit, now)?
+            .route_due_at()
+            > now
+    {
+        return Ok(None);
+    }
     if let Some(read) = caps.map(recovery_caps) {
         let rearmed = app.record_recovery_relay_caps(&key.relay, Some(read), now)?;
         admission.invalidate_debt();
@@ -413,6 +447,35 @@ pub(super) fn begin(
     }))
 }
 
+fn classify_route_pacing(
+    outcome: RecoveryUnitOutcome,
+    report: &QuantumReport,
+    complete: bool,
+    moved: bool,
+    policy: &RecoveryRunnerPolicy,
+) -> RecoveryRoutePacingUpdate {
+    use RecoveryUnitOutcome as Outcome;
+    match outcome {
+        Outcome::Unreachable
+        | Outcome::RateLimited
+        | Outcome::Unanswered
+        | Outcome::LocalFailure
+        | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
+        Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress => {
+            let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes && !complete;
+            if !moved {
+                RecoveryRoutePacingUpdate::Slow
+            } else if report.end == SweepEnd::DeadlineReached || low_yield {
+                RecoveryRoutePacingUpdate::DemoteOnly
+            } else if complete {
+                RecoveryRoutePacingUpdate::Reset
+            } else {
+                RecoveryRoutePacingUpdate::Unchanged
+            }
+        }
+    }
+}
+
 /// Settle a re-check quantum: charge the bytes no staged batch charged,
 /// report its outcome to the relay and the account, and record how far the
 /// pass got, unless its pass was made due again meanwhile.
@@ -435,6 +498,7 @@ pub(super) fn settle(
     );
     let complete = facts.end == CompareEnd::Finished && report.stop.is_none();
     let moved = complete || facts.checked_through.is_some();
+    let route_pacing = classify_route_pacing(outcome, report, complete, moved, policy);
     turn.app.with_transaction(|| {
         if report.unstaged_bytes > 0 {
             turn.app.stage_recovery_slice(
@@ -450,10 +514,11 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        turn.app.settle_recovery_recheck(
+        turn.app.settle_recovery_recheck_with_pacing(
             &key.route,
             &key.relay,
             outcome,
+            route_pacing,
             &policy.unit,
             turn.now,
         )?;

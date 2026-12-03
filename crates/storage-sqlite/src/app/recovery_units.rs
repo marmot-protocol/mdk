@@ -26,7 +26,7 @@ use crate::base::connection::CachedSql;
 use crate::{SqliteAppStorage, SqliteResultExt, TransportReconciliationRoute};
 use cgka_traits::storage::StorageResult;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const ACTIVE: i64 = 0;
 const BROKEN: i64 = 1;
@@ -134,6 +134,82 @@ pub struct RecoveryUnitPolicy {
     /// doubles the wait.
     pub probe_base_seconds: u64,
     pub probe_cap_seconds: u64,
+    /// Maximum failed timed probes on a broken unit before timed probing stops
+    /// until fresh loss, explicit full-history repair, or retention pruning.
+    pub max_broken_probes: u32,
+    /// Consecutive slow/low-yield settled quanta on a group route before the
+    /// runner demotes it behind healthy background routes and caps it to 1 lane.
+    pub slow_route_demote_streak: u32,
+    /// Consecutive slow/low-yield settled quanta on a group route before
+    /// durable exponential route backoff begins.
+    pub slow_route_backoff_streak: u32,
+    /// First durable slow-route backoff; each further slow quantum doubles it.
+    pub slow_route_backoff_base_seconds: u64,
+    pub slow_route_backoff_cap_seconds: u64,
+    /// Attempts per rolling hour on a single group route before that route
+    /// pauses itself (`Inbox` is exempt).
+    pub max_route_attempts_per_hour: u64,
+    /// Fetched event bytes per rolling hour on a single group route before
+    /// that route pauses itself (`Inbox` is exempt).
+    pub max_route_event_bytes_per_hour: u64,
+}
+
+/// How one settled quantum updates its route's durable slow-route pacing state
+/// (`account_recovery_route_pacing`). `Inbox` routes are always exempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecoveryRoutePacingUpdate {
+    /// Leave slow-route pacing unchanged (relay/local faults, preemptions,
+    /// refusals, or exempt routes).
+    #[default]
+    Unchanged,
+    /// The quantum hit its deadline while still making healthy forward
+    /// progress (not low-yield): increment `slow_streak` so the route demotes
+    /// behind smaller healthy groups and caps to one concurrent relay lane,
+    /// without engaging exponential sleep backoff (clears any prior sleep
+    /// backoff so a recovering backfill drains at full speed when nothing else
+    /// is waiting).
+    DemoteOnly,
+    /// The quantum made no progress or was low-yield: increment `slow_streak`
+    /// and advance exponential route backoff once `slow_route_backoff_streak`
+    /// is reached.
+    Slow,
+    /// The quantum finished cleanly with healthy progress or nothing owed:
+    /// clear `slow_streak`, `backoff_step`, and `next_attempt_at_seconds`.
+    Reset,
+}
+
+/// Durable slow-route pacing state for one group route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryRoutePacing {
+    pub slow_streak: u32,
+    pub backoff_step: u32,
+    pub next_attempt_at_seconds: u64,
+}
+
+/// Combined durable pacing and rolling-hour route pause deadline for one group
+/// route, read in bulk by the recovery runner's survey.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecoveryRouteSchedule {
+    pub pacing: RecoveryRoutePacing,
+    /// Earliest second the route's rolling-hour quota allows another attempt
+    /// (`None` when under both route caps; `Some(u64::MAX)` when a cap is zero).
+    pub paused_until_seconds: Option<u64>,
+}
+
+impl RecoveryRouteSchedule {
+    /// Earliest second the route itself may run (max of slow-route backoff and
+    /// rolling-hour route quota pause).
+    pub fn route_due_at(&self) -> u64 {
+        self.pacing
+            .next_attempt_at_seconds
+            .max(self.paused_until_seconds.unwrap_or(0))
+    }
+
+    /// Whether the route is demoted behind healthy background routes.
+    pub fn is_demoted(&self, policy: &RecoveryUnitPolicy) -> bool {
+        policy.slow_route_demote_streak > 0
+            && self.pacing.slow_streak >= policy.slow_route_demote_streak
+    }
 }
 
 /// A broken unit's park. Its revision identifies the occurrence: a failed
@@ -983,13 +1059,23 @@ pub(crate) fn rearm_all_units_tx(conn: &Connection) -> StorageResult<usize> {
         [],
     )
     .storage()?;
+    conn.execute_cached("DELETE FROM account_recovery_route_pacing", [])
+        .storage()?;
+    conn.execute_cached("DELETE FROM account_recovery_route_budget", [])
+        .storage()?;
     Ok(rearmed)
 }
 
 fn budget_add_tx(conn: &Connection, minute: u64, attempts: i64, bytes: u64) -> StorageResult<()> {
+    let cutoff = integer(minute.saturating_sub(BUDGET_WINDOW_SECS / 60))?;
     conn.execute_cached(
         "DELETE FROM account_recovery_budget WHERE minute < ?1",
-        [integer(minute.saturating_sub(BUDGET_WINDOW_SECS / 60))?],
+        [cutoff],
+    )
+    .storage()?;
+    conn.execute_cached(
+        "DELETE FROM account_recovery_route_budget WHERE minute < ?1",
+        [cutoff],
     )
     .storage()?;
     conn.execute_cached(
@@ -1002,16 +1088,168 @@ fn budget_add_tx(conn: &Connection, minute: u64, attempts: i64, bytes: u64) -> S
     Ok(())
 }
 
-/// Charge fetched event bytes to the account's rolling hour.
+/// Update one group route's rolling-hour budget bucket inside the caller's
+/// transaction. `Inbox` routes are exempt and never charged or throttled.
+/// Negative refunds update existing rows only so cleared/ended routes never
+/// resurrect empty buckets.
+fn route_budget_add_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    minute: u64,
+    attempts: i64,
+    bytes: u64,
+) -> StorageResult<()> {
+    if matches!(route, TransportReconciliationRoute::Inbox) || (attempts == 0 && bytes == 0) {
+        return Ok(());
+    }
+    let (kind, id) = route.storage_key();
+    if attempts < 0 && bytes == 0 {
+        conn.execute_cached(
+            "UPDATE account_recovery_route_budget
+             SET attempts = MAX(attempts + ?4, 0)
+             WHERE route_kind = ?1 AND route_id = ?2 AND minute = ?3",
+            params![kind, id, integer(minute)?, attempts],
+        )
+        .storage()?;
+        return Ok(());
+    }
+    conn.execute_cached(
+        "INSERT INTO account_recovery_route_budget
+         (route_kind, route_id, minute, attempts, event_bytes)
+         VALUES (?1, ?2, ?3, MAX(?4, 0), ?5)
+         ON CONFLICT (route_kind, route_id, minute) DO UPDATE SET
+         attempts = MAX(attempts + ?4, 0),
+         event_bytes = event_bytes + ?5",
+        params![kind, id, integer(minute)?, attempts, integer(bytes)?],
+    )
+    .storage()?;
+    Ok(())
+}
+
+/// Update one group route's slow-route pacing row inside the caller's
+/// transaction. `Inbox` routes are exempt.
+///
+/// Pacing is intentionally keyed per route (aggregating across the route's
+/// relays) so a slow multi-relay group demotes promptly and a clean finish on
+/// a healthy relay clears it; progressing multi-quantum backfills use
+/// [`RecoveryRoutePacingUpdate::DemoteOnly`] so they stay demoted without
+/// sleeping.
+fn apply_route_pacing_tx(
+    conn: &Connection,
+    route: &TransportReconciliationRoute,
+    update: RecoveryRoutePacingUpdate,
+    policy: &RecoveryUnitPolicy,
+    now_seconds: u64,
+) -> StorageResult<()> {
+    if matches!(route, TransportReconciliationRoute::Inbox) {
+        return Ok(());
+    }
+    let (kind, id) = route.storage_key();
+    match update {
+        RecoveryRoutePacingUpdate::Unchanged => Ok(()),
+        RecoveryRoutePacingUpdate::Reset => {
+            conn.execute_cached(
+                "DELETE FROM account_recovery_route_pacing
+                 WHERE route_kind = ?1 AND route_id = ?2",
+                params![kind, id],
+            )
+            .storage()?;
+            Ok(())
+        }
+        RecoveryRoutePacingUpdate::DemoteOnly | RecoveryRoutePacingUpdate::Slow => {
+            let current: Option<(i64, i64)> = conn
+                .query_row_cached(
+                    "SELECT slow_streak, backoff_step FROM account_recovery_route_pacing
+                     WHERE route_kind = ?1 AND route_id = ?2",
+                    params![kind, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .storage()?;
+            let (prev_streak, prev_step) = match current {
+                Some((streak, step)) => (count(streak)?, count(step)?),
+                None => (0, 0),
+            };
+            let slow_streak = prev_streak.saturating_add(1);
+            let (backoff_step, next_attempt) = if matches!(update, RecoveryRoutePacingUpdate::Slow)
+                && policy.slow_route_backoff_streak > 0
+                && slow_streak >= policy.slow_route_backoff_streak
+            {
+                let delay = doubling(
+                    policy.slow_route_backoff_base_seconds,
+                    prev_step,
+                    policy.slow_route_backoff_cap_seconds,
+                );
+                (
+                    prev_step.saturating_add(1),
+                    now_seconds.saturating_add(delay),
+                )
+            } else {
+                (0, 0)
+            };
+            conn.execute_cached(
+                "INSERT INTO account_recovery_route_pacing
+                 (route_kind, route_id, slow_streak, backoff_step, next_attempt_at_seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (route_kind, route_id) DO UPDATE SET
+                 slow_streak = excluded.slow_streak,
+                 backoff_step = excluded.backoff_step,
+                 next_attempt_at_seconds = excluded.next_attempt_at_seconds",
+                params![
+                    kind,
+                    id,
+                    i64::from(slow_streak),
+                    i64::from(backoff_step),
+                    integer(next_attempt)?,
+                ],
+            )
+            .storage()?;
+            Ok(())
+        }
+    }
+}
+
+/// Charge fetched event bytes to the account's rolling hour and (for group
+/// routes) to the route's rolling hour in the same transaction.
 pub(crate) fn charge_event_bytes_tx(
     conn: &Connection,
+    route: &TransportReconciliationRoute,
     bytes: u64,
     now_seconds: u64,
 ) -> StorageResult<()> {
     if bytes == 0 {
         return Ok(());
     }
-    budget_add_tx(conn, now_seconds / 60, 0, bytes)
+    let minute = now_seconds / 60;
+    budget_add_tx(conn, minute, 0, bytes)?;
+    route_budget_add_tx(conn, route, minute, 0, bytes)
+}
+
+fn paused_until_for_budget_rows(
+    rows: &[(u64, u64, u64)],
+    max_attempts: u64,
+    max_bytes: u64,
+) -> Option<u64> {
+    let over = |attempts: u64, bytes: u64| attempts >= max_attempts || bytes >= max_bytes;
+    let (mut attempts, mut bytes) = rows.iter().fold((0u64, 0u64), |(a, b), row| {
+        (a.saturating_add(row.1), b.saturating_add(row.2))
+    });
+    if !over(attempts, bytes) {
+        return None;
+    }
+    for &(minute, row_attempts, row_bytes) in rows {
+        attempts -= row_attempts;
+        bytes -= row_bytes;
+        if !over(attempts, bytes) {
+            return Some(
+                (minute + 1)
+                    .saturating_mul(60)
+                    .saturating_add(BUDGET_WINDOW_SECS),
+            );
+        }
+    }
+    // A zero cap is over with nothing spent: the pause never ends.
+    Some(u64::MAX)
 }
 
 fn budget_rows_tx(conn: &Connection, now_seconds: u64) -> StorageResult<Vec<(u64, u64, u64)>> {
@@ -1500,6 +1738,24 @@ pub(crate) fn prune_spans_tx(
         [floor],
     )
     .storage()?;
+    // A broken unit whose parked spans all aged past the retention floor has
+    // nothing parked left; re-arm it so it does not keep firing phantom timed
+    // probes on empty debt.
+    conn.execute_cached(
+        "UPDATE account_recovery_units
+         SET state = ?1, broken_reason = NULL, probe = 0, no_progress = 0,
+             backoff_step = 0, next_attempt_at_seconds = 0, parked_at_seconds = NULL
+         WHERE state = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM account_recovery_unit_spans s
+               WHERE s.route_kind = account_recovery_units.route_kind
+                 AND s.route_id = account_recovery_units.route_id
+                 AND s.relay = account_recovery_units.relay
+                 AND s.kind = ?3
+           )",
+        params![ACTIVE, BROKEN, PARKED_SPAN],
+    )
+    .storage()?;
     conn.execute_cached(
         "DELETE FROM account_recovery_units
          WHERE state = ?1
@@ -1618,6 +1874,8 @@ pub(crate) fn delete_routes_recovery_state_tx(
             "DELETE FROM account_recovery_units WHERE route_kind = 1 AND route_id = ?1",
             "DELETE FROM account_recovery_unit_spans WHERE route_kind = 1 AND route_id = ?1",
             "DELETE FROM account_recovery_unit_fences WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_route_budget WHERE route_kind = 1 AND route_id = ?1",
+            "DELETE FROM account_recovery_route_pacing WHERE route_kind = 1 AND route_id = ?1",
             "DELETE FROM account_recovery_staged WHERE route_kind = 1 AND route_id = ?1",
             "DELETE FROM account_delivery_loss_evidence_routes WHERE route_kind = 1 AND route_id = ?1",
             "DELETE FROM account_recovery_copy_units WHERE route_kind = 1 AND route_id = ?1",
@@ -1719,7 +1977,8 @@ impl SqliteAppStorage {
                 ],
             )
             .storage()?;
-            budget_add_tx(&conn, minute, 1, 0)
+            budget_add_tx(&conn, minute, 1, 0)?;
+            route_budget_add_tx(&conn, route, minute, 1, 0)
         })
     }
 
@@ -1751,6 +2010,31 @@ impl SqliteAppStorage {
         policy: &RecoveryUnitPolicy,
         now_seconds: u64,
     ) -> StorageResult<RecoveryUnit> {
+        self.settle_recovery_unit_with_pacing(
+            route,
+            relay,
+            outcome,
+            saturated_second,
+            RecoveryRoutePacingUpdate::Unchanged,
+            policy,
+            now_seconds,
+        )
+    }
+
+    /// As [`Self::settle_recovery_unit_saturated`], additionally applying an
+    /// explicit [`RecoveryRoutePacingUpdate`] to `account_recovery_route_pacing`
+    /// in the same transaction (`Inbox` routes are exempt).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_recovery_unit_with_pacing(
+        &self,
+        route: &TransportReconciliationRoute,
+        relay: &str,
+        outcome: RecoveryUnitOutcome,
+        saturated_second: Option<u64>,
+        route_pacing: RecoveryRoutePacingUpdate,
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+    ) -> StorageResult<RecoveryUnit> {
         use RecoveryUnitOutcome as Outcome;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
@@ -1774,8 +2058,11 @@ impl SqliteAppStorage {
             if let (Some(minute), Outcome::NothingOwed | Outcome::Unanswered | Outcome::LocalFailure) =
                 (attempt_minute, outcome)
             {
-                budget_add_tx(&conn, i64_to_u64(minute)?, -1, 0)?;
+                let minute = i64_to_u64(minute)?;
+                budget_add_tx(&conn, minute, -1, 0)?;
+                route_budget_add_tx(&conn, route, minute, -1, 0)?;
             }
+            apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             let unit = unit_tx(&conn, route, relay)?.ok_or_else(invalid)?;
             if matches!(
                 outcome,
@@ -1851,13 +2138,6 @@ impl SqliteAppStorage {
                     }
                 }
                 Outcome::Unreachable => {
-                    let next = now_seconds.saturating_add(policy.unreachable_retry_seconds);
-                    conn.execute_cached(
-                        "UPDATE account_recovery_units SET next_attempt_at_seconds = ?4
-                         WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
-                        params![kind, id, relay, integer(next)?],
-                    )
-                    .storage()?;
                     let streak: i64 = conn
                         .query_row_cached(
                             "UPDATE account_recovery_relays SET unreachable_streak = unreachable_streak + 1
@@ -1869,8 +2149,29 @@ impl SqliteAppStorage {
                     if count(streak)? >= policy.cooldown_after_unreachable {
                         relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
                     }
+                    match unit.state {
+                        RecoveryUnitState::Broken(reason) if unit.probe => {
+                            park_tx(&conn, &unit, reason, unit.park, Some(policy), now_seconds)?;
+                        }
+                        _ => {
+                            let next = now_seconds.saturating_add(policy.unreachable_retry_seconds);
+                            conn.execute_cached(
+                                "UPDATE account_recovery_units SET next_attempt_at_seconds = ?4
+                                 WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+                                params![kind, id, relay, integer(next)?],
+                            )
+                            .storage()?;
+                        }
+                    }
                 }
-                Outcome::RateLimited => relay_cool_down_tx(&conn, relay, policy, now_seconds)?,
+                Outcome::RateLimited => {
+                    relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
+                    if let RecoveryUnitState::Broken(reason) = unit.state
+                        && unit.probe
+                    {
+                        park_tx(&conn, &unit, reason, unit.park, Some(policy), now_seconds)?;
+                    }
+                }
                 Outcome::Refused => match unit.state {
                     RecoveryUnitState::Broken(_) if unit.probe => {
                         park_tx(
@@ -1913,6 +2214,28 @@ impl SqliteAppStorage {
         policy: &RecoveryUnitPolicy,
         now_seconds: u64,
     ) -> StorageResult<()> {
+        self.settle_recovery_recheck_with_pacing(
+            route,
+            relay,
+            outcome,
+            RecoveryRoutePacingUpdate::Unchanged,
+            policy,
+            now_seconds,
+        )
+    }
+
+    /// As [`Self::settle_recovery_recheck`], additionally applying an explicit
+    /// [`RecoveryRoutePacingUpdate`] to `account_recovery_route_pacing` in the
+    /// same transaction (`Inbox` routes are exempt).
+    pub fn settle_recovery_recheck_with_pacing(
+        &self,
+        route: &TransportReconciliationRoute,
+        relay: &str,
+        outcome: RecoveryUnitOutcome,
+        route_pacing: RecoveryRoutePacingUpdate,
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+    ) -> StorageResult<()> {
         use RecoveryUnitOutcome as Outcome;
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
@@ -1936,8 +2259,11 @@ impl SqliteAppStorage {
             if let (Some(minute), Outcome::NothingOwed | Outcome::Unanswered | Outcome::LocalFailure) =
                 (attempt_minute, outcome)
             {
-                budget_add_tx(&conn, i64_to_u64(minute)?, -1, 0)?;
+                let minute = i64_to_u64(minute)?;
+                budget_add_tx(&conn, minute, -1, 0)?;
+                route_budget_add_tx(&conn, route, minute, -1, 0)?;
             }
+            apply_route_pacing_tx(&conn, route, route_pacing, policy, now_seconds)?;
             match outcome {
                 Outcome::Advanced | Outcome::NoProgress => relay_answered_tx(&conn, relay, policy, now_seconds)?,
                 Outcome::Unreachable => {
@@ -2090,13 +2416,20 @@ impl SqliteAppStorage {
     }
 
     /// Arm a probe on every broken unit whose next timed probe is due at
-    /// `now_seconds`: its debt includes its park again, and the runner serves
-    /// it under its ordinary scheduling, budgets and cooldowns. A failed probe
-    /// re-parks under the same revision and waits longer
-    /// ([`RecoveryUnitPolicy::probe_base_seconds`]); one that advances, or
-    /// finds nothing owed, re-arms the unit. Returns the units armed.
-    pub fn arm_due_recovery_probes(&self, now_seconds: u64) -> StorageResult<usize> {
+    /// `now_seconds` and has not yet exceeded `max_broken_probes` failed
+    /// probes (`backoff_step <= max_broken_probes`): its debt includes its
+    /// park again, and the runner serves it under its ordinary scheduling,
+    /// budgets and cooldowns. A failed probe re-parks under the same revision
+    /// and waits longer ([`RecoveryUnitPolicy::probe_base_seconds`]); once
+    /// `backoff_step > max_broken_probes`, timed probing stops until fresh
+    /// loss, explicit repair, or retention pruning. Returns the units armed.
+    pub fn arm_due_recovery_probes(
+        &self,
+        now_seconds: u64,
+        max_broken_probes: u32,
+    ) -> StorageResult<usize> {
         let now = integer(now_seconds)?;
+        let max_step = i64::from(max_broken_probes);
         let conn = self.lock()?;
         // Literal `state = 1 AND probe = 0` matches the
         // `account_recovery_units_pending_probes` partial index, and skipping
@@ -2106,9 +2439,11 @@ impl SqliteAppStorage {
             .query_row_cached(
                 "SELECT EXISTS(
                      SELECT 1 FROM account_recovery_units
-                     WHERE state = 1 AND probe = 0 AND next_attempt_at_seconds <= ?1
+                     WHERE state = 1 AND probe = 0
+                       AND next_attempt_at_seconds <= ?1
+                       AND backoff_step <= ?2
                  )",
-                [now],
+                params![now, max_step],
                 |row| row.get(0),
             )
             .storage()?;
@@ -2117,16 +2452,26 @@ impl SqliteAppStorage {
         }
         conn.execute_cached(
             "UPDATE account_recovery_units SET probe = 1
-             WHERE state = 1 AND probe = 0 AND next_attempt_at_seconds <= ?1",
-            [now],
+             WHERE state = 1 AND probe = 0
+               AND next_attempt_at_seconds <= ?1
+               AND backoff_step <= ?2",
+            params![now, max_step],
         )
         .storage()
     }
 
-    /// Every broken unit waiting for its next timed probe, which falls due at
-    /// its `next_attempt_at_seconds`.
-    pub fn pending_recovery_probes(&self) -> StorageResult<Vec<RecoveryUnit>> {
-        units_tx(&*self.lock()?, "WHERE state = 1 AND probe = 0", [])
+    /// Every broken unit still eligible for a timed probe
+    /// (`backoff_step <= max_broken_probes`), which falls due at its
+    /// `next_attempt_at_seconds`.
+    pub fn pending_recovery_probes(
+        &self,
+        max_broken_probes: u32,
+    ) -> StorageResult<Vec<RecoveryUnit>> {
+        units_tx(
+            &*self.lock()?,
+            "WHERE state = 1 AND probe = 0 AND backoff_step <= ?1",
+            [i64::from(max_broken_probes)],
+        )
     }
 
     /// Retire what `relays` owe `route` now that it no longer carries them:
@@ -2162,6 +2507,18 @@ impl SqliteAppStorage {
             if relays.is_none() {
                 conn.execute_cached(
                     "DELETE FROM account_recovery_coverage_remainders
+                     WHERE route_kind = ?1 AND route_id = ?2",
+                    params![kind, id],
+                )
+                .storage()?;
+                conn.execute_cached(
+                    "DELETE FROM account_recovery_route_budget
+                     WHERE route_kind = ?1 AND route_id = ?2",
+                    params![kind, id],
+                )
+                .storage()?;
+                conn.execute_cached(
+                    "DELETE FROM account_recovery_route_pacing
                      WHERE route_kind = ?1 AND route_id = ?2",
                     params![kind, id],
                 )
@@ -2566,28 +2923,261 @@ impl SqliteAppStorage {
         now_seconds: u64,
     ) -> StorageResult<Option<u64>> {
         let rows = budget_rows_tx(&*self.lock()?, now_seconds)?;
-        let over = |attempts: u64, bytes: u64| {
-            attempts >= policy.max_attempts_per_hour || bytes >= policy.max_event_bytes_per_hour
-        };
-        let (mut attempts, mut bytes) = rows.iter().fold((0u64, 0u64), |(a, b), row| {
-            (a.saturating_add(row.1), b.saturating_add(row.2))
+        Ok(paused_until_for_budget_rows(
+            &rows,
+            policy.max_attempts_per_hour,
+            policy.max_event_bytes_per_hour,
+        ))
+    }
+
+    /// Clear all durable per-route slow pacing and rolling-hour route budget
+    /// rows in one transaction without touching the account-wide budget. Called
+    /// when an explicit repair finishes so repair traffic never leaves
+    /// background groups paused afterward.
+    pub fn clear_recovery_route_pacing_and_budget(&self) -> StorageResult<()> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            conn.execute_cached("DELETE FROM account_recovery_route_pacing", [])
+                .storage()?;
+            conn.execute_cached("DELETE FROM account_recovery_route_budget", [])
+                .storage()?;
+            Ok(())
+        })
+    }
+
+    /// Charge fetched wire bytes from one multi-`#h` batch request to the
+    /// account's rolling hour once (`total_account_bytes`) and to each
+    /// participating group route's rolling hour (`route_bytes`, `Inbox` exempt)
+    /// in a single transaction.
+    ///
+    /// Decouples batch wire-byte charging from per-route slice staging so
+    /// proven batches retain the exact single account total even if one
+    /// sibling's subsequent stage/settle transaction fails, and capped/saturated
+    /// fallback batches attribute their wire bytes to the contributing routes
+    /// instead of blaming primary route A's route quota.
+    pub fn charge_recovery_batch_bytes(
+        &self,
+        total_account_bytes: u64,
+        route_bytes: &[(&TransportReconciliationRoute, u64)],
+        now_seconds: u64,
+    ) -> StorageResult<()> {
+        let has_route_bytes = route_bytes.iter().any(|(route, bytes)| {
+            !matches!(route, TransportReconciliationRoute::Inbox) && *bytes > 0
         });
-        if !over(attempts, bytes) {
-            return Ok(None);
+        if total_account_bytes == 0 && !has_route_bytes {
+            return Ok(());
         }
-        for (minute, row_attempts, row_bytes) in rows {
-            attempts -= row_attempts;
-            bytes -= row_bytes;
-            if !over(attempts, bytes) {
-                return Ok(Some(
-                    (minute + 1)
-                        .saturating_mul(60)
-                        .saturating_add(BUDGET_WINDOW_SECS),
-                ));
+        let minute = now_seconds / 60;
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            if total_account_bytes > 0 {
+                budget_add_tx(&conn, minute, 0, total_account_bytes)?;
+            }
+            for &(route, bytes) in route_bytes {
+                if bytes > 0 {
+                    route_budget_add_tx(&conn, route, minute, 0, bytes)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Attempts and fetched event bytes spent by one route in the rolling hour
+    /// ending now. `Inbox` is exempt and always reports zero.
+    #[cfg(test)]
+    pub(crate) fn recovery_route_usage(
+        &self,
+        route: &TransportReconciliationRoute,
+        now_seconds: u64,
+    ) -> StorageResult<RecoveryAccountUsage> {
+        if matches!(route, TransportReconciliationRoute::Inbox) {
+            return Ok(RecoveryAccountUsage::default());
+        }
+        let (kind, id) = route.storage_key();
+        let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
+        let (attempts, bytes): (i64, i64) = self
+            .lock()?
+            .query_row_cached(
+                "SELECT COALESCE(SUM(attempts), 0), COALESCE(SUM(event_bytes), 0)
+                 FROM account_recovery_route_budget
+                 WHERE route_kind = ?1 AND route_id = ?2 AND minute >= ?3",
+                params![kind, id, first],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .storage()?;
+        Ok(RecoveryAccountUsage {
+            attempts: i64_to_u64(attempts)?,
+            event_bytes: i64_to_u64(bytes)?,
+        })
+    }
+
+    /// Durable slow-route pacing and rolling-hour route pause deadline for one
+    /// route. `Inbox` is exempt and always returns default (eligible now).
+    pub fn recovery_route_schedule(
+        &self,
+        route: &TransportReconciliationRoute,
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+    ) -> StorageResult<RecoveryRouteSchedule> {
+        if matches!(route, TransportReconciliationRoute::Inbox) {
+            return Ok(RecoveryRouteSchedule::default());
+        }
+        let (kind, id) = route.storage_key();
+        let conn = self.lock()?;
+        let pacing = conn
+            .query_row_cached(
+                "SELECT slow_streak, backoff_step, next_attempt_at_seconds
+                 FROM account_recovery_route_pacing
+                 WHERE route_kind = ?1 AND route_id = ?2",
+                params![kind, id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .storage()?
+            .map(|(streak, step, next_at)| {
+                Ok::<_, cgka_traits::storage::StorageError>(RecoveryRoutePacing {
+                    slow_streak: count(streak)?,
+                    backoff_step: count(step)?,
+                    next_attempt_at_seconds: i64_to_u64(next_at)?,
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
+        let rows = conn
+            .prepare_cached(
+                "SELECT minute, attempts, event_bytes
+                 FROM account_recovery_route_budget
+                 WHERE route_kind = ?1 AND route_id = ?2 AND minute >= ?3
+                 ORDER BY minute",
+            )
+            .storage()?
+            .query_map(params![kind, id, first], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?
+            .into_iter()
+            .map(|(minute, attempts, bytes)| {
+                Ok((
+                    i64_to_u64(minute)?,
+                    i64_to_u64(attempts)?,
+                    i64_to_u64(bytes)?,
+                ))
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        let paused_until_seconds = paused_until_for_budget_rows(
+            &rows,
+            policy.max_route_attempts_per_hour,
+            policy.max_route_event_bytes_per_hour,
+        );
+        Ok(RecoveryRouteSchedule {
+            pacing,
+            paused_until_seconds,
+        })
+    }
+
+    /// Bulk-read durable slow-route pacing and rolling-hour route pause
+    /// deadlines for every group route in constant SQLite statements (2
+    /// statements regardless of route count). `Inbox` routes are exempt and
+    /// omitted from the map; a group route absent from the map has default
+    /// pacing and zero rolling-hour usage (callers should still treat a zero
+    /// route cap as paused until `u64::MAX`).
+    pub fn recovery_route_schedules(
+        &self,
+        policy: &RecoveryUnitPolicy,
+        now_seconds: u64,
+    ) -> StorageResult<BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule>> {
+        let conn = self.lock()?;
+        let mut schedules: BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule> =
+            BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT route_kind, route_id, slow_streak, backoff_step,
+                            next_attempt_at_seconds
+                     FROM account_recovery_route_pacing
+                     WHERE route_kind = 1",
+                )
+                .storage()?;
+            let mut rows = stmt.query([]).storage()?;
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                let route = route_from(kind, id)?;
+                let pacing = RecoveryRoutePacing {
+                    slow_streak: count(row.get::<_, i64>(2).storage()?)?,
+                    backoff_step: count(row.get::<_, i64>(3).storage()?)?,
+                    next_attempt_at_seconds: i64_to_u64(row.get::<_, i64>(4).storage()?)?,
+                };
+                schedules.entry(route).or_default().pacing = pacing;
             }
         }
-        // A zero cap is over with nothing spent: the pause never ends.
-        Ok(Some(u64::MAX))
+        let first = integer(now_seconds.saturating_sub(BUDGET_WINDOW_SECS) / 60)?;
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT route_kind, route_id, minute, attempts, event_bytes
+                     FROM account_recovery_route_budget
+                     WHERE route_kind = 1 AND minute >= ?1
+                     ORDER BY route_kind, route_id, minute",
+                )
+                .storage()?;
+            let mut rows = stmt.query([first]).storage()?;
+            let mut current_route: Option<TransportReconciliationRoute> = None;
+            let mut current_buckets: Vec<(u64, u64, u64)> = Vec::new();
+            let flush =
+                |schedules: &mut BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule>,
+                 route: TransportReconciliationRoute,
+                 buckets: &mut Vec<(u64, u64, u64)>| {
+                    let paused = paused_until_for_budget_rows(
+                        buckets,
+                        policy.max_route_attempts_per_hour,
+                        policy.max_route_event_bytes_per_hour,
+                    );
+                    buckets.clear();
+                    if let Some(until) = paused {
+                        schedules.entry(route).or_default().paused_until_seconds = Some(until);
+                    }
+                };
+            while let Some(row) = rows.next().storage()? {
+                let kind: i64 = row.get(0).storage()?;
+                let id = row.get_ref(1).storage()?.as_blob().map_err(|_| invalid())?;
+                let route = route_from(kind, id)?;
+                let bucket = (
+                    i64_to_u64(row.get::<_, i64>(2).storage()?)?,
+                    i64_to_u64(row.get::<_, i64>(3).storage()?)?,
+                    i64_to_u64(row.get::<_, i64>(4).storage()?)?,
+                );
+                match &current_route {
+                    Some(prev) if *prev == route => current_buckets.push(bucket),
+                    Some(_) => {
+                        let prev = current_route.replace(route).expect("previous route");
+                        flush(&mut schedules, prev, &mut current_buckets);
+                        current_buckets.push(bucket);
+                    }
+                    None => {
+                        current_route = Some(route);
+                        current_buckets.push(bucket);
+                    }
+                }
+            }
+            if let Some(route) = current_route {
+                flush(&mut schedules, route, &mut current_buckets);
+            }
+        }
+        Ok(schedules)
     }
 
     /// Every route with a broken unit. Its revision is the newest among their
