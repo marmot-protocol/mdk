@@ -421,7 +421,7 @@ fn property_test_coverage_matrix_names_each_property_family() {
         "prop_canonicalization_replay_is_already_seen",
         "prop_quiescence_gate_controls_settlement",
         "prop_capability_negotiation_matches_matrix",
-        "prop_convergence_under_send_leave_sequence",
+        "prop_convergence_under_intent_sequence",
         "prop_convergence_under_varied_delivery",
         "prop_stored_convergence_restart_equivalence",
         "prop_group_data_update_publish_lifecycle",

@@ -50,7 +50,9 @@ carry on building while you wait. Do not save the question for the end.
 
 Some stops apply in either mode: review that does not converge (step 3), a
 failure you cannot classify or a second flake (step 5), or a blocking human
-review (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, step 5).
+review (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or any
+`CHANGES_REQUESTED` entry in `latestReviews`, since GitHub leaves
+`reviewDecision` empty under `required_approving_review_count: 0`, step 5).
 
 ## 0. Start from an issue
 
@@ -333,7 +335,7 @@ checks pass, every stand-in job from step 2 passed on that head, it is up to
 date with `master`, and it has no conflicts. Read its state:
 
 ```sh
-gh pr view <pr> --json headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision
+gh pr view <pr> --json headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,latestReviews
 gh pr checks <pr>
 ```
 
@@ -356,7 +358,7 @@ to step 6 or 7 only with `isDraft: false`. Then act on `mergeStateStatus`:
 | `UNSTABLE` | A non-required check failed | Classify it with the table below; ready once it is not yours |
 | `BEHIND` | Master moved; `master` requires an up-to-date branch | Rebase on `origin/master`. Clean rebase (step 3): rerun step 2 as sized there, push. Otherwise redo steps 2 and 3, push. Check again. After the third `BEHIND` in a row, stop and report instead of rebasing again |
 | `DIRTY` | Conflicts | Rebase and resolve, redo steps 2 and 3 (resolving a conflict is never a clean rebase), push, check again |
-| `BLOCKED` | Required checks pending or failing, or a human review blocks merge (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`). Auto-requested `CODEOWNERS` reviewers leave `reviewDecision` empty and do not block merge | Wait for checks (below). Stop for human review (step 6, in either mode) when GitHub reports `reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED` |
+| `BLOCKED` | Required checks pending or failing, or a human review or branch/repository rule blocks merge (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or any `CHANGES_REQUESTED` entry in `latestReviews`). Under `required_approving_review_count: 0`, GitHub leaves `reviewDecision` empty on `CHANGES_REQUESTED` as well as for auto-requested `CODEOWNERS` reviewers | Wait for checks (below). Stop for human review (step 6, in either mode) when `reviewDecision` is `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or when `latestReviews` contains any `state == "CHANGES_REQUESTED"`. If required checks are green and no blocking review exists while `mergeStateStatus` remains `BLOCKED`, inspect unresolved review threads, unsigned commits, base-branch rules, or pending non-required/rule checks (`gh pr view <pr> --json statusCheckRollup`, `gh pr checks <pr>`, and `gh api graphql -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{isResolved}}}}}' -f owner=<owner> -f name=<repo> -F number=<pr>`) and stop and report the exact blocker rather than retrying or bypassing |
 | `UNKNOWN` | GitHub is still computing | Check again shortly |
 | `DRAFT` | A draft whose underlying state GitHub hides | Wait for checks (below), then handle it as a draft (above) |
 
@@ -436,7 +438,8 @@ Merge only in land mode, and only the head that was verified and reviewed.
 
 1. Wait until `Required CI` is green on the head and every stand-in job from
    step 2 passed on it (step 5). If `gh pr view` reports `reviewDecision` as
-   `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, stop and report as in step 6 (see the `BLOCKED` row above).
+   `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or `latestReviews` contains any
+   `state == "CHANGES_REQUESTED"`, stop and report as in step 6 (see the `BLOCKED` row above).
 2. Unless the PR carries the `tree-fix` or `revert` label, confirm `master`
    is not in Meltdown Mode right before merging (`Required CI` is a check-time
    gate and GitHub does not retroactively invalidate an older green check or
@@ -447,11 +450,16 @@ Merge only in land mode, and only the head that was verified and reviewed.
    ```
 
    Proceed only when `"state"` is `"green"`.
-3. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus`.
-   `headRefOid` must be the reviewed head, `isDraft` must be `false`, and
+3. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus,reviewDecision,latestReviews`.
+   `headRefOid` must be the reviewed head, `isDraft` must be `false`, neither
+   `reviewDecision` (`REVIEW_REQUIRED` / `CHANGES_REQUESTED`) nor `latestReviews`
+   (`state == "CHANGES_REQUESTED"`) may indicate a blocking review, and
    `mergeStateStatus` must be
    `CLEAN` or `HAS_HOOKS`. `BEHIND` means another PR landed first: handle it
-   with the step 5 table, then start this list again.
+   with the step 5 table, then start this list again. If `mergeStateStatus` is
+   `BLOCKED` after required checks are green and no `CHANGES_REQUESTED` review
+   exists, follow the `BLOCKED` fallback in step 5 (inspect unresolved review
+   threads, unsigned commits, or branch/repository rules and stop to report).
 4. Squash-merge right away, pinned to that head; any wait between green and
    the merge is time for another PR to land first:
 

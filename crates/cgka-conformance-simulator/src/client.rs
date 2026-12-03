@@ -2604,7 +2604,7 @@ impl HarnessClient {
             .expect("update group profile")
     }
 
-    pub(crate) async fn try_update_group_profile(
+    pub async fn try_update_group_profile(
         &mut self,
         name: Option<String>,
         description: Option<String>,
@@ -2640,7 +2640,7 @@ impl HarnessClient {
             .expect("remove members")
     }
 
-    pub(crate) async fn try_remove_members(
+    pub async fn try_remove_members(
         &mut self,
         members: Vec<MemberId>,
     ) -> Result<PendingStateRef, EngineError> {
@@ -2671,7 +2671,7 @@ impl HarnessClient {
         self.try_self_update().await.expect("self update")
     }
 
-    pub(crate) async fn try_self_update(&mut self) -> Result<PendingStateRef, EngineError> {
+    pub async fn try_self_update(&mut self) -> Result<PendingStateRef, EngineError> {
         let result = self.try_self_update_inner().await;
         self.release_unconsumed_scenario_input_on_err(result)
     }
@@ -3631,7 +3631,7 @@ impl HarnessClient {
         self.engine().epoch(&gid).expect("epoch")
     }
 
-    pub(crate) fn has_active_group(&self) -> bool {
+    pub fn has_active_group(&self) -> bool {
         self.default_group
             .as_ref()
             .is_some_and(|group_id| self.engine().epoch(group_id).is_ok())

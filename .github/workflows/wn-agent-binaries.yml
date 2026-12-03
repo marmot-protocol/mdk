@@ -23,9 +23,14 @@ on:
       - scripts/hermes_marmot_dev_setup.sh
       - scripts/hermes_marmot_verify_persisted_config.sh
       - scripts/hermes_marmot_deterministic_e2e.sh
+      - scripts/hermes_marmot_container_entrypoint.sh
+      - Dockerfile.hermes-marmot
       - integrations/hermes/marmot/**
       - integrations/hermes/tests/marmot/**
       - scripts/install-openclaw-marmot.sh
+      - scripts/openclaw_marmot_container_entrypoint.sh
+      - Dockerfile.openclaw-marmot
+      - docker-compose.yml
       - integrations/openclaw/marmot/**
       - '!*.md'
       - '!**/*.md'
@@ -443,6 +448,9 @@ jobs:
         timeout-minutes: 3
         run: PYTHONDONTWRITEBYTECODE=1 python3 -c 'import faulthandler, unittest; faulthandler.dump_traceback_later(120, exit=True); unittest.main(module=None)' discover -s integrations/hermes/tests/marmot -v
 
+      - name: Check Hermes container entrypoint syntax
+        run: bash -n scripts/hermes_marmot_container_entrypoint.sh
+
       - name: Run Hermes dev-script smoke test
         run: integrations/hermes/tests/marmot/test_dev_scripts.sh
 
@@ -549,6 +557,9 @@ jobs:
         uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
         with:
           version: "10.13.1"
+
+      - name: Check OpenClaw container entrypoint syntax
+        run: bash -n scripts/openclaw_marmot_container_entrypoint.sh
 
       - name: Package OpenClaw Marmot plugin tarball
         shell: bash

@@ -3,17 +3,18 @@
 //!
 //! ## What's generated
 //!
-//! [`HarnessIntent`] enumerates the cgka-conformance-simulator-friendly subset of
-//! `SendIntent`:
+//! [`HarnessIntent`] enumerates the multi-client group operations driven by the
+//! convergence property tests:
 //! - `Send { sender_idx, payload }` — application message.
-//! - `Leave { sender_idx }` — MIP-03 SelfRemove from a non-admin client
-//!   (admin self-removal triggers MIP-03 §149/§150 guards we cover in
-//!   integration tests, not invariants).
-//!
-//! `Invite` is intentionally NOT in this enum — minting fresh clients
-//! mid-strategy requires `&mut` to a parent state we can't thread through
-//! a proptest closure cleanly. Invite happens during scenario setup
-//! (`setup_group`), not the strategy itself.
+//! - `SelfUpdate { sender_idx }` — ordinary member key-rotation commit.
+//! - `UpdateGroupProfile { sender_idx, name_suffix }` — admin-gated profile commit.
+//! - `PromoteAdmin { promoter_idx, target_idx }` — admin-gated co-admin promotion.
+//! - `Invite { inviter_idx, invitee_idx }` — admin-gated invitation (including
+//!   standby invitees or previously departed clients).
+//! - `Remove { remover_idx, target_idx }` — admin-gated member removal.
+//! - `Leave { sender_idx }` — MIP-03 SelfRemove proposal, sampled across all
+//!   client indices (`0..n_clients`) so admin refusal and co-admin step-down +
+//!   leave are both exercised.
 //!
 //! ## Delivery configuration
 //!
@@ -31,14 +32,33 @@
 use crate::bus::DeliveryPolicy;
 use proptest::prelude::*;
 
-/// Test-harness-friendly subset of `SendIntent`. See module doc for why
-/// `Invite` is excluded.
+/// Multi-client group intent alphabet generated for property-based
+/// convergence testing.
 #[derive(Clone, Debug)]
 pub enum HarnessIntent {
     /// Encrypted application payload from `sender_idx`.
     Send { sender_idx: usize, payload: Vec<u8> },
-    /// `sender_idx` issues a SelfRemove proposal. A remaining non-target
-    /// member may auto-commit it per the SelfRemove flow.
+    /// Ordinary member leaf key rotation commit (`SendIntent::SelfUpdate`).
+    SelfUpdate { sender_idx: usize },
+    /// Admin-gated group profile metadata update (`SendIntent::UpdateGroupData`).
+    UpdateGroupProfile { sender_idx: usize, name_suffix: u8 },
+    /// Admin-gated promotion of `target_idx` to the admin set.
+    PromoteAdmin {
+        promoter_idx: usize,
+        target_idx: usize,
+    },
+    /// Admin-gated invitation of standby/departed `invitee_idx`.
+    Invite {
+        inviter_idx: usize,
+        invitee_idx: usize,
+    },
+    /// Admin-gated removal of `target_idx`.
+    Remove {
+        remover_idx: usize,
+        target_idx: usize,
+    },
+    /// `sender_idx` issues a SelfRemove proposal (`0..n_clients`, covering
+    /// both admin refusal/step-down and non-admin auto-committed leaves).
     Leave { sender_idx: usize },
 }
 
@@ -79,9 +99,6 @@ pub fn intent_seq(
     len: std::ops::Range<usize>,
 ) -> impl Strategy<Value = Vec<HarnessIntent>> {
     let max_payload = 16usize;
-    // Mix of Send + Leave. Leave is rarer (1/4 weight) because it
-    // permanently removes the leaver — too many leaves in a short
-    // sequence trivialize the convergence test.
     let intent = prop_oneof![
         3 => (
             0..n_clients,
@@ -91,7 +108,32 @@ pub fn intent_seq(
                 sender_idx,
                 payload,
             }),
-        1 => (1..n_clients).prop_map(|sender_idx| HarnessIntent::Leave { sender_idx }),
+        2 => (0..n_clients).prop_map(|sender_idx| HarnessIntent::SelfUpdate { sender_idx }),
+        2 => (0..n_clients, any::<u8>()).prop_map(|(sender_idx, name_suffix)| {
+            HarnessIntent::UpdateGroupProfile {
+                sender_idx,
+                name_suffix,
+            }
+        }),
+        2 => (0..n_clients, 0..n_clients).prop_map(|(promoter_idx, target_idx)| {
+            HarnessIntent::PromoteAdmin {
+                promoter_idx,
+                target_idx,
+            }
+        }),
+        2 => (0..n_clients, 0..n_clients).prop_map(|(inviter_idx, invitee_idx)| {
+            HarnessIntent::Invite {
+                inviter_idx,
+                invitee_idx,
+            }
+        }),
+        1 => (0..n_clients, 0..n_clients).prop_map(|(remover_idx, target_idx)| {
+            HarnessIntent::Remove {
+                remover_idx,
+                target_idx,
+            }
+        }),
+        2 => (0..n_clients).prop_map(|sender_idx| HarnessIntent::Leave { sender_idx }),
     ];
     prop::collection::vec(intent, len)
 }

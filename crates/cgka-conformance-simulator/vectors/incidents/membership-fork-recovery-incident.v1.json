@@ -98,6 +98,13 @@
           "alice",
           "bob"
         ]
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice",
+          "bob"
+        ]
       }
     ]
   },
@@ -135,6 +142,20 @@
       ],
       "epoch": 2,
       "member_count": 3
+    },
+    {
+      "type": "clients_exactly_equivalent",
+      "clients": [
+        "alice",
+        "bob"
+      ]
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice",
+        "bob"
+      ]
     }
   ]
 }

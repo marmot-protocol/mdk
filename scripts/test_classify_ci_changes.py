@@ -254,12 +254,30 @@ class ClassifyCiChangesTests(unittest.TestCase):
         for path, lane in [
             ("integrations/hermes/marmot/adapter.py", "run_hermes"),
             ("scripts/hermes_marmot_deterministic_e2e.sh", "run_hermes"),
+            ("Dockerfile.hermes-marmot", "run_hermes"),
+            ("scripts/hermes_marmot_container_entrypoint.sh", "run_hermes"),
             ("integrations/openclaw/marmot/src/index.ts", "run_openclaw"),
             ("integrations/openclaw/marmot/README.md", "run_openclaw"),
+            ("Dockerfile.openclaw-marmot", "run_openclaw"),
+            ("scripts/openclaw_marmot_container_entrypoint.sh", "run_openclaw"),
         ]:
             with self.subTest(path=path):
                 selected = {key for key, run in classify([path]).items() if run}
                 self.assertEqual(selected, {lane})
+
+    def test_docker_compose_selects_both_plugin_lanes_without_binary_rebuild(self) -> None:
+        result = classify(["docker-compose.yml"])
+        self.assertEqual(
+            {lane for lane, run in result.items() if run},
+            {"run_hermes", "run_openclaw"},
+        )
+
+    def test_sanitizers_nightly_workflow_skips_specialist_and_plugin_lanes(self) -> None:
+        result = classify([".github/workflows/sanitizers-nightly.yml"])
+        self.assertEqual(
+            {lane for lane, run in result.items() if run},
+            {"run_full", "run_binaries"},
+        )
 
     def test_shared_control_contract_preserves_plugin_checks(self) -> None:
         for path in [
