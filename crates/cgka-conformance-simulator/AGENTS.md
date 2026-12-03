@@ -182,8 +182,7 @@ command matrix beside durable evidence.
 
 - **`src/reference_convergence.rs`** — Production-independent selector/canonicalizer oracle; no production engine
   imports.
-- **`src/lifecycle_model.rs`** — Stateright mirror of `formal/liveness/ConvergenceLifecycle.tla`; transitions carry
-  stable action ids projectable into Scenario IR.
+- **`src/lifecycle_model.rs`** — Stateright mirror of the core pre-parking base subset (`self_updates_remaining: 3`, freeze/settle, crash/restart, resource failure, pending admin, losing-joiner repair) of `formal/liveness/ConvergenceLifecycle.tla` (which owns the extended bounded temporal specification); transitions carry stable action ids projectable into Scenario IR.
 - **`src/mutation_adequacy.rs`** — Single-rule semantic mutants, simulator-only. Production code is never compiled with
   a mutation feature. `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`.
 - **`src/route_assurance.rs`** — Ownership for every production convergence decision route plus reopenable claim

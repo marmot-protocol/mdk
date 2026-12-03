@@ -1456,6 +1456,16 @@ lemma delivery_reordered_clients_select_same_branch:
     & Selected(run, 'frank', branch_b, reason_b) @ #j
     ==> branch_a = branch_b"
 
+lemma delivery_selection_requires_normalized_pending_inputs:
+  "All run client branch reason #s #i.
+      Scenario(run, 'delivery_order_robustness') @ #s
+    & Selected(run, client, branch, reason) @ #i
+    ==> (
+      Ex #j.
+          DeliveryInputsNormalized(run, client) @ #j
+        & #j < #i
+    )"
+
 lemma delivery_losing_app_never_application_visible:
   "All run client #s #i.
       Scenario(run, 'delivery_order_robustness') @ #s

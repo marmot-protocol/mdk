@@ -48,12 +48,12 @@ mutations = [
      'DurableBeforeNewConfirm'),
     ('order', 's.newTap /\\ s.verifiedExisting', 's.newTap', 'OrderedConfirm'),
     ('withdrawal',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ s.expected /\\ ~s.expired',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ~s.expired',
+     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin s.consumedByOther\n             /\\ s.expected /\\ ~s.expired',
+     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin s.consumedByOther\n             /\\ ~s.expired',
      'AdmissionRequiresLiveExpectation'),
     ('d41-cross-group-steal',
-     "TryOtherGroupWelcome(ref) ==\n    /\\ Live /\\ s.waiting /\\ ~s.joined /\\ ref \\in 1..s.attempt\n    /\\ IF s.expected /\\ ~s.expired /\\ ref = s.expectedRef",
-     "TryOtherGroupWelcome(ref) ==\n    /\\ Live /\\ s.waiting /\\ ~s.joined /\\ ref \\in 1..s.attempt\n    /\\ IF ~s.expected /\\ ~s.expired /\\ ref = s.expectedRef",
+     '    /\\ IF s.expected /\\ ~s.expired /\\ ref = s.expectedRef\n       THEN s\' = [s EXCEPT !.lastRefusal = "d41_reserved"]',
+     '    /\\ IF FALSE\n       THEN s\' = [s EXCEPT !.lastRefusal = "d41_reserved"]',
      'D41CrossGroupReserved'),
     ('move-promotes-on-join',
      'PromoteTrust == /\\ Live /\\ s.mode = "first" /\\ s.joined',
@@ -76,8 +76,8 @@ mutations = [
      'ReleaseWelcome(ref) == /\\ ref \\in s.confirmedAdds /\\ ref \\notin s.emitted',
      'NoWelcomeReleasedPastDeadline'),
     ('reset-cutoff-ignores-ref',
-     'awaitedByLink == s.expected /\\ group = TargetGroup /\\ ref = s.expectedRef',
-     'awaitedByLink == s.expected /\\ group = TargetGroup',
+     'AwaitedByLink(ref, group) ==\n    s.expected /\\ ~s.expired /\\ group = TargetGroup /\\ ref = s.expectedRef',
+     'AwaitedByLink(ref, group) ==\n    s.expected /\\ ~s.expired /\\ group = TargetGroup',
      'ResetCutoffEnforced'),
 ]
 for name, old, new, prop in mutations:
@@ -122,7 +122,9 @@ for name, prop in [('join', 'NoSuccessfulJoin'),
                    ('durable-cancel-crash', 'NoDurableCancelCrash'),
                    ('reset-cutoff-bypass', 'NoResetCutoffBypass'),
                    ('quarantine-restart-join', 'NoQuarantineRestartJoin'),
-                   ('d41-refusal', 'NoD41Refusal')]:
+                   ('d41-refusal', 'NoD41Refusal'),
+                   ('other-group-consume', 'NoOtherGroupConsume'),
+                   ('post-cutoff-ordinary-join', 'NoPostCutoffOrdinaryJoin')]:
     cases.append(('witness-' + name, model,
                   'SPECIFICATION Spec\nCONSTANT FairRun = FALSE\nINVARIANT ' + prop + '\n',
                   'Invariant ' + prop + ' is violated.', True))

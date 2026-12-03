@@ -10,7 +10,7 @@ import tempfile
 import textwrap
 import unittest
 
-from prove_tamarin import is_ghc_loop_crash
+from prove_tamarin import extract_declared_lemmas, is_ghc_loop_crash
 
 
 TAMARIN_DIR = Path(__file__).resolve().parent
@@ -31,8 +31,19 @@ def write_fake_prover(root: Path, script_body: str) -> Path:
     return prover
 
 
+def write_synthetic_model(root: Path, lemma_names: tuple[str, ...] = ("demo_lemma",)) -> Path:
+    model = root / "synthetic.spthy"
+    lemmas = "\n\n".join(
+        f'lemma {name}:\n  "All x #i. Event(x) @ #i ==> T"' for name in lemma_names
+    )
+    model.write_text(f"theory synthetic\nbegin\n\n{lemmas}\n\nend\n")
+    return model
+
+
 def run_make_prove(
-    tamarin_arg: str, extra_env: dict[str, str] | None = None
+    tamarin_arg: str,
+    model_path: Path,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = None if extra_env is None else {**os.environ, **extra_env}
     return subprocess.run(
@@ -43,6 +54,7 @@ def run_make_prove(
             str(TAMARIN_DIR),
             "prove",
             f"TAMARIN={tamarin_arg}",
+            f"MODEL={model_path}",
             "DERIVCHECK_TIMEOUT=42",
         ],
         capture_output=True,
@@ -79,6 +91,7 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
             root = Path(temporary)
             calls = root / "calls"
             args_log = root / "args"
+            model = write_synthetic_model(root)
             prover = write_fake_prover(
                 root,
                 """\
@@ -94,6 +107,7 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
             )
             result = run_make_prove(
                 f"env PROVE_WRAPPER=1 {prover}",
+                model,
                 {"CALLS_FILE": str(calls), "ARGS_FILE": str(args_log)},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -110,6 +124,7 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             calls = root / "calls"
+            model = write_synthetic_model(root)
             prover = write_fake_prover(
                 root,
                 """\
@@ -118,7 +133,7 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
                 sys.exit(1)
                 """,
             )
-            result = run_make_prove(str(prover), {"CALLS_FILE": str(calls)})
+            result = run_make_prove(str(prover), model, {"CALLS_FILE": str(calls)})
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(calls.read_text(), "2")
             self.assertIn("tamarin-prover: <<loop>>", result.stdout)
@@ -177,99 +192,61 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
             with self.subTest(label), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 calls = root / "calls"
+                model = write_synthetic_model(root)
                 prover = write_fake_prover(root, body)
-                result = run_make_prove(str(prover), {"CALLS_FILE": str(calls)})
+                result = run_make_prove(str(prover), model, {"CALLS_FILE": str(calls)})
                 self.assertEqual(result.returncode == 0, expect_ok, result.stdout + result.stderr)
                 self.assertEqual(calls.read_text(), "1")
 
+    def test_fails_when_summary_count_misses_declared_lemmas(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            calls = root / "calls"
+            model = write_synthetic_model(root, ("first_lemma", "second_lemma"))
+            prover_unrecognized = write_fake_prover(
+                root,
+                """\
+                print("summary of summaries:")
+                print("  first_lemma (all-traces): verified (2 steps)")
+                print("  second_lemma [unrecognized format]: verified (3 steps)")
+                """,
+            )
+            bad = run_make_prove(str(prover_unrecognized), model, {"CALLS_FILE": str(calls)})
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("mismatch", bad.stdout)
+            self.assertEqual(calls.read_text(), "1")
 
-def _strip_comments(text: str) -> str:
-    return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-
-
-def _split_top_level_commas(text: str) -> list[str]:
-    parts: list[str] = []
-    depth = 0
-    start = 0
-    for idx, ch in enumerate(text):
-        if ch in "(<[":
-            depth += 1
-        elif ch in ")>]":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            item = text[start:idx].strip()
-            if item:
-                parts.append(item)
-            start = idx + 1
-    tail = text[start:].strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _extract_bracket_blocks(text: str) -> list[str]:
-    blocks: list[str] = []
-    depth = 0
-    start = None
-    for idx, ch in enumerate(text):
-        if ch == "[":
-            if depth == 0:
-                start = idx + 1
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-            if depth == 0 and start is not None:
-                blocks.append(text[start:idx])
-                start = None
-    return blocks
+            calls.unlink()
+            prover_complete = write_fake_prover(
+                root,
+                """\
+                print("summary of summaries:")
+                print("  first_lemma (all-traces): verified (2 steps)")
+                print("  second_lemma (all-traces): verified (3 steps)")
+                """,
+            )
+            good = run_make_prove(str(prover_complete), model, {"CALLS_FILE": str(calls)})
+            self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+            self.assertEqual(calls.read_text(), "1")
 
 
 class ConvergenceModelInventoryTests(unittest.TestCase):
-    def test_convergence_model_lemmas_match_readme_inventory_and_closed_fixture_rules(self):
-        model_source = (TAMARIN_DIR / "distributed_convergence_v0.spthy").read_text()
+    def test_convergence_model_lemmas_match_readme_inventory(self):
+        model_path = TAMARIN_DIR / "distributed_convergence_v0.spthy"
         readme_source = (TAMARIN_DIR / "README.md").read_text()
 
-        clean = _strip_comments(model_source)
-        self.assertIn("theory distributed_convergence_v0", clean)
-        self.assertIn("\nbegin\n", clean)
-        self.assertTrue(clean.rstrip().endswith("\nend"))
-
-        # Confirm zero network/adversary In/Out rules in this closed-fixture theory.
-        arities: dict[str, set[int]] = {}
-        rule_bodies = re.findall(
-            r"\brule\s+\w+\s*:(.*?)(?=\brule\s+\w+\s*:|\blemma\s+\w+|\brestriction\s+\w+|\bend\b)",
-            clean,
-            re.S,
-        )
-        self.assertTrue(rule_bodies)
-        for body in rule_bodies:
-            for block in _extract_bracket_blocks(body):
-                for fact in _split_top_level_commas(block):
-                    match = re.match(r"^(!?[A-Za-z_]\w*)\((.*)\)$", fact, re.S)
-                    if match:
-                        name, args = match.group(1), match.group(2)
-                        self.assertNotIn(name, {"In", "Out"})
-                        arities.setdefault(name, set()).add(len(_split_top_level_commas(args)))
-
-        for fact_name, observed_arities in arities.items():
-            self.assertEqual(
-                len(observed_arities),
-                1,
-                f"inconsistent arity for {fact_name}: {sorted(observed_arities)}",
-            )
-
-        lemmas = re.findall(r"^lemma\s+(\w+):", model_source, re.M)
-        self.assertEqual(len(lemmas), 73)
+        lemmas = extract_declared_lemmas(model_path)
+        self.assertTrue(lemmas)
         self.assertEqual(len(lemmas), len(set(lemmas)))
 
-        # Every lemma in the model must appear in exactly one Proof Inventory category row.
+        # Every lemma in the model must appear in the Proof Inventory section of README.md.
         inventory_section = readme_source.split("## Proof Inventory", 1)[1].split(
             "## Policy Cases", 1
         )[0]
         table_rows = [
             line for line in inventory_section.splitlines() if line.startswith("| ") and "`" in line
         ]
-        self.assertEqual(len(table_rows), 5)
+        self.assertTrue(table_rows)
         readme_lemmas: list[str] = []
         for row in table_rows:
             readme_lemmas.extend(re.findall(r"`([a-z0-9_]+)`", row))

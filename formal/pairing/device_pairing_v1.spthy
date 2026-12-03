@@ -246,7 +246,6 @@ rule AcceptWelcome:
       Eq(verify(gi_sig,<'group_info',group_context,conf_tag>,actual_sender),true),
       WelcomeAccepted(sid,a,event,ref,slot,gid,expected_sender,actual_sender),
       WelcomeAcceptedWithSecrets(sid,a,event,ref,slot,gid,expected_sender,actual_sender,kp_init_pk,joiner_secret),
-      WelcomeRosterBound(sid,new_slot,ref,new_leaf_pk,roster_slot,roster_ref,roster_tag_key),
       WelcomeDeviceIdentity(sid,new_slot,gid,ref) ]->
   [ Trusted(sid,a,event,ref,slot,gid,actual_sender) ]
 
@@ -351,9 +350,9 @@ lemma pairing_welcome_indirect_kp_binding:
        (Ex #j. ExistingWelcomeSecrets(sid,gid,ref,kp_init_pk,joiner_secret) @j & j < i)"
 
 lemma pairing_welcome_binds_roster_key:
-  "All sid new_slot ref new_leaf_pk roster_slot roster_ref roster_tag_key #i.
-     WelcomeRosterBound(sid,new_slot,ref,new_leaf_pk,roster_slot,roster_ref,roster_tag_key) @i ==>
-       roster_slot = new_slot & roster_ref = ref & roster_tag_key = new_leaf_pk"
+  "All sid a event ref slot gid expected actual #i.
+     WelcomeAccepted(sid,a,event,ref,slot,gid,expected,actual) @i ==>
+       (Ex #j. ExistingWelcomeSent(sid,a,event,ref,slot,gid,actual) @j & j < i)"
 
 lemma pairing_d41_reserved_kp_blocks_other_group:
   "All sid a event ref slot gid sender other_gid #i #j.

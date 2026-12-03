@@ -60,7 +60,7 @@ constant-time code, MLS cryptography or parsing of bytes.
 | `pairing_welcome_sender_matches_confirmation` | The expected-sender guard holds on accepted Welcomes; the authenticated-link theorem below establishes the origin. |
 | `pairing_welcome_requires_authenticated_existing_link` | Accepted Welcome evidence traces back to an established matching existing-device link. |
 | `pairing_welcome_indirect_kp_binding` | Accepted Welcome joiner secrets and KeyPackage init keys trace back to a matching `ExistingWelcome` via HPKE decapsulation and `GroupInfo` `confirmation_tag` verification. |
-| `pairing_welcome_binds_roster_key` | Accepted device-group Welcomes enforce `marmot#521` inline roster binding (`slot`, `KeyPackageRef`, and added leaf signature key). |
+| `pairing_welcome_binds_roster_key` | Accepted device-group Welcomes must trace back to a matching bound-roster `ExistingWelcomeSent` (never `ExistingWelcomeUnboundRoster`), enforcing `marmot#521` inline roster binding (`slot`, `KeyPackageRef`, and added leaf signature key). |
 | `pairing_d41_reserved_kp_blocks_other_group` | A confirmed link reserves its `KeyPackageRef` exclusively until `LinkWithdrawn` releases it (`D41`). |
 | `pairing_withdrawn_link_rejects_welcome` | Once a waiting link is withdrawn (`LinkWithdrawn`), its device-group Welcome can no longer be accepted. |
 

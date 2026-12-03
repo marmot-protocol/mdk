@@ -6,18 +6,22 @@ CONSTANTS FairRun, MaxPassFailures, MaxSliceYields, MaxOwnCommitReissues
 VARIABLES revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
           crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
           cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-          explicitRetryUsed, sliceYielded, sliceYields,
+          explicitRetryUsed, sliceYields,
           adminPending, adminApplied, adminAbandoned, reissueAttempts,
           joiner, leavePending, selfRemoveWakeArmed,
           removed, removalOccurred, supersededRemovalOccurred
 
-vars == <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-          crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-          cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-          explicitRetryUsed, sliceYielded, sliceYields,
-          adminPending, adminApplied, adminAbandoned, reissueAttempts,
-          joiner, leavePending, selfRemoveWakeArmed,
-          removed, removalOccurred, supersededRemovalOccurred>>
+historyVars == <<revision, historySynced>>
+phaseVars == <<phase, frozenRevision, stagedRevision>>
+clockVars == <<inputOpen, cutoffDue, clockDiscontinuity>>
+retryVars == <<failedAttempts, passParked, explicitRetryUsed, sliceYields>>
+faultVars == <<crashed, crashOccurred, resourceAvailable, resourceFailureOccurred>>
+adminVars == <<adminPending, adminApplied, adminAbandoned, reissueAttempts>>
+leaveVars == <<leavePending, selfRemoveWakeArmed>>
+removalVars == <<removed, removalOccurred, supersededRemovalOccurred>>
+
+vars == <<historyVars, phaseVars, clockVars, retryVars, faultVars,
+          adminVars, joiner, leaveVars, removalVars>>
 
 (* Convergence lifecycle model aligned with MDK e9ff4bf6f907740a88a1ffede141ae50101fbbe2.
    - SelfUpdate is unbounded while inputOpen /\ ~cutoffDue (revision alternates
@@ -45,7 +49,6 @@ Init ==
     /\ failedAttempts = 0
     /\ passParked = FALSE
     /\ explicitRetryUsed = FALSE
-    /\ sliceYielded = FALSE
     /\ sliceYields = 0
     /\ adminPending = TRUE
     /\ adminApplied = FALSE
@@ -61,25 +64,15 @@ Init ==
 DeliverHistory ==
     /\ ~crashed /\ resourceAvailable /\ ~removed /\ ~historySynced
     /\ historySynced' = TRUE
-    /\ UNCHANGED <<revision, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<revision, phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 CloseInput ==
     /\ inputOpen
     /\ inputOpen' = FALSE
     /\ cutoffDue' = TRUE
-    /\ UNCHANGED <<revision, historySynced, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockDiscontinuity, retryVars, faultVars,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 (* Unbounded while inputOpen and before collecting cutoff elapses; no artificial step cap. *)
 SelfUpdate ==
@@ -87,14 +80,8 @@ SelfUpdate ==
     /\ phase = "collecting" /\ ~cutoffDue
     /\ revision' = IF revision = 1 THEN 2 ELSE 1
     /\ historySynced' = FALSE
-    /\ cutoffDue' = FALSE
-    /\ UNCHANGED <<inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 FreezePass ==
     /\ ~crashed /\ resourceAvailable /\ ~removed
@@ -105,26 +92,18 @@ FreezePass ==
     /\ clockDiscontinuity' = FALSE
     /\ failedAttempts' = 0
     /\ passParked' = FALSE
-    /\ sliceYielded' = FALSE
     /\ sliceYields' = 0
-    /\ UNCHANGED <<revision, historySynced, inputOpen, crashed, crashOccurred,
-                    resourceAvailable, resourceFailureOccurred, cutoffDue,
-                    explicitRetryUsed, adminPending, adminApplied, adminAbandoned,
-                    reissueAttempts, joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, inputOpen, cutoffDue, explicitRetryUsed, faultVars,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 YieldSlice ==
     /\ ~crashed /\ resourceAvailable /\ ~removed
     /\ phase = "frozen" /\ ~passParked /\ stagedRevision = frozenRevision
     /\ sliceYields < MaxSliceYields
-    /\ sliceYielded' = TRUE
     /\ sliceYields' = sliceYields + 1
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, adminPending, adminApplied, adminAbandoned,
-                    reissueAttempts, joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars,
+                    failedAttempts, passParked, explicitRetryUsed,
+                    faultVars, adminVars, joiner, leaveVars, removalVars>>
 
 PassAttemptFail ==
     /\ ~crashed /\ resourceAvailable /\ ~removed
@@ -134,25 +113,16 @@ PassAttemptFail ==
                            ELSE MaxPassFailures
        IN /\ failedAttempts' = nextFailures
           /\ passParked' = (nextFailures >= MaxPassFailures)
-    /\ sliceYielded' = FALSE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, explicitRetryUsed, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, explicitRetryUsed, sliceYields,
+                    faultVars, adminVars, joiner, leaveVars, removalVars>>
 
 ExplicitRetryParkedPass ==
     /\ ~crashed /\ resourceAvailable /\ ~removed
     /\ phase = "frozen" /\ passParked /\ ~explicitRetryUsed
     /\ passParked' = FALSE
     /\ explicitRetryUsed' = TRUE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, failedAttempts, sliceYields,
+                    faultVars, adminVars, joiner, leaveVars, removalVars>>
 
 ReopenParkedOnNewInput ==
     /\ inputOpen /\ ~crashed /\ resourceAvailable /\ ~removed
@@ -164,29 +134,21 @@ ReopenParkedOnNewInput ==
     /\ clockDiscontinuity' = FALSE
     /\ failedAttempts' = 0
     /\ passParked' = FALSE
-    /\ sliceYielded' = FALSE
     /\ sliceYields' = 0
-    /\ UNCHANGED <<revision, historySynced, inputOpen, crashed, crashOccurred,
-                    resourceAvailable, resourceFailureOccurred, explicitRetryUsed,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, inputOpen, explicitRetryUsed, faultVars,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 SettlePass ==
     /\ ~crashed /\ resourceAvailable /\ ~removed
     /\ phase = "frozen" /\ ~passParked
     /\ frozenRevision = revision /\ stagedRevision = frozenRevision /\ historySynced
     /\ phase' = "settled"
-    /\ sliceYielded' = FALSE
     /\ adminApplied' = (adminApplied \/ adminPending)
     /\ adminPending' = FALSE
     /\ joiner' = IF joiner = "pending_losing" THEN "stranded" ELSE joiner
     /\ selfRemoveWakeArmed' = IF leavePending THEN TRUE ELSE selfRemoveWakeArmed
-    /\ UNCHANGED <<revision, historySynced, inputOpen, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYields, adminAbandoned, reissueAttempts,
-                    leavePending, removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, frozenRevision, stagedRevision, clockVars, retryVars,
+                    faultVars, adminAbandoned, reissueAttempts, leavePending, removalVars>>
 
 SettlePassSupersedesAdmin ==
     /\ ~crashed /\ resourceAvailable /\ ~removed
@@ -200,7 +162,6 @@ SettlePassSupersedesAdmin ==
             /\ stagedRevision' = 0
             /\ failedAttempts' = 0
             /\ passParked' = FALSE
-            /\ sliceYielded' = FALSE
             /\ sliceYields' = 0
             /\ cutoffDue' = ~inputOpen
             /\ clockDiscontinuity' = FALSE
@@ -213,7 +174,6 @@ SettlePassSupersedesAdmin ==
             /\ stagedRevision' = stagedRevision
             /\ failedAttempts' = failedAttempts
             /\ passParked' = passParked
-            /\ sliceYielded' = FALSE
             /\ sliceYields' = sliceYields
             /\ cutoffDue' = cutoffDue
             /\ clockDiscontinuity' = clockDiscontinuity
@@ -221,36 +181,25 @@ SettlePassSupersedesAdmin ==
             /\ adminAbandoned' = TRUE
             /\ selfRemoveWakeArmed' = IF leavePending THEN TRUE ELSE selfRemoveWakeArmed
     /\ joiner' = IF joiner = "pending_losing" THEN "stranded" ELSE joiner
-    /\ UNCHANGED <<revision, historySynced, inputOpen, crashed, crashOccurred,
-                    resourceAvailable, resourceFailureOccurred, explicitRetryUsed,
-                    adminApplied, leavePending, removed, removalOccurred,
-                    supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, inputOpen, explicitRetryUsed, faultVars,
+                    adminApplied, leavePending, removalVars>>
 
 Crash ==
     /\ ~crashed /\ ~crashOccurred
     /\ crashed' = TRUE
     /\ crashOccurred' = TRUE
     /\ stagedRevision' = 0
-    /\ sliceYielded' = FALSE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision,
+    /\ UNCHANGED <<historyVars, phase, frozenRevision, clockVars, retryVars,
                     resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+                    adminVars, joiner, leaveVars, removalVars>>
 
 Restart ==
     /\ crashed
     /\ crashed' = FALSE
     /\ stagedRevision' = IF phase = "frozen" THEN frozenRevision ELSE stagedRevision
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, crashOccurred,
-                    resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phase, frozenRevision, clockVars, retryVars,
+                    crashOccurred, resourceAvailable, resourceFailureOccurred,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 (* Backwards wall-clock jump across restart fails closed: collecting cutoff becomes due immediately. *)
 RestartWithBackwardClock ==
@@ -258,67 +207,43 @@ RestartWithBackwardClock ==
     /\ crashed' = FALSE
     /\ cutoffDue' = TRUE
     /\ clockDiscontinuity' = TRUE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
+    /\ UNCHANGED <<historyVars, phaseVars, inputOpen, retryVars,
                     crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    failedAttempts, passParked, explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+                    adminVars, joiner, leaveVars, removalVars>>
 
 FailResource ==
     /\ resourceAvailable /\ ~resourceFailureOccurred
     /\ resourceAvailable' = FALSE
     /\ resourceFailureOccurred' = TRUE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, cutoffDue, clockDiscontinuity,
-                    failedAttempts, passParked, explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars,
+                    crashed, crashOccurred,
+                    adminVars, joiner, leaveVars, removalVars>>
 
 RecoverResource ==
     /\ ~resourceAvailable
     /\ resourceAvailable' = TRUE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars,
                     crashed, crashOccurred, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+                    adminVars, joiner, leaveVars, removalVars>>
 
 InviteLosingJoiner ==
     /\ joiner = "none" /\ phase # "settled" /\ ~removed
     /\ joiner' = "pending_losing"
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, leaveVars, removalVars>>
 
 RepairJoiner ==
     /\ joiner = "stranded"
     /\ joiner' = "rejoined_fresh"
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    leavePending, selfRemoveWakeArmed,
-                    removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, leaveVars, removalVars>>
 
 RequestSelfRemove ==
     /\ ~crashed /\ ~removed /\ ~leavePending /\ ~removalOccurred
     /\ leavePending' = TRUE
     /\ selfRemoveWakeArmed' = (phase = "settled")
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, removed, removalOccurred, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, joiner, removalVars>>
 
 DriveSelfRemoveWake ==
     /\ ~crashed /\ resourceAvailable /\ ~removed /\ leavePending /\ selfRemoveWakeArmed
@@ -326,12 +251,8 @@ DriveSelfRemoveWake ==
     /\ removalOccurred' = TRUE
     /\ leavePending' = FALSE
     /\ selfRemoveWakeArmed' = FALSE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, joiner, supersededRemovalOccurred>>
 
 RealizeDirectRemoval ==
     /\ ~crashed /\ resourceAvailable /\ ~removed /\ ~removalOccurred /\ phase = "collecting"
@@ -339,12 +260,8 @@ RealizeDirectRemoval ==
     /\ removalOccurred' = TRUE
     /\ leavePending' = FALSE
     /\ selfRemoveWakeArmed' = FALSE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, phase, frozenRevision, stagedRevision,
-                    crashed, crashOccurred, resourceAvailable, resourceFailureOccurred,
-                    cutoffDue, clockDiscontinuity, failedAttempts, passParked,
-                    explicitRetryUsed, sliceYielded, sliceYields,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, supersededRemovalOccurred>>
+    /\ UNCHANGED <<historyVars, phaseVars, clockVars, retryVars, faultVars,
+                    adminVars, joiner, supersededRemovalOccurred>>
 
 SupersedeRemoval ==
     /\ ~crashed /\ resourceAvailable /\ removed /\ ~supersededRemovalOccurred
@@ -355,14 +272,11 @@ SupersedeRemoval ==
     /\ stagedRevision' = 0
     /\ failedAttempts' = 0
     /\ passParked' = FALSE
-    /\ sliceYielded' = FALSE
     /\ sliceYields' = 0
     /\ cutoffDue' = ~inputOpen
     /\ clockDiscontinuity' = FALSE
-    /\ UNCHANGED <<revision, historySynced, inputOpen, crashed, crashOccurred,
-                    resourceAvailable, resourceFailureOccurred, explicitRetryUsed,
-                    adminPending, adminApplied, adminAbandoned, reissueAttempts,
-                    joiner, leavePending, selfRemoveWakeArmed, removalOccurred>>
+    /\ UNCHANGED <<historyVars, inputOpen, explicitRetryUsed, faultVars,
+                    adminVars, joiner, leaveVars, removalOccurred>>
 
 Next == DeliverHistory \/ CloseInput \/ SelfUpdate \/ FreezePass
         \/ YieldSlice \/ PassAttemptFail \/ ExplicitRetryParkedPass \/ ReopenParkedOnNewInput
@@ -393,8 +307,7 @@ TypeOK ==
     /\ resourceAvailable \in BOOLEAN /\ resourceFailureOccurred \in BOOLEAN
     /\ cutoffDue \in BOOLEAN /\ clockDiscontinuity \in BOOLEAN
     /\ failedAttempts \in 0..MaxPassFailures /\ passParked \in BOOLEAN
-    /\ explicitRetryUsed \in BOOLEAN
-    /\ sliceYielded \in BOOLEAN /\ sliceYields \in 0..MaxSliceYields
+    /\ explicitRetryUsed \in BOOLEAN /\ sliceYields \in 0..MaxSliceYields
     /\ adminPending \in BOOLEAN /\ adminApplied \in BOOLEAN /\ adminAbandoned \in BOOLEAN
     /\ reissueAttempts \in 0..MaxOwnCommitReissues
     /\ joiner \in {"none", "pending_losing", "stranded", "rejoined_fresh"}
@@ -414,9 +327,6 @@ ParkedPassRequiresBudget ==
 
 BackwardClockFailsClosed ==
     clockDiscontinuity => (phase = "collecting" /\ cutoffDue)
-
-YieldDoesNotParkOrMutate ==
-    sliceYielded => (phase = "frozen" /\ ~passParked /\ sliceYields <= MaxSliceYields)
 
 OwnCommitReissueBounded ==
     /\ reissueAttempts <= MaxOwnCommitReissues
@@ -443,4 +353,14 @@ StrandedJoinerCanRepair ==
 
 PendingLeaveEventuallyDrives ==
     (leavePending /\ ~removed) ~> (removed \/ passParked)
+
+(* Expected-failure reachability witnesses (checked with FairRun = FALSE). *)
+NoFairSettlement == ~(phase = "settled" /\ adminApplied /\ ~passParked /\ ~removed)
+NoParkedPass == ~passParked
+NoRemoval == ~removed
+NoAdminAbandoned == ~adminAbandoned
+NoBackwardClock == ~clockDiscontinuity
+NoSliceYield == sliceYields = 0
+NoSupersededRemoval == ~supersededRemovalOccurred
+NoSelfRemoveWake == ~selfRemoveWakeArmed
 =============================================================================

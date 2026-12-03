@@ -206,7 +206,7 @@ def check(tamarin, model, folder, name, expected, timeout):
         "outcomes": outcomes,
         "passed": passed,
     }
-    (folder / "result.json").write_text(json.dumps(result, indent=2) + '\n')
+    (folder / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
 
