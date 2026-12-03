@@ -11,6 +11,13 @@ Use `submit_tagged_text` and `submit_tagged_reply` for kind-9 messages with
 application tags. `submit_tagged_reply` builds the `e` and `q` tags. Neither
 accepts a caller-supplied `imeta` tag.
 
+Use `submit_tagged_media` for a kind-9 message that carries both uploaded
+attachments and app tags, such as an inline reply with custom emoji. Pass
+the references in display order with their upload epoch identities. Supply
+any reply references as application tags, as with `send_tagged_media`. MDK
+generates the `imeta` tags from the references. Replay a token through the same
+command with the original payload. This call leaves the composer draft alone.
+
 Use `submit_thread_message` for a NIP-22 comment. Pass the parent message ID,
 text, already-uploaded attachment references in display order, and application
 tags. MDK resolves the root from the parent's timeline row and builds the

@@ -2255,6 +2255,56 @@ pub unsafe extern "C" fn marmot_send_tagged_media(
     })
 }
 
+/// Durably admit a kind-9 message with uploaded attachments and app tags
+/// under `marmot_send_tagged_media`'s rules. Free the local acceptance with
+/// `marmot_local_send_acceptance_free`.
+///
+/// # Safety
+/// `client` must be live, strings must be valid NUL-terminated UTF-8
+/// (`caption` may be NULL), and `out` must be writable. Attachment and tag
+/// arrays must contain their stated number of valid entries, with valid
+/// string pointers in each tag row. NULL arrays require length 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_submit_tagged_media(
+    client: *const MarmotClient,
+    account_ref: *const c_char,
+    group_id_hex: *const c_char,
+    attachments: *const MarmotMediaAttachmentReference,
+    attachments_len: usize,
+    tags: *const MarmotStringArray,
+    tags_len: usize,
+    caption: *const c_char,
+    client_token: *const c_char,
+    out: *mut *mut MarmotLocalSendAcceptance,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let account_ref = try_arg!(unsafe { required_str(account_ref) });
+        let group_id_hex = try_arg!(unsafe { required_str(group_id_hex) });
+        let client_token = try_arg!(unsafe { required_str(client_token) });
+        let attachments =
+            try_arg!(unsafe { struct_array(attachments, attachments_len, |a| a.to_ffi()) });
+        let tags = try_arg!(unsafe {
+            struct_array(tags, tags_len, |row| str_array(row.values, row.values_len))
+        });
+        let caption = try_arg!(unsafe { crate::memory::optional_str(caption) });
+        unsafe {
+            deliver(
+                client.block_on(client.marmot.submit_tagged_media(
+                    account_ref,
+                    group_id_hex,
+                    attachments,
+                    caption,
+                    tags,
+                    client_token,
+                )),
+                out,
+            )
+        }
+    })
+}
+
 /// Send a NIP-22 thread message (kind 1111) answering `parent_message_id`:
 /// `text`, previously uploaded `attachments`, or both, plus application
 /// `tags` (for example NIP-30 `emoji`), each row a `(char **, len)` pair.

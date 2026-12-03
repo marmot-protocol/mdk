@@ -657,6 +657,40 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// Durably admit the kind-9 payload accepted by `send_tagged_media`.
+    /// Keep the original caption, ordered upload references with their epoch
+    /// identities, and tags when replaying a client token.
+    pub async fn submit_tagged_media(
+        &self,
+        account: &str,
+        group: &GroupId,
+        attachments: Vec<MediaAttachmentReference>,
+        caption: Option<String>,
+        tags: Vec<Vec<String>>,
+        client_token: String,
+    ) -> Result<crate::LocalSendAcceptance, AppError> {
+        // An empty attachment list would otherwise admit a tagged text message.
+        if attachments.is_empty() {
+            return Err(AppError::InvalidAppMessagePayload(
+                "media message requires at least one attachment".into(),
+            ));
+        }
+        self.submit_local_message(
+            account,
+            group,
+            client_token,
+            LocalMessageRequest {
+                content: caption.unwrap_or_default(),
+                attachments,
+                tags,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Admit the captured ordinary-media payload, consuming only its unchanged draft.
     /// A newer or cleared draft never changes the payload or rejects admission.
     /// Retain the original revision and token for live retries. After restart,

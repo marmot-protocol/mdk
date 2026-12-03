@@ -1628,6 +1628,105 @@ fn tag(name: &str, value: &str) -> Vec<String> {
     vec![name.to_owned(), value.to_owned()]
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tagged_media_without_attachments_refuses_admission() {
+    let h = History::new(0).await;
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    let client_token = "empty-tagged-media";
+    let error = runtime
+        .submit_tagged_media(
+            "alice",
+            &h.group,
+            Vec::new(),
+            Some("hi :party:".into()),
+            vec![vec![
+                "emoji".into(),
+                "party".into(),
+                "https://blob.example/party".into(),
+            ]],
+            client_token.into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AppError::InvalidAppMessagePayload(detail)
+            if detail == "media message requires at least one attachment"
+    ));
+    assert_eq!(
+        runtime
+            .local_send_status("alice", &h.group, client_token)
+            .unwrap(),
+        None
+    );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tagged_media_keeps_attachment_and_reply_tags_by_token() {
+    let h = History::new(0).await;
+    let group_hex = hex::encode(h.group.as_slice());
+    let (_, request) = prepared_media_snapshot_fixture(&h);
+    let attachments = request.attachments;
+    let target = hex::encode([42_u8; 32]);
+    let tags = vec![
+        vec![
+            "emoji".into(),
+            "party".into(),
+            attachments[0].locators[0].value.clone(),
+        ],
+        tag("e", &target),
+        tag("q", &target),
+    ];
+    let runtime = MarmotAppRuntime::new(h.app.clone());
+    let accepted = runtime
+        .submit_tagged_media(
+            "alice",
+            &h.group,
+            attachments.clone(),
+            Some("hi :party:".into()),
+            tags.clone(),
+            "tagged-media-token".into(),
+        )
+        .await
+        .unwrap();
+    let completed = local_send_completed(&runtime, &h.group, "tagged-media-token").await;
+    assert_eq!(completed.message_ids, vec![accepted.message_id_hex.clone()]);
+    runtime.shutdown_and_close().await.unwrap();
+
+    let reopened = MarmotApp::with_relay(h._dir.path(), "wss://relay.example")
+        .with_test_relay_client(h.relay.clone());
+    let runtime = MarmotAppRuntime::new(reopened.clone());
+    let replay = runtime
+        .submit_tagged_media(
+            "alice",
+            &h.group,
+            attachments.clone(),
+            Some("hi :party:".into()),
+            tags.clone(),
+            "tagged-media-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, accepted);
+    let storage = reopened.account_storage("alice").unwrap().app_storage();
+    let message = storage
+        .app_message(&group_hex, &accepted.message_id_hex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.kind, 9);
+    assert_eq!(message.plaintext, "hi :party:");
+    assert_eq!(&message.tags[2..], tags);
+    for (imeta, reference) in message.tags[..2].iter().zip(&attachments) {
+        assert_eq!(imeta[0], "imeta");
+        assert!(imeta.contains(&format!(
+            "locator blossom-v1 {}",
+            reference.locators[0].value
+        )));
+    }
+    runtime.shutdown_and_close().await.unwrap();
+}
+
 /// The agent-words contract: a host that crashes after publication but before
 /// recording the result resubmits by token and must get the same message, with
 /// its tags, and never a second send. Its edits keep their own tags.

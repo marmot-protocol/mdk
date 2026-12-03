@@ -419,7 +419,8 @@ acceptance), rather than relay completion. Free their results with
 its row and released by the row's existing deep-free.
 
 `marmot_submit_tagged_text`, `marmot_submit_tagged_reply`,
-`marmot_submit_thread_message`, and `marmot_submit_tagged_sticker` also return
+`marmot_submit_tagged_media`, `marmot_submit_thread_message`, and
+`marmot_submit_tagged_sticker` also return
 `MarmotLocalSendAcceptance`. Tag and attachment arrays and sticker reference
 strings are borrowed for the call.
 
