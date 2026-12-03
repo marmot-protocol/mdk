@@ -29,7 +29,7 @@ Init == s = [attempt |-> 1, phase |-> "request",
     verifiedExisting |-> FALSE, newConfirmReady |-> FALSE,
     newConfirmSent |-> FALSE, durableBeforeSend |-> FALSE,
     sentConfirms |-> {}, peerConfirms |-> {}, acceptedConfirms |-> {},
-    confirmedAdds |-> {}, welcomeExpired |-> {}, consumedByOther |-> {},
+    confirmedAdds |-> {}, welcomeExpired |-> {}, consumedByOther |-> {}, consumedByJoin |-> {},
     waiting |-> FALSE, expected |-> FALSE, expectedRef |-> 0, expired |-> FALSE,
     recordedRef |-> 0, retired |-> FALSE,
     emitted |-> {}, joined |-> FALSE, ordinaryJoin |-> "none",
@@ -38,7 +38,7 @@ Init == s = [attempt |-> 1, phase |-> "request",
     crashed |-> FALSE, crashUsed |-> FALSE,
     quarantined |-> FALSE, quarantineUsed |-> FALSE, joinedWhileQuarantined |-> FALSE,
     resetRequested |-> FALSE, resetCutoff |-> FALSE, bypassedResetCutoff |-> FALSE,
-    admission |-> <<0, 0, 0, "none", FALSE, FALSE>>, lastRefusal |-> "none"]
+    admission |-> <<0, 0, 0, "none", FALSE>>, lastRefusal |-> "none"]
 
 Live == ~s.crashed
 TargetGroup == IF s.mode = "move" THEN 2 ELSE 1
@@ -107,19 +107,21 @@ FailRewindRestore == /\ Live /\ s.waiting /\ ~s.joined /\ ~s.quarantined /\ ~s.q
    can genuinely be consumed by another group. *)
 TryOtherGroupWelcome(ref) ==
     /\ Live /\ ~s.joined /\ s.phase \in {"wait", "ended"} /\ ref \in 1..s.attempt
-    /\ ref \notin s.consumedByOther
+    /\ ref \notin (s.consumedByOther \cup s.consumedByJoin)
     /\ IF s.expected /\ ~s.expired /\ ref = s.expectedRef
        THEN s' = [s EXCEPT !.lastRefusal = "d41_reserved"]
        ELSE s' = [s EXCEPT !.consumedByOther = @ \cup {ref},
                            !.lastRefusal = "none"]
 
-(* Non-link / ordinary Welcome into the locally reset group (group 1).
-   resetCutoff blocks preCutoff Welcomes unless awaited by an active link. *)
-TryOrdinaryWelcome(ref, preCutoff) ==
+(* Ordinary / non-link Welcome carrying a fresh unused non-link KeyPackage
+   into the locally reset group (group 1). Step 5f (group_lifecycle.rs:1970-1980)
+   rejects any non-matching Welcome while a stored expectation exists for
+   group 1 (even if expired, until withdrawn), and resetCutoff blocks
+   preCutoff Welcomes (group_lifecycle.rs:1734-1749). *)
+TryOrdinaryWelcome(preCutoff) ==
     /\ Live /\ s.resetCutoff /\ ~s.joined /\ s.ordinaryJoin = "none"
-    /\ ref \in 1..s.attempt /\ ref \notin s.consumedByOther
-    /\ ~(s.expected /\ ~s.expired /\ ref = s.expectedRef)
-    /\ LET cutoffBlocks == s.resetCutoff /\ preCutoff /\ ~AwaitedByLink(ref, 1)
+    /\ ~(s.expected /\ TargetGroup = 1)
+    /\ LET cutoffBlocks == s.resetCutoff /\ preCutoff
        IN IF ~s.quarantined /\ ~cutoffBlocks
           THEN s' = [s EXCEPT !.ordinaryJoin = IF preCutoff THEN "pre" ELSE "post",
                               !.lastRefusal = "none"]
@@ -133,19 +135,19 @@ TryWelcome(ref, group, signer, rosterState, preCutoff) ==
     /\ (signer # TargetSigner \/ group # TargetGroup \/ ref \in s.emitted)
     /\ LET cutoffBlocks == s.resetCutoff /\ preCutoff /\ ~AwaitedByLink(ref, group)
        IN IF ~s.cancelMarker /\ ~s.quarantined /\ ~cutoffBlocks
-             /\ ref \notin s.consumedByOther
+             /\ ref \notin (s.consumedByOther \cup s.consumedByJoin)
              /\ s.expected /\ ~s.expired
              /\ ref = s.expectedRef /\ group = TargetGroup
              /\ signer = TargetSigner /\ rosterState = "bound"
           THEN s' = [s EXCEPT !.joined = TRUE, !.expected = FALSE,
+                              !.consumedByJoin = @ \cup {ref},
                               !.joinRecorded = IF s.mode = "move" THEN TRUE ELSE @,
                               !.movePhase = IF s.mode = "move" THEN "joined" ELSE @,
                               !.resetCutoff = IF s.mode = "first" THEN FALSE ELSE @,
                               !.bypassedResetCutoff = @ \/ (s.resetCutoff /\ preCutoff),
                               !.joinedWhileQuarantined = @ \/ s.quarantined,
                               !.admission = <<ref, group, signer, rosterState,
-                                              s.expected /\ ~s.expired /\ ~s.cancelMarker,
-                                              preCutoff>>,
+                                              s.expected /\ ~s.expired /\ ~s.cancelMarker>>,
                               !.lastRefusal = "none"]
           ELSE s' = [s EXCEPT !.lastRefusal = "rejected"]
 
@@ -221,7 +223,7 @@ Retry == /\ Live /\ s.phase = "ended" /\ ~s.waiting /\ ~s.joined /\ ~s.trusted /
              !.cancel = FALSE, !.cancelMarker = FALSE, !.cancelPersisted = FALSE,
              !.resetRequested = FALSE, !.recordedRef = 0, !.retired = FALSE,
              !.joinedWhileQuarantined = FALSE,
-             !.admission = <<0, 0, 0, "none", FALSE, FALSE>>, !.lastRefusal = "none"]
+             !.admission = <<0, 0, 0, "none", FALSE>>, !.lastRefusal = "none"]
 StartMove == /\ Live /\ s.attempt = 1 /\ s.mode = "first" /\ s.trusted /\ s.trustedGroup = 1
              /\ ~s.waiting /\ ~s.resetRequested /\ ~s.cancelMarker
              /\ s' = [s EXCEPT !.attempt = 2, !.mode = "move", !.movePhase = "none",
@@ -236,7 +238,7 @@ StartMove == /\ Live /\ s.attempt = 1 /\ s.mode = "first" /\ s.trusted /\ s.trus
                  !.cancel = FALSE, !.cancelMarker = FALSE, !.cancelPersisted = FALSE,
                  !.recordedRef = 0, !.retired = FALSE,
                  !.joinedWhileQuarantined = FALSE,
-                 !.admission = <<0, 0, 0, "none", FALSE, FALSE>>, !.lastRefusal = "none"]
+                 !.admission = <<0, 0, 0, "none", FALSE>>, !.lastRefusal = "none"]
 
 Next == Answer \/ Reveal \/ CompareExisting \/ CompareNew \/ ConfirmExisting
         \/ DeliverExistingConfirm \/ ConfirmNew \/ RecordAwaiting
@@ -246,7 +248,7 @@ Next == Answer \/ Reveal \/ CompareExisting \/ CompareNew \/ ConfirmExisting
                 \/ ExpireWelcomeDeadline(ref) \/ ReleaseWelcome(ref)
                 \/ TryOtherGroupWelcome(ref))
         \/ FailRewindRestore
-        \/ (\E ref \in 1..2, preCutoff \in BOOLEAN: TryOrdinaryWelcome(ref, preCutoff))
+        \/ (\E preCutoff \in BOOLEAN: TryOrdinaryWelcome(preCutoff))
         \/ (\E ref \in 1..2, group \in 1..2, signer \in 1..2,
                rosterState \in {"none", "unbound", "bound"},
                preCutoff \in IF s.resetCutoff THEN BOOLEAN ELSE {FALSE}:
@@ -277,17 +279,17 @@ TypeOK == /\ s.attempt \in 1..2 /\ s.phase \in Phases
           /\ s.acceptedConfirms \subseteq s.sentConfirms
           /\ s.sentConfirms \subseteq s.peerConfirms
           /\ s.peerConfirms \subseteq 1..2
-          /\ s.consumedByOther \subseteq 1..2
+          /\ s.consumedByOther \subseteq 1..2 /\ s.consumedByJoin \subseteq 1..2
           /\ s.cancelMarker \in BOOLEAN /\ s.cancelPersisted \in BOOLEAN
           /\ s.quarantined \in BOOLEAN /\ s.quarantineUsed \in BOOLEAN
           /\ s.joinedWhileQuarantined \in BOOLEAN
           /\ s.ordinaryJoin \in {"none", "post", "pre"}
           /\ s.resetCutoff \in BOOLEAN /\ s.bypassedResetCutoff \in BOOLEAN
           /\ s.lastRefusal \in RefusalReasons
-          /\ s.admission \in {<<r, g, k, b, live, pre>>:
+          /\ s.admission \in {<<r, g, k, b, live>>:
                     r \in 0..2, g \in 0..2, k \in 0..2,
                     b \in {"none", "unbound", "bound"},
-                    live \in BOOLEAN, pre \in BOOLEAN}
+                    live \in BOOLEAN}
 OrderedConfirm == s.newConfirmReady => s.verifiedExisting /\ s.existingConfirm
 DurableBeforeNewConfirm == s.newConfirmSent => s.newConfirmReady /\ s.durableBeforeSend
 WelcomeBound == s.joined =>
@@ -315,9 +317,7 @@ DurableCancelBlocksAdmission == s.joined => ~s.cancelPersisted
 D41CrossGroupReserved ==
     (s.expected /\ ~s.expired) => s.expectedRef \notin s.consumedByOther
 QuarantineBlocksWelcome == ~s.joinedWhileQuarantined
-ResetCutoffEnforced ==
-    /\ s.ordinaryJoin # "pre"
-    /\ (s.joined /\ s.admission[6] => s.admission[1] = s.recordedRef /\ s.admission[2] = TargetGroup)
+ResetCutoffEnforced == s.ordinaryJoin # "pre"
 NoWelcomeReleasedPastDeadline == (s.emitted \cap s.welcomeExpired) = {}
 
 WaitingEventuallyResolved == s.waiting ~> ~s.waiting

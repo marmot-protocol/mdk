@@ -50,6 +50,15 @@ CONSTANTS_BLOCK = (
     "SPECIFICATION Spec\n"
 )
 
+FAIR_CONSTANTS_BLOCK = (
+    "CONSTANTS\n"
+    "    FairRun = TRUE\n"
+    "    MaxPassFailures = 2\n"
+    "    MaxSliceYields = 1\n"
+    "    MaxOwnCommitReissues = 2\n"
+    "SPECIFICATION Spec\n"
+)
+
 def apply_replacements(source: str, replacements: list[tuple[str, str]], name: str) -> str:
     mutated = source
     for old, new in replacements:
@@ -180,6 +189,30 @@ for name, replacements, prop in safety_mutations:
         )
     )
 
+liveness_mutations = [
+    (
+        "drop-self-remove-fairness",
+        [
+            (
+                "    /\\ SF_vars(RepairJoiner)\n    /\\ SF_vars(DriveSelfRemoveWake)",
+                "    /\\ SF_vars(RepairJoiner)",
+            )
+        ],
+        "PendingLeaveEventuallyDrives",
+    ),
+]
+for name, replacements, prop in liveness_mutations:
+    config = f"{FAIR_CONSTANTS_BLOCK}PROPERTY {prop}\n"
+    cases.append(
+        (
+            "mutant-" + name,
+            apply_replacements(model, replacements, name),
+            config,
+            "Temporal properties were violated.",
+            True,
+        )
+    )
+
 for name, prop in [
     ("fair-settlement", "NoFairSettlement"),
     ("parked-pass", "NoParkedPass"),
@@ -223,7 +256,7 @@ for name, source, config, expected, negative in cases:
         "ConvergenceLifecycle.tla",
     ]
     started = time.monotonic()
-    expected_exit = (13 if name == "unfair" else 12) if negative else 0
+    expected_exit = (13 if name in {"unfair", "mutant-drop-self-remove-fairness"} else 12) if negative else 0
     result = dict(
         case=name,
         command=command,

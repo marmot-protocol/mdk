@@ -16,7 +16,7 @@ TLC is authoritative for temporal claims because fairness assumptions are explic
 | `ConvergenceLifecycle.tla` | The specification. |
 | `ConvergenceLifecycle.fair.cfg` | Fair configuration (`FairRun = TRUE`, `MaxPassFailures = 2`, `MaxSliceYields = 1`, `MaxOwnCommitReissues = 2`); must satisfy every invariant and temporal property. |
 | `ConvergenceLifecycle.unfair.cfg` | Fairness omitted (`FairRun = FALSE`); must produce an administrative-progress counterexample (`AdminEventuallyResolves`). |
-| `verify_convergence_lifecycle.py` | Runs the fair check, unfair counterexample, 7 safety defect mutants, and 8 reachability witnesses on `ConvergenceLifecycle.tla` (wired into `just tla-liveness`). |
+| `verify_convergence_lifecycle.py` | Runs the fair check, unfair counterexample, 8 defect mutants (7 safety + 1 temporal liveness), and 8 reachability witnesses on `ConvergenceLifecycle.tla` (wired into `just tla-liveness`). |
 | `counterexamples/admin-starvation.scenario.json` | Committed Scenario IR witness projected from the core `lifecycle_model.rs` base subset (see [`## Rust mirror`](#rust-mirror) below); `ConvergenceLifecycle.unfair.cfg` checks `AdminEventuallyResolves` on the extended TLC model. |
 
 The fair configuration checks eight invariants (`TypeOK`, `FrozenRevisionPartitioned`, `SettledHistoriesEqual`, `ParkedPassRequiresBudget`, `BackwardClockFailsClosed`, `OwnCommitReissueBounded`, `SelfRemoveWakePreserved`, `NoFrozenPassWhileRemoved`) and five temporal properties (`InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, `StrandedJoinerCanRepair`, `FrozenCrashRecovers`, `PendingLeaveEventuallyDrives`), assuming:
@@ -26,7 +26,7 @@ The fair configuration checks eight invariants (`TypeOK`, `FrozenRevisionPartiti
   (if repeatedly enabled, they are eventually scheduled despite recurrent crash/resource/supersession interference);
 - retained inputs remain available through crash and temporary exhaustion.
 
-Note that `InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, and `PendingLeaveEventuallyDrives` explicitly terminate at `passParked` or `removed` (unless `SupersedeRemoval` clears `removed`): a permanently failing batch parked at `MaxPassFailures` or a removed group copy is intentionally quiescent until an explicit retry, new selection input, or removal supersession arrives. `verify_convergence_lifecycle.py` checks 8 reachability witnesses (`fair-settlement`, `parked-pass`, `removal`, `admin-abandoned`, `backward-clock`, `slice-yield`, `superseded-removal`, `self-remove-wake`) proving that non-parked fair settlement as well as every modeled failure/recovery/removal branch is genuinely reachable, plus 7 named safety defect mutants (`skip-rehydrate-on-restart`, `settle-without-synced-history`, `park-before-budget`, `omit-backward-clock-cutoff`, `allow-extra-reissue`, `drop-self-remove-wake-on-settle`, `allow-direct-removal-while-frozen`), one per non-trivial domain invariant.
+Note that `InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, and `PendingLeaveEventuallyDrives` explicitly terminate at `passParked` or `removed` (unless `SupersedeRemoval` clears `removed`): a permanently failing batch parked at `MaxPassFailures` or a removed group copy is intentionally quiescent until an explicit retry, new selection input, or removal supersession arrives. `verify_convergence_lifecycle.py` checks 8 reachability witnesses (`fair-settlement`, `parked-pass`, `removal`, `admin-abandoned`, `backward-clock`, `slice-yield`, `superseded-removal`, `self-remove-wake`) proving that non-parked fair settlement as well as every modeled failure/recovery/removal branch is genuinely reachable, plus 8 named defect mutants: 7 safety mutants (`skip-rehydrate-on-restart`, `settle-without-synced-history`, `park-before-budget`, `omit-backward-clock-cutoff`, `allow-extra-reissue`, `drop-self-remove-wake-on-settle`, `allow-direct-removal-while-frozen`), one per non-trivial domain invariant, and 1 temporal liveness mutant (`drop-self-remove-fairness`, removing `SF_vars(DriveSelfRemoveWake)` to violate `PendingLeaveEventuallyDrives`).
 
 The unfair configuration omits fairness. Unbounded valid self-updates while `inputOpen = TRUE` violate eventual input closure; an enabled administrative action that is never chosen violates fair scheduling. Marmot v1 makes no progress guarantee in either execution.
 
@@ -119,13 +119,18 @@ Welcomes explore both refs, groups, signers, roster key-binding states
 (`"none"`, `"unbound"`, `"bound"`), and pre-reset-cutoff timestamps (`preCutoff`).
 `TryOtherGroupWelcome(ref)` checks D41 cross-group KeyPackage reservation by
 refusing any currently expected, non-expired KeyPackage (`s.expectedRef`) while
-allowing unreserved refs to be genuinely consumed into `consumedByOther` for
-another group. `TryOrdinaryWelcome(ref, preCutoff)` models ordinary / non-link
-Welcomes arriving at the locally reset group (group 1) when `resetCutoff` is
-active, blocking `preCutoff` Welcomes unless `AwaitedByLink(ref, 1)` holds. Time
-is abstracted to before/after expiry and before/after reset cutoff, not numerical
-clock arithmetic. Histories in `admission`, `ordinaryJoin`,
-`durableBeforeSend`, `recordedRef`, `retired`, `cancelPersisted`,
+allowing unused, unreserved refs (`ref \notin (s.consumedByOther \cup s.consumedByJoin)`)
+to be genuinely consumed into `consumedByOther` for another group; `consumedByJoin`
+persists across `Reset`, `Retry`, and `StartMove` so a consumed KeyPackage can
+never be reused by a later link or other-group Welcome. `TryOrdinaryWelcome(preCutoff)`
+models an ordinary / non-link Welcome carrying a fresh unused non-link KeyPackage
+into the locally reset group (group 1) when `resetCutoff` is active: step 5f
+(`group_lifecycle.rs:1970-1980`) rejects it while any stored expectation exists
+for group 1 (even if expired, until withdrawn), and `resetCutoff` blocks `preCutoff`
+Welcomes (`group_lifecycle.rs:1734-1749`), while `TryWelcome` keeps `AwaitedByLink(ref, group)`
+so link repair bypasses `resetCutoff`. Time is abstracted to before/after expiry and
+before/after reset cutoff, not numerical clock arithmetic. Histories in `admission`,
+`ordinaryJoin`, `durableBeforeSend`, `recordedRef`, `retired`, `cancelPersisted`,
 `joinedWhileQuarantined`, `bypassedResetCutoff`, and the peer sets are
 specification monitors, not new database fields. `recordedRef` independently
 remembers the current attempt's completed recording; `retired` latches
@@ -133,8 +138,8 @@ withdrawal or expiry; `cancelPersisted` latches when `Cancel` writes
 `.device-link-cancel.json` while awaiting a Welcome. Neither enables an action,
 and restart does not clear them. Only a fresh authenticated attempt (`Retry` or
 `StartMove`) resets per-attempt monitors; old peer traffic remains indexed by
-its original ref, and `consumedByOther` / `ordinaryJoin` track cross-group
-and ordinary-join outcomes across attempts.
+its original ref, and `consumedByJoin` / `consumedByOther` / `ordinaryJoin`
+track join, cross-group, and ordinary-join outcomes across attempts.
 
 The fair configuration checks confirmation order (`OrderedConfirm`), recording
 the durable wait before publishing the new confirmation
@@ -149,9 +154,9 @@ integrity across crash/restart (`AdmissionRespectsAttemptHistory`), durable
 cancel marker protection (`DurableCancelBlocksAdmission`), D41 cross-group
 exclusivity (`D41CrossGroupReserved`, asserting `(s.expected /\ ~s.expired) => s.expectedRef \notin s.consumedByOther`),
 rewind-restore quarantine blocking (`QuarantineBlocksWelcome`), reset-cutoff
-`awaited_by_a_link` enforcement (`ResetCutoffEnforced`, asserting over actual
-admitted `ordinaryJoin` / `admission` records), and Welcome delivery-deadline gating
-(`NoWelcomeReleasedPastDeadline`).
+enforcement (`ResetCutoffEnforced == s.ordinaryJoin # "pre"`, while `TryWelcome`
+retains `AwaitedByLink(ref, group)` for link repair across a reset cutoff), and
+Welcome delivery-deadline gating (`NoWelcomeReleasedPastDeadline`).
 
 The temporal property `WaitingEventuallyResolved == s.waiting ~> ~s.waiting`
 verifies that every pending Welcome wait—including a joined Device-Group Move
@@ -241,7 +246,7 @@ It requires the fair result, the unfair temporal counterexample, nineteen named
 model-mutant failures (order, durable-before-send, signer, fresh ref, roster,
 roster key-binding, D41 cross-group steal, Move promoting on Join, cancel marker
 lost on crash, ingest skipping cancel reconciliation, quarantine admitting
-Welcome, Welcome released past deadline, reset cutoff ignoring ref, withdrawal,
+Welcome, Welcome released past deadline, omitting the reset cutoff on ordinary Welcomes, withdrawal,
 restart re-arming, restart clearing expiry, withdrawal retaining an expectation,
 stale-ref recording, blocked cleanup), and eleven expected-failure reachability
 probes (join, fresh same-group join, partial-record crash, old peer work

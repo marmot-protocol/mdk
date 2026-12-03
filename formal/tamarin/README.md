@@ -58,7 +58,7 @@ The starting model is [`distributed_convergence_v0.spthy`](distributed_convergen
 seeds live in [`policy_cases.json`](policy_cases.json). The Rust selector test and the Tamarin seed-rule generator both
 read that file.
 
-### Closed-Fixture Boundary & Audit Cleanup
+### Closed-Fixture Boundary
 
 Because `distributed_convergence_v0.spthy` models closed scenarios with
 initializer-supplied `Score`, `Eligible`, `QuorumMet`, `BoostAllowed`, and
@@ -68,38 +68,6 @@ and disposition handoffs under those bounded premises—not numeric score
 calculation, duplicate-witness counting, or adversarial wire attacks (those
 are owned by `crates/cgka-engine/src/convergence.rs` and
 `crates/cgka-conformance-simulator`).
-
-The audit cleanup at `e9ff4bf6f907740a88a1ffede141ae50101fbbe2` made four
-integrity improvements:
-
-1. **Removed 5 vacuous/redundant lemmas** (and 1 dead scenario fixture):
-   - Removed `Init_Duplicate_Witness_Dedupe`,
-     `duplicate_witness_dedupe_selection_uses_distinct_sender_epochs`, and
-     `duplicate_witness_dedupe_executable`, which previously read pre-stamped
-     `DistinctWitness`/`DuplicateWitnessIgnored`/`WitnessScore('w2')` action
-     facts emitted directly by the scenario initializer without deriving them.
-   - Removed `application_visible_requires_accepted_app_output` (same-timepoint
-     tautology `#j = #i` on one rule's two action facts).
-   - Removed `deferred_proposal_requires_eligible_losing_branch` (strict subset
-     of `deferred_proposal_requires_applied_different_branch`).
-   - Removed `computed_anchor_requires_loaded_policy_rewind` (checked two
-     action facts emitted in the same initializer rules).
-2. **Removed pre-biased app-output/invalidation tokens:** Scenarios 15 and 19
-   now emit symmetric `AppOutputCandidate` / `AppInvalidationCandidate` tokens
-   for both `'app_selected'` and `'app_losing'` plus bidirectional
-   `BranchDifferent`, so only `AppliedCanonicalBranch` and
-   `AppDecryptsOnBranch` determine which app becomes visible vs. invalidated.
-3. **Removed pre-released delivery views and same-line tautologies:** Scenario
-   19 now gates `View` behind `Release_Delivery_View_After_Pending_Inputs` (all
-   four `!DeliveryPendingInputState` tokens must arrive first); `Select_Three_*`
-   and `three_branch_selection_requires_dominance` now require two distinct prior
-   `DerivedBetter` derivations (`#j < #i & #k < #i`) instead of a rule-local
-   tag; and `released_queued_outbound_requires_prior_queue` drops its
-   same-timepoint `ConvergenceSettled @ #i` conjunct.
-4. **Enforced strict `verified`-only proof gate in `prove_tamarin.py`:** Batch
-   runs now fail non-zero whenever any lemma in `summary of summaries:` reports
-   anything other than `verified` (e.g., `falsified` or `analysis incomplete`),
-   even when `tamarin-prover` itself exits `0`.
 
 ## Targets
 

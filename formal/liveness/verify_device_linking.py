@@ -48,8 +48,8 @@ mutations = [
      'DurableBeforeNewConfirm'),
     ('order', 's.newTap /\\ s.verifiedExisting', 's.newTap', 'OrderedConfirm'),
     ('withdrawal',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin s.consumedByOther\n             /\\ s.expected /\\ ~s.expired',
-     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin s.consumedByOther\n             /\\ ~s.expired',
+     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin (s.consumedByOther \\cup s.consumedByJoin)\n             /\\ s.expected /\\ ~s.expired',
+     'IF ~s.cancelMarker /\\ ~s.quarantined /\\ ~cutoffBlocks\n             /\\ ref \\notin (s.consumedByOther \\cup s.consumedByJoin)\n             /\\ ~s.expired',
      'AdmissionRequiresLiveExpectation'),
     ('d41-cross-group-steal',
      '    /\\ IF s.expected /\\ ~s.expired /\\ ref = s.expectedRef\n       THEN s\' = [s EXCEPT !.lastRefusal = "d41_reserved"]',
@@ -75,9 +75,11 @@ mutations = [
      'ReleaseWelcome(ref) == /\\ ref \\in s.confirmedAdds /\\ ref \\notin s.emitted\n                       /\\ ref \\notin s.welcomeExpired',
      'ReleaseWelcome(ref) == /\\ ref \\in s.confirmedAdds /\\ ref \\notin s.emitted',
      'NoWelcomeReleasedPastDeadline'),
-    ('reset-cutoff-ignores-ref',
-     'AwaitedByLink(ref, group) ==\n    s.expected /\\ ~s.expired /\\ group = TargetGroup /\\ ref = s.expectedRef',
-     'AwaitedByLink(ref, group) ==\n    s.expected /\\ ~s.expired /\\ group = TargetGroup',
+    ('omit-reset-cutoff',
+     '    /\\ LET cutoffBlocks == s.resetCutoff /\\ preCutoff\n'
+     '       IN IF ~s.quarantined /\\ ~cutoffBlocks',
+     '    /\\ LET cutoffBlocks == FALSE\n'
+     '       IN IF ~s.quarantined /\\ ~cutoffBlocks',
      'ResetCutoffEnforced'),
 ]
 for name, old, new, prop in mutations:
