@@ -92,6 +92,7 @@ fn required(route: &Route, relays: &[&str]) -> RunnerRoute {
         unrecoverable: false,
         window: false,
         goal_until: None,
+        welcome_floor: None,
     }
 }
 
@@ -1350,6 +1351,7 @@ impl TestHost {
             inbox: INBOX_KEY,
             audit: &audit,
             audits: self.audits.load(Ordering::SeqCst),
+            repair_until: None,
         });
         let fence_fails = {
             let mut failing = self.failing_fence.lock().unwrap();

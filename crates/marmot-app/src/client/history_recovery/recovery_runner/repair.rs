@@ -118,7 +118,7 @@ impl AppClient {
     ) -> StorageResult<bool> {
         let now = super::host::unix_now();
         let tails = self.recovery_runner_live_tails(app, now).await;
-        let routes = self.recovery_runner_routes();
+        let routes = self.recovery_runner_routes_at(now)?;
         repaired(
             &DebtTurn {
                 app,
@@ -130,6 +130,7 @@ impl AppClient {
                 live_held_frames: &super::EMPTY_ROUTES,
                 audit: &|_, _| {},
                 audits: false,
+                repair_until: Some(requested),
             },
             requested,
         )

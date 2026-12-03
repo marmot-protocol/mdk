@@ -669,6 +669,9 @@ pub(crate) struct ScriptedPushRelayClient {
     pub(crate) connection_reads: std::sync::atomic::AtomicUsize,
     /// The 1-based read that first sees the next connection; zero never.
     pub(crate) reconnect_at_read: std::sync::atomic::AtomicUsize,
+    /// Optional one-shot callback invoked when `relay_connection` is read
+    /// during `adapter.replay_admission()`, for testing mid-observation loss.
+    pub(crate) on_connection_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     subscription_attempts: std::sync::Mutex<Vec<NostrSubscription>>,
     block_next_subscribe: std::sync::atomic::AtomicBool,
     blocked_subscribe_count: std::sync::atomic::AtomicUsize,
@@ -1674,6 +1677,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         let read = self.connection_reads.fetch_add(1, SeqCst) + 1;
         if read == self.reconnect_at_read.load(SeqCst) {
             self.connection_attempt.fetch_add(1, SeqCst);
+        }
+        if let Some(hook) = self.on_connection_read.lock().unwrap().take() {
+            hook();
         }
         let attempt = self.connection_attempt.load(SeqCst);
         Some(transport_nostr_adapter::RelayConnection::new(0, attempt))

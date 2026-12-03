@@ -129,7 +129,7 @@ pub(super) fn survey(
             let unit = unit_states.get(&key);
             let pass = unit.map(|unit| unit.recheck).unwrap_or_default();
             let due = due_at(pass, policy);
-            let position = start(now, pass);
+            let position = start(turn, route, pass);
             let due_index = if due <= now {
                 let index = due_queries.len();
                 due_queries.push((&route.route, relay, position, turn.checked_until(route)));
@@ -177,9 +177,17 @@ pub(super) fn survey(
 }
 
 /// Where `pass` checks from: where it got to, never below the retention
-/// floor.
-fn start(now: u64, pass: RecoveryRecheckPass) -> u64 {
-    now.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
+/// floor, and outside an explicit repair (`turn.repair_until.is_none()`) never
+/// below the route's non-retiring Welcome scheduling floor.
+fn start(turn: &DebtTurn<'_>, route: &RunnerRoute, pass: RecoveryRecheckPass) -> u64 {
+    let welcome_floor = if turn.repair_until.is_none() {
+        route.welcome_floor.unwrap_or(0)
+    } else {
+        0
+    };
+    turn.now
+        .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
+        .max(welcome_floor)
         .max(pass.position_seconds.unwrap_or(0))
 }
 
@@ -198,7 +206,7 @@ pub(super) fn owed(
     let seconds = turn.app.recovery_recheck_owed_seconds(&[(
         &key.route,
         key.relay.as_str(),
-        start(turn.now, pass),
+        start(turn, route, pass),
         turn.checked_until(route),
     )])?[0];
     Ok((seconds > 0 || pass.position_seconds.is_some()).then_some(seconds))
@@ -317,14 +325,14 @@ pub(super) fn begin(
     }
     // Below the inventory's floor the account's held set is incomplete, so a
     // comparison there would fetch what it holds; below a rejoined copy's
-    // floor everything belongs to a previous copy before rejoin.
+    // floor everything belongs to a previous copy before rejoin; outside an
+    // explicit repair, `start` also honors a Welcome-joined route's
+    // non-retiring `welcome_floor`.
     let inventory_since = app.transport_reconciliation_inventory_since(&key.route, now)?;
     let copy_floor = app.recovery_route_copy_floor(&key.route)?;
-    let start = now
-        .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
+    let start = start(turn, route, pass)
         .max(inventory_since)
-        .max(copy_floor)
-        .max(pass.position_seconds.unwrap_or(0));
+        .max(copy_floor);
     let (ranges, covered_ranges) = ranges_to_check(app, key, start, turn.checked_until(route))?;
     let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
         app.record_recovery_recheck(&key.route, &key.relay, pass.revision, start, true, now)?;
