@@ -3945,7 +3945,7 @@ fn recovery_runner_policy_holds_the_starting_values() {
     );
     assert_eq!(policy.admission_per_turn, 16);
     assert_eq!(policy.fences_per_unit, 8);
-    assert_eq!(policy.recheck_interval_seconds, 24 * HOUR);
+    assert_eq!(policy.unit.recheck_interval_seconds, 24 * HOUR);
     assert_eq!(policy.unit.recheck_after_cooldown_seconds, HOUR);
     assert_eq!(policy.unit.recheck_cooldown_skew_seconds, 15 * 60);
     let holds = (1..=8)

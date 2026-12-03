@@ -126,7 +126,6 @@ pub(crate) struct RecoveryRunnerPolicy {
     pub(crate) admission_per_turn: usize,
     pub(crate) fences_per_unit: usize,
     pub(crate) sweep: SweepPolicy,
-    pub(crate) recheck_interval_seconds: u64,
     /// Which routes the runner may fetch outside explicit full-history repairs.
     pub(crate) wake_scope: WakeScope,
     /// Bounded distinct-relay concurrency in background mode (`>= 1`).
@@ -148,6 +147,7 @@ impl Default for RecoveryRunnerPolicy {
                 cooldown_cap_seconds: RUNNER_COOLDOWN_CAP_SECS,
                 max_attempts_per_hour: RUNNER_MAX_QUANTA_PER_HOUR,
                 max_event_bytes_per_hour: RUNNER_MAX_EVENT_BYTES_PER_HOUR,
+                recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
                 recheck_after_cooldown_seconds: RUNNER_RECHECK_AFTER_COOLDOWN_SECS,
                 recheck_cooldown_skew_seconds: RUNNER_RECHECK_COOLDOWN_SKEW_SECS,
                 probe_base_seconds: RUNNER_PROBE_BASE_SECS,
@@ -165,7 +165,6 @@ impl Default for RecoveryRunnerPolicy {
             admission_per_turn: RUNNER_ADMISSION_PER_TURN,
             fences_per_unit: RUNNER_FENCES_PER_UNIT,
             sweep: SweepPolicy::default(),
-            recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
             wake_scope: WakeScope::AllDebt,
             max_concurrent_relay_lanes: RUNNER_MAX_CONCURRENT_RELAY_LANES,
             max_quiet_sweep_batch_routes: RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES,

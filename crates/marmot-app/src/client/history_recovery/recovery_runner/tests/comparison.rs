@@ -358,7 +358,14 @@ async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_onc
     assert_eq!(handle.late_findings(), 1, "nothing new arrived late");
     assert!(idle(runner.step().await) > Some(clock.now()));
 
-    // An epoch gap makes the group's re-check due at once, from its bound.
+    // Bounded `make_recovery_recheck_due` runs a scoped pass from its bound
+    // immediately while preserving `completed_at_seconds` so the full-pass
+    // schedule is not pushed out.
+    let prior_completed = account
+        .unit(&route, RELAY)
+        .recheck
+        .completed_at_seconds
+        .expect("periodic full pass recorded completion");
     let bound = floor + 12 * HOUR;
     account
         .app
@@ -366,8 +373,12 @@ async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_onc
         .unwrap();
     handle.bump();
     assert_eq!(
+        account.unit(&route, RELAY).recheck.position_seconds,
+        Some(bound)
+    );
+    assert_eq!(
         account.unit(&route, RELAY).recheck.completed_at_seconds,
-        None
+        Some(prior_completed)
     );
     let compared_before = relay.comparisons().len();
     let gap = ran(runner.step().await);
@@ -375,12 +386,10 @@ async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_onc
     let windows = &relay.comparisons()[compared_before..];
     assert!(!windows.is_empty());
     assert!(windows.iter().all(|window| window.since >= bound));
-    assert!(
-        account
-            .unit(&route, RELAY)
-            .recheck
-            .completed_at_seconds
-            .is_some()
+    assert_eq!(account.unit(&route, RELAY).recheck.position_seconds, None);
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(prior_completed)
     );
 }
 
@@ -2638,7 +2647,7 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
 
     let pass_before = account.unit(&route, RELAY).recheck;
     assert_eq!(pass_before.position_seconds, Some(expected_from));
-    assert_eq!(pass_before.completed_at_seconds, None);
+    assert_eq!(pass_before.completed_at_seconds, Some(t0));
 
     let (mut runner, _handle) = runner(&host, policy);
     let summary = ran(runner.step().await);
@@ -2664,8 +2673,108 @@ async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
         !fetched.contains(&old_late.id),
         "10-day-old history outside [cooldown_since - skew, now] must NOT be re-compared"
     );
+    assert_eq!(account.unit(&route, RELAY).recheck.position_seconds, None);
     assert_eq!(
         account.unit(&route, RELAY).recheck.completed_at_seconds,
-        Some(recovered)
+        Some(t0),
+        "completing a scoped outage recheck must preserve the prior full-pass timestamp"
+    );
+    // Next due full pass stays at `t0 + 24h`, NOT `recovered + 24h`.
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+
+    // Repeated long cooldowns before `t0 + 24h` keep running scoped outage
+    // passes without postponing the 24h full pass; once `t0 + 24h` arrives, the
+    // full pass runs from the window floor and discovers `old_late`.
+    let outage2_since = t0 + 18 * HOUR;
+    let outage2_end = outage2_since + 2 * HOUR;
+    let expected_from2 = outage2_since - RUNNER_RECHECK_COOLDOWN_SKEW_SECS;
+    clock.advance_to(outage2_since);
+    for _ in 0..policy.unit.cooldown_after_unreachable {
+        account
+            .app
+            .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage2_since)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(
+                &probe_route,
+                RELAY,
+                Outcome::Unreachable,
+                &policy.unit,
+                outage2_since,
+            )
+            .unwrap();
+    }
+    clock.advance_to(outage2_end);
+    account.live_boundary(&route, RELAY, recovered, outage2_end - 1);
+    host.tails.stand(&route, RELAY, outage2_end);
+    account.live_boundary(&probe_route, RELAY, recovered, outage2_end - 1);
+    host.tails.stand(&probe_route, RELAY, outage2_end);
+    account
+        .app
+        .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage2_end)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &probe_route,
+            RELAY,
+            Outcome::Advanced,
+            &policy.unit,
+            outage2_end,
+        )
+        .unwrap();
+    account.rechecked(&probe_route, RELAY, outage2_end);
+
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.position_seconds,
+        Some(expected_from2)
+    );
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(t0)
+    );
+    let compared_before_2 = relay.comparisons().len();
+    let scoped2 = ran(runner.step().await);
+    assert!(scoped2.recheck);
+    assert_eq!(scoped2.key.route, route);
+    assert!(
+        relay.comparisons()[compared_before_2..]
+            .iter()
+            .all(|window| window.since >= expected_from2)
+    );
+    assert!(
+        !relay.fetched_ids().contains(&old_late.id),
+        "second scoped outage pass still skips 10-day-old history"
+    );
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(t0)
+    );
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS),
+        "repeated scoped outage passes must never push out the 24h full-pass deadline"
+    );
+
+    // At `t0 + 24h`, the full periodic pass runs on schedule, scans from the
+    // window floor, discovers `old_late`, and advances `completed_at_seconds`.
+    let full_due = t0 + RUNNER_RECHECK_INTERVAL_SECS;
+    clock.advance_to(full_due);
+    account.live_boundary(&route, RELAY, outage2_end, full_due - 1);
+    host.tails.stand(&route, RELAY, full_due);
+    let full = ran(runner.step().await);
+    assert!(full.recheck);
+    assert_eq!(full.key.route, route);
+    assert!(
+        relay.fetched_ids().contains(&old_late.id),
+        "scheduled 24h full pass must discover older backdated events outside outage windows"
+    );
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(full_due)
     );
 }

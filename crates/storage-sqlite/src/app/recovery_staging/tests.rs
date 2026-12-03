@@ -469,6 +469,7 @@ fn staging_trims_the_units_parked_spans() {
         cooldown_cap_seconds: 3_600,
         max_attempts_per_hour: 720,
         max_event_bytes_per_hour: 256 << 20,
+        recheck_interval_seconds: 86_400,
         recheck_after_cooldown_seconds: 3_600,
         recheck_cooldown_skew_seconds: 900,
         probe_base_seconds: 3_600,

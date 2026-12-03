@@ -117,9 +117,14 @@ pub struct RecoveryUnitPolicy {
     pub max_attempts_per_hour: u64,
     /// Fetched event bytes per rolling hour before the account breaker pauses.
     pub max_event_bytes_per_hour: u64,
+    /// How often a unit's full periodic re-check pass falls due after its last
+    /// full pass (or initial baseline). When a long relay cooldown ends, a
+    /// unit whose periodic full pass is already overdue is promoted to a full
+    /// pass from the window floor rather than narrowed to the outage window.
+    pub recheck_interval_seconds: u64,
     /// A relay cooldown spell longer than this makes every re-check on the
     /// relay due when the spell ends, starting from `cooldown_since -
-    /// recheck_cooldown_skew_seconds`.
+    /// recheck_cooldown_skew_seconds` while preserving the full-pass schedule.
     pub recheck_after_cooldown_seconds: u64,
     /// Clock-skew margin subtracted from `cooldown_since` when a long relay
     /// cooldown ends and scopes the relay's re-checks to the outage window.
@@ -142,9 +147,15 @@ pub struct RecoveryUnitPark {
 /// A resumable re-check pass over the unit's covered and retired ranges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryRecheckPass {
-    /// Where the running pass resumes; `None` starts from the window floor.
+    /// Where a running full pass resumes, or where a scoped pass starts/resumes
+    /// when paired with `completed_at_seconds: Some(_)`; `None` starts a full
+    /// pass from the window floor.
     pub position_seconds: Option<u64>,
-    /// When the last full pass completed; `None` means one is due.
+    /// When the last full pass completed (or initial baseline was seeded);
+    /// `None` means a full pass is due or running. Completing a scoped pass
+    /// (`position_seconds.is_some()` and `completed_at_seconds.is_some()`)
+    /// clears `position_seconds` while preserving this timestamp so repeated
+    /// scoped passes never postpone the next full periodic pass.
     pub completed_at_seconds: Option<u64>,
     /// Bumped by every request that makes the pass due. Progress is recorded
     /// only under the revision its quantum began on
@@ -900,6 +911,8 @@ pub(crate) fn retire_before_copy_unit_tx(
     relay: &str,
     floor_seconds: u64,
 ) -> StorageResult<()> {
+    // Rejoin replacement copies intentionally start with `NULL` completion so
+    // the new copy earns a full pass above its copy floor.
     ensure_unit_tx(conn, route, relay, None)?;
     if let Some(below) = floor_seconds.checked_sub(1) {
         let clip = |range: RecoveryCoverageRange| {
@@ -1063,7 +1076,12 @@ fn cooldown_since_tx(conn: &Connection, relay: &str) -> StorageResult<Option<u64
 /// the relay due from `since.saturating_sub(policy.recheck_cooldown_skew_seconds)`:
 /// the relay may have accepted backdated history while the device could not
 /// reach it. Any pass already running from an earlier position or already due
-/// from the window floor keeps its earlier bound.
+/// from the window floor keeps its earlier bound; a completed unit whose
+/// periodic full pass is already overdue (`completed_at +
+/// recheck_interval_seconds <= now_seconds`) is promoted to a full pass from
+/// the window floor; a completed unit not yet overdue keeps its
+/// `recheck_completed_at_seconds` so completing the scoped pass preserves the
+/// full-pass schedule.
 fn cooldown_ended_tx(
     conn: &Connection,
     relay: &str,
@@ -1075,7 +1093,8 @@ fn cooldown_ended_tx(
         && now_seconds.saturating_sub(since) > policy.recheck_after_cooldown_seconds
     {
         let from = since.saturating_sub(policy.recheck_cooldown_skew_seconds);
-        recheck_due_tx(conn, None, Some(relay), Some(from))?;
+        let overdue_cutoff = now_seconds.checked_sub(policy.recheck_interval_seconds);
+        recheck_due_tx(conn, None, Some(relay), Some(from), overdue_cutoff)?;
     }
     Ok(())
 }
@@ -1083,26 +1102,48 @@ fn cooldown_ended_tx(
 /// Make re-checks due now, on `route` (every route when `None`) and `relay`
 /// (every relay when `None`), from `from_seconds` when given and from the
 /// window floor otherwise. A pass already due or running keeps whatever it
-/// would check below `from_seconds`.
+/// would check below `from_seconds`. A bounded `from_seconds` preserves
+/// `recheck_completed_at_seconds` (so completing the scoped pass does not
+/// postpone the next full periodic pass), except when
+/// `overdue_cutoff_seconds` is given and `recheck_completed_at_seconds <=
+/// overdue_cutoff_seconds`, in which case the overdue unit promotes directly
+/// to a full pass from the window floor (`(NULL, NULL)`).
 fn recheck_due_tx(
     conn: &Connection,
     route: Option<&TransportReconciliationRoute>,
     relay: Option<&str>,
     from_seconds: Option<u64>,
+    overdue_cutoff_seconds: Option<u64>,
 ) -> StorageResult<()> {
     let (kind, id) = match route.map(TransportReconciliationRoute::storage_key) {
         Some((kind, id)) => (Some(kind), Some(id)),
         None => (None, None),
     };
     conn.execute_cached(
-        "UPDATE account_recovery_units SET recheck_position_seconds = CASE
-          WHEN ?4 IS NULL THEN NULL
-          WHEN recheck_position_seconds IS NOT NULL THEN MIN(recheck_position_seconds, ?4)
-          WHEN recheck_completed_at_seconds IS NOT NULL THEN ?4
-          ELSE NULL END,
-         recheck_completed_at_seconds = NULL, recheck_revision = recheck_revision + 1
+        "UPDATE account_recovery_units SET
+          recheck_position_seconds = CASE
+            WHEN ?4 IS NULL THEN NULL
+            WHEN recheck_completed_at_seconds IS NOT NULL
+             AND ?5 IS NOT NULL
+             AND recheck_completed_at_seconds <= ?5 THEN NULL
+            WHEN recheck_position_seconds IS NOT NULL THEN MIN(recheck_position_seconds, ?4)
+            WHEN recheck_completed_at_seconds IS NOT NULL THEN ?4
+            ELSE NULL END,
+          recheck_completed_at_seconds = CASE
+            WHEN ?4 IS NULL THEN NULL
+            WHEN recheck_completed_at_seconds IS NOT NULL
+             AND ?5 IS NOT NULL
+             AND recheck_completed_at_seconds <= ?5 THEN NULL
+            ELSE recheck_completed_at_seconds END,
+          recheck_revision = recheck_revision + 1
          WHERE (?1 IS NULL OR (route_kind = ?1 AND route_id = ?2)) AND (?3 IS NULL OR relay = ?3)",
-        params![kind, id, relay, from_seconds.map(integer).transpose()?],
+        params![
+            kind,
+            id,
+            relay,
+            from_seconds.map(integer).transpose()?,
+            overdue_cutoff_seconds.map(integer).transpose()?,
+        ],
     )
     .storage()?;
     Ok(())
@@ -2244,8 +2285,22 @@ impl SqliteAppStorage {
 
     /// Record a re-check pass's progress, if its revision is still
     /// `revision`: a request that made the pass due since the quantum began
-    /// wins, and the pass runs again. A complete pass records its time and
-    /// clears the position; a failed or truncated one keeps where it got to.
+    /// wins, and the pass runs again.
+    ///
+    /// - A partial pass (`complete == false`) records `position_seconds`; if
+    ///   it started from the window floor (`position_seconds IS NULL`, such as
+    ///   an overdue periodic full pass), it clears
+    ///   `recheck_completed_at_seconds` so subsequent completion advances the
+    ///   full-pass timestamp; if it was already scoped
+    ///   (`position_seconds IS NOT NULL`), it preserves
+    ///   `recheck_completed_at_seconds`.
+    /// - A completed pass (`complete == true`) clears `position_seconds`. If
+    ///   it was a scoped pass (`position_seconds IS NOT NULL` and
+    ///   `recheck_completed_at_seconds IS NOT NULL`), it preserves the prior
+    ///   full-pass completion timestamp so repeated scoped passes never
+    ///   postpone the next full periodic pass; otherwise it stamps
+    ///   `recheck_completed_at_seconds = now_seconds`.
+    ///
     /// Returns whether it recorded anything.
     pub fn record_recovery_recheck(
         &self,
@@ -2260,20 +2315,39 @@ impl SqliteAppStorage {
             let conn = self.lock()?;
             ensure_unit_tx(&conn, route, relay, None)?;
             let (kind, id) = route.storage_key();
-            let (position, completed) = if complete {
-                (None, Some(integer(now_seconds)?))
-            } else {
-                (Some(integer(position_seconds)?), None)
-            };
-            let recorded = conn
-                .execute_cached(
-                    "UPDATE account_recovery_units SET recheck_position_seconds = ?4,
-                     recheck_completed_at_seconds = COALESCE(?5, recheck_completed_at_seconds)
+            let recorded = if complete {
+                conn.execute_cached(
+                    "UPDATE account_recovery_units SET
+                      recheck_completed_at_seconds = CASE
+                        WHEN recheck_position_seconds IS NOT NULL
+                         AND recheck_completed_at_seconds IS NOT NULL
+                        THEN recheck_completed_at_seconds
+                        ELSE ?4 END,
+                      recheck_position_seconds = NULL
                      WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3
-                     AND recheck_revision = ?6",
-                    params![kind, id, relay, position, completed, integer(revision)?],
+                     AND recheck_revision = ?5",
+                    params![kind, id, relay, integer(now_seconds)?, integer(revision)?],
                 )
-                .storage()?;
+                .storage()?
+            } else {
+                conn.execute_cached(
+                    "UPDATE account_recovery_units SET
+                      recheck_completed_at_seconds = CASE
+                        WHEN recheck_position_seconds IS NULL THEN NULL
+                        ELSE recheck_completed_at_seconds END,
+                      recheck_position_seconds = ?4
+                     WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3
+                     AND recheck_revision = ?5",
+                    params![
+                        kind,
+                        id,
+                        relay,
+                        integer(position_seconds)?,
+                        integer(revision)?
+                    ],
+                )
+                .storage()?
+            };
             Ok(recorded > 0)
         })
     }
@@ -2338,13 +2412,14 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Make the route's re-checks due now, from `from_seconds` when given (an
-    /// epoch gap's bound) and from the window floor otherwise. `relay` limits
-    /// it to one relay's unit (creating its row with
-    /// `recheck_completed_at_seconds = NULL` if it did not exist yet). A pass
-    /// already due or running keeps whatever it would check below
-    /// `from_seconds`. Each pass's revision is bumped, so a quantum already
-    /// running records nothing over the request.
+    /// Make the route's re-checks due now, from `from_seconds` when given and
+    /// from the window floor otherwise. `relay` limits it to one relay's unit
+    /// (creating its row with `recheck_completed_at_seconds = NULL` if it did
+    /// not exist yet). A pass already due or running keeps whatever it would
+    /// check below `from_seconds`, and a bounded `from_seconds` preserves
+    /// `recheck_completed_at_seconds` so completing the scoped pass keeps the
+    /// full-pass schedule intact. Each pass's revision is bumped, so a quantum
+    /// already running records nothing over the request.
     pub fn make_recovery_recheck_due(
         &self,
         route: &TransportReconciliationRoute,
@@ -2356,7 +2431,7 @@ impl SqliteAppStorage {
             if let Some(relay) = relay {
                 ensure_unit_tx(&conn, route, relay, None)?;
             }
-            recheck_due_tx(&conn, Some(route), relay, from_seconds)
+            recheck_due_tx(&conn, Some(route), relay, from_seconds, None)
         })
     }
 

@@ -1173,6 +1173,12 @@ pub(super) fn begin_batch(
             || policy.max_quiet_sweep_batch_routes <= 1
         {
             if !primary_plan.best_effort {
+                if turn.repair_until.is_some() {
+                    app.ensure_recovery_units_for_repair(&[(
+                        &primary_plan.key.route,
+                        primary_plan.key.relay.as_str(),
+                    )])?;
+                }
                 let planned: Option<RecoveryRelayCaps> = primary_plan.caps.map(recovery_caps);
                 app.begin_recovery_unit_attempt(
                     &primary_plan.key.route,
@@ -1258,6 +1264,13 @@ pub(super) fn begin_batch(
             });
         }
 
+        if turn.repair_until.is_some() {
+            let repair_pairs: Vec<(&TransportReconciliationRoute, &str)> = entries
+                .iter()
+                .map(|entry| (&entry.plan.key.route, entry.plan.key.relay.as_str()))
+                .collect();
+            app.ensure_recovery_units_for_repair(&repair_pairs)?;
+        }
         for entry in &entries {
             let planned: Option<RecoveryRelayCaps> = entry.plan.caps.map(recovery_caps);
             app.begin_recovery_unit_attempt(
@@ -1530,7 +1543,7 @@ mod tests {
                 .any(|c| c.key.route == recheck_route && c.due_at == 0)
         );
         assert!(backed_off.rechecks.iter().any(|c| {
-            c.key.route == debt_route && c.due_at == NOW + policy.recheck_interval_seconds
+            c.key.route == debt_route && c.due_at == NOW + policy.unit.recheck_interval_seconds
         }));
         assert!(saw_sql);
 
@@ -1587,7 +1600,7 @@ mod tests {
                 .any(|c| c.key.route == recheck_route && c.due_at == 0)
         );
         assert!(parked.rechecks.iter().any(|c| {
-            c.key.route == parked_route && c.due_at == NOW + policy.recheck_interval_seconds
+            c.key.route == parked_route && c.due_at == NOW + policy.unit.recheck_interval_seconds
         }));
         assert!(saw_sql);
     }

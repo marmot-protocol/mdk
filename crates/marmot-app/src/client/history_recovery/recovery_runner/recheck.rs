@@ -16,10 +16,13 @@
 //!   a best-effort relay is never re-checked.
 //! - A pass falls due 24 h after the last full one (or after a fresh unit's
 //!   initial catch-up / one-shot baseline seeding), and at once when its state
-//!   says so: explicit repair (`rearm_all_recovery_units`), an epoch gap
-//!   (`make_recovery_recheck_due`), or a relay that answers after a cooldown
+//!   says so: explicit repair (`rearm_all_recovery_units`), an explicit
+//!   `make_recovery_recheck_due` call, or a relay that answers after a cooldown
 //!   longer than an hour (storage makes its re-checks due from
-//!   `cooldown_since - skew` in the write that ends the cooldown).
+//!   `cooldown_since - skew` in the write that ends the cooldown while
+//!   preserving the full-pass deadline, or promotes directly to a full pass
+//!   when already overdue). Epoch-gap return visits recover through their own
+//!   debt sweep ([`super::epoch_gap`]).
 //! - The runner picks one only when no debt unit is eligible (`select::pick`).
 //! - Each quantum resumes where the pass got to, and settlement records where
 //!   that now is. A failed or cut quantum un-covers nothing: the pass resumes
@@ -86,7 +89,7 @@ fn due_at(pass: RecoveryRecheckPass, policy: &RecoveryRunnerPolicy) -> u64 {
         RecoveryRecheckPass {
             completed_at_seconds: Some(at),
             ..
-        } => at.saturating_add(policy.recheck_interval_seconds),
+        } => at.saturating_add(policy.unit.recheck_interval_seconds),
     }
 }
 
@@ -161,37 +164,14 @@ pub(super) fn survey(
             }
         }
     }
-    let mut seeded_uniformly = false;
     if !unseeded_pairs.is_empty() {
-        let inserted = app.seed_recovery_recheck_baselines(&unseeded_pairs, now)?;
-        seeded_uniformly = inserted == unseeded_pairs.len();
+        app.seed_recovery_recheck_baselines(&unseeded_pairs, now)?;
     }
-    let seeded_due = now.saturating_add(policy.recheck_interval_seconds);
+    let seeded_due = now.saturating_add(policy.unit.recheck_interval_seconds);
     let mut candidates = Vec::new();
     for (route, key, unit, pass, due, position, due_index) in entries {
-        let (due, position, to_check) = if unseeded_keys.contains(&key) {
-            if seeded_uniformly {
-                (seeded_due, position, 0)
-            } else {
-                let refreshed = app
-                    .recovery_unit(&key.route, &key.relay)?
-                    .map(|unit| unit.recheck)
-                    .unwrap_or(RecoveryRecheckPass {
-                        completed_at_seconds: Some(now),
-                        ..RecoveryRecheckPass::default()
-                    });
-                let refreshed_due = due_at(refreshed, policy);
-                let refreshed_pos = start(turn, route, refreshed);
-                let refreshed_owed = if refreshed_due <= now {
-                    let Some(seconds) = owed(turn, route, &key, refreshed)? else {
-                        continue;
-                    };
-                    seconds
-                } else {
-                    0
-                };
-                (refreshed_due, refreshed_pos, refreshed_owed)
-            }
+        let (due, to_check) = if unseeded_keys.contains(&key) {
+            (seeded_due, 0)
         } else {
             let to_check = match due_index {
                 Some(index) => {
@@ -203,7 +183,7 @@ pub(super) fn survey(
                 }
                 None => 0,
             };
-            (due, position, to_check)
+            (due, to_check)
         };
         let health = relay_health(app, relay_healths, &key.relay, now)?;
         let held_back =

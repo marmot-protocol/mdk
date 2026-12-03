@@ -18,6 +18,7 @@ const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
     cooldown_cap_seconds: 3_600,
     max_attempts_per_hour: 720,
     max_event_bytes_per_hour: 256 << 20,
+    recheck_interval_seconds: 86_400,
     recheck_after_cooldown_seconds: 3_600,
     recheck_cooldown_skew_seconds: 900,
     probe_base_seconds: 3_600,
@@ -628,16 +629,22 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
 }
 
 /// A cooldown spell longer than the bound makes every re-check on its relay
-/// due in the write that ends it, scoped to `[since - skew, now]` for
-/// completed units, preserving `MIN(position, since - skew)` for in-progress
-/// passes, and preserving `(None, None)` for already-due full passes; a
-/// shorter spell and other relays' passes are left alone.
+/// due in the write that ends it:
+/// - not-yet-overdue completed units are scoped to `[since - skew, now]` while
+///   preserving `completed_at_seconds` (so completing the scoped pass never
+///   postpones the next full periodic pass),
+/// - already-overdue completed units (`completed_at + recheck_interval <= now`)
+///   promote directly to `(None, None)` from the window floor,
+/// - in-progress full passes keep `MIN(position, since - skew)` with `None`,
+/// - already-due full passes preserve `(None, None)`.
+///
+/// A shorter spell and other relays' passes are left alone.
 #[test]
 fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
-    let (first, second, older_in_progress, newer_in_progress, already_due) =
-        (group(1), group(2), group(3), group(4), group(5));
+    let (first, second, older_in_progress, newer_in_progress, already_due, overdue) =
+        (group(1), group(2), group(3), group(4), group(5), group(6));
     let finished = |app: &SqliteAppStorage, route, relay, at| {
         app.begin_recovery_unit_attempt(route, relay, None, at)
             .unwrap();
@@ -657,10 +664,10 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
         (pass.position_seconds, pass.completed_at_seconds)
     };
     let done = |at| (None, Some(at));
-    let scoped = |since: u64| {
+    let scoped = |since: u64, prior_completed: u64| {
         (
             Some(since.saturating_sub(POLICY.recheck_cooldown_skew_seconds)),
-            None,
+            Some(prior_completed),
         )
     };
 
@@ -676,20 +683,25 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     );
     assert_eq!(pass(&app, &second, RELAY), done(NOW));
 
-    // A long one ended by a re-check's answer scopes completed units to
-    // `since - skew`, keeps `MIN(position, since - skew)` for in-progress
-    // passes, preserves `(None, None)` on already-due full passes, and leaves
-    // another relay's unit alone.
+    // A long one ended by a re-check's answer scopes not-yet-overdue completed
+    // units to `since - skew` while preserving `completed_at_seconds`, promotes
+    // already-overdue units directly to `(None, None)`, keeps
+    // `MIN(position, since - skew)` for in-progress full passes, preserves
+    // `(None, None)` on already-due full passes, and leaves other relays alone.
     let spell_since = NOW + 3_600;
+    let spell_end = spell_since + 3_601;
     let spell_from = spell_since - POLICY.recheck_cooldown_skew_seconds;
     finished(&app, &first, RELAY, spell_since);
     finished(&app, &second, RELAY, spell_since);
     finished(&app, &second, OTHER, spell_since);
-    // In-progress pass with an older position (< since - skew): must stay at older_pos.
+    // Already-overdue unit: last full pass completed more than 24h before `spell_end`.
+    let overdue_completed = spell_end - POLICY.recheck_interval_seconds;
+    finished(&app, &overdue, RELAY, overdue_completed);
+    // In-progress full pass with an older position (< since - skew): must stay at older_pos.
     let older_pos = spell_from - 500;
     app.record_recovery_recheck(&older_in_progress, RELAY, 0, older_pos, false, spell_since)
         .unwrap();
-    // In-progress pass with a newer position (> since - skew): must pull back to spell_from.
+    // In-progress full pass with a newer position (> since - skew): must pull back to spell_from.
     let newer_pos = spell_from + 500;
     app.record_recovery_recheck(&newer_in_progress, RELAY, 0, newer_pos, false, spell_since)
         .unwrap();
@@ -705,10 +717,15 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
         &first,
         RELAY,
         RecoveryUnitOutcome::Advanced,
-        spell_since + 3_601,
+        spell_end,
     );
-    assert_eq!(pass(&app, &second, RELAY), scoped(spell_since));
-    assert_eq!(pass(&app, &first, RELAY), scoped(spell_since));
+    assert_eq!(pass(&app, &second, RELAY), scoped(spell_since, spell_since));
+    assert_eq!(pass(&app, &first, RELAY), scoped(spell_since, spell_since));
+    assert_eq!(
+        pass(&app, &overdue, RELAY),
+        (None, None),
+        "already-overdue periodic full pass must promote to full floor instead of narrowing"
+    );
     assert_eq!(
         pass(&app, &older_in_progress, RELAY),
         (Some(older_pos), None),
@@ -730,14 +747,58 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     );
     assert_eq!(pass(&app, &second, OTHER), done(spell_since));
 
+    // Completing a scoped pass (both partial progress and completion) clears
+    // `position_seconds` while preserving the prior full-pass `completed_at_seconds`.
+    let scoped_rev = unit(&app, &second, RELAY).recheck.revision;
+    assert!(
+        app.record_recovery_recheck(
+            &second,
+            RELAY,
+            scoped_rev,
+            spell_from + 60,
+            false,
+            spell_end
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        (Some(spell_from + 60), Some(spell_since)),
+        "partial progress on a scoped pass preserves the full-pass completion timestamp"
+    );
+    assert!(
+        app.record_recovery_recheck(&second, RELAY, scoped_rev, 0, true, spell_end + 10)
+            .unwrap()
+    );
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        done(spell_since),
+        "completing a scoped pass restores (None, Some(prior_full_completed)) without postponing the full pass"
+    );
+
+    // By contrast, a periodic full pass starting from `(None, Some(T))` that
+    // cuts partway clears `completed_at_seconds` to `None`, so finishing it
+    // advances `completed_at_seconds` to `now`.
+    let periodic_due = spell_since + POLICY.recheck_interval_seconds;
+    assert!(
+        app.record_recovery_recheck(&second, RELAY, scoped_rev, spell_from, false, periodic_due)
+            .unwrap()
+    );
+    assert_eq!(pass(&app, &second, RELAY), (Some(spell_from), None));
+    assert!(
+        app.record_recovery_recheck(&second, RELAY, scoped_rev, 0, true, periodic_due + 5)
+            .unwrap()
+    );
+    assert_eq!(pass(&app, &second, RELAY), done(periodic_due + 5));
+
     // A bare reconnect does not end a long cooldown or mark re-checks due
     // prematurely; the probe answer that follows ends the spell and makes
     // every pass on the relay due from `since - skew` in that same transaction.
-    let second_since = NOW + 7_201;
+    let second_since = periodic_due + 100;
     finished(&app, &second, RELAY, second_since);
     cool(&app, second_since);
     assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 10_802)
+        app.record_recovery_relay_reconnected(RELAY, &POLICY, second_since + 3_601)
             .unwrap(),
         Some(second_since),
         "expired cooldown still reports its continuous outage spell until an answer clears it"
@@ -752,9 +813,12 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
         &first,
         RELAY,
         RecoveryUnitOutcome::Advanced,
-        NOW + 10_802,
+        second_since + 3_601,
     );
-    assert_eq!(pass(&app, &second, RELAY), scoped(second_since));
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        scoped(second_since, second_since)
+    );
 }
 
 /// A request that makes a pass due while a quantum runs wins, even when it
@@ -2321,7 +2385,7 @@ fn an_epoch_gap_keeps_what_a_due_pass_would_check() {
         pass(&finished),
         RecoveryRecheckPass {
             position_seconds: Some(NOW - 200),
-            completed_at_seconds: None,
+            completed_at_seconds: Some(NOW),
             revision: 1,
         }
     );
@@ -2329,14 +2393,21 @@ fn an_epoch_gap_keeps_what_a_due_pass_would_check() {
         pass(&seeded),
         RecoveryRecheckPass {
             position_seconds: Some(NOW - 200),
-            completed_at_seconds: None,
+            completed_at_seconds: Some(NOW),
             revision: 1,
         }
     );
-    // An earlier bound reaches further back; no bound starts from the floor.
+    // An earlier bound reaches further back while preserving `completed_at_seconds`;
+    // no bound clears both and starts a full pass from the floor.
     app.make_recovery_recheck_due(&finished, Some(RELAY), Some(NOW - 300))
         .unwrap();
-    assert_eq!(pass(&finished).position_seconds, Some(NOW - 300));
+    assert_eq!(
+        (
+            pass(&finished).position_seconds,
+            pass(&finished).completed_at_seconds
+        ),
+        (Some(NOW - 300), Some(NOW))
+    );
     app.make_recovery_recheck_due(&finished, Some(RELAY), None)
         .unwrap();
     assert_eq!(
