@@ -32,7 +32,7 @@ use transport_nostr_adapter::sweep::{
     SliceReply, SweepEnd, SweepPolicy, SweepRange, SweepRelay, SweepRoute, UnreachableKind,
 };
 
-use super::admission::{Drained, LiveFence, Stalled, live_fences};
+use super::admission::{Admission, Drained, LiveFence, Stalled};
 use super::policy::{
     RUNNER_BACKOFF_BASE_SECS, RUNNER_PROBE_BASE_SECS, RUNNER_QUANTUM, RUNNER_RECHECK_INTERVAL_SECS,
     RUNNER_REQUEST_TIMEOUT, RUNNER_UNREACHABLE_RETRY_SECS,
@@ -186,7 +186,7 @@ impl Account {
     }
 
     /// The unit's last re-check pass finished at `at`, so none falls due for
-    /// six hours: for tests about debt alone. An idle runner still wakes for
+    /// 24 hours: for tests about debt alone. An idle runner still wakes for
     /// it then.
     fn rechecked(&self, route: &Route, relay: &str, at: u64) {
         let revision = self
@@ -1225,7 +1225,7 @@ impl TestHost {
 
     /// Each fenced group's release point, as one debt turn reads it.
     async fn fences(&self) -> Vec<(Vec<Route>, u64)> {
-        self.debt_turn(live_fences)
+        self.debt_turn(|_, admission| admission.live_fences())
             .await
             .unwrap()
             .unwrap()
@@ -1240,10 +1240,12 @@ impl TestHost {
     }
 
     async fn survey(&self, policy: RecoveryRunnerPolicy) -> Survey {
-        self.debt_turn(move |turn| survey(turn, &policy, &Stalled::default(), None))
-            .await
-            .unwrap()
-            .unwrap()
+        self.debt_turn(move |turn, admission| {
+            survey(turn, &policy, &Stalled::default(), admission, None)
+        })
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     /// The pool's `relay` connects again (or for the first time).
@@ -1305,7 +1307,7 @@ impl TestHost {
 
     async fn run_debt_turn<T, F>(&self, housekeeping: bool, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         let now = self.clock.now();
@@ -1337,22 +1339,26 @@ impl TestHost {
             Some(client) => client.recovery_runner_live_tails(&self.app, now).await,
             None => Box::new(self.tails.read()),
         };
-        let routes = self.routes.lock().unwrap().clone();
-        let counts = self.counts.lock().unwrap().clone();
-        let held_frames = self.held_frames.lock().unwrap().clone();
-        let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
-        let answer = turn(&DebtTurn {
-            app: &self.app,
-            routes: &routes,
-            now,
-            tails: &*tails,
-            live_counts: &counts,
-            live_held_frames: &held_frames,
-            inbox: INBOX_KEY,
-            audit: &audit,
-            audits: self.audits.load(Ordering::SeqCst),
-            repair_until: None,
-        });
+        let answer = {
+            let routes = self.routes.lock().unwrap().clone();
+            let counts = self.counts.lock().unwrap().clone();
+            let held_frames = self.held_frames.lock().unwrap().clone();
+            let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
+            let debt = DebtTurn {
+                app: &self.app,
+                routes: &routes,
+                now,
+                tails: &*tails,
+                live_counts: &counts,
+                live_held_frames: &held_frames,
+                inbox: INBOX_KEY,
+                audit: &audit,
+                audits: self.audits.load(Ordering::SeqCst),
+                repair_until: None,
+            };
+            let mut admission = Admission::new(&debt);
+            turn(&debt, &mut admission)
+        };
         let fence_fails = {
             let mut failing = self.failing_fence.lock().unwrap();
             match &mut *failing {
@@ -1412,7 +1418,7 @@ impl RunnerHost for TestHost {
 
     async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         self.run_debt_turn(true, turn).await
@@ -1420,7 +1426,7 @@ impl RunnerHost for TestHost {
 
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         self.run_debt_turn(false, turn).await
@@ -3939,6 +3945,9 @@ fn recovery_runner_policy_holds_the_starting_values() {
     );
     assert_eq!(policy.admission_per_turn, 16);
     assert_eq!(policy.fences_per_unit, 8);
+    assert_eq!(policy.unit.recheck_interval_seconds, 24 * HOUR);
+    assert_eq!(policy.unit.recheck_after_cooldown_seconds, HOUR);
+    assert_eq!(policy.unit.recheck_cooldown_skew_seconds, 15 * 60);
     let holds = (1..=8)
         .map(|failures| policy.local_failure_backoff_seconds(failures))
         .collect::<Vec<_>>();
@@ -5295,9 +5304,10 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
     };
     let policy = test_policy();
     assert!(
-        host.debt_turn(move |turn| {
+        host.debt_turn(move |turn, admission| {
             select::begin_batch(
                 turn,
+                admission,
                 &candidate,
                 &[],
                 Some(caps(500, true)),
@@ -7062,7 +7072,9 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
 
         async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
         where
-            F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
             T: Send + 'static,
         {
             let (tx, rx) = oneshot::channel();
@@ -7080,7 +7092,9 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
 
         async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
         where
-            F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
             T: Send + 'static,
         {
             let (tx, rx) = oneshot::channel();

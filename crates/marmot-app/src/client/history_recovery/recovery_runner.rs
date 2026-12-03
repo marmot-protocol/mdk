@@ -86,7 +86,7 @@ use tokio_util::sync::CancellationToken;
 use transport_nostr_adapter::compare::CompareRelay;
 use transport_nostr_adapter::sweep::{RelayCaps, SweepEnd, SweepRelay, SweepRoute};
 
-pub(crate) use admission::{Admitted, LiveCount, LiveFence};
+pub(crate) use admission::{Admission, Admitted, LiveCount, LiveFence};
 pub(crate) use policy::{RecoveryRunnerPolicy, WakeScope};
 pub(crate) use tails::LiveTailRead;
 
@@ -278,7 +278,7 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     /// as its storage reads. `None` means stopped.
     async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static;
 
     /// Run a per-lane begin `turn` (`begin_batch` / `recheck::begin`) on the
@@ -288,7 +288,7 @@ pub(crate) trait RunnerHost: Send + Sync + 'static {
     /// unfenced window.
     async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static;
 
     /// The relay's NIP-11 caps (`MarmotApp::relay_caps`); `None` when unknown.
@@ -888,21 +888,27 @@ where
 fn with_repair_bound<T, F>(
     pass: Option<&PassBound>,
     run: F,
-) -> impl FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static
+) -> impl for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static
 where
-    F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+    F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
 {
     let until = pass.and_then(|bound| bound.repair_until);
-    move |turn| {
+    move |turn, admission| {
         if let Some(until) = until {
             let tails = tails::OwedBound::Repair(until);
-            run(&DebtTurn {
+            let repair_turn = DebtTurn {
                 tails: &tails,
                 repair_until: Some(until),
                 ..*turn
-            })
+            };
+            let mut repair_admission = Admission::new(&repair_turn);
+            let result = run(&repair_turn, &mut repair_admission);
+            // `repair_turn` may have mutated fences, staging, or goals; keep
+            // the host's live-tail `admission` coherent for trailing fences.
+            admission.invalidate_all();
+            result
         } else {
-            run(turn)
+            run(turn, admission)
         }
     }
 }
@@ -1031,7 +1037,7 @@ struct SingleDebtSettle {
 impl<H: RunnerHost> LaneContext<H> {
     async fn begin_turn<T, F>(&self, pass: Option<&PassBound>, run: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         self.host.begin_turn(with_repair_bound(pass, run)).await
@@ -1427,9 +1433,10 @@ impl<H: RunnerHost> LaneContext<H> {
         let primary_for_turn = primary.clone();
         let peers_for_turn = peers.clone();
         let begun = match self
-            .begin_turn(req.pass.as_ref(), move |turn| {
+            .begin_turn(req.pass.as_ref(), move |turn, admission| {
                 let begun = select::begin_batch(
                     turn,
+                    admission,
                     &primary_for_turn,
                     &peers_for_turn,
                     caps,
@@ -1634,8 +1641,8 @@ impl<H: RunnerHost> LaneContext<H> {
         let probe_since = meta.probe_since;
         let open = self.open.clone();
         let (plan, fetch_audit) = match self
-            .begin_turn(req.pass.as_ref(), move |turn| {
-                let plan = recheck::begin(turn, &key, caps, &policy, probe_since);
+            .begin_turn(req.pass.as_ref(), move |turn, admission| {
+                let plan = recheck::begin(turn, admission, &key, caps, &policy, probe_since);
                 if let Ok(Some(plan)) = &plan {
                     open.begun(&plan.compare.key, AttemptKind::Recheck);
                 }
@@ -2148,7 +2155,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             background.then(|| self.memory.active_local_holds(self.host.now_seconds()));
         let mut windows = std::mem::take(&mut self.windows);
         let (mut survey, epoch_gap_due, windows) = match self
-            .debt_turn(pass, move |turn| {
+            .debt_turn(pass, move |turn, admission| {
                 // Each row is written where what it records is: whatever
                 // fails later in the turn, none of them is written again.
                 let races =
@@ -2168,7 +2175,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 // not reopen multi-day epoch-gap visits during short push
                 // wakes unless running an explicit full-history repair.
                 let visits = if allow_epoch_gap {
-                    epoch_gap::advance(turn, &policy, &stalled)?
+                    epoch_gap::advance(turn, &policy, &stalled, admission)?
                 } else {
                     epoch_gap::Advanced::default()
                 };
@@ -2176,6 +2183,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     turn,
                     &policy,
                     &stalled,
+                    admission,
                     local_holds
                         .as_ref()
                         .map(|local_holds| select::BackgroundSurvey {
@@ -2317,7 +2325,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     /// authority returns unchanged as soon as that request ends or is dropped.
     async fn debt_turn<T, F>(&self, pass: Option<&PassBound>, run: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
         self.host.debt_turn(with_repair_bound(pass, run)).await

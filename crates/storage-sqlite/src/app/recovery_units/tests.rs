@@ -18,7 +18,9 @@ const POLICY: RecoveryUnitPolicy = RecoveryUnitPolicy {
     cooldown_cap_seconds: 3_600,
     max_attempts_per_hour: 720,
     max_event_bytes_per_hour: 256 << 20,
+    recheck_interval_seconds: 86_400,
     recheck_after_cooldown_seconds: 3_600,
+    recheck_cooldown_skew_seconds: 900,
     probe_base_seconds: 3_600,
     probe_cap_seconds: 86_400,
 };
@@ -627,13 +629,22 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
 }
 
 /// A cooldown spell longer than the bound makes every re-check on its relay
-/// due in the write that ends it, by an answer or a reconnect; a shorter one
-/// and other relays' passes are left alone.
+/// due in the write that ends it:
+/// - not-yet-overdue completed units are scoped to `[since - skew, now]` while
+///   preserving `completed_at_seconds` (so completing the scoped pass never
+///   postpones the next full periodic pass),
+/// - already-overdue completed units (`completed_at + recheck_interval <= now`)
+///   promote directly to `(None, None)` from the window floor,
+/// - in-progress full passes keep `MIN(position, since - skew)` with `None`,
+/// - already-due full passes preserve `(None, None)`.
+///
+/// A shorter spell and other relays' passes are left alone.
 #[test]
 fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
-    let (first, second) = (group(1), group(2));
+    let (first, second, older_in_progress, newer_in_progress, already_due, overdue) =
+        (group(1), group(2), group(3), group(4), group(5), group(6));
     let finished = |app: &SqliteAppStorage, route, relay, at| {
         app.begin_recovery_unit_attempt(route, relay, None, at)
             .unwrap();
@@ -653,7 +664,12 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
         (pass.position_seconds, pass.completed_at_seconds)
     };
     let done = |at| (None, Some(at));
-    let due = (None, None);
+    let scoped = |since: u64, prior_completed: u64| {
+        (
+            Some(since.saturating_sub(POLICY.recheck_cooldown_skew_seconds)),
+            Some(prior_completed),
+        )
+    };
 
     // A short spell ended by an answer changes no pass.
     finished(&app, &second, RELAY, NOW);
@@ -667,36 +683,129 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
     );
     assert_eq!(pass(&app, &second, RELAY), done(NOW));
 
-    // A long one ended by a re-check's answer makes every pass on the relay
-    // due, and leaves another relay's alone.
-    finished(&app, &second, RELAY, NOW + 3_600);
-    finished(&app, &second, OTHER, NOW + 3_600);
-    cool(&app, NOW + 3_600);
+    // A long one ended by a re-check's answer scopes not-yet-overdue completed
+    // units to `since - skew` while preserving `completed_at_seconds`, promotes
+    // already-overdue units directly to `(None, None)`, keeps
+    // `MIN(position, since - skew)` for in-progress full passes, preserves
+    // `(None, None)` on already-due full passes, and leaves other relays alone.
+    let spell_since = NOW + 3_600;
+    let spell_end = spell_since + 3_601;
+    let spell_from = spell_since - POLICY.recheck_cooldown_skew_seconds;
+    finished(&app, &first, RELAY, spell_since);
+    finished(&app, &second, RELAY, spell_since);
+    finished(&app, &second, OTHER, spell_since);
+    // Already-overdue unit: last full pass completed more than 24h before `spell_end`.
+    let overdue_completed = spell_end - POLICY.recheck_interval_seconds;
+    finished(&app, &overdue, RELAY, overdue_completed);
+    // In-progress full pass with an older position (< since - skew): must stay at older_pos.
+    let older_pos = spell_from - 500;
+    app.record_recovery_recheck(&older_in_progress, RELAY, 0, older_pos, false, spell_since)
+        .unwrap();
+    // In-progress full pass with a newer position (> since - skew): must pull back to spell_from.
+    let newer_pos = spell_from + 500;
+    app.record_recovery_recheck(&newer_in_progress, RELAY, 0, newer_pos, false, spell_since)
+        .unwrap();
+    // Already-due full pass (`position = None, completed_at = None`): must stay `(None, None)`.
+    app.make_recovery_recheck_due(&already_due, Some(RELAY), None)
+        .unwrap();
+    assert_eq!(pass(&app, &already_due, RELAY), (None, None));
+    let due_rev_before = unit(&app, &already_due, RELAY).recheck.revision;
+
+    cool(&app, spell_since);
     settle_recheck(
         &app,
         &first,
         RELAY,
         RecoveryUnitOutcome::Advanced,
-        NOW + 7_201,
+        spell_end,
     );
-    assert_eq!(pass(&app, &second, RELAY), due);
-    assert_eq!(pass(&app, &first, RELAY), due);
-    assert_eq!(pass(&app, &second, OTHER), done(NOW + 3_600));
+    assert_eq!(pass(&app, &second, RELAY), scoped(spell_since, spell_since));
+    assert_eq!(pass(&app, &first, RELAY), scoped(spell_since, spell_since));
+    assert_eq!(
+        pass(&app, &overdue, RELAY),
+        (None, None),
+        "already-overdue periodic full pass must promote to full floor instead of narrowing"
+    );
+    assert_eq!(
+        pass(&app, &older_in_progress, RELAY),
+        (Some(older_pos), None),
+        "in-progress pass with older position keeps MIN(position, since - skew)"
+    );
+    assert_eq!(
+        pass(&app, &newer_in_progress, RELAY),
+        (Some(spell_from), None),
+        "in-progress pass with newer position pulls back to since - skew"
+    );
+    assert_eq!(
+        pass(&app, &already_due, RELAY),
+        (None, None),
+        "already-due full pass preserves full window floor"
+    );
+    assert_eq!(
+        unit(&app, &already_due, RELAY).recheck.revision,
+        due_rev_before + 1
+    );
+    assert_eq!(pass(&app, &second, OTHER), done(spell_since));
+
+    // Completing a scoped pass (both partial progress and completion) clears
+    // `position_seconds` while preserving the prior full-pass `completed_at_seconds`.
+    let scoped_rev = unit(&app, &second, RELAY).recheck.revision;
+    assert!(
+        app.record_recovery_recheck(
+            &second,
+            RELAY,
+            scoped_rev,
+            spell_from + 60,
+            false,
+            spell_end
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        (Some(spell_from + 60), Some(spell_since)),
+        "partial progress on a scoped pass preserves the full-pass completion timestamp"
+    );
+    assert!(
+        app.record_recovery_recheck(&second, RELAY, scoped_rev, 0, true, spell_end + 10)
+            .unwrap()
+    );
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        done(spell_since),
+        "completing a scoped pass restores (None, Some(prior_full_completed)) without postponing the full pass"
+    );
+
+    // By contrast, a periodic full pass starting from `(None, Some(T))` that
+    // cuts partway clears `completed_at_seconds` to `None`, so finishing it
+    // advances `completed_at_seconds` to `now`.
+    let periodic_due = spell_since + POLICY.recheck_interval_seconds;
+    assert!(
+        app.record_recovery_recheck(&second, RELAY, scoped_rev, spell_from, false, periodic_due)
+            .unwrap()
+    );
+    assert_eq!(pass(&app, &second, RELAY), (Some(spell_from), None));
+    assert!(
+        app.record_recovery_recheck(&second, RELAY, scoped_rev, 0, true, periodic_due + 5)
+            .unwrap()
+    );
+    assert_eq!(pass(&app, &second, RELAY), done(periodic_due + 5));
 
     // A bare reconnect does not end a long cooldown or mark re-checks due
     // prematurely; the probe answer that follows ends the spell and makes
-    // every pass on the relay due in that same transaction.
-    finished(&app, &second, RELAY, NOW + 7_201);
-    cool(&app, NOW + 7_201);
+    // every pass on the relay due from `since - skew` in that same transaction.
+    let second_since = periodic_due + 100;
+    finished(&app, &second, RELAY, second_since);
+    cool(&app, second_since);
     assert_eq!(
-        app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 10_802)
+        app.record_recovery_relay_reconnected(RELAY, &POLICY, second_since + 3_601)
             .unwrap(),
-        Some(NOW + 7_201),
+        Some(second_since),
         "expired cooldown still reports its continuous outage spell until an answer clears it"
     );
     assert_eq!(
         pass(&app, &second, RELAY),
-        done(NOW + 7_201),
+        done(second_since),
         "bare reconnect alone must not end the spell before an answer"
     );
     settle(
@@ -704,9 +813,12 @@ fn a_long_cooldown_makes_the_relays_rechecks_due_as_it_ends() {
         &first,
         RELAY,
         RecoveryUnitOutcome::Advanced,
-        NOW + 10_802,
+        second_since + 3_601,
     );
-    assert_eq!(pass(&app, &second, RELAY), due);
+    assert_eq!(
+        pass(&app, &second, RELAY),
+        scoped(second_since, second_since)
+    );
 }
 
 /// A request that makes a pass due while a quantum runs wins, even when it
@@ -720,7 +832,13 @@ fn a_recheck_request_outlives_the_quantum_it_interrupts() {
     app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
         .unwrap();
     let began = unit(&app, &route, RELAY).recheck;
-    assert_eq!(began, RecoveryRecheckPass::default());
+    assert_eq!(
+        began,
+        RecoveryRecheckPass {
+            completed_at_seconds: Some(NOW),
+            ..RecoveryRecheckPass::default()
+        }
+    );
     app.make_recovery_recheck_due(&route, None, None).unwrap();
     let requested = unit(&app, &route, RELAY).recheck;
     assert_eq!(
@@ -2223,31 +2341,35 @@ fn a_recheck_never_touches_the_units_retry_state() {
 }
 
 /// An epoch gap's bound never narrows a pass that is due or running: it only
-/// moves a finished unit's next pass to start at the bound.
+/// moves a finished (or freshly seeded) unit's next pass to start at the bound.
 #[test]
 fn an_epoch_gap_keeps_what_a_due_pass_would_check() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
-    let fresh = group(1);
+    let due_full = group(1);
     let running = group(2);
     let finished = group(3);
-    for route in [&fresh, &running, &finished] {
+    let seeded = group(4);
+    for route in [&due_full, &running, &finished, &seeded] {
         app.begin_recovery_unit_attempt(route, RELAY, None, NOW)
             .unwrap();
     }
+    // `due_full` is explicitly armed as an already-due full pass (`None, None`).
+    app.make_recovery_recheck_due(&due_full, Some(RELAY), None)
+        .unwrap();
     app.record_recovery_recheck(&running, RELAY, 0, NOW - 400, false, NOW)
         .unwrap();
     app.record_recovery_recheck(&finished, RELAY, 0, 0, true, NOW)
         .unwrap();
-    for route in [&fresh, &running, &finished] {
+    for route in [&due_full, &running, &finished, &seeded] {
         app.make_recovery_recheck_due(route, None, Some(NOW - 200))
             .unwrap();
     }
     let pass = |route| unit(&app, route, RELAY).recheck;
     assert_eq!(
-        pass(&fresh),
+        pass(&due_full),
         RecoveryRecheckPass {
-            revision: 1,
+            revision: 2,
             ..RecoveryRecheckPass::default()
         }
     );
@@ -2263,14 +2385,29 @@ fn an_epoch_gap_keeps_what_a_due_pass_would_check() {
         pass(&finished),
         RecoveryRecheckPass {
             position_seconds: Some(NOW - 200),
-            completed_at_seconds: None,
+            completed_at_seconds: Some(NOW),
             revision: 1,
         }
     );
-    // An earlier bound reaches further back; no bound starts from the floor.
+    assert_eq!(
+        pass(&seeded),
+        RecoveryRecheckPass {
+            position_seconds: Some(NOW - 200),
+            completed_at_seconds: Some(NOW),
+            revision: 1,
+        }
+    );
+    // An earlier bound reaches further back while preserving `completed_at_seconds`;
+    // no bound clears both and starts a full pass from the floor.
     app.make_recovery_recheck_due(&finished, Some(RELAY), Some(NOW - 300))
         .unwrap();
-    assert_eq!(pass(&finished).position_seconds, Some(NOW - 300));
+    assert_eq!(
+        (
+            pass(&finished).position_seconds,
+            pass(&finished).completed_at_seconds
+        ),
+        (Some(NOW - 300), Some(NOW))
+    );
     app.make_recovery_recheck_due(&finished, Some(RELAY), None)
         .unwrap();
     assert_eq!(
@@ -3025,4 +3162,159 @@ fn bulk_recovery_recheck_owed_seconds_matches_edge_cases_and_uses_constant_queri
         err,
         Err(StorageError::Serialization(ref message)) if message == "invalid recovery coverage"
     ));
+}
+
+/// `seed_recovery_recheck_baselines` seeds missing `(route, relay)` rows with
+/// `recheck_completed_at_seconds = Some(now)` in one transaction and NEVER
+/// overwrites an existing row (whether explicitly armed `NULL` or already
+/// stamped). Empty input is a no-op; invalid input writes nothing.
+#[test]
+fn seed_recovery_recheck_baselines_seeds_missing_without_overwriting_existing_rows() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let fresh_a = group(1);
+    let fresh_b = group(2);
+    let armed_due = group(3);
+    let already_done = group(4);
+
+    // Empty input touches nothing.
+    let changes_before = storage.lock().unwrap().total_changes();
+    assert_eq!(app.seed_recovery_recheck_baselines(&[], NOW).unwrap(), 0);
+    assert_eq!(storage.lock().unwrap().total_changes(), changes_before);
+
+    // Pre-create an explicitly due (`NULL`) row and an already-completed row.
+    app.make_recovery_recheck_due(&armed_due, Some(RELAY), None)
+        .unwrap();
+    assert_eq!(
+        unit(&app, &armed_due, RELAY).recheck.completed_at_seconds,
+        None
+    );
+    app.record_recovery_recheck(&already_done, RELAY, 0, 0, true, NOW - 500)
+        .unwrap();
+    assert_eq!(
+        unit(&app, &already_done, RELAY)
+            .recheck
+            .completed_at_seconds,
+        Some(NOW - 500)
+    );
+
+    // Invalid batch with an empty relay fails before writing any row.
+    let invalid = app.seed_recovery_recheck_baselines(&[(&fresh_a, RELAY), (&fresh_b, "")], NOW);
+    assert!(matches!(
+        invalid,
+        Err(StorageError::Serialization(ref message)) if message == "invalid recovery coverage"
+    ));
+    assert!(app.recovery_unit(&fresh_a, RELAY).unwrap().is_none());
+
+    // Valid batch inserts only the two missing rows and preserves existing ones.
+    let inserted = app
+        .seed_recovery_recheck_baselines(
+            &[
+                (&fresh_a, RELAY),
+                (&fresh_b, OTHER),
+                (&armed_due, RELAY),
+                (&already_done, RELAY),
+            ],
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(inserted, 2);
+    assert_eq!(
+        unit(&app, &fresh_a, RELAY).recheck,
+        RecoveryRecheckPass {
+            position_seconds: None,
+            completed_at_seconds: Some(NOW),
+            revision: 0,
+        }
+    );
+    assert_eq!(
+        unit(&app, &fresh_b, OTHER).recheck,
+        RecoveryRecheckPass {
+            position_seconds: None,
+            completed_at_seconds: Some(NOW),
+            revision: 0,
+        }
+    );
+    assert_eq!(
+        unit(&app, &armed_due, RELAY).recheck.completed_at_seconds,
+        None,
+        "INSERT OR IGNORE must never overwrite an explicit NULL recheck"
+    );
+    assert_eq!(
+        unit(&app, &already_done, RELAY)
+            .recheck
+            .completed_at_seconds,
+        Some(NOW - 500),
+        "INSERT OR IGNORE must never overwrite an existing completion timestamp"
+    );
+}
+
+/// `ensure_recovery_units_for_repair` + `rearm_all_recovery_units` ensures even
+/// brand-new unseeded `(route, relay)` pairs get explicitly due rows (`NULL`)
+/// whose revision increments, and subsequent normal debt attempts (`INSERT OR
+/// IGNORE` with `Some(now)`) never overwrite that explicit `NULL`.
+#[test]
+fn ensure_recovery_units_for_repair_creates_due_units_preserved_across_debt_attempts() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let unseeded = group(1);
+    let seeded = group(2);
+
+    // Empty input is a lock-free no-op.
+    app.ensure_recovery_units_for_repair(&[]).unwrap();
+    // Invalid empty relay rejects before mutating anything.
+    let err = app.ensure_recovery_units_for_repair(&[(&unseeded, RELAY), (&seeded, "")]);
+    assert!(matches!(
+        err,
+        Err(StorageError::Serialization(ref message)) if message == "invalid recovery coverage"
+    ));
+    assert!(app.recovery_unit(&unseeded, RELAY).unwrap().is_none());
+
+    // Pre-seed `seeded` as completed at `NOW - 100`.
+    assert_eq!(
+        app.seed_recovery_recheck_baselines(&[(&seeded, RELAY)], NOW - 100)
+            .unwrap(),
+        1
+    );
+
+    // Explicit repair ensures missing pairs, then rearms all rows in one tx.
+    app.with_transaction(|| {
+        app.ensure_recovery_units_for_repair(&[(&unseeded, RELAY), (&seeded, RELAY)])?;
+        app.rearm_all_recovery_units()?;
+        Ok::<_, StorageError>(())
+    })
+    .unwrap();
+
+    for route in [&unseeded, &seeded] {
+        assert_eq!(
+            unit(&app, route, RELAY).recheck,
+            RecoveryRecheckPass {
+                position_seconds: None,
+                completed_at_seconds: None,
+                revision: 1,
+            }
+        );
+    }
+
+    // Subsequent debt attempt & settle must NOT overwrite explicit NULL.
+    app.begin_recovery_unit_attempt(&unseeded, RELAY, None, NOW + 10)
+        .unwrap();
+    app.settle_recovery_unit_saturated(
+        &unseeded,
+        RELAY,
+        RecoveryUnitOutcome::Advanced,
+        None,
+        &POLICY,
+        NOW + 11,
+    )
+    .unwrap();
+    assert_eq!(
+        unit(&app, &unseeded, RELAY).recheck,
+        RecoveryRecheckPass {
+            position_seconds: None,
+            completed_at_seconds: None,
+            revision: 1,
+        },
+        "debt begin/settle must never overwrite repair-armed NULL recheck"
+    );
 }

@@ -72,10 +72,14 @@ pub(crate) const RUNNER_ADMISSION_PER_TURN: usize = 16;
 pub(crate) const RUNNER_FENCES_PER_UNIT: usize = 8;
 /// A unit's next re-check pass falls due this long after its last full one
 /// (decision 5).
-pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// A relay cooldown that lasted longer than this makes a re-check of each of
-/// the relay's units due once the relay answers.
+/// the relay's units due once the relay answers, scoped to the outage window
+/// minus [`RUNNER_RECHECK_COOLDOWN_SKEW_SECS`].
 pub(crate) const RUNNER_RECHECK_AFTER_COOLDOWN_SECS: u64 = 60 * 60;
+/// Clock-skew margin subtracted from a long cooldown's start time when scoping
+/// post-cooldown NIP-77 re-checks to `[cooldown_since - skew, now]`.
+pub(crate) const RUNNER_RECHECK_COOLDOWN_SKEW_SECS: u64 = 15 * 60;
 /// Maximum distinct relays a background runner serves concurrently. At most
 /// one quantum is ever in flight per relay URL, and actual relay I/O still
 /// shares the process-wide `RecoveryCreditPool`.
@@ -122,7 +126,6 @@ pub(crate) struct RecoveryRunnerPolicy {
     pub(crate) admission_per_turn: usize,
     pub(crate) fences_per_unit: usize,
     pub(crate) sweep: SweepPolicy,
-    pub(crate) recheck_interval_seconds: u64,
     /// Which routes the runner may fetch outside explicit full-history repairs.
     pub(crate) wake_scope: WakeScope,
     /// Bounded distinct-relay concurrency in background mode (`>= 1`).
@@ -144,7 +147,9 @@ impl Default for RecoveryRunnerPolicy {
                 cooldown_cap_seconds: RUNNER_COOLDOWN_CAP_SECS,
                 max_attempts_per_hour: RUNNER_MAX_QUANTA_PER_HOUR,
                 max_event_bytes_per_hour: RUNNER_MAX_EVENT_BYTES_PER_HOUR,
+                recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
                 recheck_after_cooldown_seconds: RUNNER_RECHECK_AFTER_COOLDOWN_SECS,
+                recheck_cooldown_skew_seconds: RUNNER_RECHECK_COOLDOWN_SKEW_SECS,
                 probe_base_seconds: RUNNER_PROBE_BASE_SECS,
                 probe_cap_seconds: RUNNER_PROBE_CAP_SECS,
             },
@@ -160,7 +165,6 @@ impl Default for RecoveryRunnerPolicy {
             admission_per_turn: RUNNER_ADMISSION_PER_TURN,
             fences_per_unit: RUNNER_FENCES_PER_UNIT,
             sweep: SweepPolicy::default(),
-            recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
             wake_scope: WakeScope::AllDebt,
             max_concurrent_relay_lanes: RUNNER_MAX_CONCURRENT_RELAY_LANES,
             max_quiet_sweep_batch_routes: RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES,

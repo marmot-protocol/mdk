@@ -4,6 +4,16 @@
 use super::*;
 use storage_sqlite::TransportReconciliationItem;
 
+fn is_write_sql(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    trimmed.starts_with("INSERT")
+        || trimmed.starts_with("UPDATE")
+        || trimmed.starts_with("DELETE")
+        || trimmed.starts_with("REPLACE")
+        || trimmed.starts_with("BEGIN IMMEDIATE")
+        || trimmed.starts_with("BEGIN EXCLUSIVE")
+}
+
 impl Account {
     /// The account holds `events` on `route`: its reconciliation inventory.
     pub(super) fn hold(&self, route: &Route, events: &[Event]) {
@@ -216,6 +226,15 @@ async fn recovery_runner_never_rechecks_a_cap_only_relay() {
     account.record_caps(BEST_EFFORT, caps(500, true), t0);
     let (mut runner, _handle) = runner(&host, test_policy());
 
+    // Fresh LiveBoundary-only units defer their first periodic re-check by one
+    // full interval; cap-only and best-effort relays are untouched.
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    assert!(compares.comparisons().is_empty());
+    clock.advance_to(t0 + RUNNER_RECHECK_INTERVAL_SECS);
+
     let rechecked = ran(runner.step().await);
     assert_eq!(
         (rechecked.key.relay.as_str(), rechecked.recheck),
@@ -282,11 +301,12 @@ async fn recovery_runner_repair_rechecks_a_relay_that_would_not_compare_before()
     assert!(!compares.comparisons().is_empty());
 }
 
-/// A full pass is due again six hours after it finished, and at once after an
-/// epoch gap, from the gap's bound. What it finds inside covered ranges
-/// arrived late: it is staged and counted.
+/// A full pass is due again 24 hours after initial baseline seeding or a
+/// completed pass, and at once after an epoch gap, from the gap's bound. What
+/// it finds inside covered ranges arrived late: it is staged and counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_runner_rechecks_six_hours_after_a_full_pass_and_at_once_after_an_epoch_gap() {
+async fn recovery_runner_rechecks_twenty_four_hours_after_a_full_pass_and_at_once_after_an_epoch_gap()
+ {
     let account = account();
     let clock = Clock::new();
     let t0 = clock.now();
@@ -310,8 +330,15 @@ async fn recovery_runner_rechecks_six_hours_after_a_full_pass_and_at_once_after_
     account.record_caps(RELAY, caps(500, true), t0);
     let (mut runner, handle) = runner(&host, test_policy());
 
-    // No pass has finished yet, so one is due at once. It finds the late
-    // event and finishes.
+    // Fresh LiveBoundary-only coverage defers the first periodic re-check by
+    // one full 24h interval instead of running immediately.
+    let first_due = t0 + RUNNER_RECHECK_INTERVAL_SECS;
+    assert_eq!(idle(runner.step().await), Some(first_due));
+    assert!(relay.comparisons().is_empty());
+
+    // Once 24 hours pass, the first full re-check runs, finds the late event,
+    // and finishes.
+    clock.advance_to(first_due);
     let first = ran(runner.step().await);
     assert!(first.recheck);
     assert_eq!(relay.fetched_ids(), [late.id]);
@@ -322,7 +349,7 @@ async fn recovery_runner_rechecks_six_hours_after_a_full_pass_and_at_once_after_
     let due = finished + RUNNER_RECHECK_INTERVAL_SECS;
     assert_eq!(idle(runner.step().await), Some(due));
 
-    // Due six hours on, and not before.
+    // Due 24 hours on, and not before.
     clock.advance_to(due - 1);
     assert_eq!(idle(runner.step().await), Some(due));
     clock.advance_to(due);
@@ -331,7 +358,14 @@ async fn recovery_runner_rechecks_six_hours_after_a_full_pass_and_at_once_after_
     assert_eq!(handle.late_findings(), 1, "nothing new arrived late");
     assert!(idle(runner.step().await) > Some(clock.now()));
 
-    // An epoch gap makes the group's re-check due at once, from its bound.
+    // Bounded `make_recovery_recheck_due` runs a scoped pass from its bound
+    // immediately while preserving `completed_at_seconds` so the full-pass
+    // schedule is not pushed out.
+    let prior_completed = account
+        .unit(&route, RELAY)
+        .recheck
+        .completed_at_seconds
+        .expect("periodic full pass recorded completion");
     let bound = floor + 12 * HOUR;
     account
         .app
@@ -339,8 +373,12 @@ async fn recovery_runner_rechecks_six_hours_after_a_full_pass_and_at_once_after_
         .unwrap();
     handle.bump();
     assert_eq!(
+        account.unit(&route, RELAY).recheck.position_seconds,
+        Some(bound)
+    );
+    assert_eq!(
         account.unit(&route, RELAY).recheck.completed_at_seconds,
-        None
+        Some(prior_completed)
     );
     let compared_before = relay.comparisons().len();
     let gap = ran(runner.step().await);
@@ -348,12 +386,10 @@ async fn recovery_runner_rechecks_six_hours_after_a_full_pass_and_at_once_after_
     let windows = &relay.comparisons()[compared_before..];
     assert!(!windows.is_empty());
     assert!(windows.iter().all(|window| window.since >= bound));
-    assert!(
-        account
-            .unit(&route, RELAY)
-            .recheck
-            .completed_at_seconds
-            .is_some()
+    assert_eq!(account.unit(&route, RELAY).recheck.position_seconds, None);
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(prior_completed)
     );
 }
 
@@ -397,6 +433,17 @@ async fn recovery_runner_resumes_a_failed_recheck_pass_and_uncovers_nothing() {
     };
     assert!(still_covered(&account));
     let (mut runner, _handle) = runner(&host, test_policy());
+
+    // Fresh LiveBoundary coverage defers its first periodic re-check by one
+    // full interval; explicitly arm the pass to exercise mid-pass resumption.
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    account
+        .app
+        .make_recovery_recheck_due(&route, Some(RELAY), None)
+        .unwrap();
 
     // The older range compares; the relay drops before the newer one does.
     relay.gate.hold_from(1);
@@ -550,6 +597,17 @@ async fn recovery_runner_reruns_a_recheck_pass_made_due_mid_quantum() {
     host.tails.stand(&route, RELAY, t0);
     account.record_caps(RELAY, caps(500, true), t0);
     let (mut runner, _handle) = runner(&host, test_policy());
+
+    // Fresh LiveBoundary coverage defers the first periodic re-check; arm the
+    // pass explicitly so `rearm_all_recovery_units` races an active pass.
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    account
+        .app
+        .make_recovery_recheck_due(&route, Some(RELAY), None)
+        .unwrap();
 
     // The older range compares; the repair lands before the newer one does.
     relay.gate.hold_from(1);
@@ -716,6 +774,11 @@ async fn recovery_runner_rechecks_a_retained_route_only_through_its_goal() {
     );
     let (mut runner, _handle) = runner(&host, test_policy());
 
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    clock.advance_to(t0 + RUNNER_RECHECK_INTERVAL_SECS);
     let summary = ran(runner.step().await);
     assert!(summary.recheck);
     let comparisons = relay.comparisons();
@@ -725,7 +788,8 @@ async fn recovery_runner_rechecks_a_retained_route_only_through_its_goal() {
 
 /// Surveying due re-checks reads ledger state in a bounded number of storage
 /// lock acquisitions, independent of route count, while preserving every
-/// unit's owed re-check seconds.
+/// unit's owed re-check seconds. Initial seeding of fresh LiveBoundary units
+/// is batched into one transaction and steady-state surveys take zero writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_runner_recheck_survey_batches_storage_reads_across_routes() {
     let account = account();
@@ -752,6 +816,47 @@ async fn recovery_runner_recheck_survey_batches_storage_reads_across_routes() {
         host.tails.stand(&route, OTHER_RELAY, t0);
     }
 
+    // First survey seeds all 40 LiveBoundary-only units in one batched write.
+    let seeded = host.survey(test_policy()).await;
+    assert_eq!(seeded.rechecks.len(), 40);
+    assert!(
+        seeded
+            .rechecks
+            .iter()
+            .all(|candidate| candidate.due_at == t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+
+    // Steady-state survey at `t0` performs zero DB writes.
+    static STEADY_SURVEY_WRITES: AtomicUsize = AtomicUsize::new(0);
+    fn count_steady_survey_writes(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+            && is_write_sql(sql)
+        {
+            STEADY_SURVEY_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    STEADY_SURVEY_WRITES.store(0, Ordering::Relaxed);
+    account
+        ._storage
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_steady_survey_writes),
+        )
+        .unwrap();
+    let steady = host.survey(test_policy()).await;
+    account
+        ._storage
+        .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None)
+        .unwrap();
+    assert_eq!(steady.rechecks.len(), 40);
+    assert_eq!(
+        STEADY_SURVEY_WRITES.load(Ordering::Relaxed),
+        0,
+        "steady-state re-check survey must take zero SQLite write locks"
+    );
+
+    // Once the 24h interval elapses, surveying all 40 due re-checks stays O(1).
+    clock.advance_to(t0 + RUNNER_RECHECK_INTERVAL_SECS);
     let lock_acquires = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&lock_acquires);
     account
@@ -866,6 +971,14 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
     account.record_caps(RELAY, caps(500, true), t0);
     let (mut runner1, handle) = runner(&host, test_policy());
 
+    assert_eq!(
+        idle(runner1.step().await),
+        Some((t0 - 1) + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    account
+        .app
+        .make_recovery_recheck_due(&route, Some(RELAY), None)
+        .unwrap();
     let summary = ran(runner1.step().await);
     assert!(summary.recheck);
     assert_eq!(
@@ -950,6 +1063,14 @@ async fn recovery_runner_recheck_coalesces_adjacent_covered_and_retired_spans_in
     );
     host2.tails.stand(&route2, RELAY, t0);
     let (mut runner2, handle2) = runner(&host2, test_policy());
+    assert_eq!(
+        idle(runner2.step().await),
+        Some((t0 - 1) + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    account
+        .app
+        .make_recovery_recheck_due(&route2, Some(RELAY), None)
+        .unwrap();
     let summary2 = ran(runner2.step().await);
     assert!(summary2.recheck);
     assert_eq!(account.staged_events(&route2), 1);
@@ -1324,6 +1445,11 @@ async fn recovery_runner_recheck_coalesced_spans_and_late_findings_interval_mode
             app.settle_recovery_unit(&route, RELAY, Outcome::Refused, &test_policy().unit, t0)
                 .unwrap();
         }
+
+        // Make the unit's re-check explicitly due so every trial exercises
+        // coalesced re-check comparison rather than initial 24h deferral.
+        app.make_recovery_recheck_due(&route, Some(RELAY), None)
+            .unwrap();
 
         // Optionally advance pass resume position.
         let pass_pos = if rng.coin(1, 2) {
@@ -1999,8 +2125,14 @@ async fn recovery_runner_recheck_honors_welcome_floor_except_founder_and_explici
         "explicit repair (repair_until.is_some()) must owe pre-Welcome coverage"
     );
 
-    // Running periodic steps must recheck only `founder` and never fetch `pre_joined`.
+    // Running periodic steps must defer freshly seeded `founder` by 24h, then
+    // once due recheck only `founder` and never fetch `pre_joined`.
     let (mut runner, _handle) = runner(&host, test_policy());
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    clock.advance_to(t0 + RUNNER_RECHECK_INTERVAL_SECS);
     let summary = ran(runner.step().await);
     assert!(summary.recheck);
     assert_eq!(summary.key.route, founder);
@@ -2015,10 +2147,17 @@ async fn recovery_runner_recheck_honors_welcome_floor_except_founder_and_explici
     );
 
     // Step B: cover post-Welcome history >= welcome_floor on `joined` (and
-    // leave the pre-Welcome coverage in place). Periodic recheck must compare
-    // strictly at or above `welcome_floor` and fetch only `post_joined`.
+    // leave the pre-Welcome coverage in place). Fresh coverage is seeded once
+    // and deferred by 24h; once due, periodic recheck must compare strictly at
+    // or above `welcome_floor` and fetch only `post_joined`.
+    let t_step_b = clock.now();
     account.live_boundary(&joined, RELAY, post_since, t0 - 1);
     host.tails.stand(&joined, RELAY, t0);
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t_step_b + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+    clock.advance_to(t_step_b + RUNNER_RECHECK_INTERVAL_SECS);
     let surveyed = host.survey(test_policy()).await;
     let joined_candidate = surveyed
         .rechecks
@@ -2184,7 +2323,10 @@ async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_l
     .unwrap();
 
     // Phase A: periodic recheck skips `[window_start, welcome_floor - 1]` and
-    // does not fetch the 20m clock-skewed commit.
+    // does not fetch the 20m clock-skewed commit. Explicitly arm the recheck so
+    // Phase A actually executes the comparison instead of deferring 24h.
+    app.make_recovery_recheck_due(&route, Some(RELAY), None)
+        .unwrap();
     let relay = ModelRelay::new(RELAY, caps(500, true))
         .with_events(vec![skewed_for_loss.clone()])
         .build();
@@ -2199,6 +2341,10 @@ async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_l
     host.tails.stand(&route, RELAY, now);
     let (mut loss_runner, _handle) = runner(&host, test_policy());
     let _ = run_until_idle(&mut loss_runner, 4).await;
+    assert!(
+        !relay.comparisons().is_empty(),
+        "Phase A must actually execute the periodic recheck"
+    );
     assert!(
         relay
             .comparisons()
@@ -2282,5 +2428,353 @@ async fn clock_skewed_post_welcome_commit_remains_recoverable_on_epoch_gap_and_l
             .iter()
             .any(|(_, id)| id == skewed_for_gap.id.as_bytes()),
         "EpochGap visit must reach below welcome_floor and recover the clock-skewed post-Welcome commit"
+    );
+}
+
+/// Brand-new units — both initial debt catch-up units and `LiveBoundary`-only
+/// units with no prior `account_recovery_units` row — defer their first
+/// periodic NIP-77 re-check by one full 24h interval instead of triggering an
+/// immediate full-window comparison right after catch-up. Steady-state idle
+/// turns after baseline seeding perform zero SQLite writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_debt_catchup_and_live_boundary_defer_first_recheck_by_interval() {
+    assert_eq!(RUNNER_RECHECK_INTERVAL_SECS, 24 * HOUR);
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - DAY;
+    let debt_route = group(1);
+    let live_route = group(2);
+    let debt_events = every([1; 32], floor, t0, 4 * HOUR);
+    let live_events = every([2; 32], floor, t0, 4 * HOUR);
+    let late_live = event([2; 32], floor + 90 * 60);
+    account.hold(&live_route, &live_events);
+
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(
+            debt_events
+                .iter()
+                .chain(&live_events)
+                .chain(std::iter::once(&late_live))
+                .cloned()
+                .collect(),
+        )
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&debt_route, &[RELAY]),
+            required(&live_route, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    account.goal(&debt_route, floor);
+    account.goal(&live_route, floor);
+    account.live_boundary(&live_route, RELAY, floor, t0 - 1);
+    account.record_caps(RELAY, caps(500, true), t0);
+    host.tails.stand(&debt_route, RELAY, t0);
+    host.tails.stand(&live_route, RELAY, t0);
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    // Initial catch-up sweeps `debt_route` and seeds its unit row with `t0`.
+    let caught_up = ran(runner.step().await);
+    assert_eq!(
+        (caught_up.key.route, caught_up.recheck, caught_up.outcome,),
+        (debt_route.clone(), false, Outcome::Advanced)
+    );
+    assert!(account.debt(&debt_route, RELAY, t0 - 1).is_empty());
+
+    // Immediately after catch-up, NEITHER `debt_route` nor `live_route` runs a
+    // NIP-77 re-check: the runner idles until `t0 + 24h`, seeding `live_route`
+    // once.
+    let first_due = t0 + RUNNER_RECHECK_INTERVAL_SECS;
+    assert_eq!(idle(runner.step().await), Some(first_due));
+    assert!(
+        relay.comparisons().is_empty(),
+        "zero NIP-77 re-checks may run immediately after initial catch-up or LiveBoundary coverage"
+    );
+    assert_eq!(
+        account
+            .unit(&debt_route, RELAY)
+            .recheck
+            .completed_at_seconds,
+        Some(t0)
+    );
+    assert_eq!(
+        account
+            .unit(&live_route, RELAY)
+            .recheck
+            .completed_at_seconds,
+        Some(t0)
+    );
+
+    // Steady-state idle step before `first_due` takes zero SQLite writes.
+    clock.advance_to(first_due - 1);
+    static STEADY_IDLE_WRITES: AtomicUsize = AtomicUsize::new(0);
+    fn count_steady_idle_writes(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+            && is_write_sql(sql)
+        {
+            STEADY_IDLE_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    STEADY_IDLE_WRITES.store(0, Ordering::Relaxed);
+    account
+        ._storage
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_steady_idle_writes),
+        )
+        .unwrap();
+    assert_eq!(idle(runner.step().await), Some(first_due));
+    account
+        ._storage
+        .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None)
+        .unwrap();
+    assert_eq!(
+        STEADY_IDLE_WRITES.load(Ordering::Relaxed),
+        0,
+        "steady-state idle step must perform zero SQLite writes"
+    );
+    assert!(relay.comparisons().is_empty());
+
+    // At `t0 + 24h`, both routes run their first periodic NIP-77 re-check.
+    clock.advance_to(first_due);
+    let first = ran(runner.step().await);
+    let second = ran(runner.step().await);
+    assert!(first.recheck && second.recheck);
+    let rechecked_routes: BTreeSet<_> = [first.key.route, second.key.route].into_iter().collect();
+    assert_eq!(
+        rechecked_routes,
+        BTreeSet::from([debt_route.clone(), live_route.clone()])
+    );
+    assert!(relay.fetched_ids().contains(&late_live.id));
+    assert_eq!(
+        idle(runner.step().await),
+        Some(first_due + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+}
+
+/// After a relay cooldown lasting longer than 1h, the post-cooldown NIP-77
+/// re-check compares ONLY `[cooldown_since - 15m, now]` instead of re-scanning
+/// 30 days of already-covered history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_cooldown_recheck_compares_only_outage_window_plus_skew() {
+    use super::super::policy::RUNNER_RECHECK_COOLDOWN_SKEW_SECS;
+
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let probe_route = group(2);
+    let floor = t0 - 25 * DAY;
+    let outage_since = t0 + 100;
+    let recovered = outage_since + 2 * HOUR;
+    let expected_from = outage_since - RUNNER_RECHECK_COOLDOWN_SKEW_SECS;
+
+    let old_late = event([1; 32], t0 - 10 * DAY);
+    let skew_late = event([1; 32], outage_since - 10 * 60);
+    let outage_late = event([1; 32], outage_since + HOUR);
+    let held = vec![event([1; 32], t0 - 20 * DAY), event([1; 32], t0 - HOUR)];
+    account.hold(&route, &held);
+
+    let relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_events(
+            held.into_iter()
+                .chain([old_late.clone(), skew_late.clone(), outage_late.clone()])
+                .collect(),
+        )
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY]), required(&probe_route, &[RELAY])],
+        &[&relay],
+    );
+    account.goal(&route, floor);
+    account.live_boundary(&route, RELAY, floor, t0 - 1);
+    account.rechecked(&route, RELAY, t0);
+    account.record_caps(RELAY, caps(500, true), t0);
+    host.tails.stand(&route, RELAY, t0);
+
+    // Put RELAY into a >1h cooldown starting at `outage_since` via 3
+    // unreachable attempts on `probe_route`.
+    let policy = test_policy();
+    clock.advance_to(outage_since);
+    for _ in 0..policy.unit.cooldown_after_unreachable {
+        account
+            .app
+            .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage_since)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(
+                &probe_route,
+                RELAY,
+                Outcome::Unreachable,
+                &policy.unit,
+                outage_since,
+            )
+            .unwrap();
+    }
+
+    // 2 hours later, RELAY recovers: live coverage advances over `[t0, recovered - 1]`
+    // and an answered quantum ends the cooldown spell, scoping `route`'s
+    // re-check to `[outage_since - 15m, recovered]`.
+    clock.advance_to(recovered);
+    account.live_boundary(&route, RELAY, t0, recovered - 1);
+    host.tails.stand(&route, RELAY, recovered);
+    account.goal(&probe_route, recovered - 60);
+    account.live_boundary(&probe_route, RELAY, recovered - 60, recovered - 1);
+    host.tails.stand(&probe_route, RELAY, recovered);
+    account
+        .app
+        .begin_recovery_unit_attempt(&probe_route, RELAY, None, recovered)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &probe_route,
+            RELAY,
+            Outcome::Advanced,
+            &policy.unit,
+            recovered,
+        )
+        .unwrap();
+    account.rechecked(&probe_route, RELAY, recovered);
+
+    let pass_before = account.unit(&route, RELAY).recheck;
+    assert_eq!(pass_before.position_seconds, Some(expected_from));
+    assert_eq!(pass_before.completed_at_seconds, Some(t0));
+
+    let (mut runner, _handle) = runner(&host, policy);
+    let summary = ran(runner.step().await);
+    assert!(summary.recheck);
+    assert_eq!(summary.key.route, route);
+
+    let windows = relay.comparisons();
+    assert!(!windows.is_empty());
+    assert!(
+        windows.iter().all(|window| window.since >= expected_from),
+        "post-cooldown recheck must never compare before cooldown_since - skew ({expected_from}); got {windows:?}"
+    );
+    let fetched: BTreeSet<_> = relay.fetched_ids().into_iter().collect();
+    assert!(
+        fetched.contains(&skew_late.id),
+        "late event inside the 15m pre-cooldown skew window must be fetched"
+    );
+    assert!(
+        fetched.contains(&outage_late.id),
+        "late event during the outage must be fetched"
+    );
+    assert!(
+        !fetched.contains(&old_late.id),
+        "10-day-old history outside [cooldown_since - skew, now] must NOT be re-compared"
+    );
+    assert_eq!(account.unit(&route, RELAY).recheck.position_seconds, None);
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(t0),
+        "completing a scoped outage recheck must preserve the prior full-pass timestamp"
+    );
+    // Next due full pass stays at `t0 + 24h`, NOT `recovered + 24h`.
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS)
+    );
+
+    // Repeated long cooldowns before `t0 + 24h` keep running scoped outage
+    // passes without postponing the 24h full pass; once `t0 + 24h` arrives, the
+    // full pass runs from the window floor and discovers `old_late`.
+    let outage2_since = t0 + 18 * HOUR;
+    let outage2_end = outage2_since + 2 * HOUR;
+    let expected_from2 = outage2_since - RUNNER_RECHECK_COOLDOWN_SKEW_SECS;
+    clock.advance_to(outage2_since);
+    for _ in 0..policy.unit.cooldown_after_unreachable {
+        account
+            .app
+            .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage2_since)
+            .unwrap();
+        account
+            .app
+            .settle_recovery_unit(
+                &probe_route,
+                RELAY,
+                Outcome::Unreachable,
+                &policy.unit,
+                outage2_since,
+            )
+            .unwrap();
+    }
+    clock.advance_to(outage2_end);
+    account.live_boundary(&route, RELAY, recovered, outage2_end - 1);
+    host.tails.stand(&route, RELAY, outage2_end);
+    account.live_boundary(&probe_route, RELAY, recovered, outage2_end - 1);
+    host.tails.stand(&probe_route, RELAY, outage2_end);
+    account
+        .app
+        .begin_recovery_unit_attempt(&probe_route, RELAY, None, outage2_end)
+        .unwrap();
+    account
+        .app
+        .settle_recovery_unit(
+            &probe_route,
+            RELAY,
+            Outcome::Advanced,
+            &policy.unit,
+            outage2_end,
+        )
+        .unwrap();
+    account.rechecked(&probe_route, RELAY, outage2_end);
+
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.position_seconds,
+        Some(expected_from2)
+    );
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(t0)
+    );
+    let compared_before_2 = relay.comparisons().len();
+    let scoped2 = ran(runner.step().await);
+    assert!(scoped2.recheck);
+    assert_eq!(scoped2.key.route, route);
+    assert!(
+        relay.comparisons()[compared_before_2..]
+            .iter()
+            .all(|window| window.since >= expected_from2)
+    );
+    assert!(
+        !relay.fetched_ids().contains(&old_late.id),
+        "second scoped outage pass still skips 10-day-old history"
+    );
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(t0)
+    );
+    assert_eq!(
+        idle(runner.step().await),
+        Some(t0 + RUNNER_RECHECK_INTERVAL_SECS),
+        "repeated scoped outage passes must never push out the 24h full-pass deadline"
+    );
+
+    // At `t0 + 24h`, the full periodic pass runs on schedule, scans from the
+    // window floor, discovers `old_late`, and advances `completed_at_seconds`.
+    let full_due = t0 + RUNNER_RECHECK_INTERVAL_SECS;
+    clock.advance_to(full_due);
+    account.live_boundary(&route, RELAY, outage2_end, full_due - 1);
+    host.tails.stand(&route, RELAY, full_due);
+    let full = ran(runner.step().await);
+    assert!(full.recheck);
+    assert_eq!(full.key.route, route);
+    assert!(
+        relay.fetched_ids().contains(&old_late.id),
+        "scheduled 24h full pass must discover older backdated events outside outage windows"
+    );
+    assert_eq!(
+        account.unit(&route, RELAY).recheck.completed_at_seconds,
+        Some(full_due)
     );
 }

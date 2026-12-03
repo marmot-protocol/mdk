@@ -854,3 +854,533 @@ async fn a_repair_before_any_runner_re_arms_nothing() {
     );
     assert_eq!(storage.parked_recovery_routes().unwrap().len(), 1);
 }
+
+/// Explicit repair must still require a real NIP-77 re-check completing at
+/// `at >= requested` on brand-new unseeded `LiveBoundary`-only routes,
+/// previously baseline-seeded `LiveBoundary` routes, and freshly caught-up
+/// debt units — 5(a) baseline seeding must never let `repair::repaired`
+/// certify a route without running its NIP-77 pass.
+#[test]
+fn explicit_repair_still_rechecks_fresh_live_boundary_and_caught_up_units() {
+    use super::super::admission::{Admission, Stalled};
+    use super::super::tails::OwedBound;
+    use super::super::{DebtTurn, EMPTY_ROUTES, RunnerRoute, recheck, select};
+    use storage_sqlite::{
+        CopyFloorReason, RecoveryRelayCaps, SqliteAccountStorage,
+        TRANSPORT_RECONCILIATION_RETENTION_SECS,
+    };
+
+    const RELAY: &str = "wss://repair-recheck.example";
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let app = storage.app_storage();
+    let t0 = 10_000_000u64;
+    let floor = t0 - TRANSPORT_RECONCILIATION_RETENTION_SECS;
+    let policy = RecoveryRunnerPolicy::default();
+
+    let unseeded_live = TransportReconciliationRoute::Group([1; 32]);
+    let seeded_live = TransportReconciliationRoute::Group([2; 32]);
+    let caught_up = TransportReconciliationRoute::Group([3; 32]);
+
+    app.record_recovery_relay_caps(
+        RELAY,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        t0,
+    )
+    .unwrap();
+    app.widen_recovery_coverage_goals(
+        &[
+            unseeded_live.clone(),
+            seeded_live.clone(),
+            caught_up.clone(),
+        ],
+        t0 - 3_600,
+        CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    for route in [&unseeded_live, &seeded_live, &caught_up] {
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route,
+                relay: RELAY,
+                since_seconds: t0 - 3_600,
+                until_seconds: t0,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            }],
+            t0,
+        )
+        .unwrap();
+    }
+
+    // 1) `seeded_live` was already surveyed/seeded at `t0`; `caught_up` just
+    //    completed initial debt catch-up at `t0`; `unseeded_live` has never
+    //    been touched yet (no row in `account_recovery_units`).
+    assert_eq!(
+        app.seed_recovery_recheck_baselines(&[(&seeded_live, RELAY)], t0)
+            .unwrap(),
+        1
+    );
+    app.begin_recovery_unit_attempt(&caught_up, RELAY, None, t0)
+        .unwrap();
+    app.settle_recovery_unit(
+        &caught_up,
+        RELAY,
+        RecoveryUnitOutcome::Advanced,
+        &policy.unit,
+        t0,
+    )
+    .unwrap();
+    assert!(app.recovery_unit(&unseeded_live, RELAY).unwrap().is_none());
+    assert_eq!(
+        app.recovery_unit(&seeded_live, RELAY)
+            .unwrap()
+            .unwrap()
+            .recheck
+            .completed_at_seconds,
+        Some(t0)
+    );
+    assert_eq!(
+        app.recovery_unit(&caught_up, RELAY)
+            .unwrap()
+            .unwrap()
+            .recheck
+            .completed_at_seconds,
+        Some(t0)
+    );
+
+    let runner_route = |route: &TransportReconciliationRoute, byte: u8| RunnerRoute {
+        route: route.clone(),
+        group_id: Some(vec![byte; 16]),
+        required: vec![RELAY.to_owned()],
+        best_effort: Vec::new(),
+        unrecoverable: false,
+        window: false,
+        goal_until: None,
+        welcome_floor: None,
+    };
+    let routes = vec![
+        runner_route(&unseeded_live, 1),
+        runner_route(&seeded_live, 2),
+        runner_route(&caught_up, 3),
+    ];
+    let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+
+    // 2) Explicit `repair::rearm` at `requested = t0 + 10` must ensure the
+    //    missing `unseeded_live` row and clear `recheck_completed_at_seconds`
+    //    on all three routes.
+    let requested = t0 + 10;
+    let rearm_tails = OwedBound::Repair(requested);
+    let rearm_turn = DebtTurn {
+        app: &app,
+        routes: &routes,
+        inbox: [0; 32],
+        now: requested,
+        tails: &rearm_tails,
+        live_counts: &[],
+        live_held_frames: &EMPTY_ROUTES,
+        audit: &noop_audit,
+        audits: false,
+        repair_until: None,
+    };
+    let mut admission = Admission::new(&rearm_turn);
+    assert_eq!(
+        super::rearm(&rearm_turn, &mut admission).unwrap(),
+        requested
+    );
+
+    for route in [&unseeded_live, &seeded_live, &caught_up] {
+        let unit = app
+            .recovery_unit(route, RELAY)
+            .unwrap()
+            .expect("repair::rearm must ensure every required route has a unit row");
+        assert_eq!(unit.recheck.completed_at_seconds, None);
+        assert_eq!(unit.recheck.position_seconds, None);
+        assert!(unit.recheck.revision >= 1);
+    }
+
+    // 3) Simulate the repair's debt catch-up covering `[floor, requested]` on
+    //    all three routes (calling normal debt begin/settle). `INSERT OR
+    //    IGNORE` must NEVER overwrite the repair-armed `NULL`, so
+    //    `repair::repaired` must STILL return `false` until real NIP-77
+    //    re-checks finish at `at >= requested`.
+    let repair_now = requested + 2;
+    for route in [&unseeded_live, &seeded_live, &caught_up] {
+        app.begin_recovery_unit_attempt(route, RELAY, None, repair_now)
+            .unwrap();
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route,
+                relay: RELAY,
+                since_seconds: floor,
+                until_seconds: requested,
+                proof: RecoveryCoverageProof::SweepSlice,
+            }],
+            repair_now,
+        )
+        .unwrap();
+        app.settle_recovery_unit(
+            route,
+            RELAY,
+            RecoveryUnitOutcome::Advanced,
+            &policy.unit,
+            repair_now,
+        )
+        .unwrap();
+        assert_eq!(
+            app.recovery_unit(route, RELAY)
+                .unwrap()
+                .unwrap()
+                .recheck
+                .completed_at_seconds,
+            None,
+            "debt catch-up during repair must never stamp recheck_completed_at_seconds"
+        );
+    }
+
+    let repair_tails = OwedBound::Repair(requested);
+    let repair_turn = DebtTurn {
+        app: &app,
+        routes: &routes,
+        inbox: [0; 32],
+        now: repair_now,
+        tails: &repair_tails,
+        live_counts: &[],
+        live_held_frames: &EMPTY_ROUTES,
+        audit: &noop_audit,
+        audits: false,
+        repair_until: Some(requested),
+    };
+    assert!(
+        !super::repaired(&repair_turn, requested).unwrap(),
+        "repair::repaired must wait for real NIP-77 passes even after debt catch-up"
+    );
+
+    // 4) Survey under explicit repair schedules all three routes as due now.
+    let mut survey_admission = Admission::new(&repair_turn);
+    let surveyed = select::survey(
+        &repair_turn,
+        &policy,
+        &Stalled::default(),
+        &mut survey_admission,
+        None,
+    )
+    .unwrap();
+    assert_eq!(surveyed.rechecks.len(), 3);
+    assert!(
+        surveyed
+            .rechecks
+            .iter()
+            .all(|candidate| candidate.due_at == 0 && candidate.owed_seconds > 0)
+    );
+
+    // 5) Once real NIP-77 re-checks finish at `at >= requested` for all three,
+    //    `repair::repaired` certifies the window.
+    let finished_at = requested + 5;
+    for route in [&unseeded_live, &seeded_live, &caught_up] {
+        let rev = app
+            .recovery_unit(route, RELAY)
+            .unwrap()
+            .unwrap()
+            .recheck
+            .revision;
+        assert!(
+            app.record_recovery_recheck(route, RELAY, rev, 0, true, finished_at)
+                .unwrap()
+        );
+    }
+    let _ = recheck::owed(
+        &repair_turn,
+        &routes[0],
+        &super::super::UnitKey {
+            route: unseeded_live,
+            relay: RELAY.to_owned(),
+        },
+        app.recovery_unit(&routes[0].route, RELAY)
+            .unwrap()
+            .unwrap()
+            .recheck,
+    )
+    .unwrap();
+    assert!(
+        super::repaired(&repair_turn, requested).unwrap(),
+        "repair::repaired succeeds once every required NIP-77 unit completes at >= requested"
+    );
+}
+
+/// A route (or batch of routes) that joins AFTER `repair::rearm` has already
+/// run must still have its unit row materialized with
+/// `recheck_completed_at_seconds = NULL` when `select::begin_batch` starts its
+/// first debt attempt under `repair_until = Some(...)`, so `repair::repaired`
+/// cannot certify it before a real NIP-77 re-check pass completes.
+#[test]
+fn mid_repair_joined_routes_still_require_recheck_before_repair_certifies() {
+    use super::super::admission::{Admission, Stalled};
+    use super::super::tails::OwedBound;
+    use super::super::{DebtTurn, EMPTY_ROUTES, RunnerRoute, select};
+    use storage_sqlite::{
+        CopyFloorReason, RecoveryRelayCaps, SqliteAccountStorage,
+        TRANSPORT_RECONCILIATION_RETENTION_SECS,
+    };
+
+    const RELAY: &str = "wss://repair-mid-join.example";
+    let group = |byte: u8| TransportReconciliationRoute::Group([byte; 32]);
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let app = storage.app_storage();
+    let policy = RecoveryRunnerPolicy::default();
+    let t0 = 10_000_000u64;
+    let floor = t0 - TRANSPORT_RECONCILIATION_RETENTION_SECS;
+    let existing = group(1);
+    let mid_single = group(2);
+    let mid_batch_a = group(3);
+    let mid_batch_b = group(4);
+
+    app.record_recovery_relay_caps(
+        RELAY,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        t0,
+    )
+    .unwrap();
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&existing),
+        t0 - 3_600,
+        CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.record_recovery_coverage(
+        &[RecoveryCoverageSlice {
+            route: &existing,
+            relay: RELAY,
+            since_seconds: t0 - 3_600,
+            until_seconds: t0,
+            proof: RecoveryCoverageProof::LiveBoundary,
+        }],
+        t0,
+    )
+    .unwrap();
+
+    let runner_route = |route: &TransportReconciliationRoute, byte: u8| RunnerRoute {
+        route: route.clone(),
+        group_id: Some(vec![byte; 16]),
+        required: vec![RELAY.to_owned()],
+        best_effort: Vec::new(),
+        unrecoverable: false,
+        window: false,
+        goal_until: None,
+        welcome_floor: None,
+    };
+    let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+
+    // 1) Explicit `repair::rearm` runs when ONLY `existing` exists.
+    let requested = t0 + 10;
+    let rearm_routes = vec![runner_route(&existing, 1)];
+    let rearm_tails = OwedBound::Repair(requested);
+    let rearm_turn = DebtTurn {
+        app: &app,
+        routes: &rearm_routes,
+        inbox: [0; 32],
+        now: requested,
+        tails: &rearm_tails,
+        live_counts: &[],
+        live_held_frames: &EMPTY_ROUTES,
+        audit: &noop_audit,
+        audits: false,
+        repair_until: None,
+    };
+    let mut rearm_admission = Admission::new(&rearm_turn);
+    assert_eq!(
+        super::rearm(&rearm_turn, &mut rearm_admission).unwrap(),
+        requested
+    );
+
+    // Finish debt + re-check on `existing`.
+    let repair_now = requested + 2;
+    app.record_recovery_coverage(
+        &[RecoveryCoverageSlice {
+            route: &existing,
+            relay: RELAY,
+            since_seconds: floor,
+            until_seconds: requested,
+            proof: RecoveryCoverageProof::SweepSlice,
+        }],
+        repair_now,
+    )
+    .unwrap();
+    let existing_rev = app
+        .recovery_unit(&existing, RELAY)
+        .unwrap()
+        .unwrap()
+        .recheck
+        .revision;
+    assert!(
+        app.record_recovery_recheck(&existing, RELAY, existing_rev, 0, true, repair_now)
+            .unwrap()
+    );
+
+    // 2) Three brand-new routes appear MID-REPAIR with debt and NO unit rows:
+    //    `mid_single` takes the Single path in `select::begin_batch`, while
+    //    `mid_batch_a` + `mid_batch_b` take the multi-route Batch path.
+    app.widen_recovery_coverage_goals(
+        &[mid_single.clone(), mid_batch_a.clone(), mid_batch_b.clone()],
+        requested - 1_200,
+        CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    for route in [&mid_single, &mid_batch_a, &mid_batch_b] {
+        assert!(app.recovery_unit(route, RELAY).unwrap().is_none());
+    }
+
+    let all_routes = vec![
+        runner_route(&existing, 1),
+        runner_route(&mid_single, 2),
+        runner_route(&mid_batch_a, 3),
+        runner_route(&mid_batch_b, 4),
+    ];
+    let repair_tails = OwedBound::Repair(requested);
+    let repair_turn = DebtTurn {
+        app: &app,
+        routes: &all_routes,
+        inbox: [0; 32],
+        now: repair_now,
+        tails: &repair_tails,
+        live_counts: &[],
+        live_held_frames: &EMPTY_ROUTES,
+        audit: &noop_audit,
+        audits: false,
+        repair_until: Some(requested),
+    };
+    let mut admission = Admission::new(&repair_turn);
+    let surveyed = select::survey(
+        &repair_turn,
+        &policy,
+        &Stalled::default(),
+        &mut admission,
+        None,
+    )
+    .unwrap();
+    let candidate = |route: &TransportReconciliationRoute| {
+        surveyed
+            .candidates
+            .iter()
+            .find(|c| c.key.route == *route)
+            .cloned()
+            .expect("mid-repair route must be surveyed as owed debt")
+    };
+
+    // Single path in `select::begin_batch`.
+    let single_begun = select::begin_batch(
+        &repair_turn,
+        &mut admission,
+        &candidate(&mid_single),
+        &[],
+        None,
+        false,
+        &policy,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(single_begun, Some(select::BegunBatch::Single(_))));
+
+    // Batch path in `select::begin_batch`.
+    let batch_begun = select::begin_batch(
+        &repair_turn,
+        &mut admission,
+        &candidate(&mid_batch_a),
+        &[candidate(&mid_batch_b)],
+        None,
+        false,
+        &policy,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        batch_begun,
+        Some(select::BegunBatch::Batch { ref entries, .. }) if entries.len() == 2
+    ));
+
+    // Cover and settle debt on all three mid-repair routes.
+    for route in [&mid_single, &mid_batch_a, &mid_batch_b] {
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route,
+                relay: RELAY,
+                since_seconds: requested - 1_200,
+                until_seconds: requested,
+                proof: RecoveryCoverageProof::SweepSlice,
+            }],
+            repair_now,
+        )
+        .unwrap();
+        app.settle_recovery_unit(
+            route,
+            RELAY,
+            RecoveryUnitOutcome::Advanced,
+            &policy.unit,
+            repair_now,
+        )
+        .unwrap();
+        let unit = app
+            .recovery_unit(route, RELAY)
+            .unwrap()
+            .expect("debt attempt must create the unit row");
+        assert_eq!(
+            unit.recheck.completed_at_seconds, None,
+            "mid-repair debt begin/settle must leave recheck_completed_at_seconds NULL"
+        );
+    }
+
+    // 3) Debt is drained on all routes, yet `repair::repaired` MUST return
+    //    `false` and `select::survey` MUST schedule all three mid-repair
+    //    routes for an immediate NIP-77 re-check.
+    assert!(
+        !super::repaired(&repair_turn, requested).unwrap(),
+        "mid-repair joined routes must NOT be certified before their NIP-77 re-check runs"
+    );
+    let mut recheck_admission = Admission::new(&repair_turn);
+    let after_debt = select::survey(
+        &repair_turn,
+        &policy,
+        &Stalled::default(),
+        &mut recheck_admission,
+        None,
+    )
+    .unwrap();
+    let due_rechecks: std::collections::BTreeSet<_> = after_debt
+        .rechecks
+        .iter()
+        .filter(|c| c.due_at <= repair_now && c.owed_seconds > 0)
+        .map(|c| c.key.route.clone())
+        .collect();
+    assert_eq!(
+        due_rechecks,
+        std::collections::BTreeSet::from([
+            mid_single.clone(),
+            mid_batch_a.clone(),
+            mid_batch_b.clone(),
+        ])
+    );
+
+    // 4) Once all three mid-repair routes complete real NIP-77 re-checks at
+    //    `at >= requested`, `repair::repaired` finally certifies the repair.
+    let finished_at = repair_now + 5;
+    for route in [&mid_single, &mid_batch_a, &mid_batch_b] {
+        let rev = app
+            .recovery_unit(route, RELAY)
+            .unwrap()
+            .unwrap()
+            .recheck
+            .revision;
+        assert!(
+            app.record_recovery_recheck(route, RELAY, rev, 0, true, finished_at)
+                .unwrap()
+        );
+    }
+    assert!(
+        super::repaired(&repair_turn, requested).unwrap(),
+        "repair::repaired succeeds once mid-repair joined routes finish real NIP-77 passes"
+    );
+}
