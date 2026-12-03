@@ -10,9 +10,11 @@ the source folder does not hold identically (regenerable build outputs
 excepted), no stash, and, for an ovnfs checkout, which has its own branches, no
 local branch commits that are neither on a remote nor part of the merged head.
 A failed git or GitHub query keeps the checkout, and the removal is refused if
-the checkout changed after it was inspected. A worktree also loses its branch,
-which then points at the merged head. The checkout this runs in, the source
-folder and locked worktrees are never removed.
+the checkout changed after it was inspected: ovnfs checks its touched time, and
+a worktree is first moved aside, where nothing reaches it by its path, then
+inspected again and kept if a process works in it. A worktree also loses its
+branch, as long as that still points at the merged head. The checkout this
+runs in, the source folder and locked worktrees are never removed.
 
 Usage: python3 scripts/prune_merged_checkouts.py [--dry-run]
 """
@@ -20,6 +22,7 @@ Usage: python3 scripts/prune_merged_checkouts.py [--dry-run]
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import dataclass
 import filecmp
 import fnmatch
@@ -188,48 +191,96 @@ def checkouts() -> list[Checkout]:
     ]
 
 
-def worktrees(source: Path) -> list[Checkout]:
-    """The linked git worktrees of the repository at `source`, without its main worktree."""
-    out = run("git", "worktree", "list", "--porcelain", "-z", cwd=source)
-    if out.returncode != 0:
-        return []
-    found = []
+def worktrees(cwd: Path) -> tuple[Path | None, list[Checkout]]:
+    """The main worktree of the repository at `cwd` (its git dir when bare) and its linked worktrees."""
+    out = run("git", "worktree", "list", "--porcelain", "-z", cwd=cwd)
     # Records are NUL-separated "key value" fields ending in an empty field; the first is the main worktree.
-    for record in out.stdout.split("\0\0")[1:]:
-        fields = dict(field.partition(" ")[::2] for field in record.split("\0") if field)
-        if "worktree" in fields:
-            path = Path(fields["worktree"])
-            found.append(Checkout(str(path), path, source, locked="locked" in fields))
-    return found
+    records = [
+        dict(field.partition(" ")[::2] for field in record.split("\0") if field)
+        for record in out.stdout.split("\0\0") if record.strip("\0")
+    ] if out.returncode == 0 else []
+    if not records:
+        return None, []
+    main = Path(records[0]["worktree"]).resolve()
+    return main, [
+        Checkout(fields["worktree"], Path(fields["worktree"]), main, locked="locked" in fields)
+        for fields in records[1:]
+    ]
 
 
-def main_worktree(here: Path) -> Path:
-    """The source folder of the repository `here` belongs to, which is `here` outside a worktree."""
-    common = run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=here).stdout.strip()
-    return Path(common).parent.resolve() if common else here
+def in_use(path: Path) -> bool | None:
+    """Whether a process works in `path` or holds a file open under it; None when that cannot be told."""
+    prefix = str(path.resolve())
+
+    def under(link: str) -> bool:
+        return link == prefix or link.startswith(prefix + os.sep)
+
+    if os.path.isdir("/proc/self/fd"):
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            links = [f"/proc/{pid}/cwd"]
+            with contextlib.suppress(OSError):
+                links += [f"/proc/{pid}/fd/{fd}" for fd in os.listdir(f"/proc/{pid}/fd")]
+            for link in links:
+                with contextlib.suppress(OSError):
+                    if under(os.readlink(link)):
+                        return True
+        return False
+    # Without /proc (macOS), the working dirs lsof lists; it always lists its own.
+    if shutil.which("lsof") is None:
+        return None
+    out = run("lsof", "-w", "-d", "cwd", "-Fn").stdout
+    if not out:
+        return None
+    return any(under(line[1:]) for line in out.splitlines() if line.startswith("n"))
+
+
+def remove_worktree(checkout: Checkout, state: State) -> str | None:
+    """Remove a worktree and its branch; None when that worked, otherwise what was kept and why.
+
+    git and wt check only tracked and untracked files before removing, so the
+    worktree is moved aside, where nothing reaches it by its path, and checked
+    there again: unchanged since `state`, and no process in it.
+    """
+    path, source = checkout.path, checkout.source
+    if in_use(path) is not False:
+        return "kept: a process may be using it"
+    aside = path.with_name(f".{path.name}.pruning")
+    moved = run("git", "worktree", "move", str(path), str(aside), cwd=source)
+    if moved.returncode != 0:
+        return f"kept: {moved.stderr.strip() or 'could not move it aside'}"
+
+    def restore(why: str) -> str:
+        back = run("git", "worktree", "move", str(aside), str(path), cwd=source)
+        return f"kept{'' if back.returncode == 0 else f' at {aside}'}: {why}"
+
+    if in_use(aside) is not False or inspect(aside, source, worktree=True) != state:
+        return restore("it changed or came into use while being removed")
+    if shutil.which("wt") is not None:
+        # wt runs the user's remove hooks; the branch is deleted below, against the inspected head.
+        out = run("wt", "remove", str(aside), "--foreground", "--no-delete-branch", cwd=source)
+    else:
+        out = run("git", "worktree", "remove", str(aside), cwd=source)
+    if out.returncode != 0:
+        return restore(out.stderr.strip() or "removal refused")
+    # A squash merge leaves the branch unmerged by ancestry; delete it only while it still points at the merged head.
+    branch = run("git", "update-ref", "-d", f"refs/heads/{state.branch}", state.head, cwd=source)
+    if branch.returncode != 0:
+        return f"removed, but kept branch {state.branch}: {branch.stderr.strip()}"
+    return None
 
 
 def remove(checkout: Checkout, state: State) -> str | None:
     """Remove the checkout; None when that worked, otherwise what was kept and why."""
-    if not checkout.is_worktree:
-        # Squash merges leave the branch commits unreachable from master, hence --force;
-        # --if-touched refuses if anything changed in the checkout since it was listed.
-        out = run(
-            "ovnfs", "rm", checkout.name, "--force",
-            f"--if-id={checkout.id}", f"--if-touched={checkout.touched}",
-        )
-    elif shutil.which("wt") is not None:
-        # wt runs the user's remove hooks; -D deletes the branch, which a squash merge
-        # leaves unmerged by ancestry. Without --force it refuses a dirty worktree.
-        out = run("wt", "remove", str(checkout.path), "--foreground", "-D", cwd=checkout.source)
-    else:
-        # Without --force git refuses a worktree that gained changes or untracked files.
-        out = run("git", "worktree", "remove", str(checkout.path), cwd=checkout.source)
-        if out.returncode == 0:
-            # Delete the branch only while it still points at the merged head.
-            branch = run("git", "update-ref", "-d", f"refs/heads/{state.branch}", state.head, cwd=checkout.source)
-            if branch.returncode != 0:
-                return f"removed, but kept branch {state.branch}: {branch.stderr.strip()}"
+    if checkout.is_worktree:
+        return remove_worktree(checkout, state)
+    # Squash merges leave the branch commits unreachable from master, hence --force;
+    # --if-touched refuses if anything changed in the checkout since it was listed.
+    out = run(
+        "ovnfs", "rm", checkout.name, "--force",
+        f"--if-id={checkout.id}", f"--if-touched={checkout.touched}",
+    )
     return None if out.returncode == 0 else f"kept: {out.stderr.strip() or 'removal refused'}"
 
 
@@ -244,8 +295,10 @@ def main(argv: list[str] | None = None) -> int:
     here = Path(run("git", "rev-parse", "--show-toplevel").stdout.strip() or ".").resolve()
     all_checkouts = checkouts()
     current = next((c for c in all_checkouts if c.path.resolve() == here), None)
-    source = current.source if current else main_worktree(here)
-    candidates = [c for c in all_checkouts if c.source == source] + worktrees(source)
+    start = current.source if current else here
+    main_tree, linked = worktrees(start)
+    source = main_tree or start
+    candidates = [c for c in all_checkouts if c.source == source] + linked
     for checkout in candidates:
         if checkout.path.resolve() in (here, source) or not checkout.path.is_dir():
             continue
