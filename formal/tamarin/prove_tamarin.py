@@ -14,6 +14,7 @@ import sys
 MAX_ATTEMPTS = 2
 SUMMARY_MARKER = "summary of summaries:"
 SUMMARY_LINE_RE = re.compile("^" + re.escape(SUMMARY_MARKER), re.M)
+LEMMA_OUTCOME_RE = re.compile(r"^  (\w+) \((?:all-traces|exists-trace)\): (.+)$", re.M)
 LOOP_CRASH_RE = re.compile(r"^tamarin-prover: <<loop>>$", re.M)
 
 
@@ -68,7 +69,24 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(output)
         return 1
 
-    sys.stdout.write(output[match.start() :])
+    summary = output[match.start() :]
+    outcomes = LEMMA_OUTCOME_RE.findall(summary)
+    if not outcomes:
+        print("error: Tamarin summary contained no lemma outcomes")
+        sys.stdout.write(output)
+        return 1
+
+    unverified = [
+        f"{lemma} ({outcome})"
+        for lemma, outcome in outcomes
+        if not outcome.startswith("verified")
+    ]
+    if unverified:
+        print("error: Tamarin did not verify every lemma: " + ", ".join(unverified))
+        sys.stdout.write(summary)
+        return 1
+
+    sys.stdout.write(summary)
     return 0
 
 

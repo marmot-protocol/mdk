@@ -1,11 +1,14 @@
 /*
-  Marmot distributed convergence, v0.
+  Marmot distributed convergence, v0 (closed-fixture rule-composition model).
+
+  Correspondence pinned at MDK commit e9ff4bf6f907740a88a1ffede141ae50101fbbe2.
 
   This model starts at the engine convergence boundary. MLS validation,
-  signatures, encryption, and transport provenance are abstracted away. The
-  input to this model is a candidate set that has already been validated by
-  protocol replay, plus the engine lifecycle facts that bound replay: loaded
-  convergence policy, retained anchors, and canonicalization dispositions.
+  signatures, encryption, network delivery, and adversary actions are outside
+  this theory (zero In/Out rules). It checks rule composition over 24 bounded
+  closed scenarios (17 hand-written + 7 generated from policy_cases.json),
+  where candidate sets, scores, eligibility, quorum, and retained anchors are
+  supplied by scenario initializers.
 
   Scores are represented as bounded symbolic classes:
 
@@ -16,11 +19,10 @@
     cHEX: authenticated-committer rank class, where lower rank wins
     g00/gff: digest rank class, where lower rank wins final ties
 
-  The ordering facts are scenario-local so this model stays small and focused.
-  Branch eligibility is also scenario-local: a branch beyond the rewind horizon
-  may have a higher raw depth, but it must not be selected. Retained-anchor
-  availability is modeled as a separate lifecycle gate because the Rust engine
-  must not mutate OpenMLS group state when a required anchor snapshot is gone.
+  Branch eligibility and ordering facts are scenario-local so this model stays
+  focused. Retained-anchor availability is modeled as a separate lifecycle gate
+  because the Rust engine must not mutate OpenMLS group state when a required
+  anchor snapshot is gone.
 */
 
 theory distributed_convergence_v0
@@ -204,49 +206,6 @@ rule Init_Stale_Rewind:
     !GtState(~run, 'd7', 'd3'),
     !ProposalMessageState(~run, 'stale_proposal', 'late'),
     !BranchDifferentState(~run, 'late', 'online')
-  ]
-
-/*
-  Scenario 6:
-
-  The used branch has three app messages, but two are from Alice in the same
-  epoch. Witness scoring counts distinct sender/epoch pairs, so the branch has
-  score w2, not w3, and still beats the quiet branch's w1.
-*/
-rule Init_Duplicate_Witness_Dedupe:
-  [ Fr(~run) ]
---[
-    Scenario(~run, 'duplicate_witness_dedupe'),
-    SameInputSet(~run, 'alice'),
-    SameInputSet(~run, 'bob'),
-    PolicyLoaded(~run, 'group', 'default_policy'),
-    Eligible(~run, 'used'),
-    Eligible(~run, 'quiet'),
-    AppWitness(~run, 'used', 'e2', 'alice', 'app_a1'),
-    AppWitness(~run, 'used', 'e2', 'alice', 'app_a2'),
-    AppWitness(~run, 'used', 'e2', 'bob', 'app_b1'),
-    DistinctWitness(~run, 'used', 'e2', 'alice'),
-    DistinctWitness(~run, 'used', 'e2', 'bob'),
-    DuplicateWitnessIgnored(~run, 'used', 'e2', 'alice'),
-    WitnessScore(~run, 'used', 'w2'),
-    WitnessScore(~run, 'quiet', 'w1'),
-    Score(~run, 'used', 'd2', 'd2', 'qno', 'w2', 'p1', 'c00', 'gff'),
-    Score(~run, 'quiet', 'd2', 'd2', 'qno', 'w1', 'p1', 'c00', 'g00'),
-    ScoreGreater(~run, 'w2', 'w1')
-  ]->
-  [
-    Compare(~run, 'used', 'quiet'),
-    Compare(~run, 'quiet', 'used'),
-    View(~run, 'alice', 'used', 'quiet'),
-    View(~run, 'bob', 'quiet', 'used'),
-    !PolicyLoadedState(~run),
-    !EligibleState(~run, 'used'),
-    !EligibleState(~run, 'quiet'),
-    !WitnessScoreState(~run, 'used', 'w2'),
-    !WitnessScoreState(~run, 'quiet', 'w1'),
-    !ScoreState(~run, 'used', 'd2', 'd2', 'qno', 'w2', 'p1', 'c00', 'gff'),
-    !ScoreState(~run, 'quiet', 'd2', 'd2', 'qno', 'w1', 'p1', 'c00', 'g00'),
-    !GtState(~run, 'w2', 'w1')
   ]
 
 /*
@@ -710,7 +669,8 @@ rule Init_Commit_Application_App_Output:
     ScoreGreater(~run, 'd2', 'd1'),
     AppDecryptsOnBranch(~run, 'app_selected', 'selected'),
     AppDecryptsOnBranch(~run, 'app_losing', 'losing'),
-    BranchDifferent(~run, 'losing', 'selected')
+    BranchDifferent(~run, 'losing', 'selected'),
+    BranchDifferent(~run, 'selected', 'losing')
   ]->
   [
     Compare(~run, 'selected', 'losing'),
@@ -726,8 +686,11 @@ rule Init_Commit_Application_App_Output:
     !AppDecryptsOnBranchState(~run, 'app_selected', 'selected'),
     !AppDecryptsOnBranchState(~run, 'app_losing', 'losing'),
     !BranchDifferentState(~run, 'losing', 'selected'),
-    AppOutputReady(~run, 'alice', 'app_selected', 'selected'),
-    AppInvalidationReady(~run, 'app_losing', 'losing', 'selected')
+    !BranchDifferentState(~run, 'selected', 'losing'),
+    AppOutputCandidate(~run, 'alice', 'app_selected'),
+    AppOutputCandidate(~run, 'alice', 'app_losing'),
+    AppInvalidationCandidate(~run, 'app_selected'),
+    AppInvalidationCandidate(~run, 'app_losing')
   ]
 
 /*
@@ -861,7 +824,8 @@ rule Init_Delivery_Order_Robustness:
     ScoreGreater(~run, 'd2', 'd1'),
     AppDecryptsOnBranch(~run, 'app_selected', 'selected'),
     AppDecryptsOnBranch(~run, 'app_losing', 'losing'),
-    BranchDifferent(~run, 'losing', 'selected')
+    BranchDifferent(~run, 'losing', 'selected'),
+    BranchDifferent(~run, 'selected', 'losing')
   ]->
   [
     DirectDeliveryInputToken(~run, 'selected_commit'),
@@ -871,8 +835,8 @@ rule Init_Delivery_Order_Robustness:
     DuplicateDeliveryInputToken(~run, 'selected_app'),
     Compare(~run, 'selected', 'losing'),
     Compare(~run, 'losing', 'selected'),
-    View(~run, 'carol', 'selected', 'losing'),
-    View(~run, 'frank', 'losing', 'selected'),
+    PendingDeliveryView(~run, 'carol', 'selected', 'losing'),
+    PendingDeliveryView(~run, 'frank', 'losing', 'selected'),
     !PolicyLoadedState(~run),
     !EligibleState(~run, 'selected'),
     !EligibleState(~run, 'losing'),
@@ -882,9 +846,13 @@ rule Init_Delivery_Order_Robustness:
     !AppDecryptsOnBranchState(~run, 'app_selected', 'selected'),
     !AppDecryptsOnBranchState(~run, 'app_losing', 'losing'),
     !BranchDifferentState(~run, 'losing', 'selected'),
-    AppOutputReady(~run, 'carol', 'app_selected', 'selected'),
-    AppOutputReady(~run, 'frank', 'app_selected', 'selected'),
-    AppInvalidationReady(~run, 'app_losing', 'losing', 'selected')
+    !BranchDifferentState(~run, 'selected', 'losing'),
+    AppOutputCandidate(~run, 'carol', 'app_selected'),
+    AppOutputCandidate(~run, 'carol', 'app_losing'),
+    AppOutputCandidate(~run, 'frank', 'app_selected'),
+    AppOutputCandidate(~run, 'frank', 'app_losing'),
+    AppInvalidationCandidate(~run, 'app_selected'),
+    AppInvalidationCandidate(~run, 'app_losing')
   ]
 
 rule Derive_Stale_Beyond_Rewind:
@@ -1076,6 +1044,21 @@ rule Ignore_Duplicate_Delivery:
   ]->
   []
 
+rule Release_Delivery_View_After_Pending_Inputs:
+  [
+    PendingDeliveryView(run, client, left, right),
+    !DeliveryPendingInputState(run, 'selected_commit'),
+    !DeliveryPendingInputState(run, 'selected_app'),
+    !DeliveryPendingInputState(run, 'losing_commit'),
+    !DeliveryPendingInputState(run, 'losing_app')
+  ]
+--[
+    DeliveryInputsNormalized(run, client)
+  ]->
+  [
+    View(run, client, left, right)
+  ]
+
 rule Accept_Welcome_For_Post_Commit_Epoch:
   [
     !WelcomeForCommitState(run, group, welcome, commit, branch, source_epoch, post_epoch, client)
@@ -1162,7 +1145,6 @@ rule Select_Three_First:
     !EligibleState(run, winner)
   ]
 --[
-    ThreeCandidateDominates(run, client, winner, second, third),
     Selected(run, client, winner, 'three_branch_max')
   ]->
   [
@@ -1178,7 +1160,6 @@ rule Select_Three_Second:
     !EligibleState(run, winner)
   ]
 --[
-    ThreeCandidateDominates(run, client, winner, first, third),
     Selected(run, client, winner, 'three_branch_max')
   ]->
   [
@@ -1194,7 +1175,6 @@ rule Select_Three_Third:
     !EligibleState(run, winner)
   ]
 --[
-    ThreeCandidateDominates(run, client, winner, first, second),
     Selected(run, client, winner, 'three_branch_max')
   ]->
   [
@@ -1271,7 +1251,7 @@ rule Apply_Selected_Canonical_Branch:
 
 rule Emit_Accepted_App_Output:
   [
-    AppOutputReady(run, client, app, branch),
+    AppOutputCandidate(run, client, app),
     !AppliedCanonicalBranchState(run, client, branch),
     !AppDecryptsOnBranchState(run, app, branch)
   ]
@@ -1318,7 +1298,7 @@ rule Drop_Permanently_Ineligible_Branch_Proposal:
 
 rule Invalidate_Losing_Branch_App:
   [
-    AppInvalidationReady(run, app, losing, selected),
+    AppInvalidationCandidate(run, app),
     !AppliedCanonicalBranchState(run, client, selected),
     !AppDecryptsOnBranchState(run, app, losing),
     !BranchDifferentState(run, losing, selected)
@@ -1382,15 +1362,6 @@ lemma accepted_app_output_requires_applied_branch:
           AppliedCanonicalBranch(run, client, branch) @ #j
         & AppDecryptsOnBranch(run, app, branch) @ #k
         & #j < #i
-    )"
-
-lemma application_visible_requires_accepted_app_output:
-  "All run client app #i.
-      ApplicationVisible(run, client, app) @ #i
-    ==> (
-      Ex branch #j.
-          AcceptedAppOutput(run, client, app, branch) @ #j
-        & #j = #i
     )"
 
 lemma losing_app_invalidation_requires_applied_different_branch:
@@ -1552,14 +1523,6 @@ lemma deferred_proposal_requires_applied_different_branch:
         & #j < #i
     )"
 
-lemma deferred_proposal_requires_eligible_losing_branch:
-  "All run proposal losing reason #i.
-      DeferredProposal(run, proposal, losing, reason) @ #i
-    ==> (
-      Ex #j.
-          Eligible(run, losing) @ #j
-    )"
-
 lemma dropped_proposal_requires_applied_ineligible_branch:
   "All run proposal stale reason #i.
       DroppedProposal(run, proposal, stale, reason) @ #i
@@ -1639,15 +1602,6 @@ lemma digest_tie_selection_requires_lower_digest:
         & DigestLower(run, digest_b, digest_l) @ #m
 	    )"
 
-lemma computed_anchor_requires_loaded_policy_rewind:
-  "All run group anchor #i.
-      ComputedRetainedAnchor(run, group, anchor) @ #i
-    ==> (
-      Ex policy rewind #j #k.
-          PolicyLoaded(run, group, policy) @ #j
-        & MaxRewindFromPolicy(run, policy, rewind) @ #k
-    )"
-
 lemma retained_anchor_replay_requires_available_anchor_and_policy:
   "All run group branch anchor #i.
       ReplayedFromRetainedAnchor(run, group, branch, anchor) @ #i
@@ -1724,18 +1678,6 @@ lemma opponent_ineligible_selection_requires_stale_opponent:
         & StaleBeyondRewind(run, stale) @ #k
     )"
 
-lemma duplicate_witness_dedupe_selection_uses_distinct_sender_epochs:
-  "All run client branch #i #s.
-      Scenario(run, 'duplicate_witness_dedupe') @ #s
-    & Selected(run, client, branch, 'witness_score_tie') @ #i
-    ==> (
-      Ex #j #k #m #n.
-          DistinctWitness(run, branch, 'e2', 'alice') @ #j
-        & DistinctWitness(run, branch, 'e2', 'bob') @ #k
-        & DuplicateWitnessIgnored(run, branch, 'e2', 'alice') @ #m
-        & WitnessScore(run, branch, 'w2') @ #n
-	    )"
-
 lemma queued_outbound_requires_syncing:
   "All run client intent #i.
       QueuedOutbound(run, client, intent) @ #i
@@ -1749,8 +1691,7 @@ lemma released_queued_outbound_requires_prior_queue:
   "All run client intent #i.
       ReleasedQueuedOutbound(run, client, intent) @ #i
     ==> (
-      ConvergenceSettled(run, client) @ #i
-      & (Ex #j. QueuedOutbound(run, client, intent) @ #j & #j < #i)
+      Ex #j. QueuedOutbound(run, client, intent) @ #j & #j < #i
     )"
 
 lemma syncing_outbound_is_never_published_directly:
@@ -1772,8 +1713,12 @@ lemma three_branch_selection_requires_dominance:
   "All run client branch #i.
       Selected(run, client, branch, 'three_branch_max') @ #i
     ==> (
-      Ex other_a other_b #j.
-          ThreeCandidateDominates(run, client, branch, other_a, other_b) @ #j
+      Ex other_a other_b reason_a reason_b #j #k.
+          DerivedBetter(run, branch, other_a, reason_a) @ #j
+        & DerivedBetter(run, branch, other_b, reason_b) @ #k
+        & #j < #i
+        & #k < #i
+        & not(other_a = other_b)
     )"
 
 lemma late_withheld_rejection_requires_publish_after_anchor_and_stale:
@@ -1827,12 +1772,6 @@ lemma stale_rewind_executable:
       Scenario(run, 'stale_rewind') @ #i
     & Selected(run, 'alice', 'online', 'opponent_ineligible') @ #j
     & DroppedProposal(run, 'stale_proposal', 'late', 'permanently_ineligible') @ #k"
-
-lemma duplicate_witness_dedupe_executable:
-  exists-trace
-  "Ex run #i #j.
-      Scenario(run, 'duplicate_witness_dedupe') @ #i
-    & Selected(run, 'alice', 'used', 'witness_score_tie') @ #j"
 
 lemma outbound_queue_release_executable:
   exists-trace

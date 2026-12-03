@@ -1,9 +1,10 @@
-"""Contract tests for the narrow GHC RTS <<loop>> retry in formal/tamarin."""
+"""Contract tests for the narrow GHC RTS <<loop>> retry and proof-gate invariants in formal/tamarin."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -148,12 +149,27 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
                 print("summary of summaries:")
                 print("  demo_lemma (all-traces): falsified - found trace (3 steps)")
                 """,
-                True,
+                False,
+            ),
+            (
+                "analysis incomplete lemma",
+                """\
+                print("summary of summaries:")
+                print("  demo_lemma (all-traces): analysis incomplete (12 steps)")
+                """,
+                False,
             ),
             (
                 "missing summary on zero exit",
                 """\
                 print("no summary block here")
+                """,
+                False,
+            ),
+            (
+                "empty summary on zero exit",
+                """\
+                print("summary of summaries:")
                 """,
                 False,
             ),
@@ -165,6 +181,101 @@ class TamarinProveLoopRetryTests(unittest.TestCase):
                 result = run_make_prove(str(prover), {"CALLS_FILE": str(calls)})
                 self.assertEqual(result.returncode == 0, expect_ok, result.stdout + result.stderr)
                 self.assertEqual(calls.read_text(), "1")
+
+
+def _strip_comments(text: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in "(<[":
+            depth += 1
+        elif ch in ")>]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            item = text[start:idx].strip()
+            if item:
+                parts.append(item)
+            start = idx + 1
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_bracket_blocks(text: str) -> list[str]:
+    blocks: list[str] = []
+    depth = 0
+    start = None
+    for idx, ch in enumerate(text):
+        if ch == "[":
+            if depth == 0:
+                start = idx + 1
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0 and start is not None:
+                blocks.append(text[start:idx])
+                start = None
+    return blocks
+
+
+class ConvergenceModelInventoryTests(unittest.TestCase):
+    def test_convergence_model_lemmas_match_readme_inventory_and_closed_fixture_rules(self):
+        model_source = (TAMARIN_DIR / "distributed_convergence_v0.spthy").read_text()
+        readme_source = (TAMARIN_DIR / "README.md").read_text()
+
+        clean = _strip_comments(model_source)
+        self.assertIn("theory distributed_convergence_v0", clean)
+        self.assertIn("\nbegin\n", clean)
+        self.assertTrue(clean.rstrip().endswith("\nend"))
+
+        # Confirm zero network/adversary In/Out rules in this closed-fixture theory.
+        arities: dict[str, set[int]] = {}
+        rule_bodies = re.findall(
+            r"\brule\s+\w+\s*:(.*?)(?=\brule\s+\w+\s*:|\blemma\s+\w+|\brestriction\s+\w+|\bend\b)",
+            clean,
+            re.S,
+        )
+        self.assertTrue(rule_bodies)
+        for body in rule_bodies:
+            for block in _extract_bracket_blocks(body):
+                for fact in _split_top_level_commas(block):
+                    match = re.match(r"^(!?[A-Za-z_]\w*)\((.*)\)$", fact, re.S)
+                    if match:
+                        name, args = match.group(1), match.group(2)
+                        self.assertNotIn(name, {"In", "Out"})
+                        arities.setdefault(name, set()).add(len(_split_top_level_commas(args)))
+
+        for fact_name, observed_arities in arities.items():
+            self.assertEqual(
+                len(observed_arities),
+                1,
+                f"inconsistent arity for {fact_name}: {sorted(observed_arities)}",
+            )
+
+        lemmas = re.findall(r"^lemma\s+(\w+):", model_source, re.M)
+        self.assertEqual(len(lemmas), 73)
+        self.assertEqual(len(lemmas), len(set(lemmas)))
+
+        # Every lemma in the model must appear in exactly one Proof Inventory category row.
+        inventory_section = readme_source.split("## Proof Inventory", 1)[1].split(
+            "## Policy Cases", 1
+        )[0]
+        table_rows = [
+            line for line in inventory_section.splitlines() if line.startswith("| ") and "`" in line
+        ]
+        self.assertEqual(len(table_rows), 5)
+        readme_lemmas: list[str] = []
+        for row in table_rows:
+            readme_lemmas.extend(re.findall(r"`([a-z0-9_]+)`", row))
+
+        self.assertEqual(len(readme_lemmas), len(set(readme_lemmas)))
+        self.assertEqual(set(readme_lemmas), set(lemmas))
 
 
 if __name__ == "__main__":

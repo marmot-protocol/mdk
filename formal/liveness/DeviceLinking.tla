@@ -5,29 +5,46 @@ CONSTANT FairRun
 VARIABLE s
 vars == <<s>>
 
-(* A bounded first-link lifecycle, not MLS or a cryptographic proof.
-   Two attempts deliberately reuse the group id and signer but use fresh
-   KeyPackageRefs. Crypto-valid transcript comparison is an assumption owned
-   by pairing's separate security model and real Rust role tests.
-   App awaiting-row writes, engine expectation writes, atomic Welcome join,
-   and app trust promotion are separate actions because Rust separates them. *)
+(* Bounded first-link and Device-Group Move linking lifecycle, corresponding to
+   MDK commit e9ff4bf6f907740a88a1ffede141ae50101fbbe2 (not MLS/crypto proof).
+   Two attempts reuse or move across device groups with fresh KeyPackageRefs:
+   - Attempt 1 covers first-link creation/admission, optional reset-for-repair
+     (local reset cutoff with awaited_by_a_link bypass for the expected ref),
+     and fresh same-group retry.
+   - Attempt 2 from a trusted first link can also enter Device-Group Move
+     multiplexing (group 2, signer 2), keeping original trust (group 1) until
+     Made commits after the new device's first destination Commit lands.
+   - Admission enforces marmot#521 inline device-roster key binding
+     (rosterState = "bound"), D41 cross-group KeyPackage reservation, #3281/#3395
+     rewind-restore quarantine (cleared only by Restart), #3708/D40 Welcome
+     delivery deadlines, and #3946 durable cancel markers (.device-link-cancel.json).
+   Crypto-valid transcript comparison is an assumption owned by pairing's
+   separate security model and real Rust role tests. *)
 
 Phases == {"request", "answer", "compare", "record", "wait", "ended"}
+RefusalReasons == {"none", "d41_reserved", "rejected"}
 Init == s = [attempt |-> 1, phase |-> "request",
+    mode |-> "first", trustedGroup |-> 0, movePhase |-> "none",
     existingTap |-> FALSE, newTap |-> FALSE, existingConfirm |-> FALSE,
     verifiedExisting |-> FALSE, newConfirmReady |-> FALSE,
     newConfirmSent |-> FALSE, durableBeforeSend |-> FALSE,
     sentConfirms |-> {}, peerConfirms |-> {}, acceptedConfirms |-> {},
-    confirmedAdds |-> {},
+    confirmedAdds |-> {}, welcomeExpired |-> {},
     waiting |-> FALSE, expected |-> FALSE, expectedRef |-> 0, expired |-> FALSE,
     recordedRef |-> 0, retired |-> FALSE,
     emitted |-> {}, joined |-> FALSE,
     joinRecorded |-> FALSE, trusted |-> FALSE, firstSelected |-> FALSE,
-    made |-> FALSE, cancel |-> FALSE, crashed |-> FALSE,
-    crashUsed |-> FALSE, resetRequested |-> FALSE,
-    admission |-> <<0, 0, 0, FALSE, FALSE>>, refusals |-> {}]
+    made |-> FALSE, cancel |-> FALSE, cancelMarker |-> FALSE, cancelPersisted |-> FALSE,
+    crashed |-> FALSE, crashUsed |-> FALSE,
+    quarantined |-> FALSE, quarantineUsed |-> FALSE, joinedWhileQuarantined |-> FALSE,
+    resetRequested |-> FALSE, resetCutoff |-> FALSE,
+    bypassedResetCutoff |-> FALSE, cutoffViolated |-> FALSE, d41Violated |-> FALSE,
+    admission |-> <<0, 0, 0, "none", FALSE>>, lastRefusal |-> "none"]
 
 Live == ~s.crashed
+TargetGroup == IF s.mode = "move" THEN 2 ELSE 1
+TargetSigner == IF s.mode = "move" THEN 2 ELSE 1
+
 Answer == /\ Live /\ s.phase = "request"
           /\ s' = [s EXCEPT !.phase = "answer"]
 Reveal == /\ Live /\ s.phase = "answer"
@@ -47,106 +64,184 @@ ConfirmNew == /\ Live /\ s.phase = "compare"
               /\ s.newTap /\ s.verifiedExisting
               /\ s' = [s EXCEPT !.newConfirmReady = TRUE, !.phase = "record"]
 
-RecordAwaiting == /\ Live /\ s.phase = "record" /\ ~s.waiting
+RecordAwaiting == /\ Live /\ s.phase = "record" /\ s.mode = "first" /\ ~s.waiting
                   /\ s' = [s EXCEPT !.waiting = TRUE]
-RecordExpectation == /\ Live /\ s.phase = "record" /\ s.waiting
-                     /\ ~s.expected /\ ~s.cancel /\ ~s.expired
+RecordExpectation == /\ Live /\ s.phase = "record" /\ s.mode = "first" /\ s.waiting
+                     /\ ~s.expected /\ ~s.cancel /\ ~s.cancelMarker /\ ~s.expired
                      /\ s' = [s EXCEPT !.expected = TRUE, !.expectedRef = s.attempt,
                                   !.recordedRef = s.attempt]
+PrepareMove == /\ Live /\ s.phase = "record" /\ s.mode = "move" /\ ~s.waiting
+               /\ ~s.expected /\ ~s.cancel /\ ~s.cancelMarker /\ ~s.expired
+               /\ s' = [s EXCEPT !.waiting = TRUE, !.expected = TRUE,
+                            !.expectedRef = s.attempt, !.recordedRef = s.attempt,
+                            !.movePhase = "waiting"]
 PublishNewConfirm == /\ Live /\ s.phase = "record"
-                     /\ s.waiting /\ s.expected /\ ~s.cancel /\ ~s.expired
+                     /\ s.waiting /\ s.expected /\ ~s.cancel /\ ~s.cancelMarker /\ ~s.expired
                      /\ s' = [s EXCEPT !.newConfirmSent = TRUE,
                          !.durableBeforeSend = s.waiting /\ s.expected,
                          !.phase = "wait",
                          !.sentConfirms = @ \cup {s.attempt}]
+
 (* Peer work is indexed by attempt and survives the new device's local
-   cancellation, crash, reset and retry. Old Adds can finish after retry. *)
+   cancellation, crash, reset and retry. Old Adds can finish after retry, but
+   invite/founding Welcomes stop being publishable once their delivery deadline expires. *)
 DeliverNewConfirm(ref) == /\ ref \in s.sentConfirms \cap s.peerConfirms
                           /\ ref \notin s.acceptedConfirms
                           /\ s' = [s EXCEPT !.acceptedConfirms = @ \cup {ref}]
 ConfirmAdd(ref) == /\ ref \in s.acceptedConfirms /\ ref \notin s.confirmedAdds
                    /\ s' = [s EXCEPT !.confirmedAdds = @ \cup {ref}]
+ExpireWelcomeDeadline(ref) == /\ ref \in s.confirmedAdds /\ ref \notin s.emitted
+                              /\ ref \notin s.welcomeExpired
+                              /\ s' = [s EXCEPT !.welcomeExpired = @ \cup {ref}]
 ReleaseWelcome(ref) == /\ ref \in s.confirmedAdds /\ ref \notin s.emitted
+                       /\ ref \notin s.welcomeExpired
                        /\ s' = [s EXCEPT !.emitted = @ \cup {ref}]
 
-(* Public traffic from another signer/group may be cryptographically valid.
-   Matching-signer traffic for this group must come from an emitted Welcome.
-   A rejected Welcome does not consume the reserved KeyPackage or expectation. *)
-TryWelcome(ref, group, signer, roster) ==
-    /\ Live /\ s.waiting /\ ~s.joined
-    /\ (signer # 1 \/ group # 1 \/ ref \in s.emitted)
-    /\ IF s.expected /\ ~s.expired
-           /\ ref = s.expectedRef /\ group = 1 /\ signer = 1 /\ roster
-       THEN s' = [s EXCEPT !.joined = TRUE, !.expected = FALSE,
-                           !.admission = <<ref, group, signer, roster,
-                                           s.expected /\ ~s.expired>>]
-       ELSE s' = [s EXCEPT !.refusals = @ \cup
-                    {IF ref # s.attempt THEN "key" ELSE
-                     IF group # 1 THEN "group" ELSE
-                     IF signer # 1 THEN "signer" ELSE
-                     IF ~roster THEN "roster" ELSE "inactive"}]
-RecordJoin == /\ Live /\ s.joined /\ s.waiting /\ ~s.joinRecorded
-              /\ s' = [s EXCEPT !.joinRecorded = TRUE]
-PromoteTrust == /\ Live /\ s.joined /\ s.waiting /\ s.joinRecorded
-                /\ s' = [s EXCEPT !.trusted = TRUE, !.waiting = FALSE]
-SelectFirstCommit == /\ Live /\ s.trusted /\ ~s.firstSelected
-                     /\ s' = [s EXCEPT !.firstSelected = TRUE]
-ObserveMade == /\ s.firstSelected /\ ~s.made
-               /\ s' = [s EXCEPT !.made = TRUE]
+(* Rewind-restore failure (#3281/#3395) quarantines the device group until Restart. *)
+FailRewindRestore == /\ Live /\ s.waiting /\ ~s.joined /\ ~s.quarantined /\ ~s.quarantineUsed
+                     /\ s' = [s EXCEPT !.quarantined = TRUE, !.quarantineUsed = TRUE]
 
-(* A Cancel after atomic admission cannot roll the joined copy back. *)
+(* D41 cross-group reservation: while waiting, the confirmed KeyPackageRef is
+   reserved and cannot join any other group (e.g. a chat). *)
+TryOtherGroupWelcome(ref) ==
+    /\ Live /\ s.waiting /\ ~s.joined /\ ref \in 1..s.attempt
+    /\ IF s.expected /\ ~s.expired /\ ref = s.expectedRef
+       THEN s' = [s EXCEPT !.lastRefusal = "d41_reserved"]
+       ELSE s' = [s EXCEPT !.lastRefusal = "rejected",
+                           !.d41Violated = @ \/ (s.expected /\ ~s.expired /\ ref = s.expectedRef)]
+
+(* Public traffic from another signer/group may be cryptographically valid.
+   Matching-signer traffic for TargetGroup must come from an emitted Welcome.
+   A rejected Welcome does not consume the reserved KeyPackage or expectation. *)
+TryWelcome(ref, group, signer, rosterState, preCutoff) ==
+    /\ Live /\ s.waiting /\ ~s.joined
+    /\ (signer # TargetSigner \/ group # TargetGroup \/ ref \in s.emitted)
+    /\ LET awaitedByLink == s.expected /\ group = TargetGroup /\ ref = s.expectedRef
+           cutoffBlocks == s.resetCutoff /\ preCutoff /\ ~awaitedByLink
+           cutoffBreach == s.resetCutoff /\ preCutoff /\ ~cutoffBlocks
+                              /\ ~(s.expected /\ group = TargetGroup /\ ref = s.expectedRef)
+       IN IF ~s.cancelMarker /\ ~s.quarantined /\ ~cutoffBlocks
+             /\ s.expected /\ ~s.expired
+             /\ ref = s.expectedRef /\ group = TargetGroup
+             /\ signer = TargetSigner /\ rosterState = "bound"
+          THEN s' = [s EXCEPT !.joined = TRUE, !.expected = FALSE,
+                              !.joinRecorded = IF s.mode = "move" THEN TRUE ELSE @,
+                              !.movePhase = IF s.mode = "move" THEN "joined" ELSE @,
+                              !.resetCutoff = IF s.mode = "first" THEN FALSE ELSE @,
+                              !.bypassedResetCutoff = @ \/ (s.resetCutoff /\ preCutoff),
+                              !.cutoffViolated = @ \/ cutoffBreach,
+                              !.joinedWhileQuarantined = @ \/ s.quarantined,
+                              !.admission = <<ref, group, signer, rosterState,
+                                              s.expected /\ ~s.expired /\ ~s.cancelMarker>>,
+                              !.lastRefusal = "none"]
+          ELSE s' = [s EXCEPT !.cutoffViolated = @ \/ cutoffBreach,
+                              !.lastRefusal = "rejected"]
+
+RecordJoin == /\ Live /\ s.mode = "first" /\ s.joined /\ s.waiting /\ ~s.joinRecorded
+              /\ s' = [s EXCEPT !.joinRecorded = TRUE]
+PromoteTrust == /\ Live /\ s.mode = "first" /\ s.joined /\ s.waiting /\ s.joinRecorded
+                /\ s' = [s EXCEPT !.trusted = TRUE, !.trustedGroup = TargetGroup, !.waiting = FALSE]
+SelectFirstCommit == /\ Live
+                     /\ ((s.mode = "first" /\ s.trusted) \/ (s.mode = "move" /\ s.movePhase = "joined"))
+                     /\ ~s.firstSelected
+                     /\ s' = [s EXCEPT !.firstSelected = TRUE]
+ObserveMade == /\ s.mode = "first" /\ s.firstSelected /\ ~s.made
+               /\ s' = [s EXCEPT !.made = TRUE]
+CommitMoveMade == /\ Live /\ s.mode = "move" /\ s.movePhase = "joined" /\ s.firstSelected
+                  /\ s' = [s EXCEPT !.movePhase = "made", !.trusted = TRUE,
+                               !.trustedGroup = 2, !.waiting = FALSE, !.made = TRUE]
+FailJoinedMoveBeforeMade == /\ Live /\ s.mode = "move" /\ s.movePhase = "joined" /\ ~s.firstSelected
+                            /\ s' = [s EXCEPT !.movePhase = "failed", !.joined = FALSE,
+                                         !.joinRecorded = FALSE, !.waiting = FALSE,
+                                         !.phase = "ended"]
+
+(* Cancel persists a durable cancel marker (.device-link-cancel.json) while
+   awaiting a Welcome so a crash before withdrawal replays withdrawal on Restart.
+   A Cancel after atomic admission cannot roll the joined copy back. *)
 Cancel == /\ Live /\ ~s.cancel
           /\ s' = [s EXCEPT !.cancel = TRUE,
+               !.cancelMarker = IF s.waiting /\ ~s.joined THEN TRUE ELSE @,
+               !.cancelPersisted = IF s.waiting /\ ~s.joined THEN TRUE ELSE @,
                !.phase = IF s.joined THEN @ ELSE "ended"]
 Expire == /\ Live /\ ~s.expired /\ ~s.joined
           /\ s' = [s EXCEPT !.expired = TRUE,
                !.retired = TRUE,
                !.phase = IF s.waiting THEN @ ELSE "ended"]
-WithdrawExpectation == /\ Live /\ (s.cancel \/ s.expired)
+WithdrawExpectation == /\ Live /\ (s.cancel \/ s.cancelMarker \/ s.expired)
                        /\ s.expected /\ ~s.joined
                        /\ s' = [s EXCEPT !.expected = FALSE,
+                                      !.cancelMarker = FALSE,
                                       !.retired = TRUE]
 CleanWaitingRow == /\ Live /\ s.waiting /\ ~s.expected /\ ~s.joined
-                  /\ (s.cancel \/ s.expired \/ s.phase = "ended")
-                  /\ s' = [s EXCEPT !.waiting = FALSE, !.phase = "ended"]
+                  /\ (s.cancel \/ s.cancelMarker \/ s.expired \/ s.retired \/ s.phase = "ended")
+                  /\ s' = [s EXCEPT !.waiting = FALSE,
+                                    !.cancelMarker = FALSE,
+                                    !.movePhase = IF s.mode = "move" THEN "failed" ELSE @,
+                                    !.phase = "ended"]
 
-(* Crash loses the ephemeral exchange, not completed storage transactions.
-   Startup sweeps an app row left without an engine expectation. A joined
-   copy can be recorded/promoted after restart even if its wait then expires. *)
+(* Crash loses the volatile in-memory cancel flag, not completed SQLite writes or
+   durable .device-link-cancel.json / quarantine state. Restart clears quarantine
+   and leaves an active cancelMarker to block Welcome admission until withdrawn. *)
 Crash == /\ Live /\ ~s.crashUsed
          /\ s' = [s EXCEPT !.crashed = TRUE, !.crashUsed = TRUE,
+             !.cancel = FALSE,
              !.phase = IF s.waiting \/ s.joined THEN @ ELSE "ended"]
 Restart == /\ s.crashed
-           /\ s' = [s EXCEPT !.crashed = FALSE,
-               !.phase = IF s.waiting /\ s.expected THEN "wait"
+           /\ s' = [s EXCEPT !.crashed = FALSE, !.quarantined = FALSE,
+               !.phase = IF s.waiting /\ s.expected /\ ~s.cancelMarker THEN "wait"
                          ELSE IF s.joined THEN @ ELSE "ended"]
-RequestReset == /\ Live /\ s.trusted /\ ~s.resetRequested
+
+RequestReset == /\ Live /\ s.mode = "first" /\ s.trusted /\ ~s.resetRequested /\ s.attempt = 1
                 /\ s' = [s EXCEPT !.resetRequested = TRUE]
 Reset == /\ Live /\ s.resetRequested /\ s.trusted
-         /\ s' = [s EXCEPT !.trusted = FALSE, !.joined = FALSE,
-             !.joinRecorded = FALSE, !.phase = "ended"]
-Retry == /\ Live /\ s.phase = "ended" /\ ~s.waiting /\ ~s.joined
+         /\ s' = [s EXCEPT !.trusted = FALSE, !.trustedGroup = 0, !.joined = FALSE,
+             !.joinRecorded = FALSE, !.resetCutoff = TRUE, !.phase = "ended"]
+Retry == /\ Live /\ s.phase = "ended" /\ ~s.waiting /\ ~s.joined /\ ~s.trusted /\ ~s.cancelMarker
          /\ s.attempt = 1
-         /\ s' = [s EXCEPT !.attempt = 2, !.phase = "request",
+         /\ s' = [s EXCEPT !.attempt = 2, !.mode = "first", !.movePhase = "none",
+             !.phase = "request",
              !.existingTap = FALSE, !.newTap = FALSE,
              !.existingConfirm = FALSE, !.verifiedExisting = FALSE,
              !.newConfirmReady = FALSE, !.newConfirmSent = FALSE,
              !.durableBeforeSend = FALSE,
              !.expected = FALSE, !.expired = FALSE,
-             !.firstSelected = FALSE, !.made = FALSE, !.cancel = FALSE,
+             !.firstSelected = FALSE, !.made = FALSE,
+             !.cancel = FALSE, !.cancelMarker = FALSE, !.cancelPersisted = FALSE,
              !.resetRequested = FALSE, !.recordedRef = 0, !.retired = FALSE,
-             !.admission = <<0, 0, 0, FALSE, FALSE>>]
+             !.joinedWhileQuarantined = FALSE,
+             !.admission = <<0, 0, 0, "none", FALSE>>, !.lastRefusal = "none"]
+StartMove == /\ Live /\ s.attempt = 1 /\ s.mode = "first" /\ s.trusted /\ s.trustedGroup = 1
+             /\ ~s.waiting /\ ~s.resetRequested /\ ~s.cancelMarker
+             /\ s' = [s EXCEPT !.attempt = 2, !.mode = "move", !.movePhase = "none",
+                 !.phase = "request",
+                 !.existingTap = FALSE, !.newTap = FALSE,
+                 !.existingConfirm = FALSE, !.verifiedExisting = FALSE,
+                 !.newConfirmReady = FALSE, !.newConfirmSent = FALSE,
+                 !.durableBeforeSend = FALSE,
+                 !.expected = FALSE, !.expired = FALSE,
+                 !.joined = FALSE, !.joinRecorded = FALSE,
+                 !.firstSelected = FALSE, !.made = FALSE,
+                 !.cancel = FALSE, !.cancelMarker = FALSE, !.cancelPersisted = FALSE,
+                 !.recordedRef = 0, !.retired = FALSE,
+                 !.joinedWhileQuarantined = FALSE,
+                 !.admission = <<0, 0, 0, "none", FALSE>>, !.lastRefusal = "none"]
 
 Next == Answer \/ Reveal \/ CompareExisting \/ CompareNew \/ ConfirmExisting
         \/ DeliverExistingConfirm \/ ConfirmNew \/ RecordAwaiting
-        \/ RecordExpectation \/ PublishNewConfirm
+        \/ RecordExpectation \/ PrepareMove \/ PublishNewConfirm
         \/ (\E ref \in 1..2:
-                DeliverNewConfirm(ref) \/ ConfirmAdd(ref) \/ ReleaseWelcome(ref))
-        \/ (\E ref \in 1..2, group \in 1..2, signer \in 1..2, roster \in BOOLEAN:
-                TryWelcome(ref, group, signer, roster))
+                DeliverNewConfirm(ref) \/ ConfirmAdd(ref)
+                \/ ExpireWelcomeDeadline(ref) \/ ReleaseWelcome(ref)
+                \/ TryOtherGroupWelcome(ref))
+        \/ FailRewindRestore
+        \/ (\E ref \in 1..2, group \in 1..2, signer \in 1..2,
+               rosterState \in {"none", "unbound", "bound"},
+               preCutoff \in IF s.resetCutoff THEN BOOLEAN ELSE {FALSE}:
+                TryWelcome(ref, group, signer, rosterState, preCutoff))
         \/ RecordJoin \/ PromoteTrust \/ SelectFirstCommit \/ ObserveMade
+        \/ CommitMoveMade \/ FailJoinedMoveBeforeMade
         \/ Cancel \/ Expire \/ WithdrawExpectation \/ CleanWaitingRow
-        \/ Crash \/ Restart \/ RequestReset \/ Reset \/ Retry
+        \/ Crash \/ Restart \/ RequestReset \/ Reset \/ Retry \/ StartMove
 
 Fairness == /\ SF_vars(Restart)
             /\ SF_vars(Expire)
@@ -154,26 +249,42 @@ Fairness == /\ SF_vars(Restart)
             /\ SF_vars(CleanWaitingRow)
             /\ SF_vars(RecordJoin)
             /\ SF_vars(PromoteTrust)
+            /\ SF_vars(CommitMoveMade)
+            /\ SF_vars(FailJoinedMoveBeforeMade)
 Spec == Init /\ [][Next]_vars /\ (IF FairRun THEN Fairness ELSE TRUE)
 
 TypeOK == /\ s.attempt \in 1..2 /\ s.phase \in Phases
+          /\ s.mode \in {"first", "move"} /\ s.trustedGroup \in 0..2
+          /\ s.movePhase \in {"none", "waiting", "joined", "made", "failed"}
           /\ s.expectedRef \in 0..2
           /\ s.recordedRef \in 0..2 /\ s.retired \in BOOLEAN
           /\ s.emitted \subseteq s.confirmedAdds
+          /\ s.welcomeExpired \subseteq s.confirmedAdds
           /\ s.confirmedAdds \subseteq s.acceptedConfirms
           /\ s.acceptedConfirms \subseteq s.sentConfirms
           /\ s.sentConfirms \subseteq s.peerConfirms
           /\ s.peerConfirms \subseteq 1..2
-          /\ s.refusals \subseteq {"key", "group", "signer", "roster", "inactive"}
+          /\ s.cancelMarker \in BOOLEAN /\ s.cancelPersisted \in BOOLEAN
+          /\ s.quarantined \in BOOLEAN /\ s.quarantineUsed \in BOOLEAN
+          /\ s.joinedWhileQuarantined \in BOOLEAN
+          /\ s.resetCutoff \in BOOLEAN /\ s.bypassedResetCutoff \in BOOLEAN
+          /\ s.cutoffViolated \in BOOLEAN /\ s.d41Violated \in BOOLEAN
+          /\ s.lastRefusal \in RefusalReasons
           /\ s.admission \in {<<r, g, k, b, live>>:
                     r \in 0..2, g \in 0..2, k \in 0..2,
-                    b \in BOOLEAN, live \in BOOLEAN}
+                    b \in {"none", "unbound", "bound"}, live \in BOOLEAN}
 OrderedConfirm == s.newConfirmReady => s.verifiedExisting /\ s.existingConfirm
 DurableBeforeNewConfirm == s.newConfirmSent => s.newConfirmReady /\ s.durableBeforeSend
 WelcomeBound == s.joined =>
     <<s.admission[1], s.admission[2], s.admission[3], s.admission[4]>>
-        = <<s.attempt, 1, 1, TRUE>>
-TrustRequiresJoined == s.trusted => s.joined /\ s.joinRecorded
+        = <<s.attempt, TargetGroup, TargetSigner, "bound">>
+TrustRequiresJoined ==
+    /\ (s.mode = "first" /\ s.trusted) => (s.joined /\ s.joinRecorded /\ s.trustedGroup = 1)
+    /\ (s.mode = "move" /\ s.trustedGroup = 2) => (s.joined /\ s.joinRecorded /\ s.movePhase = "made")
+MoveKeepsOriginalTrustUntilMade ==
+    (s.mode = "move" /\ s.movePhase # "made") => (s.trusted /\ s.trustedGroup = 1)
+MoveCutRequiresFirstCommit ==
+    (s.mode = "move" /\ s.trustedGroup = 2) => (s.movePhase = "made" /\ s.firstSelected)
 ExpectationConsumed == s.joined => ~s.expected
 MadeRequiresFirstCommit == s.made => s.firstSelected
 (* History monitor records the pre-admission expectation/deadline. It is not
@@ -185,11 +296,22 @@ AdmissionRequiresLiveExpectation == s.joined => s.admission[5]
    authenticated attempt resets them. Old peer work remains indexed by ref. *)
 AdmissionRespectsAttemptHistory == s.joined =>
     /\ s.admission[1] = s.recordedRef /\ ~s.retired
-WaitingEventuallyResolved == s.waiting ~> (~s.waiting \/ s.trusted)
+DurableCancelBlocksAdmission == s.joined => ~s.cancelPersisted
+D41CrossGroupReserved == ~s.d41Violated
+QuarantineBlocksWelcome == ~s.joinedWhileQuarantined
+ResetCutoffEnforced == ~s.cutoffViolated
+NoWelcomeReleasedPastDeadline == (s.emitted \cap s.welcomeExpired) = {}
+
+WaitingEventuallyResolved == s.waiting ~> ~s.waiting
 
 (* These are expected-failure reachability probes, not safety guarantees. *)
 NoSuccessfulJoin == ~s.trusted
-NoFreshSameGroupJoin == ~(s.trusted /\ s.attempt = 2 /\ 1 \in s.emitted)
+NoFreshSameGroupJoin == ~(s.mode = "first" /\ s.trusted /\ s.attempt = 2 /\ 1 \in s.emitted)
 NoPartialRecordCrash == ~(s.crashed /\ s.waiting /\ ~s.expected /\ ~s.joined)
 NoLateOldPeerWork == ~(s.attempt = 2 /\ 1 \in s.sentConfirms /\ 1 \notin s.emitted)
+NoMoveMade == ~(s.mode = "move" /\ s.movePhase = "made" /\ s.trustedGroup = 2)
+NoDurableCancelCrash == ~(s.crashed /\ s.cancelMarker)
+NoResetCutoffBypass == ~s.bypassedResetCutoff
+NoQuarantineRestartJoin == ~(s.joined /\ s.quarantineUsed)
+NoD41Refusal == s.lastRefusal # "d41_reserved"
 =============================================================================
