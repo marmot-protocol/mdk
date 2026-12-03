@@ -612,12 +612,8 @@ tla-liveness: _tla-tools
     set -euo pipefail
     jar="${TLA2TOOLS_JAR:-target/tla/tla2tools-v1.7.4.jar}"
     mkdir -p target/tla/states
-    # Settled terminal states are legitimate deadlocks; temporal properties
-    # still reject pre-settlement stalls under the declared fairness assumptions.
-    java -XX:+UseParallelGC -jar "$jar" -workers 1 -deadlock \
-        -metadir target/tla/states \
-        -config ConvergenceLifecycle.fair.cfg \
-        formal/liveness/ConvergenceLifecycle.tla
+    python3 formal/liveness/verify_convergence_lifecycle.py --jar "$jar" \
+        --out "${CARGO_TARGET_DIR:-target}/convergence-lifecycle"
     python3 formal/liveness/verify_device_linking.py --jar "$jar" \
         --out "${CARGO_TARGET_DIR:-target}/device-linking"
     python3 formal/liveness/verify_outbound_fanout.py --jar "$jar" \
