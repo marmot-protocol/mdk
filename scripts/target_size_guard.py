@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Delete this checkout's Cargo target dir once it outgrows a size limit.
+
+The dev shell (flake.nix) runs this on entry, so a `target/` that grew past
+the limit (default 50 GB, `MDK_TARGET_LIMIT_GB` overrides it) is removed
+before the next build instead of filling the disk. It leaves the dir alone
+while a cargo build holds one of its locks or a process runs a binary from it.
+`--throttle` (the shell's mode) skips the measurement when the dir was found
+under the limit in the last ten minutes, so every command does not pay for it.
+
+Usage: python3 scripts/target_size_guard.py [--limit-gb N] [--dry-run] [--throttle]
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+DEFAULT_LIMIT_GB = 50
+GB = 1 << 30
+THROTTLE_SECONDS = 600
+STAMP = ".size-guard-checked"
+
+
+def target_dir(env: dict[str, str], cwd: Path) -> Path | None:
+    """The target dir cargo uses from `cwd`, or None when it is not one this may delete.
+
+    `CARGO_TARGET_DIR` is relative to `cwd`, as cargo reads it; otherwise the
+    workspace's `target/` at the repository root. It is never a candidate when
+    it is the working dir, the repository or a parent of either, when it holds
+    a file git tracks, or when cargo has not marked it with `.rustc_info.json`.
+    """
+    root = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True
+    )
+    if root.returncode != 0:
+        return None
+    top = Path(root.stdout.strip()).resolve()
+    cwd = cwd.resolve()
+    configured = env.get("CARGO_TARGET_DIR")
+    target = (cwd / configured).resolve() if configured else top / "target"
+    if any(target == p or target in p.parents for p in (cwd, top)):
+        return None
+    if not (target / ".rustc_info.json").is_file():
+        return None
+    if top in target.parents:
+        tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--", str(target)], cwd=top, capture_output=True, text=True
+        )
+        if tracked.returncode != 0 or tracked.stdout:
+            return None
+    return target
+
+
+def size_bytes(path: Path) -> int:
+    out = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True).stdout
+    return int(out.split()[0]) * 1024 if out else 0
+
+
+def running_from(path: Path) -> bool:
+    """Whether a process executes a binary under `path`, such as a test still running."""
+    prefix = str(path.resolve()) + os.sep
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        with contextlib.suppress(OSError):
+            if os.readlink(f"/proc/{pid}/exe").startswith(prefix):
+                return True
+    return False
+
+
+@contextlib.contextmanager
+def build_locks(path: Path):
+    """Hold every `.cargo-lock` cargo takes under `path`; yield False when a build holds one."""
+    with contextlib.ExitStack() as stack:
+        for lock in sorted(path.glob("*/.cargo-lock")) + sorted(path.glob("*/*/.cargo-lock")):
+            handle = stack.enter_context(open(lock, "rb"))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+        yield True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--limit-gb", type=float, default=float(os.environ.get("MDK_TARGET_LIMIT_GB", DEFAULT_LIMIT_GB))
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--throttle", action="store_true")
+    args = parser.parse_args(argv)
+
+    target = target_dir(dict(os.environ), Path.cwd())
+    if target is None:
+        return 0
+    stamp = target / STAMP
+    with contextlib.suppress(OSError):
+        if args.throttle and time.time() - stamp.stat().st_mtime < THROTTLE_SECONDS:
+            return 0
+    size = size_bytes(target)
+    if size <= args.limit_gb * GB:
+        with contextlib.suppress(OSError):
+            stamp.touch()
+        return 0
+    what = f"mdk: {target} is {size / GB:.0f} GB, over the {args.limit_gb:g} GB limit"
+    if running_from(target):
+        print(f"{what}; a process runs from it, leaving it for now", file=sys.stderr)
+        return 0
+    with build_locks(target) as free:
+        if not free:
+            print(f"{what}; a cargo build holds it, leaving it for now", file=sys.stderr)
+            return 0
+        print(f"{what}; {'would remove' if args.dry_run else 'removing'} it", file=sys.stderr)
+        if not args.dry_run:
+            shutil.rmtree(target, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -85,9 +85,11 @@ Before writing code, read review-local's
 the standard you build to, and the reviewers in step 3 judge the change
 against the same two files.
 
-Work on a new branch off `origin/master`, never on master itself. Sign every
-commit as you make it (master rejects unsigned ones), so nothing is rewritten
-after review.
+Work on a new branch off `origin/master` in your own ovnfs checkout, never on
+master itself, and run `just prune-checkouts` first to remove the checkouts
+of PRs that merged since (see the root `AGENTS.md`, Local disk hygiene). Sign
+every commit as you make it (master rejects unsigned ones), so nothing is
+rewritten after review.
 
 - **Design it twice.** Unless the change is trivial (a one-line fix, a
   rename), sketch two genuinely different approaches before coding: where
@@ -430,7 +432,8 @@ Stop here and tell the user, in a few lines:
 
 Nothing else: no finding lists, no round-by-round history, no diff tour.
 
-If the user later tells you to merge it, go to step 7.
+Keep your checkout until the PR merges; `just prune-checkouts` removes it
+afterwards. If the user later tells you to merge it, go to step 7.
 
 ## 7. Land mode: merge
 
@@ -476,7 +479,8 @@ later, unreviewed commit could merge. Do not use `--admin`, and do not push
 to `master`.
 
 After the merge, confirm the squash commit on master (`gh pr view <pr> --json
-mergeCommit`), delete the branch and your worktree, and report the merged
+mergeCommit`), delete the branch, remove your checkout (`ovnfs rm --force
+<name>`, run from outside it), and report the merged
 commit in one line. Post-merge Canary and the Bisect Agent take it from
 there: you do not wait for Canary. With a list of issues, move to the next
 one.

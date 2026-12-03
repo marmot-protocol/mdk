@@ -204,7 +204,8 @@ cargo-llvm-cov, cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and ru
 It also includes the pinned Odin compiler for `marmot-markdown`.
 Rustup reads the toolchain and required components from
 [`rust-toolchain.toml`](rust-toolchain.toml). Cargo keeps its usual `target/`
-output directory.
+output directory; entering the shell deletes it once it passes 50 GB (set
+`MDK_TARGET_LIMIT_GB` to change the limit) unless a build or test is running from it.
 The packages are pinned by [`flake.lock`](flake.lock) and [`flake.nix`](flake.nix); no global `nix-ld`
 configuration is required.
 
@@ -287,6 +288,8 @@ just flake-stress <package> '<filter>' [count]                      # rerun a fi
 just dependents-nextest [base]                                      # test changed crates and every crate depending on them
 just test-timing-ratchet                                            # fail when test files gain sleeps or sub-second timeouts
 just workspace-hack                                                 # regenerate the workspace-hack after a dependency or feature change
+just prune-checkouts [--dry-run]                                    # remove ovnfs checkouts whose PR has merged
+just target-size-guard [--dry-run]                                  # delete target/ once it passes 50 GB (the dev shell runs it)
 just pr-trailers-check                                              # validate Local-Checks, Local-Review, and Release-Impact trailers
 just bisect-agent-contract                                          # run unit and synthetic-repo tests for the revert-only Bisect Agent
 just rc-release-contract                                            # test 3-layer SemVer RC classifier, publisher, and promotion guards

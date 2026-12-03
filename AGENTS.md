@@ -60,6 +60,18 @@ before adding behavior or bindings.
 | Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md` |
 | Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md` |
 
+## Local disk hygiene
+
+Build output is the one thing on a shared machine that grows without bound, so clean up after yourself:
+
+- Work in an ovnfs checkout (one per task). Once its PR merges, remove it: `ovnfs rm --force <name>` (squash merges
+  leave the branch commits unreachable, hence `--force`). Agents usually stop at a green PR before it merges, so start
+  every task by running `just prune-checkouts`, which removes this repository's checkouts whose PR merged at their
+  current head and that hold no other work.
+- The dev shell (`flake.nix`) deletes `target/` (or `CARGO_TARGET_DIR`) on entry once it passes 50 GB
+  (`MDK_TARGET_LIMIT_GB`); a running build or test keeps it. Reaching the limit means something built far more
+  variants than it needed: find out what instead of raising the limit.
+
 ## Landing changes
 
 Every change reaches `master` through a reviewed, signed squash PR; nobody pushes directly to `master` and there is
