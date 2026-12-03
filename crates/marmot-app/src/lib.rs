@@ -251,6 +251,10 @@ pub use client::AppClient;
 #[cfg(not(feature = "test-support"))]
 pub(crate) use client::AppClient;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use groups::decode_received_event;
+
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a
 /// downstream crate's tests read zero here even after a worker published.
@@ -2297,6 +2301,21 @@ impl MarmotApp {
     pub async fn client(&self, label: &str) -> Result<AppClient, AppError> {
         self.client_with_relay_plane(label, &self.direct_client_relay_plane(), None)
             .await
+    }
+
+    /// Persist one synthetic app event into the account's SQLCipher app storage
+    /// for offline FFI/media boundary tests and fuzz harnesses.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn record_app_event_for_test(
+        &self,
+        label: &str,
+        event: &storage_sqlite::StoredAppEvent,
+    ) -> Result<(), AppError> {
+        self.account_storage(label)?
+            .app_storage()
+            .record_app_event(event)?;
+        Ok(())
     }
 
     /// Run one sync pass for the account on a client this call opens, owns

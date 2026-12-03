@@ -1,0 +1,70 @@
+# marmot-fuzz
+
+Bounded native fuzzing harnesses, synthetic regression corpora, and local triage tooling for MDK's untrusted-input parsing and ingest boundaries.
+
+## Targets
+
+| Target | Seam | Exercised entrypoints |
+| --- | --- | --- |
+| `nostr_peeler` | `transport-nostr-peeler` | `NostrTransportEvent` JSON/tag/hex conversions, `NostrMlsPeeler::{prepare_group_message, peel_group_message, wrap_group_message}`, `NostrInboxSealer::{open_account_gift_wrap, unseal_with_provenance, seal_welcome, sealed_welcome_event_len}` |
+| `mls_ingest` | `cgka-engine` | `openmls_projection::{project_mls_message, replay_openmls_messages, materialize_openmls_candidate_paths, canonicalize_openmls_batch, canonicalize_stored_openmls_messages}`, `StoredMessagePayload::decode`, `Engine::{ingest_with_audit_context, retry_deferred_peels, advance_convergence_inputs}` |
+| `marmot_media_events` | `marmot-app` | `parse_media_attachment`, `media_attachment_from_imeta_tag`, `media_attachment_outcomes_from_tags`, `media_attachment_outcomes_from_media_json`, `MediaAttachmentReference::build_imeta_tag`, `decode_received_event` |
+| `uniffi_media` | `marmot-uniffi` | `parse_media_imeta_tag`, `TimelineMessageRecordFfi::from`, `TimelineReplyPreviewFfi::from`, `MediaAttachmentReferenceFfi::{try_from, into}`, `MediaAttachmentOutcomeFfi::from`, `verify_public_nostr_event_json` |
+
+## Resource bounds and privacy rules
+
+Every target enforces hard per-input caps before reaching decoders:
+
+- Max input bytes: `65_536` (`64 KiB`)
+- Max collection elements (tags, relays, JSON elements): `64`
+- Max JSON nesting depth: `16`
+- Max multi-step sequence length: `32`
+- Max campaign worker threads: `2`, max campaign budget per target: `180s`
+
+Harnesses use only synthetic keys, synthetic timestamps, in-memory/temp restrictive storage (`0700` dirs / `0600` files via `fs-private`), and zero network calls. Corpus inputs and triage reports must never contain real accounts, keys, IDs, pubkeys, relay URLs, plaintext, or ciphertext; URLs in corpora are restricted to `.example`, `.invalid`, `.test`, or synthetic loopback/non-public IP literal fixtures.
+
+## Common commands
+
+Replay all checked-in seeds and regression fixtures (requires `ODIN` when building `marmot-markdown` transitively):
+
+```sh
+cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- replay --target all
+cargo nextest run -p marmot-fuzz --locked
+```
+
+Run a bounded mutation campaign against one target or all targets:
+
+```sh
+cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- \
+  fuzz --target nostr_peeler --iterations 10000 --max-seconds 120 --jobs 2 --seed 1476
+```
+
+Run the corpus privacy and size check:
+
+```sh
+cargo run --locked -p marmot-fuzz --bin marmot-fuzz -- privacy-check --path fuzz/corpus
+```
+
+## Crash triage and regression promotion
+
+Given a failing input file `<crash-file>`:
+
+```sh
+./fuzz/scripts/triage.sh <target> <crash-file> <regression-slug>
+```
+
+The script runs:
+
+1. Delta-debugging minimization (`marmot-fuzz minimize`) using fresh subprocess replays (`replay-one`) so out-of-process state cannot mask a failure.
+2. Fresh-process reproduction verification on the minimized artifact.
+3. Privacy and size gate verification (`marmot-fuzz privacy-check`).
+4. Prints the staged artifact path so a developer can fix the underlying bug and promote the minimized synthetic reproducer into `fuzz/corpus/<target>/regressions/<regression-slug>.bin` alongside a deterministic unit test.
+
+## Why a single stable-Rust engine
+
+`marmot-fuzz` runs as a single stable-Rust, offline `--locked` fuzzing engine without nightly dependencies:
+
+- `rust-toolchain.toml` pins stable Rust `1.97.1`.
+- Root builds forbid unlocked nightly `Cargo.lock` drift.
+- The 15-minute nightly workflow (`.github/workflows/fuzz-nightly.yml`) relies on warm `shared-key: rust-test` stable cache reuse from `.github/workflows/ci.yml`.
+- Both 10,000-iteration campaigns (with killable worker subprocesses) and out-of-process delta-debugging minimization run deterministically offline without nightly toolchains.

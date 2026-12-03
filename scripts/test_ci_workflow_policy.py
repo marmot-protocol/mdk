@@ -2157,6 +2157,7 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(gate.returncode == 0, gate_ok)
 
 
+<<<<<<< HEAD
 class SanitizersNightlyPolicyTests(unittest.TestCase):
     def test_sanitizers_nightly_is_scheduled_read_only_and_no_rust_cache(self) -> None:
         workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
@@ -2289,6 +2290,36 @@ class WorkflowYamlSyntaxTests(unittest.TestCase):
             with unittest.mock.patch.dict(sys.modules, {"yaml": FakeYamlModule}):
                 with self.assertRaises(ValueError):
                     _parse_workflow_yaml([bad_path])
+
+
+class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
+    def test_fuzz_nightly_workflow_enforces_least_privilege_bounds_and_no_secrets(self):
+        workflow = (ROOT / ".github/workflows/fuzz-nightly.yml").read_text()
+        self.assertNotIn("pull_request:", workflow)
+        self.assertIn("  schedule:", workflow)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("write", workflow)
+        self.assertIn("timeout-minutes: 15", workflow)
+        self.assertIn("          save-if: false", workflow)
+        self.assertIn("          shared-key: rust-test", workflow)
+        self.assertIn("--jobs 2", workflow)
+        self.assertIn("timeout 60", workflow)
+        self.assertIn("--max-evals 64", workflow)
+        self.assertIn("--max-seconds 45", workflow)
+        self.assertIn("retention-days: 7", workflow)
+        # Ensure dispatch inputs stay bound in env rather than interpolated in shell scripts,
+        # and reports/reproducers are staged and privacy-checked before entering $upload_root.
+        run_section = workflow.split("- name: Replay corpora and run bounded targets offline", 1)[1]
+        shell_body = run_section.split("run: |", 1)[1].split("\n      - name:", 1)[0]
+        self.assertNotIn("${{", shell_body)
+        self.assertIn('"$artifact_root/staged/reports"', shell_body)
+        self.assertIn('"$artifact_root/staged/reproducers"', shell_body)
+        self.assertNotIn('--report-out "$upload_root', shell_body)
+        self.assertNotIn('--report-out "${upload_root}', shell_body)
+        self.assertNotIn('--output "$upload_root', shell_body)
+        self.assertNotIn('--output "${upload_root}', shell_body)
 
 
 if __name__ == "__main__":

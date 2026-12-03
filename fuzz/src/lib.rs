@@ -1,0 +1,122 @@
+//! Bounded native fuzzing harnesses, synthetic regression corpora, and
+//! deterministic runner/minimization utilities for MDK.
+
+pub mod cursor;
+pub mod minimize;
+pub mod privacy;
+pub mod runner;
+pub mod targets;
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::privacy::{SanitizedFailure, classify_panic_payload, sha256_hex};
+
+/// Hard maximum untrusted byte length admitted by any fuzz target (`64 KiB`).
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+/// Hard maximum collection elements (tags, relay entries, JSON list/map items).
+pub const MAX_COLLECTION_ELEMENTS: usize = 64;
+/// Hard maximum recursion depth for structured JSON fuzz generation.
+pub const MAX_NESTING_DEPTH: usize = 16;
+/// Hard maximum multi-step message count for replay/ingest sequences.
+pub const MAX_SEQUENCE_STEPS: usize = 32;
+/// Hard maximum concurrent fuzzing worker threads per run.
+pub const MAX_WORKERS: usize = 2;
+/// Hard maximum wall-clock duration per fuzz target in seconds (`3 min`).
+pub const MAX_SECONDS_PER_TARGET: u64 = 180;
+
+/// Install a process-wide payload-free panic hook once so panics never print
+/// compared values, media refs, keys, URLs, or attacker-controlled bytes to
+/// stderr before `catch_unwind` constructs a [`SanitizedFailure`].
+pub fn install_sanitized_panic_hook() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        std::panic::set_hook(Box::new(|_info| {}));
+    });
+}
+
+/// Workspace version tag recorded in sanitized run reports.
+#[must_use]
+pub fn engine_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Identifier of each bounded parser/ingest fuzz target seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetId {
+    NostrPeeler,
+    MlsIngest,
+    MarmotMediaEvents,
+    UniffiMedia,
+}
+
+impl TargetId {
+    /// All four fuzz targets in canonical sequential order.
+    pub const ALL: [Self; 4] = [
+        Self::NostrPeeler,
+        Self::MlsIngest,
+        Self::MarmotMediaEvents,
+        Self::UniffiMedia,
+    ];
+
+    /// Canonical CLI and directory identifier for this target.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NostrPeeler => "nostr_peeler",
+            Self::MlsIngest => "mls_ingest",
+            Self::MarmotMediaEvents => "marmot_media_events",
+            Self::UniffiMedia => "uniffi_media",
+        }
+    }
+
+    /// Execute the underlying bounded fuzz target on raw input bytes.
+    pub fn run(self, data: &[u8]) {
+        match self {
+            Self::NostrPeeler => targets::fuzz_nostr_peeler(data),
+            Self::MlsIngest => targets::fuzz_mls_ingest(data),
+            Self::MarmotMediaEvents => targets::fuzz_marmot_media_events(data),
+            Self::UniffiMedia => targets::fuzz_uniffi_media(data),
+        }
+    }
+
+    /// Execute the target under `catch_unwind`, converting any panic into a
+    /// sanitized failure descriptor containing no payload or secret material.
+    pub fn run_caught(self, data: &[u8]) -> Result<(), SanitizedFailure> {
+        let clamped_len = data.len().min(MAX_INPUT_BYTES);
+        let bounded = &data[..clamped_len];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run(bounded);
+        }));
+        match result {
+            Ok(()) => Ok(()),
+            Err(payload) => Err(SanitizedFailure {
+                input_sha256: sha256_hex(bounded),
+                input_len: bounded.len(),
+                error_class: classify_panic_payload(&*payload),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for TargetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TargetId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "nostr_peeler" | "nostr-peeler" => Ok(Self::NostrPeeler),
+            "mls_ingest" | "mls-ingest" => Ok(Self::MlsIngest),
+            "marmot_media_events" | "marmot-media-events" => Ok(Self::MarmotMediaEvents),
+            "uniffi_media" | "uniffi-media" => Ok(Self::UniffiMedia),
+            other => Err(format!(
+                "unknown fuzz target '{other}' (expected nostr_peeler, mls_ingest, marmot_media_events, or uniffi_media)"
+            )),
+        }
+    }
+}

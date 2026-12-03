@@ -128,6 +128,7 @@ SPECIALIST_EXACT_PATHS = {
     ".github/workflows/bindings-profile.yml",
     ".github/workflows/bindings-profile-measurement.yml",
     ".github/workflows/convergence-hardening.yml",
+    ".github/workflows/fuzz-nightly.yml",
     ".github/workflows/sanitizers-nightly.yml",
     ".github/workflows/simulator-nightly.yml",
     "Dockerfile.convergence-campaign",
@@ -197,6 +198,7 @@ def _is_recognized_specialist_path(path: str) -> bool:
         _crate_name(path) in CLASSIFIED_WORKSPACE_CRATES
         or path in ROOT_BUILD_PATHS
         or path in SPECIALIST_EXACT_PATHS
+        or path.startswith("fuzz/")
         or path.startswith("formal/tamarin/")
         or path.startswith("formal/pairing/")
         or path.startswith("formal/liveness/")

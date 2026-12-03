@@ -1,0 +1,183 @@
+name: Fuzz Nightly
+
+on:
+  schedule:
+    # Nightly bounded parser fuzzing (UTC).
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target to fuzz (all, nostr_peeler, mls_ingest, marmot_media_events, uniffi_media)
+        required: false
+        type: string
+        default: all
+      iterations:
+        description: Maximum bounded iterations per target
+        required: false
+        type: string
+        default: "10000"
+      max_seconds:
+        description: Hard per-target time cap in seconds (<= 180)
+        required: false
+        type: string
+        default: "120"
+      seed:
+        description: Deterministic campaign seed
+        required: false
+        type: string
+        default: "1476"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  fuzz-nightly:
+    name: Bounded Parser Fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Odin
+        uses: ./.github/actions/setup-odin
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          save-if: false
+          shared-key: rust-test
+
+      - name: Build bounded fuzzer binary
+        run: |
+          set -euo pipefail
+          cargo build --locked -p marmot-fuzz --bin marmot-fuzz
+
+      - name: Replay corpora and run bounded targets offline
+        id: fuzz_run
+        env:
+          INPUT_TARGET: ${{ inputs.target || 'all' }}
+          INPUT_ITERATIONS: ${{ inputs.iterations || '10000' }}
+          INPUT_MAX_SECONDS: ${{ inputs.max_seconds || '120' }}
+          INPUT_SEED: ${{ inputs.seed || '1476' }}
+          CARGO_NET_OFFLINE: "true"
+          HTTP_PROXY: http://127.0.0.1:0
+          HTTPS_PROXY: http://127.0.0.1:0
+          NO_PROXY: ""
+        run: |
+          set -euo pipefail
+          umask 077
+
+          upload_root="${RUNNER_TEMP}/fuzz-upload"
+          artifact_root="${RUNNER_TEMP}/fuzz-artifacts"
+          staged_reports="$artifact_root/staged/reports"
+          staged_reproducers="$artifact_root/staged/reproducers"
+          install -d -m 700 \
+            "$upload_root/reports" \
+            "$upload_root/reproducers" \
+            "$staged_reports" \
+            "$staged_reproducers"
+
+          staged_corpus_report="${staged_reports}/corpus-privacy.json"
+          ./target/debug/marmot-fuzz privacy-check --path fuzz/corpus --fixtures fuzz/fixtures \
+            > "$staged_corpus_report"
+          install -m 600 "$staged_corpus_report" "$upload_root/reports/corpus-privacy.json"
+
+          if [[ "$INPUT_TARGET" == "all" ]]; then
+            targets=(nostr_peeler mls_ingest marmot_media_events uniffi_media)
+          else
+            targets=("$INPUT_TARGET")
+          fi
+
+          overall_status=0
+          for target in "${targets[@]}"; do
+            staged_replay="${staged_reports}/replay-${target}.json"
+            set +e
+            ./target/debug/marmot-fuzz replay \
+              --target "$target" \
+              --report-out "$staged_replay"
+            replay_rc=$?
+            set -e
+            if [[ $replay_rc -ne 0 ]]; then
+              overall_status=1
+            fi
+            if [[ -f "$staged_replay" ]] \
+              && ./target/debug/marmot-fuzz privacy-check --report "$staged_replay" > /dev/null; then
+              install -m 600 "$staged_replay" "$upload_root/reports/replay-${target}.json"
+            else
+              overall_status=1
+            fi
+
+            staged_fuzz="${staged_reports}/fuzz-${target}.json"
+            set +e
+            ./target/debug/marmot-fuzz fuzz \
+              --target "$target" \
+              --artifact-dir "$artifact_root" \
+              --iterations "$INPUT_ITERATIONS" \
+              --max-seconds "$INPUT_MAX_SECONDS" \
+              --jobs 2 \
+              --seed "$INPUT_SEED" \
+              --report-out "$staged_fuzz"
+            fuzz_rc=$?
+            set -e
+            if [[ $fuzz_rc -ne 0 ]]; then
+              overall_status=1
+            fi
+            if [[ -f "$staged_fuzz" ]] \
+              && ./target/debug/marmot-fuzz privacy-check --report "$staged_fuzz" > /dev/null; then
+              install -m 600 "$staged_fuzz" "$upload_root/reports/fuzz-${target}.json"
+            else
+              overall_status=1
+            fi
+
+            if [[ $fuzz_rc -ne 0 ]]; then
+              shopt -s nullglob
+              for crash_file in "$artifact_root/crash-${target}-"*.bin; do
+                min_name="$(basename "${crash_file%.bin}.min.bin")"
+                staged_min="${staged_reproducers}/${min_name}"
+                if timeout 60 ./target/debug/marmot-fuzz minimize \
+                    --target "$target" \
+                    --input "$crash_file" \
+                    --output "$staged_min" \
+                    --max-evals 64 \
+                    --max-seconds 45 \
+                  && ./target/debug/marmot-fuzz privacy-check --path "$staged_min" > /dev/null; then
+                  install -m 600 "$staged_min" "$upload_root/reproducers/${min_name}"
+                else
+                  echo "::warning::skipped unverified crash reproducer for ${target}"
+                fi
+              done
+              shopt -u nullglob
+            fi
+          done
+
+          exit "$overall_status"
+
+      - name: Upload sanitized fuzz reports and minimized reproducers
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: fuzz-nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fuzz-upload
+          retention-days: 7
+          if-no-files-found: warn

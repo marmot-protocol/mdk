@@ -299,6 +299,24 @@ class ClassifyCiChangesTests(unittest.TestCase):
         self.assertFalse(lanes["run_openclaw"])
         self.assertFalse(lanes["run_installers"])
 
+    def test_fuzz_paths_run_full_and_skip_unrelated_specialist_lanes(self) -> None:
+        for path in [
+            "fuzz/src/lib.rs",
+            "fuzz/corpus/nostr_peeler/seeds/01_valid_group_event.bin",
+            ".github/workflows/fuzz-nightly.yml",
+        ]:
+            with self.subTest(path=path):
+                lanes = classify([path])
+                self.assertTrue(lanes["run_full"])
+                self.assertTrue(lanes["run_binaries"])
+                self.assertFalse(lanes["run_c"])
+                self.assertFalse(lanes["run_conformance"])
+                self.assertFalse(lanes["run_ios"])
+                self.assertFalse(lanes["run_formal"])
+                self.assertFalse(lanes["run_hermes"])
+                self.assertFalse(lanes["run_openclaw"])
+                self.assertFalse(lanes["run_installers"])
+
     def test_empty_or_manual_classification_fails_open_to_full_ci(self) -> None:
         self.assertTrue(all(classify([]).values()))
         self.assertTrue(all(classify(["README.md"], force_all=True).values()))
