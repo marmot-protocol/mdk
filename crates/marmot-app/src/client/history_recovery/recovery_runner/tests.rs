@@ -4056,20 +4056,11 @@ async fn recovery_runner_admits_nothing_newer_ahead_of_a_laggards_older_commit()
     assert!(!early.is_empty());
     assert!(early.iter().all(|(at, _)| *at <= reached));
 
-    // B takes six 10-minute deadline-reached quanta to cover the full hour,
-    // triggering durable slow-route backoff (30 s, 60 s) after the fourth;
-    // advance the paused clock across those route-backoff holds without
-    // jumping 24 h into periodic re-checks.
-    for _ in 0..20 {
-        match runner.step().await {
-            Step::Ran(_) | Step::Raced => {}
-            Step::Idle {
-                next_due: Some(due),
-            } if due < t0 + HOUR => clock.advance_to(due),
-            Step::Idle { .. } => break,
-            Step::Stopped => panic!("the runner stopped"),
-        }
-    }
+    // B takes six healthy progressing 10-minute deadline-reached quanta to
+    // cover the full hour: progressing deadline quanta demote behind smaller
+    // groups without inserting sleep backoff, so the loop drains continuously
+    // with zero clock jumps.
+    while matches!(runner.step().await, Step::Ran(_) | Step::Raced) {}
     let behind = host.behind.lock().unwrap().clone();
     assert!(
         behind
@@ -7602,11 +7593,10 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
     bg_handle.shutdown();
     bg_task.await.unwrap();
 
-    // 4. Slow quanta #3 and #4 enter durable exponential route backoff at 4
-    //    consecutive slow quanta (`next_attempt_at_seconds = now + 30`).
+    // 4a. Healthy progressing `DeadlineReached` quanta keep `slow_route`
+    //     demoted at streak >= 4 WITHOUT engaging sleep backoff, so a busy
+    //     group drains continuously when nothing else is waiting.
     *host.routes.lock().unwrap() = vec![slow_runner_route.clone()];
-    // Reset `slow_route` pacing to streak = 2 cleanly so the spawned lane's
-    // aborted/completed slice doesn't skew exact streak count.
     account.app.rearm_all_recovery_units().unwrap();
     let (mut owner2, _handle2) = runner(&host, policy);
     for expected_streak in 1..=4 {
@@ -7618,20 +7608,110 @@ async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane(
             .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
             .unwrap();
         assert_eq!(sched.pacing.slow_streak, expected_streak);
+        assert_eq!(
+            sched.pacing.backoff_step, 0,
+            "progressing DeadlineReached quanta must demote without imposing sleep backoff"
+        );
+        assert_eq!(sched.pacing.next_attempt_at_seconds, 0);
+    }
+    assert!(
+        account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap()
+            .is_demoted(&policy.unit)
+    );
+    // Step 5 runs immediately with zero sleep backoff while idle.
+    let step5 = ran(owner2.step().await);
+    assert_eq!(step5.key.route, slow_route);
+    assert_eq!(step5.outcome, Outcome::Advanced);
+
+    // 4b. True low-yield quanta (`fetched_bytes >= slow_route_low_yield_bytes`
+    //     with `< slow_route_low_yield_max_new_seconds` covered) engage
+    //     durable exponential route backoff once `slow_streak >= 4`, AND
+    //     opening the group's conversation window (`route.window = true`)
+    //     immediately bypasses that route backoff.
+    let low_yield_route = group(4);
+    let low_yield_relay = ModelRelay::new(RELAY, caps(500, false))
+        .reading_before_reply(2_048)
+        .build();
+    let low_yield_account = super::tests::account();
+    let low_yield_floor = t0 - 300;
+    low_yield_account.goal(&low_yield_route, low_yield_floor);
+    let mut low_yield_runner_route = required(&low_yield_route, &[RELAY]);
+    low_yield_runner_route.group_id = Some(vec![4u8; 16]);
+    let low_yield_host = TestHost::new(
+        &low_yield_account,
+        &clock,
+        vec![low_yield_runner_route.clone()],
+        &[&low_yield_relay],
+    );
+    low_yield_host.tails.stand(&low_yield_route, RELAY, t0);
+    let mut low_yield_policy = policy;
+    low_yield_policy.quantum = Duration::from_secs(10);
+    low_yield_policy.request_timeout = Duration::from_secs(5);
+    low_yield_policy.sweep.initial_delta = 30;
+    low_yield_policy.sweep.max_delta = 30;
+    low_yield_policy.slow_route_low_yield_bytes = 1_024;
+    low_yield_policy.slow_route_low_yield_max_new_seconds = 60;
+    low_yield_policy.unit.slow_route_backoff_streak = 4;
+    // Leave only 30s uncovered per run so each quantum covers 30s (< 60s) while
+    // reading >= 1_024 bytes -> low-yield `Slow`.
+    let (mut ly_runner, _ly_h) = runner(&low_yield_host, low_yield_policy);
+    for expected_streak in 1..=4 {
+        low_yield_account.live_boundary(&low_yield_route, RELAY, low_yield_floor, t0 - 31);
+        low_yield_account
+            .app
+            .uncover_recovery_coverage(
+                std::slice::from_ref(&low_yield_route),
+                t0 - 30,
+                storage_sqlite::CopyFloorReason::Loss,
+            )
+            .unwrap();
+        let ran_ly = ran(ly_runner.step().await);
+        assert_eq!(ran_ly.key.route, low_yield_route);
+        let sched = low_yield_account
+            .app
+            .recovery_route_schedule(&low_yield_route, &low_yield_policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(sched.pacing.slow_streak, expected_streak);
         if expected_streak < 4 {
             assert_eq!(sched.pacing.backoff_step, 0);
         } else {
             assert_eq!(sched.pacing.backoff_step, 1);
             assert_eq!(
                 sched.pacing.next_attempt_at_seconds,
-                clock.now() + policy.unit.slow_route_backoff_base_seconds
+                clock.now() + low_yield_policy.unit.slow_route_backoff_base_seconds
             );
         }
     }
-    let next_due = idle(owner2.step().await).expect("route backoff must schedule wake");
+    // Reopen debt while backed off: background runner idles until backoff expires.
+    low_yield_account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&low_yield_route),
+            t0 - 30,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let next_due = idle(ly_runner.step().await).expect("low-yield route backoff schedules wake");
     assert_eq!(
         next_due,
-        clock.now() + policy.unit.slow_route_backoff_base_seconds
+        clock.now() + low_yield_policy.unit.slow_route_backoff_base_seconds
+    );
+
+    // Opening the conversation window (`window = true`) immediately bypasses
+    // the route backoff so the active chat never stalls.
+    let mut open_window_route = low_yield_runner_route.clone();
+    open_window_route.window = true;
+    *low_yield_host.routes.lock().unwrap() = vec![open_window_route];
+    let window_ran = ran(ly_runner.step().await);
+    assert_eq!(window_ran.key.route, low_yield_route);
+    assert_eq!(window_ran.outcome, Outcome::Advanced);
+    assert!(
+        low_yield_account
+            .debt(&low_yield_route, RELAY, t0 - 1)
+            .is_empty()
     );
 
     // 5. `Inbox` is exempt from slow-route demotion and backoff even after 4
@@ -7771,9 +7851,6 @@ async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
     byte_policy.request_timeout = Duration::from_secs(5);
     byte_policy.unit.max_route_attempts_per_hour = 100;
     let (mut byte_runner, _h) = runner(&host, byte_policy);
-    // Run 1 slice on `noisy_bytes` (60s covered, 60s left; 2_048 bytes read).
-    // Stop after 1 slice by setting `noisy_bytes` to 2 slices with `latency = 400ms`
-    // or simply check after the quantum completes and reopen fresh debt on `noisy_bytes`.
     assert_eq!(ran(byte_runner.step().await).key.route, noisy_bytes);
     let byte_sched = account
         .app
@@ -7814,4 +7891,110 @@ async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
     assert!(account.debt(&healthy_b, RELAY, t0 - 1).is_empty());
     let paused_due = idle(byte_runner.step().await).expect("paused noisy_bytes schedules rolloff");
     assert_eq!(paused_due, byte_sched.paused_until_seconds.unwrap());
+
+    // Opening `noisy_bytes`'s conversation window (`window = true`) bypasses
+    // its per-route hourly byte pause immediately so the user's open chat drains.
+    let mut open_noisy = required(&noisy_bytes, &[OTHER_RELAY]);
+    open_noisy.window = true;
+    *host.routes.lock().unwrap() = vec![open_noisy];
+    let ran_window = ran(byte_runner.step().await);
+    assert_eq!(ran_window.key.route, noisy_bytes);
+    assert_eq!(ran_window.outcome, Outcome::Advanced);
+    assert!(account.debt(&noisy_bytes, OTHER_RELAY, t0 - 1).is_empty());
+}
+
+/// A proven multi-`#h` quiet-sweep batch must split fetched wire bytes across
+/// routes proportionally to their demultiplexed events (preserving the exact
+/// single account total), so healthy primary route A neither spends its route
+/// byte quota nor gets classified low-yield for noisy peer B's events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    // 30s window (< 60s low-yield threshold) so peer B's large event triggers
+    // both its per-route byte cap and low-yield slow classification while
+    // primary A (0 events) remains untouched.
+    let floor = t0 - 30;
+    let healthy_primary = group(1);
+    let noisy_peer = group(2);
+
+    let big_payload = "x".repeat(2_048);
+    let peer_event = Event::new(
+        EventId::from_byte_array([0x42; 32]),
+        *PUBKEY,
+        Timestamp::from_secs(floor + 10),
+        Kind::from(GROUP_MESSAGE_KIND),
+        [Tag::parse(["h", hex::encode([2u8; 32]).as_str()]).unwrap()],
+        big_payload,
+        Signature::from_byte_array([1; 64]),
+    );
+    let peer_event_bytes = peer_event.as_json().len() as u64;
+
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .with_events(vec![peer_event])
+        .with_group_batching()
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![
+            required(&healthy_primary, &[RELAY]),
+            required(&noisy_peer, &[RELAY]),
+        ],
+        &[&relay],
+    );
+    for route in [&healthy_primary, &noisy_peer] {
+        account.goal(route, floor);
+        host.tails.stand(route, RELAY, t0);
+    }
+
+    let mut policy = test_policy();
+    policy.unit.max_route_event_bytes_per_hour = peer_event_bytes;
+    policy.unit.max_event_bytes_per_hour = peer_event_bytes * 100;
+    policy.slow_route_low_yield_bytes = peer_event_bytes;
+    policy.slow_route_low_yield_max_new_seconds = 60;
+
+    let (mut runner, _handle) = runner(&host, policy);
+    let summary = ran(runner.step().await);
+    assert_eq!(summary.key.route, healthy_primary);
+    assert_eq!(summary.quanta, 2);
+    assert_eq!(relay.batch_queries().len(), 1);
+    assert!(relay.queries().is_empty());
+
+    // Account receives the exact single batch total (no double charging).
+    let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+    assert_eq!(account_usage.event_bytes, peer_event_bytes);
+
+    // Healthy primary A (0 matched events) spends 0 route bytes and is neither
+    // paused nor marked slow.
+    let primary_sched = account
+        .app
+        .recovery_route_schedule(&healthy_primary, &policy.unit, clock.now())
+        .unwrap();
+    assert_eq!(
+        primary_sched.paused_until_seconds, None,
+        "healthy primary A must not inherit noisy peer B's batched bytes"
+    );
+    assert_eq!(
+        primary_sched.pacing.slow_streak, 0,
+        "healthy primary A must not be classified low-yield for peer B's events"
+    );
+
+    // Noisy peer B receives all batched bytes -> pauses at its route byte cap
+    // AND increments `slow_streak` for low-yield `< 60s` coverage.
+    let peer_sched = account
+        .app
+        .recovery_route_schedule(&noisy_peer, &policy.unit, clock.now())
+        .unwrap();
+    assert!(
+        peer_sched
+            .paused_until_seconds
+            .is_some_and(|until| until > clock.now()),
+        "noisy peer B must be charged its demultiplexed batched bytes"
+    );
+    assert_eq!(
+        peer_sched.pacing.slow_streak, 1,
+        "noisy peer B must be classified low-yield from its own demultiplexed bytes"
+    );
 }

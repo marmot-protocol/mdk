@@ -162,28 +162,20 @@ pub enum RecoveryRoutePacingUpdate {
     /// refusals, or exempt routes).
     #[default]
     Unchanged,
-    /// The quantum was slow or low-yield: increment `slow_streak` and advance
-    /// exponential route backoff once `slow_route_backoff_streak` is reached.
+    /// The quantum hit its deadline while still making healthy forward
+    /// progress (not low-yield): increment `slow_streak` so the route demotes
+    /// behind smaller healthy groups and caps to one concurrent relay lane,
+    /// without engaging exponential sleep backoff (clears any prior sleep
+    /// backoff so a recovering backfill drains at full speed when nothing else
+    /// is waiting).
+    DemoteOnly,
+    /// The quantum made no progress or was low-yield: increment `slow_streak`
+    /// and advance exponential route backoff once `slow_route_backoff_streak`
+    /// is reached.
     Slow,
     /// The quantum finished cleanly with healthy progress or nothing owed:
     /// clear `slow_streak`, `backoff_step`, and `next_attempt_at_seconds`.
     Reset,
-}
-
-impl RecoveryRoutePacingUpdate {
-    /// Default pacing transition derived solely from a debt quantum's outcome
-    /// (used by callers without deadline/byte telemetry).
-    pub fn from_debt_outcome(outcome: RecoveryUnitOutcome) -> Self {
-        match outcome {
-            RecoveryUnitOutcome::NoProgress => Self::Slow,
-            RecoveryUnitOutcome::Advanced | RecoveryUnitOutcome::NothingOwed => Self::Reset,
-            RecoveryUnitOutcome::Unreachable
-            | RecoveryUnitOutcome::RateLimited
-            | RecoveryUnitOutcome::Refused
-            | RecoveryUnitOutcome::Unanswered
-            | RecoveryUnitOutcome::LocalFailure => Self::Unchanged,
-        }
-    }
 }
 
 /// Durable slow-route pacing state for one group route.
@@ -1136,6 +1128,12 @@ fn route_budget_add_tx(
 
 /// Update one group route's slow-route pacing row inside the caller's
 /// transaction. `Inbox` routes are exempt.
+///
+/// Pacing is intentionally keyed per route (aggregating across the route's
+/// relays) so a slow multi-relay group demotes promptly and a clean finish on
+/// a healthy relay clears it; progressing multi-quantum backfills use
+/// [`RecoveryRoutePacingUpdate::DemoteOnly`] so they stay demoted without
+/// sleeping.
 fn apply_route_pacing_tx(
     conn: &Connection,
     route: &TransportReconciliationRoute,
@@ -1158,7 +1156,7 @@ fn apply_route_pacing_tx(
             .storage()?;
             Ok(())
         }
-        RecoveryRoutePacingUpdate::Slow => {
+        RecoveryRoutePacingUpdate::DemoteOnly | RecoveryRoutePacingUpdate::Slow => {
             let current: Option<(i64, i64)> = conn
                 .query_row_cached(
                     "SELECT slow_streak, backoff_step FROM account_recovery_route_pacing
@@ -1173,7 +1171,8 @@ fn apply_route_pacing_tx(
                 None => (0, 0),
             };
             let slow_streak = prev_streak.saturating_add(1);
-            let (backoff_step, next_attempt) = if policy.slow_route_backoff_streak > 0
+            let (backoff_step, next_attempt) = if matches!(update, RecoveryRoutePacingUpdate::Slow)
+                && policy.slow_route_backoff_streak > 0
                 && slow_streak >= policy.slow_route_backoff_streak
             {
                 let delay = doubling(
@@ -2016,7 +2015,7 @@ impl SqliteAppStorage {
             relay,
             outcome,
             saturated_second,
-            RecoveryRoutePacingUpdate::from_debt_outcome(outcome),
+            RecoveryRoutePacingUpdate::Unchanged,
             policy,
             now_seconds,
         )
@@ -2139,13 +2138,6 @@ impl SqliteAppStorage {
                     }
                 }
                 Outcome::Unreachable => {
-                    let next = now_seconds.saturating_add(policy.unreachable_retry_seconds);
-                    conn.execute_cached(
-                        "UPDATE account_recovery_units SET next_attempt_at_seconds = ?4
-                         WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
-                        params![kind, id, relay, integer(next)?],
-                    )
-                    .storage()?;
                     let streak: i64 = conn
                         .query_row_cached(
                             "UPDATE account_recovery_relays SET unreachable_streak = unreachable_streak + 1
@@ -2157,8 +2149,29 @@ impl SqliteAppStorage {
                     if count(streak)? >= policy.cooldown_after_unreachable {
                         relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
                     }
+                    match unit.state {
+                        RecoveryUnitState::Broken(reason) if unit.probe => {
+                            park_tx(&conn, &unit, reason, unit.park, Some(policy), now_seconds)?;
+                        }
+                        _ => {
+                            let next = now_seconds.saturating_add(policy.unreachable_retry_seconds);
+                            conn.execute_cached(
+                                "UPDATE account_recovery_units SET next_attempt_at_seconds = ?4
+                                 WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3",
+                                params![kind, id, relay, integer(next)?],
+                            )
+                            .storage()?;
+                        }
+                    }
                 }
-                Outcome::RateLimited => relay_cool_down_tx(&conn, relay, policy, now_seconds)?,
+                Outcome::RateLimited => {
+                    relay_cool_down_tx(&conn, relay, policy, now_seconds)?;
+                    if let RecoveryUnitState::Broken(reason) = unit.state
+                        && unit.probe
+                    {
+                        park_tx(&conn, &unit, reason, unit.park, Some(policy), now_seconds)?;
+                    }
+                }
                 Outcome::Refused => match unit.state {
                     RecoveryUnitState::Broken(_) if unit.probe => {
                         park_tx(
@@ -2917,9 +2930,25 @@ impl SqliteAppStorage {
         ))
     }
 
+    /// Clear all durable per-route slow pacing and rolling-hour route budget
+    /// rows in one transaction without touching the account-wide budget. Called
+    /// when an explicit repair finishes so repair traffic never leaves
+    /// background groups paused afterward.
+    pub fn clear_recovery_route_pacing_and_budget(&self) -> StorageResult<()> {
+        self.connection.with_transaction(|| {
+            let conn = self.lock()?;
+            conn.execute_cached("DELETE FROM account_recovery_route_pacing", [])
+                .storage()?;
+            conn.execute_cached("DELETE FROM account_recovery_route_budget", [])
+                .storage()?;
+            Ok(())
+        })
+    }
+
     /// Attempts and fetched event bytes spent by one route in the rolling hour
     /// ending now. `Inbox` is exempt and always reports zero.
-    pub fn recovery_route_usage(
+    #[cfg(test)]
+    pub(crate) fn recovery_route_usage(
         &self,
         route: &TransportReconciliationRoute,
         now_seconds: u64,

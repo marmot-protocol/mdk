@@ -177,6 +177,16 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 Some(Ok(covered)) => covered,
             };
             if let Some(end) = verdict_end(&bound, covered, report.quanta > 0) {
+                // Clear route-level pacing/budget accumulated by explicit
+                // repair so background recovery is not left throttled
+                // afterward (`account_recovery_budget` stays intact).
+                if let Some(Err(error)) = self
+                    .host
+                    .turn(|turn| turn.app.clear_recovery_route_pacing_and_budget())
+                    .await
+                {
+                    super::log_failure("repair_clear_route_pacing", error);
+                }
                 return end;
             }
         }

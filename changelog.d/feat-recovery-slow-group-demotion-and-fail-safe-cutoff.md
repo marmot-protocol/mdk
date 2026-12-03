@@ -1,10 +1,10 @@
 ### Added
 
-- Persist durable per-route slow-group pacing and rolling-hour route budgets (`account_recovery_route_pacing` and `account_recovery_route_budget`, schema migration `0236_recovery_route_pacing`, updated inside existing recovery transactions with `Inbox` and explicit `repair_full_history` exempt): group routes with consecutive slow, `DeadlineReached` (even when `newly_covered_seconds > 0`), or low-yield (`>= 1 MiB` fetched with `< 60 s` newly covered) quanta demote behind healthy background groups (class 4) after 2 slow quanta, stay excluded from quiet-sweep batching, are capped to at most 1 concurrent relay lane across relays, enter exponential backoff (`30 s` doubling to `30 min`) after 4 slow quanta, and pause only themselves at `240` quanta/hour or `128 MiB`/hour without tripping the account-wide breaker.
+- Persist durable per-route slow-group pacing and rolling-hour route budgets (`account_recovery_route_pacing` and `account_recovery_route_budget`, schema migration `0236_recovery_route_pacing`, updated inside existing recovery transactions with `Inbox`, open conversation windows, and explicit `repair_full_history` exempt, and cleared on repair exit): group routes with consecutive progressing `DeadlineReached` quanta demote behind healthy background groups (class 4) after 2 slow quanta, stay excluded from quiet-sweep batching, and are capped to at most 1 concurrent relay lane across relays without sleeping when idle; `NoProgress` or low-yield (`>= 1 MiB` fetched with `< 60 s` newly covered) quanta additionally enter exponential backoff (`30 s` doubling to `30 min`) after 4 slow quanta; proven quiet-sweep batches attribute fetched wire bytes per route from demultiplexed events while preserving the single account total; and per-route caps (`240` quanta/hour or `128 MiB`/hour) pause only the offending group without tripping the account-wide breaker.
 
 ### Changed
 
-- Cap quiet timed probes on `Broken` recovery units at `RUNNER_MAX_BROKEN_PROBES = 10` failed probes (`~6.3` days of doubling retries) before going quiescent until fresh delivery loss, explicit `repair_full_history`, or retention pruning overtakes the unit.
+- Cap quiet timed probes on `Broken` recovery units at `RUNNER_MAX_BROKEN_PROBES = 10` failed probes (`NoProgress`, `Refused`, `Unreachable`, or `RateLimited`, ~`6.3` days of doubling retries; preempted `Unanswered` / `LocalFailure` probes preserve their grant) before going quiescent until fresh delivery loss, explicit `repair_full_history`, or retention pruning overtakes the unit.
 
 ### Fixed
 

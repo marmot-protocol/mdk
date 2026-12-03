@@ -2042,6 +2042,14 @@ async fn parked_and_retired_epoch_gap_quiesces_rechecks_and_background_debt_unti
         .repair(&PassBound::within(Duration::from_secs(60)))
         .await;
     assert!(matches!(end, RepairEnd::Covered));
+    assert!(
+        account
+            .app
+            .recovery_route_schedules(&policy.unit, clock.now())
+            .unwrap()
+            .is_empty(),
+        "explicit repair must clear route-level budget and pacing on exit"
+    );
     let parked_after_repair = account
         .app
         .recovery_epoch_gap(&parked_gid)

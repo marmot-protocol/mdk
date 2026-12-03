@@ -203,7 +203,7 @@ pub(super) fn survey(
             &route.route,
             route_schedules,
             &policy.unit,
-            turn.repair_until.is_some(),
+            turn.repair_until.is_some() || route.window,
         );
         candidates.push(Candidate {
             key,
@@ -355,6 +355,7 @@ pub(super) fn begin(
         return Ok(None);
     }
     if turn.repair_until.is_none()
+        && !route.window
         && app
             .recovery_route_schedule(&key.route, &policy.unit, now)?
             .route_due_at()
@@ -462,8 +463,10 @@ fn classify_route_pacing(
         | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
         Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress => {
             let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes && !complete;
-            if report.end == SweepEnd::DeadlineReached || !moved || low_yield {
+            if !moved || low_yield {
                 RecoveryRoutePacingUpdate::Slow
+            } else if report.end == SweepEnd::DeadlineReached {
+                RecoveryRoutePacingUpdate::DemoteOnly
             } else if complete {
                 RecoveryRoutePacingUpdate::Reset
             } else {

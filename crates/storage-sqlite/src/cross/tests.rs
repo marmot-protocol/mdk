@@ -972,10 +972,12 @@ fn seed_route_recovery_state(
             .unwrap();
         app.begin_recovery_unit_attempt(&route, relay, None, now)
             .unwrap();
-        app.settle_recovery_unit(
+        app.settle_recovery_unit_with_pacing(
             &route,
             relay,
             RecoveryUnitOutcome::NoProgress,
+            None,
+            crate::RecoveryRoutePacingUpdate::Slow,
             &policy,
             now + 10,
         )

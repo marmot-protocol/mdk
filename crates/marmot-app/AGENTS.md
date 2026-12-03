@@ -1089,18 +1089,21 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   coverage ledger raises no notice: neither a broken unit's park nor a route's remainder is evidence that messages
   are missing (decided with Jeff, 2026-11-13; mdk#3308). Keep `HistoryNoticeCause::UnprovenHistory` for
   compatibility, never emitted. A broken unit probes quietly instead: every debt turn first arms the probes whose
-  time passed (`arm_due_recovery_probes(now, max_broken_probes)`, in each host's `debt_turn`), a failed probe re-parks under the same
+  time passed (`arm_due_recovery_probes(now, max_broken_probes)`, in each host's `debt_turn`), a failed probe (`NoProgress`,
+  `Refused`, `Unreachable`, or `RateLimited`, while `Unanswered`/`LocalFailure` preserve the probe grant) re-parks under the same
   revision on a doubling interval (`RUNNER_PROBE_BASE_SECS` to `RUNNER_PROBE_CAP_SECS`) for at most `RUNNER_MAX_BROKEN_PROBES` (10)
   failed probes before going quiescent until fresh loss, explicit repair, or retention pruning clears its last
   `PARKED_SPAN`, and the survey's `probe_due` wakes an idle runner only for uncapped, non-quiesced probes.
   Durable per-route slow-group pacing and rolling-hour budgets (`account_recovery_route_pacing`, `account_recovery_route_budget`,
-  migration 0236; `Inbox` and explicit `repair_full_history` exempt) isolate noisy or slow-crawling groups: settled
-  group-route quanta that hit `NoProgress`, `DeadlineReached` (even with `newly_covered_seconds > 0`), or low-yield
-  `>= 1 MiB && < 60 s` increment `slow_streak` (demoting background routes to class 4 behind healthy class 3, excluding
-  them from quiet-sweep `batch_peers`, and capping each demoted group via `InFlightLanes` to at most 1 concurrent relay
-  lane after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2`; starting exponential backoff `30 s -> 30 m` after
-  `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`), while per-route hourly caps (`240` quanta / `128 MiB`) pause only the
-  offending group route without tripping the account breaker. Parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and
+  migration 0236; `Inbox`, open conversation windows `route.window`, and explicit `repair_full_history` exempt, with repair clearing
+  route pacing/budget on exit) isolate noisy or slow-crawling groups (pacing aggregates per route across its relays): progressing
+  `DeadlineReached` quanta (`DemoteOnly`) increment `slow_streak` to demote background routes to class 4 behind healthy class 3,
+  exclude them from quiet-sweep `batch_peers`, and cap each demoted group via `InFlightLanes` to at most 1 concurrent relay lane
+  after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2` without imposing sleep backoff; `NoProgress` or low-yield (`>= 1 MiB && < 60 s`) quanta
+  (`Slow`) additionally start exponential backoff (`30 s -> 30 m`) after `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`; proven quiet-sweep
+  batches split fetched wire bytes across routes proportionally to their demultiplexed events while preserving the single account
+  total; and per-route hourly caps (`240` quanta / `128 MiB`) pause only the offending group route without tripping the account
+  breaker. Parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and
   user-dismissed (`retired = 1`) `EpochGap` groups whose `local_epoch <= stalled_epoch` are quiesced on `#h` routes
   outside explicit repair (`given_up_groups`: zero periodic/post-cooldown NIP-77 rechecks, zero background `#h` sweeps,
   excluded from `catching_up` and `live_fences` so `Inbox` replacement Welcomes and live `#h` Commits remain unfenced;

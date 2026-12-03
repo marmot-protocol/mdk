@@ -472,14 +472,17 @@ pub(super) struct BackgroundSurvey<'a> {
 }
 
 /// Durable per-route demotion flag and earliest eligible second for `route`.
-/// `Inbox` and explicit `repair_full_history` passes are always exempt.
+/// Durable demotion flag and earliest route-eligible timestamp (`0` when
+/// eligible now) for one route from `schedules`. `Inbox`, open conversation
+/// windows (`route.window`), and explicit `repair_full_history` passes are
+/// always exempt.
 pub(super) fn route_pacing_for(
     route: &TransportReconciliationRoute,
     schedules: &BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule>,
     policy: &RecoveryUnitPolicy,
-    explicit_repair: bool,
+    exempt: bool,
 ) -> (bool, u64) {
-    if explicit_repair || matches!(route, TransportReconciliationRoute::Inbox) {
+    if exempt || matches!(route, TransportReconciliationRoute::Inbox) {
         return (false, 0);
     }
     let zero_cap =
@@ -497,9 +500,10 @@ pub(super) fn route_pacing_for(
     }
 }
 
-/// Stable group identifier used to cap demoted slow groups to at most one
-/// concurrent relay lane. `Inbox` is exempt (`None`).
-pub(super) fn demoted_group_key(candidate: &Candidate) -> Option<Vec<u8>> {
+/// Stable group identifier for a group-route candidate (`None` for `Inbox`).
+/// Used to track in-flight groups so demoted slow groups stay capped to at
+/// most one concurrent relay lane across relays.
+pub(super) fn route_group_key(candidate: &Candidate) -> Option<Vec<u8>> {
     match &candidate.key.route {
         TransportReconciliationRoute::Inbox => None,
         TransportReconciliationRoute::Group(route_id) => Some(
@@ -631,7 +635,7 @@ pub(super) fn survey<'t>(
                 &route.route,
                 &route_schedules,
                 &policy.unit,
-                turn.repair_until.is_some(),
+                turn.repair_until.is_some() || route.window,
             )
         };
         // A probe is quiet: one quantum that re-parks or re-arms, never
@@ -791,7 +795,7 @@ fn is_epoch_gap(candidate: &Candidate, epoch_gap_groups: &BTreeSet<Vec<u8>>) -> 
 /// from `survey`, attaching up to `max_batch_routes - 1` overlapping quiet
 /// group-route peers on each picked relay. Demoted slow groups (`route_demoted`)
 /// are excluded from quiet-sweep batching and capped to at most one concurrent
-/// relay lane across `excluded_demoted_groups` and the lanes picked here.
+/// relay lane across `in_flight_groups` and the lanes picked here.
 ///
 /// `new_round` lets a class start a new round once each of its eligible units
 /// has been served; without it (an explicit pass) every eligible unit of every
@@ -805,7 +809,7 @@ pub(super) fn pick_many(
     now: u64,
     new_round: bool,
     excluded_relays: &BTreeSet<String>,
-    excluded_demoted_groups: &BTreeSet<Vec<u8>>,
+    in_flight_groups: &BTreeSet<Vec<u8>>,
     max_lanes: usize,
     max_batch_routes: usize,
 ) -> PickMany {
@@ -851,7 +855,7 @@ pub(super) fn pick_many(
             new_round,
             next_due,
             excluded_relays,
-            excluded_demoted_groups,
+            in_flight_groups,
             max_lanes,
         );
     }
@@ -867,7 +871,7 @@ pub(super) fn pick_many(
     }
 
     let mut busy = excluded_relays.clone();
-    let mut busy_demoted_groups = excluded_demoted_groups.clone();
+    let mut busy_groups = in_flight_groups.clone();
     let mut picked = Vec::with_capacity(max_lanes);
     while picked.len() < max_lanes {
         let mut eligible: Vec<Candidate> = all_eligible
@@ -875,8 +879,8 @@ pub(super) fn pick_many(
             .filter(|candidate| {
                 !busy.contains(&candidate.key.relay)
                     && !(candidate.route_demoted
-                        && demoted_group_key(candidate)
-                            .is_some_and(|group| busy_demoted_groups.contains(&group)))
+                        && route_group_key(candidate)
+                            .is_some_and(|group| busy_groups.contains(&group)))
             })
             .cloned()
             .collect();
@@ -960,9 +964,9 @@ pub(super) fn pick_many(
         memory.served.insert(primary.key.clone());
         busy.insert(primary.key.relay.clone());
         if primary.route_demoted
-            && let Some(group) = demoted_group_key(&primary)
+            && let Some(group) = route_group_key(&primary)
         {
-            busy_demoted_groups.insert(group);
+            busy_groups.insert(group);
         }
         picked.push(PickedWork {
             primary,
@@ -991,7 +995,7 @@ fn pick_rechecks_many(
     new_round: bool,
     mut next_due: Option<u64>,
     excluded_relays: &BTreeSet<String>,
-    excluded_demoted_groups: &BTreeSet<Vec<u8>>,
+    in_flight_groups: &BTreeSet<Vec<u8>>,
     max_lanes: usize,
 ) -> PickMany {
     let mut eligible = Vec::new();
@@ -1029,14 +1033,14 @@ fn pick_rechecks_many(
             ))
     });
     let mut busy = excluded_relays.clone();
-    let mut busy_demoted_groups = excluded_demoted_groups.clone();
+    let mut busy_groups = in_flight_groups.clone();
     let mut picked = Vec::with_capacity(max_lanes);
     for chosen in eligible {
         if picked.len() >= max_lanes {
             break;
         }
         if chosen.route_demoted
-            && demoted_group_key(&chosen).is_some_and(|group| busy_demoted_groups.contains(&group))
+            && route_group_key(&chosen).is_some_and(|group| busy_groups.contains(&group))
         {
             continue;
         }
@@ -1044,9 +1048,9 @@ fn pick_rechecks_many(
             continue;
         }
         if chosen.route_demoted
-            && let Some(group) = demoted_group_key(&chosen)
+            && let Some(group) = route_group_key(&chosen)
         {
-            busy_demoted_groups.insert(group);
+            busy_groups.insert(group);
         }
         if !new_round {
             memory.rechecks_served.insert(chosen.key.clone());
@@ -1143,6 +1147,7 @@ fn plan_unit(
     }
     if !best_effort
         && turn.repair_until.is_none()
+        && !route.window
         && app
             .recovery_route_schedule(&key.route, &policy.unit, now)?
             .route_due_at()

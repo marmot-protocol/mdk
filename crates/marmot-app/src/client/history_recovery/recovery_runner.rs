@@ -1196,7 +1196,6 @@ impl<H: RunnerHost> LaneContext<H> {
         entries: Vec<select::BegunBatchEntry>,
         audits: Vec<Option<audit::FetchAudit>>,
         staged_routes: Vec<quantum::BatchRouteStage>,
-        fetched_bytes: u64,
         started: Instant,
     ) -> LaneOutcome {
         let policy = self.policy;
@@ -1214,7 +1213,6 @@ impl<H: RunnerHost> LaneContext<H> {
             .host
             .turn(move |turn| {
                 let mut results = Vec::with_capacity(entries.len());
-                let mut remaining_bytes = fetched_bytes;
                 for (index, (((entry, staged_input), fetch_audit), raced)) in entries
                     .into_iter()
                     .zip(staged_routes)
@@ -1226,13 +1224,10 @@ impl<H: RunnerHost> LaneContext<H> {
                         turn,
                         &entry.plan,
                         &staged_input,
-                        remaining_bytes,
                         &policy,
                     );
                     match res {
                         Ok((report, outcome, after)) => {
-                            // Bytes committed on this route's transaction.
-                            remaining_bytes = 0;
                             finish_settled_debt(
                                 turn,
                                 &open,
@@ -1583,17 +1578,9 @@ impl<H: RunnerHost> LaneContext<H> {
         let (primary_entry, primary_audit, peer_keys, report, batch_suppression) = match execution {
             quantum::BatchExecution::Proven {
                 routes: staged_routes,
-                fetched_bytes,
             } => {
                 return self
-                    .settle_proven_batch(
-                        meta,
-                        entries,
-                        audits,
-                        staged_routes,
-                        fetched_bytes,
-                        started,
-                    )
+                    .settle_proven_batch(meta, entries, audits, staged_routes, started)
                     .await;
             }
             quantum::BatchExecution::FallbackToPrimary {
@@ -1920,7 +1907,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         let probe_since = self.memory.probe_since(&work.primary);
         let groups: Vec<Vec<u8>> = std::iter::once(&work.primary)
             .chain(&work.batch_peers)
-            .filter_map(select::demoted_group_key)
+            .filter_map(select::route_group_key)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -2332,7 +2319,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if available_slots == 0 {
             return PrepareExit::Idle { next_due: None };
         }
-        let excluded_demoted_groups = in_flight.group_keys();
+        let in_flight_groups = in_flight.group_keys();
         let (picked, next_due) = match select::pick_many(
             survey,
             &mut self.memory,
@@ -2340,7 +2327,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             now,
             true,
             &in_flight.relays,
-            &excluded_demoted_groups,
+            &in_flight_groups,
             available_slots,
             self.policy.max_quiet_sweep_batch_routes,
         ) {

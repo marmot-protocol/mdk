@@ -571,8 +571,10 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
     assert!(unit(&app, &parked, RELAY) == parked_before);
     assert_eq!(unit(&app, &other, OTHER).next_attempt_at_seconds, NOW + 30);
 
-    // Once due, unreachable waits on retired and probing broken units clear on
-    // reconnect too, keeping their state, probe allowance, and counters intact.
+    // Once due, unreachable waits on retired units clear on reconnect while
+    // probing broken units re-park under the finite probe budget (so a
+    // permanently unreachable relay cannot spin past `max_broken_probes`, and
+    // reconnect preserves their growing timed-probe schedule).
     settle(
         &app,
         &retired,
@@ -592,13 +594,18 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
         NOW + 90
     );
     assert_eq!(
-        unit(&app, &probing, RELAY).next_attempt_at_seconds,
-        NOW + 90
+        (
+            unit(&app, &probing, RELAY).probe,
+            unit(&app, &probing, RELAY).backoff_step,
+            unit(&app, &probing, RELAY).next_attempt_at_seconds,
+        ),
+        (false, 2, NOW + 60 + 2 * POLICY.probe_base_seconds)
     );
     // The two additional unreachable outcomes raised the preserved streak
     // from 1 -> 3, entering cooldown at NOW + 60; reconnecting at NOW + 65
     // reports that active cooldown spell without wiping it while still
-    // clearing the units' short unreachable waits.
+    // clearing the retired unit's short unreachable wait and leaving the
+    // re-parked broken probe schedule intact.
     assert_eq!(
         app.record_recovery_relay_reconnected(RELAY, &POLICY, NOW + 65)
             .unwrap(),
@@ -625,9 +632,9 @@ fn reconnect_clears_unreachable_unit_waits_but_keeps_broken_probes() {
         ),
         (
             RecoveryUnitState::Broken(RecoveryUnitBreak::NoProgress),
-            true,
-            1,
-            0,
+            false,
+            2,
+            NOW + 60 + 2 * POLICY.probe_base_seconds,
         )
     );
     assert!(unit(&app, &parked, RELAY) == parked_before);
@@ -2138,9 +2145,11 @@ fn arming_probes_touches_only_due_broken_units() {
     );
 }
 
-/// An unreachable or rate-limited probe was not answered, so it keeps its
-/// allowance; the relay's retry delay and cooldown pace it as they pace every
-/// unit on that relay.
+/// A preempted (`Unanswered`) or locally failed (`LocalFailure`) probe keeps
+/// its allowance and backoff step intact, while a failed network probe
+/// (`Unreachable` or `RateLimited`) updates relay health and re-parks under
+/// the same park revision so permanently offline or rate-limiting relays still
+/// reach `max_broken_probes`.
 #[test]
 fn an_unanswered_probe_keeps_its_allowance() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
@@ -2154,23 +2163,60 @@ fn an_unanswered_probe_keeps_its_allowance() {
         crate::CopyFloorReason::Loss,
     )
     .unwrap();
+    let unanswered = settle(
+        &app,
+        &route,
+        RELAY,
+        RecoveryUnitOutcome::Unanswered,
+        NOW + 10,
+    );
+    assert!(unanswered.probe);
+    assert_eq!(unanswered.backoff_step, 1);
+    assert_eq!(unanswered.park, park);
+
+    let local_fail = settle(
+        &app,
+        &route,
+        RELAY,
+        RecoveryUnitOutcome::LocalFailure,
+        NOW + 15,
+    );
+    assert!(local_fail.probe);
+    assert_eq!(local_fail.backoff_step, 1);
+
     let unreachable = settle(
         &app,
         &route,
         RELAY,
         RecoveryUnitOutcome::Unreachable,
-        NOW + 10,
+        NOW + 20,
     );
-    assert!(unreachable.probe);
-    assert_eq!(unreachable.next_attempt_at_seconds, NOW + 40);
+    assert!(!unreachable.probe);
+    assert_eq!(unreachable.backoff_step, 2);
+    assert_eq!(unreachable.park, park);
+    assert_eq!(
+        unreachable.next_attempt_at_seconds,
+        NOW + 20 + 2 * POLICY.probe_base_seconds
+    );
+    assert_eq!(health(&app, RELAY).unreachable_streak, 1);
+
+    // Re-arm the next timed probe and verify `RateLimited` cools the relay and
+    // re-parks under the same revision.
+    let next_due = unreachable.next_attempt_at_seconds;
+    assert_eq!(
+        app.arm_due_recovery_probes(next_due, POLICY.max_broken_probes)
+            .unwrap(),
+        1
+    );
     let limited = settle(
         &app,
         &route,
         RELAY,
         RecoveryUnitOutcome::RateLimited,
-        NOW + 40,
+        next_due,
     );
-    assert!(limited.probe);
+    assert!(!limited.probe);
+    assert_eq!(limited.backoff_step, 3);
     assert_eq!(limited.park, park);
     assert!(health(&app, RELAY).cooldown.is_some());
 }
@@ -3601,8 +3647,33 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
     assert_eq!(bulk.get(&byte_noisy_group), Some(&byte_before));
     assert_eq!(bulk.get(&healthy_group), None);
 
-    // 9. Clean reset clears slow pacing; route retirement clears that route's
-    //    budget/pacing; explicit repair clears all remaining routes.
+    // 9. `DemoteOnly` keeps the route demoted while clearing sleep backoff;
+    //    `Reset` clears slow pacing; route retirement clears that route's
+    //    budget/pacing; `clear_recovery_route_pacing_and_budget` clears all
+    //    route pacing/budget while preserving `account_recovery_budget`; and
+    //    explicit repair clears all remaining routes.
+    app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 29)
+        .unwrap();
+    app.settle_recovery_unit_with_pacing(
+        &slow_group,
+        RELAY,
+        RecoveryUnitOutcome::Advanced,
+        None,
+        RecoveryRoutePacingUpdate::DemoteOnly,
+        &policy,
+        NOW + 29,
+    )
+    .unwrap();
+    let after_demote_only = app
+        .recovery_route_schedule(&slow_group, &policy, NOW + 29)
+        .unwrap();
+    assert!(
+        after_demote_only.is_demoted(&policy),
+        "DemoteOnly must keep slow_streak >= demote threshold"
+    );
+    assert_eq!(after_demote_only.pacing.backoff_step, 0);
+    assert_eq!(after_demote_only.pacing.next_attempt_at_seconds, 0);
+
     app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 30)
         .unwrap();
     app.settle_recovery_unit_with_pacing(
@@ -3642,9 +3713,26 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
         "retiring one route must leave other routes' budgets intact"
     );
 
-    app.rearm_all_recovery_units().unwrap();
+    let account_usage_before_clear = app.recovery_account_usage(NOW + 32).unwrap();
+    assert!(account_usage_before_clear.attempts > 0);
+    app.clear_recovery_route_pacing_and_budget().unwrap();
     assert!(
         app.recovery_route_schedules(&policy, NOW + 32)
+            .unwrap()
+            .is_empty(),
+        "clear_recovery_route_pacing_and_budget must clear route pacing and budgets"
+    );
+    assert_eq!(
+        app.recovery_account_usage(NOW + 32).unwrap(),
+        account_usage_before_clear,
+        "clear_recovery_route_pacing_and_budget must preserve account_recovery_budget"
+    );
+
+    app.begin_recovery_unit_attempt(&slow_group, RELAY, None, NOW + 33)
+        .unwrap();
+    app.rearm_all_recovery_units().unwrap();
+    assert!(
+        app.recovery_route_schedules(&policy, NOW + 33)
             .unwrap()
             .is_empty(),
         "explicit repair rearm must clear all route pacing and route budgets"
@@ -3652,19 +3740,28 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
 }
 
 /// A broken unit stops arming timed probes once `max_broken_probes` failed
-/// probes have run, eliminating infinite 24h wakeups, while fresh loss and
-/// explicit repair still revive it.
+/// probes have run — across `Refused`, `NoProgress`, `Unreachable`, and
+/// `RateLimited` probe failures — eliminating infinite 24h wakeups, while
+/// fresh loss and explicit repair still revive it.
 #[test]
 fn broken_unit_stops_arming_probes_after_max_broken_probes() {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let app = storage.app_storage();
     let route_loss = group(1);
     let route_repair = group(2);
-    for route in [&route_loss, &route_repair] {
+    let route_unreachable = group(3);
+    let route_rate_limited = group(4);
+    for route in [
+        &route_loss,
+        &route_repair,
+        &route_unreachable,
+        &route_rate_limited,
+    ] {
         owing(&app, route, NOW - 1_000, (NOW - 1_000, NOW - 501));
     }
 
-    let exhaust_probes = |route: &TransportReconciliationRoute| {
+    let exhaust_probes = |route: &TransportReconciliationRoute,
+                          outcome_for: fn(u32) -> RecoveryUnitOutcome| {
         let mut current = settle(&app, route, RELAY, RecoveryUnitOutcome::Refused, NOW);
         assert!(matches!(current.state, RecoveryUnitState::Broken(_)));
         assert_eq!(current.backoff_step, 1);
@@ -3684,12 +3781,7 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
                 1,
                 "probe {probe_num} must arm when due"
             );
-            let outcome = if probe_num % 2 == 0 {
-                RecoveryUnitOutcome::NoProgress
-            } else {
-                RecoveryUnitOutcome::Refused
-            };
-            current = settle(&app, route, RELAY, outcome, due);
+            current = settle(&app, route, RELAY, outcome_for(probe_num), due);
             assert_eq!(current.backoff_step, probe_num + 1);
             assert!(!current.probe);
         }
@@ -3715,8 +3807,24 @@ fn broken_unit_stops_arming_probes_after_max_broken_probes() {
         assert!(!unit(&app, route, RELAY).probe);
     };
 
-    exhaust_probes(&route_loss);
-    exhaust_probes(&route_repair);
+    fn refused_or_no_progress(probe_num: u32) -> RecoveryUnitOutcome {
+        if probe_num.is_multiple_of(2) {
+            RecoveryUnitOutcome::NoProgress
+        } else {
+            RecoveryUnitOutcome::Refused
+        }
+    }
+    fn always_unreachable(_: u32) -> RecoveryUnitOutcome {
+        RecoveryUnitOutcome::Unreachable
+    }
+    fn always_rate_limited(_: u32) -> RecoveryUnitOutcome {
+        RecoveryUnitOutcome::RateLimited
+    }
+
+    exhaust_probes(&route_loss, refused_or_no_progress);
+    exhaust_probes(&route_repair, refused_or_no_progress);
+    exhaust_probes(&route_unreachable, always_unreachable);
+    exhaust_probes(&route_rate_limited, always_rate_limited);
 
     // 1. Fresh loss revives a capped broken unit with a probe allowance.
     app.uncover_recovery_coverage(
