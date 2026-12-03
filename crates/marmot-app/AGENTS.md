@@ -1569,11 +1569,15 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - `media-benchmarks`: internal surface for the media transport benchmarks.
 - `test-support`: makes `AppClient` and `MarmotApp::client` public for tests that drive a directly owned client
   (mdk#2782), exposes `error_kind_table` and `worker_fences` to the host crates' tests and turns on
-  `marmot-observability/test-support` (the diagnostics test fixtures and hooks). Enable it only as a dev-dependency. This crate's own dev-dependency on
-  itself turns it on, so `-p marmot-app` test runs build every integration test. Hosts reach accounts through
+  `marmot-observability/test-support` (the diagnostics test fixtures and hooks). Enable it only as a dev-dependency. The
+  integration tests in `tests/` form their own package, `marmot-app-tests` (`tests/Cargo.toml`), which turns it on; do
+  not add a self dev-dependency here, because it makes the unit-test build wait for the whole library build. Unit tests
+  reach the same items through `cfg(any(test, feature = "test-support"))` (and `any(test, feature =
+  "app-performance-telemetry")`). Integration tests gate on the linked library's features with
+  `cfg(marmot_app_feature = "...")`, never on `cfg(feature = ...)`. Hosts reach accounts through
   `MarmotAppRuntime`; `wn sync` runs its one pass through `MarmotApp::sync_account`, whose outer error is the open and
   whose inner `SyncFailure` is the pass. `AppClient` methods only tests call carry
-  `#[cfg_attr(not(feature = "test-support"), allow(dead_code))]`; delete a method no build calls.
+  `#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]`; delete a method no build calls.
 
 Background condition ownership extends `the_runtime_writes_a_due_backup`: durable pre-prepare ledger state proves
 closed/default admission, held real PUT proves current-pass settlement after false, and same-runtime worker replacement retains
@@ -1594,13 +1598,13 @@ than replaying those matrices here.
 ## Verification
 
 ```sh
-cargo test -p marmot-app
+cargo test -p marmot-app -p marmot-app-tests
 # Partial-summary cases on the production default, including live ingress:
-cargo nextest run -p marmot-app --test app -E 'test(/^partial_sync_summary::/)' --features test-support,test-policy-overrides
+cargo nextest run -p marmot-app-tests --test app -E 'test(/^partial_sync_summary::/)' --features test-policy-overrides
 # Accelerated recovery/retry scenarios (also enabled by workspace CI):
-cargo test -p marmot-app --features test-policy-overrides
+cargo test -p marmot-app -p marmot-app-tests --features test-policy-overrides
 # Opt-in OTLP exporter wire encoding and push (heavy deps behind a feature):
-cargo test -p marmot-app --features otlp-export
+cargo test -p marmot-app -p marmot-app-tests --features otlp-export
 ```
 
 Tests that require shortened production policy intervals must use

@@ -171,7 +171,7 @@ Regenerate and smoke-test bindings after API changes:
 ./crates/marmot-uniffi/xcframework-macos.sh
 ./crates/marmot-uniffi/kotlin-bindings.sh
 cargo test -p marmot-uniffi
-cargo test -p marmot-app
+cargo test -p marmot-app -p marmot-app-tests
 ```
 
 Feature builds (release artifacts enable these exporters):

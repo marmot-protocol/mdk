@@ -246,15 +246,15 @@ pub use cgka_traits::{
 // The directly owned per-account client, for tests that drive it directly.
 // Hosts reach accounts through `MarmotAppRuntime`; `wn sync` runs its one pass
 // through `MarmotApp::sync_account`.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub use client::AppClient;
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use client::AppClient;
 
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a
 /// downstream crate's tests read zero here even after a worker published.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn read_state_oracle_checks() -> u64 {
     client::read_state::oracle::checks()
@@ -2284,7 +2284,7 @@ impl MarmotApp {
     /// (including its clones and managed runtime workers). A concurrent open
     /// returns [`AppError::AccountSessionBusy`]. Drop the owning client before
     /// retrying.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn client(&self, label: &str) -> Result<AppClient, AppError> {
         self.client_with_relay_plane(label, &self.direct_client_relay_plane(), None)
             .await

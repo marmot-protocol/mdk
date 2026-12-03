@@ -660,7 +660,7 @@ impl MarmotAppRuntime {
                 edit_of_client_token,
                 crate::unix_now_seconds(),
             )?;
-            #[cfg(feature = "app-performance-telemetry")]
+            #[cfg(any(test, feature = "app-performance-telemetry"))]
             if update.is_some() {
                 let mut queue = shared
                     .local_submission_queue

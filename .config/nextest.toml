@@ -13,7 +13,7 @@
 #   2. CI runs this binary in its own dedicated job (`.github/workflows/ci.yml`,
 #      job `cli-e2e`) instead of inside the partitioned unit matrix, so the
 #      subprocess fan-out never competes for cores with the fast unit tests.
-# The serial `marmot-app::relay_runtime` suite stays on its own
+# The serial `marmot-app-tests::relay_runtime` suite stays on its own
 # `cargo test --test-threads=1` job (PR #100) and is unaffected by this.
 
 [profile.default]

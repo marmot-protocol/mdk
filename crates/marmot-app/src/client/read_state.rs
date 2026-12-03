@@ -2579,14 +2579,15 @@ pub(crate) mod oracle {
     static CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Whether this process runs the oracle: only marmot-app's own tests do.
-    /// Its unit tests always do. Its integration tests do because Cargo and
-    /// nextest start each test process with `CARGO_PKG_NAME` set to the
-    /// test's package, archived runs included. A downstream crate's tests
-    /// link this crate with `test-support` too (a dev-dependency turns it on,
-    /// and workspace feature unification turns it on for every crate built
-    /// with it), so the feature alone cannot scope the oracle. Their
-    /// processes carry their own package's name and run without it, as does
-    /// a test binary started directly, with no runner to name its package.
+    /// Its unit tests always do. Its integration tests, the `marmot-app-tests`
+    /// package, do because Cargo and nextest start each test process with
+    /// `CARGO_PKG_NAME` set to the test's package, archived runs included. A
+    /// downstream crate's tests link this crate with `test-support` too (a
+    /// dev-dependency turns it on, and workspace feature unification turns it
+    /// on for every crate built with it), so the feature alone cannot scope
+    /// the oracle. Their processes carry their own package's name and run
+    /// without it, as does a test binary started directly, with no runner to
+    /// name its package.
     pub(crate) fn enabled() -> bool {
         #[cfg(test)]
         {
@@ -2596,8 +2597,9 @@ pub(crate) mod oracle {
         {
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ENABLED.get_or_init(|| {
-                std::env::var_os("CARGO_PKG_NAME")
-                    .is_some_and(|package| package == env!("CARGO_PKG_NAME"))
+                std::env::var_os("CARGO_PKG_NAME").is_some_and(|package| {
+                    package == env!("CARGO_PKG_NAME") || package == "marmot-app-tests"
+                })
             })
         }
     }
