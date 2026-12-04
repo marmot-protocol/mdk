@@ -54,25 +54,26 @@ fn supervisor_kills_hanging_worker_and_saves_inflight_timeout_artifact() {
         corpus_dir: corpus_dir(),
         artifact_dir: artifact_dir.path().to_path_buf(),
         iterations: 100,
-        max_seconds: 2,
+        max_seconds: 5,
         workers: 2,
         seed: 1476,
     };
 
     let started = Instant::now();
-    let (report, crash_path) = run_fuzz_campaign_with_spawn(&cfg, |spec| {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--exact",
-            "hanging_worker_child",
-            "--nocapture",
-            "--ignored",
-        ])
-        .env(CHILD_ENV, "1")
-        .env(INFLIGHT_ENV, &spec.inflight_path);
-        cmd
-    })
-    .expect("supervisor cleanly terminates hanging workers");
+    let (report, crash_path) =
+        run_fuzz_campaign_with_spawn_and_hang_window(&cfg, Duration::from_secs(1), |spec| {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "hanging_worker_child",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(INFLIGHT_ENV, &spec.inflight_path);
+            cmd
+        })
+        .expect("supervisor cleanly terminates hanging workers");
 
     assert!(
         started.elapsed() < Duration::from_secs(30),
@@ -119,23 +120,24 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
     let spawns = AtomicUsize::new(0);
     let started = Instant::now();
 
-    let _minimized = minimize_with_command(
+    let minimized = minimize_with_command(
         b"0123456789abcdef",
         64,
-        Duration::from_secs(1),
-        Duration::from_secs(4),
+        Duration::from_secs(2),
+        Duration::from_secs(6),
         |probe_path| {
             spawns.fetch_add(1, Ordering::Relaxed);
             let mut cmd = Command::new(&exe);
             cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
                 .env(CHILD_ENV, "1")
                 .env(PROBE_ENV, probe_path)
-                .env(PROBE_MODE_ENV, "always_hang");
+                .env(PROBE_MODE_ENV, "fail_full_16_hang_smaller");
             cmd
         },
     )
     .expect("minimizer exits cleanly with confirmed final verification");
 
+    assert_eq!(minimized, b"0123456789abcdef");
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "minimizer exceeded overall time budget: {:?}",
@@ -151,25 +153,37 @@ fn minimizer_stops_at_overall_budget_before_exhausting_evals() {
 #[test]
 fn minimizer_returns_error_when_budget_expires_before_final_verification() {
     let exe = std::env::current_exe().expect("resolve current test exe");
+    let spawns = AtomicUsize::new(0);
 
     let err = minimize_with_command(
         b"0123456789abcdef",
         64,
+        Duration::from_secs(10),
         Duration::from_secs(2),
-        Duration::from_secs(3),
         |probe_path| {
+            let call = spawns.fetch_add(1, Ordering::Relaxed);
+            let mode = if call == 0 {
+                "fail_immediately"
+            } else {
+                "always_hang"
+            };
             let mut cmd = Command::new(&exe);
             cmd.args(["--exact", "hanging_probe_child", "--nocapture", "--ignored"])
                 .env(CHILD_ENV, "1")
                 .env(PROBE_ENV, probe_path)
-                .env(PROBE_MODE_ENV, "always_hang");
+                .env(PROBE_MODE_ENV, mode);
             cmd
         },
     )
     .expect_err("expired final verification budget must return Err");
 
+    assert_eq!(
+        spawns.load(Ordering::Relaxed),
+        2,
+        "expected initial probe plus final verification probe"
+    );
     assert!(
-        err.contains("final verification") || err.contains("expired"),
+        err.contains("final verification"),
         "expected final verification expiry error, got: {err}"
     );
 }
@@ -908,7 +922,11 @@ fn worker_exit_zero_requires_valid_result_and_distinguishes_host_io_error() {
 fn supervisor_distinguishes_startup_cutoff_from_zero_byte_input_timeout() {
     let exe = std::env::current_exe().expect("resolve current test exe");
 
-    for startup_mode in ["startup_no_inflight", "startup_zero_progress_no_inflight"] {
+    for startup_mode in [
+        "startup_no_inflight",
+        "startup_zero_progress_no_inflight",
+        "hang_on_zero_byte_input",
+    ] {
         let artifact_dir = tempfile::Builder::new()
             .prefix("marmot-fuzz-startup-cutoff-")
             .tempdir()
@@ -936,10 +954,10 @@ fn supervisor_distinguishes_startup_cutoff_from_zero_byte_input_timeout() {
             .env(WORKER_MODE_ENV, startup_mode);
             cmd
         })
-        .expect("startup cutoff returns clean report instead of false timeout crash");
+        .expect("cutoff before per-input hang window returns clean report");
         assert_eq!(
             report.status, "ok",
-            "startup mode {startup_mode} must not report failure: {:?}",
+            "mode {startup_mode} must not report failure before per_input_timeout: {:?}",
             report.failure
         );
         assert!(report.failure.is_none());
@@ -961,25 +979,26 @@ fn supervisor_distinguishes_startup_cutoff_from_zero_byte_input_timeout() {
         corpus_dir: corpus_dir(),
         artifact_dir: zero_byte_artifact_dir.path().to_path_buf(),
         iterations: 10,
-        max_seconds: 2,
+        max_seconds: 5,
         workers: 1,
         seed: 1476,
     };
-    let (report, crash_path) = run_fuzz_campaign_with_spawn(&zero_cfg, |spec| {
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "--exact",
-            "progress_worker_child",
-            "--nocapture",
-            "--ignored",
-        ])
-        .env(CHILD_ENV, "1")
-        .env(INFLIGHT_ENV, &spec.inflight_path)
-        .env(PROGRESS_ENV, &spec.progress_path)
-        .env(WORKER_MODE_ENV, "hang_on_zero_byte_input");
-        cmd
-    })
-    .expect("zero-byte active candidate timeout saves reproducer");
+    let (report, crash_path) =
+        run_fuzz_campaign_with_spawn_and_hang_window(&zero_cfg, Duration::from_secs(1), |spec| {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "progress_worker_child",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(INFLIGHT_ENV, &spec.inflight_path)
+            .env(PROGRESS_ENV, &spec.progress_path)
+            .env(WORKER_MODE_ENV, "hang_on_zero_byte_input");
+            cmd
+        })
+        .expect("zero-byte active candidate exceeding hang window saves reproducer");
     assert_eq!(report.status, "failed");
     let failure = report
         .failure
@@ -1100,6 +1119,18 @@ fn hanging_probe_child() {
     }
     match mode.as_str() {
         "always_hang" => block_until_killed(),
+        "fail_immediately" => {
+            eprintln!("replay-one failed: target=nostr_peeler class=panic_runtime");
+            std::process::exit(i32::from(EXIT_CODE_TARGET_FAILURE));
+        }
+        "fail_full_16_hang_smaller" => {
+            let bytes = std::fs::read(&probe_path).expect("read probe bytes");
+            if bytes == b"0123456789abcdef" {
+                eprintln!("replay-one failed: target=nostr_peeler class=panic_runtime");
+                std::process::exit(i32::from(EXIT_CODE_TARGET_FAILURE));
+            }
+            block_until_killed();
+        }
         "hang_on_token" => {
             let bytes = std::fs::read(&probe_path).expect("read probe bytes");
             if bytes.windows(4).any(|w| w == b"HANG") {

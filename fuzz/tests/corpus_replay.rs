@@ -33,7 +33,7 @@ use marmot_fuzz::targets::uniffi_media::{
 use marmot_fuzz::targets::{
     fuzz_marmot_media_events, fuzz_mls_ingest, fuzz_nostr_peeler, fuzz_uniffi_media,
 };
-use marmot_fuzz::{MAX_INPUT_BYTES, TargetId};
+use marmot_fuzz::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS, TargetId};
 use marmot_uniffi::{
     EncryptedMediaVersionFfi, MarmotKitError, MediaLocatorFfi, MessageTagFfi, parse_media_imeta_tag,
 };
@@ -115,15 +115,24 @@ fn mls_ingest_corpus_replay_storage_immutability_and_determinism() {
     );
     assert!(report.corpus_seeds >= 5);
 
-    // Ensure the checked-in v2 StoredMessagePayload seed carries an actual
-    // decodable MDKMP v2 envelope before mutation.
+    // Ensure the checked-in v2 StoredMessagePayload seed selects mode 0 + raw
+    // StoredMessagePayload branch and decodes cleanly before mutation.
     let v2_seed = include_bytes!("../corpus/mls_ingest/seeds/05_mode0_stored_payload_v2.bin");
-    assert!(v2_seed.len() >= 7);
-    let v2_len = usize::from(u16::from_le_bytes([v2_seed[3], v2_seed[4]]));
-    let embedded_v2 = &v2_seed[5..5 + v2_len];
+    let mut cursor = BoundedCursor::new(v2_seed);
+    assert!(
+        cursor.take_u8() % 20 <= 11,
+        "checked-in v2 seed must select wire-projection/stored-payload mode"
+    );
+    assert!(cursor.take_len(MAX_SEQUENCE_STEPS).max(1) >= 1);
+    assert_eq!(
+        cursor.take_u8() % 3,
+        2,
+        "checked-in v2 seed must select raw StoredMessagePayload branch"
+    );
+    let embedded_v2 = cursor.take_bytes(2048);
     assert!(embedded_v2.starts_with(b"MDKMP"));
     assert!(
-        StoredMessagePayload::decode(embedded_v2).is_ok(),
+        StoredMessagePayload::decode(&embedded_v2).is_ok(),
         "checked-in v2 StoredMessagePayload seed must decode before mutation"
     );
 

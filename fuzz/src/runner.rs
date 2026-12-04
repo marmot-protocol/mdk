@@ -12,7 +12,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use crate::privacy::{SanitizedFailure, SanitizedReport, is_ignored_corpus_file, sha256_hex};
+use crate::privacy::{
+    SanitizedFailure, SanitizedReport, check_corpus_bytes, is_ignored_corpus_file, sha256_hex,
+};
 use crate::{
     EXIT_CODE_CLI_OR_IO_ERROR, EXIT_CODE_TIMEOUT, MAX_INPUT_BYTES, MAX_SECONDS_PER_TARGET,
     MAX_WORKERS, TargetId, engine_version, read_file_bounded,
@@ -477,30 +479,19 @@ fn promote_timeout_failure(
     active_workers: &mut [ActiveWorker],
     stalled_idx: usize,
 ) -> Result<(SanitizedReport, Option<PathBuf>), String> {
-    let inflight_path = active_workers[stalled_idx].inflight_path.clone();
-    kill_all_active(active_workers);
-    for worker in active_workers.iter_mut() {
-        if let WorkerOutcomeRead::Valid(outcome) = read_worker_outcome(&worker.result_path) {
-            worker.iterations = worker.iterations.max(outcome.iterations);
-        }
-    }
-    let bytes = read_bounded_inflight(&inflight_path);
-    let failure = SanitizedFailure {
-        input_sha256: sha256_hex(&bytes),
-        input_len: bytes.len(),
-        error_class: "timeout".to_owned(),
-    };
-    let crash_path = save_crash_artifact(&config.artifact_dir, config.target, &failure, &bytes)?;
-    let finished_iterations: u64 = active_workers.iter().map(|w| w.iterations).sum();
-    let report = build_fuzz_report(
+    let terminations: Vec<Option<CutoffTermination>> = active_workers
+        .iter_mut()
+        .map(terminate_active_for_cutoff)
+        .collect();
+    classify_cutoff_outcomes(
         config,
         workers,
         corpus_seeds,
         started,
-        finished_iterations.max(1),
-        Some(failure),
-    );
-    Ok((report, Some(crash_path)))
+        active_workers,
+        terminations,
+        Some(stalled_idx),
+    )
 }
 
 /// Execute a bounded fuzzing campaign with a custom worker command builder,
@@ -513,9 +504,7 @@ pub fn run_fuzz_campaign_with_spawn<F>(
 where
     F: FnMut(&WorkerLaunchSpec) -> Command,
 {
-    let max_seconds = config.max_seconds.clamp(1, MAX_SECONDS_PER_TARGET);
-    let per_input_timeout =
-        Duration::from_secs(DEFAULT_PER_INPUT_TIMEOUT_SECS).min(Duration::from_secs(max_seconds));
+    let per_input_timeout = Duration::from_secs(DEFAULT_PER_INPUT_TIMEOUT_SECS);
     run_fuzz_campaign_with_spawn_and_hang_window(config, per_input_timeout, build_command)
 }
 
@@ -541,9 +530,7 @@ where
     let corpus_seeds = seed_files.len();
     let workers = config.workers.clamp(1, MAX_WORKERS);
     let max_seconds = config.max_seconds.clamp(1, MAX_SECONDS_PER_TARGET);
-    let per_input_timeout = per_input_timeout
-        .max(Duration::from_millis(1))
-        .min(Duration::from_secs(max_seconds));
+    let per_input_timeout = per_input_timeout.max(Duration::from_millis(1));
     let per_worker_iters = divide_iterations(config.iterations.max(1), workers);
     let grace_ms = if max_seconds >= 5 { 2_000 } else { 150 };
     let soft_deadline_ms = max_seconds
@@ -707,27 +694,11 @@ where
         }
 
         if now >= hard_deadline {
-            let stalled_idx = active_workers.iter().position(|w| {
-                w.child.is_some()
-                    && has_input_in_flight(w)
-                    && (w.last_completed == 0
-                        || now.saturating_duration_since(w.last_progress_at) >= per_input_timeout)
-            });
-            if let Some(stalled_idx) = stalled_idx {
-                return promote_timeout_failure(
-                    config,
-                    workers,
-                    corpus_seeds,
-                    started,
-                    &mut active_workers,
-                    stalled_idx,
-                );
-            }
-
-            // Running workers made recent per-input progress and simply
-            // reached the campaign wall-clock bound cleanly. Preserve exit
-            // statuses from workers that exited on their own plus any late
-            // failures written before cleanup killed still-running workers.
+            // Running workers did not exceed per_input_timeout (including a
+            // recently started first input) and simply reached the campaign
+            // wall-clock bound cleanly. Preserve exit statuses from workers
+            // that exited on their own plus any late failures written before
+            // cleanup killed still-running workers.
             let terminations: Vec<Option<CutoffTermination>> = active_workers
                 .iter_mut()
                 .map(terminate_active_for_cutoff)
@@ -739,6 +710,7 @@ where
                 started,
                 &mut active_workers,
                 terminations,
+                None,
             );
         }
 
@@ -946,17 +918,17 @@ fn finalize_worker_failure(
         total_iterations.max(1),
         Some(failure),
     );
-    Ok((report, Some(crash_path)))
+    Ok((report, crash_path))
 }
 
-fn worker_aborted_failure(inflight_path: &Path) -> (SanitizedFailure, Vec<u8>) {
-    let bytes = read_bounded_inflight(inflight_path);
+fn worker_aborted_failure(inflight_path: &Path) -> Result<(SanitizedFailure, Vec<u8>), String> {
+    let bytes = read_inflight_input(inflight_path, None)?;
     let failure = SanitizedFailure {
         input_sha256: sha256_hex(&bytes),
         input_len: bytes.len(),
         error_class: "worker_aborted".to_owned(),
     };
-    (failure, bytes)
+    Ok((failure, bytes))
 }
 
 fn classify_natural_worker_exit(
@@ -971,7 +943,8 @@ fn classify_natural_worker_exit(
         }
         WorkerOutcomeRead::Valid(outcome) => {
             if let Some(failure) = outcome.failure {
-                return Ok(Some((failure, read_bounded_inflight(inflight_path))));
+                let bytes = read_inflight_input(inflight_path, Some(&failure))?;
+                return Ok(Some((failure, bytes)));
             }
             if status.success() {
                 Ok(None)
@@ -980,7 +953,7 @@ fn classify_natural_worker_exit(
                     "fuzz worker exited with CLI/IO error (exit code {EXIT_CODE_CLI_OR_IO_ERROR})"
                 ))
             } else {
-                Ok(Some(worker_aborted_failure(inflight_path)))
+                Ok(Some(worker_aborted_failure(inflight_path)?))
             }
         }
         WorkerOutcomeRead::Missing => {
@@ -991,7 +964,7 @@ fn classify_natural_worker_exit(
             } else if status.success() {
                 Err("fuzz worker exited 0 without writing a result file".to_owned())
             } else if inflight_path.exists() {
-                Ok(Some(worker_aborted_failure(inflight_path)))
+                Ok(Some(worker_aborted_failure(inflight_path)?))
             } else {
                 Err(format!(
                     "fuzz worker exited abnormally ({status}) before starting any input"
@@ -1008,7 +981,7 @@ fn classify_natural_worker_exit(
                     "fuzz worker exited 0 with invalid result file: {reason}"
                 ))
             } else if inflight_path.exists() {
-                Ok(Some(worker_aborted_failure(inflight_path)))
+                Ok(Some(worker_aborted_failure(inflight_path)?))
             } else {
                 Err(format!(
                     "fuzz worker exited abnormally ({status}) with invalid result file: {reason}"
@@ -1062,6 +1035,7 @@ fn classify_cutoff_outcomes(
     started: Instant,
     active_workers: &mut [ActiveWorker],
     terminations: Vec<Option<CutoffTermination>>,
+    fallback_timeout_idx: Option<usize>,
 ) -> Result<(SanitizedReport, Option<PathBuf>), String> {
     let mut outcome_reads: Vec<WorkerOutcomeRead> = Vec::with_capacity(active_workers.len());
     for worker in active_workers.iter_mut() {
@@ -1071,6 +1045,16 @@ fn classify_cutoff_outcomes(
         }
         outcome_reads.push(read);
     }
+
+    let stalled_still_qualifies = fallback_timeout_idx.is_some_and(|idx| {
+        matches!(
+            terminations.get(idx),
+            Some(Some(CutoffTermination::KilledBySupervisor))
+        ) && matches!(
+            outcome_reads.get(idx),
+            Some(WorkerOutcomeRead::Missing | WorkerOutcomeRead::Invalid(_))
+        )
+    });
 
     let mut late_failure: Option<(SanitizedFailure, Vec<u8>)> = None;
     let mut first_error: Option<String> = None;
@@ -1101,8 +1085,17 @@ fn classify_cutoff_outcomes(
                     if late_failure.is_none()
                         && let Some(failure) = outcome.failure
                     {
-                        let bytes = read_bounded_inflight(&active_workers[idx].inflight_path);
-                        late_failure = Some((failure, bytes));
+                        match read_inflight_input(
+                            &active_workers[idx].inflight_path,
+                            Some(&failure),
+                        ) {
+                            Ok(bytes) => late_failure = Some((failure, bytes)),
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
+                        }
                     }
                 }
                 WorkerOutcomeRead::IoError(err) => {
@@ -1122,6 +1115,23 @@ fn classify_cutoff_outcomes(
     }
 
     if let Some((failure, bytes)) = late_failure {
+        return finalize_worker_failure(
+            config,
+            workers,
+            corpus_seeds,
+            started,
+            active_workers,
+            failure,
+            &bytes,
+        );
+    }
+    if stalled_still_qualifies && let Some(stalled_idx) = fallback_timeout_idx {
+        let bytes = read_inflight_input(&active_workers[stalled_idx].inflight_path, None)?;
+        let failure = SanitizedFailure {
+            input_sha256: sha256_hex(&bytes),
+            input_len: bytes.len(),
+            error_class: "timeout".to_owned(),
+        };
         return finalize_worker_failure(
             config,
             workers,
@@ -1183,8 +1193,32 @@ fn read_worker_outcome(path: &Path) -> WorkerOutcomeRead {
     }
 }
 
-fn read_bounded_inflight(path: &Path) -> Vec<u8> {
-    read_file_bounded(path, MAX_INPUT_BYTES).unwrap_or_default()
+fn read_inflight_input(
+    path: &Path,
+    expected: Option<&SanitizedFailure>,
+) -> Result<Vec<u8>, String> {
+    let bytes = read_file_bounded(path, MAX_INPUT_BYTES + 1)
+        .map_err(|err| format!("read private inflight file {}: {err}", path.display()))?;
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(format!(
+            "private inflight file {} exceeds MAX_INPUT_BYTES ({MAX_INPUT_BYTES})",
+            path.display()
+        ));
+    }
+    if let Some(failure) = expected {
+        let actual_sha = sha256_hex(&bytes);
+        if bytes.len() != failure.input_len || actual_sha != failure.input_sha256 {
+            return Err(format!(
+                "private inflight file {} does not match worker failure digest (expected len={} sha256={}, got len={} sha256={})",
+                path.display(),
+                failure.input_len,
+                failure.input_sha256,
+                bytes.len(),
+                actual_sha,
+            ));
+        }
+    }
+    Ok(bytes)
 }
 
 fn save_crash_artifact(
@@ -1192,21 +1226,21 @@ fn save_crash_artifact(
     target: TargetId,
     failure: &SanitizedFailure,
     bytes: &[u8],
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
+    if check_corpus_bytes(bytes).is_err() {
+        return Ok(None);
+    }
     create_dir_all_private(artifact_dir).map_err(|err| {
         format!(
             "create private artifact dir {}: {err}",
             artifact_dir.display()
         )
     })?;
-    let path = artifact_dir.join(format!(
-        "crash-{}-{}.bin",
-        target.as_str(),
-        &failure.input_sha256[..16]
-    ));
+    let sha_prefix = &failure.input_sha256[..failure.input_sha256.len().min(16)];
+    let path = artifact_dir.join(format!("crash-{}-{}.bin", target.as_str(), sha_prefix));
     write_private(&path, bytes)
         .map_err(|err| format!("write crash artifact {}: {err}", path.display()))?;
-    Ok(path)
+    Ok(Some(path))
 }
 
 fn ensure_private_parent(path: &Path) -> Result<(), String> {
@@ -1396,6 +1430,7 @@ fn seam_tokens(target: TargetId) -> &'static [&'static [u8]] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy::check_report_json;
 
     #[cfg(unix)]
     fn exit_status_with_code(code: i32) -> ExitStatus {
@@ -1409,37 +1444,40 @@ mod tests {
         ExitStatus::from_raw(code as u32)
     }
 
+    fn test_worker_cfg(artifact_dir: PathBuf) -> FuzzConfig {
+        FuzzConfig {
+            target: TargetId::NostrPeeler,
+            corpus_dir: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus"),
+            artifact_dir,
+            iterations: 10,
+            max_seconds: 1,
+            workers: 1,
+            seed: 1476,
+        }
+    }
+
+    fn make_test_worker(dir: &Path, tag: &str) -> ActiveWorker {
+        ActiveWorker {
+            child: None,
+            inflight_path: dir.join(format!("{tag}-inflight.bin")),
+            progress_path: dir.join(format!("{tag}-progress.bin")),
+            result_path: dir.join(format!("{tag}-result.json")),
+            iterations: 3,
+            last_started: 3,
+            last_completed: 3,
+            last_progress_at: Instant::now(),
+        }
+    }
+
     #[test]
     fn hard_deadline_cutoff_retains_natural_exit_2_as_cli_io_error() {
         let dir = tempfile::Builder::new()
             .prefix("marmot-fuzz-cutoff-exit2-")
             .tempdir()
             .expect("create tempdir");
-        let artifact_dir = dir.path().join("artifacts");
-        let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus");
-        let cfg = FuzzConfig {
-            target: TargetId::NostrPeeler,
-            corpus_dir,
-            artifact_dir: artifact_dir.clone(),
-            iterations: 10,
-            max_seconds: 1,
-            workers: 1,
-            seed: 1476,
-        };
-        let make_worker = |tag: &str| {
-            vec![ActiveWorker {
-                child: None,
-                inflight_path: dir.path().join(format!("{tag}-inflight.bin")),
-                progress_path: dir.path().join(format!("{tag}-progress.bin")),
-                result_path: dir.path().join(format!("{tag}-result.json")),
-                iterations: 3,
-                last_started: 3,
-                last_completed: 3,
-                last_progress_at: Instant::now(),
-            }]
-        };
+        let cfg = test_worker_cfg(dir.path().join("artifacts"));
 
-        let mut exit2_workers = make_worker("exit2");
+        let mut exit2_workers = vec![make_test_worker(dir.path(), "exit2")];
         let exit2_status = exit_status_with_code(i32::from(EXIT_CODE_CLI_OR_IO_ERROR));
         let err = classify_cutoff_outcomes(
             &cfg,
@@ -1448,6 +1486,7 @@ mod tests {
             Instant::now(),
             &mut exit2_workers,
             vec![Some(CutoffTermination::ExitedOnOwn(exit2_status))],
+            None,
         )
         .expect_err("natural exit 2 right at cutoff must return CLI/IO error instead of ok");
         assert!(
@@ -1455,7 +1494,7 @@ mod tests {
             "expected CLI/IO error message, got: {err}"
         );
 
-        let mut killed_workers = make_worker("killed");
+        let mut killed_workers = vec![make_test_worker(dir.path(), "killed")];
         let (report, crash_path) = classify_cutoff_outcomes(
             &cfg,
             1,
@@ -1463,11 +1502,216 @@ mod tests {
             Instant::now(),
             &mut killed_workers,
             vec![Some(CutoffTermination::KilledBySupervisor)],
+            None,
         )
         .expect("supervisor-terminated progressing worker without failure stays clean cutoff");
         assert_eq!(report.status, "ok");
         assert!(report.failure.is_none());
         assert!(crash_path.is_none());
         assert_eq!(report.iterations, 3);
+    }
+
+    #[test]
+    fn promote_timeout_preserves_other_worker_recorded_failure_and_keeps_valid_timeout() {
+        let dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-timeout-promote-")
+            .tempdir()
+            .expect("create tempdir");
+
+        let panic_dir = dir.path().join("with-panic");
+        fs::create_dir_all(&panic_dir).expect("create panic scenario dir");
+        let w0 = make_test_worker(&panic_dir, "w0");
+        write_private(&w0.inflight_path, b"stalled-on-w0").expect("write w0 inflight");
+        let w1 = make_test_worker(&panic_dir, "w1");
+        let panic_bytes = b"panic-on-w1";
+        write_private(&w1.inflight_path, panic_bytes).expect("write w1 inflight");
+        let w1_outcome = WorkerOutcome {
+            iterations: 5,
+            failure: Some(SanitizedFailure {
+                input_sha256: sha256_hex(panic_bytes),
+                input_len: panic_bytes.len(),
+                error_class: "panic_runtime".to_owned(),
+            }),
+        };
+        write_private(
+            &w1.result_path,
+            serde_json::to_vec(&w1_outcome)
+                .expect("serialize w1 outcome")
+                .as_slice(),
+        )
+        .expect("write w1 outcome");
+
+        let mut workers = vec![w0, w1];
+        let cfg_panic = test_worker_cfg(panic_dir.join("artifacts"));
+        let (report, crash_path) = classify_cutoff_outcomes(
+            &cfg_panic,
+            2,
+            4,
+            Instant::now(),
+            &mut workers,
+            vec![
+                Some(CutoffTermination::KilledBySupervisor),
+                Some(CutoffTermination::ExitedOnOwn(exit_status_with_code(1))),
+            ],
+            Some(0),
+        )
+        .expect("late failure on worker 1 takes precedence over worker 0 timeout");
+        assert_eq!(report.status, "failed");
+        let failure = report.failure.expect("failure populated");
+        assert_eq!(failure.error_class, "panic_runtime");
+        assert_eq!(failure.input_sha256, sha256_hex(panic_bytes));
+        let artifact = crash_path.expect("panic artifact saved");
+        assert_eq!(
+            fs::read(artifact).expect("read panic artifact"),
+            panic_bytes
+        );
+
+        let timeout_dir = dir.path().join("timeout-only");
+        fs::create_dir_all(&timeout_dir).expect("create timeout scenario dir");
+        let t0 = make_test_worker(&timeout_dir, "t0");
+        write_private(&t0.inflight_path, b"stalled-on-t0").expect("write t0 inflight");
+        let t1 = make_test_worker(&timeout_dir, "t1");
+        let mut timeout_workers = vec![t0, t1];
+        let cfg_timeout = test_worker_cfg(timeout_dir.join("artifacts"));
+        let (timeout_report, timeout_crash) = classify_cutoff_outcomes(
+            &cfg_timeout,
+            2,
+            4,
+            Instant::now(),
+            &mut timeout_workers,
+            vec![
+                Some(CutoffTermination::KilledBySupervisor),
+                Some(CutoffTermination::KilledBySupervisor),
+            ],
+            Some(0),
+        )
+        .expect("stalled worker promotes to timeout when no other failure occurred");
+        assert_eq!(timeout_report.status, "failed");
+        let timeout_failure = timeout_report.failure.expect("timeout failure populated");
+        assert_eq!(timeout_failure.error_class, "timeout");
+        assert_eq!(timeout_failure.input_sha256, sha256_hex(b"stalled-on-t0"));
+        assert_eq!(
+            fs::read(timeout_crash.expect("timeout artifact saved"))
+                .expect("read timeout artifact"),
+            b"stalled-on-t0"
+        );
+
+        let clean_dir = dir.path().join("clean-exit");
+        fs::create_dir_all(&clean_dir).expect("create clean scenario dir");
+        let c0 = make_test_worker(&clean_dir, "c0");
+        let clean_outcome = WorkerOutcome {
+            iterations: 4,
+            failure: None,
+        };
+        write_private(
+            &c0.result_path,
+            serde_json::to_vec(&clean_outcome)
+                .expect("serialize clean outcome")
+                .as_slice(),
+        )
+        .expect("write clean outcome");
+        let mut clean_workers = vec![c0];
+        let cfg_clean = test_worker_cfg(clean_dir.join("artifacts"));
+        let (clean_report, clean_crash) = classify_cutoff_outcomes(
+            &cfg_clean,
+            1,
+            4,
+            Instant::now(),
+            &mut clean_workers,
+            vec![Some(CutoffTermination::ExitedOnOwn(exit_status_with_code(
+                0,
+            )))],
+            Some(0),
+        )
+        .expect("worker that exited cleanly before kill stays ok");
+        assert_eq!(clean_report.status, "ok");
+        assert!(clean_report.failure.is_none());
+        assert!(clean_crash.is_none());
+    }
+
+    #[test]
+    fn inflight_read_propagates_missing_file_verifies_digest_and_allows_empty_input() {
+        let dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-inflight-digest-")
+            .tempdir()
+            .expect("create tempdir");
+
+        let missing = dir.path().join("missing-inflight.bin");
+        let missing_err = read_inflight_input(&missing, None)
+            .expect_err("missing inflight file must propagate read error");
+        assert!(missing_err.contains("read private inflight file"));
+
+        let inflight = dir.path().join("inflight.bin");
+        write_private(&inflight, b"").expect("write empty inflight");
+        let expected_nonempty = SanitizedFailure {
+            input_sha256: sha256_hex(b"nonempty-original"),
+            input_len: b"nonempty-original".len(),
+            error_class: "panic_runtime".to_owned(),
+        };
+        let mismatch_err = read_inflight_input(&inflight, Some(&expected_nonempty))
+            .expect_err("empty inflight must not satisfy nonempty worker failure digest");
+        assert!(mismatch_err.contains("does not match worker failure digest"));
+
+        let outcome = WorkerOutcomeRead::Valid(WorkerOutcome {
+            iterations: 1,
+            failure: Some(expected_nonempty),
+        });
+        let exit_err = classify_natural_worker_exit(exit_status_with_code(1), outcome, &inflight)
+            .expect_err("digest mismatch must fail worker exit classification");
+        assert!(exit_err.contains("does not match worker failure digest"));
+
+        let ok_unverified =
+            read_inflight_input(&inflight, None).expect("empty inflight without digest succeeds");
+        assert!(ok_unverified.is_empty());
+
+        let expected_empty = SanitizedFailure {
+            input_sha256: sha256_hex(b""),
+            input_len: 0,
+            error_class: "panic_runtime".to_owned(),
+        };
+        let ok_verified = read_inflight_input(&inflight, Some(&expected_empty))
+            .expect("empty inflight matching zero-byte digest succeeds");
+        assert!(ok_verified.is_empty());
+    }
+
+    #[test]
+    fn crash_artifact_withheld_when_candidate_fails_privacy_check_while_retaining_failure() {
+        let dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-withhold-artifact-")
+            .tempdir()
+            .expect("create tempdir");
+        let artifact_dir = dir.path().join("artifacts");
+        let cfg = test_worker_cfg(artifact_dir.clone());
+        let workers = vec![make_test_worker(dir.path(), "w0")];
+        let sensitive_candidate = b"panic-with-nsec1-secret-material";
+        let failure = SanitizedFailure {
+            input_sha256: sha256_hex(sensitive_candidate),
+            input_len: sensitive_candidate.len(),
+            error_class: "panic_runtime".to_owned(),
+        };
+
+        let (report, crash_path) = finalize_worker_failure(
+            &cfg,
+            1,
+            4,
+            Instant::now(),
+            &workers,
+            failure,
+            sensitive_candidate,
+        )
+        .expect("finalize_worker_failure succeeds while withholding unsafe artifact");
+
+        assert_eq!(report.status, "failed");
+        assert!(report.failure.is_some());
+        assert!(
+            crash_path.is_none(),
+            "candidate failing privacy check must not be saved to artifact_dir"
+        );
+        assert!(
+            !artifact_dir.exists(),
+            "artifact_dir should not be created when crash artifact is withheld"
+        );
+        let serialized = serde_json::to_string(&report).expect("serialize report");
+        check_report_json(&serialized).expect("withheld-artifact report stays privacy-compliant");
     }
 }

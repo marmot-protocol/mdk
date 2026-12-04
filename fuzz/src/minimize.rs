@@ -211,9 +211,9 @@ where
     let started = Instant::now();
     let overall_deadline = started + max_duration.max(Duration::from_millis(1));
     let probe_timeout = probe_timeout.max(Duration::from_millis(1));
-    // Reserve one full probe timeout (plus small process/poll headroom when the
+    // Reserve one full probe timeout (plus process/poll headroom when the
     // budget permits) so shrinking leaves time for mandatory final verification.
-    let final_reserve = probe_timeout.saturating_add(Duration::from_millis(100).min(probe_timeout));
+    let final_reserve = probe_timeout.saturating_add(Duration::from_secs(1).min(probe_timeout));
     let shrink_deadline = overall_deadline
         .checked_sub(final_reserve)
         .unwrap_or(started);

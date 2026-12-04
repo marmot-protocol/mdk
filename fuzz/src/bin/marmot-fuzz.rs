@@ -279,10 +279,16 @@ fn run() -> Result<ExitCode, String> {
                         path.display()
                     );
                     failed = true;
+                } else if report.failure.is_some() {
+                    eprintln!(
+                        "crash artifact withheld because candidate bytes failed privacy check (target={})",
+                        t.as_str()
+                    );
+                    failed = true;
                 }
             }
             Ok(if failed {
-                ExitCode::from(1)
+                ExitCode::from(EXIT_CODE_TARGET_FAILURE)
             } else {
                 ExitCode::SUCCESS
             })
