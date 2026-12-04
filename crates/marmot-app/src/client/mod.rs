@@ -69,6 +69,8 @@ const PREPARED_MEMBER_REPORT_VERSION: u8 = 1;
 
 mod audit;
 mod audit_recovery;
+#[cfg(test)]
+pub(crate) use audit_recovery::recorded_v5_rows;
 mod audit_v5_app_update;
 pub(crate) mod audit_v5_probe;
 mod chat_history;
@@ -127,8 +129,8 @@ pub(crate) use push::{TestPushOverride, TestPushOverrideGuard};
 #[cfg(test)]
 pub(crate) use sync::epoch_stall_now_ms;
 pub(crate) use sync::{
-    CommittedSyncProgress, ConvergenceScheduleState, EpochBackfillRunOutcome, RetainedSendWake,
-    SyncMode,
+    CommittedSyncProgress, ConvergenceScheduleState, DrainCompletion, DrainYieldSignal,
+    EpochBackfillRunOutcome, RetainedSendWake, SyncMode,
 };
 
 #[cfg(test)]
@@ -1134,6 +1136,11 @@ pub struct AppClient {
     /// Native checkpoints already committed; retained across drain cancellation.
     pub(super) pending_native_sync_summary: crate::SyncSummary,
     pub(super) native_sync_deliveries: u64,
+    /// Fences native live-tail cursor promotion while an ordinary bounded drain
+    /// slice is yielded with an unsettled `state.last_transport_timestamp`
+    /// candidate (mdk#2356). Cleared only when a non-yielded ordinary
+    /// checkpoint persists.
+    pub(super) ordinary_drain_yielded_cursor_fence: bool,
     pub(crate) pending_convergence_groups: HashSet<GroupId>,
     /// Groups whose epoch-gap hold the user explicitly accepted, with the
     /// local epoch they accepted it at (mdk#2258). An acknowledgement admits
