@@ -66,7 +66,7 @@ const INTENT: &str = "LinkDevice";
 const UNLINK_INTENT: &str = "UnlinkDevice";
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_send_link_device(
+    pub(crate) fn do_send_link_device(
         &mut self,
         group_id: GroupId,
         key_package: KeyPackage,
@@ -213,7 +213,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    pub(crate) async fn do_send_unlink_device(
+    pub(crate) fn do_send_unlink_device(
         &mut self,
         group_id: GroupId,
         leaf_signature_key: Vec<u8>,

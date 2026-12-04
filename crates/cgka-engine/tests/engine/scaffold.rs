@@ -110,8 +110,8 @@ fn builder_rejects_non_mandatory_ciphersuite() {
     ));
 }
 
-#[tokio::test]
-async fn empty_engine_methods_return_typed_results() {
+#[test]
+fn empty_engine_methods_return_typed_results() {
     let mut engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
         .identity(valid_identity(b"id"))
@@ -136,14 +136,12 @@ async fn empty_engine_methods_return_typed_results() {
     )
     .encode()
     .unwrap();
-    let res = engine
-        .send(cgka_traits::engine::SendIntent::AppMessage {
-            group_id: unknown.clone(),
-            payload,
-            expected_epoch: None,
-            only_to_members: None,
-        })
-        .await;
+    let res = engine.send(cgka_traits::engine::SendIntent::AppMessage {
+        group_id: unknown.clone(),
+        payload,
+        expected_epoch: None,
+        only_to_members: None,
+    });
     assert!(matches!(
         res,
         Err(EngineError::Storage(

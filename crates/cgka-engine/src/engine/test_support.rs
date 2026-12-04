@@ -124,7 +124,7 @@ pub(crate) fn seal_and_bind(
     sealed.into_iter().map(|welcome| welcome.message).collect()
 }
 
-pub(crate) async fn join_raw(engine: &mut Engine<SqliteAccountStorage>, welcome: TransportMessage) {
+pub(crate) fn join_raw(engine: &mut Engine<SqliteAccountStorage>, welcome: TransportMessage) {
     let unsealed = PeeledMessage {
         id: welcome.id.clone(),
         group_id: None,
@@ -136,5 +136,5 @@ pub(crate) async fn join_raw(engine: &mut Engine<SqliteAccountStorage>, welcome:
         },
         origin: welcome.clone(),
     };
-    engine.join_welcome(welcome, unsealed).await.unwrap();
+    engine.join_welcome(welcome, unsealed).unwrap();
 }

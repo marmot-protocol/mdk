@@ -84,7 +84,7 @@ fn assert_received_transitions(path: &std::path::Path, id: &MessageId) {
     assert_eq!(transitions[1]["reason"], "state_update");
 }
 
-async fn application(
+fn application(
     sender: &mut cgka_engine::Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     content: &str,
@@ -105,7 +105,6 @@ async fn application(
             expected_epoch: Some(sender.epoch_pin(group_id).unwrap()),
             only_to_members: None,
         })
-        .await
         .unwrap();
     let SendResult::ApplicationMessage { msg, .. } = result else {
         panic!("expected a same-epoch application, got {result:?}");
@@ -244,8 +243,8 @@ fn collect_and_ack(
     events.extend(drained);
 }
 
-#[tokio::test]
-async fn direct_application_recovers_after_pending_output_write_failure() {
+#[test]
+fn direct_application_recovers_after_pending_output_write_failure() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("receive-output.sqlite");
     let key = SqlCipherKey::raw([0x51; 32]);
@@ -253,7 +252,7 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let audit_path = dir.path().join("receive-audit.jsonl");
     let mut bob = recording_client(b"bob-receive-output", storage.clone(), &audit_path);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
             name: "receive output atomicity".into(),
@@ -263,16 +262,15 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = result else {
         panic!("expected GroupCreated, got {result:?}");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome = welcomes.remove(0);
     let welcome_id = welcome.id.clone();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
     storage
         .delete_pending_application_events(&[welcome_id])
@@ -281,10 +279,10 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
 
     // A real peer application proves the fixture and the pending-output path
     // work before the single targeted write is refused.
-    let (healthy, healthy_payload) = application(&mut alice, &group_id, "healthy control").await;
+    let (healthy, healthy_payload) = application(&mut alice, &group_id, "healthy control");
     let healthy_id = MessageId::new(Sha256::digest(&healthy.payload).to_vec());
     assert!(matches!(
-        bob.ingest(healthy).await.unwrap(),
+        bob.ingest(healthy).unwrap(),
         IngestOutcome::Processed
     ));
     let mut control_events = Vec::new();
@@ -308,7 +306,7 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
     );
     assert_received_transitions(&audit_path, &healthy_id);
 
-    let (original, payload) = application(&mut alice, &group_id, "recover this original").await;
+    let (original, payload) = application(&mut alice, &group_id, "recover this original");
     let content_id = MessageId::new(Sha256::digest(&original.payload).to_vec());
     let before_mls = mls_rows(&observer, &group_id);
     assert!(
@@ -323,7 +321,7 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
             hex::encode(content_id.as_slice())
         ))
         .unwrap();
-    let failed = bob.ingest(original.clone()).await;
+    let failed = bob.ingest(original.clone());
     assert!(
         matches!(&failed,
             Err(EngineError::Storage(StorageError::Backend(detail)))
@@ -359,9 +357,9 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
         .execute_batch("DROP TRIGGER fail_one_application_output")
         .unwrap();
 
-    let retry = bob.ingest(original.clone()).await.unwrap();
+    let retry = bob.ingest(original.clone()).unwrap();
     eprintln!("same-engine wrapper retry: {retry:?}");
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     collect_and_ack(&mut bob, &storage, &mut events);
     observe(
         "after retry and public advance",
@@ -384,9 +382,9 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
     let mut bob = recording_client(b"bob-receive-output", storage.clone(), &audit_path);
     bob.hydrate_all_stored_groups().unwrap();
     collect_and_ack(&mut bob, &storage, &mut events);
-    let retry = bob.ingest(original.clone()).await.unwrap();
+    let retry = bob.ingest(original.clone()).unwrap();
     eprintln!("reopened wrapper retry: {retry:?}");
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     collect_and_ack(&mut bob, &storage, &mut events);
     let observer = open_observer(&path, &key);
     observe(
@@ -399,10 +397,9 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
         &before_mls,
     );
 
-    let (following, following_payload) =
-        application(&mut alice, &group_id, "following message").await;
+    let (following, following_payload) = application(&mut alice, &group_id, "following message");
     assert!(matches!(
-        bob.ingest(following).await.unwrap(),
+        bob.ingest(following).unwrap(),
         IngestOutcome::Processed
     ));
     collect_and_ack(&mut bob, &storage, &mut events);
@@ -468,8 +465,8 @@ async fn direct_application_recovers_after_pending_output_write_failure() {
     );
 }
 
-#[tokio::test]
-async fn sent_message_audit_waits_for_both_durable_rows() {
+#[test]
+fn sent_message_audit_waits_for_both_durable_rows() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sent-audit.sqlite");
     let audit_path = dir.path().join("sent-audit.jsonl");
@@ -485,15 +482,14 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = result else {
         panic!("expected a legacy founding commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let observer = open_observer(&path, &key);
 
-    let (control, _) = application(&mut alice, &group, "healthy sent control").await;
+    let (control, _) = application(&mut alice, &group, "healthy sent control");
     let control_content = MessageId::new(Sha256::digest(&control.payload).to_vec());
     assert_ne!(control.id, control_content, "exercise two distinct rows");
     for id in [&control.id, &control_content] {
@@ -526,14 +522,12 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
     )
     .encode()
     .unwrap();
-    let failed = alice
-        .send(SendIntent::AppMessage {
-            group_id: group.clone(),
-            payload,
-            expected_epoch: Some(alice.epoch_pin(&group).unwrap()),
-            only_to_members: None,
-        })
-        .await;
+    let failed = alice.send(SendIntent::AppMessage {
+        group_id: group.clone(),
+        payload,
+        expected_epoch: Some(alice.epoch_pin(&group).unwrap()),
+        only_to_members: None,
+    });
     assert!(
         matches!(&failed, Err(EngineError::Storage(StorageError::Backend(detail)))
             if detail.contains("injected second sent row failure")),
@@ -557,7 +551,7 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
     observer
         .execute_batch("DROP TRIGGER fail_second_sent_row")
         .unwrap();
-    let (retry, _) = application(&mut alice, &group, "retry this sent event").await;
+    let (retry, _) = application(&mut alice, &group, "retry this sent event");
     let retry_content = MessageId::new(Sha256::digest(&retry.payload).to_vec());
     assert_ne!(retry.id, retry_content);
     for id in [&retry.id, &retry_content] {
@@ -579,7 +573,7 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
     assert_eq!(message_rows(&observer, &group), committed);
     let mut alice = recording_client(b"alice-sent-audit", storage.clone(), &audit_path);
     alice.hydrate_all_stored_groups().unwrap();
-    let (following, _) = application(&mut alice, &group, "following sent control").await;
+    let (following, _) = application(&mut alice, &group, "following sent control");
     assert_eq!(
         storage.get_message(&following.id).unwrap().state,
         MessageState::Sent
@@ -597,7 +591,7 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
     .unwrap();
     let (message_id, content_id, operation_ref) = storage
         .with_transaction(|_| {
-            let sent = futures::executor::block_on(alice.send_with_audit_context(
+            let sent = alice.send_with_audit_context(
                 SendIntent::AppMessage {
                     group_id: group.clone(),
                     payload,
@@ -612,7 +606,7 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
                     }),
                     ..Default::default()
                 }),
-            ))?;
+            )?;
             let SendResult::ApplicationMessage { msg, .. } = sent else {
                 panic!("expected an application send inside the outer transaction");
             };
@@ -666,8 +660,8 @@ async fn sent_message_audit_waits_for_both_durable_rows() {
     }
 }
 
-#[tokio::test]
-async fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
+#[test]
+fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("nested-audit.jsonl");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -677,18 +671,17 @@ async fn welcome_state_audit_waits_for_the_callers_outermost_transaction() {
         .create_group(CreateGroupRequest {
             name: "outer audit unit".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = result else {
         panic!("expected a legacy founding Welcome");
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let id = &welcomes[0].id;
     let before = audit_transitions(&audit_path, id);
     assert_eq!(before.len(), 1);

@@ -207,8 +207,8 @@ fn build_engine_on_storage_with_registry_and_components(
         .unwrap()
 }
 
-#[tokio::test]
-async fn group_creation_retains_non_negotiable_mandatory_components() {
+#[test]
+fn group_creation_retains_non_negotiable_mandatory_components() {
     // Engine-owned components (profile + admin policy) are non-negotiable at
     // creation (mdk#746). Even when an invitee advertises exactly the mandatory
     // set — a subset of the creator's broader support — the created group still
@@ -219,7 +219,7 @@ async fn group_creation_retains_non_negotiable_mandatory_components() {
     alice_supported.insert(TEST_APP_COMPONENT);
     let mut alice = build_engine_with_components(b"alice", alice_supported);
     let mut bob = build_engine_with_components(b"bob", default_group_components());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let constructable = alice
         .constructable_capabilities(std::slice::from_ref(&bob_kp))
@@ -244,7 +244,6 @@ async fn group_creation_retains_non_negotiable_mandatory_components() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     let group = alice.group_record(&group_id).unwrap();
@@ -268,13 +267,13 @@ async fn group_creation_retains_non_negotiable_mandatory_components() {
     );
 }
 
-#[tokio::test]
-async fn constructable_capabilities_include_creator_support() {
+#[test]
+fn constructable_capabilities_include_creator_support() {
     let alice = build_engine_with_components(b"alice", default_group_components());
     let mut bob_supported = default_group_components();
     bob_supported.insert(TEST_APP_COMPONENT);
     let mut bob = build_engine_with_components(b"bob", bob_supported);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let constructable = alice
         .constructable_capabilities(std::slice::from_ref(&bob_kp))
@@ -286,13 +285,13 @@ async fn constructable_capabilities_include_creator_support() {
     );
 }
 
-#[tokio::test]
-async fn optional_initial_component_state_is_not_a_membership_requirement() {
+#[test]
+fn optional_initial_component_state_is_not_a_membership_requirement() {
     let mut alice_supported = default_group_components();
     alice_supported.insert(TEST_APP_COMPONENT);
     let mut alice = build_engine_with_components(b"alice", alice_supported);
     let mut bob = build_engine_with_components(b"bob", default_group_components());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let state = vec![0x01, 0x02, 0x03];
 
     let (group_id, _) = alice
@@ -310,7 +309,6 @@ async fn optional_initial_component_state_is_not_a_membership_requirement() {
                 data: state.clone(),
             }],
         )
-        .await
         .expect("an invitee need not support optional initial state");
 
     let group = alice.group_record(&group_id).unwrap();
@@ -326,8 +324,8 @@ async fn optional_initial_component_state_is_not_a_membership_requirement() {
     );
 }
 
-#[tokio::test]
-async fn batched_app_components_match_per_id_reads() {
+#[test]
+fn batched_app_components_match_per_id_reads() {
     const ABSENT_COMPONENT: u16 = 0x8102;
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
@@ -349,7 +347,6 @@ async fn batched_app_components_match_per_id_reads() {
                 data: state.clone(),
             }],
         )
-        .await
         .unwrap();
 
     let ids = [
@@ -378,8 +375,8 @@ async fn batched_app_components_match_per_id_reads() {
     ));
 }
 
-#[tokio::test]
-async fn group_creation_rejects_component_duplicated_across_required_and_optional_state() {
+#[test]
+fn group_creation_rejects_component_duplicated_across_required_and_optional_state() {
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -408,7 +405,6 @@ async fn group_creation_rejects_component_duplicated_across_required_and_optiona
                 data: vec![0x02],
             }],
         )
-        .await
         .expect_err("a component cannot appear in both initial-state lists");
 
     assert!(
@@ -433,7 +429,6 @@ async fn group_creation_rejects_component_duplicated_across_required_and_optiona
                 },
             ],
         })
-        .await
         .unwrap_err();
     assert!(
         matches!(error, EngineError::Other(reason) if reason == "group creation request contains duplicate app components")
@@ -441,8 +436,8 @@ async fn group_creation_rejects_component_duplicated_across_required_and_optiona
     assert!(storage.list_groups().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn upgrade_group_capabilities_rejects_app_component_without_group_state() {
+#[test]
+fn upgrade_group_capabilities_rejects_app_component_without_group_state() {
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -457,7 +452,7 @@ async fn upgrade_group_capabilities_rejects_app_component_without_group_state() 
         registry_selfremove_required_and_component_optional(),
         supported,
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "component-upgrade".into(),
@@ -467,13 +462,12 @@ async fn upgrade_group_capabilities_rejects_app_component_without_group_state() 
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match create {
         SendResult::GroupCreated { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     assert!(matches!(
         alice
@@ -492,7 +486,6 @@ async fn upgrade_group_capabilities_rejects_app_component_without_group_state() 
 
     let error = alice
         .upgrade_group_capabilities(&group_id)
-        .await
         .expect_err("a required GroupContext component must have resulting state");
     assert!(
         error
@@ -541,17 +534,16 @@ async fn upgrade_group_capabilities_rejects_app_component_without_group_state() 
         .send(cgka_traits::engine::SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = update else {
         panic!("self-update");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap().0, epoch.0 + 1);
 }
 
-#[tokio::test]
-async fn create_group_requested_optional_feature_becomes_required() {
+#[test]
+fn create_group_requested_optional_feature_becomes_required() {
     let mut alice = build_client(
         b"alice",
         registry_selfremove_required_and_reactions_optional(),
@@ -560,7 +552,7 @@ async fn create_group_requested_optional_feature_becomes_required() {
         b"bob",
         registry_selfremove_required_and_reactions_optional(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, _result) = alice
         .create_group(CreateGroupRequest {
@@ -571,7 +563,6 @@ async fn create_group_requested_optional_feature_becomes_required() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     let status = alice
@@ -580,14 +571,14 @@ async fn create_group_requested_optional_feature_becomes_required() {
     assert!(matches!(status, FeatureStatus::Available));
 }
 
-#[tokio::test]
-async fn create_group_rejects_invitee_missing_requested_optional_feature() {
+#[test]
+fn create_group_rejects_invitee_missing_requested_optional_feature() {
     let mut alice = build_client(
         b"alice",
         registry_selfremove_required_and_reactions_optional(),
     );
     let mut bob = build_client(b"bob", registry_selfremove_only());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let err = alice
         .create_group(CreateGroupRequest {
@@ -598,7 +589,6 @@ async fn create_group_rejects_invitee_missing_requested_optional_feature() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("bob lacks reactions");
 
     assert!(matches!(
@@ -607,8 +597,8 @@ async fn create_group_rejects_invitee_missing_requested_optional_feature() {
     ));
 }
 
-#[tokio::test]
-async fn upgradeable_capabilities_lists_universally_supported() {
+#[test]
+fn upgradeable_capabilities_lists_universally_supported() {
     let mut alice = build_client(
         b"alice",
         registry_selfremove_required_and_reactions_optional(),
@@ -617,7 +607,7 @@ async fn upgradeable_capabilities_lists_universally_supported() {
         b"bob",
         registry_selfremove_required_and_reactions_optional(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, _) = alice
         .create_group(CreateGroupRequest {
             name: "".into(),
@@ -627,7 +617,6 @@ async fn upgradeable_capabilities_lists_universally_supported() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let up = alice.upgradeable_capabilities(&group_id).unwrap();
     assert!(up.proposals.contains(&REACTIONS_PROPOSAL));
@@ -648,8 +637,8 @@ async fn upgradeable_capabilities_lists_universally_supported() {
 
 // Capability matrix coverage.
 
-#[tokio::test]
-async fn transport_required_when_transport_inactive_behaves_like_optional() {
+#[test]
+fn transport_required_when_transport_inactive_behaves_like_optional() {
     // The engine layer passes `active_transports: []` to
     // `required_capabilities_extension`, so TransportRequired features are
     // NOT auto-promoted to RequiredCapabilities at engine layer (they're
@@ -669,7 +658,7 @@ async fn transport_required_when_transport_inactive_behaves_like_optional() {
     );
     let mut alice = build_client(b"a", r.clone());
     let mut bob = build_client(b"b", r);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, _) = alice
         .create_group(CreateGroupRequest {
             name: "".into(),
@@ -679,7 +668,6 @@ async fn transport_required_when_transport_inactive_behaves_like_optional() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     // Both members advertise the extension; transport not active → not
     // Required. So feature_status is Upgradeable.
@@ -772,7 +760,7 @@ fn registry_for(level: Level, supports_feat: bool) -> FeatureRegistry {
 
 /// Build N invitee KeyPackages. `coverage` controls how many of them
 /// advertise the feature under test.
-async fn invitee_kps(
+fn invitee_kps(
     n_invitees: usize,
     feature_level: Level,
     coverage: Coverage,
@@ -796,14 +784,14 @@ async fn invitee_kps(
     for (i, sup) in supports.iter().enumerate() {
         let id = format!("invitee-{i}");
         let mut client = build_client(id.as_bytes(), registry_for(feature_level, *sup));
-        let kp = client.fresh_key_package().await.unwrap();
+        let kp = client.fresh_key_package().unwrap();
         out.push(kp);
     }
     out
 }
 
-#[tokio::test]
-async fn capability_matrix_36_cells() {
+#[test]
+fn capability_matrix_36_cells() {
     use Coverage::*;
     use Level::*;
 
@@ -819,18 +807,16 @@ async fn capability_matrix_36_cells() {
                 // Creator always advertises the feature regardless of
                 // coverage (so creator can be Required-eligible).
                 let mut alice = build_client(b"alice", registry_for(*level, true));
-                let kps = invitee_kps(n_invitees, *level, *coverage).await;
+                let kps = invitee_kps(n_invitees, *level, *coverage);
 
-                let create_res = alice
-                    .create_group(CreateGroupRequest {
-                        name: "matrix".into(),
-                        description: "".into(),
-                        members: kps,
-                        required_features: vec![],
-                        app_components: vec![],
-                        initial_admins: vec![],
-                    })
-                    .await;
+                let create_res = alice.create_group(CreateGroupRequest {
+                    name: "matrix".into(),
+                    description: "".into(),
+                    members: kps,
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                });
 
                 let cell = format!("level={level:?} coverage={coverage:?} n={n}");
 
@@ -910,8 +896,8 @@ async fn capability_matrix_36_cells() {
     }
 }
 
-#[tokio::test]
-async fn upgrade_group_capabilities_promotes_optional_to_required() {
+#[test]
+fn upgrade_group_capabilities_promotes_optional_to_required() {
     // Both alice and bob support reactions; the feature is Optional.
     // After upgrade, reactions becomes part of the group's RequiredCaps,
     // so feature_status returns Available instead of Upgradeable.
@@ -926,7 +912,7 @@ async fn upgrade_group_capabilities_promotes_optional_to_required() {
     );
     let mut alice = build_client(b"alice", registry.clone());
     let mut bob = build_client(b"bob", registry);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "u".into(),
@@ -936,14 +922,13 @@ async fn upgrade_group_capabilities_promotes_optional_to_required() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = create else {
         panic!("legacy create");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     assert!(matches!(
         alice
             .feature_status(&group_id, &Feature("optional-extension"))
@@ -962,7 +947,6 @@ async fn upgrade_group_capabilities_promotes_optional_to_required() {
     // Upgrade.
     let res = alice
         .upgrade_group_capabilities(&group_id)
-        .await
         .expect("upgrade");
     let (pending, commit) = match res {
         cgka_traits::engine::SendResult::GroupEvolution {
@@ -975,14 +959,11 @@ async fn upgrade_group_capabilities_promotes_optional_to_required() {
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    let error = alice
-        .upgrade_group_capabilities(&group_id)
-        .await
-        .unwrap_err();
+    let error = alice.upgrade_group_capabilities(&group_id).unwrap_err();
     assert!(matches!(error, EngineError::InvalidTransition(transition)
         if transition.from == "PendingPublish" && transition.to == "Upgrade" && transition.reason == "upgrade requires Stable"));
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(commit).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(commit).unwrap();
     let result = bob
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .unwrap();
@@ -1011,8 +992,8 @@ async fn upgrade_group_capabilities_promotes_optional_to_required() {
     ));
 }
 
-#[tokio::test]
-async fn non_admin_cannot_upgrade_group_capabilities() {
+#[test]
+fn non_admin_cannot_upgrade_group_capabilities() {
     let mut alice = build_client(
         b"alice",
         registry_selfremove_required_and_reactions_optional(),
@@ -1021,7 +1002,7 @@ async fn non_admin_cannot_upgrade_group_capabilities() {
         b"bob",
         registry_selfremove_required_and_reactions_optional(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (_group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "u".into(),
@@ -1031,23 +1012,18 @@ async fn non_admin_cannot_upgrade_group_capabilities() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome_for_bob = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         _ => unreachable!(),
     };
-    let group_id = join_raw(&mut bob, welcome_for_bob).await.unwrap();
+    let group_id = join_raw(&mut bob, welcome_for_bob).unwrap();
 
-    let err = bob
-        .upgrade_group_capabilities(&group_id)
-        .await
-        .err()
-        .unwrap();
+    let err = bob.upgrade_group_capabilities(&group_id).err().unwrap();
 
     assert!(matches!(err, EngineError::NotGroupAdmin { .. }));
 }
@@ -1077,8 +1053,8 @@ fn build_concrete_with_storage(
 /// refreshed `epoch` and `members`, so `feature_status` would still
 /// report the upgraded capability as `Upgradeable` even though MLS
 /// truth said `Available`.
-#[tokio::test]
-async fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
+#[test]
+fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
     let (mut alice, _alice_storage) = build_concrete_with_storage(
         b"alice",
         registry_selfremove_required_and_reactions_optional(),
@@ -1088,7 +1064,7 @@ async fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
         registry_selfremove_required_and_reactions_optional(),
     );
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, create) = alice
         .create_group(CreateGroupRequest {
             name: "g".into(),
@@ -1098,16 +1074,15 @@ async fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (alice_pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         _ => unreachable!(),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
     let welcome = welcomes.into_iter().next().unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Reactions is Optional and not required pre-upgrade.
     let bob_pre = bob_storage.get_group(&gid).unwrap();
@@ -1117,12 +1092,12 @@ async fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
     );
 
     // Alice upgrades the group's capabilities.
-    let upgrade = alice.upgrade_group_capabilities(&gid).await.unwrap();
+    let upgrade = alice.upgrade_group_capabilities(&gid).unwrap();
     let (commit, alice_pending) = match upgrade {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
 
     // Bob ingests via convergence — NOT via confirm.
     let routed = TransportMessage {
@@ -1131,7 +1106,7 @@ async fn convergence_refreshes_recipient_required_capabilities_on_upgrade() {
         },
         ..commit
     };
-    bob.ingest(routed).await.unwrap();
+    bob.ingest(routed).unwrap();
     let result = bob
         .converge_stored_openmls_messages_at(&gid, 1_000_000)
         .unwrap();
@@ -1218,8 +1193,8 @@ fn agent_stream_supported_components() -> Vec<u16> {
 /// supports the `0x8006` component but does NOT advertise the `receive` role
 /// capability, while accepting one that does (#177,
 /// agent-text-stream-quic-v1.md).
-#[tokio::test]
-async fn create_group_rejects_invitee_missing_required_role_capability() {
+#[test]
+fn create_group_rejects_invitee_missing_required_role_capability() {
     // Alice supports the component and advertises every role.
     let mut alice = build_engine_with_registry_and_components(
         b"alice",
@@ -1233,7 +1208,7 @@ async fn create_group_rejects_invitee_missing_required_role_capability() {
         registry_selfremove_only(),
         agent_stream_supported_components(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let request = CreateGroupRequest {
         name: "agent-stream".into(),
@@ -1254,7 +1229,6 @@ async fn create_group_rejects_invitee_missing_required_role_capability() {
     ));
     let err = alice
         .create_group(request)
-        .await
         .expect_err("bob lacks the required receive role capability");
     assert!(
         matches!(err, EngineError::MissingRequiredCapabilities { .. }),
@@ -1267,21 +1241,19 @@ async fn create_group_rejects_invitee_missing_required_role_capability() {
         registry_with_agent_stream_roles(),
         agent_stream_supported_components(),
     );
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     assert!(
         requirements
             .supports_metadata(&cgka_engine::key_package::key_package_metadata(&carol_kp).unwrap())
     );
-    let created = alice
-        .create_group(CreateGroupRequest {
-            name: "agent-stream".into(),
-            description: "".into(),
-            members: vec![carol_kp],
-            required_features: vec![],
-            app_components: agent_stream_component(),
-            initial_admins: vec![],
-        })
-        .await;
+    let created = alice.create_group(CreateGroupRequest {
+        name: "agent-stream".into(),
+        description: "".into(),
+        members: vec![carol_kp],
+        required_features: vec![],
+        app_components: agent_stream_component(),
+        initial_admins: vec![],
+    });
     assert!(
         created.is_ok(),
         "carol advertises the receive role and must be accepted, got {created:?}"
@@ -1290,8 +1262,8 @@ async fn create_group_rejects_invitee_missing_required_role_capability() {
 
 /// Inviting into an existing group whose policy requires the `receive` role MUST
 /// reject an invitee KeyPackage that does not advertise it (#177).
-#[tokio::test]
-async fn invite_rejects_member_missing_required_role_capability() {
+#[test]
+fn invite_rejects_member_missing_required_role_capability() {
     let mut alice = build_engine_with_registry_and_components(
         b"alice",
         registry_with_agent_stream_roles(),
@@ -1302,7 +1274,7 @@ async fn invite_rejects_member_missing_required_role_capability() {
         registry_with_agent_stream_roles(),
         agent_stream_supported_components(),
     );
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
 
     // Create the group with the role-requiring component and one valid member.
     let (group_id, created) = alice
@@ -1314,10 +1286,9 @@ async fn invite_rejects_member_missing_required_role_capability() {
             app_components: agent_stream_component(),
             initial_admins: vec![],
         })
-        .await
         .expect("group with valid initial member creates");
     if let SendResult::GroupCreated { pending, .. } = created {
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
     }
 
     // Bob supports the component but advertises no role capability.
@@ -1326,7 +1297,7 @@ async fn invite_rejects_member_missing_required_role_capability() {
         registry_selfremove_only(),
         agent_stream_supported_components(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let requirements = alice.invite_key_package_requirements(&group_id).unwrap();
     assert!(
@@ -1345,7 +1316,6 @@ async fn invite_rejects_member_missing_required_role_capability() {
 
             initial_admins: vec![],
         })
-        .await
         .expect_err("bob lacks the required receive role capability at invite");
     assert!(
         matches!(err, EngineError::MissingRequiredCapabilities { .. }),
@@ -1359,8 +1329,8 @@ async fn invite_rejects_member_missing_required_role_capability() {
 /// minting bob's KeyPackage with the role-advertising registry, then rebuilding
 /// bob on the same storage with a downgraded registry that no longer advertises
 /// the receive role before consuming the welcome.
-#[tokio::test]
-async fn join_welcome_self_check_rejects_local_member_missing_required_role() {
+#[test]
+fn join_welcome_self_check_rejects_local_member_missing_required_role() {
     let mut alice = build_engine_with_registry_and_components(
         b"alice",
         registry_with_agent_stream_roles(),
@@ -1373,7 +1343,7 @@ async fn join_welcome_self_check_rejects_local_member_missing_required_role() {
         registry_with_agent_stream_roles(),
         agent_stream_supported_components(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (_group_id, created) = alice
         .create_group(CreateGroupRequest {
@@ -1384,12 +1354,11 @@ async fn join_welcome_self_check_rejects_local_member_missing_required_role() {
             app_components: agent_stream_component(),
             initial_admins: vec![],
         })
-        .await
         .expect("group with role-advertising bob creates");
     let welcome = match created {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.into_iter().next().unwrap()
         }
         _ => unreachable!(),
@@ -1406,7 +1375,6 @@ async fn join_welcome_self_check_rejects_local_member_missing_required_role() {
         agent_stream_supported_components(),
     );
     let err = join_raw(&mut downgraded_bob, welcome)
-        .await
         .expect_err("downgraded bob no longer advertises the required receive role");
     assert!(
         matches!(err, EngineError::MissingRequiredCapabilities { .. }),
@@ -1519,7 +1487,7 @@ struct MixedDeviceGroup {
     group_id: GroupId,
 }
 
-async fn mixed_device_group() -> MixedDeviceGroup {
+fn mixed_device_group() -> MixedDeviceGroup {
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = device_on(b"alice", alice_storage.clone(), true);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -1537,18 +1505,17 @@ async fn mixed_device_group() -> MixedDeviceGroup {
         .create_group(CreateGroupRequest {
             name: "mixed devices".into(),
             description: "".into(),
-            members: vec![carol.fresh_key_package().await.unwrap()],
+            members: vec![carol.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![carol.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
     assert_test_component(&[&alice, &carol], &group_id, true);
 
     // The lacking device joins first, so its account's last-added leaf
@@ -1562,19 +1529,18 @@ async fn mixed_device_group() -> MixedDeviceGroup {
         } = alice
             .send(cgka_traits::engine::SendIntent::Invite {
                 group_id: group_id.clone(),
-                key_packages: vec![device.fresh_key_package().await.unwrap()],
+                key_packages: vec![device.fresh_key_package().unwrap()],
                 initial_admins: vec![],
             })
-            .await
             .unwrap()
         else {
             panic!("device invitation")
         };
         let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).await.unwrap();
-        join_raw(device, welcomes.remove(0)).await.unwrap();
+        alice.confirm_published(pending).unwrap();
+        join_raw(device, welcomes.remove(0)).unwrap();
         for member in &mut joined {
-            member.ingest(routed(msg.clone(), &group_id)).await.unwrap();
+            member.ingest(routed(msg.clone(), &group_id)).unwrap();
             apply(member, &group_id);
         }
         joined.push(device);
@@ -1596,8 +1562,8 @@ async fn mixed_device_group() -> MixedDeviceGroup {
 /// as supported by every member or offers it, the admin's upgrade is refused
 /// before it stages a commit, and restarts keep that answer. Once the lacking
 /// device re-advertises its leaf with the component, every member offers it.
-#[tokio::test]
-async fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises_it() {
+#[test]
+fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises_it() {
     let MixedDeviceGroup {
         mut alice,
         alice_storage,
@@ -1607,13 +1573,12 @@ async fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises
         bob_sibling,
         bob_sibling_storage,
         group_id,
-    } = mixed_device_group().await;
+    } = mixed_device_group();
     assert_test_component(&[&alice, &carol, &bob, &bob_sibling], &group_id, false);
 
     let epoch = alice.epoch(&group_id).unwrap();
     let error = alice
         .upgrade_group_capabilities(&group_id)
-        .await
         .expect_err("nothing is upgradeable while one leaf lacks the component");
     assert!(
         error.to_string().contains("no upgradeable capabilities"),
@@ -1636,14 +1601,13 @@ async fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises
         .send(cgka_traits::engine::SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("self-update commit")
     };
-    bob_sibling.confirm_published(pending).await.unwrap();
+    bob_sibling.confirm_published(pending).unwrap();
     for member in [&mut alice, &mut carol, &mut bob] {
-        member.ingest(routed(msg.clone(), &group_id)).await.unwrap();
+        member.ingest(routed(msg.clone(), &group_id)).unwrap();
         apply(member, &group_id);
     }
     assert_test_component(&[&alice, &carol, &bob, &bob_sibling], &group_id, true);
@@ -1655,8 +1619,8 @@ async fn a_device_that_lacks_a_capability_withholds_it_until_its_leaf_advertises
 
 /// Removing only the lacking device's leaf makes the component available,
 /// while bob's account stays a member through its other device.
-#[tokio::test]
-async fn removing_the_device_that_lacks_a_capability_makes_it_available() {
+#[test]
+fn removing_the_device_that_lacks_a_capability_makes_it_available() {
     let MixedDeviceGroup {
         mut alice,
         alice_storage,
@@ -1666,12 +1630,12 @@ async fn removing_the_device_that_lacks_a_capability_makes_it_available() {
         bob_sibling,
         group_id,
         ..
-    } = mixed_device_group().await;
+    } = mixed_device_group();
     let bob_id = bob.self_id();
     let sibling_leaf = bob_sibling.own_leaf_index(&group_id).unwrap();
     let remove = raw_remove_leaf_commit(&carol_storage, &carol.self_id(), &group_id, sibling_leaf);
     for member in [&mut alice, &mut bob] {
-        member.ingest(remove.clone()).await.unwrap();
+        member.ingest(remove.clone()).unwrap();
         apply(member, &group_id);
         assert!(
             member
@@ -1741,8 +1705,8 @@ fn raw_remove_leaf_commit(
 
 /// While an invite is pending, the leaf it adds counts, as the invitee counts
 /// in `members()`; a failed publish drops it again.
-#[tokio::test]
-async fn a_pending_invite_counts_the_leaf_it_adds_until_its_publish_fails() {
+#[test]
+fn a_pending_invite_counts_the_leaf_it_adds_until_its_publish_fails() {
     let mut alice = device_on(
         b"alice",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
@@ -1762,36 +1726,34 @@ async fn a_pending_invite_counts_the_leaf_it_adds_until_its_publish_fails() {
         .create_group(CreateGroupRequest {
             name: "pending invite".into(),
             description: "".into(),
-            members: vec![carol.fresh_key_package().await.unwrap()],
+            members: vec![carol.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert_test_component(&[&alice], &group_id, true);
 
     let SendResult::GroupEvolution { pending, .. } = alice
         .send(cgka_traits::engine::SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![dave.fresh_key_package().await.unwrap()],
+            key_packages: vec![dave.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("invite commit")
     };
     assert_test_component(&[&alice], &group_id, false);
 
-    alice.publish_failed(pending).await.unwrap();
+    alice.publish_failed(pending).unwrap();
     assert_test_component(&[&alice], &group_id, true);
 }
 
 /// Every KeyPackage passed in bounds what a new group can require, including
 /// several of one account: bob's second device lacks the component.
-#[tokio::test]
-async fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
+#[test]
+fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
     let mut alice = device_on(
         b"alice",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
@@ -1807,8 +1769,8 @@ async fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         false,
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let bob_sibling_kp = bob_sibling.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let bob_sibling_kp = bob_sibling.fresh_key_package().unwrap();
 
     assert!(
         alice
@@ -1835,7 +1797,6 @@ async fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect_err("bob's second device cannot process the component");
     assert!(
         matches!(error, EngineError::MissingRequiredCapabilities { .. }),
@@ -1843,8 +1804,8 @@ async fn every_key_package_of_an_account_bounds_what_a_new_group_can_require() {
     );
 }
 
-#[tokio::test]
-async fn account_devices_becomes_eligible_only_for_explicit_activation() {
+#[test]
+fn account_devices_becomes_eligible_only_for_explicit_activation() {
     use cgka_traits::app_components::ACCOUNT_DEVICES_COMPONENT_ID;
     use cgka_traits::engine::SendIntent;
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -1883,7 +1844,6 @@ async fn account_devices_becomes_eligible_only_for_explicit_activation() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
     assert!(
@@ -1906,12 +1866,11 @@ async fn account_devices_becomes_eligible_only_for_explicit_activation() {
         .send(SendIntent::SelfUpdate {
             group_id: gid.clone(),
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, .. } = update else {
         panic!("self-update");
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     assert!(
         engine
             .own_leaf_missing_app_components(&gid)
@@ -1932,7 +1891,7 @@ async fn account_devices_becomes_eligible_only_for_explicit_activation() {
             .contains(ACCOUNT_DEVICES_COMPONENT_ID)
     );
     let before = engine.group_record(&gid).unwrap();
-    assert!(matches!(engine.upgrade_group_capabilities(&gid).await,
+    assert!(matches!(engine.upgrade_group_capabilities(&gid),
         Err(EngineError::Other(reason)) if reason == "no upgradeable capabilities to apply"));
     let after = engine.group_record(&gid).unwrap();
     assert_eq!(after.epoch, before.epoch);
@@ -1941,8 +1900,8 @@ async fn account_devices_becomes_eligible_only_for_explicit_activation() {
 
 /// Metadata filtering expands implicit MLS support without accepting explicit
 /// default advertisements, and retains the requirement owner's profile/suite.
-#[tokio::test]
-async fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite() {
+#[test]
+fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite() {
     let mut registry = registry_selfremove_only();
     for (feature, requires) in [
         (Feature("implicit-extension"), Capability::Extension(1)),
@@ -1959,7 +1918,7 @@ async fn key_package_metadata_filter_keeps_implicit_defaults_profile_and_suite()
     }
     let mut alice =
         build_engine_with_registry_and_components(b"alice", registry, default_group_components());
-    let package = alice.fresh_key_package().await.unwrap();
+    let package = alice.fresh_key_package().unwrap();
     let requirements = alice
         .create_key_package_requirements(&CreateGroupRequest {
             name: "defaults".into(),

@@ -864,11 +864,9 @@ dependencies = [
 name = "cgka-engine"
 version = "0.23.0-dev"
 dependencies = [
- "async-trait",
  "cgka-traits",
  "chacha20poly1305 0.10.1",
  "criterion",
- "futures",
  "hex",
  "k256",
  "marmot-forensics",
@@ -887,7 +885,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tls_codec",
- "tokio",
  "tracing",
  "web-time",
  "workspace-hack",
@@ -7305,6 +7302,7 @@ dependencies = [
  "clap",
  "clap_builder",
  "const-oid",
+ "criterion",
  "crossbeam-utils",
  "crypto-common 0.1.7",
  "crypto-common 0.2.2",
@@ -7321,7 +7319,6 @@ dependencies = [
  "futures-executor",
  "futures-io",
  "futures-sink",
- "futures-task",
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

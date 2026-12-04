@@ -79,24 +79,24 @@ pub fn seal_and_bind<S: StorageProvider + 'static>(
 }
 
 /// Ingest `msg`, unsealing a [`raw_seal`]ed inbox delivery as a session does.
-pub async fn ingest_raw<S: StorageProvider + 'static>(
+pub fn ingest_raw<S: StorageProvider + 'static>(
     engine: &mut Engine<S>,
     msg: TransportMessage,
 ) -> Result<IngestOutcome, EngineError> {
-    match engine.ingest(msg.clone()).await? {
+    match engine.ingest(msg.clone())? {
         IngestOutcome::InboxSealed => {
             let unsealed = raw_unseal(&msg);
-            engine.ingest_unsealed(msg, Ok(unsealed)).await
+            engine.ingest_unsealed(msg, Ok(unsealed))
         }
         outcome => Ok(outcome),
     }
 }
 
 /// Join a [`raw_seal`]ed Welcome.
-pub async fn join_raw<S: StorageProvider + 'static>(
+pub fn join_raw<S: StorageProvider + 'static>(
     engine: &mut Engine<S>,
     msg: TransportMessage,
 ) -> Result<GroupId, EngineError> {
     let unsealed = raw_unseal(&msg);
-    engine.join_welcome(msg, unsealed).await
+    engine.join_welcome(msg, unsealed)
 }

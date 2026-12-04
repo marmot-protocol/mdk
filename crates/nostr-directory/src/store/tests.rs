@@ -1025,8 +1025,8 @@ async fn key_package_recency_barriers_and_live_kind_5_deletion_invalidation() {
         .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
         .build()
         .unwrap();
-        let newer_kp = engine.fresh_key_package().await.unwrap();
-        let older_kp = engine.fresh_key_package().await.unwrap();
+        let newer_kp = engine.fresh_key_package().unwrap();
+        let older_kp = engine.fresh_key_package().unwrap();
         let make_signed_kp = |key_package: KeyPackage, slot: &str, created_at: u64| {
             let metadata = cgka_engine::key_package_metadata(&key_package).unwrap();
             let unsigned = transport_nostr_adapter::NostrKeyPackagePublication {

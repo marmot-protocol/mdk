@@ -2,8 +2,8 @@
 //! that crosses the peeler boundary.
 //!
 //! Peeler calls use [`GroupContextSnapshot`], a value type the engine
-//! materializes before each wrap or peel operation. This avoids borrowing
-//! live engine state across async trait calls.
+//! materializes before each wrap or peel operation. The snapshot can outlive
+//! the group state that supplied its exporter material.
 //!
 //! The [`GroupContext`] trait stays as an engine-internal abstraction (so
 //! `CgkaEngine::group_context` can return something richer than a snapshot

@@ -122,8 +122,8 @@ fn load_openmls_group(
         .expect("stored OpenMLS group exists")
 }
 
-#[tokio::test]
-async fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
+#[test]
+fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     let dir = tempfile::tempdir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
     let bob_path = dir.path().join("bob.sqlite");
@@ -135,7 +135,7 @@ async fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     let mut alice = build_client(alice_store, b"alice-sqlite");
     let mut bob = build_client(bob_store, b"bob-sqlite");
 
-    let bob_key_package = bob.fresh_key_package().await.expect("bob key package");
+    let bob_key_package = bob.fresh_key_package().expect("bob key package");
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
             name: "sqlite-backed".into(),
@@ -145,7 +145,6 @@ async fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect("create group");
 
     let pending = match result {
@@ -166,7 +165,7 @@ async fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     )
     .unwrap();
     fault.execute_batch("CREATE TRIGGER refuse_invitation_admission BEFORE INSERT ON cgka_invitation_admissions BEGIN SELECT RAISE(ABORT, 'invitation admission fault'); END;").unwrap();
-    let error = alice.confirm_published(pending).await.unwrap_err();
+    let error = alice.confirm_published(pending).unwrap_err();
     assert!(error.to_string().contains("invitation admission fault"));
     assert_eq!(alice_inspection.get_group(&group_id).unwrap(), before);
     assert!(
@@ -186,7 +185,6 @@ async fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     drop(fault);
     alice
         .confirm_published(pending)
-        .await
         .expect("healed confirm retry");
     let admission = alice_inspection
         .invitation_admission(&group_id)
@@ -219,8 +217,8 @@ async fn create_group_confirm_and_reopen_with_encrypted_sqlite_storage() {
     );
 }
 
-#[tokio::test]
-async fn hydration_migrates_and_persists_existing_sender_ratchet_policy() {
+#[test]
+fn hydration_migrates_and_persists_existing_sender_ratchet_policy() {
     let dir = tempfile::tempdir().unwrap();
     let alice_path = dir.path().join("alice-ratchet.sqlite");
     let bob_path = dir.path().join("bob-ratchet.sqlite");
@@ -232,7 +230,7 @@ async fn hydration_migrates_and_persists_existing_sender_ratchet_policy() {
     let mut alice = build_client(alice_store, b"alice-ratchet");
     let mut bob = build_client(bob_store, b"bob-ratchet");
 
-    let bob_key_package = bob.fresh_key_package().await.expect("bob key package");
+    let bob_key_package = bob.fresh_key_package().expect("bob key package");
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
             name: "sender-ratchet-migration".into(),
@@ -242,13 +240,12 @@ async fn hydration_migrates_and_persists_existing_sender_ratchet_policy() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect("create group");
     let pending = match result {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected group creation result, got {other:?}"),
     };
-    alice.confirm_published(pending).await.expect("confirm");
+    alice.confirm_published(pending).expect("confirm");
 
     let mut stored_group = load_openmls_group(&alice_inspection, &group_id);
     assert_eq!(
@@ -328,8 +325,8 @@ async fn hydration_migrates_and_persists_existing_sender_ratchet_policy() {
 /// A device's history key (mdk#2628 4.1) is generated once, on first use,
 /// and kept with the rest of its state: a reopened engine reads the same
 /// public half and opens what a sibling sealed to it.
-#[tokio::test]
-async fn the_history_key_survives_reopen_and_opens_what_a_sibling_sealed() {
+#[test]
+fn the_history_key_survives_reopen_and_opens_what_a_sibling_sealed() {
     let dir = tempfile::tempdir().unwrap();
     let laptop_path = dir.path().join("laptop.sqlite");
     let key = SqlCipherKey::raw([0x42; 32]);
@@ -364,8 +361,8 @@ async fn the_history_key_survives_reopen_and_opens_what_a_sibling_sealed() {
     assert_eq!(phone.open_history(b"context", &sealed).unwrap(), None);
 }
 
-#[tokio::test]
-async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
+#[test]
+fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
     use cgka_traits::EngineError;
     use cgka_traits::app_components::{
         GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID,
@@ -438,7 +435,6 @@ async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(
         matches!(created, SendResult::FoundingGroupCreated { welcomes } if welcomes.is_empty())
@@ -500,7 +496,6 @@ async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("rotation must stage a commit");
@@ -518,7 +513,7 @@ async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
     assert_eq!(epoch, EpochId(1));
     assert!(abandoned.as_slice() == expected);
     assert!(abandoned.as_slice() != original.as_slice());
-    alice.publish_failed(pending).await.unwrap();
+    alice.publish_failed(pending).unwrap();
     assert_eq!(
         alice
             .current_safe_export_epoch(&group_id, COMPONENT)
@@ -531,7 +526,6 @@ async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("the replacement rotation must stage a commit");
@@ -543,7 +537,7 @@ async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
     assert_eq!(epoch, EpochId(1));
     assert!(confirmed.as_slice() == expected);
     assert!(confirmed.as_slice() != abandoned.as_slice());
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     punctured(&mut alice, &group_id);
     drop(alice);
     drop(reopened);
@@ -567,8 +561,8 @@ async fn safe_exports_keep_their_source_and_puncturing_across_reopen() {
     assert!(other_confirmed.as_slice() != other_original.as_slice());
 }
 
-#[tokio::test]
-async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
+#[test]
+fn local_forget_commits_before_dropping_pending_work_and_survives_reopen() {
     use cgka_traits::app_components::{
         AppComponentData, NOSTR_ROUTING_COMPONENT_ID, NostrRoutingV1, default_group_components,
         encode_nostr_routing_v1,
@@ -607,7 +601,7 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
             initial_admins: vec![],
         }
     }
-    async fn stage(
+    fn stage(
         engine: &mut Engine<SqliteAccountStorage>,
         group_id: &GroupId,
     ) -> cgka_traits::PendingStateRef {
@@ -615,7 +609,6 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("rotation must stage a commit");
@@ -638,7 +631,6 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
                 Timestamp(u64::MAX),
                 None,
             )
-            .await
             .unwrap();
         assert_eq!(&created_id, id);
         assert!(
@@ -658,8 +650,8 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
     assert_eq!(forgotten_route.len(), 32);
     assert_eq!(retained_route.len(), 32);
     assert_ne!(forgotten_route, retained_route);
-    let first_forgotten = stage(&mut alice, &forgotten).await;
-    let first_retained = stage(&mut alice, &retained).await;
+    let first_forgotten = stage(&mut alice, &forgotten);
+    let first_retained = stage(&mut alice, &retained);
     let before_failed = GroupContextSnapshot::from_context(
         alice.group_context(&forgotten).unwrap().as_ref(),
         &["marmot/group-event", "marmot/encrypted-media"],
@@ -709,10 +701,10 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
         .execute_batch("DROP TRIGGER refuse_local_forget;")
         .unwrap();
     drop(fault);
-    alice.confirm_published(first_forgotten).await.unwrap();
-    alice.confirm_published(first_retained).await.unwrap();
-    let pending_forgotten = stage(&mut alice, &forgotten).await;
-    let pending_retained = stage(&mut alice, &retained).await;
+    alice.confirm_published(first_forgotten).unwrap();
+    alice.confirm_published(first_retained).unwrap();
+    let pending_forgotten = stage(&mut alice, &forgotten);
+    let pending_retained = stage(&mut alice, &retained);
     for id in [&forgotten, &retained] {
         let payload = cgka_traits::app_event::MarmotAppEvent::new(
             hex::encode(alice.self_id().as_slice()),
@@ -724,7 +716,7 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
         .encode()
         .unwrap();
         assert!(
-            matches!(alice.queue_app_message(id.clone(), payload).await.unwrap(), SendResult::Queued { group_id, .. } if &group_id == id)
+            matches!(alice.queue_app_message(id.clone(), payload).unwrap(), SendResult::Queued { group_id, .. } if &group_id == id)
         );
         assert_eq!(storage.list_queued_outbound_intents(id).unwrap().len(), 1);
     }
@@ -763,7 +755,7 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
         matches!(alice.group_context(&forgotten), Err(EngineError::UnknownGroup(id)) if id == forgotten)
     );
     assert!(matches!(
-        alice.confirm_published(pending_forgotten).await,
+        alice.confirm_published(pending_forgotten),
         Err(EngineError::UnknownPending)
     ));
     assert_eq!(
@@ -774,7 +766,7 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
             to: EpochId(1)
         }]
     );
-    alice.confirm_published(pending_retained).await.unwrap();
+    alice.confirm_published(pending_retained).unwrap();
     assert_eq!(alice.group_context(&retained).unwrap().epoch(), EpochId(2));
     drop(alice);
     drop(storage);
@@ -799,7 +791,7 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
     );
     let cutoff = reopened.group_local_reset_cutoff(&forgotten).unwrap();
     assert!(
-        matches!(alice.create_group_with_chosen_id_and_audit_context(request(0xa1), forgotten.clone(), None, Timestamp(u64::MAX), None).await, Err(EngineError::Other(reason)) if reason == "the chosen id names a group this device forgot")
+        matches!(alice.create_group_with_chosen_id_and_audit_context(request(0xa1), forgotten.clone(), None, Timestamp(u64::MAX), None), Err(EngineError::Other(reason)) if reason == "the chosen id names a group this device forgot")
     );
     assert!(!alice.forget_group_local(&forgotten).unwrap());
     assert_eq!(
@@ -813,8 +805,8 @@ async fn local_forget_commits_before_dropping_pending_work_and_survives_reopen()
 /// incomplete: the failure can clear with no write, which a caller keeping
 /// the listing must see. A group with no MLS state is left out on a fact its
 /// change generation holds, and the listing stays complete.
-#[tokio::test]
-async fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
+#[test]
+fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
     use cgka_traits::types::GroupId;
     use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
     use sha2::{Digest, Sha256};
@@ -834,12 +826,11 @@ async fn an_offer_left_out_on_a_failed_load_leaves_the_listing_incomplete() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .expect("create group");
     let SendResult::GroupCreated { pending, .. } = result else {
         panic!("expected group creation, got {result:?}");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let offer = |group_id: &GroupId| PendingWelcome {
         message_id: hash_id(group_id.as_slice()),
         group_id: group_id.clone(),

@@ -89,21 +89,20 @@ fn assert_storage<T>(result: &Result<T, OpenMlsProjectionError>, prefix: &str) {
     );
 }
 
-async fn peer_add(sender: &mut Engine<SqliteAccountStorage>, group: &GroupId) -> TransportMessage {
+fn peer_add(sender: &mut Engine<SqliteAccountStorage>, group: &GroupId) -> TransportMessage {
     let (mut new_member, _) = build_client(b"read-fault-real-invitee");
-    let package = new_member.fresh_key_package().await.unwrap();
+    let package = new_member.fresh_key_package().unwrap();
     let SendResult::GroupEvolution { msg, pending, .. } = sender
         .send(SendIntent::Invite {
             group_id: group.clone(),
             key_packages: vec![package],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("a real peer Invite must prepare a Commit")
     };
-    sender.confirm_published(pending).await.unwrap();
+    sender.confirm_published(pending).unwrap();
     msg
 }
 
@@ -113,16 +112,16 @@ enum ReadSite {
     AddedProfile,
 }
 
-async fn read_wrapper(site: ReadSite) {
+fn read_wrapper(site: ReadSite) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native-read.sqlite");
     let key = SqlCipherKey::raw([0x73; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let mut receiver = build_client_with_storage(b"read-fault-receiver", storage.clone());
     let (mut sender, _) = build_client(b"read-fault-sender");
-    let group = group_with(&mut sender, &mut [&mut receiver]).await;
+    let group = group_with(&mut sender, &mut [&mut receiver]);
     let source_epoch = storage.get_group(&group).unwrap().epoch;
-    let commit = peer_add(&mut sender, &group).await;
+    let commit = peer_add(&mut sender, &group);
     let sql = observer(&path, &key);
     let own = PrevalidatedOwnCommits::default();
     let process = || {
@@ -217,41 +216,40 @@ async fn read_wrapper(site: ReadSite) {
     storage.close().unwrap();
 }
 
-#[tokio::test]
-async fn initial_native_replay_read_failure_is_infrastructure() {
-    read_wrapper(ReadSite::InitialNative).await;
+#[test]
+fn initial_native_replay_read_failure_is_infrastructure() {
+    read_wrapper(ReadSite::InitialNative);
 }
 
-#[tokio::test]
-async fn post_replay_native_read_failure_is_infrastructure() {
-    read_wrapper(ReadSite::PostReplayNative).await;
+#[test]
+fn post_replay_native_read_failure_is_infrastructure() {
+    read_wrapper(ReadSite::PostReplayNative);
 }
 
-#[tokio::test]
-async fn replayed_add_profile_read_failure_is_infrastructure() {
-    read_wrapper(ReadSite::AddedProfile).await;
+#[test]
+fn replayed_add_profile_read_failure_is_infrastructure() {
+    read_wrapper(ReadSite::AddedProfile);
 }
 
-#[tokio::test]
-async fn authenticated_own_checkpoint_reload_failure_is_infrastructure() {
+#[test]
+fn authenticated_own_checkpoint_reload_failure_is_infrastructure() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("checkpoint-read.sqlite");
     let key = SqlCipherKey::raw([0x74; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let mut author = build_client_with_storage(b"checkpoint-read-author", storage.clone());
     let (mut peer, _) = build_client(b"checkpoint-read-peer");
-    let group = group_with(&mut author, &mut [&mut peer]).await;
+    let group = group_with(&mut author, &mut [&mut peer]);
     let source_epoch = storage.get_group(&group).unwrap().epoch.0;
     let SendResult::GroupEvolution { msg, pending, .. } = author
         .send(SendIntent::SelfUpdate {
             group_id: group.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("a real SelfUpdate must prepare a Commit")
     };
-    author.confirm_published(pending).await.unwrap();
+    author.confirm_published(pending).unwrap();
     let record = storage.get_message(&msg.id).unwrap();
     let payload = StoredMessagePayload::decode(&record.payload).unwrap();
     let stamp = payload.own_commit_stamp().unwrap().clone();

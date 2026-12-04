@@ -17,7 +17,7 @@ fn current_client(seed: &[u8], storage: SqliteAccountStorage) -> Engine<SqliteAc
         .unwrap()
 }
 
-async fn grant_for_request(
+fn grant_for_request(
     admin: &Engine<SqliteAccountStorage>,
     target: &mut Engine<SqliteAccountStorage>,
     storage: &SqliteAccountStorage,
@@ -32,7 +32,7 @@ async fn grant_for_request(
             &target.own_recovery_key_hash(group_id).unwrap(),
         )
         .unwrap();
-    let key_package = target.fresh_key_package().await.unwrap();
+    let key_package = target.fresh_key_package().unwrap();
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -58,8 +58,8 @@ async fn grant_for_request(
     }
 }
 
-#[tokio::test]
-async fn batch_reopen() {
+#[test]
+fn batch_reopen() {
     for count in [2, 32] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("batch.sqlite");
@@ -72,7 +72,7 @@ async fn batch_reopen() {
             let seed = format!("batch-member-{index}").into_bytes();
             let target_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
             let mut target = current_client(&seed, target_storage.clone());
-            packages.push(target.fresh_key_package().await.unwrap());
+            packages.push(target.fresh_key_package().unwrap());
             recipients.push((seed, target, target_storage));
         }
         let (group_id, created) = admin
@@ -84,7 +84,6 @@ async fn batch_reopen() {
                 app_components: vec![],
                 initial_admins: vec![recipients[0].1.self_id()],
             })
-            .await
             .unwrap();
         let SendResult::FoundingGroupCreated { welcomes } = created else {
             panic!("expected founding group");
@@ -97,27 +96,28 @@ async fn batch_reopen() {
                     recipient: target.self_id()
                 }
             );
-            join_raw(target, welcome.clone()).await.unwrap();
+            join_raw(target, welcome.clone()).unwrap();
             admin.mark_sent_welcome_delivered(&welcome.id).unwrap();
         }
         let admins = admin.admin_pubkeys(&group_id).unwrap();
         let before = storage.get_group(&group_id).unwrap();
         let mut grants = Vec::with_capacity(count);
         for (index, (_, target, target_storage)) in recipients.iter_mut().enumerate() {
-            grants.push(
-                grant_for_request(&admin, target, target_storage, &group_id, [index as u8; 32])
-                    .await,
-            );
+            grants.push(grant_for_request(
+                &admin,
+                target,
+                target_storage,
+                &group_id,
+                [index as u8; 32],
+            ));
         }
         if count == 2 {
             for members in [vec![], vec![grants[0].clone(); 33]] {
                 assert!(matches!(
-                    admin
-                        .send(SendIntent::RecoverMembers {
-                            group_id: group_id.clone(),
-                            members
-                        })
-                        .await,
+                    admin.send(SendIntent::RecoverMembers {
+                        group_id: group_id.clone(),
+                        members
+                    }),
                     Err(EngineError::Other(_))
                 ));
             }
@@ -128,19 +128,16 @@ async fn batch_reopen() {
                 second_storage,
                 &group_id,
                 grants[0].request_id,
-            )
-            .await;
+            );
             for members in [
                 vec![grants[0].clone(), grants[0].clone()],
                 vec![grants[0].clone(), duplicate_request],
             ] {
                 assert!(matches!(
-                    admin
-                        .send(SendIntent::RecoverMembers {
-                            group_id: group_id.clone(),
-                            members
-                        })
-                        .await,
+                    admin.send(SendIntent::RecoverMembers {
+                        group_id: group_id.clone(),
+                        members
+                    }),
                     Err(EngineError::GroupRecoverySourceMismatch { .. })
                 ));
             }
@@ -168,7 +165,6 @@ async fn batch_reopen() {
                 group_id: group_id.clone(),
                 members: grants,
             })
-            .await
             .unwrap()
         else {
             panic!("expected atomic recovery");
@@ -188,7 +184,7 @@ async fn batch_reopen() {
         assert_eq!(restored[0].pending, pending);
         assert!(admin.outstanding_sent_welcomes().unwrap().is_empty());
         let welcomes = seal_and_bind(&mut admin, &welcomes);
-        admin.confirm_published(pending).await.unwrap();
+        admin.confirm_published(pending).unwrap();
         assert_eq!(admin.admin_pubkeys(&group_id).unwrap(), admins);
         let released = admin.outstanding_sent_welcomes().unwrap();
         assert_eq!(released.len(), count);
@@ -217,7 +213,7 @@ async fn batch_reopen() {
             target.hydrate_all_stored_groups().unwrap();
             let welcome = welcomes_by_recipient.get(&member).copied().unwrap();
             assert_eq!(released_by_id.get(&welcome.id).copied(), Some(welcome));
-            join_raw(&mut target, welcome.clone()).await.unwrap();
+            join_raw(&mut target, welcome.clone()).unwrap();
             assert_eq!(target.members(&group_id).unwrap().len(), count + 1);
             assert_eq!(target.admin_pubkeys(&group_id).unwrap(), admins);
             let (joined, _) = load_group_and_signer(&target_storage, &member, &group_id);
@@ -237,8 +233,8 @@ enum MissingArtifact {
     Welcome,
 }
 
-#[tokio::test]
-async fn recovery_artifact_quarantine() {
+#[test]
+fn recovery_artifact_quarantine() {
     for missing in [
         MissingArtifact::SourceEpoch,
         MissingArtifact::OwnLeaf,
@@ -246,15 +242,13 @@ async fn recovery_artifact_quarantine() {
         MissingArtifact::Welcome,
     ] {
         let (mut admin, storage, mut target, _, group_id, target_storage) =
-            member_recovery_fixture().await;
-        let grant =
-            grant_for_request(&admin, &mut target, &target_storage, &group_id, [19; 32]).await;
+            member_recovery_fixture();
+        let grant = grant_for_request(&admin, &mut target, &target_storage, &group_id, [19; 32]);
         let SendResult::GroupEvolution { welcomes, .. } = admin
             .send(SendIntent::RecoverMembers {
                 group_id: group_id.clone(),
                 members: vec![grant],
             })
-            .await
             .unwrap()
         else {
             panic!("expected recovery evolution");
@@ -312,17 +306,15 @@ async fn recovery_artifact_quarantine() {
 /// Welcome owed for delivery is (mdk#3589). Marking it would leave the commit
 /// with fewer staged Welcomes than its request ids, and the next start would
 /// quarantine the group instead of resuming the commit.
-#[tokio::test]
-async fn a_pending_recovery_commits_staged_welcome_is_never_marked_expired() {
-    let (mut admin, storage, mut target, _, group_id, target_storage) =
-        member_recovery_fixture().await;
-    let grant = grant_for_request(&admin, &mut target, &target_storage, &group_id, [23; 32]).await;
+#[test]
+fn a_pending_recovery_commits_staged_welcome_is_never_marked_expired() {
+    let (mut admin, storage, mut target, _, group_id, target_storage) = member_recovery_fixture();
+    let grant = grant_for_request(&admin, &mut target, &target_storage, &group_id, [23; 32]);
     let SendResult::GroupEvolution { welcomes, .. } = admin
         .send(SendIntent::RecoverMembers {
             group_id: group_id.clone(),
             members: vec![grant],
         })
-        .await
         .unwrap()
     else {
         panic!("expected recovery evolution");

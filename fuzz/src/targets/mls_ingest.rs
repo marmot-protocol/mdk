@@ -1,7 +1,6 @@
 //! Seam 2 fuzz target: `cgka-engine` OpenMLS projection and `Engine::ingest`
 //! convergence boundaries.
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -59,7 +58,6 @@ use storage_sqlite::{
     open_hardened_sqlcipher,
 };
 use tempfile::TempDir;
-use tokio::runtime::{Builder, Runtime};
 
 use crate::cursor::BoundedCursor;
 use crate::json_bounds::validate_default_json_bounds;
@@ -75,15 +73,6 @@ const BOB_KEY_BYTES: [u8; 32] = [0x29; 32];
 const BOB_DB_KEY_BYTES: [u8; 32] = [0x42; 32];
 #[cfg(test)]
 const ALICE_DB_KEY_BYTES: [u8; 32] = [0x31; 32];
-
-thread_local! {
-    static INGEST_RT: RefCell<Runtime> = RefCell::new(
-        Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("build current-thread runtime without network io"),
-    );
-}
 
 #[derive(Clone)]
 struct FixedWallClock(u64);
@@ -663,7 +652,7 @@ fn dump_sqlite_connection_to_sql(conn: &rusqlite::Connection) -> String {
 }
 
 #[cfg(test)]
-async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
+fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
     let alice_path = dir.join("alice.sqlite");
     let bob_path = dir.join("bob.sqlite");
     let alice_store = SqliteAccountStorage::open_encrypted_with_options(
@@ -682,8 +671,8 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
     let mut alice = build_deterministic_engine(alice_store.clone(), ALICE_KEY_BYTES, 100);
     let mut bob = build_deterministic_engine(bob_store.clone(), BOB_KEY_BYTES, 200);
 
-    let kp_a = with_source(bob.fresh_key_package().await.expect("bob kp_a"), 1);
-    let kp_b = with_source(bob.fresh_key_package().await.expect("bob kp_b"), 2);
+    let kp_a = with_source(bob.fresh_key_package().expect("bob kp_a"), 1);
+    let kp_b = with_source(bob.fresh_key_package().expect("bob kp_b"), 2);
 
     let route_a = [0xa1_u8; 32];
     let route_b = [0xb2_u8; 32];
@@ -697,7 +686,6 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
             app_components: vec![routing_component(route_a)],
             initial_admins: Vec::new(),
         })
-        .await
         .expect("create group_a");
     let welcome_a = match res_a {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -711,7 +699,6 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
             welcome_raw_msg.clone(),
             raw_welcome_peeled(&welcome_raw_msg),
         )
-        .await
         .expect("bob join group_a");
     assert_eq!(joined_a, group_a);
 
@@ -724,7 +711,6 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
             app_components: vec![routing_component(route_b)],
             initial_admins: Vec::new(),
         })
-        .await
         .expect("create group_b");
     let welcome_b = match res_b {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -735,7 +721,6 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
     let welcome_b_msg = raw_welcome_message(&welcome_b);
     let joined_b = bob
         .join_welcome(welcome_b_msg.clone(), raw_welcome_peeled(&welcome_b_msg))
-        .await
         .expect("bob join group_b");
     assert_eq!(joined_b, group_b);
 
@@ -764,7 +749,6 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("alice send app_a")
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -789,7 +773,6 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("alice send app_b")
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -804,13 +787,11 @@ async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
             name: Some("group-a-renamed".to_owned()),
             description: None,
         })
-        .await
         .expect("alice update group_a")
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
             alice
                 .confirm_published(pending)
-                .await
                 .expect("confirm group_a update");
             msg
         }
@@ -1229,83 +1210,80 @@ fn fuzz_engine_ingest_fail_closed_and_isolation(
     let members_b_before = bob.members(&tpl.group_b).expect("members_b");
 
     let steps = cursor.take_len(8).max(1);
-    INGEST_RT.with(|rt| {
-        let rt = rt.borrow();
-        rt.block_on(async {
-            for step in 0..steps {
-                let msg = build_fuzzed_transport_msg(tpl, cursor, step as u8);
-                let fp_a_before = storage
-                    .group_replay_state_fingerprint(&tpl.group_a)
-                    .expect("fp_a_before");
-                let epoch_a_before = bob.epoch(&tpl.group_a).expect("epoch_a");
-                let group_a_record_before =
-                    storage.get_group(&tpl.group_a).expect("group_a_before");
-                let writes_before = storage.write_count();
+    for step in 0..steps {
+        let msg = build_fuzzed_transport_msg(tpl, cursor, step as u8);
+        let fp_a_before = storage
+            .group_replay_state_fingerprint(&tpl.group_a)
+            .expect("fp_a_before");
+        let epoch_a_before = bob.epoch(&tpl.group_a).expect("epoch_a");
+        let group_a_record_before = storage.get_group(&tpl.group_a).expect("group_a_before");
+        let writes_before = storage.write_count();
 
-                let outcome = bob.ingest_with_audit_context(&msg, None).await;
-                let rejected_without_mutation = matches!(
-                    outcome,
-                    Err(_)
-                        | Ok(IngestOutcome::Ignored { .. }
-                            | IngestOutcome::Rejected { .. }
-                            | IngestOutcome::Stale { .. }
-                            | IngestOutcome::LocalState { .. }
-                            | IngestOutcome::ResourceRefused { .. }
-                            | IngestOutcome::InboxSealed)
-                );
-                if rejected_without_mutation {
-                    assert_eq!(
-                        storage
-                            .group_replay_state_fingerprint(&tpl.group_a)
-                            .expect("fp_a_after"),
-                        fp_a_before,
-                        "rejected/ignored ingest must preserve group_a replay state"
-                    );
-                    assert_eq!(
-                        bob.epoch(&tpl.group_a).expect("epoch_a_after"),
-                        epoch_a_before
-                    );
-                    assert_eq!(
-                        storage.get_group(&tpl.group_a).expect("group_a_after"),
-                        group_a_record_before
-                    );
-                }
-                if matches!(outcome, Err(EngineError::UnknownGroup(_))) {
-                    assert_eq!(
-                        storage.write_count(),
-                        writes_before,
-                        "UnknownGroup ingest must perform zero SQLite writes"
-                    );
-                    assert!(matches!(
-                        storage.get_message(&msg.id),
-                        Err(StorageError::NotFound)
-                    ));
-                }
-
-                // Cross-group routing isolation: group_b must remain untouched.
-                assert_eq!(
-                    storage
-                        .group_replay_state_fingerprint(&tpl.group_b)
-                        .expect("fp_b_after"),
-                    fp_b_before
-                );
-                assert_eq!(bob.epoch(&tpl.group_b).expect("epoch_b"), epoch_b_before);
-                assert_eq!(
-                    bob.members(&tpl.group_b).expect("members_b"),
-                    members_b_before
-                );
-            }
-
-            let _ = bob.retry_deferred_peels(&tpl.group_a).await;
-            let _ = bob.advance_convergence_inputs(&tpl.group_a).await;
+        let outcome = bob.ingest_with_audit_context(&msg, None);
+        let rejected_without_mutation = matches!(
+            outcome,
+            Err(_)
+                | Ok(IngestOutcome::Ignored { .. }
+                    | IngestOutcome::Rejected { .. }
+                    | IngestOutcome::Stale { .. }
+                    | IngestOutcome::LocalState { .. }
+                    | IngestOutcome::ResourceRefused { .. }
+                    | IngestOutcome::InboxSealed)
+        );
+        if rejected_without_mutation {
             assert_eq!(
                 storage
-                    .group_replay_state_fingerprint(&tpl.group_b)
-                    .expect("fp_b_end"),
-                fp_b_before
+                    .group_replay_state_fingerprint(&tpl.group_a)
+                    .expect("fp_a_after"),
+                fp_a_before,
+                "rejected/ignored ingest must preserve group_a replay state"
             );
-        });
-    });
+            assert_eq!(
+                bob.epoch(&tpl.group_a).expect("epoch_a_after"),
+                epoch_a_before
+            );
+            assert_eq!(
+                storage.get_group(&tpl.group_a).expect("group_a_after"),
+                group_a_record_before
+            );
+        }
+        if matches!(outcome, Err(EngineError::UnknownGroup(_))) {
+            assert_eq!(
+                storage.write_count(),
+                writes_before,
+                "UnknownGroup ingest must perform zero SQLite writes"
+            );
+            assert!(matches!(
+                storage.get_message(&msg.id),
+                Err(StorageError::NotFound)
+            ));
+        }
+
+        // Cross-group routing isolation: group_b must remain untouched.
+        assert_eq!(
+            storage
+                .group_replay_state_fingerprint(&tpl.group_b)
+                .expect("fp_b_after"),
+            fp_b_before
+        );
+        assert_eq!(
+            bob.epoch(&tpl.group_b).expect("epoch_b_after"),
+            epoch_b_before
+        );
+        assert_eq!(
+            bob.members(&tpl.group_b).expect("members_b"),
+            members_b_before
+        );
+    }
+
+    let _ = bob.retry_deferred_peels(&tpl.group_a);
+    let _ = bob.advance_convergence_inputs(&tpl.group_a);
+    assert_eq!(
+        storage
+            .group_replay_state_fingerprint(&tpl.group_b)
+            .expect("fp_b_end"),
+        fp_b_before
+    );
 
     drop(bob);
     storage.close().expect("close bob ingest db");
@@ -1329,50 +1307,45 @@ fn fuzz_twin_engine_determinism(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCu
         .map(|step| build_fuzzed_transport_msg(tpl, cursor, step as u8))
         .collect();
 
-    INGEST_RT.with(|rt| {
-        let rt = rt.borrow();
-        rt.block_on(async {
-            for msg in &sequence {
-                let res_one = bob_one.ingest_with_audit_context(msg, None).await;
-                let res_two = bob_two.ingest_with_audit_context(msg, None).await;
-                assert_eq!(
-                    outcome_tag(&res_one),
-                    outcome_tag(&res_two),
-                    "twin engines must produce identical ingest outcomes"
-                );
-            }
-            let retry_one = bob_one.retry_deferred_peels(&tpl.group_a).await.ok();
-            let retry_two = bob_two.retry_deferred_peels(&tpl.group_a).await.ok();
-            assert_eq!(retry_one, retry_two);
+    for msg in &sequence {
+        let res_one = bob_one.ingest_with_audit_context(msg, None);
+        let res_two = bob_two.ingest_with_audit_context(msg, None);
+        assert_eq!(
+            outcome_tag(&res_one),
+            outcome_tag(&res_two),
+            "twin engines must produce identical ingest outcomes"
+        );
+    }
+    let retry_one = bob_one.retry_deferred_peels(&tpl.group_a).ok();
+    let retry_two = bob_two.retry_deferred_peels(&tpl.group_a).ok();
+    assert_eq!(retry_one, retry_two);
 
-            let adv_one = bob_one.advance_convergence_inputs(&tpl.group_a).await.ok();
-            let adv_two = bob_two.advance_convergence_inputs(&tpl.group_a).await.ok();
-            assert_eq!(adv_one, adv_two);
+    let adv_one = bob_one.advance_convergence_inputs(&tpl.group_a).ok();
+    let adv_two = bob_two.advance_convergence_inputs(&tpl.group_a).ok();
+    assert_eq!(adv_one, adv_two);
 
-            assert_eq!(
-                bob_one.epoch(&tpl.group_a).ok(),
-                bob_two.epoch(&tpl.group_a).ok()
-            );
-            assert_eq!(
-                store_one
-                    .group_replay_state_fingerprint(&tpl.group_a)
-                    .expect("fp_a_one"),
-                store_two
-                    .group_replay_state_fingerprint(&tpl.group_a)
-                    .expect("fp_a_two"),
-                "twin engines diverged on group_a replay fingerprint"
-            );
-            assert_eq!(
-                store_one
-                    .group_replay_state_fingerprint(&tpl.group_b)
-                    .expect("fp_b_one"),
-                store_two
-                    .group_replay_state_fingerprint(&tpl.group_b)
-                    .expect("fp_b_two"),
-                "twin engines diverged on group_b replay fingerprint"
-            );
-        });
-    });
+    assert_eq!(
+        bob_one.epoch(&tpl.group_a).ok(),
+        bob_two.epoch(&tpl.group_a).ok()
+    );
+    assert_eq!(
+        store_one
+            .group_replay_state_fingerprint(&tpl.group_a)
+            .expect("fp_a_one"),
+        store_two
+            .group_replay_state_fingerprint(&tpl.group_a)
+            .expect("fp_a_two"),
+        "twin engines diverged on group_a replay fingerprint"
+    );
+    assert_eq!(
+        store_one
+            .group_replay_state_fingerprint(&tpl.group_b)
+            .expect("fp_b_one"),
+        store_two
+            .group_replay_state_fingerprint(&tpl.group_b)
+            .expect("fp_b_two"),
+        "twin engines diverged on group_b replay fingerprint"
+    );
 
     drop(bob_one);
     drop(bob_two);
@@ -1393,11 +1366,7 @@ mod fixture_generator {
             .prefix("marmot-fuzz-mls-gen-")
             .tempdir()
             .expect("create private temp dir for mls fixture generation");
-        let rt = Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("build fixture generator runtime");
-        let (sql_dump, manifest) = rt.block_on(generate_template_files(temp.path()));
+        let (sql_dump, manifest) = generate_template_files(temp.path());
 
         let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/mls_ingest");
         fs_private::create_dir_all_private(&fixture_dir).expect("create fixture dir");

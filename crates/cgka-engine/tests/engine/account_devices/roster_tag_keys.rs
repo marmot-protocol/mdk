@@ -42,7 +42,7 @@ const LAPTOP: u8 = 9;
 /// whose device never joins. The founding state's keys are taken as the
 /// creating device wrote them ("Key binding"), so this is how a test lists a
 /// key no leaf signs with.
-async fn found_with(planted: &[(u8, &str, u8)]) -> (Device, Device, GroupId) {
+fn found_with(planted: &[(u8, &str, u8)]) -> (Device, Device, GroupId) {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let mut initial = roster(&[(1, "Phone"), (LAPTOP, "Laptop")]);
@@ -55,16 +55,16 @@ async fn found_with(planted: &[(u8, &str, u8)]) -> (Device, Device, GroupId) {
             },
         );
     }
-    let gid = found_device_group(&mut phone, &initial, &mut [&mut laptop]).await;
+    let gid = found_device_group(&mut phone, &initial, &mut [&mut laptop]);
     (phone, laptop, gid)
 }
 
 /// The phone's Commit linking a fresh device of the account at slot `n`,
 /// whose Add binds that device's leaf key to its new entry. The device never
 /// joins. Returns the Commit, unconfirmed by anyone else, and the key.
-async fn link_at(phone: &mut Device, gid: &GroupId, n: u8) -> (TransportMessage, Vec<u8>) {
+fn link_at(phone: &mut Device, gid: &GroupId, n: u8) -> (TransportMessage, Vec<u8>) {
     let mut device = roster_device(b"alice");
-    let key_package = device.engine.fresh_key_package().await.unwrap();
+    let key_package = device.engine.fresh_key_package().unwrap();
     let key = leaf_signature_key(&key_package);
     let roster_update = update_bytes(vec![DeviceRosterOperationV1::SetDevice(
         slot(n),
@@ -83,8 +83,7 @@ async fn link_at(phone: &mut Device, gid: &GroupId, n: u8) -> (TransportMessage,
             deliver_until: NO_WELCOME_DEADLINE,
         },
         gid,
-    )
-    .await;
+    );
     (commit, key)
 }
 
@@ -124,9 +123,9 @@ fn recorded(device: &Device, gid: &GroupId) -> BTreeSet<RosterTagKey> {
         .collect()
 }
 
-#[tokio::test]
-async fn every_roster_state_a_device_applies_records_its_tag_keys() {
-    let (mut phone, mut laptop, gid) = found_with(&[(4, "Watch", 0xb4)]).await;
+#[test]
+fn every_roster_state_a_device_applies_records_its_tag_keys() {
+    let (mut phone, mut laptop, gid) = found_with(&[(4, "Watch", 0xb4)]);
     // The founding create and the Welcome join record the roster they start
     // from: the founder's key, the key the Add bound to the laptop's entry,
     // and the planted one.
@@ -141,10 +140,10 @@ async fn every_roster_state_a_device_applies_records_its_tag_keys() {
 
     // The committer records when its Commit is confirmed, a receiver when it
     // applies it: a device entry's key and a `removed` record's alike.
-    let (linked, tablet_key) = link_at(&mut phone, &gid, 3).await;
-    assert_accepted(&mut laptop, &linked, &gid).await;
-    let removed = send_commit(&mut phone, remove_and_record(&gid, 4, Some(0xb4)), &gid).await;
-    assert_accepted(&mut laptop, &removed, &gid).await;
+    let (linked, tablet_key) = link_at(&mut phone, &gid, 3);
+    assert_accepted(&mut laptop, &linked, &gid);
+    let removed = send_commit(&mut phone, remove_and_record(&gid, 4, Some(0xb4)), &gid);
+    assert_accepted(&mut laptop, &removed, &gid);
     // The record holds the key the entry listed as removed.
     let mut expected = founded;
     expected.remove(&tag_key(4, 0xb4));
@@ -159,9 +158,9 @@ async fn every_roster_state_a_device_applies_records_its_tag_keys() {
 /// pass does, and the third links a new device at slot 4. The roster at the
 /// end of the pass never held the record, yet its key is recorded, held as
 /// removed, and slot 4's newest key is the one the pass listed last.
-#[tokio::test]
-async fn a_removed_record_dropped_within_one_pass_is_recorded() {
-    let (mut phone, mut laptop, gid) = found_with(&[(3, "Watch", 0xc3), (4, "Tablet", 0xd1)]).await;
+#[test]
+fn a_removed_record_dropped_within_one_pass_is_recorded() {
+    let (mut phone, mut laptop, gid) = found_with(&[(3, "Watch", 0xc3), (4, "Tablet", 0xd1)]);
     let before_pass = recorded(&laptop, &gid);
     let mut first = remove_and_record(&gid, 3, Some(0xc3));
     let SendIntent::UpdateAppComponents { updates, .. } = &mut first else {
@@ -179,7 +178,7 @@ async fn a_removed_record_dropped_within_one_pass_is_recorded() {
         ),
         DeviceRosterOperationV1::RemoveDevice(slot(4)),
     ]);
-    let first = send_commit(&mut phone, first, &gid).await;
+    let first = send_commit(&mut phone, first, &gid);
     let second = send_commit(
         &mut phone,
         roster_update(
@@ -187,9 +186,8 @@ async fn a_removed_record_dropped_within_one_pass_is_recorded() {
             vec![DeviceRosterOperationV1::RemoveRejectedSlot(slot(3))],
         ),
         &gid,
-    )
-    .await;
-    let (third, relinked) = link_at(&mut phone, &gid, 4).await;
+    );
+    let (third, relinked) = link_at(&mut phone, &gid, 4);
     let before = laptop.engine.epoch(&gid).unwrap().0;
     for commit in [&first, &second, &third] {
         laptop
@@ -230,10 +228,10 @@ async fn a_removed_record_dropped_within_one_pass_is_recorded() {
 /// make the record, and on one that applies the record, its drop and a new
 /// link at the slot within one pass. The key the slot is listed with after
 /// the drop, and another slot's key, are not held.
-#[tokio::test]
-async fn a_removed_record_without_a_key_holds_the_slots_keys() {
-    let (mut phone, mut laptop, gid) = found_with(&[(4, "Tablet", 0xd4), (5, "Watch", 0xd5)]).await;
-    let first = send_commit(&mut phone, remove_and_record(&gid, 4, None), &gid).await;
+#[test]
+fn a_removed_record_without_a_key_holds_the_slots_keys() {
+    let (mut phone, mut laptop, gid) = found_with(&[(4, "Tablet", 0xd4), (5, "Watch", 0xd5)]);
+    let first = send_commit(&mut phone, remove_and_record(&gid, 4, None), &gid);
     let second = send_commit(
         &mut phone,
         roster_update(
@@ -241,9 +239,8 @@ async fn a_removed_record_without_a_key_holds_the_slots_keys() {
             vec![DeviceRosterOperationV1::RemoveRejectedSlot(slot(4))],
         ),
         &gid,
-    )
-    .await;
-    let (third, relinked) = link_at(&mut phone, &gid, 4).await;
+    );
+    let (third, relinked) = link_at(&mut phone, &gid, 4);
     for commit in [&first, &second, &third] {
         laptop
             .engine
@@ -268,12 +265,12 @@ async fn a_removed_record_without_a_key_holds_the_slots_keys() {
 /// adjudicate the other's commit. The device whose commit loses rewinds past
 /// the key its Add listed, which stays recorded. The winner only probed the
 /// losing commit, so it never records that key.
-#[tokio::test]
-async fn a_rewind_keeps_the_keys_the_dropped_branch_listed() {
-    let (mut phone, mut laptop, gid) = found_with(&[]).await;
+#[test]
+fn a_rewind_keeps_the_keys_the_dropped_branch_listed() {
+    let (mut phone, mut laptop, gid) = found_with(&[]);
     let founded = recorded(&phone, &gid);
-    let (phone_commit, phone_key) = link_at(&mut phone, &gid, 3).await;
-    let (laptop_commit, laptop_key) = link_at(&mut laptop, &gid, 4).await;
+    let (phone_commit, phone_key) = link_at(&mut phone, &gid, 3);
+    let (laptop_commit, laptop_key) = link_at(&mut laptop, &gid, 4);
     for (device, rival) in [(&mut phone, &laptop_commit), (&mut laptop, &phone_commit)] {
         device
             .engine
@@ -319,8 +316,8 @@ async fn a_rewind_keeps_the_keys_the_dropped_branch_listed() {
 /// the bounded observed-ever tag cache. One apply batch may contain both the
 /// moved state and its RemoveDevice-only cleanup. A longer actual rival and a
 /// native snapshot restore must each restore their own departure projection.
-#[tokio::test]
-async fn moved_departure_follows_selected_source_through_batch_rewind_and_snapshot() {
+#[test]
+fn moved_departure_follows_selected_source_through_batch_rewind_and_snapshot() {
     use super::device_tag::{hold_slot, set_own_key};
     use cgka_traits::app_components::DeviceStatusV1;
     use cgka_traits::group::DeviceRosterDepartureCause;
@@ -332,8 +329,7 @@ async fn moved_departure_follows_selected_source_through_batch_rewind_and_snapsh
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop"), (3, "Tablet"), (4, "Observer")]),
         &mut [&mut laptop, &mut tablet, &mut observer],
-    )
-    .await;
+    );
     hold_slot(&laptop, slot(2));
     laptop
         .engine
@@ -344,24 +340,20 @@ async fn moved_departure_follows_selected_source_through_batch_rewind_and_snapsh
         slot(2),
         &gid,
         &mut [&mut phone, &mut tablet, &mut observer],
-    )
-    .await;
+    );
     let source = roster_of(&laptop, &gid).devices[&slot(2)].clone();
     let key = laptop.engine.own_signature_key();
     let branch_epoch = tablet.engine.epoch(&gid).unwrap();
     // The tablet remains on the common source and makes a longer valid rival.
     let mut rival = Vec::new();
     for _ in 0..3 {
-        rival.push(
-            send_commit(
-                &mut tablet,
-                SendIntent::SelfUpdate {
-                    group_id: gid.clone(),
-                },
-                &gid,
-            )
-            .await,
-        );
+        rival.push(send_commit(
+            &mut tablet,
+            SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            },
+            &gid,
+        ));
     }
     let mut moved = source.clone();
     moved.status = DeviceStatusV1::Moved;
@@ -372,9 +364,8 @@ async fn moved_departure_follows_selected_source_through_batch_rewind_and_snapsh
             vec![DeviceRosterOperationV1::SetDevice(slot(2), moved)],
         ),
         &gid,
-    )
-    .await;
-    assert_accepted(&mut phone, &moved, &gid).await;
+    );
+    assert_accepted(&mut phone, &moved, &gid);
     let cleanup = send_commit(
         &mut phone,
         SendIntent::UnlinkDevice {
@@ -385,8 +376,7 @@ async fn moved_departure_follows_selected_source_through_batch_rewind_and_snapsh
             ]),
         },
         &gid,
-    )
-    .await;
+    );
     for commit in [&moved, &cleanup] {
         observer
             .engine
@@ -465,10 +455,9 @@ async fn moved_departure_follows_selected_source_through_batch_rewind_and_snapsh
             ]),
         },
         &gid,
-    )
-    .await;
+    );
     let before_removal = observer.engine.epoch(&gid).unwrap();
-    observer.engine.ingest(removal.clone()).await.unwrap();
+    observer.engine.ingest(removal.clone()).unwrap();
     let applied = observer
         .engine
         .converge_stored_openmls_messages_at(&gid, 3_000_000)

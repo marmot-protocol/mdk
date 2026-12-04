@@ -110,9 +110,9 @@ fn claim(
         .unwrap()
 }
 
-#[tokio::test]
-async fn a_member_leaf_reads_as_the_device_its_tag_names() {
-    let (mut phone, laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_member_leaf_reads_as_the_device_its_tag_names() {
+    let (mut phone, laptop, gid) = phone_and_laptop();
     let (signer, public_key) = tag_key_pair();
     let tagged = roster_with_laptop_key(public_key);
     let remembered = RosterTagKey {
@@ -147,7 +147,7 @@ async fn a_member_leaf_reads_as_the_device_its_tag_names() {
         vec![],
         Some(with_tag_entry(&laptop, &gid, entry)),
     );
-    assert_accepted(&mut phone, &commit, &gid).await;
+    assert_accepted(&mut phone, &commit, &gid);
     let after = phone.engine.epoch(&gid).unwrap();
     assert_eq!(
         claim(&phone, &gid, after, laptop_leaf, &tagged),
@@ -232,8 +232,7 @@ async fn a_member_leaf_reads_as_the_device_its_tag_names() {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
+    );
     let state = phone.storage.group_replay_state_fingerprint(&gid).unwrap();
     let snapshots = phone.storage.list_group_snapshots(&gid).unwrap();
     assert_eq!(
@@ -255,8 +254,7 @@ async fn a_member_leaf_reads_as_the_device_its_tag_names() {
                 group_id: gid.clone(),
             },
             &gid,
-        )
-        .await;
+        );
     }
     assert_eq!(
         claim(
@@ -273,9 +271,9 @@ async fn a_member_leaf_reads_as_the_device_its_tag_names() {
 
 /// Most members cannot open a tag, so a tag that does not decode, open or
 /// verify is accepted like any other leaf and reads as no tag.
-#[tokio::test]
-async fn a_tag_that_does_not_open_never_makes_a_commit_invalid() {
-    let (mut phone, laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_tag_that_does_not_open_never_makes_a_commit_invalid() {
+    let (mut phone, laptop, gid) = phone_and_laptop();
     let (_, public_key) = tag_key_pair();
     let commit = crafted_commit(
         &laptop,
@@ -284,7 +282,7 @@ async fn a_tag_that_does_not_open_never_makes_a_commit_invalid() {
         vec![],
         Some(with_tag_entry(&laptop, &gid, vec![0xff; 3])),
     );
-    assert_accepted(&mut phone, &commit, &gid).await;
+    assert_accepted(&mut phone, &commit, &gid);
     assert_eq!(
         claim(
             &phone,
@@ -299,12 +297,12 @@ async fn a_tag_that_does_not_open_never_makes_a_commit_invalid() {
 
 /// Tags are read only on the reader's own account's leaves. A tag that would
 /// read as one of Alice's devices names nothing when Bob's leaf carries it.
-#[tokio::test]
-async fn another_accounts_leaf_reads_as_unclaimed() {
+#[test]
+fn another_accounts_leaf_reads_as_unclaimed() {
     let mut alice = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
     let (signer, public_key) = tag_key_pair();
     let alices_roster = roster_with_laptop_key(public_key);
 
@@ -316,7 +314,7 @@ async fn another_accounts_leaf_reads_as_unclaimed() {
         vec![],
         Some(with_tag_entry(&bob, &gid, entry)),
     );
-    assert_accepted(&mut alice, &commit, &gid).await;
+    assert_accepted(&mut alice, &commit, &gid);
     assert_eq!(
         claim(
             &alice,
@@ -332,12 +330,12 @@ async fn another_accounts_leaf_reads_as_unclaimed() {
 /// No group may require 0x800f: a Commit, a standalone proposal and a Welcome
 /// that would are each rejected, even with an entry under the id, so the
 /// requirement fails as unsupported rather than for missing state.
-#[tokio::test]
-async fn no_group_may_require_the_device_tag() {
+#[test]
+fn no_group_may_require_the_device_tag() {
     let mut alice = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
     let mut ids = required(&alice.engine, &gid);
     ids.insert(DEVICE_TAG_COMPONENT_ID);
     let requiring = || {
@@ -348,7 +346,7 @@ async fn no_group_may_require_the_device_tag() {
     };
 
     let commit = crafted_commit(&alice, &gid, vec![], requiring(), None);
-    assert_rejected_on_replay(&mut bob, &commit, &gid).await;
+    assert_rejected_on_replay(&mut bob, &commit, &gid);
 
     for proposal in [
         standalone_app_data_update(
@@ -359,11 +357,11 @@ async fn no_group_may_require_the_device_tag() {
         ),
         standalone_required_list_extensions(&alice, &gid, &ids),
     ] {
-        assert_rejected_at_ingest(&mut bob, &proposal).await;
+        assert_rejected_at_ingest(&mut bob, &proposal);
     }
 
     let mut carol = roster_device(b"carol");
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
     let welcome = crafted_welcome(
         &alice,
         &gid,
@@ -373,33 +371,30 @@ async fn no_group_may_require_the_device_tag() {
         &carol,
     );
     assert_eq!(
-        join_outcome(&mut carol, &welcome).await,
+        join_outcome(&mut carol, &welcome),
         refused(InputRejectionCategory::InvalidEncoding)
     );
     let welcome = crafted_welcome(&alice, &gid, &[carol_kp], vec![], vec![], &carol);
-    assert_joins(&mut carol, &welcome, &gid, &alice).await;
+    assert_joins(&mut carol, &welcome, &gid, &alice);
 }
 
 /// A GroupContext entry under 0x800f is unknown data: this engine never
 /// writes one, and accepts one another client wrote.
-#[tokio::test]
-async fn a_group_context_device_tag_entry_is_unknown_data() {
+#[test]
+fn a_group_context_device_tag_entry_is_unknown_data() {
     let mut alice = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
 
     assert_refused(
-        alice
-            .engine
-            .send(SendIntent::UpdateAppComponents {
-                group_id: gid.clone(),
-                updates: vec![AppComponentData {
-                    component_id: DEVICE_TAG_COMPONENT_ID,
-                    data: vec![1],
-                }],
-            })
-            .await,
+        alice.engine.send(SendIntent::UpdateAppComponents {
+            group_id: gid.clone(),
+            updates: vec![AppComponentData {
+                component_id: DEVICE_TAG_COMPONENT_ID,
+                data: vec![1],
+            }],
+        }),
         "lives only in LeafNodes",
     );
 
@@ -413,7 +408,7 @@ async fn a_group_context_device_tag_entry_is_unknown_data() {
         )],
         None,
     );
-    assert_accepted(&mut bob, &commit, &gid).await;
+    assert_accepted(&mut bob, &commit, &gid);
 }
 
 /// Gives `device` the KeyPackage publication slot `slot`, which makes the
@@ -432,7 +427,7 @@ pub(super) fn hold_slot(device: &Device, slot: DeviceSlotId) {
 /// entry at `own_slot` already carries its key from its Add or the founding
 /// roster ("Key binding"): a self-update, which tags its leaf. `others`
 /// apply it.
-pub(super) async fn set_own_key(
+pub(super) fn set_own_key(
     device: &mut Device,
     own_slot: DeviceSlotId,
     gid: &GroupId,
@@ -446,9 +441,9 @@ pub(super) async fn set_own_key(
     let update = SendIntent::SelfUpdate {
         group_id: gid.clone(),
     };
-    let commit = send_commit(device, update, gid).await;
+    let commit = send_commit(device, update, gid);
     for other in others.iter_mut() {
-        assert_accepted(other, &commit, gid).await;
+        assert_accepted(other, &commit, gid);
     }
 }
 
@@ -495,15 +490,15 @@ fn tag_is_due(device: &Device, gid: &GroupId) -> bool {
 /// a self-update included. From it on, every KeyPackage it builds carries a
 /// fresh tag, and one built before is due for replacement. Without a device
 /// group named by its host it tags nothing.
-#[tokio::test]
-async fn a_joined_device_tags_from_its_first_device_group_commit() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_joined_device_tags_from_its_first_device_group_commit() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     hold_slot(&laptop, slot(2));
     laptop
         .engine
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
-    let untagged = laptop.engine.fresh_key_package().await.unwrap();
+    let untagged = laptop.engine.fresh_key_package().unwrap();
     assert_eq!(key_package_tag(&untagged), (None, false));
     assert!(
         laptop
@@ -522,9 +517,8 @@ async fn a_joined_device_tags_from_its_first_device_group_commit() {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut phone, &first_commit, &gid).await;
+    );
+    assert_accepted(&mut phone, &first_commit, &gid);
     let tagged = roster_of(&phone, &gid);
     assert_eq!(
         tagged.devices[&slot(2)].tag_signature_key,
@@ -546,8 +540,8 @@ async fn a_joined_device_tags_from_its_first_device_group_commit() {
     );
     assert!(!tag_is_due(&laptop, &gid));
 
-    let first = laptop.engine.fresh_key_package().await.unwrap();
-    let second = laptop.engine.fresh_key_package().await.unwrap();
+    let first = laptop.engine.fresh_key_package().unwrap();
+    let second = laptop.engine.fresh_key_package().unwrap();
     for key_package in [&first, &second] {
         assert!(
             key_package_tag(key_package).1,
@@ -578,7 +572,7 @@ async fn a_joined_device_tags_from_its_first_device_group_commit() {
     );
 
     laptop.engine.set_device_tag_group(None).unwrap();
-    let after = laptop.engine.fresh_key_package().await.unwrap();
+    let after = laptop.engine.fresh_key_package().unwrap();
     assert_eq!(key_package_tag(&after), (None, false));
     assert!(
         !laptop
@@ -593,16 +587,16 @@ async fn a_joined_device_tags_from_its_first_device_group_commit() {
 /// Holding the phone's slot, whose entry carries another key, it tags
 /// nothing, and its KeyPackage tagged for its own slot no longer counts as
 /// current.
-#[tokio::test]
-async fn only_the_entry_at_its_own_slot_tags() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn only_the_entry_at_its_own_slot_tags() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     hold_slot(&laptop, slot(2));
     laptop
         .engine
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
-    set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]).await;
-    let tagged = laptop.engine.fresh_key_package().await.unwrap();
+    set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
+    let tagged = laptop.engine.fresh_key_package().unwrap();
     assert_eq!(
         key_package_claim(&tagged, &roster_of(&laptop, &gid)),
         DeviceTagClaim::Device(slot(2))
@@ -617,7 +611,7 @@ async fn only_the_entry_at_its_own_slot_tags() {
     );
     assert!(!tag_is_due(&laptop, &gid));
     assert_eq!(
-        key_package_tag(&laptop.engine.fresh_key_package().await.unwrap()),
+        key_package_tag(&laptop.engine.fresh_key_package().unwrap()),
         (None, false)
     );
 }
@@ -625,15 +619,15 @@ async fn only_the_entry_at_its_own_slot_tags() {
 /// A founder whose entry in the roster it founds carries its key tags its
 /// founding leaf from that roster, so the device that joins reads the leaf as
 /// the founder's at once.
-#[tokio::test]
-async fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
+#[test]
+fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     hold_slot(&phone, slot(1));
     let mut initial = roster(&[(1, "Phone"), (2, "Laptop")]);
     initial.devices.get_mut(&slot(1)).unwrap().tag_signature_key =
         Some(phone.engine.own_signature_key());
-    let gid = found_device_group(&mut phone, &initial, &mut [&mut laptop]).await;
+    let gid = found_device_group(&mut phone, &initial, &mut [&mut laptop]);
     assert_eq!(
         own_leaf_claim(&phone, &gid, &initial),
         DeviceTagClaim::Device(slot(1))
@@ -659,7 +653,7 @@ async fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
         .get_mut(&slot(2))
         .unwrap()
         .tag_signature_key = Some(tablet.engine.own_signature_key());
-    let gid = found_device_group(&mut tablet, &misplaced, &mut [&mut watch]).await;
+    let gid = found_device_group(&mut tablet, &misplaced, &mut [&mut watch]);
     assert_eq!(
         own_leaf_claim(&tablet, &gid, &misplaced),
         DeviceTagClaim::Unclaimed
@@ -669,8 +663,8 @@ async fn a_founder_tags_its_founding_leaf_from_the_roster_it_founds() {
 /// Once the laptop can tag, its leaf in each group it joined before carries
 /// no tag, so a refresh is due. Whichever own Commit replaces the leaf next
 /// tags it, and the other members accept that Commit.
-#[tokio::test]
-async fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
+#[test]
+fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
     let clock = manual_convergence_clock();
     let mut phone = roster_device(b"alice");
     let mut laptop = clocked_roster_device(b"alice", &clock);
@@ -678,17 +672,16 @@ async fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
         &mut phone,
         &roster(&[(1, "Phone"), (2, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     let mut bob = roster_device(b"bob");
     let mut groups = Vec::new();
     for index in 0..6 {
         // The same-account Add's chat names a relay for its sibling Welcome.
         let gid = if index == 3 {
-            found_routed_group(&mut laptop, &mut [&mut bob]).await
+            found_routed_group(&mut laptop, &mut [&mut bob])
         } else {
-            let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-            found_group(&mut laptop, vec![bob_kp], true, &mut [&mut bob]).await
+            let bob_kp = bob.engine.fresh_key_package().unwrap();
+            found_group(&mut laptop, vec![bob_kp], true, &mut [&mut bob])
         };
         groups.push(gid);
     }
@@ -697,17 +690,17 @@ async fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
         .engine
         .set_device_tag_group(Some(device_gid.clone()))
         .unwrap();
-    set_own_key(&mut laptop, slot(2), &device_gid, &mut [&mut phone]).await;
+    set_own_key(&mut laptop, slot(2), &device_gid, &mut [&mut phone]);
     // The phone, tagged too, hands the laptop the KeyPackage it adds.
     hold_slot(&phone, slot(1));
     phone
         .engine
         .set_device_tag_group(Some(device_gid.clone()))
         .unwrap();
-    set_own_key(&mut phone, slot(1), &device_gid, &mut [&mut laptop]).await;
+    set_own_key(&mut phone, slot(1), &device_gid, &mut [&mut laptop]);
     let tagged = roster_of(&laptop, &device_gid);
     let mut carol = roster_device(b"carol");
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
     let phone_kp = handed(&mut phone, slot(1), slot(2));
 
     let intents = [
@@ -732,14 +725,14 @@ async fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
     ];
     for (gid, intent) in groups.iter().zip(intents) {
         assert!(tag_is_due(&laptop, gid));
-        let commit = send_commit(&mut laptop, intent, gid).await;
+        let commit = send_commit(&mut laptop, intent, gid);
         assert_eq!(
             own_leaf_claim(&laptop, gid, &tagged),
             DeviceTagClaim::Device(slot(2))
         );
         assert!(!tag_is_due(&laptop, gid));
         if gid != &groups[4] {
-            assert_accepted(&mut bob, &commit, gid).await;
+            assert_accepted(&mut bob, &commit, gid);
         }
     }
 
@@ -751,30 +744,23 @@ async fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
         .send(SendIntent::Leave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected a SelfRemove proposal")
     };
-    laptop
-        .engine
-        .ingest(route_to_group(&msg, gid))
-        .await
-        .unwrap();
+    laptop.engine.ingest(route_to_group(&msg, gid)).unwrap();
     clock.advance_ms(75);
     // Explicit clock time, through the same drain: the host entry point's
     // wall-clock slice can expire on a loaded runner before this work lands.
     laptop
         .engine
         .converge_and_drain_queued_outbound_intents(gid, clock.now().monotonic_ms)
-        .await
         .unwrap();
     let mut publications = laptop.engine.drain_auto_publish();
     assert_eq!(publications.len(), 1);
     laptop
         .engine
         .confirm_published(publications.remove(0).pending)
-        .await
         .unwrap();
     assert_eq!(
         own_leaf_claim(&laptop, gid, &tagged),
@@ -785,15 +771,15 @@ async fn every_kind_of_own_commit_tags_a_leaf_that_needs_a_tag() {
 /// A leaf whose tag already reads as the device's keeps it: the device's next
 /// own Commit leaves the leaf's extensions as they are, rather than sealing a
 /// fresh tag into every UpdatePath.
-#[tokio::test]
-async fn a_leaf_whose_tag_reads_as_its_own_keeps_it() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn a_leaf_whose_tag_reads_as_its_own_keeps_it() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     hold_slot(&phone, slot(1));
     phone
         .engine
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
-    set_own_key(&mut phone, slot(1), &gid, &mut [&mut laptop]).await;
+    set_own_key(&mut phone, slot(1), &gid, &mut [&mut laptop]);
     let leaf_before = load_group(&phone, &gid).own_leaf_node().unwrap().clone();
     let tagged = roster_of(&phone, &gid);
     assert_eq!(
@@ -811,8 +797,8 @@ async fn a_leaf_whose_tag_reads_as_its_own_keeps_it() {
             },
         )],
     );
-    let commit = send_commit(&mut phone, rename, &gid).await;
-    assert_accepted(&mut laptop, &commit, &gid).await;
+    let commit = send_commit(&mut phone, rename, &gid);
+    assert_accepted(&mut laptop, &commit, &gid);
     let leaf_after = load_group(&phone, &gid).own_leaf_node().unwrap().clone();
     assert_eq!(
         leaf_after.extensions(),
@@ -826,16 +812,16 @@ async fn a_leaf_whose_tag_reads_as_its_own_keeps_it() {
 /// whose MLS state may still load, tags nothing: KeyPackages are built
 /// untagged, and the KeyPackage check cannot tell, so a tagged KeyPackage is
 /// not replaced meanwhile.
-#[tokio::test]
-async fn only_a_live_device_group_tags() {
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+#[test]
+fn only_a_live_device_group_tags() {
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     hold_slot(&laptop, slot(2));
     laptop
         .engine
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
-    set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]).await;
-    let tagged = laptop.engine.fresh_key_package().await.unwrap();
+    set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
+    let tagged = laptop.engine.fresh_key_package().unwrap();
     let storage = laptop.storage.clone();
     drop(laptop);
 
@@ -853,7 +839,7 @@ async fn only_a_live_device_group_tags() {
             .key_package_advertises_current_capabilities(&tagged)
             .unwrap()
     );
-    assert!(key_package_tag(&seeded.engine.fresh_key_package().await.unwrap()).1);
+    assert!(key_package_tag(&seeded.engine.fresh_key_package().unwrap()).1);
 
     // A named group with no MLS state behind it can't say either.
     let missing = GroupId::new(vec![0xab; 16]);
@@ -862,7 +848,7 @@ async fn only_a_live_device_group_tags() {
         .set_device_tag_group(Some(missing.clone()))
         .unwrap();
     assert_eq!(
-        key_package_tag(&seeded.engine.fresh_key_package().await.unwrap()),
+        key_package_tag(&seeded.engine.fresh_key_package().unwrap()),
         (None, false)
     );
     assert!(matches!(
@@ -895,7 +881,7 @@ async fn only_a_live_device_group_tags() {
     }
     assert_eq!(quarantined.engine.quarantined_groups().len(), 1);
     assert_eq!(
-        key_package_tag(&quarantined.engine.fresh_key_package().await.unwrap()),
+        key_package_tag(&quarantined.engine.fresh_key_package().unwrap()),
         (None, false)
     );
     assert!(matches!(
@@ -909,8 +895,8 @@ async fn only_a_live_device_group_tags() {
 /// A real storage read failure during proposal admission must remain inside
 /// native receive's rollback boundary. The independent file observer verifies
 /// ratchets, wrapper admission and the group row before exact retry.
-#[tokio::test]
-async fn device_group_proposal_profile_read_failure_keeps_native_receive_retryable() {
+#[test]
+fn device_group_proposal_profile_read_failure_keeps_native_receive_retryable() {
     use super::tagged_siblings::tag_devices;
     use cgka_traits::storage::StorageError;
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
@@ -922,11 +908,10 @@ async fn device_group_proposal_profile_read_failure_keeps_native_receive_retryab
     let (mut phone, mut siblings, gid) = tag_devices(vec![
         roster_device_on(storage.clone(), account),
         roster_device(account),
-    ])
-    .await;
+    ]);
     let laptop = siblings.remove(0);
     let mut new_device = roster_device(account);
-    let package = new_device.engine.fresh_key_package().await.unwrap();
+    let package = new_device.engine.fresh_key_package().unwrap();
     let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, laptop.storage.mls_storage());
@@ -971,7 +956,7 @@ async fn device_group_proposal_profile_read_failure_keeps_native_receive_retryab
         ))
             .unwrap();
     }
-    let failed = phone.engine.ingest(proposal.clone()).await;
+    let failed = phone.engine.ingest(proposal.clone());
     assert!(
         matches!(
             failed,
@@ -994,7 +979,7 @@ async fn device_group_proposal_profile_read_failure_keeps_native_receive_retryab
         )
         .unwrap();
     assert_eq!(
-        phone.engine.ingest(proposal.clone()).await.unwrap(),
+        phone.engine.ingest(proposal.clone()).unwrap(),
         IngestOutcome::Processed
     );
     assert!(storage.has_processed_transport_id(&proposal.id).unwrap());

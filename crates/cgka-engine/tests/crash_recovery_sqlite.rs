@@ -186,29 +186,29 @@ fn kill_at_every_durable_convergence_phase_reopens_and_finishes() {
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "spawned by the parent crash-recovery tests"]
-async fn crash_child_runs_late_commit_convergence() {
+fn crash_child_runs_late_commit_convergence() {
     if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
         return;
     }
     let path = PathBuf::from(std::env::var_os(DATABASE_ENV).expect("child database path"));
     if std::env::var(disband_settle::SCENARIO_ENV).is_ok() {
-        disband_settle::run_child(&path).await;
+        disband_settle::run_child(&path);
     } else if std::env::var(CRASH_POINT_ENV).as_deref() == Ok(orphan_pending::POINT) {
-        orphan_pending::run_child(&path).await;
+        orphan_pending::run_child(&path);
     } else if std::env::var(CRASH_POINT_ENV).is_ok_and(|point| point.starts_with("recovery_")) {
-        run_recovery_child(&path).await;
+        run_recovery_child(&path);
     } else if std::env::var(CRASH_POINT_ENV)
         .is_ok_and(|point| point.starts_with("canonical-application-"))
     {
-        run_application_child(&path).await;
+        run_application_child(&path);
     } else if std::env::var(CRASH_POINT_ENV)
         .is_ok_and(|point| point.starts_with("candidate-replay-"))
     {
-        run_probe_child(&path).await;
+        run_probe_child(&path);
     } else {
-        run_child_case(&path).await;
+        run_child_case(&path);
     }
     panic!("selected crash point was not reached");
 }
@@ -617,7 +617,7 @@ fn run_transition_parent_case(point: &str) {
     assert_eq!(queued[0].id, MessageId::new(QUEUED_INTENT_ID.to_vec()));
 }
 
-async fn run_child_case(database: &Path) {
+fn run_child_case(database: &Path) {
     let (first, _first_storage) = build_memory_client(b"admin-a");
     let (second, _second_storage) = build_memory_client(b"admin-b");
     let ((mut alice, alice_seed), (mut bob, bob_seed)) =
@@ -644,8 +644,8 @@ async fn run_child_case(database: &Path) {
         SqliteAccountStorage::open_encrypted(database, &key).expect("open child database");
     let mut carol = build_client_with_storage(CAROL_SEED, carol_storage.clone());
 
-    let bob_kp = bob.fresh_key_package().await.expect("bob key package");
-    let carol_kp = carol.fresh_key_package().await.expect("carol key package");
+    let bob_kp = bob.fresh_key_package().expect("bob key package");
+    let carol_kp = carol.fresh_key_package().expect("carol key package");
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "crash-recovery".into(),
@@ -655,25 +655,17 @@ async fn run_child_case(database: &Path) {
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .expect("create crash group");
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice
-        .confirm_published(pending)
-        .await
-        .expect("confirm group");
-    join_raw(&mut bob, welcome_for(&welcomes, bob_seed))
-        .await
-        .expect("bob joins");
-    join_raw(&mut carol, welcome_for(&welcomes, CAROL_SEED))
-        .await
-        .expect("carol joins");
+    alice.confirm_published(pending).expect("confirm group");
+    join_raw(&mut bob, welcome_for(&welcomes, bob_seed)).expect("bob joins");
+    join_raw(&mut carol, welcome_for(&welcomes, CAROL_SEED)).expect("carol joins");
 
-    let david_kp = david.fresh_key_package().await.expect("david key package");
+    let david_kp = david.fresh_key_package().expect("david key package");
     let (alice_commit, _) = evolution(
         alice
             .send(SendIntent::Invite {
@@ -681,7 +673,6 @@ async fn run_child_case(database: &Path) {
                 key_packages: vec![david_kp],
                 initial_admins: vec![],
             })
-            .await
             .expect("alice invite"),
     );
     carol
@@ -699,14 +690,13 @@ async fn run_child_case(database: &Path) {
         EpochId(2)
     );
 
-    let eve_kp = eve.fresh_key_package().await.expect("eve key package");
+    let eve_kp = eve.fresh_key_package().expect("eve key package");
     let (bob_commit, _) = evolution(
         bob.send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![eve_kp],
             initial_admins: vec![],
         })
-        .await
         .expect("bob invite"),
     );
     carol_storage
@@ -776,7 +766,7 @@ async fn run_child_case(database: &Path) {
         }
         write_slice_expected(database, &carol_storage, &group_id);
         for _ in 0..8 {
-            carol.advance_convergence_inputs(&group_id).await.unwrap();
+            carol.advance_convergence_inputs(&group_id).unwrap();
         }
         panic!("resumable crash point not reached");
     }
@@ -863,11 +853,9 @@ async fn run_child_case(database: &Path) {
         }
         carol
             .retry_deferred_peels(&group_id)
-            .await
             .expect("normalize deferred crash input");
         carol
             .retry_deferred_peels(&group_id)
-            .await
             .expect("deferred-peel sweep reaches selected crash point");
     } else {
         carol
@@ -1087,7 +1075,7 @@ fn candidate_replay_kill_restores_preprobe_state_without_hydration() {
     }
 }
 
-async fn run_probe_child(database: &Path) {
+fn run_probe_child(database: &Path) {
     use cgka_engine::openmls_projection::replay_openmls_messages;
     use cgka_traits::storage::StorageProvider;
     let (mut alice, _) = build_memory_client(b"probe-alice");
@@ -1095,7 +1083,7 @@ async fn run_probe_child(database: &Path) {
         SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::new(DATABASE_KEY).unwrap())
             .unwrap();
     let mut carol = build_client_with_storage(CAROL_SEED, storage.clone());
-    let kp = carol.fresh_key_package().await.unwrap();
+    let kp = carol.fresh_key_package().unwrap();
     let (group, created) = alice
         .create_group(CreateGroupRequest {
             name: "transaction crash".into(),
@@ -1105,22 +1093,18 @@ async fn run_probe_child(database: &Path) {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy fixture");
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcomes.into_iter().next().unwrap()).unwrap();
     let (commit, _) = evolution(
         alice
             .send(SendIntent::SelfUpdate {
                 group_id: group.clone(),
             })
-            .await
             .unwrap(),
     );
     storage
@@ -1243,18 +1227,11 @@ fn resumable_slices_kill_with_live_state_restored_and_restart_from_durable_input
             "hydration must restore the pre-slice live state and retained work"
         );
         assert_eq!(restarted.epoch(&group).unwrap(), EpochId(2));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            for _ in 0..16 {
-                restarted
-                    .advance_convergence_inputs_until_settled(&group, 4_000_000)
-                    .await
-                    .unwrap();
-            }
-        });
+        for _ in 0..16 {
+            restarted
+                .advance_convergence_inputs_until_settled(&group, 4_000_000)
+                .unwrap();
+        }
         let result = restarted
             .converge_stored_openmls_messages_at(&group, 4_000_000)
             .unwrap();
@@ -1322,20 +1299,13 @@ fn canonical_application_kill_keeps_ratchet_disposition_and_outbox_atomic() {
         let mut restarted = build_client_with_storage(CAROL_SEED, storage.clone());
         restarted.hydrate_all_stored_groups().unwrap();
         assert_eq!(restarted.epoch(&group).unwrap(), EpochId(7));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            for _ in 0..3 {
-                assert!(
-                    restarted
-                        .advance_convergence_inputs_until_settled(&group, 3_000_000)
-                        .await
-                        .unwrap()
-                );
-            }
-        });
+        for _ in 0..3 {
+            assert!(
+                restarted
+                    .advance_convergence_inputs_until_settled(&group, 3_000_000)
+                    .unwrap()
+            );
+        }
         assert_eq!(
             storage.get_message(&app.id).unwrap().state,
             MessageState::Processed
@@ -1354,20 +1324,20 @@ fn canonical_application_kill_keeps_ratchet_disposition_and_outbox_atomic() {
         drop(restarted);
         let mut restarted = build_client_with_storage(CAROL_SEED, storage.clone());
         restarted.hydrate_all_stored_groups().unwrap();
-        runtime
-            .block_on(restarted.advance_convergence_inputs_until_settled(&group, 4_000_000))
+        restarted
+            .advance_convergence_inputs_until_settled(&group, 4_000_000)
             .unwrap();
         assert!(outbox().is_empty());
     }
 }
 
-async fn run_application_child(database: &Path) {
+fn run_application_child(database: &Path) {
     let (mut alice, _) = build_memory_client(b"alice-app-crash");
     let storage =
         SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::new(DATABASE_KEY).unwrap())
             .unwrap();
     let mut carol = build_client_with_storage(CAROL_SEED, storage.clone());
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group, created) = alice
         .create_group(CreateGroupRequest {
             name: "application crash".into(),
@@ -1377,16 +1347,13 @@ async fn run_application_child(database: &Path) {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("group creation")
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, CAROL_SEED))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, CAROL_SEED)).unwrap();
     for index in 0..6 {
         let (commit, pending) = evolution(
             alice
@@ -1395,10 +1362,9 @@ async fn run_application_child(database: &Path) {
                     name: Some(format!("step-{index}")),
                     description: None,
                 })
-                .await
                 .unwrap(),
         );
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         carol
             .buffer_openmls_convergence_message_at(&group, route(commit, &group), 1_000)
             .unwrap();
@@ -1411,7 +1377,6 @@ async fn run_application_child(database: &Path) {
             group_id: group.clone(),
             payload,
         })
-        .await
         .unwrap();
     let SendResult::ApplicationMessage { msg, .. } = sent else {
         panic!("application send")
@@ -1426,7 +1391,6 @@ async fn run_application_child(database: &Path) {
     for _ in 0..3 {
         carol
             .advance_convergence_inputs_until_settled(&group, 2_000_000)
-            .await
             .unwrap();
     }
 }
@@ -1475,42 +1439,42 @@ fn recovery_preparing_crash() {
     run_recovery_parent("recovery_after_preparing");
 }
 
-#[tokio::test]
-async fn recovery_ref_eager_reopen() {
-    run_pending_ref_restart("eager").await;
+#[test]
+fn recovery_ref_eager_reopen() {
+    run_pending_ref_restart("eager");
 }
 
-#[tokio::test]
-async fn recovery_ref_deferred_reopen() {
-    run_pending_ref_restart("deferred").await;
+#[test]
+fn recovery_ref_deferred_reopen() {
+    run_pending_ref_restart("deferred");
 }
 
-#[tokio::test]
-async fn recovery_ref_before_staging() {
-    run_pending_ref_restart("direct").await;
+#[test]
+fn recovery_ref_before_staging() {
+    run_pending_ref_restart("direct");
 }
 
-#[tokio::test]
-async fn recovery_ref_frozen_reopen() {
-    run_pending_ref_restart("fanout").await;
+#[test]
+fn recovery_ref_frozen_reopen() {
+    run_pending_ref_restart("fanout");
 }
 
-#[tokio::test]
-async fn recovery_stale_preparing() {
-    run_stale_ordinary_recovery(GroupEvolutionPhase::Preparing).await;
+#[test]
+fn recovery_stale_preparing() {
+    run_stale_ordinary_recovery(GroupEvolutionPhase::Preparing);
 }
 
-#[tokio::test]
-async fn recovery_stale_prepared() {
-    run_stale_ordinary_recovery(GroupEvolutionPhase::Prepared).await;
+#[test]
+fn recovery_stale_prepared() {
+    run_stale_ordinary_recovery(GroupEvolutionPhase::Prepared);
 }
 
-#[tokio::test]
-async fn recovery_stale_attempting() {
-    run_stale_ordinary_recovery(GroupEvolutionPhase::Attempting).await;
+#[test]
+fn recovery_stale_attempting() {
+    run_stale_ordinary_recovery(GroupEvolutionPhase::Attempting);
 }
 
-async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
+fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("stale-ordinary.sqlite3");
     let key = SqlCipherKey::raw([0x73; 32]);
@@ -1522,18 +1486,17 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
         .create_group(CreateGroupRequest {
             name: "recovery after ordinary publication fallback".into(),
             description: String::new(),
-            members: vec![target.fresh_key_package().await.unwrap()],
+            members: vec![target.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let founding = seal_and_bind(&mut coordinator, &welcomes).remove(0);
-    join_raw(&mut target, founding.clone()).await.unwrap();
+    join_raw(&mut target, founding.clone()).unwrap();
     coordinator
         .mark_sent_welcome_delivered(&founding.id)
         .unwrap();
@@ -1542,7 +1505,6 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
     let mut orphan = storage
@@ -1601,7 +1563,7 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
                     &target.own_recovery_key_hash(&group_id).unwrap(),
                 )
                 .unwrap(),
-            key_package: target.fresh_key_package().await.unwrap(),
+            key_package: target.fresh_key_package().unwrap(),
             request_id: [73; 32],
             expires_at,
             device_signature: vec![],
@@ -1610,17 +1572,15 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
     coordinator
         .validate_member_recovery(&group_id, &grant)
         .unwrap();
-    let staged = coordinator
-        .send(SendIntent::RecoverMembers {
-            group_id: group_id.clone(),
-            members: vec![grant.clone()],
-        })
-        .await;
+    let staged = coordinator.send(SendIntent::RecoverMembers {
+        group_id: group_id.clone(),
+        members: vec![grant.clone()],
+    });
     if phase == GroupEvolutionPhase::Preparing {
         let (_, pending) =
             evolution(staged.expect("an ownerless ordinary Preparing row cannot block recovery"));
         assert!(coordinator.outstanding_sent_welcomes().unwrap().is_empty());
-        coordinator.publish_failed(pending).await.unwrap();
+        coordinator.publish_failed(pending).unwrap();
     } else {
         assert!(
             matches!(
@@ -1643,10 +1603,9 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    target.confirm_published(pending).await.unwrap();
+    target.confirm_published(pending).unwrap();
     coordinator
         .buffer_openmls_convergence_message_at(&group_id, route(advance, &group_id), 1_000)
         .unwrap();
@@ -1675,7 +1634,6 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
             group_id: group_id.clone(),
             members: vec![grant.clone()],
         })
-        .await
         .expect("a stale ordinary evolution must not prevent native member recovery")
     else {
         panic!("remove-and-add member recovery")
@@ -1728,7 +1686,7 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
     );
     let mut fresh = grant;
     fresh.request_id = [74; 32];
-    fresh.key_package = target.fresh_key_package().await.unwrap();
+    fresh.key_package = target.fresh_key_package().unwrap();
     let fresh =
         sign_recovery_crash_grant(&target_storage, &group_id, &coordinator.self_id(), fresh);
     let SendResult::GroupEvolution {
@@ -1738,17 +1696,16 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
             group_id: group_id.clone(),
             members: vec![fresh],
         })
-        .await
         .expect("fresh recovery must succeed after abandoning the unexposed stage")
     else {
         panic!("retried remove-and-add member recovery")
     };
     let welcomes = seal_and_bind(&mut coordinator, &welcomes);
     assert_eq!(welcomes.len(), 1);
-    coordinator.confirm_published(pending).await.unwrap();
+    coordinator.confirm_published(pending).unwrap();
     assert_eq!(storage.group_evolution(&orphan.id).unwrap(), Some(orphan));
     assert!(matches!(
-        join_raw(&mut target, welcomes[0].clone()).await,
+        join_raw(&mut target, welcomes[0].clone()),
         Err(cgka_traits::EngineError::InvalidTransition(error))
             if error.from == "ActiveMember" && error.to == "JoinWelcome"
     ));
@@ -1761,7 +1718,6 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
     let stored = target.stored_welcome(&offer.message_id, &token).unwrap();
     target
         .confirm_group_rejoin(&offer.message_id, &token, raw_unseal(&stored))
-        .await
         .unwrap();
     assert_eq!(
         recovery_mls_group(&target_storage, &group_id)
@@ -1781,13 +1737,12 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
             only_to_members: None,
             payload: app_payload_for(&coordinator, b"recovery past ordinary orphan delivers"),
         })
-        .await
         .unwrap()
     else {
         panic!("post-recovery application")
     };
     assert!(matches!(
-        target.ingest(route(msg, &group_id)).await.unwrap(),
+        target.ingest(route(msg, &group_id)).unwrap(),
         cgka_traits::IngestOutcome::Processed
     ));
     assert!(target.drain_events().iter().any(|event| matches!(
@@ -1797,7 +1752,7 @@ async fn run_stale_ordinary_recovery(phase: GroupEvolutionPhase) {
     )));
 }
 
-async fn stage_ordinary_restart_group(
+fn stage_ordinary_restart_group(
     engine: &mut Engine<SqliteAccountStorage>,
 ) -> (GroupId, TransportMessage) {
     let (group_id, created) = engine
@@ -1809,7 +1764,6 @@ async fn stage_ordinary_restart_group(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
     let (msg, _) = evolution(
@@ -1817,13 +1771,12 @@ async fn stage_ordinary_restart_group(
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
     (group_id, msg)
 }
 
-async fn run_pending_ref_restart(mode: &str) {
+fn run_pending_ref_restart(mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("pending-refs.sqlite3");
     spawn_crash_child(
@@ -1862,7 +1815,7 @@ async fn run_pending_ref_restart(mode: &str) {
     let (ordinary_group, ordinary_msg) = if mode == "direct" {
         // No seeding or hydration has run: construction itself must reserve
         // the saved recovery handle before a new group can allocate one.
-        stage_ordinary_restart_group(&mut restarted).await
+        stage_ordinary_restart_group(&mut restarted)
     } else {
         expected.ordinary.clone().unwrap()
     };
@@ -1917,7 +1870,7 @@ async fn run_pending_ref_restart(mode: &str) {
     assert_eq!(recovery_pending, prepared.pending);
     assert_ne!(ordinary_pending, recovery_pending);
     assert!(restarted.outstanding_sent_welcomes().unwrap().is_empty());
-    restarted.confirm_published(ordinary_pending).await.unwrap();
+    restarted.confirm_published(ordinary_pending).unwrap();
     let ordinary = recovery_mls_group(&storage, &ordinary_group);
     assert!(ordinary.pending_commit().is_none());
     assert_ne!(
@@ -1934,7 +1887,7 @@ async fn run_pending_ref_restart(mode: &str) {
     for welcome in &welcomes {
         assert!(restarted.stored_sent_welcome(&welcome.id).is_err());
     }
-    restarted.confirm_published(recovery_pending).await.unwrap();
+    restarted.confirm_published(recovery_pending).unwrap();
     assert!(
         recovery_mls_group(&storage, &expected.group_id)
             .pending_commit()
@@ -1960,7 +1913,7 @@ async fn run_pending_ref_restart(mode: &str) {
     let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
     target.hydrate_all_stored_groups().unwrap();
     assert!(matches!(
-        join_raw(&mut target, welcomes[0].clone()).await,
+        join_raw(&mut target, welcomes[0].clone()),
         Err(cgka_traits::EngineError::InvalidTransition(error))
             if error.from == "ActiveMember" && error.to == "JoinWelcome"
     ));
@@ -1973,7 +1926,6 @@ async fn run_pending_ref_restart(mode: &str) {
     let stored = target.stored_welcome(&offer.message_id, &token).unwrap();
     target
         .confirm_group_rejoin(&offer.message_id, &token, raw_unseal(&stored))
-        .await
         .unwrap();
     assert_eq!(
         recovery_mls_group(&target_storage, &expected.group_id)
@@ -2098,10 +2050,6 @@ fn run_recovery_parent(point: &str) {
 
     let mut restarted = build_recovery_client(RECOVERY_COORDINATOR, storage.clone());
     restarted.hydrate_all_stored_groups().unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     if let Some(prepared) = &expected.prepared {
         assert_eq!(descriptor, &prepared.descriptor);
         assert_eq!(descriptor.phase, GroupEvolutionPhase::Prepared);
@@ -2164,83 +2112,79 @@ fn run_recovery_parent(point: &str) {
                 "a staged Welcome cannot escape before confirmation"
             );
         }
-        runtime.block_on(async {
-            restarted.confirm_published(work.pending).await.unwrap();
-            assert!(
-                recovery_mls_group(&storage, group_id)
-                    .pending_commit()
-                    .is_none()
-            );
-            assert_eq!(
-                storage
-                    .group_evolution(&descriptor.id)
-                    .unwrap()
-                    .unwrap()
-                    .phase,
-                GroupEvolutionPhase::Confirmed
-            );
-            assert_eq!(
-                restarted.outstanding_sent_welcomes().unwrap(),
-                vec![(group_id.clone(), welcomes[0].clone())]
-            );
-
-            // This fixture raw-signs with a healthy target only to isolate
-            // engine durability. Its Welcome must STILL require active-copy
-            // consent; restoring publication is not authorization to replace it.
-            let target_storage = SqliteAccountStorage::open_encrypted(
-                database.with_extension("target.sqlite3"),
-                &SqlCipherKey::new(DATABASE_KEY).unwrap(),
-            )
-            .unwrap();
-            let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
-            target.hydrate_all_stored_groups().unwrap();
-            let target_before = target_storage.get_group(group_id).unwrap();
-            assert!(matches!(
-                &join_raw(&mut target, welcomes[0].clone()).await,
-                Err(cgka_traits::EngineError::InvalidTransition(error))
-                    if error.from == "ActiveMember" && error.to == "JoinWelcome"
-            ));
-            assert_eq!(target_storage.get_group(group_id).unwrap(), target_before);
-            let mut offers = target.pending_group_rejoins_for(Some(group_id)).unwrap();
-            assert_eq!(offers.len(), 1);
-            let offer = offers.pop().unwrap();
-            let token = offer.rejoin.unwrap().local_state_token;
-            let stored = target.stored_welcome(&offer.message_id, &token).unwrap();
-            target
-                .confirm_group_rejoin(&offer.message_id, &token, raw_unseal(&stored))
-                .await
-                .unwrap();
-            assert_eq!(target.epoch(group_id).unwrap(), descriptor.target_epoch);
-            assert_eq!(
-                recovery_mls_group(&target_storage, group_id)
-                    .epoch_authenticator()
-                    .as_slice(),
-                recovery_mls_group(&storage, group_id)
-                    .epoch_authenticator()
-                    .as_slice(),
-                "the resumed exact Welcome joins the confirmed MLS state"
-            );
-            restarted
-                .mark_sent_welcome_delivered(&welcomes[0].id)
-                .unwrap();
-            assert!(restarted.outstanding_sent_welcomes().unwrap().is_empty());
-            let SendResult::ApplicationMessage { msg, .. } = restarted
-                .send(SendIntent::AppMessage {
-                    group_id: group_id.clone(),
-                    expected_epoch: None,
-                    only_to_members: None,
-                    payload: app_payload_for(&restarted, b"resumed recovery delivers"),
-                })
-                .await
+        restarted.confirm_published(work.pending).unwrap();
+        assert!(
+            recovery_mls_group(&storage, group_id)
+                .pending_commit()
+                .is_none()
+        );
+        assert_eq!(
+            storage
+                .group_evolution(&descriptor.id)
                 .unwrap()
-            else {
-                panic!("post-recovery application")
-            };
-            assert!(matches!(
-                target.ingest(route(msg, group_id)).await.unwrap(),
-                cgka_traits::IngestOutcome::Processed
-            ));
-        });
+                .unwrap()
+                .phase,
+            GroupEvolutionPhase::Confirmed
+        );
+        assert_eq!(
+            restarted.outstanding_sent_welcomes().unwrap(),
+            vec![(group_id.clone(), welcomes[0].clone())]
+        );
+
+        // This fixture raw-signs with a healthy target only to isolate
+        // engine durability. Its Welcome must STILL require active-copy
+        // consent; restoring publication is not authorization to replace it.
+        let target_storage = SqliteAccountStorage::open_encrypted(
+            database.with_extension("target.sqlite3"),
+            &SqlCipherKey::new(DATABASE_KEY).unwrap(),
+        )
+        .unwrap();
+        let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
+        target.hydrate_all_stored_groups().unwrap();
+        let target_before = target_storage.get_group(group_id).unwrap();
+        assert!(matches!(
+            &join_raw(&mut target, welcomes[0].clone()),
+            Err(cgka_traits::EngineError::InvalidTransition(error))
+                if error.from == "ActiveMember" && error.to == "JoinWelcome"
+        ));
+        assert_eq!(target_storage.get_group(group_id).unwrap(), target_before);
+        let mut offers = target.pending_group_rejoins_for(Some(group_id)).unwrap();
+        assert_eq!(offers.len(), 1);
+        let offer = offers.pop().unwrap();
+        let token = offer.rejoin.unwrap().local_state_token;
+        let stored = target.stored_welcome(&offer.message_id, &token).unwrap();
+        target
+            .confirm_group_rejoin(&offer.message_id, &token, raw_unseal(&stored))
+            .unwrap();
+        assert_eq!(target.epoch(group_id).unwrap(), descriptor.target_epoch);
+        assert_eq!(
+            recovery_mls_group(&target_storage, group_id)
+                .epoch_authenticator()
+                .as_slice(),
+            recovery_mls_group(&storage, group_id)
+                .epoch_authenticator()
+                .as_slice(),
+            "the resumed exact Welcome joins the confirmed MLS state"
+        );
+        restarted
+            .mark_sent_welcome_delivered(&welcomes[0].id)
+            .unwrap();
+        assert!(restarted.outstanding_sent_welcomes().unwrap().is_empty());
+        let SendResult::ApplicationMessage { msg, .. } = restarted
+            .send(SendIntent::AppMessage {
+                group_id: group_id.clone(),
+                expected_epoch: None,
+                only_to_members: None,
+                payload: app_payload_for(&restarted, b"resumed recovery delivers"),
+            })
+            .unwrap()
+        else {
+            panic!("post-recovery application")
+        };
+        assert!(matches!(
+            target.ingest(route(msg, group_id)).unwrap(),
+            cgka_traits::IngestOutcome::Processed
+        ));
     } else {
         assert_eq!(descriptor.phase, GroupEvolutionPhase::Preparing);
         assert!(descriptor.pending_ref.is_none());
@@ -2286,52 +2230,49 @@ fn run_recovery_parent(point: &str) {
         // No send returned and no transport/fanout was invoked in this child.
         // A fresh request/package must complete after atomic abandonment;
         // the failed unexposed commit must not become a convergence barrier.
-        runtime.block_on(async {
-            let target_storage = SqliteAccountStorage::open_encrypted(
-                database.with_extension("target.sqlite3"),
-                &SqlCipherKey::new(DATABASE_KEY).unwrap(),
-            )
-            .unwrap();
-            let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
-            target.hydrate_all_stored_groups().unwrap();
-            let mut fresh = expected.grant.clone();
-            fresh.request_id = [42; 32];
-            fresh.key_package = target.fresh_key_package().await.unwrap();
-            let fresh =
-                sign_recovery_crash_grant(&target_storage, group_id, &restarted.self_id(), fresh);
-            let SendResult::GroupEvolution {
-                pending, welcomes, ..
-            } = restarted
-                .send(SendIntent::RecoverMembers {
-                    group_id: group_id.clone(),
-                    members: vec![fresh],
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("recovery retries after unexposed preparation")
-            };
-            let retry = storage.list_group_evolutions_for_group(group_id).unwrap();
-            assert_eq!(retry.len(), 1);
-            assert_ne!(
-                retry[0].id, descriptor.id,
-                "new grant payloads cannot reuse an old descriptor identity"
-            );
-            assert_recovery_pending(&storage, &expected);
-            let welcomes = seal_and_bind(&mut restarted, &welcomes);
-            restarted.confirm_published(pending).await.unwrap();
-            assert!(
-                recovery_mls_group(&storage, group_id)
-                    .pending_commit()
-                    .is_none()
-            );
-            assert_eq!(restarted.epoch(group_id).unwrap(), descriptor.target_epoch);
-            assert_eq!(welcomes.len(), 1);
-            assert_eq!(
-                restarted.outstanding_sent_welcomes().unwrap(),
-                vec![(group_id.clone(), welcomes[0].clone())]
-            );
-        });
+        let target_storage = SqliteAccountStorage::open_encrypted(
+            database.with_extension("target.sqlite3"),
+            &SqlCipherKey::new(DATABASE_KEY).unwrap(),
+        )
+        .unwrap();
+        let mut target = build_recovery_client(RECOVERY_TARGET, target_storage.clone());
+        target.hydrate_all_stored_groups().unwrap();
+        let mut fresh = expected.grant.clone();
+        fresh.request_id = [42; 32];
+        fresh.key_package = target.fresh_key_package().unwrap();
+        let fresh =
+            sign_recovery_crash_grant(&target_storage, group_id, &restarted.self_id(), fresh);
+        let SendResult::GroupEvolution {
+            pending, welcomes, ..
+        } = restarted
+            .send(SendIntent::RecoverMembers {
+                group_id: group_id.clone(),
+                members: vec![fresh],
+            })
+            .unwrap()
+        else {
+            panic!("recovery retries after unexposed preparation")
+        };
+        let retry = storage.list_group_evolutions_for_group(group_id).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_ne!(
+            retry[0].id, descriptor.id,
+            "new grant payloads cannot reuse an old descriptor identity"
+        );
+        assert_recovery_pending(&storage, &expected);
+        let welcomes = seal_and_bind(&mut restarted, &welcomes);
+        restarted.confirm_published(pending).unwrap();
+        assert!(
+            recovery_mls_group(&storage, group_id)
+                .pending_commit()
+                .is_none()
+        );
+        assert_eq!(restarted.epoch(group_id).unwrap(), descriptor.target_epoch);
+        assert_eq!(welcomes.len(), 1);
+        assert_eq!(
+            restarted.outstanding_sent_welcomes().unwrap(),
+            vec![(group_id.clone(), welcomes[0].clone())]
+        );
     }
 }
 
@@ -2367,7 +2308,7 @@ fn sign_recovery_crash_grant(
     grant
 }
 
-async fn run_recovery_child(database: &Path) {
+fn run_recovery_child(database: &Path) {
     let key = SqlCipherKey::new(DATABASE_KEY).unwrap();
     let pending_ref_restart = std::env::var(PENDING_REF_RESTART_ENV).ok();
     let storage = SqliteAccountStorage::open_encrypted(database, &key).unwrap();
@@ -2380,18 +2321,17 @@ async fn run_recovery_child(database: &Path) {
         .create_group(CreateGroupRequest {
             name: "durable recovery crash".into(),
             description: String::new(),
-            members: vec![target.fresh_key_package().await.unwrap()],
+            members: vec![target.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let founding = seal_and_bind(&mut coordinator, &welcomes).remove(0);
-    join_raw(&mut target, founding.clone()).await.unwrap();
+    join_raw(&mut target, founding.clone()).unwrap();
     coordinator
         .mark_sent_welcome_delivered(&founding.id)
         .unwrap();
@@ -2403,10 +2343,9 @@ async fn run_recovery_child(database: &Path) {
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
         );
-        coordinator.publish_failed(pending).await.unwrap();
+        coordinator.publish_failed(pending).unwrap();
     }
     let source = coordinator
         .group_recovery_source(
@@ -2415,7 +2354,7 @@ async fn run_recovery_child(database: &Path) {
             &target.own_recovery_key_hash(&group_id).unwrap(),
         )
         .unwrap();
-    let key_package = target.fresh_key_package().await.unwrap();
+    let key_package = target.fresh_key_package().unwrap();
     let request_id = [41; 32];
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2463,7 +2402,6 @@ async fn run_recovery_child(database: &Path) {
             group_id: group_id.clone(),
             members: vec![grant.clone()],
         })
-        .await
         .unwrap()
     else {
         panic!("remove-and-add recovery evolution")
@@ -2483,7 +2421,7 @@ async fn run_recovery_child(database: &Path) {
     });
     if let Some(mode) = pending_ref_restart.as_deref() {
         if mode != "direct" {
-            let ordinary = stage_ordinary_restart_group(&mut coordinator).await;
+            let ordinary = stage_ordinary_restart_group(&mut coordinator);
             // Backfill-first hydration has a deterministic first group even
             // though the remaining group set is deliberately unordered.
             storage

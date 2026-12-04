@@ -477,7 +477,7 @@ fn app_payload_for(engine: &Engine<SqliteAccountStorage>, content: &str) -> Vec<
     .expect("test app event encodes")
 }
 
-async fn send_app(
+fn send_app(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     content: &str,
@@ -489,7 +489,6 @@ async fn send_app(
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("send app");
     match result {
         SendResult::ApplicationMessage { msg, .. } => route(msg, group_id),
@@ -501,7 +500,7 @@ async fn send_app(
 /// joins at epoch 1. Alice then advances to epoch 2 (invite david) and 3
 /// (invite eve) without delivering those commits. Returns the two withheld
 /// commits so tests choose what carol sees.
-async fn carol_behind_two_epochs() -> (
+fn carol_behind_two_epochs() -> (
     Engine<SqliteAccountStorage>,
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
@@ -510,10 +509,10 @@ async fn carol_behind_two_epochs() -> (
     TransportMessage,
     TransportMessage,
 ) {
-    carol_behind_two_epochs_with(build_counting_client(b"carol")).await
+    carol_behind_two_epochs_with(build_counting_client(b"carol"))
 }
 
-async fn carol_behind_two_epochs_with<P>(
+fn carol_behind_two_epochs_with<P>(
     carol: (Engine<SqliteAccountStorage>, SqliteAccountStorage, P),
 ) -> (
     Engine<SqliteAccountStorage>,
@@ -529,7 +528,7 @@ async fn carol_behind_two_epochs_with<P>(
     let (mut david, _david_storage) = build_client(b"david");
     let (mut eve, _eve_storage) = build_client(b"eve");
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "deferred-peel-lifecycle".into(),
@@ -539,44 +538,39 @@ async fn carol_behind_two_epochs_with<P>(
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
     carol.drain_events();
 
-    let david_kp = david.fresh_key_package().await.unwrap();
+    let david_kp = david.fresh_key_package().unwrap();
     let invite_david = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![david_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (commit_to_epoch2, pending) = evolution(invite_david);
     let commit_to_epoch2 = route(commit_to_epoch2, &group_id);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
-    let eve_kp = eve.fresh_key_package().await.unwrap();
+    let eve_kp = eve.fresh_key_package().unwrap();
     let invite_eve = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![eve_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (commit_to_epoch3, pending) = evolution(invite_eve);
     let commit_to_epoch3 = route(commit_to_epoch3, &group_id);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     (
         alice,
@@ -589,13 +583,13 @@ async fn carol_behind_two_epochs_with<P>(
     )
 }
 
-async fn add_group_two_epochs_ahead(
+fn add_group_two_epochs_ahead(
     alice: &mut Engine<SqliteAccountStorage>,
     carol: &mut Engine<SqliteAccountStorage>,
 ) -> GroupId {
     let (mut david, _david_storage) = build_client(b"david-second-group");
     let (mut eve, _eve_storage) = build_client(b"eve-second-group");
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "second-deferred-peel-group".into(),
@@ -605,22 +599,19 @@ async fn add_group_two_epochs_ahead(
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(carol, welcome_for(&welcomes, b"carol")).unwrap();
     carol.drain_events();
 
     for key_package in [
-        david.fresh_key_package().await.unwrap(),
-        eve.fresh_key_package().await.unwrap(),
+        david.fresh_key_package().unwrap(),
+        eve.fresh_key_package().unwrap(),
     ] {
         let invite = alice
             .send(SendIntent::Invite {
@@ -628,10 +619,9 @@ async fn add_group_two_epochs_ahead(
                 key_packages: vec![key_package],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let (_withheld_commit, pending) = evolution(invite);
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
     }
 
     group_id
@@ -640,7 +630,7 @@ async fn add_group_two_epochs_ahead(
 /// Build a deterministic two-branch graph and retain `backlog` wrappers of one
 /// rival-branch application message. Peeling any wrapper adds no commit digest,
 /// so every background slice observes the exact same context fingerprint.
-async fn contested_rival_app_backlog(
+fn contested_rival_app_backlog(
     backlog: usize,
 ) -> (
     Engine<SqliteAccountStorage>,
@@ -653,12 +643,11 @@ async fn contested_rival_app_backlog(
         EpochSealedPeeler,
         Arc::new(SystemMonotonicClock::default()),
     )
-    .await
 }
 
 /// The incumbent, whose engine the tests drive, peels with `incumbent_peeler`
 /// and reads `incumbent_monotonic`.
-async fn contested_rival_app_backlog_with_peeler<P>(
+fn contested_rival_app_backlog_with_peeler<P>(
     backlog: usize,
     incumbent_peeler: P,
     incumbent_monotonic: Arc<dyn MonotonicClock>,
@@ -682,7 +671,7 @@ where
     let (mut david, _david_storage) = build_epoch_sealed_client(b"candidate-cache-david");
     let (mut eve, _eve_storage) = build_epoch_sealed_client(b"candidate-cache-eve");
 
-    let rival_kp = rival.fresh_key_package().await.unwrap();
+    let rival_kp = rival.fresh_key_package().unwrap();
     let routing = NostrRoutingV1::new([0x43; 32], vec!["wss://relay.example".into()]).unwrap();
     let (group_id, create) = incumbent
         .create_group(CreateGroupRequest {
@@ -696,26 +685,22 @@ where
             }],
             initial_admins: vec![rival.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut incumbent, &welcomes);
-    incumbent.confirm_published(pending).await.unwrap();
-    join_raw(&mut rival, welcome_for(&welcomes, b"candidate-cache-rival"))
-        .await
-        .unwrap();
+    incumbent.confirm_published(pending).unwrap();
+    join_raw(&mut rival, welcome_for(&welcomes, b"candidate-cache-rival")).unwrap();
 
-    let david_kp = david.fresh_key_package().await.unwrap();
+    let david_kp = david.fresh_key_package().unwrap();
     let (incumbent_commit, incumbent_pending, incumbent_welcomes) = match incumbent
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![david_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution {
@@ -727,18 +712,14 @@ where
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let incumbent_welcomes = seal_and_bind(&mut incumbent, &incumbent_welcomes);
-    incumbent
-        .confirm_published(incumbent_pending)
-        .await
-        .unwrap();
+    incumbent.confirm_published(incumbent_pending).unwrap();
     join_raw(
         &mut david,
         welcome_for(&incumbent_welcomes, b"candidate-cache-david"),
     )
-    .await
     .unwrap();
 
-    let eve_kp = eve.fresh_key_package().await.unwrap();
+    let eve_kp = eve.fresh_key_package().unwrap();
     let (rival_root, rival_pending) = evolution(
         rival
             .send(SendIntent::Invite {
@@ -746,10 +727,9 @@ where
                 key_packages: vec![eve_kp],
                 initial_admins: vec![],
             })
-            .await
             .unwrap(),
     );
-    rival.confirm_published(rival_pending).await.unwrap();
+    rival.confirm_published(rival_pending).unwrap();
 
     // The own commit is already durably stamped by confirm. Retain its wire
     // value too so the setup is explicit about both sides of the contested
@@ -767,18 +747,18 @@ where
         "transport routing id must stay distinct from the MLS group id"
     );
     assert!(matches!(
-        incumbent.ingest(rival_root).await.unwrap(),
+        incumbent.ingest(rival_root).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 
-    let rival_app = send_app(&mut rival, &group_id, "rival branch witness").await;
+    let rival_app = send_app(&mut rival, &group_id, "rival branch witness");
     for index in 0..backlog {
         let wrapper = TransportMessage {
             id: MessageId::new(format!("candidate-cache-wrapper-{index}").into_bytes()),
             ..rival_app.clone()
         };
         assert!(matches!(
-            incumbent.ingest(wrapper).await.unwrap(),
+            incumbent.ingest(wrapper).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -793,12 +773,11 @@ where
     (incumbent, incumbent_storage, group_id, david)
 }
 
-#[tokio::test]
-async fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
+#[test]
+fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
     use cgka_traits::storage::{ConvergencePassStorage, StorageProvider};
 
-    let (mut incumbent, storage, group_id, _same_branch_peer) =
-        contested_rival_app_backlog(1).await;
+    let (mut incumbent, storage, group_id, _same_branch_peer) = contested_rival_app_backlog(1);
     incumbent.set_replay_slice_probe_limit_for_tests(1);
     incumbent.drain_events();
     let raw_id = storage
@@ -832,10 +811,7 @@ async fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
         let before_rows = storage
             .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
             .unwrap();
-        let settled = incumbent
-            .advance_convergence_inputs(&group_id)
-            .await
-            .unwrap();
+        let settled = incumbent.advance_convergence_inputs(&group_id).unwrap();
         let after_metrics = incumbent.engine_metrics();
         // A miss without a completed enumeration identifies the engine's
         // peel continuation, separately from earlier canonical replay slices.
@@ -917,10 +893,7 @@ async fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
         MessageState::Processed
     );
     for _ in 0..2 {
-        incumbent
-            .advance_convergence_inputs(&group_id)
-            .await
-            .unwrap();
+        incumbent.advance_convergence_inputs(&group_id).unwrap();
         events.extend(incumbent.drain_events());
     }
     assert_eq!(
@@ -953,14 +926,13 @@ async fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
     );
 }
 
-#[tokio::test]
-async fn unchanged_192_row_contested_backlog_enumerates_candidates_once() {
-    let (mut incumbent, storage, group_id, _same_branch_peer) =
-        contested_rival_app_backlog(192).await;
+#[test]
+fn unchanged_192_row_contested_backlog_enumerates_candidates_once() {
+    let (mut incumbent, storage, group_id, _same_branch_peer) = contested_rival_app_backlog(192);
 
     let mut handled = 0usize;
     for _ in 0..3 {
-        let progressed = incumbent.retry_deferred_peels(&group_id).await.unwrap();
+        let progressed = incumbent.retry_deferred_peels(&group_id).unwrap();
         assert_eq!(progressed, 64, "background work must stay slice-bounded");
         handled += progressed;
     }
@@ -1005,12 +977,11 @@ async fn unchanged_192_row_contested_backlog_enumerates_candidates_once() {
     );
 }
 
-#[tokio::test]
-async fn group_policy_change_invalidates_cached_candidate_enumeration() {
-    let (mut incumbent, _storage, group_id, _same_branch_peer) =
-        contested_rival_app_backlog(192).await;
+#[test]
+fn group_policy_change_invalidates_cached_candidate_enumeration() {
+    let (mut incumbent, _storage, group_id, _same_branch_peer) = contested_rival_app_backlog(192);
 
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
     let before_change = incumbent.engine_metrics();
     assert_eq!(before_change.deferred_peel_candidate_enumerations, 1);
     assert_eq!(before_change.deferred_peel_candidate_cache_misses, 1);
@@ -1024,7 +995,7 @@ async fn group_policy_change_invalidates_cached_candidate_enumeration() {
         .set_group_convergence_policy(&group_id, policy)
         .expect("test policy override accepted");
 
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
     let after_change = incumbent.engine_metrics();
     assert_eq!(
         after_change.deferred_peel_candidate_enumerations, 2,
@@ -1035,13 +1006,12 @@ async fn group_policy_change_invalidates_cached_candidate_enumeration() {
     assert_eq!(after_change.deferred_peel_candidate_cache_invalidations, 1);
 }
 
-#[tokio::test]
-async fn changed_fingerprint_enumerates_exactly_one_new_candidate_generation() {
-    let (mut incumbent, storage, group_id, mut same_branch_peer) =
-        contested_rival_app_backlog(256).await;
+#[test]
+fn changed_fingerprint_enumerates_exactly_one_new_candidate_generation() {
+    let (mut incumbent, storage, group_id, mut same_branch_peer) = contested_rival_app_backlog(256);
 
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
     let before_change = incumbent.engine_metrics();
     assert_eq!(before_change.deferred_peel_candidate_enumerations, 1);
     assert_eq!(before_change.deferred_peel_candidate_cache_hits, 1);
@@ -1055,17 +1025,16 @@ async fn changed_fingerprint_enumerates_exactly_one_new_candidate_generation() {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    same_branch_peer.confirm_published(pending).await.unwrap();
+    same_branch_peer.confirm_published(pending).unwrap();
     assert!(matches!(
-        incumbent.ingest(new_input).await.unwrap(),
+        incumbent.ingest(new_input).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
     assert!(
         storage
             .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0),)
@@ -1083,11 +1052,10 @@ async fn changed_fingerprint_enumerates_exactly_one_new_candidate_generation() {
     assert!(after_change.deferred_peel_candidate_cache_invalidations >= 2);
 }
 
-#[tokio::test]
-async fn restart_discards_candidate_context_cache_and_recomputes_once() {
-    let (mut incumbent, storage, group_id, _same_branch_peer) =
-        contested_rival_app_backlog(192).await;
-    assert_eq!(incumbent.retry_deferred_peels(&group_id).await.unwrap(), 64);
+#[test]
+fn restart_discards_candidate_context_cache_and_recomputes_once() {
+    let (mut incumbent, storage, group_id, _same_branch_peer) = contested_rival_app_backlog(192);
+    assert_eq!(incumbent.retry_deferred_peels(&group_id).unwrap(), 64);
     assert_eq!(
         incumbent
             .engine_metrics()
@@ -1101,7 +1069,7 @@ async fn restart_discards_candidate_context_cache_and_recomputes_once() {
     restarted.hydrate_all_stored_groups().unwrap();
     let mut progressed = 0usize;
     for _ in 0..3 {
-        progressed += restarted.retry_deferred_peels(&group_id).await.unwrap();
+        progressed += restarted.retry_deferred_peels(&group_id).unwrap();
         if restarted
             .engine_metrics()
             .deferred_peel_candidate_enumerations
@@ -1122,11 +1090,6 @@ async fn restart_discards_candidate_context_cache_and_recomputes_once() {
 
 #[test]
 fn foreground_send_budget_queues_47_and_64_row_backlogs() {
-    // The engine must not need a timer runtime to finish an admitted row.
-    futures::executor::block_on(check_foreground_send_budget());
-}
-
-async fn check_foreground_send_budget() {
     assert_eq!(
         cgka_engine::message_processor::FOREGROUND_DEFERRED_PEEL_BUDGET_MS,
         250
@@ -1139,16 +1102,16 @@ async fn check_foreground_send_budget() {
     for backlog in [47_usize, 64] {
         let client = build_budgeted_client(b"carol");
         let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
-            carol_behind_two_epochs_with(client).await;
+            carol_behind_two_epochs_with(client);
 
-        let template = send_app(&mut alice, &group_id, "foreground deferred backlog").await;
+        let template = send_app(&mut alice, &group_id, "foreground deferred backlog");
         for index in 0..backlog {
             let wrapped = TransportMessage {
                 id: MessageId::new(format!("foreground-{backlog}-{index}").into_bytes()),
                 ..template.clone()
             };
             assert!(matches!(
-                carol.ingest(wrapped).await.unwrap(),
+                carol.ingest(wrapped).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ));
         }
@@ -1165,7 +1128,6 @@ async fn check_foreground_send_budget() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap();
         let app_intent_id = match result {
             SendResult::Queued { intent_id, .. } => intent_id,
@@ -1207,7 +1169,6 @@ async fn check_foreground_send_budget() {
             .send(SendIntent::Leave {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap();
         let leave_intent_id = match leave {
             SendResult::Queued { intent_id, .. } => intent_id,
@@ -1233,7 +1194,6 @@ async fn check_foreground_send_budget() {
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
             SendResult::Queued { .. }
         ));
@@ -1252,19 +1212,19 @@ async fn check_foreground_send_budget() {
     }
 }
 
-#[tokio::test]
-async fn deferred_peel_scheduler_wakes_for_new_context_before_residence_expiry() {
+#[test]
+fn deferred_peel_scheduler_wakes_for_new_context_before_residence_expiry() {
     let (_alice, mut carol, _storage, _peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
     assert!(matches!(
-        carol.ingest(commit3).await.unwrap(),
+        carol.ingest(commit3).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
         carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
         Some(0)
     );
-    carol.retry_deferred_peels(&group_id).await.unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
     assert!(
         carol
             .deferred_peel_cutoff_delay_ms(&group_id)
@@ -1272,14 +1232,14 @@ async fn deferred_peel_scheduler_wakes_for_new_context_before_residence_expiry()
             .is_some_and(|delay| delay > 0),
         "unchanged context sleeps until expiry rather than spinning"
     );
-    carol.ingest(commit2).await.unwrap();
+    carol.ingest(commit2).unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert_eq!(
         carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
         Some(0),
         "the newly available decryption context needs an immediate scheduler wake"
     );
-    carol.advance_convergence_inputs(&group_id).await.unwrap();
+    carol.advance_convergence_inputs(&group_id).unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
     assert_eq!(
         carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
@@ -1290,14 +1250,14 @@ async fn deferred_peel_scheduler_wakes_for_new_context_before_residence_expiry()
 /// The core #339 fix: a deferred row is not re-peeled while the
 /// (epoch, snapshot-set) peel context is unchanged — after one unproductive
 /// full cycle over the backlog, whole sweeps are skipped.
-#[tokio::test]
-async fn deferred_peel_new_row_invalidates_unchanged_fast_path() {
+#[test]
+fn deferred_peel_new_row_invalidates_unchanged_fast_path() {
     let (_alice, mut carol, carol_storage, carol_peeler, group_id, _commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     // The epoch-3 commit does not peel at carol's epoch 1: deferred.
     assert!(matches!(
-        carol.ingest(commit3.clone()).await.unwrap(),
+        carol.ingest(commit3.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -1309,18 +1269,15 @@ async fn deferred_peel_new_row_invalidates_unchanged_fast_path() {
     // progress, and arms the context gate.
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let attempts_after_first_sweep = carol_peeler.attempts_for(&commit3.id);
 
     // Nothing changed: subsequent drains must not re-peel the row at all.
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_002)
-        .await
         .unwrap();
 
     assert_eq!(
@@ -1342,13 +1299,12 @@ async fn deferred_peel_new_row_invalidates_unchanged_fast_path() {
         ..commit3.clone()
     };
     assert!(matches!(
-        carol.ingest(new_wrapper.clone()).await.unwrap(),
+        carol.ingest(new_wrapper.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let after_live_attempt = carol_peeler.attempts_for(&new_wrapper.id);
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_003)
-        .await
         .unwrap();
     assert_eq!(
         carol_peeler.attempts_for(&new_wrapper.id),
@@ -1357,17 +1313,17 @@ async fn deferred_peel_new_row_invalidates_unchanged_fast_path() {
     );
 }
 
-#[tokio::test]
-async fn deferred_lifecycle_normalization_is_pending_not_budget_exhaustion() {
+#[test]
+fn deferred_lifecycle_normalization_is_pending_not_budget_exhaustion() {
     let (_alice, mut carol, storage, _peeler, group_id, _commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
     for index in 0..5 {
         let wrapper = TransportMessage {
             id: MessageId::new(format!("legacy-lifecycle-{index}").into_bytes()),
             ..commit3.clone()
         };
         assert!(matches!(
-            carol.ingest(wrapper.clone()).await.unwrap(),
+            carol.ingest(wrapper.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         let mut legacy = storage.get_message(&wrapper.id).unwrap();
@@ -1382,7 +1338,6 @@ async fn deferred_lifecycle_normalization_is_pending_not_budget_exhaustion() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap(),
         SendResult::Queued { .. }
     ));
@@ -1400,18 +1355,17 @@ async fn deferred_lifecycle_normalization_is_pending_not_budget_exhaustion() {
     );
 }
 
-#[tokio::test]
-async fn queued_intent_drains_before_historical_only_maintenance() {
+#[test]
+fn queued_intent_drains_before_historical_only_maintenance() {
     let (_alice, mut carol, storage, peeler, group_id, _commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     assert!(matches!(
-        carol.ingest(commit3.clone()).await.unwrap(),
+        carol.ingest(commit3.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let historical_attempts = peeler.attempts_for(&commit3.id);
 
@@ -1425,7 +1379,6 @@ async fn queued_intent_drains_before_historical_only_maintenance() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap(),
         SendResult::ApplicationMessage { .. }
     ));
@@ -1437,7 +1390,6 @@ async fn queued_intent_drains_before_historical_only_maintenance() {
                 group_id.clone(),
                 app_payload_for(&carol, "queued before historical maintenance"),
             )
-            .await
             .unwrap(),
         SendResult::Queued { .. }
     ));
@@ -1457,7 +1409,7 @@ async fn queued_intent_drains_before_historical_only_maintenance() {
         ..commit3
     };
     assert!(matches!(
-        carol.ingest(fresh.clone()).await.unwrap(),
+        carol.ingest(fresh.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let fresh_attempts = peeler.attempts_for(&fresh.id);
@@ -1469,7 +1421,6 @@ async fn queued_intent_drains_before_historical_only_maintenance() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap(),
         SendResult::Queued { .. }
     ));
@@ -1478,7 +1429,6 @@ async fn queued_intent_drains_before_historical_only_maintenance() {
     let completed_attempts = peeler.attempts_for(&fresh.id);
     let drained = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     assert!(matches!(
         drained.as_slice(),
@@ -1495,12 +1445,12 @@ async fn queued_intent_drains_before_historical_only_maintenance() {
     assert_eq!(peeler.attempts_for(&commit3.id), historical_attempts);
 }
 
-#[tokio::test]
-async fn deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset() {
+#[test]
+fn deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset() {
     let client = build_budgeted_client(b"carol");
     let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs_with(client).await;
-    let template = send_app(&mut alice, &group_id, "restart resume backlog").await;
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "restart resume backlog");
     let mut ids = Vec::new();
     for index in 0..64 {
         let id = MessageId::new(format!("restart-resume-{index}").into_bytes());
@@ -1511,7 +1461,6 @@ async fn deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset(
                     id,
                     ..template.clone()
                 })
-                .await
                 .unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
@@ -1527,7 +1476,6 @@ async fn deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset(
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap(),
         SendResult::Queued { .. }
     ));
@@ -1564,7 +1512,7 @@ async fn deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset(
     let (mut restarted, _, restarted_peeler) =
         build_counting_client_with_storage_and_clock(b"carol", storage.clone(), clock);
     restarted.hydrate_all_stored_groups().unwrap();
-    restarted.retry_deferred_peels(&group_id).await.unwrap();
+    restarted.retry_deferred_peels(&group_id).unwrap();
 
     for id in &completed_ids {
         assert_eq!(
@@ -1593,10 +1541,10 @@ async fn deferred_peel_restart_resumes_first_uncompleted_row_not_numeric_offset(
     );
 }
 
-#[tokio::test]
-async fn contested_generation_barrier_survives_restart_and_blocks_prefix_convergence() {
+#[test]
+fn contested_generation_barrier_survives_restart_and_blocks_prefix_convergence() {
     let (_alice, mut carol, storage, _peeler, group_id, commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
     storage
         .put_deferred_peel_generation(&DeferredPeelGeneration {
             group_id: group_id.clone(),
@@ -1605,7 +1553,7 @@ async fn contested_generation_barrier_survives_restart_and_blocks_prefix_converg
         .unwrap();
 
     assert!(matches!(
-        carol.ingest(commit2).await.unwrap(),
+        carol.ingest(commit2).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -1633,7 +1581,7 @@ async fn contested_generation_barrier_survives_restart_and_blocks_prefix_converg
 
     // With no raw rows remaining, deferred maintenance closes the generation
     // and drains the complete durable content set.
-    restarted.retry_deferred_peels(&group_id).await.unwrap();
+    restarted.retry_deferred_peels(&group_id).unwrap();
     assert!(
         storage
             .deferred_peel_generation(&group_id)
@@ -1643,12 +1591,12 @@ async fn contested_generation_barrier_survives_restart_and_blocks_prefix_converg
     assert_eq!(restarted.epoch(&group_id).unwrap(), EpochId(2));
 }
 
-#[tokio::test]
-async fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
+#[test]
+fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
     let client = build_budgeted_client(b"carol");
     let (mut alice, mut carol, storage, peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs_with(client).await;
-    let template = send_app(&mut alice, &group_id, "uncontested restart backlog").await;
+        carol_behind_two_epochs_with(client);
+    let template = send_app(&mut alice, &group_id, "uncontested restart backlog");
     for index in 0..65 {
         assert!(matches!(
             carol
@@ -1656,7 +1604,6 @@ async fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
                     id: MessageId::new(format!("uncontested-restart-{index}").into_bytes()),
                     ..template.clone()
                 })
-                .await
                 .unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
@@ -1674,7 +1621,6 @@ async fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap(),
         SendResult::Queued { .. }
     ));
@@ -1692,7 +1638,7 @@ async fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
     );
     peeler.unblock();
     assert!(matches!(
-        carol.ingest(commit2).await.unwrap(),
+        carol.ingest(commit2).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -1716,15 +1662,15 @@ async fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
     // Maintenance resumes in bounded background slices; an outbound preflight
     // intentionally attempts only four rows and cannot finish this backlog.
     for _ in 0..8 {
-        restarted.retry_deferred_peels(&group_id).await.unwrap();
+        restarted.retry_deferred_peels(&group_id).unwrap();
         if restarted.epoch(&group_id).unwrap() == EpochId(2) {
             break;
         }
     }
     assert_eq!(restarted.epoch(&group_id).unwrap(), EpochId(2));
-    restarted.ingest(commit3).await.unwrap();
+    restarted.ingest(commit3).unwrap();
     for _ in 0..8 {
-        restarted.retry_deferred_peels(&group_id).await.unwrap();
+        restarted.retry_deferred_peels(&group_id).unwrap();
     }
     assert_eq!(restarted.epoch(&group_id).unwrap(), EpochId(3));
     assert!(
@@ -1744,24 +1690,22 @@ async fn uncontested_partial_sweep_blocks_commit_replay_across_restart() {
 
 /// The gate must not block legitimate retries: once the epoch advances, the
 /// deferred row is re-attempted and applies.
-#[tokio::test]
-async fn deferred_peel_retries_after_epoch_advance() {
+#[test]
+fn deferred_peel_retries_after_epoch_advance() {
     let (_alice, mut carol, carol_storage, carol_peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
-    carol.ingest(commit3.clone()).await.unwrap();
+    carol.ingest(commit3.clone()).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let gated_attempts = carol_peeler.attempts_for(&commit3.id);
 
     // The epoch-2 commit arrives: the peel context changes, the gate opens,
     // and the deferred epoch-3 commit replays to the tip.
-    carol.ingest(commit2.clone()).await.unwrap();
+    carol.ingest(commit2.clone()).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
 
     assert!(
@@ -1779,8 +1723,8 @@ async fn deferred_peel_retries_after_epoch_advance() {
 /// that rewrite must not reach the forensic trail as a
 /// `peel_deferred -> peel_deferred` transition. Every stuck row would
 /// otherwise log one such row per epoch advance.
-#[tokio::test]
-async fn deferred_peel_redeferral_records_no_self_transition() {
+#[test]
+fn deferred_peel_redeferral_records_no_self_transition() {
     let dir = tempfile::TempDir::new().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let recorder = marmot_forensics::JsonlRecorder::open(&audit_path, "carol".into()).unwrap();
@@ -1801,21 +1745,20 @@ async fn deferred_peel_redeferral_records_no_self_transition() {
         })
         .expect("convergence policy accepted");
     let (mut alice, mut carol, carol_storage, carol_peeler, group_id, commit2, _commit3) =
-        carol_behind_two_epochs_with((carol, storage, peeler)).await;
+        carol_behind_two_epochs_with((carol, storage, peeler));
 
     // Epoch-3 content stays unpeelable while carol never sees commit3.
-    let stuck_app = send_app(&mut alice, &group_id, "forever ahead").await;
+    let stuck_app = send_app(&mut alice, &group_id, "forever ahead");
     assert!(matches!(
-        carol.ingest(stuck_app.clone()).await.unwrap(),
+        carol.ingest(stuck_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let attempts_before = carol_peeler.attempts_for(&stuck_app.id);
 
     // commit2 advances carol to epoch 2; the sweep re-defers the row there.
-    carol.ingest(commit2).await.unwrap();
+    carol.ingest(commit2).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     assert!(carol_peeler.attempts_for(&stuck_app.id) > attempts_before);
     let record = carol_storage.get_message(&stuck_app.id).unwrap();
@@ -1869,24 +1812,23 @@ async fn deferred_peel_redeferral_records_no_self_transition() {
 
 /// A row that exhausts its retry budget is resource-refused and released
 /// without poisoning same-id redelivery as a terminal duplicate.
-#[tokio::test]
-async fn deferred_peel_retry_budget_refuses_without_terminal_dedup() {
+#[test]
+fn deferred_peel_retry_budget_refuses_without_terminal_dedup() {
     let (mut alice, mut carol, carol_storage, carol_peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
     carol.set_deferred_peel_retry_budget(1);
 
     // An application message at epoch 3 can never peel while carol never
     // sees the epoch-3 commit.
-    let stuck_app = send_app(&mut alice, &group_id, "forever ahead").await;
+    let stuck_app = send_app(&mut alice, &group_id, "forever ahead");
     assert!(matches!(
-        carol.ingest(stuck_app.clone()).await.unwrap(),
+        carol.ingest(stuck_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
 
     // Sweep 1 (context: epoch 1) consumes the single budgeted attempt.
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     assert_eq!(
         carol_storage.get_message(&stuck_app.id).unwrap().state,
@@ -1896,10 +1838,9 @@ async fn deferred_peel_retry_budget_refuses_without_terminal_dedup() {
     // The epoch-2 commit changes the context; the next sweep gives the new
     // context one final attempt and, when it still cannot peel, releases the
     // over-budget row.
-    carol.ingest(commit2.clone()).await.unwrap();
+    carol.ingest(commit2.clone()).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     assert!(
         matches!(
@@ -1913,7 +1854,7 @@ async fn deferred_peel_retry_budget_refuses_without_terminal_dedup() {
     // than short-circuiting as a duplicate.
     let attempts_at_refusal = carol_peeler.attempts_for(&stuck_app.id);
     assert!(matches!(
-        carol.ingest(stuck_app.clone()).await.unwrap(),
+        carol.ingest(stuck_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert!(
@@ -1922,10 +1863,9 @@ async fn deferred_peel_retry_budget_refuses_without_terminal_dedup() {
     );
 
     // Once the missing commit arrives, the redelivered row peels and applies.
-    carol.ingest(commit3).await.unwrap();
+    carol.ingest(commit3).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_002)
-        .await
         .unwrap();
     assert_eq!(
         carol_storage.get_message(&stuck_app.id).unwrap().state,
@@ -1936,19 +1876,19 @@ async fn deferred_peel_retry_budget_refuses_without_terminal_dedup() {
 /// The residence budget is durable across engine reconstruction, distinct
 /// context attempts do not reset, and a backwards wall-clock jump cannot make
 /// the row expire before its rebased monotonic remainder.
-#[tokio::test]
-async fn deferred_peel_residence_survives_restart_and_backward_clock() {
+#[test]
+fn deferred_peel_residence_survives_restart_and_backward_clock() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let carol_client =
         build_counting_client_with_storage_and_clock(b"carol", storage.clone(), clock.clone());
     let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs_with(carol_client).await;
+        carol_behind_two_epochs_with(carol_client);
     carol.set_deferred_peel_residence_ms(1_000);
 
-    let stuck_app = send_app(&mut alice, &group_id, "durable residence").await;
+    let stuck_app = send_app(&mut alice, &group_id, "durable residence");
     assert!(matches!(
-        carol.ingest(stuck_app.clone()).await.unwrap(),
+        carol.ingest(stuck_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert!(
@@ -1959,7 +1899,7 @@ async fn deferred_peel_residence_survives_restart_and_backward_clock() {
         carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
         Some(0)
     );
-    carol.retry_deferred_peels(&group_id).await.unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
     assert_eq!(
         carol.deferred_peel_cutoff_delay_ms(&group_id).unwrap(),
         Some(1_000),
@@ -2025,7 +1965,7 @@ async fn deferred_peel_residence_survives_restart_and_backward_clock() {
     );
 
     clock.advance_monotonic_ms(599);
-    backwards.retry_deferred_peels(&group_id).await.unwrap();
+    backwards.retry_deferred_peels(&group_id).unwrap();
     assert_eq!(
         carol_storage.get_message(&stuck_app.id).unwrap().state,
         MessageState::PeelDeferred
@@ -2035,17 +1975,17 @@ async fn deferred_peel_residence_survives_restart_and_backward_clock() {
     // must preserve the younger input and re-arm work independently of the
     // wake that admitting the younger row already produced.
     let younger_payload = app_payload_for(&alice, "younger residence control");
-    let younger = send_app(&mut alice, &group_id, "younger residence control").await;
+    let younger = send_app(&mut alice, &group_id, "younger residence control");
     let younger_content = content_id(&younger);
     assert!(matches!(
-        backwards.ingest(younger.clone()).await.unwrap(),
+        backwards.ingest(younger.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let younger_before_expiry = carol_storage.get_message(&younger.id).unwrap();
     backwards.drain_pending_convergence_groups();
 
     clock.advance_monotonic_ms(1);
-    backwards.retry_deferred_peels(&group_id).await.unwrap();
+    backwards.retry_deferred_peels(&group_id).unwrap();
     assert!(matches!(
         carol_storage.get_message(&stuck_app.id),
         Err(StorageError::NotFound)
@@ -2080,12 +2020,12 @@ async fn deferred_peel_residence_survives_restart_and_backward_clock() {
     // Resource release is not terminal dedup: the same exact transport id
     // reaches the peeler and becomes locally retryable again.
     assert!(matches!(
-        backwards.ingest(stuck_app.clone()).await.unwrap(),
+        backwards.ingest(stuck_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
-    backwards.ingest(commit2).await.unwrap();
-    backwards.ingest(commit3).await.unwrap();
-    backwards.retry_deferred_peels(&group_id).await.unwrap();
+    backwards.ingest(commit2).unwrap();
+    backwards.ingest(commit3).unwrap();
+    backwards.retry_deferred_peels(&group_id).unwrap();
     assert_eq!(
         carol_storage.get_message(&stuck_app.id).unwrap().state,
         MessageState::Processed,
@@ -2115,34 +2055,34 @@ async fn deferred_peel_residence_survives_restart_and_backward_clock() {
 /// re-wrap is attacker-controllable) must not grow the durable store past
 /// the per-group cap. Overflow remains retryable by same-id redelivery once
 /// the retained backlog drains.
-#[tokio::test]
-async fn peel_deferred_rows_capped_per_group_under_flood() {
+#[test]
+fn peel_deferred_rows_capped_per_group_under_flood() {
     let (mut alice, mut carol, carol_storage, carol_peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     // One real epoch-3 app message, re-wrapped under distinct transport ids —
     // exactly the re-wrap flood a malicious peer can produce for free.
-    let template = send_app(&mut alice, &group_id, "flood payload").await;
+    let template = send_app(&mut alice, &group_id, "flood payload");
     let flood = MAX_PEEL_DEFERRED_ROWS_PER_GROUP;
     for i in 0..flood {
         let wrapped = TransportMessage {
             id: MessageId::new(format!("flood-{i}").into_bytes()),
             ..template.clone()
         };
-        let outcome = carol.ingest(wrapped.clone()).await.unwrap();
+        let outcome = carol.ingest(wrapped.clone()).unwrap();
         assert!(
             matches!(outcome, IngestOutcome::TransportDeferred { .. }),
             "flood message {i} classified unexpectedly: {outcome:?}"
         );
     }
 
-    let legitimate_template = send_app(&mut alice, &group_id, "cap overflow legitimate").await;
+    let legitimate_template = send_app(&mut alice, &group_id, "cap overflow legitimate");
     let overflow = TransportMessage {
         id: MessageId::new(b"cap-overflow-legitimate".to_vec()),
         ..legitimate_template.clone()
     };
     assert!(matches!(
-        carol.ingest(overflow.clone()).await.unwrap(),
+        carol.ingest(overflow.clone()).unwrap(),
         IngestOutcome::ResourceRefused {
             resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
             ..
@@ -2177,7 +2117,7 @@ async fn peel_deferred_rows_capped_per_group_under_flood() {
     // is cap-dropped again; it is not poisoned as terminal AlreadySeen.
     let attempts_before_redelivery = carol_peeler.attempts_for(&overflow.id);
     assert!(matches!(
-        carol.ingest(overflow.clone()).await.unwrap(),
+        carol.ingest(overflow.clone()).unwrap(),
         IngestOutcome::ResourceRefused {
             resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
             ..
@@ -2190,14 +2130,13 @@ async fn peel_deferred_rows_capped_per_group_under_flood() {
 
     // Catch up to the sender epoch and drain the retained backlog. The exact
     // same overflow id can then be redelivered and processed successfully.
-    carol.ingest(commit2).await.unwrap();
-    carol.ingest(commit3).await.unwrap();
+    carol.ingest(commit2).unwrap();
+    carol.ingest(commit3).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     assert!(matches!(
-        carol.ingest(overflow).await.unwrap(),
+        carol.ingest(overflow).unwrap(),
         IngestOutcome::Processed
     ));
 }
@@ -2205,7 +2144,7 @@ async fn peel_deferred_rows_capped_per_group_under_flood() {
 /// Stage a local publish, which halts carol's ingest: while it is unresolved
 /// every inbound group message is retained as a raw `Retryable` row for the
 /// replay the publish outcome runs — the same shape a re-join's replay sees.
-async fn stage_publish_halting_ingest(
+fn stage_publish_halting_ingest(
     carol: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
 ) -> cgka_traits::engine_state::PendingStateRef {
@@ -2214,7 +2153,6 @@ async fn stage_publish_halting_ingest(
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .expect("self-update stages"),
     )
     .1
@@ -2234,20 +2172,20 @@ fn rows_in_state(storage: &SqliteAccountStorage, group_id: &GroupId, state: Mess
 /// a local resource bound, not a verdict on the message. Such a row must stay
 /// retained and redeliverable: retiring it `Processed` would answer `Duplicate`
 /// to every later redelivery of an id this device never opened, permanently.
-#[tokio::test]
-async fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
+#[test]
+fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     let mut buffered = Vec::new();
     for index in 0..3 {
-        buffered.push(send_app(&mut alice, &group_id, &format!("ahead-{index}")).await);
+        buffered.push(send_app(&mut alice, &group_id, &format!("ahead-{index}")));
     }
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
     for msg in &buffered {
         assert!(
             matches!(
-                carol.ingest(msg.clone()).await.unwrap(),
+                carol.ingest(msg.clone()).unwrap(),
                 IngestOutcome::Buffered { .. }
             ),
             "a staged publish halts ingest, so inbound traffic is buffered"
@@ -2261,7 +2199,7 @@ async fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
     // Room for exactly one deferred row, so the replay parks one and is refused
     // for the rest.
     carol.set_deferred_peel_limits_for_tests(1, usize::MAX, usize::MAX);
-    carol.publish_failed(pending).await.unwrap();
+    carol.publish_failed(pending).unwrap();
 
     assert_eq!(
         rows_in_state(&carol_storage, &group_id, MessageState::PeelDeferred),
@@ -2280,10 +2218,7 @@ async fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
     );
     for msg in refused {
         assert!(
-            matches!(
-                carol.ingest(msg).await.unwrap(),
-                IngestOutcome::Buffered { .. }
-            ),
+            matches!(carol.ingest(msg).unwrap(), IngestOutcome::Buffered { .. }),
             "a refusal for lack of room must not poison same-id redelivery"
         );
     }
@@ -2294,8 +2229,8 @@ async fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
         usize::MAX,
         usize::MAX,
     );
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
-    carol.publish_failed(pending).await.unwrap();
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
+    carol.publish_failed(pending).unwrap();
     assert_eq!(
         rows_in_state(&carol_storage, &group_id, MessageState::PeelDeferred),
         buffered.len(),
@@ -2306,14 +2241,14 @@ async fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
 /// The other half of the same rule: a replayed row that really does earn a
 /// verdict is still retired. A commit that applies leaves its raw wrapper
 /// `Processed`, and redelivery of that id is a duplicate.
-#[tokio::test]
-async fn replay_still_retires_a_row_that_applies() {
+#[test]
+fn replay_still_retires_a_row_that_applies() {
     let (_alice, mut carol, carol_storage, _peeler, group_id, commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
     assert!(matches!(
-        carol.ingest(commit2.clone()).await.unwrap(),
+        carol.ingest(commit2.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(
@@ -2321,7 +2256,7 @@ async fn replay_still_retires_a_row_that_applies() {
         MessageState::Retryable
     );
 
-    carol.publish_failed(pending).await.unwrap();
+    carol.publish_failed(pending).unwrap();
 
     assert_eq!(
         carol_storage.get_message(&commit2.id).unwrap().state,
@@ -2330,7 +2265,7 @@ async fn replay_still_retires_a_row_that_applies() {
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert!(matches!(
-        carol.ingest(commit2).await.unwrap(),
+        carol.ingest(commit2).unwrap(),
         IngestOutcome::Ignored {
             category: cgka_traits::ingest::InputRejectionCategory::Duplicate
         }
@@ -2344,15 +2279,15 @@ async fn replay_still_retires_a_row_that_applies() {
 /// id this device never peeled, and redelivery is the only way those bytes
 /// arrive again. The groups that reach this gate mid-replay are the halted and
 /// forked ones, which is where the deferred backlogs are.
-#[tokio::test]
-async fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
+#[test]
+fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     // Sealed two epochs ahead of carol, so it parks for the deferred-peel sweep.
-    let unpeelable = send_app(&mut alice, &group_id, "sealed beyond carol's epoch").await;
+    let unpeelable = send_app(&mut alice, &group_id, "sealed beyond carol's epoch");
     assert!(matches!(
-        carol.ingest(unpeelable.clone()).await.unwrap(),
+        carol.ingest(unpeelable.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -2362,9 +2297,9 @@ async fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
 
     // The group halts while a publish is staged, so the replay `publish_failed`
     // runs meets a group that can no longer ingest anything.
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
     halt_group_durably(&carol_storage, &group_id);
-    carol.publish_failed(pending).await.unwrap();
+    carol.publish_failed(pending).unwrap();
 
     assert_eq!(
         carol_storage.get_message(&unpeelable.id).unwrap().state,
@@ -2379,7 +2314,7 @@ async fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
     );
     assert!(
         matches!(
-            carol.ingest(unpeelable).await.unwrap(),
+            carol.ingest(unpeelable).unwrap(),
             IngestOutcome::Buffered { .. }
         ),
         "a halt-gated row must stay redeliverable, never answer Duplicate"
@@ -2390,17 +2325,17 @@ async fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
 /// really does resolve still leaves the retry lifecycle exactly once, releases
 /// its flood-cap slot, and answers `Duplicate` on redelivery. Deleting the
 /// caller's blanket retirement must not cost a resolved wrapper its retirement.
-#[tokio::test]
-async fn replay_still_retires_a_deferred_row_it_resolves() {
+#[test]
+fn replay_still_retires_a_deferred_row_it_resolves() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     // Room for exactly one parked row, so the slot release is observable.
     carol.set_deferred_peel_limits_for_tests(1, usize::MAX, usize::MAX);
 
     // The epoch-3 commit is sealed a whole epoch beyond carol, so it parks.
     assert!(matches!(
-        carol.ingest(commit3.clone()).await.unwrap(),
+        carol.ingest(commit3.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -2409,9 +2344,9 @@ async fn replay_still_retires_a_deferred_row_it_resolves() {
     );
 
     // Epoch 2 arrives, so the replay below can finally peel the parked row.
-    carol.ingest(commit2).await.unwrap();
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
-    carol.publish_failed(pending).await.unwrap();
+    carol.ingest(commit2).unwrap();
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
+    carol.publish_failed(pending).unwrap();
 
     assert_eq!(
         carol_storage.get_message(&commit3.id).unwrap().state,
@@ -2425,7 +2360,7 @@ async fn replay_still_retires_a_deferred_row_it_resolves() {
         "the retired wrapper leaves the deferred-peel lifecycle"
     );
     assert!(matches!(
-        carol.ingest(commit3).await.unwrap(),
+        carol.ingest(commit3).unwrap(),
         IngestOutcome::Ignored {
             category: cgka_traits::ingest::InputRejectionCategory::Duplicate
         }
@@ -2440,19 +2375,18 @@ async fn replay_still_retires_a_deferred_row_it_resolves() {
                 name: Some("alice moves on alone".into()),
                 description: None,
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(alice_pending).await.unwrap();
-    let ahead = send_app(&mut alice, &group_id, "sealed a fresh epoch ahead").await;
+    alice.confirm_published(alice_pending).unwrap();
+    let ahead = send_app(&mut alice, &group_id, "sealed a fresh epoch ahead");
     assert!(matches!(
-        carol.ingest(ahead).await.unwrap(),
+        carol.ingest(ahead).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
 }
 
-#[tokio::test]
-async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry() {
+#[test]
+fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry() {
     use cgka_traits::storage::StorageProvider;
 
     let client = build_gated_client(
@@ -2461,13 +2395,13 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
         Arc::new(SystemMonotonicClock::default()),
     );
     let (mut alice, mut carol, storage, peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs_with(client).await;
+        carol_behind_two_epochs_with(client);
     carol.set_deferred_peel_limits_for_tests(1, usize::MAX, usize::MAX);
     let original_payload = app_payload_for(&alice, "retained through peeler failure");
-    let original = send_app(&mut alice, &group_id, "retained through peeler failure").await;
+    let original = send_app(&mut alice, &group_id, "retained through peeler failure");
     let original_content = content_id(&original);
     assert!(matches!(
-        carol.ingest(original.clone()).await.unwrap(),
+        carol.ingest(original.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let mut expected = storage.get_message(&original.id).unwrap();
@@ -2484,7 +2418,7 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     assert!(before_mls.is_some(), "observe actual SQLite replay state");
 
     peeler.unavailable.store(true, Ordering::SeqCst);
-    let failed = carol.retry_deferred_peels(&group_id).await;
+    let failed = carol.retry_deferred_peels(&group_id);
     assert!(matches!(failed,
         Err(cgka_traits::error::EngineError::Peeler(PeelerError::Backend(detail)))
             if detail == "injected peeler unavailable"
@@ -2496,16 +2430,16 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     assert!(storage.group_replay_state_fingerprint(&group_id).unwrap() == before_mls);
     assert!(!storage.has_processed_transport_id(&original.id).unwrap());
     assert!(matches!(
-        carol.ingest(original.clone()).await.unwrap(),
+        carol.ingest(original.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let mut events = carol.drain_events();
 
     peeler.unavailable.store(false, Ordering::SeqCst);
-    let fresh = send_app(&mut alice, &group_id, "fresh deferred slot control").await;
+    let fresh = send_app(&mut alice, &group_id, "fresh deferred slot control");
     assert!(
         matches!(
-            carol.ingest(fresh.clone()).await.unwrap(),
+            carol.ingest(fresh.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "the failed row left the deferred lifecycle and returned its only slot"
@@ -2518,21 +2452,21 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     assert_eq!(storage.get_message(&original.id).unwrap(), expected);
 
     assert!(matches!(
-        carol.ingest(commit2).await.unwrap(),
+        carol.ingest(commit2).unwrap(),
         IngestOutcome::Processed | IngestOutcome::Buffered { .. }
     ));
     for _ in 0..8 {
-        carol.advance_convergence(&group_id).await.unwrap();
+        carol.advance_convergence(&group_id).unwrap();
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     // Deliver the next dependency once its source context is readable. The
     // single deferred slot intentionally still belongs to the fresh control.
     assert!(matches!(
-        carol.ingest(commit3).await.unwrap(),
+        carol.ingest(commit3).unwrap(),
         IngestOutcome::Processed | IngestOutcome::Buffered { .. }
     ));
     for _ in 0..8 {
-        carol.advance_convergence(&group_id).await.unwrap();
+        carol.advance_convergence(&group_id).unwrap();
     }
     assert_eq!(
         carol.epoch(&group_id).unwrap(),
@@ -2545,16 +2479,15 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
     // A real input behind this publish gate guarantees confirmation replay
     // work even if background recovery already delivered the original.
     let confirmation_payload = app_payload_for(&alice, "queued behind the confirmation gate");
-    let confirmation = send_app(&mut alice, &group_id, "queued behind the confirmation gate").await;
+    let confirmation = send_app(&mut alice, &group_id, "queued behind the confirmation gate");
     let confirmation_content = content_id(&confirmation);
     assert!(matches!(
-        carol.ingest(confirmation.clone()).await.unwrap(),
+        carol.ingest(confirmation.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let before_confirmation = storage.get_message(&confirmation.id).unwrap();
@@ -2568,7 +2501,6 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     peeler.unavailable.store(true, Ordering::SeqCst);
     carol
         .confirm_published(pending)
-        .await
         .expect("durable confirmation succeeds while failed replay remains pending");
     assert_eq!(
         storage.get_message(&original.id).unwrap(),
@@ -2580,7 +2512,7 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     );
     assert!(carol.drain_pending_convergence_groups().contains(&group_id));
     let confirmed_mls = storage.group_replay_state_fingerprint(&group_id).unwrap();
-    let failed = carol.advance_convergence(&group_id).await;
+    let failed = carol.advance_convergence(&group_id);
     assert!(matches!(failed,
         Err(cgka_traits::error::EngineError::Peeler(PeelerError::Backend(detail)))
             if detail == "injected peeler unavailable"
@@ -2599,7 +2531,7 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
 
     peeler.unavailable.store(false, Ordering::SeqCst);
     for _ in 0..2 {
-        carol.advance_convergence(&group_id).await.unwrap();
+        carol.advance_convergence(&group_id).unwrap();
         events.extend(carol.drain_events());
     }
     let pending_outputs = storage.list_pending_application_events().unwrap();
@@ -2645,25 +2577,24 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     }
 }
 
-#[tokio::test]
-async fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row_on_convergence() {
+#[test]
+fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row_on_convergence() {
     let client = build_gated_client(
         b"carol",
         UnavailableEpochGatePeeler::default(),
         Arc::new(SystemMonotonicClock::default()),
     );
     let (mut alice, mut carol, storage, peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs_with(client).await;
+        carol_behind_two_epochs_with(client);
     let original_payload = app_payload_for(&alice, "recovered via convergence replay alone");
     let original = send_app(
         &mut alice,
         &group_id,
         "recovered via convergence replay alone",
-    )
-    .await;
+    );
     let original_content = content_id(&original);
     assert!(matches!(
-        carol.ingest(original.clone()).await.unwrap(),
+        carol.ingest(original.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -2672,20 +2603,20 @@ async fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row
     );
 
     // Reach Alice's epoch first, leaving only the deferred peel sweep to resolve `original`.
-    carol.ingest(commit2).await.unwrap();
+    carol.ingest(commit2).unwrap();
     for _ in 0..8 {
-        carol.advance_convergence(&group_id).await.unwrap();
+        carol.advance_convergence(&group_id).unwrap();
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
 
     // Ingest `commit3` while peeler is still healthy (`Buffered` -> `Retryable`), drain prior
     // wakeups, then inject a transient peeler failure right before `advance_convergence` sweeps.
-    carol.ingest(commit3).await.unwrap();
+    carol.ingest(commit3).unwrap();
     let _ = carol.drain_pending_convergence_groups();
     peeler.unavailable.store(true, Ordering::SeqCst);
     let mut observed_transient_err = false;
     for _ in 0..8 {
-        match carol.advance_convergence(&group_id).await {
+        match carol.advance_convergence(&group_id) {
             Ok(_) => {}
             Err(cgka_traits::error::EngineError::Peeler(PeelerError::Backend(detail)))
                 if detail == "injected peeler unavailable" =>
@@ -2715,7 +2646,7 @@ async fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row
 
     // Recover the peeler and run `advance_convergence` without any unrelated local publish.
     peeler.unavailable.store(false, Ordering::SeqCst);
-    carol.advance_convergence(&group_id).await.unwrap();
+    carol.advance_convergence(&group_id).unwrap();
     let events = carol.drain_events();
     assert!(
         events.iter().any(|event| matches!(
@@ -2739,7 +2670,7 @@ async fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row
 /// Carol follows alice to epoch 3, retaining the anchors of the epochs she
 /// left, then alice moves on to epoch 4 without her and sends `backlog`
 /// application messages carol cannot read under any state she holds.
-async fn carol_parked_behind_retained_anchors(
+fn carol_parked_behind_retained_anchors(
     backlog: usize,
 ) -> (
     Engine<SqliteAccountStorage>,
@@ -2748,9 +2679,9 @@ async fn carol_parked_behind_retained_anchors(
     Vec<TransportMessage>,
 ) {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
-    carol.ingest(commit2).await.unwrap();
-    carol.ingest(commit3).await.unwrap();
+        carol_behind_two_epochs();
+    carol.ingest(commit2).unwrap();
+    carol.ingest(commit3).unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
     let (_withheld_commit, pending) = evolution(
@@ -2760,16 +2691,15 @@ async fn carol_parked_behind_retained_anchors(
                 name: Some("alice moves on alone".into()),
                 description: None,
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let mut parked = Vec::with_capacity(backlog);
     for index in 0..backlog {
-        let message = send_app(&mut alice, &group_id, &format!("sealed ahead {index}")).await;
+        let message = send_app(&mut alice, &group_id, &format!("sealed ahead {index}"));
         assert!(matches!(
-            carol.ingest(message.clone()).await.unwrap(),
+            carol.ingest(message.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         parked.push(message);
@@ -2778,7 +2708,6 @@ async fn carol_parked_behind_retained_anchors(
     // would long before the user next sends.
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     (carol, carol_storage, group_id, parked)
 }
@@ -2787,14 +2716,13 @@ async fn carol_parked_behind_retained_anchors(
 /// reports no verdict on the row. Classifying each row that stays parked
 /// would rescan the stored commit graph once per row for an answer nobody
 /// reads, on every publish.
-#[tokio::test]
-async fn publish_cycle_replay_does_not_classify_rows_that_stay_parked() {
-    let (mut carol, carol_storage, group_id, parked) =
-        carol_parked_behind_retained_anchors(8).await;
+#[test]
+fn publish_cycle_replay_does_not_classify_rows_that_stay_parked() {
+    let (mut carol, carol_storage, group_id, parked) = carol_parked_behind_retained_anchors(8);
 
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
     let before = carol.engine_metrics();
-    carol.publish_failed(pending).await.unwrap();
+    carol.publish_failed(pending).unwrap();
     let after = carol.engine_metrics();
 
     assert_eq!(
@@ -2812,27 +2740,27 @@ async fn publish_cycle_replay_does_not_classify_rows_that_stay_parked() {
 
 /// Retained-anchor contexts one publish-cycle replay derives over a backlog of
 /// `backlog` unreadable rows.
-async fn replay_context_derivations(backlog: usize) -> u64 {
+fn replay_context_derivations(backlog: usize) -> u64 {
     let (mut carol, _carol_storage, group_id, _parked) =
-        carol_parked_behind_retained_anchors(backlog).await;
-    let pending = stage_publish_halting_ingest(&mut carol, &group_id).await;
+        carol_parked_behind_retained_anchors(backlog);
+    let pending = stage_publish_halting_ingest(&mut carol, &group_id);
     let before = carol.engine_metrics();
-    carol.publish_failed(pending).await.unwrap();
+    carol.publish_failed(pending).unwrap();
     carol.engine_metrics().past_peel_context_derivations - before.past_peel_context_derivations
 }
 
 /// Deriving a retained anchor's peel context rewinds live group state. A
 /// replay offers the same anchors to every row it retries, so it pays that
 /// rewind once per anchor, never once per parked row.
-#[tokio::test]
-async fn publish_cycle_replay_derives_each_anchor_context_once() {
-    let single_row = replay_context_derivations(1).await;
+#[test]
+fn publish_cycle_replay_derives_each_anchor_context_once() {
+    let single_row = replay_context_derivations(1);
     assert!(
         single_row > 0,
         "the fixture must leave anchors below the tip for the replay to try"
     );
     assert_eq!(
-        replay_context_derivations(8).await,
+        replay_context_derivations(8),
         single_row,
         "a longer backlog must not re-derive the same anchors"
     );
@@ -2841,9 +2769,9 @@ async fn publish_cycle_replay_derives_each_anchor_context_once() {
 /// Fresh unreadable live input pays one rewind per retained anchor, not per
 /// input or unchanged sweep. Snapshot mutations invalidate those secrets even
 /// when the live epoch and an overwritten anchor's name remain unchanged.
-#[tokio::test]
-async fn live_peel_cache_invalidation() {
-    let (mut carol, storage, group_id, parked) = carol_parked_behind_retained_anchors(1).await;
+#[test]
+fn live_peel_cache_invalidation() {
+    let (mut carol, storage, group_id, parked) = carol_parked_behind_retained_anchors(1);
     let epoch = carol.epoch(&group_id).unwrap();
     let anchors: Vec<_> = storage
         .list_group_snapshots(&group_id)
@@ -2863,11 +2791,11 @@ async fn live_peel_cache_invalidation() {
         let mut fresh = parked[0].clone();
         fresh.id = hash_id(format!("fresh live cache input {index}").as_bytes());
         assert!(matches!(
-            carol.ingest(fresh.clone()).await.unwrap(),
+            carol.ingest(fresh.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
-        carol.retry_deferred_peels(&group_id).await.unwrap();
-        carol.retry_deferred_peels(&group_id).await.unwrap();
+        carol.retry_deferred_peels(&group_id).unwrap();
+        carol.retry_deferred_peels(&group_id).unwrap();
         assert_eq!(
             carol.engine_metrics().past_peel_context_derivations,
             warmed,
@@ -2887,7 +2815,7 @@ async fn live_peel_cache_invalidation() {
     let mut after_replacement = parked[0].clone();
     after_replacement.id = hash_id(b"after same-name anchor replacement");
     assert!(matches!(
-        carol.ingest(after_replacement).await.unwrap(),
+        carol.ingest(after_replacement).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let replaced = carol.engine_metrics().past_peel_context_derivations;
@@ -2899,7 +2827,7 @@ async fn live_peel_cache_invalidation() {
     let mut after_pruning = parked[0].clone();
     after_pruning.id = hash_id(b"after retained anchor pruning");
     assert!(matches!(
-        carol.ingest(after_pruning).await.unwrap(),
+        carol.ingest(after_pruning).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -2914,29 +2842,29 @@ async fn live_peel_cache_invalidation() {
 /// If account accounting was initialized by group A, a later deferral in
 /// group B is charged incrementally. Group B's first sweep must reconcile that
 /// contribution rather than adding the same durable bytes again.
-#[tokio::test]
-async fn later_deferring_group_first_sweep_keeps_exact_account_byte_total() {
+#[test]
+fn later_deferring_group_first_sweep_keeps_exact_account_byte_total() {
     let (mut alice, mut carol, storage, _peeler, group_a, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
-    let deferred_a = send_app(&mut alice, &group_a, "group A deferred bytes").await;
+    let deferred_a = send_app(&mut alice, &group_a, "group A deferred bytes");
     assert!(matches!(
-        carol.ingest(deferred_a.clone()).await.unwrap(),
+        carol.ingest(deferred_a.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let bytes_a = storage.get_message(&deferred_a.id).unwrap().payload.len();
 
     // Account reconstruction has now run without group B in storage. Creating
     // B after that boundary is what exercises the original double-count path.
-    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol).await;
-    let deferred_b = send_app(&mut alice, &group_b, "group B deferred bytes").await;
+    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol);
+    let deferred_b = send_app(&mut alice, &group_b, "group B deferred bytes");
     assert!(matches!(
-        carol.ingest(deferred_b.clone()).await.unwrap(),
+        carol.ingest(deferred_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let bytes_b = storage.get_message(&deferred_b.id).unwrap().payload.len();
 
-    carol.retry_deferred_peels(&group_b).await.unwrap();
+    carol.retry_deferred_peels(&group_b).unwrap();
     assert_eq!(
         carol.engine_metrics().deferred_peel_peak_bytes_per_account,
         (bytes_a + bytes_b) as u64
@@ -2947,7 +2875,7 @@ async fn later_deferring_group_first_sweep_keeps_exact_account_byte_total() {
 /// deferred row in each. Returns her (pre-restart), her storage, the two
 /// groups, group A's deferred row id, and a group-B wrap template plus the
 /// exact byte size one of its rows charges.
-async fn carol_removed_from_group_a_and_live_in_group_b() -> (
+fn carol_removed_from_group_a_and_live_in_group_b() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     GroupId,
@@ -2957,11 +2885,11 @@ async fn carol_removed_from_group_a_and_live_in_group_b() -> (
     usize,
 ) {
     let (mut alice, mut carol, storage, _peeler, group_a, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
     let carol_id = carol.self_id().clone();
     // Catch carol up so alice's removing commit is one she can actually apply.
-    carol.ingest(commit2).await.unwrap();
-    carol.ingest(commit3).await.unwrap();
+    carol.ingest(commit2).unwrap();
+    carol.ingest(commit3).unwrap();
 
     let (removal, pending) = evolution(
         alice
@@ -2969,15 +2897,14 @@ async fn carol_removed_from_group_a_and_live_in_group_b() -> (
                 group_id: group_a.clone(),
                 members: vec![carol_id],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     // One group-A row carol defers and, once removed, can never release.
-    let deferred_a = send_app(&mut alice, &group_a, "group A deferred bytes").await;
+    let deferred_a = send_app(&mut alice, &group_a, "group A deferred bytes");
     assert!(matches!(
-        carol.ingest(deferred_a.clone()).await.unwrap(),
+        carol.ingest(deferred_a.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert!(
@@ -2989,19 +2916,19 @@ async fn carol_removed_from_group_a_and_live_in_group_b() -> (
         "the group-A row must actually charge the account budget"
     );
 
-    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol).await;
-    let template_b = send_app(&mut alice, &group_b, "group B deferred bytes").await;
+    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol);
+    let template_b = send_app(&mut alice, &group_b, "group B deferred bytes");
     let first_b = TransportMessage {
         id: MessageId::new(b"terminal-release-b-0001".to_vec()),
         ..template_b.clone()
     };
     assert!(matches!(
-        carol.ingest(first_b.clone()).await.unwrap(),
+        carol.ingest(first_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let bytes_b = storage.get_message(&first_b.id).unwrap().payload.len();
 
-    carol.ingest(route(removal, &group_a)).await.unwrap();
+    carol.ingest(route(removal, &group_a)).unwrap();
     assert!(
         carol.group_record(&group_a).unwrap().removed,
         "the removing commit must have made carol's copy of group A terminal"
@@ -3046,10 +2973,10 @@ fn restart_carol_unhydrated(
 /// every open, so a terminal group's retired backlog must not keep charging the
 /// account across a restart: a live group has to be able to admit the whole
 /// budget afterwards.
-#[tokio::test]
-async fn terminal_group_releases_its_account_byte_budget_across_restart() {
+#[test]
+fn terminal_group_releases_its_account_byte_budget_across_restart() {
     let (carol, storage, _group_a, _deferred_a, _group_b, template_b, bytes_b) =
-        carol_removed_from_group_a_and_live_in_group_b().await;
+        carol_removed_from_group_a_and_live_in_group_b();
     drop(carol);
 
     // Exactly two group-B rows worth of account budget.
@@ -3061,7 +2988,7 @@ async fn terminal_group_releases_its_account_byte_budget_across_restart() {
     };
     assert!(
         matches!(
-            restarted.ingest(second_b).await.unwrap(),
+            restarted.ingest(second_b).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "a live group must be able to spend the whole account byte budget once \
@@ -3074,7 +3001,7 @@ async fn terminal_group_releases_its_account_byte_budget_across_restart() {
     };
     assert!(
         matches!(
-            restarted.ingest(overflow_b).await.unwrap(),
+            restarted.ingest(overflow_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3091,7 +3018,7 @@ async fn terminal_group_releases_its_account_byte_budget_across_restart() {
 ///
 /// Group A's payload is deliberately the shorter of the two, so a budget sized
 /// in group-B rows always has room to admit one more group-A row.
-async fn carol_deferring_in_two_live_groups() -> (
+fn carol_deferring_in_two_live_groups() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     GroupId,
@@ -3102,11 +3029,11 @@ async fn carol_deferring_in_two_live_groups() -> (
     usize,
 ) {
     let (mut alice, mut carol, storage, _peeler, group_a, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
-    let template_a = send_app(&mut alice, &group_a, "a").await;
+    let template_a = send_app(&mut alice, &group_a, "a");
     assert!(matches!(
-        carol.ingest(template_a.clone()).await.unwrap(),
+        carol.ingest(template_a.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let bytes_a = storage.get_message(&template_a.id).unwrap().payload.len();
@@ -3115,14 +3042,14 @@ async fn carol_deferring_in_two_live_groups() -> (
         "group A must hold real bytes for the account budget to notice it"
     );
 
-    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol).await;
-    let template_b = send_app(&mut alice, &group_b, "group B deferred bytes").await;
+    let group_b = add_group_two_epochs_ahead(&mut alice, &mut carol);
+    let template_b = send_app(&mut alice, &group_b, "group B deferred bytes");
     let first_b = TransportMessage {
         id: MessageId::new(b"unsweepable-b-0001".to_vec()),
         ..template_b.clone()
     };
     assert!(matches!(
-        carol.ingest(first_b.clone()).await.unwrap(),
+        carol.ingest(first_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let bytes_b = storage.get_message(&first_b.id).unwrap().payload.len();
@@ -3135,7 +3062,7 @@ async fn carol_deferring_in_two_live_groups() -> (
 /// Spend an account budget of exactly two group-B rows: the second row must be
 /// admitted and the third refused. Group A's rows are the variable under test —
 /// whatever they cost, they must not come out of this budget.
-async fn assert_group_b_owns_the_whole_account_budget(
+fn assert_group_b_owns_the_whole_account_budget(
     restarted: &mut Engine<SqliteAccountStorage>,
     template_b: TransportMessage,
     why: &str,
@@ -3146,7 +3073,7 @@ async fn assert_group_b_owns_the_whole_account_budget(
     };
     assert!(
         matches!(
-            restarted.ingest(second_b).await.unwrap(),
+            restarted.ingest(second_b).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "{why}"
@@ -3158,7 +3085,7 @@ async fn assert_group_b_owns_the_whole_account_budget(
     };
     assert!(
         matches!(
-            restarted.ingest(overflow_b).await.unwrap(),
+            restarted.ingest(overflow_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3179,10 +3106,10 @@ async fn assert_group_b_owns_the_whole_account_budget(
 /// `distributed_convergence.rs` does for its own halt gates: the real
 /// fail-closed path that writes it (`MissingRetainedAnchor`) is covered there,
 /// and the state every later open reads is what this test is about.
-#[tokio::test]
-async fn unrecoverable_group_does_not_charge_the_account_byte_budget() {
+#[test]
+fn unrecoverable_group_does_not_charge_the_account_byte_budget() {
     let (mut carol, storage, group_a, template_a, bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
 
     // The per-group peak metric is a maximum across groups, and group B admits
     // two rows below. Only a group-A backlog strictly larger than that makes
@@ -3194,7 +3121,7 @@ async fn unrecoverable_group_does_not_charge_the_account_byte_budget() {
             ..template_a.clone()
         };
         assert!(matches!(
-            carol.ingest(row.clone()).await.unwrap(),
+            carol.ingest(row.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         bytes_a_total += storage.get_message(&row.id).unwrap().payload.len();
@@ -3213,8 +3140,7 @@ async fn unrecoverable_group_does_not_charge_the_account_byte_budget() {
         &mut restarted,
         template_b,
         "a halted group's parked rows must not spend the account byte budget a live group needs",
-    )
-    .await;
+    );
 
     assert_eq!(
         storage.get_message(&template_a.id).unwrap().state,
@@ -3247,10 +3173,10 @@ fn quarantine_group_on_next_open(storage: &SqliteAccountStorage, group_id: &Grou
 /// The quarantine is reached the way `hydration_quarantine.rs` reaches it —
 /// flipping the stored wire profile so reopening classifies group A as
 /// `MemberValidationFailed` — which leaves group B untouched and live.
-#[tokio::test]
-async fn quarantined_group_does_not_charge_the_account_byte_budget() {
+#[test]
+fn quarantined_group_does_not_charge_the_account_byte_budget() {
     let (carol, storage, group_a, template_a, _bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     quarantine_group_on_next_open(&storage, &group_a);
@@ -3262,8 +3188,7 @@ async fn quarantined_group_does_not_charge_the_account_byte_budget() {
         template_b,
         "a quarantined group's parked rows must not spend the account byte budget a live \
          group needs",
-    )
-    .await;
+    );
 
     let before_readiness = storage.get_message(&template_a.id).unwrap();
     let readiness = restarted.deferred_peel_cutoff_delay_ms(&group_a);
@@ -3299,10 +3224,10 @@ async fn quarantined_group_does_not_charge_the_account_byte_budget() {
 ///
 /// The per-group state must still move — the per-group cap is the only thing
 /// bounding a blocked group's backlog.
-#[tokio::test]
-async fn rows_retained_for_a_blocked_group_do_not_accrue_account_bytes() {
+#[test]
+fn rows_retained_for_a_blocked_group_do_not_accrue_account_bytes() {
     let (carol, storage, group_a, template_a, bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     quarantine_group_on_next_open(&storage, &group_a);
@@ -3320,7 +3245,7 @@ async fn rows_retained_for_a_blocked_group_do_not_accrue_account_bytes() {
         id: MessageId::new(b"unsweepable-a-0002".to_vec()),
         ..template_a
     };
-    restarted.ingest(second_a.clone()).await.unwrap();
+    restarted.ingest(second_a.clone()).unwrap();
     assert_eq!(
         storage.get_message(&second_a.id).unwrap().state,
         MessageState::PeelDeferred,
@@ -3336,8 +3261,7 @@ async fn rows_retained_for_a_blocked_group_do_not_accrue_account_bytes() {
         &mut restarted,
         template_b,
         "rows retained for a blocked group must not accrue against the account budget",
-    )
-    .await;
+    );
 }
 
 /// Mint a copy of a wrap template under a fresh id of fixed width. The encoded
@@ -3383,10 +3307,10 @@ fn repair_quarantined_group(storage: &SqliteAccountStorage, group_id: &GroupId) 
 ///
 /// Unlike every other test here, this one reopens WITHOUT hydrating, so the
 /// reconstruction genuinely observes group A as live.
-#[tokio::test]
-async fn quarantine_established_after_reconstruction_releases_its_account_bytes() {
+#[test]
+fn quarantine_established_after_reconstruction_releases_its_account_bytes() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     quarantine_group_on_next_open(&storage, &group_a);
@@ -3403,7 +3327,7 @@ async fn quarantine_established_after_reconstruction_releases_its_account_bytes(
     // yet quarantined: its bytes are charged.
     let second_b = row_with_id(&template_b, "defhyd-b-2");
     assert!(matches!(
-        restarted.ingest(second_b.clone()).await.unwrap(),
+        restarted.ingest(second_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -3426,7 +3350,7 @@ async fn quarantine_established_after_reconstruction_releases_its_account_bytes(
     let third_b = row_with_id(&template_b, "defhyd-b-3");
     assert!(
         matches!(
-            restarted.ingest(third_b).await.unwrap(),
+            restarted.ingest(third_b).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "quarantining a group must release the account bytes the reconstruction \
@@ -3436,7 +3360,7 @@ async fn quarantine_established_after_reconstruction_releases_its_account_bytes(
     let overflow_b = row_with_id(&template_b, "defhyd-b-4");
     assert!(
         matches!(
-            restarted.ingest(overflow_b).await.unwrap(),
+            restarted.ingest(overflow_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3450,10 +3374,10 @@ async fn quarantine_established_after_reconstruction_releases_its_account_bytes(
 /// account total, because the sweep can reach them again. Without this the
 /// account would read low until the next open, and the repaired group's own
 /// drain would decrement bytes that were never added.
-#[tokio::test]
-async fn lifting_a_quarantine_restores_its_account_bytes() {
+#[test]
+fn lifting_a_quarantine_restores_its_account_bytes() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     quarantine_group_on_next_open(&storage, &group_a);
@@ -3467,7 +3391,7 @@ async fn lifting_a_quarantine_restores_its_account_bytes() {
     // reconstruction alone.
     let second_b = row_with_id(&template_b, "qlift-b-2");
     assert!(matches!(
-        restarted.ingest(second_b.clone()).await.unwrap(),
+        restarted.ingest(second_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -3487,7 +3411,7 @@ async fn lifting_a_quarantine_restores_its_account_bytes() {
     let third_b = row_with_id(&template_b, "qlift-b-3");
     assert!(
         matches!(
-            restarted.ingest(third_b).await.unwrap(),
+            restarted.ingest(third_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3501,10 +3425,10 @@ async fn lifting_a_quarantine_restores_its_account_bytes() {
 /// quarantined group cannot converge, so it cannot newly halt). Lifting the
 /// quarantine then leaves the group blocked by the halt, so the sweep still
 /// refuses it and its bytes must stay out of the account total.
-#[tokio::test]
-async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
+#[test]
+fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     halt_group_durably(&storage, &group_a);
@@ -3520,7 +3444,7 @@ async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
     // Reconstruction runs here, with group A blocked and therefore excluded.
     let second_b = row_with_id(&template_b, "hqlift-b-2");
     assert!(matches!(
-        restarted.ingest(second_b.clone()).await.unwrap(),
+        restarted.ingest(second_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -3543,7 +3467,7 @@ async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
     let third_b = row_with_id(&template_b, "hqlift-b-3");
     assert!(
         matches!(
-            restarted.ingest(third_b).await.unwrap(),
+            restarted.ingest(third_b).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "lifting a quarantine on a still-halted group must recharge nothing: the sweep \
@@ -3553,7 +3477,7 @@ async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
     let overflow_b = row_with_id(&template_b, "hqlift-b-4");
     assert!(
         matches!(
-            restarted.ingest(overflow_b).await.unwrap(),
+            restarted.ingest(overflow_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3570,10 +3494,10 @@ async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
 ///
 /// The budget is sized so the correct total refuses the last row and an
 /// under-counted one would admit it.
-#[tokio::test]
-async fn quarantining_an_already_halted_group_discharges_nothing() {
+#[test]
+fn quarantining_an_already_halted_group_discharges_nothing() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     halt_group_durably(&storage, &group_a);
@@ -3590,7 +3514,7 @@ async fn quarantining_an_already_halted_group_discharges_nothing() {
     // Reconstruction runs here and excludes group A via the halt.
     let second_b = row_with_id(&template_b, "hqentr-b-2");
     assert!(matches!(
-        restarted.ingest(second_b.clone()).await.unwrap(),
+        restarted.ingest(second_b.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -3612,7 +3536,7 @@ async fn quarantining_an_already_halted_group_discharges_nothing() {
     let third_b = row_with_id(&template_b, "hqentr-b-3");
     assert!(
         matches!(
-            restarted.ingest(third_b).await.unwrap(),
+            restarted.ingest(third_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3628,10 +3552,10 @@ async fn quarantining_an_already_halted_group_discharges_nothing() {
 /// lets live groups' backlog decide whether a parked group may retain anything
 /// — the account-wide refusal this PR removed, reintroduced from the admission
 /// side. Its per-group cap is its only bound.
-#[tokio::test]
-async fn blocked_group_is_admitted_while_live_groups_fill_the_account_budget() {
+#[test]
+fn blocked_group_is_admitted_while_live_groups_fill_the_account_budget() {
     let (carol, storage, group_a, template_a, _bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     quarantine_group_on_next_open(&storage, &group_a);
@@ -3643,12 +3567,11 @@ async fn blocked_group_is_admitted_while_live_groups_fill_the_account_budget() {
         &mut restarted,
         template_b,
         "a quarantined group's parked rows must not spend the account byte budget",
-    )
-    .await;
+    );
 
     // New traffic for the blocked group, with the account budget now full.
     let second_a = row_with_id(&template_a, "admit-a-2");
-    let outcome = restarted.ingest(second_a.clone()).await.unwrap();
+    let outcome = restarted.ingest(second_a.clone()).unwrap();
     assert!(
         !matches!(
             outcome,
@@ -3671,10 +3594,10 @@ async fn blocked_group_is_admitted_while_live_groups_fill_the_account_budget() {
 /// enter keeps charging the shared account budget, so one live group's backlog
 /// still refuses another live group. Same fixture and same budget as those two
 /// tests — the only variable is whether group A is durably blocked.
-#[tokio::test]
-async fn live_group_still_charges_the_account_byte_budget_of_another_group() {
+#[test]
+fn live_group_still_charges_the_account_byte_budget_of_another_group() {
     let (carol, storage, _group_a, _template_a, _bytes_a, _group_b, template_b, bytes_b) =
-        carol_deferring_in_two_live_groups().await;
+        carol_deferring_in_two_live_groups();
     drop(carol);
 
     let mut restarted = restart_carol_with_account_budget(storage, bytes_b.saturating_mul(2));
@@ -3684,7 +3607,7 @@ async fn live_group_still_charges_the_account_byte_budget_of_another_group() {
     };
     assert!(
         matches!(
-            restarted.ingest(second_b).await.unwrap(),
+            restarted.ingest(second_b).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3705,10 +3628,10 @@ async fn live_group_still_charges_the_account_byte_budget_of_another_group() {
 /// crash would have skipped. That is a *state* a crash genuinely leaves — a
 /// retained row behind a `removed` record — not a stubbed mechanism, and the
 /// recovery under test is driven entirely through `advance_convergence`.
-#[tokio::test]
-async fn terminal_gate_retires_a_deferred_row_a_crash_left_behind() {
+#[test]
+fn terminal_gate_retires_a_deferred_row_a_crash_left_behind() {
     let (carol, storage, group_a, deferred_a, _group_b, template_b, bytes_b) =
-        carol_removed_from_group_a_and_live_in_group_b().await;
+        carol_removed_from_group_a_and_live_in_group_b();
     drop(carol);
     storage
         .update_message_state(&deferred_a, MessageState::PeelDeferred)
@@ -3720,7 +3643,7 @@ async fn terminal_gate_retires_a_deferred_row_a_crash_left_behind() {
         restart_carol_with_account_budget(storage.clone(), bytes_b.saturating_mul(2));
     restarted.drain_events();
 
-    restarted.advance_convergence(&group_a).await.unwrap();
+    restarted.advance_convergence(&group_a).unwrap();
 
     assert_eq!(
         storage.get_message(&deferred_a).unwrap().state,
@@ -3745,7 +3668,7 @@ async fn terminal_gate_retires_a_deferred_row_a_crash_left_behind() {
     };
     assert!(
         matches!(
-            restarted.ingest(second_b).await.unwrap(),
+            restarted.ingest(second_b).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "the retired row's account bytes must be released, not just its \
@@ -3756,11 +3679,11 @@ async fn terminal_gate_retires_a_deferred_row_a_crash_left_behind() {
 /// A transport object outside the bounded stored-message representation is a
 /// typed, same-id-retryable resource refusal. It must not abort a relay drain
 /// as an internal serialization error.
-#[tokio::test]
-async fn unencodable_deferred_transport_is_resource_refused() {
+#[test]
+fn unencodable_deferred_transport_is_resource_refused() {
     let (mut alice, mut carol, storage, carol_peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
-    let template = send_app(&mut alice, &group_id, "unencodable deferred payload").await;
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "unencodable deferred payload");
     let oversized = TransportMessage {
         id: MessageId::new(b"unencodable-deferred".to_vec()),
         // StoredMessagePayload bounds causal dependency lists at 2^20 items.
@@ -3770,7 +3693,7 @@ async fn unencodable_deferred_transport_is_resource_refused() {
     };
 
     assert!(matches!(
-        carol.ingest(oversized.clone()).await.unwrap(),
+        carol.ingest(oversized.clone()).unwrap(),
         IngestOutcome::ResourceRefused {
             resource: InboundResourceLimit::TransportDeferredCapacity,
             ..
@@ -3783,7 +3706,7 @@ async fn unencodable_deferred_transport_is_resource_refused() {
 
     let attempts = carol_peeler.attempts_for(&oversized.id);
     assert!(matches!(
-        carol.ingest(oversized.clone()).await.unwrap(),
+        carol.ingest(oversized.clone()).unwrap(),
         IngestOutcome::ResourceRefused {
             resource: InboundResourceLimit::TransportDeferredCapacity,
             ..
@@ -3794,19 +3717,19 @@ async fn unencodable_deferred_transport_is_resource_refused() {
 
 /// The test-only override can isolate the per-group byte budget independently
 /// of the row and account bounds.
-#[tokio::test]
-async fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() {
+#[test]
+fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() {
     let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
     carol.set_deferred_peel_limits_for_tests(512, usize::MAX, usize::MAX);
 
-    let template = send_app(&mut alice, &group_id, "group byte budget").await;
+    let template = send_app(&mut alice, &group_id, "group byte budget");
     let first = TransportMessage {
         id: MessageId::new(b"group-byte-0001".to_vec()),
         ..template.clone()
     };
     assert!(matches!(
-        carol.ingest(first.clone()).await.unwrap(),
+        carol.ingest(first.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let first_bytes = storage.get_message(&first.id).unwrap().payload.len();
@@ -3817,7 +3740,7 @@ async fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() 
         ..template.clone()
     };
     assert!(matches!(
-        carol.ingest(second).await.unwrap(),
+        carol.ingest(second).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
 
@@ -3826,7 +3749,7 @@ async fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() 
         ..template
     };
     assert!(matches!(
-        carol.ingest(overflow.clone()).await.unwrap(),
+        carol.ingest(overflow.clone()).unwrap(),
         IngestOutcome::ResourceRefused {
             resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
             ..
@@ -3848,17 +3771,17 @@ async fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() 
 
 /// Account-wide byte accounting is reconstructed from durable deferred rows
 /// after restart before a new row can be admitted.
-#[tokio::test]
-async fn peel_deferred_account_byte_budget_is_restart_safe() {
+#[test]
+fn peel_deferred_account_byte_budget_is_restart_safe() {
     let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
-    let template = send_app(&mut alice, &group_id, "account byte budget").await;
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "account byte budget");
     let first = TransportMessage {
         id: MessageId::new(b"account-byte-0001".to_vec()),
         ..template.clone()
     };
     assert!(matches!(
-        carol.ingest(first.clone()).await.unwrap(),
+        carol.ingest(first.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     let first_bytes = storage.get_message(&first.id).unwrap().payload.len();
@@ -3875,7 +3798,7 @@ async fn peel_deferred_account_byte_budget_is_restart_safe() {
         ..template.clone()
     };
     assert!(matches!(
-        restarted.ingest(second).await.unwrap(),
+        restarted.ingest(second).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
 
@@ -3884,7 +3807,7 @@ async fn peel_deferred_account_byte_budget_is_restart_safe() {
         ..template
     };
     assert!(matches!(
-        restarted.ingest(overflow.clone()).await.unwrap(),
+        restarted.ingest(overflow.clone()).unwrap(),
         IngestOutcome::ResourceRefused {
             resource: cgka_traits::ingest::InboundResourceLimit::TransportDeferredCapacity,
             ..
@@ -3907,13 +3830,13 @@ async fn peel_deferred_account_byte_budget_is_restart_safe() {
 /// An application message from before this device joined is terminal on
 /// first classification — no deferral, no retry (mdk#339 acceptance
 /// criterion).
-#[tokio::test]
-async fn pre_membership_application_message_is_terminal_not_deferred() {
+#[test]
+fn pre_membership_application_message_is_terminal_not_deferred() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut bob, _bob_storage) = build_client(b"bob");
     let (mut carol, carol_storage, carol_peeler) = build_counting_client(b"carol");
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "pre-membership-terminal".into(),
@@ -3923,25 +3846,23 @@ async fn pre_membership_application_message_is_terminal_not_deferred() {
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, _welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     // History carol can never decrypt: sent before she was invited.
-    let pre_membership_app = send_app(&mut alice, &group_id, "before carol").await;
+    let pre_membership_app = send_app(&mut alice, &group_id, "before carol");
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcomes, pending) = match invite {
         SendResult::GroupEvolution {
@@ -3950,11 +3871,9 @@ async fn pre_membership_application_message_is_terminal_not_deferred() {
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
     let join_epoch = carol.epoch(&group_id).unwrap();
     assert_eq!(
         carol.group_record(&group_id).unwrap().join_epoch,
@@ -3964,7 +3883,7 @@ async fn pre_membership_application_message_is_terminal_not_deferred() {
 
     // The pre-membership message peels (pass-through) but classifies
     // terminal before any OpenMLS processing or deferral.
-    let outcome = carol.ingest(pre_membership_app.clone()).await.unwrap();
+    let outcome = carol.ingest(pre_membership_app.clone()).unwrap();
     assert!(matches!(
         outcome,
         IngestOutcome::Stale {
@@ -3987,7 +3906,6 @@ async fn pre_membership_application_message_is_terminal_not_deferred() {
     let attempts = carol_peeler.attempts_for(&pre_membership_app.id);
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     assert_eq!(carol_peeler.attempts_for(&pre_membership_app.id), attempts);
 }
@@ -3996,13 +3914,13 @@ async fn pre_membership_application_message_is_terminal_not_deferred() {
 /// interval history, the latest Welcome epoch must not be used as a blanket
 /// lower bound that terminalizes messages authored while the earlier interval
 /// was active.
-#[tokio::test]
-async fn rejoin_does_not_generalize_latest_welcome_into_pre_membership() {
+#[test]
+fn rejoin_does_not_generalize_latest_welcome_into_pre_membership() {
     let (mut alice, _alice_storage) = build_client(b"alice-rejoin-history");
     let (mut bob, _bob_storage, _bob_peeler) = build_counting_client(b"bob-rejoin-history");
     let bob_id = bob.self_id().clone();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "rejoin-history".into(),
@@ -4012,19 +3930,16 @@ async fn rejoin_does_not_generalize_latest_welcome_into_pre_membership() {
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob-rejoin-history"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob-rejoin-history")).unwrap();
 
-    let prior_membership_app = send_app(&mut alice, &group_id, "earlier membership").await;
+    let prior_membership_app = send_app(&mut alice, &group_id, "earlier membership");
 
     let (remove, pending) = evolution(
         alice
@@ -4032,20 +3947,18 @@ async fn rejoin_does_not_generalize_latest_welcome_into_pre_membership() {
                 group_id: group_id.clone(),
                 members: vec![bob_id],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(route(remove, &group_id)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(route(remove, &group_id)).unwrap();
 
-    let rejoin_kp = bob.fresh_key_package().await.unwrap();
+    let rejoin_kp = bob.fresh_key_package().unwrap();
     let rejoin = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![rejoin_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcomes, pending) = match rejoin {
         SendResult::GroupEvolution {
@@ -4054,17 +3967,15 @@ async fn rejoin_does_not_generalize_latest_welcome_into_pre_membership() {
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob-rejoin-history"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob-rejoin-history")).unwrap();
     assert_eq!(
         bob.group_record(&group_id).unwrap().join_epoch,
         EpochId(0),
         "a single lower bound cannot safely represent multiple membership intervals"
     );
 
-    let outcome = bob.ingest(prior_membership_app).await.unwrap();
+    let outcome = bob.ingest(prior_membership_app).unwrap();
     assert!(
         !matches!(
             outcome,
@@ -4078,12 +3989,12 @@ async fn rejoin_does_not_generalize_latest_welcome_into_pre_membership() {
 
 /// `join_epoch` bookkeeping: welcome joins record the join epoch; a group's
 /// creator records `EpochId(0)` — no bound, nothing predates the creator.
-#[tokio::test]
-async fn join_epoch_recorded_on_welcome_join() {
+#[test]
+fn join_epoch_recorded_on_welcome_join() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage, _peeler) = build_counting_client(b"carol");
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "join-epoch-recorded".into(),
@@ -4093,17 +4004,14 @@ async fn join_epoch_recorded_on_welcome_join() {
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
 
     assert_eq!(
         carol.group_record(&group_id).unwrap().join_epoch,
@@ -4120,7 +4028,7 @@ async fn join_epoch_recorded_on_welcome_join() {
 /// Carol holds one future-epoch `PeelDeferred` commit and is then removed by
 /// alice's commit, which she applies through the ordinary ingest seam. Returns
 /// carol, her storage, the group, and the retained future commit.
-async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
+fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     GroupId,
@@ -4133,8 +4041,8 @@ async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
         build_counting_client(b"carol-deferred-self-evict");
     let carol_id = carol.self_id().clone();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "deferred-self-evict".into(),
@@ -4144,22 +4052,18 @@ async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob-deferred-self-evict"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob-deferred-self-evict")).unwrap();
     join_raw(
         &mut carol,
         welcome_for(&welcomes, b"carol-deferred-self-evict"),
     )
-    .await
     .unwrap();
     carol.drain_events();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
@@ -4172,10 +4076,9 @@ async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
                 group_id: group_id.clone(),
                 members: vec![carol_id.clone()],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let remove_carol = route(msg, &group_id);
 
     // Alice, now at epoch 2, produces a future commit (source epoch 2) that
@@ -4187,15 +4090,14 @@ async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
                 name: Some("post-remove".into()),
                 description: None,
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let future_commit = route(msg, &group_id);
 
     // Carol (epoch 1) ingests the future commit: undecryptable → PeelDeferred.
     assert!(matches!(
-        carol.ingest(future_commit.clone()).await.unwrap(),
+        carol.ingest(future_commit.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -4207,7 +4109,7 @@ async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
     // Carol applies the removal: her leaf is gone and the group goes inactive
     // (still `Stable`, not quarantined), so the deferred row will re-ingest
     // against an inactive group.
-    carol.ingest(remove_carol).await.unwrap();
+    carol.ingest(remove_carol).unwrap();
     assert!(
         !carol
             .members(&group_id)
@@ -4224,10 +4126,10 @@ async fn carol_removed_while_holding_a_future_epoch_deferred_row() -> (
 /// device's leaf is the last moment a sweep can ever run for the group, so the
 /// removal itself owes the retirement — with no `retry_deferred_peels` call and
 /// no refusal event.
-#[tokio::test]
-async fn removal_retires_deferred_peel_rows_without_refusal() {
+#[test]
+fn removal_retires_deferred_peel_rows_without_refusal() {
     let (mut carol, carol_storage, group_id, future_commit) =
-        carol_removed_while_holding_a_future_epoch_deferred_row().await;
+        carol_removed_while_holding_a_future_epoch_deferred_row();
 
     assert!(
         carol_storage
@@ -4263,12 +4165,12 @@ async fn removal_retires_deferred_peel_rows_without_refusal() {
 /// authoritative — sweeping it back to `Processed` would feed an
 /// unauthenticated row into canonicalization (`openmls_projection` /
 /// `distributed_convergence` select on `Processed`).
-#[tokio::test]
-async fn deferred_peel_row_terminalized_by_ingest_stays_failed_not_swept_processed() {
+#[test]
+fn deferred_peel_row_terminalized_by_ingest_stays_failed_not_swept_processed() {
     let (mut alice, _alice_storage) = build_client(b"alice-sweep-terminal");
     let (mut carol, carol_storage, _carol_peeler) = build_counting_client(b"carol-sweep-terminal");
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "sweep-terminal".into(),
@@ -4278,21 +4180,18 @@ async fn deferred_peel_row_terminalized_by_ingest_stays_failed_not_swept_process
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol-sweep-terminal"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol-sweep-terminal")).unwrap();
     carol.drain_events();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
 
-    let commit = async |alice: &mut Engine<SqliteAccountStorage>, label: &str| {
+    let commit = |alice: &mut Engine<SqliteAccountStorage>, label: &str| {
         let (msg, pending) = evolution(
             alice
                 .send(SendIntent::UpdateGroupData {
@@ -4300,30 +4199,29 @@ async fn deferred_peel_row_terminalized_by_ingest_stays_failed_not_swept_process
                     name: Some(label.to_string()),
                     description: None,
                 })
-                .await
                 .unwrap(),
         );
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         route(msg, &group_id)
     };
 
     // One commit takes alice to epoch 2; the app message is sealed there —
     // inside carol's membership, so this is app retention, not the
     // pre-membership classification. Carol, still at epoch 1, cannot peel it.
-    let mut commits = vec![commit(&mut alice, "alice-edit-0").await];
-    let deferred_app = send_app(&mut alice, &group_id, "readable only far too late").await;
+    let mut commits = vec![commit(&mut alice, "alice-edit-0")];
+    let deferred_app = send_app(&mut alice, &group_id, "readable only far too late");
     assert!(matches!(
-        carol.ingest(deferred_app.clone()).await.unwrap(),
+        carol.ingest(deferred_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
 
     // Eight more commits carry the group `max_past_epochs` (5) and then some
     // beyond the app message's epoch before carol catches up.
     for index in 1..9 {
-        commits.push(commit(&mut alice, &format!("alice-edit-{index}")).await);
+        commits.push(commit(&mut alice, &format!("alice-edit-{index}")));
     }
     for commit in commits {
-        carol.ingest(commit).await.unwrap();
+        carol.ingest(commit).unwrap();
     }
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(10));
     assert_eq!(
@@ -4333,7 +4231,7 @@ async fn deferred_peel_row_terminalized_by_ingest_stays_failed_not_swept_process
     );
 
     carol.drain_events();
-    carol.retry_deferred_peels(&group_id).await.unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
     assert_eq!(
         carol_storage.get_message(&deferred_app.id).unwrap().state,
         MessageState::Failed,
@@ -4357,10 +4255,10 @@ async fn deferred_peel_row_terminalized_by_ingest_stays_failed_not_swept_process
 /// The public background advance used to multiply the 64-row sweep allowance
 /// by its outer reprocessing loop. One call must now return with a durable
 /// partial generation, and restart must be able to finish every retained row.
-#[tokio::test]
-async fn background_advance_bounds_work_across_sweeps_and_resumes_after_restart() {
-    let (mut engine, storage, group_id, _peer) = contested_rival_app_backlog(192).await;
-    engine.advance_convergence(&group_id).await.unwrap();
+#[test]
+fn background_advance_bounds_work_across_sweeps_and_resumes_after_restart() {
+    let (mut engine, storage, group_id, _peer) = contested_rival_app_backlog(192);
+    engine.advance_convergence(&group_id).unwrap();
     let remaining = storage
         .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
         .unwrap()
@@ -4380,7 +4278,7 @@ async fn background_advance_bounds_work_across_sweeps_and_resumes_after_restart(
         build_epoch_sealed_client_with_storage(b"candidate-cache-incumbent", storage.clone());
     restarted.hydrate_all_stored_groups().unwrap();
     for _ in 0..12 {
-        restarted.advance_convergence(&group_id).await.unwrap();
+        restarted.advance_convergence(&group_id).unwrap();
         if storage
             .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
             .unwrap()
@@ -4396,14 +4294,14 @@ async fn background_advance_bounds_work_across_sweeps_and_resumes_after_restart(
 /// back to the host, rather than using the whole 64-row allowance past deadline.
 /// Each peel moves the engine's clock 40 ms, so the 500 ms background budget
 /// runs out with nothing sleeping.
-#[tokio::test]
-async fn background_advance_yields_on_elapsed_budget_without_abandoning_rows() {
+#[test]
+fn background_advance_yields_on_elapsed_budget_without_abandoning_rows() {
     let peeler = ClockedEpochSealedPeeler::new();
     let (mut engine, storage, group_id, _peer) =
-        contested_rival_app_backlog_with_peeler(64, peeler.clone(), peeler.clock.clone()).await;
+        contested_rival_app_backlog_with_peeler(64, peeler.clone(), peeler.clock.clone());
     // Setup peels cost nothing, so the clock still reads zero here.
     peeler.peel_cost_ms.store(40, Ordering::SeqCst);
-    engine.advance_convergence(&group_id).await.unwrap();
+    engine.advance_convergence(&group_id).unwrap();
     let remaining = storage
         .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
         .unwrap()
@@ -4430,7 +4328,7 @@ async fn background_advance_yields_on_elapsed_budget_without_abandoning_rows() {
 
     peeler.peel_cost_ms.store(0, Ordering::SeqCst);
     for _ in 0..8 {
-        engine.advance_convergence(&group_id).await.unwrap();
+        engine.advance_convergence(&group_id).unwrap();
         if storage
             .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
             .unwrap()
@@ -4445,15 +4343,14 @@ async fn background_advance_yields_on_elapsed_budget_without_abandoning_rows() {
 /// Explicit-time callers must finish the same row slice even when peels take
 /// longer than the production budget: here every peel moves the engine's clock
 /// a second, twice the budget. The next slice remains row-bounded.
-#[tokio::test]
-async fn explicit_time_advance_ignores_wall_budget_but_keeps_row_bound() {
+#[test]
+fn explicit_time_advance_ignores_wall_budget_but_keeps_row_bound() {
     let peeler = ClockedEpochSealedPeeler::new();
     let (mut engine, storage, group_id, _peer) =
-        contested_rival_app_backlog_with_peeler(96, peeler.clone(), peeler.clock.clone()).await;
+        contested_rival_app_backlog_with_peeler(96, peeler.clone(), peeler.clock.clone());
     peeler.peel_cost_ms.store(1_000, Ordering::SeqCst);
     engine
         .advance_convergence_inputs_until_settled(&group_id, 1_000_000)
-        .await
         .unwrap();
     let remaining = storage
         .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
@@ -4467,7 +4364,6 @@ async fn explicit_time_advance_ignores_wall_budget_but_keeps_row_bound() {
     for _ in 0..8 {
         engine
             .advance_convergence_inputs_until_settled(&group_id, 1_000_000)
-            .await
             .unwrap();
         if storage
             .list_messages_in_states(&group_id, &[MessageState::PeelDeferred], EpochId(0))
@@ -4482,16 +4378,16 @@ async fn explicit_time_advance_ignores_wall_budget_but_keeps_row_bound() {
 
 /// Opaque future messages warm retained-anchor contexts during live ingest.
 /// A later sweep reuses those contexts without another durable rewind.
-#[tokio::test]
-async fn historical_peel_context_materialization_is_amortized_within_a_sweep() {
+#[test]
+fn historical_peel_context_materialization_is_amortized_within_a_sweep() {
     use cgka_traits::storage::{GroupStorage, StorageProvider};
     let mut write_counts = Vec::new();
     for backlog in [1, 32] {
         let (mut alice, mut carol, storage, peeler, group_id, commit2, _commit3) =
-            carol_behind_two_epochs().await;
-        carol.ingest(commit2).await.unwrap();
+            carol_behind_two_epochs();
+        carol.ingest(commit2).unwrap();
         assert_eq!(storage.get_group(&group_id).unwrap().epoch, EpochId(2));
-        let template = send_app(&mut alice, &group_id, "future opaque workload").await;
+        let template = send_app(&mut alice, &group_id, "future opaque workload");
         let mut ids = Vec::new();
         for index in 0..backlog {
             let wrapped = TransportMessage {
@@ -4500,7 +4396,7 @@ async fn historical_peel_context_materialization_is_amortized_within_a_sweep() {
             };
             ids.push((wrapped.id.clone(), 0));
             assert!(matches!(
-                carol.ingest(wrapped).await.unwrap(),
+                carol.ingest(wrapped).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ));
         }
@@ -4510,7 +4406,7 @@ async fn historical_peel_context_materialization_is_amortized_within_a_sweep() {
         let mut snapshots_before = storage.list_group_snapshots(&group_id).unwrap();
         snapshots_before.sort();
         let before = storage.mls_write_generation().unwrap();
-        carol.retry_deferred_peels(&group_id).await.unwrap();
+        carol.retry_deferred_peels(&group_id).unwrap();
         let writes = storage.mls_write_generation().unwrap() - before;
         assert_eq!(
             writes, 0,
@@ -4546,11 +4442,11 @@ async fn historical_peel_context_materialization_is_amortized_within_a_sweep() {
 
 /// A failed opaque sweep must do real decryption work and persist attempts,
 /// without repeating the group-history classification only live ingest reports.
-#[tokio::test]
-async fn opaque_retry_batch_does_not_repeat_live_lineage_classification() {
+#[test]
+fn opaque_retry_batch_does_not_repeat_live_lineage_classification() {
     let (mut alice, mut carol, storage, peeler, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs().await;
-    let template = send_app(&mut alice, &group_id, "future opaque batch").await;
+        carol_behind_two_epochs();
+    let template = send_app(&mut alice, &group_id, "future opaque batch");
     let classifications_before = carol.engine_metrics().deferred_lineage_classifications;
     let mut rows = Vec::new();
     for index in 0..32 {
@@ -4559,14 +4455,14 @@ async fn opaque_retry_batch_does_not_repeat_live_lineage_classification() {
             ..template.clone()
         };
         assert!(matches!(
-            carol.ingest(wrapped.clone()).await.unwrap(),
+            carol.ingest(wrapped.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         rows.push((wrapped.id.clone(), peeler.attempts_for(&wrapped.id)));
     }
     let classifications = carol.engine_metrics().deferred_lineage_classifications;
     assert_eq!(classifications - classifications_before, 32);
-    assert_eq!(carol.retry_deferred_peels(&group_id).await.unwrap(), 0);
+    assert_eq!(carol.retry_deferred_peels(&group_id).unwrap(), 0);
     for (id, attempts) in rows {
         assert!(peeler.attempts_for(&id) > attempts, "each row was retried");
         let retained = storage.get_message(&id).unwrap();
@@ -4613,7 +4509,7 @@ where
 /// stays unpeelable at every epoch alice reaches — including the epoch her own
 /// disband commit lands in. The returned catch-up commits are the two bob
 /// commits alice can still apply.
-async fn alice_disbanding_with_future_epoch_deferred_row() -> (
+fn alice_disbanding_with_future_epoch_deferred_row() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     CountingEpochGatePeeler,
@@ -4638,7 +4534,7 @@ async fn alice_disbanding_with_future_epoch_deferred_row() -> (
         ManualConvergenceClock::new(0, 10_000),
     );
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "disband-deferred".into(),
@@ -4648,16 +4544,13 @@ async fn alice_disbanding_with_future_epoch_deferred_row() -> (
             app_components: vec![],
             initial_admins: vec![alice.self_id(), bob.self_id()],
         })
-        .await
         .unwrap();
     let welcomes = match created {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob-disband-deferred"))
-        .await
-        .unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob-disband-deferred")).unwrap();
     alice.drain_events();
 
     // Five bob commits at source epochs 0..=4. Alice applies the first two
@@ -4670,17 +4563,16 @@ async fn alice_disbanding_with_future_epoch_deferred_row() -> (
                 name: Some(format!("bob-edit-{index}")),
                 description: None,
             })
-            .await
             .unwrap(),
         );
-        bob.confirm_published(pending).await.unwrap();
+        bob.confirm_published(pending).unwrap();
         commits.push(route(msg, &group_id));
     }
     let deferred = commits.pop().expect("five bob commits");
     let catchup = vec![commits[0].clone(), commits[1].clone()];
 
     assert!(matches!(
-        alice.ingest(deferred.clone()).await.unwrap(),
+        alice.ingest(deferred.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert_eq!(
@@ -4693,7 +4585,6 @@ async fn alice_disbanding_with_future_epoch_deferred_row() -> (
         .send(SendIntent::Disband {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     assert!(alice.disbanding_in_progress(&group_id).unwrap());
     alice.drain_events();
@@ -4705,16 +4596,16 @@ async fn alice_disbanding_with_future_epoch_deferred_row() -> (
 /// Before the tombstone the group is still live — a peer's own disband commit
 /// can itself be one of these retained rows — so the rows must keep their
 /// retry slots through a peer commit and a full advance inside that window.
-#[tokio::test]
-async fn deferred_peel_row_in_the_disbanding_window_keeps_its_retry_slot() {
+#[test]
+fn deferred_peel_row_in_the_disbanding_window_keeps_its_retry_slot() {
     let (mut alice, storage, _peeler, _clock, group_id, deferred, catchup) =
-        alice_disbanding_with_future_epoch_deferred_row().await;
+        alice_disbanding_with_future_epoch_deferred_row();
 
     // A peer commit alice can apply, then a full advance: still inside the
     // disbanding window, which prepares the terminal commit but writes no
     // tombstone.
-    alice.ingest(catchup[0].clone()).await.unwrap();
-    alice.advance_convergence(&group_id).await.unwrap();
+    alice.ingest(catchup[0].clone()).unwrap();
+    alice.advance_convergence(&group_id).unwrap();
 
     assert_eq!(
         storage.get_message(&deferred.id).unwrap().state,
@@ -4732,22 +4623,22 @@ async fn deferred_peel_row_in_the_disbanding_window_keeps_its_retry_slot() {
 /// those rows only runs for a live `Stable` group, so the settle transaction
 /// that writes the tombstone owes their retirement — silently: the row leaves
 /// the retry lifecycle, it is not refused.
-#[tokio::test]
-async fn disband_settle_retires_deferred_peel_rows_without_refusal() {
+#[test]
+fn disband_settle_retires_deferred_peel_rows_without_refusal() {
     let (mut alice, storage, _peeler, clock, group_id, deferred, catchup) =
-        alice_disbanding_with_future_epoch_deferred_row().await;
+        alice_disbanding_with_future_epoch_deferred_row();
 
     for commit in catchup {
-        alice.ingest(commit).await.unwrap();
+        alice.ingest(commit).unwrap();
     }
-    let prepared = alice.advance_convergence(&group_id).await.unwrap();
+    let prepared = alice.advance_convergence(&group_id).unwrap();
     let pending = match prepared.as_slice() {
         [SendResult::GroupEvolution { pending, .. }] => *pending,
         other => panic!("expected one prepared disband commit, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     for _ in 0..3 {
-        alice.advance_convergence(&group_id).await.unwrap();
+        alice.advance_convergence(&group_id).unwrap();
         clock.advance_ms(1_000);
     }
     assert!(
@@ -4776,7 +4667,7 @@ async fn disband_settle_retires_deferred_peel_rows_without_refusal() {
     // Past the residence deadline the row would have been refused had it
     // survived; a terminal group must go quiet instead.
     clock.advance_ms(cgka_engine::message_processor::MAX_DEFERRED_PEEL_RESIDENCE_MS * 2);
-    alice.advance_convergence(&group_id).await.unwrap();
+    alice.advance_convergence(&group_id).unwrap();
     assert!(
         !alice
             .drain_events()
@@ -4792,7 +4683,7 @@ async fn disband_settle_retires_deferred_peel_rows_without_refusal() {
 /// context — the crawl the field sees on a device pinned at its own epoch for
 /// weeks. Returns the deepest rival artifact, readable only once the crawl
 /// reaches the tip that sealed it.
-async fn wedged_victim_crawling_a_rival_branch() -> (
+fn wedged_victim_crawling_a_rival_branch() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     GroupId,
@@ -4803,7 +4694,7 @@ async fn wedged_victim_crawling_a_rival_branch() -> (
         build_epoch_sealed_client_with_storage(b"crawl-victim", victim_storage.clone());
     let (mut rival, _rival_storage) = build_epoch_sealed_client(b"crawl-rival");
 
-    let rival_kp = rival.fresh_key_package().await.unwrap();
+    let rival_kp = rival.fresh_key_package().unwrap();
     let routing = NostrRoutingV1::new([0x44; 32], vec!["wss://relay.example".into()]).unwrap();
     let (group_id, create) = victim
         .create_group(CreateGroupRequest {
@@ -4817,17 +4708,14 @@ async fn wedged_victim_crawling_a_rival_branch() -> (
             }],
             initial_admins: vec![rival.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut victim, &welcomes);
-    victim.confirm_published(pending).await.unwrap();
-    join_raw(&mut rival, welcome_for(&welcomes, b"crawl-rival"))
-        .await
-        .unwrap();
+    victim.confirm_published(pending).unwrap();
+    join_raw(&mut rival, welcome_for(&welcomes, b"crawl-rival")).unwrap();
 
     // The victim's own branch: four self-updates from the shared epoch keep it
     // the deepest branch this device can see for the whole crawl, so branch
@@ -4838,10 +4726,9 @@ async fn wedged_victim_crawling_a_rival_branch() -> (
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
         );
-        victim.confirm_published(pending).await.unwrap();
+        victim.confirm_published(pending).unwrap();
     }
 
     // The rival branch forks from the same epoch and runs three commits deep.
@@ -4852,13 +4739,12 @@ async fn wedged_victim_crawling_a_rival_branch() -> (
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
         );
-        rival.confirm_published(pending).await.unwrap();
+        rival.confirm_published(pending).unwrap();
         rival_commits.push(msg);
     }
-    let deep_app = send_app(&mut rival, &group_id, "deepest rival witness").await;
+    let deep_app = send_app(&mut rival, &group_id, "deepest rival witness");
 
     // Only the fork root is sealed under the shared epoch secret. Retain the
     // deepest artifact first so every sweep offers it a context before the
@@ -4866,16 +4752,16 @@ async fn wedged_victim_crawling_a_rival_branch() -> (
     let mut commits = rival_commits.into_iter();
     let rival_root = commits.next().expect("rival fork root");
     assert!(matches!(
-        victim.ingest(deep_app.clone()).await.unwrap(),
+        victim.ingest(deep_app.clone()).unwrap(),
         IngestOutcome::TransportDeferred { .. }
     ));
     assert!(matches!(
-        victim.ingest(rival_root).await.unwrap(),
+        victim.ingest(rival_root).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     for commit in commits {
         assert!(matches!(
-            victim.ingest(commit).await.unwrap(),
+            victim.ingest(commit).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -4887,14 +4773,14 @@ async fn wedged_victim_crawling_a_rival_branch() -> (
 /// live epoch and retained anchors never move, so the rival commits it
 /// recovers one per sweep must not spend the budget of the deeper rows that
 /// crawl has not reached yet.
-#[tokio::test]
-async fn wedged_victim_crawl_outlives_the_retry_budget() {
-    let (mut victim, storage, group_id, deep_app) = wedged_victim_crawling_a_rival_branch().await;
+#[test]
+fn wedged_victim_crawl_outlives_the_retry_budget() {
+    let (mut victim, storage, group_id, deep_app) = wedged_victim_crawling_a_rival_branch();
     victim.set_deferred_peel_retry_budget(2);
     let wedged_epoch = victim.epoch(&group_id).unwrap();
 
     for _ in 0..4 {
-        victim.retry_deferred_peels(&group_id).await.unwrap();
+        victim.retry_deferred_peels(&group_id).unwrap();
         assert_eq!(
             victim.epoch(&group_id).unwrap(),
             wedged_epoch,
@@ -4917,18 +4803,18 @@ async fn wedged_victim_crawl_outlives_the_retry_budget() {
 /// context and refused at the budget. `TransportDeferredRetryBudget` is the
 /// public projection of the `RetryBudgetRefused` disposition, so it pins the
 /// release reason, not just the release.
-#[tokio::test]
-async fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
+#[test]
+fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs().await;
+        carol_behind_two_epochs();
 
     // A message from epoch 3 (which `commit3` will unlock at the cutoff sweep).
-    let readable_at_cutoff = send_app(&mut alice, &group_id, "unlocks-at-cutoff").await;
+    let readable_at_cutoff = send_app(&mut alice, &group_id, "unlocks-at-cutoff");
 
     // One more alice-only epoch, so the stuck row stays unreadable at every
     // epoch carol reaches.
     let (mut frank, _frank_storage) = build_client(b"frank-beyond-every-epoch");
-    let frank_kp = frank.fresh_key_package().await.unwrap();
+    let frank_kp = frank.fresh_key_package().unwrap();
     let (_withheld, pending) = evolution(
         alice
             .send(SendIntent::Invite {
@@ -4936,16 +4822,15 @@ async fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
                 key_packages: vec![frank_kp],
                 initial_admins: vec![],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     carol.set_deferred_peel_retry_budget(2);
-    let stuck_app = send_app(&mut alice, &group_id, "ahead of every epoch carol reaches").await;
+    let stuck_app = send_app(&mut alice, &group_id, "ahead of every epoch carol reaches");
     for msg in [&readable_at_cutoff, &stuck_app] {
         assert!(matches!(
-            carol.ingest(msg.clone()).await.unwrap(),
+            carol.ingest(msg.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -4962,17 +4847,15 @@ async fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
     // Live context 1: epoch 1.
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert_eq!(attempts(&carol_storage, &stuck_app.id), 1);
     assert_eq!(attempts(&carol_storage, &readable_at_cutoff.id), 1);
 
     // Live context 2: epoch 2.
-    carol.ingest(commit2).await.unwrap();
+    carol.ingest(commit2).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert_eq!(attempts(&carol_storage, &stuck_app.id), 2);
@@ -4982,10 +4865,9 @@ async fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
     // gets one bounded attempt in the new context: `readable_at_cutoff`
     // decrypts while `stuck_app` still fails and is refused.
     carol.drain_events();
-    carol.ingest(commit3).await.unwrap();
+    carol.ingest(commit3).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_002)
-        .await
         .unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
     assert_eq!(
@@ -5029,21 +4911,21 @@ async fn advancing_live_epoch_spends_the_retry_budget_once_per_epoch() {
 /// the sweep gives the newly arrived peel context one bounded attempt so the
 /// readable message decrypts while an unreadable row at the same deadline is
 /// still released with `TransportDeferredResidenceBudget`.
-#[tokio::test]
-async fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
+#[test]
+fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let carol_client =
         build_counting_client_with_storage_and_clock(b"carol", storage.clone(), clock.clone());
     let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
-        carol_behind_two_epochs_with(carol_client).await;
+        carol_behind_two_epochs_with(carol_client);
 
     // Epoch-3 message unlocked once `commit2` and `commit3` apply.
-    let readable_at_deadline = send_app(&mut alice, &group_id, "unlocks-at-residence").await;
+    let readable_at_deadline = send_app(&mut alice, &group_id, "unlocks-at-residence");
 
     // Advance Alice to epoch 4 so `stuck_app` remains unreadable at epoch 3.
     let (mut frank, _frank_storage) = build_client(b"frank-res-cutoff");
-    let frank_kp = frank.fresh_key_package().await.unwrap();
+    let frank_kp = frank.fresh_key_package().unwrap();
     let (_withheld, pending) = evolution(
         alice
             .send(SendIntent::Invite {
@@ -5051,22 +4933,21 @@ async fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
                 key_packages: vec![frank_kp],
                 initial_admins: vec![],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
-    let stuck_app = send_app(&mut alice, &group_id, "still-unreadable-at-residence").await;
+    alice.confirm_published(pending).unwrap();
+    let stuck_app = send_app(&mut alice, &group_id, "still-unreadable-at-residence");
 
     carol.set_deferred_peel_residence_ms(1_000);
     for msg in [&readable_at_deadline, &stuck_app] {
         assert!(matches!(
-            carol.ingest(msg.clone()).await.unwrap(),
+            carol.ingest(msg.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
 
     // First sweep at epoch 1 records `last_context_fingerprint` before expiry.
-    carol.retry_deferred_peels(&group_id).await.unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
     assert_eq!(
         carol_storage
             .get_message(&readable_at_deadline.id)
@@ -5082,11 +4963,10 @@ async fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
     // Advance past the residence deadline right as the unlocking commits land.
     clock.advance_ms(1_500);
     carol.drain_events();
-    carol.ingest(commit2).await.unwrap();
-    carol.ingest(commit3).await.unwrap();
+    carol.ingest(commit2).unwrap();
+    carol.ingest(commit3).unwrap();
     carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_005)
-        .await
         .unwrap();
 
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
@@ -5129,8 +5009,8 @@ async fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
 
 /// A completed sweep's generation remains the retry owner if deleting its
 /// barrier fails after recovered content was durably retained (mdk#3074).
-#[tokio::test]
-async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen() {
+#[test]
+fn generation_close_failure_keeps_recovered_content_retryable_after_reopen() {
     use cgka_traits::message::StoredMessagePayload;
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
@@ -5141,20 +5021,19 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let client = build_counting_client_with_storage_and_clock(b"carol", storage, clock.clone());
     let (mut alice, mut carol, storage, _, group_id, commit2, commit3) =
-        carol_behind_two_epochs_with(client).await;
+        carol_behind_two_epochs_with(client);
     let application = send_app(
         &mut alice,
         &group_id,
         "retained through generation close failure",
-    )
-    .await;
+    );
     let expected_payload = app_payload_for(&alice, "retained through generation close failure");
     let application_id = content_id(&application);
     let recovered_id = content_id(&commit3);
     let pending_before = storage.list_pending_application_events().unwrap();
     for input in [&commit3, &application] {
         assert!(matches!(
-            carol.ingest(input.clone()).await.unwrap(),
+            carol.ingest(input.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -5173,15 +5052,13 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
             hex::encode(recovered_id.as_slice()),
         ))
         .unwrap();
-    carol.ingest(commit2).await.unwrap();
+    carol.ingest(commit2).unwrap();
     // Model a host consuming the existing wake before driving this quantum.
     // Drive it at the frozen clock's explicit time: the host entry point's
     // wall-clock slice can expire on a loaded runner before the sweep
     // completes and reaches the generation close (mdk#3293).
     carol.drain_pending_convergence_groups();
-    let failed = carol
-        .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await;
+    let failed = carol.converge_and_drain_queued_outbound_intents(&group_id, 1_000_000);
     assert!(
         matches!(&failed, Err(cgka_traits::EngineError::Storage(StorageError::Backend(detail)))
             if detail.contains("generation-close-fault")),
@@ -5234,7 +5111,7 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
         build_counting_client_with_storage_and_clock(b"carol", storage, clock);
     carol.hydrate_all_stored_groups().unwrap();
     assert!(carol.drain_pending_convergence_groups().contains(&group_id));
-    let failed_again = carol.retry_deferred_peels(&group_id).await;
+    let failed_again = carol.retry_deferred_peels(&group_id);
     assert!(
         matches!(&failed_again, Err(cgka_traits::EngineError::Storage(StorageError::Backend(detail)))
             if detail.contains("generation-close-fault")),
@@ -5268,7 +5145,7 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
         .execute_batch("DROP TRIGGER fail_generation_close")
         .unwrap();
     for _ in 0..8 {
-        carol.advance_convergence(&group_id).await.unwrap();
+        carol.advance_convergence(&group_id).unwrap();
         events.extend(carol.drain_events());
         if carol.epoch(&group_id).unwrap() == EpochId(3)
             && storage.get_message(&application.id).unwrap().state == MessageState::Processed
@@ -5303,7 +5180,7 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
         assert_eq!(actual, vec![(&alice.self_id(), &expected_payload)]);
     }
     assert!(matches!(
-        carol.ingest(application).await.unwrap(),
+        carol.ingest(application).unwrap(),
         IngestOutcome::Ignored {
             category: cgka_traits::ingest::InputRejectionCategory::Duplicate
         }
@@ -5316,8 +5193,8 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
 /// connection commits app-table state after every message. Past peel contexts
 /// must be derived once for the retained snapshots, not re-derived on every
 /// message due to cross-connection `PRAGMA data_version` invalidation.
-#[tokio::test]
-async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_warm() {
+#[test]
+fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_warm() {
     use cgka_traits::storage::StorageProvider;
     use storage_sqlite::{SqlCipherKey, TransportReconciliationRoute};
 
@@ -5330,7 +5207,7 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
 
     let (mut alice, _) = build_epoch_sealed_client(b"alice");
     let mut bob = build_epoch_sealed_client_with_storage(b"bob", engine_storage.clone());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -5348,17 +5225,14 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
                 .unwrap(),
             }],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
     bob.drain_events();
 
     let recon_route = TransportReconciliationRoute::Group([0x5au8; 32]);
@@ -5371,13 +5245,12 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
         );
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         let commit = route(commit, &group_id);
         assert!(matches!(
-            bob.ingest(commit).await.unwrap(),
+            bob.ingest(commit).unwrap(),
             IngestOutcome::Processed
         ));
     }
@@ -5398,10 +5271,9 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let _ = unseen_commit;
 
     let before_derivations = bob.engine_metrics().past_peel_context_derivations;
@@ -5413,11 +5285,11 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
     let mut mls_gen_after_first = 0;
     for i in 0..15u64 {
         let msg = route(
-            send_app(&mut alice, &group_id, &format!("undecryptable-{i}")).await,
+            send_app(&mut alice, &group_id, &format!("undecryptable-{i}")),
             &group_id,
         );
         assert!(matches!(
-            bob.ingest(msg).await.unwrap(),
+            bob.ingest(msg).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         if i == 0 {
@@ -5459,8 +5331,8 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
 /// Post-restart deferred-peel lifecycle normalization must persist its bounded
 /// rewrite slice inside one transaction rather than executing separate
 /// autocommit fsyncs per deferred row.
-#[tokio::test]
-async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() {
+#[test]
+fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() {
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
     let directory = tempfile::tempdir().unwrap();
@@ -5470,14 +5342,14 @@ async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() 
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     let client = build_counting_client_with_storage_and_clock(b"carol", storage, clock.clone());
     let (mut alice, mut carol, storage, _, group_id, _commit2, _commit3) =
-        carol_behind_two_epochs_with(client).await;
+        carol_behind_two_epochs_with(client);
 
     let mut deferred_ids = Vec::new();
     for i in 0..6u32 {
-        let msg = send_app(&mut alice, &group_id, &format!("deferred-row-{i}")).await;
+        let msg = send_app(&mut alice, &group_id, &format!("deferred-row-{i}"));
         deferred_ids.push(msg.id.clone());
         assert!(matches!(
-            carol.ingest(msg).await.unwrap(),
+            carol.ingest(msg).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -5528,7 +5400,7 @@ async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() 
         build_counting_client_with_storage_and_clock(b"carol", storage, clock.clone());
     restarted.hydrate_all_stored_groups().unwrap();
 
-    let failed = restarted.retry_deferred_peels(&group_id).await;
+    let failed = restarted.retry_deferred_peels(&group_id);
     assert!(
         matches!(&failed, Err(cgka_traits::EngineError::Storage(StorageError::Backend(detail)))
             if detail.contains("normalize-mid-slice-fault")),
@@ -5550,7 +5422,7 @@ async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() 
         .unwrap();
     drop(observer);
 
-    restarted.retry_deferred_peels(&group_id).await.unwrap();
+    restarted.retry_deferred_peels(&group_id).unwrap();
 
     let new_clock_instance_id = storage
         .get_message(&deferred_ids[0])
@@ -5574,8 +5446,8 @@ async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() 
 /// at ordinary priority) must be peeled before convergence freezes and applies
 /// a competing privileged `RemoveMembers` branch that would permanently evict
 /// the local member and fail the still-unpeeled witness row.
-#[tokio::test]
-async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() {
+#[test]
+fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() {
     let (mut alice, _alice_storage) = build_epoch_sealed_client(b"contested-remove-alice");
     let (mut bob, _bob_storage) = build_epoch_sealed_client(b"contested-remove-bob");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -5589,8 +5461,8 @@ async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() 
         .build()
         .unwrap();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "contested-remove-peel-order".into(),
@@ -5600,22 +5472,19 @@ async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() 
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     join_raw(&mut bob, welcome_for(&welcomes, b"contested-remove-bob"))
-        .await
         .unwrap();
     join_raw(
         &mut carol,
         welcome_for(&welcomes, b"contested-remove-carol"),
     )
-    .await
     .unwrap();
     carol.drain_events();
 
@@ -5625,36 +5494,33 @@ async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() 
                 group_id: group_id.clone(),
                 members: vec![carol.self_id()],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(remove_pending).await.unwrap();
+    alice.confirm_published(remove_pending).unwrap();
 
     let (self_update_commit, update_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    bob.confirm_published(update_pending).await.unwrap();
+    bob.confirm_published(update_pending).unwrap();
     let witness_payload_text = "rival-branch-witness";
-    let bob_app = send_app(&mut bob, &group_id, witness_payload_text).await;
+    let bob_app = send_app(&mut bob, &group_id, witness_payload_text);
 
-    let remove_outcome = carol.ingest(route(remove_commit, &group_id)).await.unwrap();
+    let remove_outcome = carol.ingest(route(remove_commit, &group_id)).unwrap();
     assert!(
         matches!(remove_outcome, IngestOutcome::Buffered { .. }),
         "expected Buffered for remove_commit, got {remove_outcome:?}"
     );
     let update_outcome = carol
         .ingest(route(self_update_commit, &group_id))
-        .await
         .unwrap();
     assert!(
         matches!(update_outcome, IngestOutcome::Buffered { .. }),
         "expected Buffered for self_update_commit, got {update_outcome:?}"
     );
-    let app_outcome = carol.ingest(bob_app).await.unwrap();
+    let app_outcome = carol.ingest(bob_app).unwrap();
     assert!(
         matches!(
             app_outcome,
@@ -5670,7 +5536,6 @@ async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() 
     carol_clock.advance_ms(1_500);
     let settled = carol
         .advance_convergence_inputs_until_settled(&group_id, 1_500)
-        .await
         .unwrap();
     assert!(
         settled,
@@ -5702,8 +5567,7 @@ async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() 
             payload: app_payload_for(&carol, "carol-still-active"),
             expected_epoch: None,
             only_to_members: None,
-        })
-        .await;
+        });
     assert!(
         reply.is_ok(),
         "carol's send gate must remain open after surviving contested pass: {reply:?}"
@@ -5715,8 +5579,8 @@ async fn contested_remove_does_not_fail_rival_deferred_witness_before_peeling() 
 /// `PeelDeferred` rival-branch witness, a post-cutoff live `ingest` or direct
 /// `converge_stored_openmls_messages` call must keep the pass `Collecting`
 /// rather than freezing on a blind prefix and removing Carol before the sweep.
-#[tokio::test]
-async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witness_peels() {
+#[test]
+fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_witness_peels() {
     let (mut alice, _alice_storage) = build_epoch_sealed_client(b"live-ingest-cutoff-alice");
     let (mut bob, _bob_storage) = build_epoch_sealed_client(b"live-ingest-cutoff-bob");
     let (mut dave, _dave_storage) = build_epoch_sealed_client(b"live-ingest-cutoff-dave");
@@ -5731,9 +5595,9 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
         .build()
         .unwrap();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
-    let dave_kp = dave.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
+    let dave_kp = dave.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "live-ingest-cutoff-contested".into(),
@@ -5743,28 +5607,24 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     join_raw(&mut bob, welcome_for(&welcomes, b"live-ingest-cutoff-bob"))
-        .await
         .unwrap();
     join_raw(
         &mut carol,
         welcome_for(&welcomes, b"live-ingest-cutoff-carol"),
     )
-    .await
     .unwrap();
     join_raw(
         &mut dave,
         welcome_for(&welcomes, b"live-ingest-cutoff-dave"),
     )
-    .await
     .unwrap();
     carol.drain_events();
 
@@ -5774,45 +5634,41 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
                 group_id: group_id.clone(),
                 members: vec![carol.self_id()],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(remove_pending).await.unwrap();
+    alice.confirm_published(remove_pending).unwrap();
 
     let (bob_self_update, bob_update_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    bob.confirm_published(bob_update_pending).await.unwrap();
+    bob.confirm_published(bob_update_pending).unwrap();
     let witness_payload_text = "live-ingest-rival-witness";
-    let bob_app = send_app(&mut bob, &group_id, witness_payload_text).await;
+    let bob_app = send_app(&mut bob, &group_id, witness_payload_text);
     let bob_app_id = bob_app.id.clone();
 
     let (dave_self_update, dave_update_pending) = evolution(
         dave.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    dave.confirm_published(dave_update_pending).await.unwrap();
+    dave.confirm_published(dave_update_pending).unwrap();
 
     assert!(matches!(
-        carol.ingest(route(remove_commit, &group_id)).await.unwrap(),
+        carol.ingest(route(remove_commit, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert!(matches!(
         carol
             .ingest(route(bob_self_update, &group_id))
-            .await
             .unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert!(matches!(
-        carol.ingest(bob_app).await.unwrap(),
+        carol.ingest(bob_app).unwrap(),
         IngestOutcome::TransportDeferred {
             lineage: DeferralLineage::ContestedFork,
             ..
@@ -5825,7 +5681,6 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
     carol_clock.advance_ms(1_500);
     let late_outcome = carol
         .ingest(route(dave_self_update, &group_id))
-        .await
         .unwrap();
     assert!(
         matches!(late_outcome, IngestOutcome::Buffered { .. }),
@@ -5873,7 +5728,6 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
 
     let settled = carol
         .advance_convergence_inputs_until_settled(&group_id, 1_500)
-        .await
         .unwrap();
     assert!(settled, "scheduled advance must peel witness and settle");
     assert!(
@@ -5898,8 +5752,7 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
             payload: app_payload_for(&carol, "carol-still-active-after-late-ingest"),
             expected_epoch: None,
             only_to_members: None,
-        })
-        .await;
+        });
     assert!(
         reply.is_ok(),
         "carol's send gate must stay open after surviving contested pass: {reply:?}"
@@ -5913,8 +5766,8 @@ async fn live_ingest_past_cutoff_does_not_freeze_contested_pass_before_deferred_
 /// arrives via live ingest; the ingest guard must evaluate contestedness and
 /// the peel context INCLUDING the incoming commit so it does not freeze the
 /// removal-only pass before Bob's commit and deferred witness can compete.
-#[tokio::test]
-async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferred_witness_peels()
+#[test]
+fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_deferred_witness_peels()
  {
     let (mut alice, _alice_storage) = build_epoch_sealed_client(b"late-rival-alice");
     let (mut bob, _bob_storage) = build_epoch_sealed_client(b"late-rival-bob");
@@ -5929,8 +5782,8 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
         .build()
         .unwrap();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "late-rival-commit-past-cutoff".into(),
@@ -5940,19 +5793,16 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     join_raw(&mut bob, welcome_for(&welcomes, b"late-rival-bob"))
-        .await
         .unwrap();
     join_raw(&mut carol, welcome_for(&welcomes, b"late-rival-carol"))
-        .await
         .unwrap();
     carol.drain_events();
 
@@ -5962,31 +5812,29 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
                 group_id: group_id.clone(),
                 members: vec![carol.self_id()],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(remove_pending).await.unwrap();
+    alice.confirm_published(remove_pending).unwrap();
 
     let (bob_self_update, bob_update_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    bob.confirm_published(bob_update_pending).await.unwrap();
+    bob.confirm_published(bob_update_pending).unwrap();
     let witness_payload_text = "late-rival-commit-witness";
-    let bob_app = send_app(&mut bob, &group_id, witness_payload_text).await;
+    let bob_app = send_app(&mut bob, &group_id, witness_payload_text);
     let bob_app_id = bob_app.id.clone();
 
     // At t = 0 (before cutoff): Carol receives only Alice's removal commit and
     // Bob's opaque witness (1 commit stored => graph is not yet contested).
     assert!(matches!(
-        carol.ingest(route(remove_commit, &group_id)).await.unwrap(),
+        carol.ingest(route(remove_commit, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert!(matches!(
-        carol.ingest(bob_app).await.unwrap(),
+        carol.ingest(bob_app).unwrap(),
         IngestOutcome::TransportDeferred {
             lineage: DeferralLineage::Uncontested,
             ..
@@ -5997,7 +5845,7 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
     // At t = 500 (still before cutoff): run an uncontested deferred peel sweep
     // so the witness is stamped with the pre-contest context fingerprint.
     carol_clock.advance_ms(500);
-    carol.retry_deferred_peels(&group_id).await.unwrap();
+    carol.retry_deferred_peels(&group_id).unwrap();
     let witness_mid = carol_storage.get_message(&bob_app_id).unwrap();
     assert_eq!(witness_mid.state, MessageState::PeelDeferred);
     assert!(
@@ -6023,7 +5871,6 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
     carol_clock.advance_ms(1_000);
     let late_outcome = carol
         .ingest(route(bob_self_update, &group_id))
-        .await
         .unwrap();
     assert!(
         matches!(late_outcome, IngestOutcome::Buffered { .. }),
@@ -6076,7 +5923,6 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
 
     let settled = carol
         .advance_convergence_inputs_until_settled(&group_id, 1_500)
-        .await
         .unwrap();
     assert!(settled, "scheduled advance must peel witness and settle");
     assert!(
@@ -6101,8 +5947,7 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
             payload: app_payload_for(&carol, "carol-still-active-after-late-rival-commit"),
             expected_epoch: None,
             only_to_members: None,
-        })
-        .await;
+        });
     assert!(
         reply.is_ok(),
         "carol's send gate must stay open after surviving contested pass: {reply:?}"
@@ -6114,8 +5959,8 @@ async fn late_rival_commit_past_cutoff_does_not_freeze_pre_contest_pass_before_d
 /// quiescence cutoff do not prematurely freeze the pass on a prefix, and
 /// (2) admitting them past an already-elapsed cutoff does not extend
 /// `quiescence_deadline_monotonic_ms`.
-#[tokio::test]
-async fn active_peel_generation_admits_recovered_input_past_cutoff_without_freezing_or_extending_deadline()
+#[test]
+fn active_peel_generation_admits_recovered_input_past_cutoff_without_freezing_or_extending_deadline()
  {
     let (mut alice, _alice_storage) = build_epoch_sealed_client(b"peel-gen-admit-alice");
     let (mut bob, _bob_storage) = build_epoch_sealed_client(b"peel-gen-admit-bob");
@@ -6130,8 +5975,8 @@ async fn active_peel_generation_admits_recovered_input_past_cutoff_without_freez
         .build()
         .unwrap();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "peel-gen-admit-cutoff".into(),
@@ -6141,19 +5986,16 @@ async fn active_peel_generation_admits_recovered_input_past_cutoff_without_freez
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     join_raw(&mut bob, welcome_for(&welcomes, b"peel-gen-admit-bob"))
-        .await
         .unwrap();
     join_raw(&mut carol, welcome_for(&welcomes, b"peel-gen-admit-carol"))
-        .await
         .unwrap();
     carol.drain_events();
 
@@ -6162,21 +6004,19 @@ async fn active_peel_generation_admits_recovered_input_past_cutoff_without_freez
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
     let (bob_commit, bob_pending) = evolution(
         bob.send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap(),
     );
-    bob.confirm_published(bob_pending).await.unwrap();
+    bob.confirm_published(bob_pending).unwrap();
 
     assert!(matches!(
-        carol.ingest(route(alice_commit, &group_id)).await.unwrap(),
+        carol.ingest(route(alice_commit, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let opened = carol_storage
@@ -6195,7 +6035,7 @@ async fn active_peel_generation_admits_recovered_input_past_cutoff_without_freez
         .unwrap();
     carol_clock.advance_ms(1_500);
     assert!(matches!(
-        carol.ingest(route(bob_commit, &group_id)).await.unwrap(),
+        carol.ingest(route(bob_commit, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 

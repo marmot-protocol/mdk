@@ -11,7 +11,7 @@ enum RecoveryFixtureMode {
     Queued,
 }
 
-async fn recovery_grant(
+fn recovery_grant(
     admin: &cgka_engine::Engine<SqliteAccountStorage>,
     target: &mut cgka_engine::Engine<SqliteAccountStorage>,
     storage: &SqliteAccountStorage,
@@ -35,7 +35,7 @@ async fn recovery_grant(
     let mut grant = cgka_traits::group_recovery::GroupMemberRecovery {
         member: target.self_id(),
         source,
-        key_package: target.fresh_key_package().await.unwrap(),
+        key_package: target.fresh_key_package().unwrap(),
         request_id: [request; 32],
         expires_at: unix_now() + 3600,
         device_signature: vec![],
@@ -132,12 +132,12 @@ async fn hydrated_recovery_fixture(
         app_components: vec![],
         initial_admins: vec![],
     };
-    let (a, _) = alice.create_group(request("A", vec![])).await.unwrap();
-    let mut members = vec![bob.fresh_key_package().await.unwrap()];
+    let (a, _) = alice.create_group(request("A", vec![])).unwrap();
+    let mut members = vec![bob.fresh_key_package().unwrap()];
     for (peer, _) in &mut peers {
-        members.push(peer.fresh_key_package().await.unwrap());
+        members.push(peer.fresh_key_package().unwrap());
     }
-    let (b, created) = alice.create_group(request("B", members)).await.unwrap();
+    let (b, created) = alice.create_group(request("B", members)).unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("founding group")
     };
@@ -145,18 +145,18 @@ async fn hydrated_recovery_fixture(
     alice.bind_sealed_welcomes(&sealed, None).unwrap();
     let founding = sealed.remove(0).message;
     let unsealed = MockSealer.unseal(&founding).await.unwrap();
-    bob.join_welcome(founding.clone(), unsealed).await.unwrap();
+    bob.join_welcome(founding.clone(), unsealed).unwrap();
     alice.mark_sent_welcome_delivered(&founding.id).unwrap();
     for ((peer, _), sealed) in peers.iter_mut().zip(sealed) {
         let founding = sealed.message;
         let unsealed = MockSealer.unseal(&founding).await.unwrap();
-        peer.join_welcome(founding.clone(), unsealed).await.unwrap();
+        peer.join_welcome(founding.clone(), unsealed).unwrap();
         alice.mark_sent_welcome_delivered(&founding.id).unwrap();
     }
-    let grant = recovery_grant(&alice, &mut bob, &target_storage, &b, 87).await;
+    let grant = recovery_grant(&alice, &mut bob, &target_storage, &b, 87);
     let mut grants = vec![grant];
     for (index, (peer, storage)) in peers.iter_mut().take(8).enumerate() {
-        grants.push(recovery_grant(&alice, peer, storage, &b, index as u8).await);
+        grants.push(recovery_grant(&alice, peer, storage, &b, index as u8));
     }
     let recovery = SendIntent::RecoverMembers {
         group_id: b.clone(),
@@ -195,15 +195,14 @@ async fn hydrated_recovery_fixture(
         welcomes,
         pending,
         msg,
-    } = alice.send(recovery).await.unwrap()
-    else {
+    } = alice.send(recovery).unwrap() else {
         panic!("native recovery")
     };
     let sealed = seal_native_welcomes(&welcomes).await;
     let welcome = sealed[0].message.clone();
     if !matches!(mode, RecoveryFixtureMode::Staged) {
         alice.bind_sealed_welcomes(&sealed, None).unwrap();
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         assert!(
             alice
                 .outstanding_sent_welcomes()
@@ -279,12 +278,11 @@ async fn hydrated_recovery_fixture(
                 .send(SendIntent::SelfUpdate {
                     group_id: b.clone(),
                 })
-                .await
                 .unwrap()
             else {
                 panic!("rival self-update")
             };
-            bob.confirm_published(pending).await.unwrap();
+            bob.confirm_published(pending).unwrap();
             alice
                 .buffer_openmls_convergence_message_at(&b, rival, 500)
                 .unwrap();

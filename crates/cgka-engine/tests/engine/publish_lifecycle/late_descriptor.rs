@@ -55,7 +55,7 @@ fn protocol_state(connection: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> 
         .collect()
 }
 
-async fn assert_failed_descriptor_retry(disband: bool) {
+fn assert_failed_descriptor_retry(disband: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("late-descriptor.sqlite");
     let key = SqlCipherKey::raw([0x71; 32]);
@@ -72,7 +72,6 @@ async fn assert_failed_descriptor_retry(disband: bool) {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(
         matches!(created, SendResult::FoundingGroupCreated { ref welcomes } if welcomes.is_empty())
@@ -83,7 +82,6 @@ async fn assert_failed_descriptor_retry(disband: bool) {
                 .send(SendIntent::Disband {
                     group_id: group_id.clone()
                 })
-                .await
                 .unwrap(),
             SendResult::DisbandRequested { .. }
         ));
@@ -121,14 +119,12 @@ async fn assert_failed_descriptor_retry(disband: bool) {
         // wall-clock slice can expire on a loaded runner before this work lands.
         alice
             .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-            .await
             .map(|_| ())
     } else {
         alice
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .map(|_| ())
     };
     assert!(
@@ -177,7 +173,6 @@ async fn assert_failed_descriptor_retry(disband: bool) {
     let retry = if disband {
         let mut prepared = alice
             .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-            .await
             .unwrap();
         assert_eq!(prepared.len(), 1);
         prepared.remove(0)
@@ -186,7 +181,6 @@ async fn assert_failed_descriptor_retry(disband: bool) {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
     };
     let (commit, pending) = evolution(retry);
@@ -199,14 +193,13 @@ async fn assert_failed_descriptor_retry(disband: bool) {
             .pending_commit()
             .is_some()
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     if disband {
         for _ in 0..2 {
             clock.advance_ms(1_000);
             assert!(
                 alice
                     .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-                    .await
                     .unwrap()
                     .is_empty()
             );
@@ -248,12 +241,12 @@ async fn assert_failed_descriptor_retry(disband: bool) {
     reopened.close().unwrap();
 }
 
-#[tokio::test]
-async fn self_update_prepared_write_failure_keeps_the_complete_staging_unit_retryable() {
-    assert_failed_descriptor_retry(false).await;
+#[test]
+fn self_update_prepared_write_failure_keeps_the_complete_staging_unit_retryable() {
+    assert_failed_descriptor_retry(false);
 }
 
-#[tokio::test]
-async fn disband_descriptor_write_failure_keeps_the_complete_staging_unit_retryable() {
-    assert_failed_descriptor_retry(true).await;
+#[test]
+fn disband_descriptor_write_failure_keeps_the_complete_staging_unit_retryable() {
+    assert_failed_descriptor_retry(true);
 }

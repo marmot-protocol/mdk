@@ -219,9 +219,9 @@ fn probe_full_snapshot(store: &SqliteAccountStorage, group_id: &GroupId) -> (u64
     (full, anchor_max, create_ms)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[ignore = "regression benchmark; run explicitly with --release -- --ignored --nocapture"]
-async fn canonical_apply_cost_with_stored_history() {
+fn canonical_apply_cost_with_stored_history() {
     let dir = tempfile::tempdir().unwrap();
     let alice_path = dir.path().join("alice.sqlite");
     let key = SqlCipherKey::new("apply history cost key").unwrap();
@@ -237,7 +237,7 @@ async fn canonical_apply_cost_with_stored_history() {
         None,
     );
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
             name: "".into(),
@@ -247,7 +247,6 @@ async fn canonical_apply_cost_with_stored_history() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     // Release builds only construct the current protocol profile, whose
     // founding create needs no publish confirmation.
@@ -257,7 +256,7 @@ async fn canonical_apply_cost_with_stored_history() {
         }
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
     alice.drain_events();
 
@@ -277,13 +276,12 @@ async fn canonical_apply_cost_with_stored_history() {
                     expected_epoch: None,
                     only_to_members: None,
                 })
-                .await
                 .unwrap()
             {
                 SendResult::ApplicationMessage { msg, .. } => msg,
                 other => panic!("expected application message, got {other:?}"),
             };
-            let outcome = alice.ingest(route(msg, &group_id)).await.unwrap();
+            let outcome = alice.ingest(route(msg, &group_id)).unwrap();
             assert!(
                 matches!(outcome, IngestOutcome::Processed),
                 "history message must apply, got {outcome:?}"
@@ -309,22 +307,21 @@ async fn canonical_apply_cost_with_stored_history() {
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap()
             {
                 SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
                 other => panic!("expected GroupEvolution, got {other:?}"),
             };
-            bob.confirm_published(pending).await.unwrap();
+            bob.confirm_published(pending).unwrap();
             bob.drain_events();
             let target_epoch = bob.epoch(&group_id).unwrap();
-            alice.ingest(route(commit, &group_id)).await.unwrap();
+            alice.ingest(route(commit, &group_id)).unwrap();
             while alice.epoch(&group_id).unwrap() != target_epoch {
                 let delay = CgkaEngine::prepare_convergence_cutoff_delay_ms(&mut alice, &group_id)
                     .unwrap()
                     .unwrap_or(50);
-                tokio::time::sleep(Duration::from_millis(delay.max(1))).await;
-                alice.advance_convergence(&group_id).await.unwrap();
+                std::thread::sleep(Duration::from_millis(delay.max(1)));
+                alice.advance_convergence(&group_id).unwrap();
             }
             alice.drain_events();
         }
@@ -342,13 +339,12 @@ async fn canonical_apply_cost_with_stored_history() {
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap()
             {
                 SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
                 other => panic!("expected GroupEvolution, got {other:?}"),
             };
-            bob.confirm_published(pending).await.unwrap();
+            bob.confirm_published(pending).unwrap();
             bob.drain_events();
             let target_epoch = bob.epoch(&group_id).unwrap();
             let pre_epoch = alice.epoch(&group_id).unwrap();
@@ -359,7 +355,7 @@ async fn canonical_apply_cost_with_stored_history() {
             // never the settlement sleeps between them. The host pattern is to
             // sleep for the engine-reported cutoff delay, then advance.
             let t = Instant::now();
-            alice.ingest(route(commit, &group_id)).await.unwrap();
+            alice.ingest(route(commit, &group_id)).unwrap();
             let ingest_dt = t.elapsed();
             let mut wait_dt = Duration::ZERO;
             let mut apply_dt = Duration::ZERO;
@@ -369,9 +365,9 @@ async fn canonical_apply_cost_with_stored_history() {
                 let delay = CgkaEngine::prepare_convergence_cutoff_delay_ms(&mut alice, &group_id)
                     .unwrap()
                     .unwrap_or(50);
-                tokio::time::sleep(Duration::from_millis(delay.max(1))).await;
+                std::thread::sleep(Duration::from_millis(delay.max(1)));
                 let t = Instant::now();
-                alice.advance_convergence(&group_id).await.unwrap();
+                alice.advance_convergence(&group_id).unwrap();
                 let dt = t.elapsed();
                 advance_calls += 1;
                 if alice.epoch(&group_id).unwrap() == target_epoch {

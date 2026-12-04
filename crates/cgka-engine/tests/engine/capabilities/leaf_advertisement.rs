@@ -164,8 +164,8 @@ impl Device {
 
 /// A two-member group created by builds that predate the vehicle component.
 /// Alice is the creator and only admin.
-async fn old_group(alice: &mut Device, bob: &mut Device) -> GroupId {
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
+fn old_group(alice: &mut Device, bob: &mut Device) -> GroupId {
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
     let (gid, create) = alice
         .engine
         .create_group(CreateGroupRequest {
@@ -176,16 +176,13 @@ async fn old_group(alice: &mut Device, bob: &mut Device) -> GroupId {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcomes = match create {
         SendResult::FoundingGroupCreated { welcomes } => welcomes,
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice.engine, &welcomes);
-    join_raw(&mut bob.engine, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    join_raw(&mut bob.engine, welcomes.into_iter().next().unwrap()).unwrap();
     assert!(
         !required_components(&alice.engine, &gid).contains(&NEW),
         "the vehicle group must not require the component yet"
@@ -209,35 +206,35 @@ fn required_components(
 }
 
 /// Send `intent` from `from`, confirm it, and deliver the commit to `to`.
-async fn commit_and_deliver(
+fn commit_and_deliver(
     from: &mut Engine<SqliteAccountStorage>,
     to: &mut Engine<SqliteAccountStorage>,
     gid: &GroupId,
     intent: SendIntent,
     clock: &cgka_engine::ManualConvergenceClock,
 ) {
-    let (commit, pending) = match from.send(intent).await.unwrap() {
+    let (commit, pending) = match from.send(intent).unwrap() {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    from.confirm_published(pending).await.unwrap();
+    from.confirm_published(pending).unwrap();
     let target = from.epoch(gid).unwrap();
-    to.ingest(commit).await.unwrap();
+    to.ingest(commit).unwrap();
     for _ in 0..24 {
         if to.epoch(gid).unwrap() == target {
             return;
         }
         clock.advance_ms(250);
-        to.advance_convergence(gid).await.unwrap();
+        to.advance_convergence(gid).unwrap();
     }
     assert_eq!(to.epoch(gid).unwrap(), target, "peer applied the commit");
 }
 
-#[tokio::test]
-async fn self_update_readvertises_newly_supported_components() {
+#[test]
+fn self_update_readvertises_newly_supported_components() {
     let mut alice = Device::old(b"alice-leaf-refresh");
     let mut bob = Device::old(b"bob-leaf-refresh");
-    let gid = old_group(&mut alice, &mut bob).await;
+    let gid = old_group(&mut alice, &mut bob);
     assert!(
         alice
             .engine
@@ -267,8 +264,7 @@ async fn self_update_readvertises_newly_supported_components() {
             group_id: gid.clone(),
         },
         &bob.clock,
-    )
-    .await;
+    );
 
     assert!(
         alice
@@ -288,8 +284,8 @@ async fn self_update_readvertises_newly_supported_components() {
     );
 }
 
-#[tokio::test]
-async fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
+#[test]
+fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
     // `own_leaf_missing_app_components` reports a leaf stale only when a
     // self-update would change it. Legacy-profile leaves carry the legacy proof
     // extension alongside an app_data_dictionary, so one self-update refreshes
@@ -318,10 +314,9 @@ async fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     if let SendResult::GroupCreated { pending, .. } = created {
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
     }
     drop(engine);
     let mut engine = build(storage, new_components());
@@ -338,11 +333,10 @@ async fn a_legacy_profile_leaf_is_refreshed_once_not_on_every_cycle() {
         .send(SendIntent::SelfUpdate {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => {
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
     }

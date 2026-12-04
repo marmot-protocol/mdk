@@ -169,8 +169,8 @@ fn assert_recovered(
 /// Healthy recovery runs first with the identical staged-invite fixture. The
 /// fault then aborts precisely the mirror rollback, followed by explicit full
 /// hydration retry and another physical close/reopen.
-#[tokio::test]
-async fn orphan_recovery_mirror_failure_remains_retryable() {
+#[test]
+fn orphan_recovery_mirror_failure_remains_retryable() {
     for inject_failure in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alice.sqlite");
@@ -199,28 +199,26 @@ async fn orphan_recovery_mirror_failure_remains_retryable() {
                 .create_group(CreateGroupRequest {
                     name: "recovery mirror".into(),
                     description: "".into(),
-                    members: vec![bob.fresh_key_package().await.unwrap()],
+                    members: vec![bob.fresh_key_package().unwrap()],
                     required_features: vec![],
                     app_components: vec![],
                     initial_admins: vec![],
                 })
-                .await
                 .unwrap();
             group_id = id;
             let SendResult::GroupCreated { pending, .. } = result else {
                 panic!("expected legacy staged creation");
             };
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             baseline = alice.group_record(&group_id).unwrap();
             assert_eq!(baseline.epoch, EpochId(1));
             assert_eq!(member_ids(&baseline.members), expected_members);
             let result = alice
                 .send(SendIntent::Invite {
                     group_id: group_id.clone(),
-                    key_packages: vec![carol.fresh_key_package().await.unwrap()],
+                    key_packages: vec![carol.fresh_key_package().unwrap()],
                     initial_admins: vec![],
                 })
-                .await
                 .unwrap();
             let SendResult::GroupEvolution { welcomes, .. } = result else {
                 panic!("expected staged invite");

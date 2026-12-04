@@ -556,7 +556,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(matches!(
-                receiver.ingest(message).await.unwrap(),
+                receiver.ingest(message).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ));
             let derived = receiver.engine_metrics().past_peel_context_derivations - before;
@@ -579,9 +579,9 @@ mod tests {
             16 * 6,
             "every context still gets its own AEAD attempt"
         );
-        assert_eq!(receiver.retry_deferred_peels(&group_id).await.unwrap(), 0);
+        assert_eq!(receiver.retry_deferred_peels(&group_id).unwrap(), 0);
         assert!(matches!(
-            receiver.ingest(delayed).await.unwrap(),
+            receiver.ingest(delayed).unwrap(),
             IngestOutcome::Processed
         ));
         assert!(receiver.drain_events().iter().any(|event| matches!(event,
@@ -598,26 +598,25 @@ mod tests {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("expected self-update");
         };
-        alice.engine_mut().confirm_published(pending).await.unwrap();
+        alice.engine_mut().confirm_published(pending).unwrap();
         let future = alice
             .send_app_capture(b"future after missing commit".to_vec())
             .await;
         assert!(matches!(
-            receiver.ingest(future).await.unwrap(),
+            receiver.ingest(future).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         assert!(matches!(
-            receiver.ingest(missing_commit).await.unwrap(),
+            receiver.ingest(missing_commit).unwrap(),
             IngestOutcome::Processed | IngestOutcome::Buffered { .. }
         ));
         for _ in 0..8 {
             clock.advance_ms(1_000);
-            receiver.advance_convergence(&group_id).await.unwrap();
+            receiver.advance_convergence(&group_id).unwrap();
         }
         assert_eq!(receiver.epoch(&group_id).unwrap(), alice.epoch());
         let events = receiver.drain_events();
@@ -1208,7 +1207,6 @@ mod tests {
                     device_signature: signature,
                 }],
             })
-            .await
             .unwrap()
         else {
             panic!("recovery must stage a real MLS evolution");
@@ -2216,13 +2214,11 @@ impl HarnessClient {
     }
 
     pub(crate) async fn try_fresh_key_package(&mut self) -> Result<KeyPackage, EngineError> {
-        let result = self.try_fresh_key_package_inner().await;
+        let result = self
+            .engine_mut()
+            .fresh_key_package()
+            .map(key_package_with_harness_source);
         self.release_unconsumed_scenario_input_on_err(result)
-    }
-
-    async fn try_fresh_key_package_inner(&mut self) -> Result<KeyPackage, EngineError> {
-        let key_package = self.engine_mut().fresh_key_package().await?;
-        Ok(key_package_with_harness_source(key_package))
     }
 
     /// Create a new group with the given members + features.
@@ -2314,17 +2310,14 @@ impl HarnessClient {
         initial_admins: Vec<MemberId>,
     ) -> Result<(GroupId, Option<PendingStateRef>), EngineError> {
         let routing_component = harness_nostr_routing_component(&self.identity, name);
-        let res = self
-            .engine_mut()
-            .create_group(CreateGroupRequest {
-                name: name.into(),
-                description: "".into(),
-                members: invitees,
-                required_features,
-                app_components: vec![routing_component],
-                initial_admins,
-            })
-            .await?;
+        let res = self.engine_mut().create_group(CreateGroupRequest {
+            name: name.into(),
+            description: "".into(),
+            members: invitees,
+            required_features,
+            app_components: vec![routing_component],
+            initial_admins,
+        })?;
         let (gid, pending, welcomes) = match res {
             (gid, SendResult::GroupCreated { pending, welcomes }) => (gid, Some(pending), welcomes),
             (gid, SendResult::FoundingGroupCreated { welcomes }) => (gid, None, welcomes),
@@ -2385,7 +2378,7 @@ impl HarnessClient {
         for welcome in welcomes {
             let message = match self.seal_welcome(&sealer, welcome).await {
                 Ok(message) => message,
-                Err(error) => return self.unstage(pending, EngineError::Peeler(error)).await,
+                Err(error) => return self.unstage(pending, EngineError::Peeler(error)),
             };
             sealed.push(SealedWelcome {
                 local_id: welcome.local_id.clone(),
@@ -2393,19 +2386,19 @@ impl HarnessClient {
             });
         }
         if let Err(error) = self.engine_mut().bind_sealed_welcomes(&sealed, None) {
-            return self.unstage(pending, error).await;
+            return self.unstage(pending, error);
         }
         Ok(sealed.into_iter().map(|sealed| sealed.message).collect())
     }
 
     /// Roll back `pending`, which published nothing, and fail with `error`.
-    async fn unstage<T>(
+    fn unstage<T>(
         &mut self,
         pending: Option<PendingStateRef>,
         error: EngineError,
     ) -> Result<T, EngineError> {
         if let Some(pending) = pending {
-            self.engine_mut().publish_failed(pending).await?;
+            self.engine_mut().publish_failed(pending)?;
         }
         Err(error)
     }
@@ -2440,7 +2433,7 @@ impl HarnessClient {
         &mut self,
         pending: PendingStateRef,
     ) -> Result<(), EngineError> {
-        self.engine_mut().confirm_published(pending).await?;
+        self.engine_mut().confirm_published(pending)?;
         if let Some(publication) = self.pending_publication_artifacts.remove(&pending) {
             for welcome in publication.deferred_welcomes {
                 self.bus.send(self.bus_id, welcome);
@@ -2501,7 +2494,7 @@ impl HarnessClient {
                     recipient_exposures,
                 },
             )?;
-        self.engine_mut().publish_failed(pending).await?;
+        self.engine_mut().publish_failed(pending)?;
         self.pending_publication_artifacts.remove(&pending);
         self.pending_confirmation_artifacts.remove(&pending);
         if let Some(scenario_id) = self.pending_scenario_inputs.remove(&pending) {
@@ -2518,7 +2511,6 @@ impl HarnessClient {
         let res = self
             .engine_mut()
             .upgrade_group_capabilities(&gid)
-            .await
             .expect("upgrade");
         match res {
             SendResult::GroupEvolution {
@@ -2582,14 +2574,11 @@ impl HarnessClient {
             .default_group
             .clone()
             .ok_or_else(Self::missing_default_group)?;
-        let res = self
-            .engine_mut()
-            .send(SendIntent::UpdateGroupData {
-                group_id: gid.clone(),
-                name,
-                description,
-            })
-            .await?;
+        let res = self.engine_mut().send(SendIntent::UpdateGroupData {
+            group_id: gid.clone(),
+            name,
+            description,
+        })?;
         self.publish_group_evolution(res, &gid, "update_group_profile")
             .await
     }
@@ -2616,13 +2605,10 @@ impl HarnessClient {
             .default_group
             .clone()
             .ok_or_else(Self::missing_default_group)?;
-        let result = self
-            .engine_mut()
-            .send(SendIntent::RemoveMembers {
-                group_id: gid.clone(),
-                members,
-            })
-            .await?;
+        let result = self.engine_mut().send(SendIntent::RemoveMembers {
+            group_id: gid.clone(),
+            members,
+        })?;
         self.publish_group_evolution(result, &gid, "remove_members")
             .await
     }
@@ -2641,12 +2627,9 @@ impl HarnessClient {
             .default_group
             .clone()
             .ok_or_else(Self::missing_default_group)?;
-        let result = self
-            .engine_mut()
-            .send(SendIntent::SelfUpdate {
-                group_id: gid.clone(),
-            })
-            .await?;
+        let result = self.engine_mut().send(SendIntent::SelfUpdate {
+            group_id: gid.clone(),
+        })?;
         self.publish_group_evolution(result, &gid, "self_update")
             .await
     }
@@ -2699,16 +2682,13 @@ impl HarnessClient {
             .clone()
             .ok_or_else(Self::missing_default_group)?;
         let data = encode_admin_policy(admins)?;
-        let res = self
-            .engine_mut()
-            .send(SendIntent::UpdateAppComponents {
-                group_id: gid.clone(),
-                updates: vec![AppComponentData {
-                    component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
-                    data,
-                }],
-            })
-            .await?;
+        let res = self.engine_mut().send(SendIntent::UpdateAppComponents {
+            group_id: gid.clone(),
+            updates: vec![AppComponentData {
+                component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
+                data,
+            }],
+        })?;
         match res {
             SendResult::GroupEvolution {
                 msg,
@@ -2753,12 +2733,9 @@ impl HarnessClient {
             .default_group
             .clone()
             .ok_or_else(Self::missing_default_group)?;
-        let res = self
-            .engine_mut()
-            .send(SendIntent::EnableAccountDevices {
-                group_id: gid.clone(),
-            })
-            .await?;
+        let res = self.engine_mut().send(SendIntent::EnableAccountDevices {
+            group_id: gid.clone(),
+        })?;
         match res {
             SendResult::GroupEvolution {
                 msg,
@@ -2829,8 +2806,7 @@ impl HarnessClient {
             .send(SendIntent::RemoveOwnAccountDevices {
                 group_id: gid.clone(),
                 leaf_signature_keys,
-            })
-            .await?;
+            })?;
         self.publish_group_evolution(result, &gid, "remove_own_account_devices")
             .await
     }
@@ -2870,7 +2846,6 @@ impl HarnessClient {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .expect("send app");
         match res {
             SendResult::ApplicationMessage { msg, .. } => {
@@ -2896,11 +2871,7 @@ impl HarnessClient {
 
     pub async fn request_disband(&mut self) -> Result<(), EngineError> {
         let group_id = self.default_group.clone().expect("group");
-        match self
-            .engine_mut()
-            .send(SendIntent::Disband { group_id })
-            .await?
-        {
+        match self.engine_mut().send(SendIntent::Disband { group_id })? {
             SendResult::DisbandRequested { .. } => Ok(()),
             other => Err(EngineError::Backend(format!(
                 "expected DisbandRequested, got {other:?}"
@@ -2933,15 +2904,12 @@ impl HarnessClient {
         );
         self.scenario_input_tracker
             .record_send_attempt(&scenario_input);
-        let res = self
-            .engine_mut()
-            .send(SendIntent::AppMessage {
-                group_id: gid.clone(),
-                payload,
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .await?;
+        let res = self.engine_mut().send(SendIntent::AppMessage {
+            group_id: gid.clone(),
+            payload,
+            expected_epoch: None,
+            only_to_members: None,
+        })?;
         match res {
             SendResult::ApplicationMessage { msg, .. } => {
                 self.scenario_input_tracker
@@ -2989,14 +2957,11 @@ impl HarnessClient {
             .default_group
             .clone()
             .ok_or_else(Self::missing_default_group)?;
-        let res = self
-            .engine_mut()
-            .send(SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: kps,
-                initial_admins: vec![],
-            })
-            .await?;
+        let res = self.engine_mut().send(SendIntent::Invite {
+            group_id: gid.clone(),
+            key_packages: kps,
+            initial_admins: vec![],
+        })?;
         match res {
             SendResult::GroupEvolution {
                 msg,
@@ -3054,12 +3019,9 @@ impl HarnessClient {
             .default_group
             .clone()
             .ok_or_else(Self::missing_default_group)?;
-        let res = self
-            .engine_mut()
-            .send(SendIntent::Leave {
-                group_id: gid.clone(),
-            })
-            .await?;
+        let res = self.engine_mut().send(SendIntent::Leave {
+            group_id: gid.clone(),
+        })?;
         if let SendResult::Proposal { msg } = res {
             let scenario_input =
                 self.next_scenario_input_metadata(ScenarioInputKind::Proposal, None, None);
@@ -3128,7 +3090,6 @@ impl HarnessClient {
                 && let Err(e) = self
                     .engine_mut()
                     .advance_convergence_inputs_until_settled(&gid, 0)
-                    .await
             {
                 outcomes.push(Err(EngineError::Backend(format!(
                     "prepare buffered group: {e}"
@@ -3143,7 +3104,6 @@ impl HarnessClient {
             match self
                 .engine_mut()
                 .advance_convergence_inputs_until_settled(&gid, now_ms)
-                .await
             {
                 Ok(_) => {}
                 Err(e) => {
@@ -3171,10 +3131,10 @@ impl HarnessClient {
         let mut outcomes = Vec::with_capacity(inbound.len());
         for msg in inbound {
             let scenario_input = self.bus.scenario_input_for_transport(&msg.id);
-            let result = match self.engine_mut().ingest(msg.clone()).await {
+            let result = match self.engine_mut().ingest(msg.clone()) {
                 Ok(IngestOutcome::InboxSealed) => {
                     let unsealed = self.sealer().unseal(&msg).await;
-                    self.engine_mut().ingest_unsealed(msg, unsealed).await
+                    self.engine_mut().ingest_unsealed(msg, unsealed)
                 }
                 result => result,
             };
@@ -3203,7 +3163,7 @@ impl HarnessClient {
     /// timer (`CgkaEngine::advance_convergence`), then capture emitted events.
     pub async fn advance_convergence(&mut self) -> Result<(), EngineError> {
         let gid = self.default_group.clone().expect("group");
-        let results = self.engine_mut().advance_convergence(&gid).await?;
+        let results = self.engine_mut().advance_convergence(&gid)?;
         self.capture_engine_events();
         for result in results {
             self.publish_send_result(result).await?;
@@ -3278,7 +3238,7 @@ impl HarnessClient {
     }
 
     /// Runs one convergence attempt through the production or scripted seam.
-    async fn harness_converge_and_drain(
+    fn harness_converge_and_drain(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
@@ -3290,7 +3250,6 @@ impl HarnessClient {
         }
         self.engine_mut()
             .converge_and_drain_queued_outbound_intents(group_id, now_ms)
-            .await
     }
 
     /// Executes one deterministic convergence-work slice for this harness tick.
@@ -3320,7 +3279,7 @@ impl HarnessClient {
                 } else {
                     self.harness_convergence_progress(&group_id).ok()
                 };
-                let results = match self.harness_converge_and_drain(&group_id, now_ms).await {
+                let results = match self.harness_converge_and_drain(&group_id, now_ms) {
                     Ok(results) => results,
                     Err(e) => {
                         outcomes.push(Err(e));

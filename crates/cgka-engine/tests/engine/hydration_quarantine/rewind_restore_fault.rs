@@ -16,8 +16,7 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::GroupHydrationQuarantineReason;
 use cgka_traits::ingest::{IngestOutcome, LocalIngestState};
 use cgka_traits::storage::{DeferredPeelGeneration, DeferredPeelGenerationStorage};
-use futures::FutureExt;
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicUsize;
 use support::raw_inbox::raw_unseal;
 
@@ -76,16 +75,13 @@ impl TransportPeeler for UnreadablePeeler {
     }
 }
 
-async fn invite(
+fn invite(
     admin: &mut Engine<SqliteAccountStorage>,
     group: &GroupId,
     name: &[u8],
 ) -> (TransportMessage, cgka_traits::engine_state::PendingStateRef) {
     let (mut invitee, _) = build_named_client(name);
-    let kp = invitee
-        .fresh_key_package()
-        .await
-        .expect("invitee key package");
+    let kp = invitee.fresh_key_package().expect("invitee key package");
     let (commit, pending) = evolution(
         admin
             .send(SendIntent::Invite {
@@ -93,24 +89,22 @@ async fn invite(
                 key_packages: vec![kp],
                 initial_admins: vec![],
             })
-            .await
             .expect("invite"),
     );
     (route(commit, group), pending)
 }
 
 /// Alice and Bob each invite someone from epoch 1; Carol holds neither yet.
-async fn rival_invites() -> Fork {
+fn rival_invites() -> Fork {
     rival_invites_with_storage(SqliteAccountStorage::in_memory_for_test().expect("carol storage"))
-        .await
 }
 
-async fn rival_invites_with_storage(storage: SqliteAccountStorage) -> Fork {
+fn rival_invites_with_storage(storage: SqliteAccountStorage) -> Fork {
     let (mut alice, _) = build_named_client(b"alice-rewind-fault");
     let (mut bob, _) = build_named_client(b"bob-rewind-fault");
     let mut carol = build_carol(storage.clone());
-    let bob_kp = bob.fresh_key_package().await.expect("bob key package");
-    let carol_kp = carol.fresh_key_package().await.expect("carol key package");
+    let bob_kp = bob.fresh_key_package().expect("bob key package");
+    let carol_kp = carol.fresh_key_package().expect("carol key package");
     let (group, created) = alice
         .create_group(CreateGroupRequest {
             name: "rewind fault".into(),
@@ -120,24 +114,16 @@ async fn rival_invites_with_storage(storage: SqliteAccountStorage) -> Fork {
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .expect("create group");
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy fixture creates through a pending publish");
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice
-        .confirm_published(pending)
-        .await
-        .expect("confirm create");
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob-rewind-fault"))
-        .await
-        .expect("bob joins");
-    join_raw(&mut carol, welcome_for(&welcomes, CAROL))
-        .await
-        .expect("carol joins");
-    let (alice_commit, alice_pending) = invite(&mut alice, &group, b"david-rewind-fault").await;
-    let (bob_commit, _) = invite(&mut bob, &group, b"eve-rewind-fault").await;
+    alice.confirm_published(pending).expect("confirm create");
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob-rewind-fault")).expect("bob joins");
+    join_raw(&mut carol, welcome_for(&welcomes, CAROL)).expect("carol joins");
+    let (alice_commit, alice_pending) = invite(&mut alice, &group, b"david-rewind-fault");
+    let (bob_commit, _) = invite(&mut bob, &group, b"eve-rewind-fault");
     Fork {
         alice,
         carol,
@@ -151,8 +137,8 @@ async fn rival_invites_with_storage(storage: SqliteAccountStorage) -> Fork {
 
 /// Carol has applied Alice's invite (epoch 1 to 2) and holds Bob's rival
 /// from epoch 1, so her next pass or sweep rewinds onto her epoch-1 anchor.
-async fn carol_with_a_late_rival() -> Fork {
-    let mut fork = rival_invites().await;
+fn carol_with_a_late_rival() -> Fork {
+    let mut fork = rival_invites();
     fork.carol
         .buffer_openmls_convergence_message_at(&fork.group, fork.alice_commit.clone(), 1_000)
         .expect("buffer incumbent");
@@ -239,8 +225,8 @@ impl Window {
     /// Carol with a late rival, reopened for this window. The open settles
     /// hydration's own writes, so the image taken next is the one a later
     /// open must reproduce.
-    async fn fixture(self) -> Fork {
-        let mut fork = carol_with_a_late_rival().await;
+    fn fixture(self) -> Fork {
+        let mut fork = carol_with_a_late_rival();
         if matches!(self, Self::Sweep | Self::PastPeel) {
             defer_unreadable_row(&fork);
         }
@@ -265,7 +251,7 @@ impl Window {
 
     /// Run the entry point once. Its result is beside the point: the fault
     /// fails it.
-    async fn open(self, fork: &mut Fork) {
+    fn open(self, fork: &mut Fork) {
         match self {
             Self::Pass => {
                 let _ = fork
@@ -273,10 +259,10 @@ impl Window {
                     .converge_stored_openmls_messages_at(&fork.group, 3_000_000);
             }
             Self::PassSlice => {
-                let _ = fork.carol.advance_convergence_inputs(&fork.group).await;
+                let _ = fork.carol.advance_convergence_inputs(&fork.group);
             }
             Self::Sweep | Self::PastPeel => {
-                let _ = fork.carol.retry_deferred_peels(&fork.group).await;
+                let _ = fork.carol.retry_deferred_peels(&fork.group);
             }
         }
     }
@@ -355,10 +341,9 @@ fn ledger(
     rows
 }
 
-async fn alice_app_message(fork: &mut Fork) -> TransportMessage {
+fn alice_app_message(fork: &mut Fork) -> TransportMessage {
     fork.alice
         .confirm_published(fork.alice_pending)
-        .await
         .expect("alice confirms her invite");
     let payload = MarmotAppEvent::new(
         hex::encode(fork.alice.self_id().as_slice()),
@@ -377,7 +362,6 @@ async fn alice_app_message(fork: &mut Fork) -> TransportMessage {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("alice sends")
     {
         SendResult::ApplicationMessage { msg, .. } => route(msg, &fork.group),
@@ -394,15 +378,13 @@ fn unknown<T: std::fmt::Debug>(result: Result<T, EngineError>, surface: &str, gr
 
 /// Fail `window`'s restore through `exit`, then run every live path the
 /// session still has against the group. Returns the retained input.
-async fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, MessageId) {
-    let mut fork = window.fixture().await;
+fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, MessageId) {
+    let mut fork = window.fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = arm(&fork.storage, window, exit);
     // The first sweep may only normalize its rows; the second enumerates.
     for _ in 0..2 {
-        let opened = AssertUnwindSafe(window.open(&mut fork))
-            .catch_unwind()
-            .await;
+        let opened = catch_unwind(AssertUnwindSafe(|| window.open(&mut fork)));
         assert_eq!(
             opened.is_err(),
             matches!(exit, Exit::Unwind) && hits.load(Ordering::SeqCst) > 0
@@ -481,22 +463,20 @@ async fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, 
     .encode()
     .unwrap();
     unknown(
-        fork.carol
-            .send(SendIntent::AppMessage {
-                group_id: fork.group.clone(),
-                payload,
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .await,
+        fork.carol.send(SendIntent::AppMessage {
+            group_id: fork.group.clone(),
+            payload,
+            expected_epoch: None,
+            only_to_members: None,
+        }),
         "send",
         &fork.group,
     );
 
     // Ingest retains its input for the next open.
-    let app = alice_app_message(&mut fork).await;
+    let app = alice_app_message(&mut fork);
     let retained = app.id.clone();
-    let outcome = fork.carol.ingest(app).await.expect("ingest classifies");
+    let outcome = fork.carol.ingest(app).expect("ingest classifies");
     assert!(
         matches!(
             outcome,
@@ -519,18 +499,17 @@ async fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, 
         .carol
         .converge_stored_openmls_messages_at(&fork.group, 4_000_000);
     unknown(
-        fork.carol.advance_convergence_inputs(&fork.group).await,
+        fork.carol.advance_convergence_inputs(&fork.group),
         "advance_convergence_inputs",
         &fork.group,
     );
     unknown(
         fork.carol
-            .advance_convergence_inputs_until_settled(&fork.group, 4_000_000)
-            .await,
+            .advance_convergence_inputs_until_settled(&fork.group, 4_000_000),
         "advance_convergence_inputs_until_settled",
         &fork.group,
     );
-    let _ = fork.carol.retry_deferred_peels(&fork.group).await;
+    let _ = fork.carol.retry_deferred_peels(&fork.group);
     let after = image(&fork.storage, &fork.group);
     assert_eq!(after.group, anchor_state.group, "{label}");
     assert_eq!(
@@ -562,12 +541,7 @@ async fn fail_then_use_the_session(window: Window, exit: Exit) -> (Fork, Image, 
 /// The next open restores the kept snapshot before it hydrates: the live
 /// image is back, nothing was applied on the anchor, and the retained input
 /// replays.
-async fn reopen_restores_the_live_image(
-    fork: &Fork,
-    before: &Image,
-    retained: &MessageId,
-    label: &str,
-) {
+fn reopen_restores_the_live_image(fork: &Fork, before: &Image, retained: &MessageId, label: &str) {
     let mut reopened = build_carol(fork.storage.clone());
     reopened.hydrate_all_stored_groups().expect("hydrate");
     assert!(reopened.quarantined_groups().is_empty(), "{label}");
@@ -609,7 +583,6 @@ async fn reopen_restores_the_live_image(
 
     reopened
         .retry_deferred_peels(&fork.group)
-        .await
         .expect("sweep after reopen");
     let replayed = fork.storage.get_message(retained).unwrap().state;
     assert_ne!(
@@ -619,36 +592,35 @@ async fn reopen_restores_the_live_image(
     );
 }
 
-async fn fail_refuse_and_reopen(window: Window, exit: Exit) {
-    let (fork, before, retained) = fail_then_use_the_session(window, exit).await;
-    reopen_restores_the_live_image(&fork, &before, &retained, &format!("{window:?}/{exit:?}"))
-        .await;
+fn fail_refuse_and_reopen(window: Window, exit: Exit) {
+    let (fork, before, retained) = fail_then_use_the_session(window, exit);
+    reopen_restores_the_live_image(&fork, &before, &retained, &format!("{window:?}/{exit:?}"));
 }
 
-#[tokio::test]
-async fn a_failed_pass_restore_quarantines_the_group_until_the_next_open() {
+#[test]
+fn a_failed_pass_restore_quarantines_the_group_until_the_next_open() {
     for exit in [Exit::Commit, Exit::Unwind] {
-        fail_refuse_and_reopen(Window::Pass, exit).await;
+        fail_refuse_and_reopen(Window::Pass, exit);
     }
 }
 
-#[tokio::test]
-async fn a_failed_pass_slice_restore_quarantines_the_group_until_the_next_open() {
+#[test]
+fn a_failed_pass_slice_restore_quarantines_the_group_until_the_next_open() {
     for exit in [Exit::Commit, Exit::Unwind] {
-        fail_refuse_and_reopen(Window::PassSlice, exit).await;
+        fail_refuse_and_reopen(Window::PassSlice, exit);
     }
 }
 
-#[tokio::test]
-async fn a_failed_sweep_restore_quarantines_the_group_until_the_next_open() {
+#[test]
+fn a_failed_sweep_restore_quarantines_the_group_until_the_next_open() {
     for exit in [Exit::Commit, Exit::Unwind] {
-        fail_refuse_and_reopen(Window::Sweep, exit).await;
+        fail_refuse_and_reopen(Window::Sweep, exit);
     }
 }
 
-#[tokio::test]
-async fn past_peel_failure_is_atomic() {
-    let mut fork = Window::PastPeel.fixture().await;
+#[test]
+fn past_peel_failure_is_atomic() {
+    let mut fork = Window::PastPeel.fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
@@ -667,7 +639,7 @@ async fn past_peel_failure_is_atomic() {
             Ok(())
         })));
     for _ in 0..2 {
-        let result = fork.carol.retry_deferred_peels(&fork.group).await;
+        let result = fork.carol.retry_deferred_peels(&fork.group);
         if hits.load(Ordering::SeqCst) > 0 {
             assert!(
                 matches!(&result, Err(EngineError::Storage(StorageError::Busy(detail)))
@@ -705,7 +677,6 @@ async fn past_peel_failure_is_atomic() {
         })));
     fork.carol
         .ingest(opaque_input(&fork.group, b"healed-past-peel"))
-        .await
         .expect("retry historical peel");
     fork.storage.fail_snapshot_restores_for_test(None);
     assert!(retries.load(Ordering::SeqCst) > 0);
@@ -714,15 +685,15 @@ async fn past_peel_failure_is_atomic() {
     fork.carol
         .hydrate_all_stored_groups()
         .expect("reopen contained failure");
-    let app = alice_app_message(&mut fork).await;
+    let app = alice_app_message(&mut fork);
     assert!(matches!(
-        fork.carol.ingest(app).await.unwrap(),
+        fork.carol.ingest(app).unwrap(),
         IngestOutcome::Processed
     ));
 }
 
-#[tokio::test]
-async fn past_peel_excludes_writers() {
+#[test]
+fn past_peel_excludes_writers() {
     use std::sync::mpsc;
     use std::time::Duration;
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
@@ -737,7 +708,7 @@ async fn past_peel_excludes_writers() {
     let database = directory.path().join("atomic-historical-peel.sqlite");
     let key = SqlCipherKey::raw([0x49; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let mut fork = rival_invites_with_storage(storage).await;
+    let mut fork = rival_invites_with_storage(storage);
     fork.carol
         .buffer_openmls_convergence_message_at(&fork.group, fork.alice_commit.clone(), 1_000)
         .unwrap();
@@ -809,7 +780,6 @@ async fn past_peel_excludes_writers() {
 
     fork.carol
         .ingest(opaque_input(&fork.group, b"atomic-cache-fill"))
-        .await
         .unwrap();
     worker.join().unwrap();
     assert_eq!(*epochs.lock().unwrap(), vec![EpochId(2), EpochId(1)]);
@@ -819,7 +789,6 @@ async fn past_peel_excludes_writers() {
     epochs.lock().unwrap().clear();
     fork.carol
         .ingest(opaque_input(&fork.group, b"atomic-cache-hit"))
-        .await
         .unwrap();
     assert_eq!(*epochs.lock().unwrap(), vec![EpochId(2), EpochId(1)]);
     assert_eq!(
@@ -835,7 +804,6 @@ async fn past_peel_excludes_writers() {
     epochs.lock().unwrap().clear();
     fork.carol
         .ingest(opaque_input(&fork.group, b"atomic-cache-replaced"))
-        .await
         .unwrap();
     fork.storage.fail_snapshot_restores_for_test(None);
     assert_eq!(*epochs.lock().unwrap(), vec![EpochId(2), EpochId(2)]);
@@ -845,11 +813,11 @@ async fn past_peel_excludes_writers() {
 }
 
 /// Fail the pass's restore and leave the fault disarmed.
-async fn fail_the_pass() -> (Fork, Image) {
-    let mut fork = Window::Pass.fixture().await;
+fn fail_the_pass() -> (Fork, Image) {
+    let mut fork = Window::Pass.fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = arm(&fork.storage, Window::Pass, Exit::Commit);
-    Window::Pass.open(&mut fork).await;
+    Window::Pass.open(&mut fork);
     fork.storage.fail_snapshot_restores_for_test(None);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     (fork, before)
@@ -859,15 +827,15 @@ async fn fail_the_pass() -> (Fork, Image) {
 // kept live state does not (a copy removed at the anchor's epoch and added
 // back since): ingest still retains the input as for any quarantined group,
 // not in a removed copy's ring.
-#[tokio::test]
-async fn a_failed_restore_retains_input_whatever_the_anchor_record_reads() {
-    let (mut fork, before) = fail_the_pass().await;
+#[test]
+fn a_failed_restore_retains_input_whatever_the_anchor_record_reads() {
+    let (mut fork, before) = fail_the_pass();
     let mut anchor = fork.storage.get_group(&fork.group).unwrap();
     anchor.removed = true;
     fork.storage.put_group(&anchor).unwrap();
-    let app = alice_app_message(&mut fork).await;
+    let app = alice_app_message(&mut fork);
     let retained = app.id.clone();
-    let outcome = fork.carol.ingest(app).await.expect("ingest classifies");
+    let outcome = fork.carol.ingest(app).expect("ingest classifies");
     assert!(
         matches!(
             outcome,
@@ -877,25 +845,23 @@ async fn a_failed_restore_retains_input_whatever_the_anchor_record_reads() {
         ),
         "ingest retains, got {outcome:?}"
     );
-    reopen_restores_the_live_image(&fork, &before, &retained, "removed anchor").await;
+    reopen_restores_the_live_image(&fork, &before, &retained, "removed anchor");
 }
 
 /// Alice removes Carol and adds her back: the Welcome a re-join answers.
-async fn readd_welcome(fork: &mut Fork) -> TransportMessage {
+fn readd_welcome(fork: &mut Fork) -> TransportMessage {
     let (_, removal) = evolution(
         fork.alice
             .send(SendIntent::RemoveMembers {
                 group_id: fork.group.clone(),
                 members: vec![MemberId::new(pad32(CAROL))],
             })
-            .await
             .expect("alice removes carol"),
     );
     fork.alice
         .confirm_published(removal)
-        .await
         .expect("alice confirms the removal");
-    let kp = fork.carol.fresh_key_package().await.expect("key package");
+    let kp = fork.carol.fresh_key_package().expect("key package");
     let readd = fork
         .alice
         .send(SendIntent::Invite {
@@ -903,7 +869,6 @@ async fn readd_welcome(fork: &mut Fork) -> TransportMessage {
             key_packages: vec![kp],
             initial_admins: vec![],
         })
-        .await
         .expect("alice adds carol back");
     let SendResult::GroupEvolution {
         pending, welcomes, ..
@@ -914,23 +879,21 @@ async fn readd_welcome(fork: &mut Fork) -> TransportMessage {
     let welcomes = seal_and_bind(&mut fork.alice, &welcomes);
     fork.alice
         .confirm_published(pending)
-        .await
         .expect("alice confirms the re-add");
     welcome_for(&welcomes, CAROL)
 }
 
 // A re-join would build on anchor state the next open replaces, so the
 // Welcome is refused and stays joinable.
-#[tokio::test]
-async fn a_failed_restore_refuses_a_rejoin_until_the_next_open() {
-    let (mut fork, _) = fail_the_pass().await;
+#[test]
+fn a_failed_restore_refuses_a_rejoin_until_the_next_open() {
+    let (mut fork, _) = fail_the_pass();
     fork.alice
         .confirm_published(fork.alice_pending)
-        .await
         .expect("alice confirms her invite");
-    let welcome = readd_welcome(&mut fork).await;
+    let welcome = readd_welcome(&mut fork);
     let anchor_state = image(&fork.storage, &fork.group);
-    let joined = join_raw(&mut fork.carol, welcome).await;
+    let joined = join_raw(&mut fork.carol, welcome);
     assert!(
         matches!(&joined, Err(EngineError::InvalidTransition(refused))
             if refused.from == "RewindRestoreFailed"),
@@ -949,15 +912,14 @@ async fn a_failed_restore_refuses_a_rejoin_until_the_next_open() {
 // An offer stored before the fault carries a consent token for the local
 // branch, which after it is the anchor's. The offer is hidden and its confirm
 // refused until the next open, which offers it again against live state.
-#[tokio::test]
-async fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
-    let mut fork = Window::Pass.fixture().await;
+#[test]
+fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
+    let mut fork = Window::Pass.fixture();
     fork.alice
         .confirm_published(fork.alice_pending)
-        .await
         .expect("alice confirms her invite");
-    let welcome = readd_welcome(&mut fork).await;
-    let held = join_raw(&mut fork.carol, welcome).await;
+    let welcome = readd_welcome(&mut fork);
+    let held = join_raw(&mut fork.carol, welcome);
     assert!(
         matches!(&held, Err(EngineError::InvalidTransition(refused))
             if refused.from == "ActiveMember"),
@@ -971,7 +933,7 @@ async fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
     let live_token = offer.rejoin.expect("a rejoin offer").local_state_token;
 
     let hits = arm(&fork.storage, Window::Pass, Exit::Commit);
-    Window::Pass.open(&mut fork).await;
+    Window::Pass.open(&mut fork);
     fork.storage.fail_snapshot_restores_for_test(None);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert_eq!(
@@ -1003,8 +965,7 @@ async fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
         serde_json::from_slice(&offer.welcome_bytes).unwrap();
     unknown(
         fork.carol
-            .confirm_group_rejoin(&offer.message_id, &live_token, raw_unseal(&stored))
-            .await,
+            .confirm_group_rejoin(&offer.message_id, &live_token, raw_unseal(&stored)),
         "confirm_group_rejoin",
         &fork.group,
     );
@@ -1026,9 +987,9 @@ async fn a_failed_restore_hides_a_rejoin_offer_until_the_next_open() {
 // The pass restores its live state but cannot release the snapshot. That
 // snapshot refuses every later committing window and the next open restores
 // it, so the group is quarantined until then and nothing advances past it.
-#[tokio::test]
-async fn a_failed_release_after_a_restore_quarantines_the_group_until_the_next_open() {
-    let mut fork = Window::Pass.fixture().await;
+#[test]
+fn a_failed_release_after_a_restore_quarantines_the_group_until_the_next_open() {
+    let mut fork = Window::Pass.fixture();
     let before = image(&fork.storage, &fork.group);
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
@@ -1040,7 +1001,7 @@ async fn a_failed_release_after_a_restore_quarantines_the_group_until_the_next_o
             }
             Ok(())
         })));
-    Window::Pass.open(&mut fork).await;
+    Window::Pass.open(&mut fork);
     fork.storage.fail_snapshot_releases_for_test(None);
     assert_eq!(hits.load(Ordering::SeqCst), 2, "commit and Drop releases");
     assert_eq!(guard_snapshots(&fork.storage, &fork.group).len(), 1);
@@ -1053,9 +1014,9 @@ async fn a_failed_release_after_a_restore_quarantines_the_group_until_the_next_o
             GroupHydrationQuarantineReason::RewindRestoreFailed
         )]
     );
-    let app = alice_app_message(&mut fork).await;
+    let app = alice_app_message(&mut fork);
     let retained = app.id.clone();
-    let outcome = fork.carol.ingest(app).await.expect("ingest classifies");
+    let outcome = fork.carol.ingest(app).expect("ingest classifies");
     assert!(
         matches!(
             outcome,
@@ -1065,7 +1026,7 @@ async fn a_failed_release_after_a_restore_quarantines_the_group_until_the_next_o
         ),
         "ingest retains, got {outcome:?}"
     );
-    reopen_restores_the_live_image(&fork, &before, &retained, "release").await;
+    reopen_restores_the_live_image(&fork, &before, &retained, "release");
 }
 
 /// How the last session left the group on its retained anchor.
@@ -1081,11 +1042,11 @@ enum Stranded {
 /// holding her live state, and the anchor's record reading removed (a copy
 /// removed at that epoch) while her live copy is a member. Returns the live
 /// image the snapshot holds.
-async fn stranded(how: Stranded) -> (Fork, Image) {
+fn stranded(how: Stranded) -> (Fork, Image) {
     let (fork, before) = match how {
-        Stranded::FailedRestore => fail_the_pass().await,
+        Stranded::FailedRestore => fail_the_pass(),
         Stranded::Crash => {
-            let fork = Window::Pass.fixture().await;
+            let fork = Window::Pass.fixture();
             let before = image(&fork.storage, &fork.group);
             // What a process killed inside the pass leaves on disk, as
             // `crash_recovery_sqlite`'s kill tests show: the guard's snapshot
@@ -1132,11 +1093,11 @@ fn reopen_without_hydrating(fork: &Fork) -> Engine<SqliteAccountStorage> {
 // The first input after a reopen must meet live state. Read from the anchor's
 // record, it would be kept in a removed copy's ring and stamped at the
 // anchor's epoch, rows the restore would never undo.
-async fn ingest_before_hydration_reads_live_state(how: Stranded) {
-    let (mut fork, before) = stranded(how).await;
-    let app = alice_app_message(&mut fork).await;
+fn ingest_before_hydration_reads_live_state(how: Stranded) {
+    let (mut fork, before) = stranded(how);
+    let app = alice_app_message(&mut fork);
     let mut reopened = reopen_without_hydrating(&fork);
-    let outcome = reopened.ingest(app.clone()).await.expect("ingest");
+    let outcome = reopened.ingest(app.clone()).expect("ingest");
     assert!(
         matches!(outcome, IngestOutcome::Processed),
         "{how:?}: ingest on live state, got {outcome:?}"
@@ -1164,15 +1125,14 @@ async fn ingest_before_hydration_reads_live_state(how: Stranded) {
 // record, a copy this device was removed from, the re-join would commit on
 // the anchor, release the guard snapshot and leave the live state lost.
 // Against the live copy, still a member, it is an offer that changes nothing.
-async fn a_welcome_before_hydration_reads_live_state(how: Stranded) {
-    let (mut fork, before) = stranded(how).await;
+fn a_welcome_before_hydration_reads_live_state(how: Stranded) {
+    let (mut fork, before) = stranded(how);
     fork.alice
         .confirm_published(fork.alice_pending)
-        .await
         .expect("alice confirms her invite");
-    let welcome = readd_welcome(&mut fork).await;
+    let welcome = readd_welcome(&mut fork);
     let mut reopened = reopen_without_hydrating(&fork);
-    let joined = join_raw(&mut reopened, welcome).await;
+    let joined = join_raw(&mut reopened, welcome);
     assert!(
         matches!(&joined, Err(EngineError::InvalidTransition(refused))
             if refused.from == "ActiveMember"),
@@ -1186,24 +1146,24 @@ async fn a_welcome_before_hydration_reads_live_state(how: Stranded) {
     assert_eq!(after.state, before.state, "{how:?}: OpenMLS state");
 }
 
-#[tokio::test]
-async fn ingest_before_hydration_after_a_failed_restore_reads_live_state() {
-    ingest_before_hydration_reads_live_state(Stranded::FailedRestore).await;
+#[test]
+fn ingest_before_hydration_after_a_failed_restore_reads_live_state() {
+    ingest_before_hydration_reads_live_state(Stranded::FailedRestore);
 }
 
-#[tokio::test]
-async fn ingest_before_hydration_after_a_crash_in_a_rewind_reads_live_state() {
-    ingest_before_hydration_reads_live_state(Stranded::Crash).await;
+#[test]
+fn ingest_before_hydration_after_a_crash_in_a_rewind_reads_live_state() {
+    ingest_before_hydration_reads_live_state(Stranded::Crash);
 }
 
-#[tokio::test]
-async fn a_welcome_before_hydration_after_a_failed_restore_reads_live_state() {
-    a_welcome_before_hydration_reads_live_state(Stranded::FailedRestore).await;
+#[test]
+fn a_welcome_before_hydration_after_a_failed_restore_reads_live_state() {
+    a_welcome_before_hydration_reads_live_state(Stranded::FailedRestore);
 }
 
-#[tokio::test]
-async fn a_welcome_before_hydration_after_a_crash_in_a_rewind_reads_live_state() {
-    a_welcome_before_hydration_reads_live_state(Stranded::Crash).await;
+#[test]
+fn a_welcome_before_hydration_after_a_crash_in_a_rewind_reads_live_state() {
+    a_welcome_before_hydration_reads_live_state(Stranded::Crash);
 }
 
 /// Fail every restore outside a transaction whose name starts with `prefix`,
@@ -1232,9 +1192,9 @@ fn assert_live_and_unchanged(fork: &Fork, before: &Image, label: &str) {
 
 // The rewind is a window's first step and commits nothing when it fails, so
 // the guard releases its snapshot and the group stays live.
-#[tokio::test]
-async fn a_rewind_that_fails_leaves_the_group_live() {
-    let mut fork = carol_with_a_late_rival().await;
+#[test]
+fn a_rewind_that_fails_leaves_the_group_live() {
+    let mut fork = carol_with_a_late_rival();
     let before = image(&fork.storage, &fork.group);
     fail_restores(&fork.storage, "openmls-retained-anchor-", false);
     assert!(
@@ -1252,8 +1212,8 @@ async fn a_rewind_that_fails_leaves_the_group_live() {
 /// Carol holds both rival commits unsettled at epoch 1 and a row no live
 /// context reads, so the sweep replays candidate paths from the live epoch,
 /// each in a contained window with no outer guard.
-async fn carol_with_unsettled_rivals(storage: SqliteAccountStorage) -> Fork {
-    let mut fork = rival_invites_with_storage(storage).await;
+fn carol_with_unsettled_rivals(storage: SqliteAccountStorage) -> Fork {
+    let mut fork = rival_invites_with_storage(storage);
     fork.carol
         .buffer_openmls_convergence_message_at(&fork.group, fork.alice_commit.clone(), 1_000)
         .expect("buffer alice");
@@ -1266,15 +1226,14 @@ async fn carol_with_unsettled_rivals(storage: SqliteAccountStorage) -> Fork {
 
 // A contained window's restore runs inside its savepoint, so a failed restore
 // undoes the whole window: alone on live state, or nested in a pass.
-#[tokio::test]
-async fn a_failed_contained_restore_leaves_live_state_unchanged() {
+#[test]
+fn a_failed_contained_restore_leaves_live_state_unchanged() {
     // Alone.
-    let mut fork =
-        carol_with_unsettled_rivals(SqliteAccountStorage::in_memory_for_test().unwrap()).await;
+    let mut fork = carol_with_unsettled_rivals(SqliteAccountStorage::in_memory_for_test().unwrap());
     let before = image(&fork.storage, &fork.group);
     fail_restores(&fork.storage, "openmls-probe-", true);
-    let _ = fork.carol.retry_deferred_peels(&fork.group).await;
-    let _ = fork.carol.retry_deferred_peels(&fork.group).await;
+    let _ = fork.carol.retry_deferred_peels(&fork.group);
+    let _ = fork.carol.retry_deferred_peels(&fork.group);
     fork.storage.fail_snapshot_restores_for_test(None);
     assert_eq!(
         image(&fork.storage, &fork.group).state,
@@ -1288,7 +1247,7 @@ async fn a_failed_contained_restore_leaves_live_state_unchanged() {
     assert_eq!(fork.carol.epoch(&fork.group).unwrap(), EpochId(1), "alone");
 
     // Nested in the pass's committing window.
-    let mut fork = carol_with_a_late_rival().await;
+    let mut fork = carol_with_a_late_rival();
     let before = image(&fork.storage, &fork.group);
     fail_restores(&fork.storage, "openmls-probe-", true);
     assert!(
@@ -1336,23 +1295,22 @@ fn one_replay_snapshot(storage: &SqliteAccountStorage, group: &GroupId, label: &
 // must leave one guard snapshot beside it, which the next open restores; a
 // second would make that open refuse to guess and quarantine the group
 // (mdk#3278).
-#[tokio::test]
-async fn a_crash_inside_a_contained_window_without_savepoints_is_restored_at_the_next_open() {
+#[test]
+fn a_crash_inside_a_contained_window_without_savepoints_is_restored_at_the_next_open() {
     use storage_sqlite::SqlCipherKey;
 
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("contained-without-savepoints.sqlite");
     let key = SqlCipherKey::raw([0x78; 32]);
     let fork =
-        carol_with_unsettled_rivals(SqliteAccountStorage::open_encrypted(&database, &key).unwrap())
-            .await;
+        carol_with_unsettled_rivals(SqliteAccountStorage::open_encrypted(&database, &key).unwrap());
     let group = fork.group.clone();
     let (mut carol, flaky) = carol_without_savepoints(fork.storage.clone());
     carol.hydrate_all_stored_groups().expect("hydrate");
     let before = image(&fork.storage, &group);
 
     flaky.crash_at_restore_of("openmls-probe-");
-    let _ = carol.retry_deferred_peels(&group).await;
+    let _ = carol.retry_deferred_peels(&group);
     assert!(
         flaky.crashed(),
         "the sweep reached a contained replay's restore"
@@ -1388,9 +1346,8 @@ async fn a_crash_inside_a_contained_window_without_savepoints_is_restored_at_the
 /// Carol on a backend without atomic group savepoints, hydrated, with both
 /// rivals unsettled at her live epoch, so the sweep replays candidate paths
 /// in contained windows with no outer guard. Returns her live image.
-async fn alone_without_savepoints() -> (Fork, Engine<FlakyGroupRecordStorage>, Image) {
-    let fork =
-        carol_with_unsettled_rivals(SqliteAccountStorage::in_memory_for_test().unwrap()).await;
+fn alone_without_savepoints() -> (Fork, Engine<FlakyGroupRecordStorage>, Image) {
+    let fork = carol_with_unsettled_rivals(SqliteAccountStorage::in_memory_for_test().unwrap());
     let (mut carol, _) = carol_without_savepoints(fork.storage.clone());
     carol.hydrate_all_stored_groups().expect("hydrate");
     let before = image(&fork.storage, &fork.group);
@@ -1445,17 +1402,17 @@ fn reopen_restores_without_savepoints(fork: &Fork, before: &Image, label: &str) 
 // the live state. It fails as a committing window does: the snapshot stays,
 // the session refuses the group and every window that would write over the
 // snapshot, and the next open restores it (mdk#3278).
-#[tokio::test]
-async fn a_failed_contained_restore_without_savepoints_refuses_the_group_until_the_next_open() {
-    let (fork, mut carol, before) = alone_without_savepoints().await;
+#[test]
+fn a_failed_contained_restore_without_savepoints_refuses_the_group_until_the_next_open() {
+    let (fork, mut carol, before) = alone_without_savepoints();
     fail_restores(&fork.storage, "openmls-probe-", false);
-    assert!(carol.retry_deferred_peels(&fork.group).await.is_err());
+    assert!(carol.retry_deferred_peels(&fork.group).is_err());
     fork.storage.fail_snapshot_restores_for_test(None);
     one_replay_snapshot(&fork.storage, &fork.group, "restore");
     refused_until_the_next_open(&mut carol, &fork.group, "restore");
     // The same sweep would write the same replay snapshot over the kept one,
     // from the candidate's state.
-    let _ = carol.retry_deferred_peels(&fork.group).await;
+    let _ = carol.retry_deferred_peels(&fork.group);
     one_replay_snapshot(&fork.storage, &fork.group, "swept again");
     reopen_restores_without_savepoints(&fork, &before, "restore");
 }
@@ -1463,11 +1420,11 @@ async fn a_failed_contained_restore_without_savepoints_refuses_the_group_until_t
 // A restored window whose snapshot cannot be released leaves a copy of the
 // live state that the next open restores. The session refuses the group
 // meanwhile, or the next open would undo whatever it did after the window.
-#[tokio::test]
-async fn a_failed_contained_release_without_savepoints_refuses_the_group_until_the_next_open() {
-    let (fork, mut carol, before) = alone_without_savepoints().await;
+#[test]
+fn a_failed_contained_release_without_savepoints_refuses_the_group_until_the_next_open() {
+    let (fork, mut carol, before) = alone_without_savepoints();
     fail_releases(&fork.storage, "openmls-probe-");
-    let _ = carol.retry_deferred_peels(&fork.group).await;
+    let _ = carol.retry_deferred_peels(&fork.group);
     fork.storage.fail_snapshot_releases_for_test(None);
     one_replay_snapshot(&fork.storage, &fork.group, "release");
     let live = image(&fork.storage, &fork.group);
@@ -1482,10 +1439,10 @@ async fn a_failed_contained_release_without_savepoints_refuses_the_group_until_t
 // snapshot cannot be released, the pass keeps its own beside it, because the
 // next open would otherwise find the replay's alone and restore a candidate's
 // state; with both, it restores the pass's (mdk#3278).
-#[tokio::test]
-async fn a_failed_nested_restore_without_savepoints_is_answered_by_the_enclosing_pass() {
+#[test]
+fn a_failed_nested_restore_without_savepoints_is_answered_by_the_enclosing_pass() {
     // The replay's snapshot goes.
-    let fork = carol_with_a_late_rival().await;
+    let fork = carol_with_a_late_rival();
     let (mut carol, _) = carol_without_savepoints(fork.storage.clone());
     carol.hydrate_all_stored_groups().expect("hydrate");
     let before = image(&fork.storage, &fork.group);
@@ -1505,7 +1462,7 @@ async fn a_failed_nested_restore_without_savepoints_is_answered_by_the_enclosing
     assert_eq!(carol.epoch(&fork.group).unwrap(), EpochId(2), "released");
 
     // The replay's snapshot stays.
-    let fork = carol_with_a_late_rival().await;
+    let fork = carol_with_a_late_rival();
     let (mut carol, _) = carol_without_savepoints(fork.storage.clone());
     carol.hydrate_all_stored_groups().expect("hydrate");
     let before = image(&fork.storage, &fork.group);

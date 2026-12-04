@@ -108,7 +108,7 @@ pub(crate) fn cleanup_staged_commit_and_proposals<S: StorageProvider>(
     })
 }
 
-/// Clears an OpenMLS pending commit on early return / cancellation unless the
+/// Clears an OpenMLS pending commit on early return or unwind unless the
 /// caller disarms it after creating the engine-level pending state.
 pub(crate) struct PendingCommitCleanupGuard<S: StorageProvider> {
     storage: Arc<S>,
@@ -148,7 +148,7 @@ impl<S: StorageProvider> PendingCommitCleanupGuard<S> {
     }
 
     /// Own the pre-staging descriptor until the exact Prepared publication is
-    /// handed off. Cancellation must rewind the projection and Welcomes too.
+    /// handed off. Cleanup must rewind the projection and Welcomes too.
     pub(crate) fn set_recovery_evolution(&mut self, id: MessageId) {
         self.recovery_evolution = Some(id);
     }

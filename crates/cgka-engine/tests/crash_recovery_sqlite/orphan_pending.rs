@@ -94,8 +94,8 @@ fn assert_recovered(
     assert!(mls.pending_commit().is_none());
 }
 
-#[tokio::test]
-async fn kill_during_orphan_pending_recovery_preserves_retryable_state() {
+#[test]
+fn kill_during_orphan_pending_recovery_preserves_retryable_state() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("alice.sqlite");
     let group;
@@ -111,25 +111,23 @@ async fn kill_during_orphan_pending_recovery_preserves_retryable_state() {
             .create_group(CreateGroupRequest {
                 name: "orphan recovery crash".into(),
                 description: String::new(),
-                members: vec![bob.fresh_key_package().await.unwrap()],
+                members: vec![bob.fresh_key_package().unwrap()],
                 required_features: vec![],
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         group = id;
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("expected legacy create")
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         let invited = alice
             .send(SendIntent::Invite {
                 group_id: group.clone(),
-                key_packages: vec![carol.fresh_key_package().await.unwrap()],
+                key_packages: vec![carol.fresh_key_package().unwrap()],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupEvolution { welcomes, .. } = invited else {
             panic!("expected invite")
@@ -219,7 +217,7 @@ async fn kill_during_orphan_pending_recovery_preserves_retryable_state() {
     assert_recovered(&alice, &storage, &group);
 }
 
-pub(super) async fn run_child(database: &Path) {
+pub(super) fn run_child(database: &Path) {
     let storage = SqliteAccountStorage::open_encrypted(database, &SqlCipherKey::raw(KEY)).unwrap();
     let mut alice = build_client_with_storage(ALICE, storage);
     alice.hydrate_all_stored_groups().unwrap();
