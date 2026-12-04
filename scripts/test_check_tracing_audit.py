@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -57,6 +58,24 @@ class TracingAuditGateTests(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("src/lib.rs", rejected.stdout)
         self.assertIn("production library source writes direct output", rejected.stdout)
+
+    def test_honors_cargo_target_dir_without_writing_to_repo_root(self):
+        manifest = '[workspace]\nmembers = ["crates/probe"]\n\n[workspace.package]\nedition = "2024"\n'
+        with tempfile.TemporaryDirectory() as temp, tempfile.TemporaryDirectory() as target_dir:
+            root = Path(temp)
+            for name in (AUDIT, GATE):
+                dest = root / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(SOURCE / name, dest)
+            (root / "Cargo.toml").write_text(manifest)
+            probe = root / "crates/probe/src/lib.rs"
+            probe.parent.mkdir(parents=True)
+            probe.write_text("pub fn probe() {}\n")
+            env = {**os.environ, "CARGO_TARGET_DIR": target_dir}
+            result = subprocess.run([str(root / GATE)], env=env, capture_output=True, text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((root / "target").exists(), "should not write under repo target/ when CARGO_TARGET_DIR is set")
+            self.assertTrue((Path(target_dir) / "tracing-audit" / "tracing_audit").is_file())
 
 
 if __name__ == "__main__":

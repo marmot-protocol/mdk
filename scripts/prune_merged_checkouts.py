@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import filecmp
 import fnmatch
 import json
 import os
@@ -99,6 +98,25 @@ def verdict(state: State, merged_heads: set[str] | None) -> str | None:
     return None
 
 
+def same_bytes(here: Path, there: Path) -> bool:
+    """Compare two regular files by content without `filecmp`'s stat cache."""
+    try:
+        if not (here.is_file() and there.is_file()):
+            return False
+        if here.stat().st_size != there.stat().st_size:
+            return False
+        with here.open("rb") as left, there.open("rb") as right:
+            while True:
+                chunk_left = left.read(65536)
+                chunk_right = right.read(65536)
+                if chunk_left != chunk_right:
+                    return False
+                if not chunk_left:
+                    return True
+    except OSError:
+        return False
+
+
 def same_in_source(rel: str, checkout: Path, source: Path) -> bool:
     """Whether `rel` (a file or a directory) exists identically in the source folder."""
     here, there = checkout / rel, source / rel
@@ -108,7 +126,7 @@ def same_in_source(rel: str, checkout: Path, source: Path) -> bool:
         return there.is_dir() and all(
             same_in_source(str((Path(rel) / child.name)), checkout, source) for child in here.iterdir()
         )
-    return there.is_file() and filecmp.cmp(here, there, shallow=False)
+    return same_bytes(here, there)
 
 
 # Ignored outputs a build or gate regenerates: Cargo's target dir, Python
