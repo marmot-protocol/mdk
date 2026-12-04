@@ -3174,6 +3174,7 @@ dependencies = [
  "transport-nostr-adapter",
  "transport-nostr-peeler",
  "url",
+ "workspace-hack",
  "zeroize",
 ]
 

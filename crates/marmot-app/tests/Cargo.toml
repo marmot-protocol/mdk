@@ -63,6 +63,7 @@ transport-nostr-adapter = { workspace = true, features = ["sdk"] }
 transport-nostr-peeler.workspace = true
 url.workspace = true
 zeroize.workspace = true
+workspace-hack.workspace = true
 
 [[test]]
 name = "app"
