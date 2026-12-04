@@ -93,7 +93,7 @@ in a checkout of that run's commit so the source links work. Tagged C release bu
 references under `references/`. To generate both locally, install cbindgen 0.29.4 and run `just binding-docs-gate`.
 
 Each release ships a concise [release note](docs/release/) and a detailed [upgrade guide](docs/integration/README.md)
-with required changes, new defaults, and optional features. The latest is [0.19.0 → 0.20.0](docs/integration/0.20.0.md);
+with required changes, new defaults, and optional features. The latest is [0.20.0 → 0.21.0](docs/integration/0.21.0.md);
 read every intervening guide when skipping releases. Read docs at the tag matching your binaries — `master` may describe
 unreleased APIs.
 

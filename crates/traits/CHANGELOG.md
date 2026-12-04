@@ -2,6 +2,35 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.21.0 - 2026-12-04
+
+### Breaking changes
+
+- Size checks read cached relay limits and never fetch (mdk#3499). `TransportAdapter` loses
+  `size_class_over_known_limits` and `size_class_over_event_len`, and `event_size_class` becomes `event_len`, the
+  event's length in bytes. It gains `warm_event_limits`, which looks up and caches the limits of the given endpoints,
+  and `event_size_limits`, which returns the new `EventSizeLimits`: a cached limit per endpoint
+  (`max_event_bytes`), the endpoints a publish reaches (`publish_endpoints`), and `size_class_over` to judge an event
+  against them. The defaults do nothing and know no limit. `WelcomeSizeCheck::oversized_welcome` is no longer async.
+- `EpochId::next` now returns `Option<EpochId>` using checked arithmetic instead of wrapping on `u64::MAX`.
+- `encode_quic_varint` now returns `Result<(), String>` and rejects values above `MAX_QUIC_VARINT` (`(1 << 62) - 1`) without mutating the output buffer.
+
+### Added
+
+- Add default-compatible `MessageStorage::get_messages`, `MaintenanceStorage::transport_fanouts_by_ids`, and `OutboundFanoutStorage::outbound_fanouts_for_app_event` lookups for batched message reads, selected transport retries, and application-carrier checks.
+- `StorageProvider::mls_group_write_generation`, the OpenMLS write generation narrowed to one group's loadable state. It defaults to `mls_write_generation`, so existing backends keep their behavior.
+- `OutboundFanout::record_target_failure_at`: records a per-target publish failure using the supplied millisecond wall clock and refreshes `target_last_attempt_at_ms` when the failure is recorded and the target remains outstanding, while preserving `first_attempt_at_ms`.
+- `OutboundFanout::target_endpoint`: checked accessor returning `Option<&TransportEndpoint>` for a target index.
+
+### Changed
+
+- `canonical_event_id` streams its canonical JSON preimage into SHA-256 instead of building a `serde_json::Value`; ids are unchanged.
+
+### Fixed
+
+- `reject_unsafe_group_avatar_contact_url` now rejects non-`https` URL schemes before checking the target host.
+- Validated serialized `OutboundFanout` target arrays on deserialization (`target_statuses` matching `endpoints.len()` and non-empty metadata vectors matching length) so corrupt rows fail deserialization rather than panicking later on out-of-bounds access.
+
 ## 0.20.0 - 2026-12-01
 
 ### Breaking changes
