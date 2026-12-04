@@ -9,9 +9,8 @@
 // Tests load OpenMLS state directly (see the crate clippy.toml).
 #![allow(clippy::disallowed_methods)]
 
-use cgka_engine::canonicalization::{CanonicalizationPolicy, DroppedMessageReason};
+use cgka_engine::canonicalization::DroppedMessageReason;
 use cgka_engine::commit_class::classify_staged_commit;
-use cgka_engine::convergence::ConvergencePolicy;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::provider::EngineOpenMlsProvider;
 use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
@@ -1280,15 +1279,6 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
     alice.confirm_published(pending).await.unwrap();
     join_raw(&mut bob, welcomes[0].clone()).await.unwrap();
     join_raw(&mut carol, welcomes[1].clone()).await.unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     let david_kp = david.fresh_key_package().await.unwrap();
     let alice_invite = alice

@@ -15,7 +15,6 @@ use cgka_traits::app_components::{
     encode_nostr_routing_v1,
 };
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
-#[cfg(feature = "test-policy-overrides")]
 use cgka_traits::engine::GroupHydrationQuarantineReason;
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, GroupEvent, SendIntent, SendResult};
 use cgka_traits::error::PeelerError;
@@ -26,7 +25,6 @@ use cgka_traits::ingest::{
 use cgka_traits::maintenance::MonotonicClock;
 use cgka_traits::message::MessageState;
 use cgka_traits::peeler::TransportPeeler;
-#[cfg(feature = "test-policy-overrides")]
 use cgka_traits::storage::GroupStorage;
 use cgka_traits::storage::{
     DeferredPeelGeneration, DeferredPeelGenerationStorage, MessageStorage, OutboundIntentStorage,
@@ -166,13 +164,11 @@ impl TransportPeeler for CountingEpochGatePeeler {
 
 /// Supplies only a returned infrastructure fault. Message bytes, epoch
 /// readability, and all application delivery still use the ordinary fixture.
-#[cfg(feature = "test-policy-overrides")]
 #[derive(Clone, Default)]
 struct UnavailableEpochGatePeeler {
     unavailable: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "test-policy-overrides")]
 impl TransportPeeler for UnavailableEpochGatePeeler {
     fn peel_group_message(
         &self,
@@ -797,7 +793,6 @@ where
     (incumbent, incumbent_storage, group_id, david)
 }
 
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn sliced_candidate_peeling_retains_engine_progress_until_delivery() {
     use cgka_traits::storage::{ConvergencePassStorage, StorageProvider};
@@ -2202,7 +2197,6 @@ async fn stage_publish_halting_ingest(
 }
 
 /// Count this group's stored rows in `state`.
-#[cfg(feature = "test-policy-overrides")]
 fn rows_in_state(storage: &SqliteAccountStorage, group_id: &GroupId, state: MessageState) -> usize {
     storage
         .list_messages(group_id, EpochId(0))
@@ -2216,7 +2210,6 @@ fn rows_in_state(storage: &SqliteAccountStorage, group_id: &GroupId, state: Mess
 /// a local resource bound, not a verdict on the message. Such a row must stay
 /// retained and redeliverable: retiring it `Processed` would answer `Duplicate`
 /// to every later redelivery of an id this device never opened, permanently.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn replay_keeps_a_row_refused_for_lack_of_room_redeliverable() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, _commit2, _commit3) =
@@ -2327,7 +2320,6 @@ async fn replay_still_retires_a_row_that_applies() {
 /// id this device never peeled, and redelivery is the only way those bytes
 /// arrive again. The groups that reach this gate mid-replay are the halted and
 /// forked ones, which is where the deferred backlogs are.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, _commit2, _commit3) =
@@ -2374,7 +2366,6 @@ async fn replay_keeps_a_row_the_halt_gate_never_peeled_redeliverable() {
 /// really does resolve still leaves the retry lifecycle exactly once, releases
 /// its flood-cap slot, and answers `Duplicate` on redelivery. Deleting the
 /// caller's blanket retirement must not cost a resolved wrapper its retirement.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn replay_still_retires_a_deferred_row_it_resolves() {
     let (mut alice, mut carol, carol_storage, _peeler, group_id, commit2, commit3) =
@@ -2436,7 +2427,6 @@ async fn replay_still_retires_a_deferred_row_it_resolves() {
     ));
 }
 
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry() {
     use cgka_traits::storage::StorageProvider;
@@ -2631,7 +2621,6 @@ async fn retained_peeler_failure_preserves_bytes_capacity_and_confirmation_retry
     }
 }
 
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn transient_peeler_error_during_deferred_peel_sweep_replays_retryable_row_on_convergence() {
     let client = build_gated_client(
@@ -2934,7 +2923,6 @@ async fn later_deferring_group_first_sweep_keeps_exact_account_byte_total() {
 /// deferred row in each. Returns her (pre-restart), her storage, the two
 /// groups, group A's deferred row id, and a group-B wrap template plus the
 /// exact byte size one of its rows charges.
-#[cfg(feature = "test-policy-overrides")]
 async fn carol_removed_from_group_a_and_live_in_group_b() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
@@ -3007,7 +2995,6 @@ async fn carol_removed_from_group_a_and_live_in_group_b() -> (
 }
 
 /// Restart carol with the given account byte budget and hand back the engine.
-#[cfg(feature = "test-policy-overrides")]
 fn restart_carol_with_account_budget(
     storage: SqliteAccountStorage,
     account_byte_limit: usize,
@@ -3020,7 +3007,6 @@ fn restart_carol_with_account_budget(
 /// [`restart_carol_with_account_budget`] without the hydration call, for tests
 /// that need the production ordering where per-group hydration runs in the
 /// background while inbound ingest is already flowing (`defer_group_hydration`).
-#[cfg(feature = "test-policy-overrides")]
 fn restart_carol_unhydrated(
     storage: SqliteAccountStorage,
     account_byte_limit: usize,
@@ -3036,7 +3022,6 @@ fn restart_carol_unhydrated(
 /// every open, so a terminal group's retired backlog must not keep charging the
 /// account across a restart: a live group has to be able to admit the whole
 /// budget afterwards.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn terminal_group_releases_its_account_byte_budget_across_restart() {
     let (carol, storage, _group_a, _deferred_a, _group_b, template_b, bytes_b) =
@@ -3082,7 +3067,6 @@ async fn terminal_group_releases_its_account_byte_budget_across_restart() {
 ///
 /// Group A's payload is deliberately the shorter of the two, so a budget sized
 /// in group-B rows always has room to admit one more group-A row.
-#[cfg(feature = "test-policy-overrides")]
 async fn carol_deferring_in_two_live_groups() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
@@ -3127,7 +3111,6 @@ async fn carol_deferring_in_two_live_groups() -> (
 /// Spend an account budget of exactly two group-B rows: the second row must be
 /// admitted and the third refused. Group A's rows are the variable under test —
 /// whatever they cost, they must not come out of this budget.
-#[cfg(feature = "test-policy-overrides")]
 async fn assert_group_b_owns_the_whole_account_budget(
     restarted: &mut Engine<SqliteAccountStorage>,
     template_b: TransportMessage,
@@ -3172,7 +3155,6 @@ async fn assert_group_b_owns_the_whole_account_budget(
 /// `distributed_convergence.rs` does for its own halt gates: the real
 /// fail-closed path that writes it (`MissingRetainedAnchor`) is covered there,
 /// and the state every later open reads is what this test is about.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn unrecoverable_group_does_not_charge_the_account_byte_budget() {
     let (mut carol, storage, group_a, template_a, bytes_a, _group_b, template_b, bytes_b) =
@@ -3227,7 +3209,6 @@ async fn unrecoverable_group_does_not_charge_the_account_byte_budget() {
 /// Corrupt one group's stored wire profile so reopening classifies it
 /// `MemberValidationFailed` and quarantines it, the way `hydration_quarantine.rs`
 /// does. Every other stored group stays live.
-#[cfg(feature = "test-policy-overrides")]
 fn quarantine_group_on_next_open(storage: &SqliteAccountStorage, group_id: &GroupId) {
     let mut mismatched = storage.get_group(group_id).unwrap();
     mismatched.protocol_profile = cgka_traits::group::ProtocolProfile::Current;
@@ -3242,7 +3223,6 @@ fn quarantine_group_on_next_open(storage: &SqliteAccountStorage, group_id: &Grou
 /// The quarantine is reached the way `hydration_quarantine.rs` reaches it —
 /// flipping the stored wire profile so reopening classifies group A as
 /// `MemberValidationFailed` — which leaves group B untouched and live.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn quarantined_group_does_not_charge_the_account_byte_budget() {
     let (carol, storage, group_a, template_a, _bytes_a, _group_b, template_b, bytes_b) =
@@ -3295,7 +3275,6 @@ async fn quarantined_group_does_not_charge_the_account_byte_budget() {
 ///
 /// The per-group state must still move — the per-group cap is the only thing
 /// bounding a blocked group's backlog.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn rows_retained_for_a_blocked_group_do_not_accrue_account_bytes() {
     let (carol, storage, group_a, template_a, bytes_a, _group_b, template_b, bytes_b) =
@@ -3341,7 +3320,6 @@ async fn rows_retained_for_a_blocked_group_do_not_accrue_account_bytes() {
 /// `PeelDeferred` payload carries the message id, so only same-width ids cost
 /// the same number of bytes — which is what lets these budgets be expressed as
 /// a row count.
-#[cfg(feature = "test-policy-overrides")]
 fn row_with_id(template: &TransportMessage, tag: &str) -> TransportMessage {
     let id = format!("{tag:-<18}").into_bytes();
     assert_eq!(
@@ -3357,7 +3335,6 @@ fn row_with_id(template: &TransportMessage, tag: &str) -> TransportMessage {
 
 /// Write the durable `unrecoverable` marker a `MissingRetainedAnchor` halt
 /// leaves behind, so reopening restores the halt.
-#[cfg(feature = "test-policy-overrides")]
 fn halt_group_durably(storage: &SqliteAccountStorage, group_id: &GroupId) {
     let mut halted = storage.get_group(group_id).unwrap();
     halted.unrecoverable = true;
@@ -3367,7 +3344,6 @@ fn halt_group_durably(storage: &SqliteAccountStorage, group_id: &GroupId) {
 /// Undo [`quarantine_group_on_next_open`] so `retry_hydrate_quarantined_group`
 /// can actually recover the group: the quarantine reason is the stored record,
 /// so restoring the record is the repair.
-#[cfg(feature = "test-policy-overrides")]
 fn repair_quarantined_group(storage: &SqliteAccountStorage, group_id: &GroupId) {
     let mut repaired = storage.get_group(group_id).unwrap();
     repaired.protocol_profile = cgka_traits::group::ProtocolProfile::Legacy;
@@ -3383,7 +3359,6 @@ fn repair_quarantined_group(storage: &SqliteAccountStorage, group_id: &GroupId) 
 ///
 /// Unlike every other test here, this one reopens WITHOUT hydrating, so the
 /// reconstruction genuinely observes group A as live.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn quarantine_established_after_reconstruction_releases_its_account_bytes() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
@@ -3451,7 +3426,6 @@ async fn quarantine_established_after_reconstruction_releases_its_account_bytes(
 /// account total, because the sweep can reach them again. Without this the
 /// account would read low until the next open, and the repaired group's own
 /// drain would decrement bytes that were never added.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn lifting_a_quarantine_restores_its_account_bytes() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
@@ -3503,7 +3477,6 @@ async fn lifting_a_quarantine_restores_its_account_bytes() {
 /// quarantined group cannot converge, so it cannot newly halt). Lifting the
 /// quarantine then leaves the group blocked by the halt, so the sweep still
 /// refuses it and its bytes must stay out of the account total.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
@@ -3573,7 +3546,6 @@ async fn lifting_a_quarantine_on_a_halted_group_restores_nothing() {
 ///
 /// The budget is sized so the correct total refuses the last row and an
 /// under-counted one would admit it.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn quarantining_an_already_halted_group_discharges_nothing() {
     let (carol, storage, group_a, _template_a, bytes_a, _group_b, template_b, bytes_b) =
@@ -3632,7 +3604,6 @@ async fn quarantining_an_already_halted_group_discharges_nothing() {
 /// lets live groups' backlog decide whether a parked group may retain anything
 /// — the account-wide refusal this PR removed, reintroduced from the admission
 /// side. Its per-group cap is its only bound.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn blocked_group_is_admitted_while_live_groups_fill_the_account_budget() {
     let (carol, storage, group_a, template_a, _bytes_a, _group_b, template_b, bytes_b) =
@@ -3676,7 +3647,6 @@ async fn blocked_group_is_admitted_while_live_groups_fill_the_account_budget() {
 /// enter keeps charging the shared account budget, so one live group's backlog
 /// still refuses another live group. Same fixture and same budget as those two
 /// tests — the only variable is whether group A is durably blocked.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn live_group_still_charges_the_account_byte_budget_of_another_group() {
     let (carol, storage, _group_a, _template_a, _bytes_a, _group_b, template_b, bytes_b) =
@@ -3711,7 +3681,6 @@ async fn live_group_still_charges_the_account_byte_budget_of_another_group() {
 /// crash would have skipped. That is a *state* a crash genuinely leaves — a
 /// retained row behind a `removed` record — not a stubbed mechanism, and the
 /// recovery under test is driven entirely through `advance_convergence`.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn terminal_gate_retires_a_deferred_row_a_crash_left_behind() {
     let (carol, storage, group_a, deferred_a, _group_b, template_b, bytes_b) =
@@ -3801,7 +3770,6 @@ async fn unencodable_deferred_transport_is_resource_refused() {
 
 /// The test-only override can isolate the per-group byte budget independently
 /// of the row and account bounds.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() {
     let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
@@ -3856,7 +3824,6 @@ async fn peel_deferred_group_byte_budget_refuses_growth_without_persisting_it() 
 
 /// Account-wide byte accounting is reconstructed from durable deferred rows
 /// after restart before a new row can be admitted.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn peel_deferred_account_byte_budget_is_restart_safe() {
     let (mut alice, mut carol, storage, _peeler, group_id, _commit2, _commit3) =
@@ -4591,7 +4558,6 @@ async fn opaque_retry_batch_does_not_repeat_live_lineage_classification() {
 
 /// Current-profile client on caller-supplied storage and clock, so terminal
 /// group lifecycles (disband) can be driven under an epoch-gated peeler.
-#[cfg(feature = "test-policy-overrides")]
 fn build_current_gated_client<P>(
     name: &[u8],
     peeler: P,
@@ -4623,7 +4589,6 @@ where
 /// stays unpeelable at every epoch alice reaches — including the epoch her own
 /// disband commit lands in. The returned catch-up commits are the two bob
 /// commits alice can still apply.
-#[cfg(feature = "test-policy-overrides")]
 async fn alice_disbanding_with_future_epoch_deferred_row() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
@@ -4716,7 +4681,6 @@ async fn alice_disbanding_with_future_epoch_deferred_row() -> (
 /// Before the tombstone the group is still live — a peer's own disband commit
 /// can itself be one of these retained rows — so the rows must keep their
 /// retry slots through a peer commit and a full advance inside that window.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn deferred_peel_row_in_the_disbanding_window_keeps_its_retry_slot() {
     let (mut alice, storage, _peeler, _clock, group_id, deferred, catchup) =
@@ -4744,7 +4708,6 @@ async fn deferred_peel_row_in_the_disbanding_window_keeps_its_retry_slot() {
 /// those rows only runs for a live `Stable` group, so the settle transaction
 /// that writes the tombstone owes their retirement — silently: the row leaves
 /// the retry lifecycle, it is not refused.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn disband_settle_retires_deferred_peel_rows_without_refusal() {
     let (mut alice, storage, _peeler, clock, group_id, deferred, catchup) =
@@ -5142,7 +5105,6 @@ async fn deferred_peel_residence_expiry_tries_new_context_before_releasing() {
 
 /// A completed sweep's generation remains the retry owner if deleting its
 /// barrier fails after recovered content was durably retained (mdk#3074).
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen() {
     use cgka_traits::message::StoredMessagePayload;
@@ -5330,7 +5292,6 @@ async fn generation_close_failure_keeps_recovered_content_retryable_after_reopen
 /// connection commits app-table state after every message. Past peel contexts
 /// must be derived once for the retained snapshots, not re-derived on every
 /// message due to cross-connection `PRAGMA data_version` invalidation.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_warm() {
     use cgka_traits::storage::StorageProvider;
@@ -5474,7 +5435,6 @@ async fn sibling_app_writes_during_undecryptable_ingest_keep_past_peel_contexts_
 /// Post-restart deferred-peel lifecycle normalization must persist its bounded
 /// rewrite slice inside one transaction rather than executing separate
 /// autocommit fsyncs per deferred row.
-#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn restart_deferred_peel_normalization_commits_slice_in_one_transaction() {
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};

@@ -101,7 +101,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   - **Owns:** Same-epoch fork resolution through the unified distributed-convergence route (committer, observer,
     and restarted-committer shapes) plus the missing-anchor fail-closed halt
 
-- **File:** `engine/deferred_peel_lifecycle.rs`
+- **File:** `engine/deferred_peel_lifecycle.rs` (test-policy builds only)
   - **Owns:** Durable deferred retry lifecycles, generation barriers, capacity limits, live historical-context reuse and invalidation,
     foreground budgets, and background work/time budgets with restart and eventual-completion checks. The time
     budget runs out on a manual monotonic clock that each peel moves forward (`EngineBuilder::monotonic_clock`,

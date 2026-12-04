@@ -8679,6 +8679,7 @@ async fn redelivery_of_a_retained_id_answers_buffered_and_moves_nothing() {
 /// this device never applied. When the replay loop realizes our own removal
 /// partway through, every row behind it is refused on the record and must keep
 /// its retained state instead.
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn removal_realized_mid_replay_leaves_later_buffered_rows_retained() {
     let (mut alice, mut bob, bob_storage, group_id, routed_commit) =
