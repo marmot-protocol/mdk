@@ -86,7 +86,6 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `convergence.rs` | Candidate-state-graph deterministic branch selection |
 | `convergence_input.rs` | Role-aware scheduling classification (commit edges, proposal deps, app witnesses); `PASS_OPENING_STATES`, `OUTBOUND_GATING_STATES` |
 | `convergence_clock.rs` | Injectable dual clock: monotonic for live scheduling, persisted wall clock for restart deadlines |
-| `deadline.rs` | Portable native/browser-WASM deadlines |
 | `distributed_convergence.rs` | Engine entry point for stored-message distributed convergence and its event emitters |
 | `openmls_projection.rs` | Bytes-first OpenMLS projection/replay, Marmot record refresh on replay, `candidate_branch_peel`. `openmls_projection/resumable.rs`: shared candidate search + slice continuations. `openmls_projection/tests/candidate_replay.rs`: forked-graph, restoration, parity and measurement fixtures |
 | `engine_metrics.rs` | Diagnostic telemetry for post-settle convergence reorgs |
@@ -212,8 +211,9 @@ peel runs. `Engine::retry_deferred_peels` offers those contexts to every retaine
 **Background budgets and resumable reconstruction** (concepts in README).
 
 - One host background advance shares a 64-row allowance and cooperative 500-ms budget, timed on the engine's
-  monotonic clock. Explicit-time entry points keep the row allowance without a deadline; foreground preflight and send
-  budgets keep their own semantics. Return pending only at complete operation boundaries; never cancel a snapshot
+  monotonic clock. Explicit-time entry points keep the row allowance without a deadline. The foreground
+  deferred-peel budget is also cooperative: check it before starting a row and let that row finish even if
+  it runs past the deadline. Return pending only at complete operation boundaries; never cancel a snapshot
   guard or advance a partially tried generation.
 - Historical anchor peel contexts live in `DeferredPeelGroupState::past_peel_contexts`, shared by live ingest, the
   sweep and `replay_buffered_messages`. Canonical changes drop them; candidate-generation turnover alone does not.

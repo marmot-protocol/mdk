@@ -72,9 +72,6 @@
     "crates/cgka-conformance-simulator/tests/support/recovery_scorecard.rs": {
       "sleep": 8
     },
-    "crates/cgka-engine/src/deadline.rs": {
-      "short_timeout": 2
-    },
     "crates/cgka-engine/tests/engine/apply_history_cost.rs": {
       "sleep": 2
     },
