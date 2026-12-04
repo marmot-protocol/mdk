@@ -20,19 +20,23 @@ use cgka_traits::app_components::{
 };
 use cgka_traits::error::EngineError;
 use cgka_traits::group::ProtocolProfile;
-use cgka_traits::ingest::ProposalRejectionCategory;
+use cgka_traits::ingest::{InputRejectionCategory, ProposalRejectionCategory};
 use cgka_traits::types::{GroupId, MemberId};
 use openmls::component::ComponentData;
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension, Extensions};
+use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::group::{
-    AppDataDictionaryUpdater, GroupContext, MlsGroup, ProcessMessageError, StageCommitError,
-    StagedCommit, ValidationError,
+    AppDataDictionaryUpdater, ExternalCommitValidationError, GroupContext, MlsGroup,
+    ProcessMessageError, StageCommitError, StagedCommit, ValidationError,
 };
+use openmls::key_packages::errors::KeyPackageVerifyError;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal, Proposal};
 use openmls::prelude::{
     BasicCredential, ContentType, ExtensionType, LeafNode, LeafNodeIndex, ProposalOrRefType,
     ProposalType, ProposalValidationError, QueuedProposal, Sender,
 };
+use openmls::schedule::errors::PskError;
+use openmls::treesync::errors::ApplyUpdatePathError;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Registry-level contract enforced for every current-profile group state.
@@ -482,9 +486,36 @@ pub(crate) fn is_parent_dependent_process_message_error<StorageError>(
     )
 }
 
-/// Map only proposal-specific MLS processing failures into the stable,
-/// privacy-safe rejection taxonomy. Unrelated commit and local-state failures
-/// remain retryable and therefore return `None`.
+/// Terminal classification for direct-ingest OpenMLS `process_message`
+/// rejections. Proposals and Commits use the proposal rejection taxonomy;
+/// Application messages use the input rejection taxonomy (`Ignored`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectProcessMessageRejection {
+    ProposalOrCommit(ProposalRejectionCategory),
+    Application(InputRejectionCategory),
+}
+
+fn is_deterministic_decryption_rejection(error: &MessageDecryptionError) -> bool {
+    !matches!(
+        error,
+        MessageDecryptionError::LibraryError(_)
+            | MessageDecryptionError::SecretTreeError(
+                SecretTreeError::LibraryError
+                    | SecretTreeError::TooDistantInThePast
+                    | SecretTreeError::TooDistantInTheFuture
+            )
+    )
+}
+
+/// Map parent-independent deterministic MLS processing failures into the
+/// stable, privacy-safe rejection taxonomy shared by direct ingest and
+/// candidate-branch replay.
+///
+/// Local/storage/library faults, `WrongEpoch`, `NoPastEpochData`,
+/// `TooDistantInThePast`, `TooDistantInTheFuture`,
+/// `is_parent_dependent_process_message_error`, and
+/// parent-dependent Commit errors (which may succeed against a rival candidate
+/// parent branch during convergence replay) remain `None`.
 pub(crate) fn classify_process_message_rejection<StorageError>(
     error: &ProcessMessageError<StorageError>,
     content_type: ContentType,
@@ -493,15 +524,36 @@ pub(crate) fn classify_process_message_rejection<StorageError>(
         return None;
     }
     match (content_type, error) {
-        (ContentType::Proposal, ProcessMessageError::UnsupportedProposalType) => {
-            Some(ProposalRejectionCategory::UnsupportedProposal)
-        }
-        (ContentType::Proposal, ProcessMessageError::IncompatibleWireFormat) => {
-            Some(ProposalRejectionCategory::InvalidEncoding)
-        }
+        (
+            ContentType::Proposal | ContentType::Commit,
+            ProcessMessageError::UnsupportedProposalType,
+        ) => Some(ProposalRejectionCategory::UnsupportedProposal),
+        (
+            ContentType::Proposal | ContentType::Commit,
+            ProcessMessageError::IncompatibleWireFormat | ProcessMessageError::MalformedSafeAad,
+        ) => Some(ProposalRejectionCategory::InvalidEncoding),
+        (
+            ContentType::Proposal | ContentType::Commit,
+            ProcessMessageError::UnauthorizedExternalApplicationMessage,
+        ) => Some(ProposalRejectionCategory::InvalidSignature),
+        (
+            ContentType::Proposal | ContentType::Commit,
+            ProcessMessageError::UnauthorizedExternalCommitMessage,
+        ) => Some(ProposalRejectionCategory::AuthorizationFailed),
         (ContentType::Proposal, ProcessMessageError::ValidationError(validation)) => {
             match validation {
-                ValidationError::WrongEpoch => None,
+                ValidationError::WrongEpoch
+                | ValidationError::NoPastEpochData
+                | ValidationError::LibraryError(_)
+                | ValidationError::KeyPackageVerifyError(KeyPackageVerifyError::LibraryError(_))
+                | ValidationError::ExternalCommitValidation(
+                    ExternalCommitValidationError::LibraryError(_),
+                ) => None,
+                ValidationError::UnableToDecrypt(decryption)
+                    if !is_deterministic_decryption_rejection(decryption) =>
+                {
+                    None
+                }
                 ValidationError::MissingMembershipTag
                 | ValidationError::InvalidSignature
                 | ValidationError::UnauthorizedExternalSender
@@ -513,35 +565,205 @@ pub(crate) fn classify_process_message_rejection<StorageError>(
                 _ => Some(ProposalRejectionCategory::InvalidEncoding),
             }
         }
-        (
-            ContentType::Commit,
-            ProcessMessageError::ValidationError(ValidationError::WrongWireFormat),
-        ) => Some(ProposalRejectionCategory::InvalidEncoding),
+        (ContentType::Commit, ProcessMessageError::ValidationError(validation)) => {
+            match validation {
+                // Keep parent-dependent, epoch-skew, and library failures
+                // unclassified here so candidate-branch replay can still try
+                // rival parents before dropping a Commit.
+                ValidationError::WrongEpoch
+                | ValidationError::NoPastEpochData
+                | ValidationError::LibraryError(_)
+                | ValidationError::UnknownMember
+                | ValidationError::InvalidMembershipTag
+                | ValidationError::InvalidSignature
+                | ValidationError::UnableToDecrypt(_)
+                | ValidationError::UpdatePathError(_)
+                | ValidationError::KeyPackageVerifyError(KeyPackageVerifyError::LibraryError(_))
+                | ValidationError::ExternalCommitValidation(
+                    ExternalCommitValidationError::LibraryError(_),
+                ) => None,
+                ValidationError::MissingMembershipTag
+                | ValidationError::NonMemberApplicationMessage
+                | ValidationError::UnauthorizedExternalSender
+                | ValidationError::NoExternalSendersExtension
+                | ValidationError::InvalidLeafNodeSignature
+                | ValidationError::InvalidSenderType => {
+                    Some(ProposalRejectionCategory::InvalidSignature)
+                }
+                ValidationError::WrongGroupId
+                | ValidationError::NotACommit
+                | ValidationError::NotAnExternalAddProposal
+                | ValidationError::NoPath
+                | ValidationError::UnencryptedApplicationMessage
+                | ValidationError::MissingConfirmationTag
+                | ValidationError::WrongWireFormat
+                | ValidationError::KeyPackageVerifyError(_)
+                | ValidationError::InvalidLeafNodeSourceType
+                | ValidationError::CommitterIncludedOwnUpdate
+                | ValidationError::InvalidAddProposalCiphersuite
+                | ValidationError::ExternalCommitValidation(_)
+                | ValidationError::InvalidExtension(_) => {
+                    Some(ProposalRejectionCategory::InvalidEncoding)
+                }
+            }
+        }
         (
             ContentType::Commit,
             ProcessMessageError::InvalidCommit(StageCommitError::ProposalValidationError(
                 validation,
             )),
-        ) => Some(match validation {
+        ) => match validation {
+            ProposalValidationError::LibraryError(_)
+            | ProposalValidationError::Psk(PskError::LibraryError(_) | PskError::Storage) => None,
             ProposalValidationError::InsufficientCapabilities
             | ProposalValidationError::UnsupportedProposalType => {
-                ProposalRejectionCategory::UnsupportedProposal
+                Some(ProposalRejectionCategory::UnsupportedProposal)
             }
             ProposalValidationError::UnknownMember
             | ProposalValidationError::UpdateFromNonMember => {
-                ProposalRejectionCategory::InvalidSignature
+                Some(ProposalRejectionCategory::InvalidSignature)
             }
-            _ => ProposalRejectionCategory::InvalidEncoding,
-        }),
+            _ => Some(ProposalRejectionCategory::InvalidEncoding),
+        },
+        (
+            ContentType::Commit,
+            ProcessMessageError::InvalidCommit(
+                StageCommitError::SenderTypeExternal
+                | StageCommitError::SenderTypeNewMemberProposal,
+            ),
+        ) => Some(ProposalRejectionCategory::InvalidSignature),
+        (
+            ContentType::Commit,
+            ProcessMessageError::InvalidCommit(StageCommitError::ExternalCommitValidation(error)),
+        ) if !matches!(error, ExternalCommitValidationError::LibraryError(_)) => {
+            Some(ProposalRejectionCategory::InvalidEncoding)
+        }
         (
             ContentType::Commit,
             ProcessMessageError::InvalidCommit(
                 StageCommitError::AppDataUpdateValidationError(_)
                 | StageCommitError::ApplyAppDataUpdateError(_)
                 | StageCommitError::GroupContextExtensionsProposalValidationError(_)
-                | StageCommitError::LeafNodeValidation(_),
+                | StageCommitError::LeafNodeValidation(_)
+                | StageCommitError::WrongPlaintextContentType
+                | StageCommitError::ConfirmationTagMissing
+                | StageCommitError::AttemptedSelfRemoval
+                | StageCommitError::InconsistentSenderIndex
+                | StageCommitError::TooManyNewMembers
+                | StageCommitError::DuplicatePskId(_),
             ),
         ) => Some(ProposalRejectionCategory::InvalidEncoding),
+        _ => None,
+    }
+}
+
+/// Classify deterministic OpenMLS `process_message` rejections on the direct
+/// ingest seam across `Application`, `Proposal`, and `Commit` (mdk#4011).
+///
+/// Direct ingest runs only after convergence routing, `TooDistantInThePast`,
+/// `WrongEpoch`, `UseAfterEviction`, and `is_parent_dependent_process_message_error`
+/// have already claimed their cases. Local/storage/library faults and epoch-skew
+/// errors stay `None` so callers never terminalize transient failures.
+pub(crate) fn classify_direct_process_message_rejection<StorageError>(
+    error: &ProcessMessageError<StorageError>,
+    content_type: ContentType,
+) -> Option<DirectProcessMessageRejection> {
+    if let Some(category) = classify_process_message_rejection(error, content_type) {
+        return Some(DirectProcessMessageRejection::ProposalOrCommit(category));
+    }
+    match (content_type, error) {
+        (
+            ContentType::Application,
+            ProcessMessageError::IncompatibleWireFormat
+            | ProcessMessageError::MalformedSafeAad
+            | ProcessMessageError::UnsupportedProposalType,
+        ) => Some(DirectProcessMessageRejection::Application(
+            InputRejectionCategory::InvalidEncoding,
+        )),
+        (
+            ContentType::Application,
+            ProcessMessageError::UnauthorizedExternalApplicationMessage
+            | ProcessMessageError::UnauthorizedExternalCommitMessage,
+        ) => Some(DirectProcessMessageRejection::Application(
+            InputRejectionCategory::InvalidSignature,
+        )),
+        (ContentType::Application, ProcessMessageError::ValidationError(validation)) => {
+            match validation {
+                ValidationError::WrongEpoch
+                | ValidationError::NoPastEpochData
+                | ValidationError::LibraryError(_)
+                | ValidationError::KeyPackageVerifyError(KeyPackageVerifyError::LibraryError(_))
+                | ValidationError::ExternalCommitValidation(
+                    ExternalCommitValidationError::LibraryError(_),
+                ) => None,
+                ValidationError::UnableToDecrypt(decryption)
+                    if !is_deterministic_decryption_rejection(decryption) =>
+                {
+                    None
+                }
+                ValidationError::UnknownMember
+                | ValidationError::MissingMembershipTag
+                | ValidationError::InvalidMembershipTag
+                | ValidationError::InvalidSignature
+                | ValidationError::NonMemberApplicationMessage
+                | ValidationError::UnauthorizedExternalSender
+                | ValidationError::NoExternalSendersExtension
+                | ValidationError::InvalidLeafNodeSignature
+                | ValidationError::InvalidSenderType => {
+                    Some(DirectProcessMessageRejection::Application(
+                        InputRejectionCategory::InvalidSignature,
+                    ))
+                }
+                _ => Some(DirectProcessMessageRejection::Application(
+                    InputRejectionCategory::InvalidEncoding,
+                )),
+            }
+        }
+        // Any Commit reaching direct `process_message` already bypassed
+        // convergence admission (non-admissible past or below-copy-history
+        // commit), so remaining deterministic validation/staging errors can
+        // never succeed on retry.
+        (ContentType::Commit, ProcessMessageError::ValidationError(validation)) => match validation
+        {
+            ValidationError::UnknownMember
+            | ValidationError::InvalidMembershipTag
+            | ValidationError::InvalidSignature => {
+                Some(DirectProcessMessageRejection::ProposalOrCommit(
+                    ProposalRejectionCategory::InvalidSignature,
+                ))
+            }
+            ValidationError::UnableToDecrypt(decryption)
+                if is_deterministic_decryption_rejection(decryption) =>
+            {
+                Some(DirectProcessMessageRejection::ProposalOrCommit(
+                    ProposalRejectionCategory::InvalidEncoding,
+                ))
+            }
+            ValidationError::UpdatePathError(_) => {
+                Some(DirectProcessMessageRejection::ProposalOrCommit(
+                    ProposalRejectionCategory::InvalidEncoding,
+                ))
+            }
+            _ => None,
+        },
+        (ContentType::Commit, ProcessMessageError::InvalidCommit(stage)) => match stage {
+            StageCommitError::PathLeafNodeVerificationFailure
+            | StageCommitError::RequiredPathNotFound
+            | StageCommitError::ConfirmationTagMismatch
+            | StageCommitError::VerifiedUpdatePathError(_) => {
+                Some(DirectProcessMessageRejection::ProposalOrCommit(
+                    ProposalRejectionCategory::InvalidEncoding,
+                ))
+            }
+            StageCommitError::UpdatePathError(error)
+                if !matches!(error, ApplyUpdatePathError::LibraryError(_)) =>
+            {
+                Some(DirectProcessMessageRejection::ProposalOrCommit(
+                    ProposalRejectionCategory::InvalidEncoding,
+                ))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -3419,6 +3641,72 @@ mod tests {
                 Error::InvalidCommit(StageCommitError::MissingProposal),
                 None,
             ),
+            (commit, Error::IncompatibleWireFormat, Some(InvalidEncoding)),
+            (commit, Error::MalformedSafeAad, Some(InvalidEncoding)),
+            (
+                commit,
+                Error::UnauthorizedExternalCommitMessage,
+                Some(ProposalRejectionCategory::AuthorizationFailed),
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::WrongGroupId),
+                Some(InvalidEncoding),
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::InvalidMembershipTag),
+                None,
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::AeadError,
+                )),
+                None,
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::ConfirmationTagMismatch),
+                None,
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::ConfirmationTagMissing),
+                Some(InvalidEncoding),
+            ),
+            (proposal, Error::MalformedSafeAad, Some(InvalidEncoding)),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::NoPastEpochData),
+                None,
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast),
+                )),
+                None,
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::LibraryError),
+                )),
+                None,
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::ProposalValidationError(
+                    ProposalValidationError::Psk(PskError::Storage),
+                )),
+                None,
+            ),
+            (
+                commit,
+                Error::StorageError(std::io::Error::other("local storage")),
+                None,
+            ),
         ];
         for (content, error, expected) in rows {
             assert_eq!(
@@ -3444,6 +3732,203 @@ mod tests {
                     content == ContentType::Proposal
                 );
             }
+        }
+    }
+
+    #[test]
+    fn classify_direct_process_message_rejection_covers_deterministic_variants_and_preserves_retryable_guards()
+     {
+        use DirectProcessMessageRejection::{Application, ProposalOrCommit};
+        use InputRejectionCategory as AppCat;
+        use ProposalRejectionCategory as PropCat;
+        use openmls::group::MlsGroupStateError;
+        type Error = ProcessMessageError<std::io::Error>;
+
+        let app = ContentType::Application;
+        let proposal = ContentType::Proposal;
+        let commit = ContentType::Commit;
+
+        let rows: Vec<(ContentType, Error, Option<DirectProcessMessageRejection>)> = vec![
+            // Application: deterministic crypto, framing, and signature errors terminalize.
+            (
+                app,
+                Error::IncompatibleWireFormat,
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            (
+                app,
+                Error::MalformedSafeAad,
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            (
+                app,
+                Error::UnauthorizedExternalApplicationMessage,
+                Some(Application(AppCat::InvalidSignature)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::AeadError,
+                )),
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::GenerationOutOfBound,
+                )),
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::SecretReuseError),
+                )),
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInTheFuture),
+                )),
+                None,
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInTheFuture),
+                )),
+                None,
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInTheFuture),
+                )),
+                None,
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::InvalidSignature),
+                Some(Application(AppCat::InvalidSignature)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnknownMember),
+                Some(Application(AppCat::InvalidSignature)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::NonMemberApplicationMessage),
+                Some(Application(AppCat::InvalidSignature)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnencryptedApplicationMessage),
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::WrongGroupId),
+                Some(Application(AppCat::InvalidEncoding)),
+            ),
+            // Direct Commit: non-convergence past commits terminalize deterministic errors.
+            (
+                commit,
+                Error::ValidationError(ValidationError::InvalidSignature),
+                Some(ProposalOrCommit(PropCat::InvalidSignature)),
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::UnknownMember),
+                Some(ProposalOrCommit(PropCat::InvalidSignature)),
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::AeadError,
+                )),
+                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::ConfirmationTagMismatch),
+                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+            ),
+            // Guards that MUST stay None across all content types:
+            // WrongEpoch, NoPastEpochData, TooDistantInThePast, StorageError, GroupStateError,
+            // LibraryError, and parent-dependent Proposal errors.
+            (
+                app,
+                Error::ValidationError(ValidationError::WrongEpoch),
+                None,
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::WrongEpoch),
+                None,
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::WrongEpoch),
+                None,
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::NoPastEpochData),
+                None,
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::TooDistantInThePast),
+                )),
+                None,
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::UnknownMember),
+                None,
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::InvalidMembershipTag),
+                None,
+            ),
+            (
+                app,
+                Error::StorageError(std::io::Error::other("sqlite busy")),
+                None,
+            ),
+            (
+                commit,
+                Error::StorageError(std::io::Error::other("sqlite busy")),
+                None,
+            ),
+            (
+                app,
+                Error::GroupStateError(MlsGroupStateError::PendingCommit),
+                None,
+            ),
+            (
+                app,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::SecretTreeError(SecretTreeError::LibraryError),
+                )),
+                None,
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::MissingProposal),
+                None,
+            ),
+        ];
+        for (content, error, expected) in rows {
+            assert_eq!(
+                classify_direct_process_message_rejection(&error, content),
+                expected,
+                "{content:?}: {error:?}"
+            );
         }
     }
 

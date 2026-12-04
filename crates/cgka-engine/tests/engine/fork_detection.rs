@@ -1163,13 +1163,12 @@ async fn stale_commit_outside_rewind_horizon_is_not_treated_as_recoverable_fork(
 
 /// A past-epoch commit the device's own incoming wire-format policy refuses is
 /// rejected inside `unprotect_message` before `decrypt_message` can raise
-/// `WrongEpoch`, and `classify_process_message_rejection` maps
-/// `IncompatibleWireFormat` only for proposals — so a commit lands on the
-/// unclassified `Retryable` arm of the direct-path error match. The row that
-/// arm transitions carries the commit's source epoch; the audit row for the
-/// transition must keep reporting the device's own epoch, because
-/// audit analysis folds `MessageStateChanged.epoch` into the engine's
-/// position and reads a drop as a rollback.
+/// `WrongEpoch`, and `classify_direct_process_message_rejection` terminalizes
+/// `IncompatibleWireFormat` as `InvalidEncoding` (mdk#4011). The row that arm
+/// transitions carries the commit's source epoch; the audit row for the
+/// transition must keep reporting the device's own epoch, because audit
+/// analysis folds `MessageStateChanged.epoch` into the engine's position and
+/// reads a drop as a rollback.
 #[tokio::test]
 async fn commit_refused_by_the_incoming_wire_format_policy_reports_the_device_epoch() {
     use cgka_engine::{DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, join_config};
@@ -1281,13 +1280,15 @@ async fn commit_refused_by_the_incoming_wire_format_policy_reports_the_device_ep
         },
         ..late_commit
     };
-    let error = alice
+    let outcome = alice
         .ingest(routed)
         .await
-        .expect_err("a handshake message the incoming policy refuses cannot be processed");
-    assert!(
-        format!("{error:?}").contains("IncompatibleWireFormat"),
-        "expected the wire-format refusal, got {error:?}"
+        .expect("a deterministic wire-format refusal must terminalize per-group");
+    assert_eq!(
+        outcome,
+        IngestOutcome::Rejected {
+            category: cgka_traits::ingest::ProposalRejectionCategory::InvalidEncoding,
+        }
     );
 
     // The row and the device really do sit at different epochs here, which is
@@ -1296,13 +1297,17 @@ async fn commit_refused_by_the_incoming_wire_format_policy_reports_the_device_ep
         alice_storage.get_message(&late_commit_id).unwrap().epoch,
         EpochId(1)
     );
+    assert_eq!(
+        alice_storage.get_message(&late_commit_id).unwrap().state,
+        MessageState::Failed
+    );
 
     drop(alice);
     let events = audit_events(&audit_path);
     assert_eq!(
-        reported_epoch_for_state(&events, &late_commit_id, "retryable"),
+        reported_epoch_for_state(&events, &late_commit_id, "failed"),
         Some(device_epoch.0),
-        "the retryable audit row must report this engine's epoch, not the commit's source epoch"
+        "the failed audit row must report this engine's epoch, not the commit's source epoch"
     );
 }
 

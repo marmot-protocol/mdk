@@ -10888,6 +10888,7 @@ mod tests {
     mod publication_progress_tests;
     mod read_queue_tests;
     mod read_state_tests;
+    mod receive_isolation_tests;
     mod recovery_runner_host_tests;
     mod refused_subscription_send_tests;
     mod resource_bounds_tests;
