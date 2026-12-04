@@ -7,6 +7,12 @@ Versions track the workspace version; releases are tagged `marmotc-v<version>`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.21.0] - 2026-12-04
+
+### Added
+
+- `marmot_folder_unread_mentions` and `marmot_folder_pending_sends` return group IDs for chat folder rules.
+
 ## [0.20.0] - 2026-12-01
 
 ### Breaking changes
@@ -1419,7 +1425,8 @@ downgrade is unsupported. See the [cohort upgrade notes](../cli/CHANGELOG.md#092
   just a local account's. Both return `MarmotAccountRelayLists`.
   ([#1605](https://github.com/marmot-protocol/mdk/pull/1605))
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.20.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.21.0...HEAD
+[0.21.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.20.0...marmotc-v0.21.0
 [0.20.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.19.0...marmotc-v0.20.0
 [0.19.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.18.0...marmotc-v0.19.0
 [0.18.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.17.0...marmotc-v0.18.0

@@ -2,6 +2,19 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.21.0 - 2026-12-04
+
+### Breaking changes
+
+- `CreateGroupOptionsFfi` now includes `initialAdmins`. Update generated Swift or Kotlin bindings and the
+  MarmotKit native library together, even if your app omits the new field.
+
+### Added
+
+- `folderUnreadMentions` and `folderPendingSends` return group IDs for chat folder rules.
+- Kotlin and Swift hosts can set initial group admins when they create a group.
+  Omitting the option leaves the creator as the sole admin.
+
 ## 0.20.0 - 2026-12-01
 
 ### Breaking changes

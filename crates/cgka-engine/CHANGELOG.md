@@ -2,6 +2,38 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.21.0 - 2026-12-04
+
+### Breaking changes
+
+- `OpenMlsReplayObservation::ApplicationProcessed::retention` is now `Option<AppMessageRetentionDecision>` instead of
+  `AppMessageRetentionDecision`, matching direct ingest when a late application's historical source-epoch anchor is
+  unavailable rather than substituting the tip epoch's retention policy (#2419).
+
+### Added
+
+- Add `Engine::stored_outbound_welcome_outcomes` and `Engine::sent_welcome_publish_holds` to read Welcome states, deadlines, and publication holds with batched Welcome and origin-commit lookups.
+- `key_package_member_id` names the account a transported KeyPackage belongs to: the recipient of the Welcome that adds it.
+
+### Changed
+
+- A group creation awaits nothing between writing its MLS state and making it canonical: the Welcome size check it runs is synchronous (mdk#3499).
+- Loaded `MlsGroup`s are now cached per group: a write to one group's OpenMLS state no longer evicts every other group, and the cache evicts its least recently used entry at its 32-group cap instead of clearing itself. Rollbacks, snapshot restores and commits from other connections still invalidate every group.
+- Reading member leaves (capability, credential and account-proof checks, Welcome and commit validation, conformance snapshots) borrows them from the loaded ratchet tree instead of round-tripping the exported tree through a JSON value.
+- Candidate-branch replay looks up each path's extending commits by source epoch and groups pending messages once per search; branch selection scores each candidate once. Selection, tie-breaking and replay budget accounting are unchanged.
+- KeyPackage metadata, device-tag and capability checks on one package decode and verify it once.
+
+### Fixed
+
+- Group disband settlement, disband requests, and local group termination now clear group runtime shadow state without leaking entries across groups or touching unrelated sibling groups.
+- Transient errors in `reingest_deferred_peel_row` now schedule confirmation and convergence replay so `Retryable` raw transport rows are not orphaned.
+- Strict-cutover replay of legacy `Proposal::Add` now matches direct-ingest rejection (`MessageState::Failed`, `AuditEventKind::Rejection`, and `IngestOutcome::Rejected`) without poisoning valid sibling commits at the same epoch.
+- `prepare_queued_outbound_intent` now generates collision-free queued intent IDs using cryptographic entropy plus live-queue disambiguation.
+- OpenMLS replay, canonical convergence apply, and background canonical application drain now resolve message
+  retention from each application's authenticated source epoch (tracking in-pass epoch transitions and pre-capturing
+  late source-epoch metadata from retained anchors even when no new commits merge) and emit `None` when the
+  historical anchor has been pruned (#2419).
+
 ## 0.20.0 - 2026-12-01
 
 ### Breaking changes
