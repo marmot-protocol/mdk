@@ -632,7 +632,7 @@ mod tests {
     }
 
     /// A directory at the secret's path fails the write after the temp file
-    /// holds the secret, and a handle kept on that temp file reads it back.
+    /// holds the secret; a handle kept on that temp file then reads only zeros.
     #[test]
     fn failed_secret_atomic_write_scrubs_temp_before_unlink() {
         let root = tempfile::tempdir().unwrap();
