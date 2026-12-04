@@ -71,8 +71,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   ANDROID_NDK_VERSION: 27.2.12479018
   # The workspace test jobs leave out the suites that have their own jobs:
-  # `wn-cli::cli` (cli-e2e) and `marmot-app::relay_runtime` (relay-runtime).
-  WORKSPACE_FILTER: not (package(marmot-app) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
+  # `wn-cli::cli` (cli-e2e) and `marmot-app-tests::relay_runtime` (relay-runtime).
+  WORKSPACE_FILTER: not (package(marmot-app-tests) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
 
 jobs:
   archive-layout-experiment:
@@ -1208,7 +1208,7 @@ jobs:
           cargo test -p marmot-app --features "$features" --lib backend_maintenance_collects --locked
           cargo test -p marmot-app --features "$features" --lib runtimes_from_one_app_share --locked
           cargo test -p marmot-app --features "$features" --lib observed_operations:: --locked
-          cargo test -p marmot-app --features "$features" --test relay_telemetry_otlp --locked
+          cargo test -p marmot-app-tests --features "$features" --test relay_telemetry_otlp --locked
           cargo test -p marmot-uniffi --features "$features" --lib --locked -- telemetry::tests \
             chat_list_row_matches_full_list_and_stays_independent_of_chat_count \
             existing_direct_conversation_lookup_is_keyed_and_independent_of_unrelated_chats \
@@ -1416,10 +1416,10 @@ jobs:
           shared-key: relay-runtime
 
       - name: Verify relay runtime shard coverage
-        run: bash scripts/check_ci_partitions.sh count:2 -p marmot-app --test relay_runtime --test app --features test-policy-overrides --locked --profile ci -E 'binary(relay_runtime)'
+        run: bash scripts/check_ci_partitions.sh count:2 -p marmot-app-tests --test relay_runtime --test app --features test-policy-overrides --locked --profile ci -E 'binary(relay_runtime)'
 
       - name: Archive relay runtime tests
-        run: python3 scripts/ci_runner.py run relay-runtime-build -- cargo nextest archive -p marmot-app --test relay_runtime --test app --features test-policy-overrides --locked --profile ci --archive-file tests.tar.zst
+        run: python3 scripts/ci_runner.py run relay-runtime-build -- cargo nextest archive -p marmot-app-tests --test relay_runtime --test app --features test-policy-overrides --locked --profile ci --archive-file tests.tar.zst
 
       - name: Verify and describe test archive
         run: python3 scripts/ci_runner.py manifest tests.tar.zst

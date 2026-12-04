@@ -860,11 +860,11 @@ impl RuntimeSharedServices {
                 crate::RelayTelemetryExporter::new(&self.relay_plane, config, permit)
             {
                 let shutdown = self.lifecycle.subscribe_shutdown();
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let handle = executor.spawn(
                     exporter.run_with_app_performance(shutdown, self.app_performance_telemetry()),
                 );
-                #[cfg(not(feature = "app-performance-telemetry"))]
+                #[cfg(not(any(test, feature = "app-performance-telemetry")))]
                 let handle = executor.spawn(exporter.run(shutdown));
                 *self
                     .relay_telemetry_exporter
@@ -7071,7 +7071,7 @@ impl MarmotAppRuntime {
         self.accounts
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::Runtime)
             .await;
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         self.shared
             .local_submission_queue
             .lock()
@@ -7215,7 +7215,7 @@ impl MarmotAppRuntime {
         self.accounts
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::App)
             .await;
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         self.shared
             .local_submission_queue
             .lock()
@@ -7821,7 +7821,7 @@ impl AccountManager {
                     // Secret cleanup may fail after the live-directory rename.
                     // Cancel only a confirmed removal, including that case;
                     // pre-commit and ambiguous failures retain live-row timing.
-                    #[cfg(feature = "app-performance-telemetry")]
+                    #[cfg(any(test, feature = "app-performance-telemetry"))]
                     self.shared
                         .local_submission_queue
                         .lock()
@@ -7965,7 +7965,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .reset_incomplete_setup_preserving_credential(&account.label);
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 if removed.is_ok()
                     || matches!(
                         self.app.account_home().account(&account.label),
@@ -8485,10 +8485,10 @@ impl AccountManager {
                         self.app.account_open_progress(&account.label),
                     );
                     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-                    #[cfg(feature = "app-performance-telemetry")]
+                    #[cfg(any(test, feature = "app-performance-telemetry"))]
                     let unit =
                         WorkerUnitGauge::recording(self.shared.observer.performance().clone());
-                    #[cfg(not(feature = "app-performance-telemetry"))]
+                    #[cfg(not(any(test, feature = "app-performance-telemetry")))]
                     let unit = WorkerUnitGauge::default();
                     let (commands, command_rx) = WorkerCommands::host_channel(8, unit.clone());
                     let tasks = account_worker::WorkerTaskScope::new();
@@ -10461,7 +10461,7 @@ impl AccountManager {
 
     pub async fn shutdown(&self) {
         self.shared.lifecycle().begin_shutdown();
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         self.shared
             .local_submission_queue
             .lock()

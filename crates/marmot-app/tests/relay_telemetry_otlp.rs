@@ -5,7 +5,7 @@
 //! asserts the push lands as an `application/x-protobuf` POST to `/v1/metrics`
 //! with a non-empty OTLP body. The protobuf *contents* are unit-tested in the
 //! crate; this test covers the wire transport.
-#![cfg(feature = "otlp-export")]
+#![cfg(marmot_app_feature = "otlp-export")]
 
 use std::time::Duration;
 

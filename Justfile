@@ -145,20 +145,20 @@ test-timing-ratchet *args:
 # stable `MDK_BENCH ...` lines separating chat-projection readiness from full
 # account-command readiness. Release profile so timings reflect shipped code.
 bench-startup:
-    cargo test --release -p marmot-app --test app -- startup_scaling:: --ignored --nocapture --test-threads=1
+    cargo test --release -p marmot-app-tests --test app -- startup_scaling:: --ignored --nocapture --test-threads=1
 
 # Create-DM scaling benchmark: cold-starts an account holding 300 and 1000
 # existing chats, times fresh one-peer DM creation, and prints stable
 # `MDK_BENCH ...` lines with group-create stage averages.
 bench-create-direct-message:
-    cargo test --release -p marmot-app --test app -- create_dm_scaling:: --ignored --nocapture --test-threads=1
+    cargo test --release -p marmot-app-tests --test app -- create_dm_scaling:: --ignored --nocapture --test-threads=1
 
 # Founding-image critical-path benchmark (mdk#1485): reports no-image,
 # typical-image, exact byte-limit, and stalled-Blossom rows. The successful
 # rows include the prior serialized-path model and the new canonical-create
 # response boundary as stable `MDK_BENCH ...` fields.
 bench-group-image-create:
-    cargo test --release -p marmot-app --test app -- group_image_create:: --ignored --nocapture --test-threads=1
+    cargo test --release -p marmot-app-tests --test app -- group_image_create:: --ignored --nocapture --test-threads=1
 
 # Storage-format v1 -> v2 operational benchmark (mdk#1414). Builds a
 # file-backed schema-v46 database with legacy Welcome-heavy rows, samples the

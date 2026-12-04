@@ -1,0 +1,78 @@
+[package]
+name = "marmot-app-tests"
+description = "marmot-app's integration tests, split out so the library's unit-test build need not wait for the full library build."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+autotests = false
+autobins = false
+autoexamples = false
+autobenches = false
+
+# These only enable marmot-app's features. The tests gate on what the linked
+# marmot-app was built with (`cfg(marmot_app_feature = ...)`, set by build.rs),
+# so a feature enabled elsewhere in the build, such as
+# `wn-cli/test-policy-overrides`, still selects the matching tests.
+[features]
+test-policy-overrides = ["marmot-app/test-policy-overrides"]
+otlp-export = ["marmot-app/otlp-export"]
+product-analytics-export = ["marmot-app/product-analytics-export"]
+# Always on through the dev-dependency below; declared so CI can pass one
+# feature list to both marmot-app and this package.
+app-performance-telemetry = ["marmot-app/app-performance-telemetry"]
+
+# marmot-app is also a normal dependency, without features: build.rs reads its
+# `links` metadata, which Cargo passes only along normal dependency edges.
+# Everything with test features stays a dev-dependency, so a plain
+# `cargo build --workspace` does not unify them into the binaries it builds.
+[dependencies]
+marmot-app.workspace = true
+
+[dev-dependencies]
+marmot-app = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
+base64.workspace = true
+cgka-engine.workspace = true
+cgka-traits.workspace = true
+fs-private.workspace = true
+futures.workspace = true
+hex.workspace = true
+image.workspace = true
+keyring-core.workspace = true
+marmot-account.workspace = true
+marmot-forensics.workspace = true
+marmot-observability = { workspace = true, features = ["test-support"] }
+marmot-session = { workspace = true, features = ["test-support"] }
+media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
+nostr.workspace = true
+nostr-directory = { workspace = true, features = ["test-support"] }
+nostr-relay-builder.workspace = true
+nostr-sdk.workspace = true
+opentelemetry-proto.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sonar-stickers.workspace = true
+storage-sqlite = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "io-util", "test-util"] }
+tokio-tungstenite.workspace = true
+transport-nostr = { workspace = true, features = ["test-support"] }
+transport-nostr-adapter = { workspace = true, features = ["sdk"] }
+transport-nostr-peeler.workspace = true
+url.workspace = true
+zeroize.workspace = true
+workspace-hack.workspace = true
+
+[[test]]
+name = "app"
+path = "app/main.rs"
+
+[[test]]
+name = "relay_runtime"
+path = "relay_runtime.rs"
+
+[[test]]
+name = "relay_telemetry_otlp"
+path = "relay_telemetry_otlp.rs"

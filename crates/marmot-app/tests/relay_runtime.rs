@@ -19,7 +19,7 @@ use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MARMOT_APP_EVENT_KIND_R
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::{GroupId, TransportEndpoint};
 use marmot_account::{AccountHome, AccountHomeError, AccountSecretStore, KeychainSecretStore};
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 use marmot_app::AccountKeyPackageLocalState;
 use marmot_app::audit_otlp_sender::AuditOtlpSender;
 use marmot_app::{
@@ -49,15 +49,15 @@ use transport_nostr_adapter::{
 };
 use transport_nostr_peeler::{NOSTR_GROUP_CONTENT_MIN_LEN, NostrTransportEvent};
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 const AUDIT_TRACKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(not(feature = "test-policy-overrides"))]
+#[cfg(not(marmot_app_feature = "test-policy-overrides"))]
 const AUDIT_TRACKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn use_fast_audit_batches(runtime: &MarmotAppRuntime) {
-    #[cfg(feature = "test-policy-overrides")]
+    #[cfg(marmot_app_feature = "test-policy-overrides")]
     runtime.set_audit_log_batch_window_for_test(Duration::ZERO);
-    #[cfg(not(feature = "test-policy-overrides"))]
+    #[cfg(not(marmot_app_feature = "test-policy-overrides"))]
     let _ = runtime;
 }
 
@@ -731,11 +731,11 @@ fn install_mock_keyring() {
 
 /// Rejects kind-445 group messages while armed. Lets a test accept setup
 /// traffic normally, then fail exactly one member's outbound publish window.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[derive(Debug)]
 struct RejectGroupMessagesWhileArmed(Arc<AtomicBool>);
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 impl WritePolicy for RejectGroupMessagesWhileArmed {
     fn admit_event<'a>(
         &'a self,
@@ -1735,8 +1735,9 @@ fn sqlite_file_requires_key_for_test(path: &Path) -> bool {
         .is_err()
 }
 
-/// The account read-state oracle runs in marmot-app's integration tests,
-/// which link this crate without `cfg(test)`: their runner names the package.
+/// The account read-state oracle runs in marmot-app's integration tests (the
+/// `marmot-app-tests` package), which link this crate without `cfg(test)`:
+/// their runner names the package and `oracle::enabled` accepts that name.
 /// `marmot-uniffi`'s `read_state_oracle_stays_off_in_downstream_tests` is the
 /// other half (mdk#3273).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3231,7 +3232,7 @@ async fn account_key_packages_reports_durable_ownership_merges_relay_echo_and_su
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 async fn local_account_key_packages_are_readable_while_startup_is_held() {
     storage_sqlite::relax_storage_for_test_process();
     async fn read_while_startup_is_held(
@@ -4646,7 +4647,7 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 async fn app_runtime_serves_member_reads_during_scheduled_convergence() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
@@ -4750,7 +4751,7 @@ async fn app_runtime_serves_member_reads_during_scheduled_convergence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 async fn app_runtime_serves_member_reads_before_initial_catch_up_completes() {
     // Regression: the account worker must answer read commands as soon as the
     // session is hydrated, WITHOUT blocking on the initial relay catch-up. On
@@ -8611,7 +8612,7 @@ async fn app_runtime_chat_and_group_state_subscriptions_stream_projection_update
 /// move bob's durable row from the old name to the new one, and the
 /// subscription must update within 5s, well before scheduled convergence can
 /// provide an alternate broadcasting seam.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_state_subscription_observes_rename_applied_during_interleaved_send() {
     storage_sqlite::relax_storage_for_test_process();
@@ -8717,7 +8718,7 @@ async fn group_state_subscription_observes_rename_applied_during_interleaved_sen
 /// subscription assertion runs while the relay still rejects bob's publishes,
 /// so the queued-drain seam stays blocked and cannot deliver the rename on a
 /// build that drops send-applied events.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_state_subscription_observes_rename_applied_during_failed_send() {
     storage_sqlite::relax_storage_for_test_process();
@@ -9035,7 +9036,7 @@ where
 /// Witness a rename admitted at the receiver's current epoch before waiting
 /// out its cutoff. A completed best-effort catch-up and an unchanged title do
 /// not prove delivery. Passive reads leave the send as the only settling seam.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 async fn wait_for_retained_commit_cutoff(
     app: &MarmotApp,
     label: &str,
@@ -9077,7 +9078,7 @@ async fn wait_for_retained_commit_cutoff(
 /// Current chat-list row title for one group, read fresh from the projection
 /// (rebuilt on read after any state save). Used as the durable witness that a
 /// group-state commit has been applied locally.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 fn row_title(app: &MarmotApp, label: &str, group_id_hex: &str) -> Option<String> {
     app.chat_list_row(label, group_id_hex)
         .unwrap()
@@ -9085,7 +9086,7 @@ fn row_title(app: &MarmotApp, label: &str, group_id_hex: &str) -> Option<String>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 async fn accepted_disband_finishes_for_both_members_without_followup_commands() {
     storage_sqlite::relax_storage_for_test_process();
     let dir = tempfile::tempdir().unwrap();
@@ -14572,7 +14573,7 @@ async fn runtime_records_app_checkpoint_and_separate_broadcast_outcomes_for_rece
     runtime.shutdown().await;
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_shutdown_during_initial_sync_records_clean_audit_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -14625,7 +14626,7 @@ async fn explicit_shutdown_during_initial_sync_records_clean_audit_stop() {
     ));
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_shutdown_during_startup_hydration_records_clean_audit_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -14772,14 +14773,14 @@ async fn direct_roles(
     )
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 fn direct_options(disappearing_message_secs: u64) -> marmot_app::DirectConversationOptions {
     marmot_app::DirectConversationOptions {
         disappearing_message_secs,
     }
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 fn direct_retention(app: &MarmotApp, account_label: &str, group: &GroupId) -> u64 {
     app.group(account_label, &hex::encode(group.as_slice()))
         .unwrap()
@@ -14788,7 +14789,7 @@ fn direct_retention(app: &MarmotApp, account_label: &str, group: &GroupId) -> u6
         .disappearing_message_secs
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_start_is_shared() {
     use std::task::Poll;
@@ -14977,7 +14978,7 @@ async fn direct_reuse_preserves_roles() {
     runtime.shutdown().await;
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_retry_survives_restart() {
     storage_sqlite::relax_storage_for_test_process();
@@ -15228,7 +15229,7 @@ async fn create_group_detailed_returns_durable_emitted_chat_list_row() {
 /// mdk#1487: a process cut after the engine commit but before the sole app
 /// projection transaction is repaired from engine-authoritative group and
 /// Welcome state on restart.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_group_post_canonical_projection_crash_recovers_visibility_and_welcome() {
     storage_sqlite::relax_storage_for_test_process();
@@ -15432,7 +15433,7 @@ async fn invite_members_returns_before_blocked_welcome() {
 /// mdk#1803: group reads bypass queued mutations during Welcome fanout: they
 /// answer from the read state published before the fanout (mdk#3273 PR 4).
 /// After the queued mutation completes, fresh reads observe its result.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_deferred_during_startup_keeps_projection_reads_off_welcome_fanout() {
     let dir = tempfile::tempdir().unwrap();
@@ -15573,7 +15574,7 @@ async fn invite_deferred_during_startup_keeps_projection_reads_off_welcome_fanou
     drop(relay);
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 async fn invite_members_survives_injected_post_canonical_failure(config: MarmotAppConfig) {
     let dir = tempfile::tempdir().unwrap();
     let gate = BlockNextGiftWraps::new();
@@ -15644,7 +15645,7 @@ async fn invite_members_survives_injected_post_canonical_failure(config: MarmotA
 
 /// mdk#1451: an injected local-projection failure after confirm must not fail
 /// the caller or suppress the first Welcome attempt.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invite_members_returns_when_local_refresh_fails() {
     invite_members_survives_injected_post_canonical_failure(

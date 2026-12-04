@@ -3,7 +3,7 @@
 
 Team PRs compile nothing in CI, so this is the local stand-in for the Canary's
 workspace tests, scoped to what the change can break. It uses the Canary's
-feature set and runs `marmot-app`'s `relay_runtime` suite too. When `wn-cli` is
+feature set and runs `marmot-app-tests`' `relay_runtime` suite too. When `wn-cli` is
 affected it then runs `wn-cli`'s subprocess-heavy `cli` binary on its own, as
 CI's `CLI e2e` job does. It leaves out `cgka-conformance-simulator` (the
 land-change smoke and `just simulator-smoke` cover it).

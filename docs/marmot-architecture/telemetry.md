@@ -812,9 +812,9 @@ Focused checks for this surface:
 
 ```sh
 cargo test -p transport-nostr-adapter
-cargo test -p marmot-app
+cargo test -p marmot-app -p marmot-app-tests
 cargo test -p marmot-observability --features otlp-export --lib
-cargo test -p marmot-app --features otlp-export,app-performance-telemetry --test relay_telemetry_otlp
+cargo test -p marmot-app-tests --features otlp-export --test relay_telemetry_otlp
 just tracing-audit    # the tracing audit, built without the simulator crate
 ```
 

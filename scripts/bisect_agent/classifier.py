@@ -11,6 +11,7 @@ from .models import Bucket, ClassificationResult, FailureSignal, RunVerdict
 STRESS_FEATURES: dict[str, str] = {
     "cgka-engine": "test-policy-overrides,test-crash-hooks",
     "marmot-app": "test-policy-overrides",
+    "marmot-app-tests": "test-policy-overrides",
     "marmot-session": "test-policy-overrides",
     "wn-cli": "test-policy-overrides",
 }

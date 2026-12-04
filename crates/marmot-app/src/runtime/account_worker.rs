@@ -11,9 +11,9 @@ mod sign_in_reads;
 mod welcome_route_lookups;
 mod welcome_runs;
 
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 pub(crate) use read_queue::UnitKind;
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 use read_queue::run_as_account_worker;
 pub(crate) use read_queue::{
     HostCommandReceivers, QueuedCommand, ReadClass, ReadReply, WorkerCommands, WorkerInbox,
@@ -189,7 +189,7 @@ impl AccountStartupStage {
     }
 
     /// The runtime operation that carries this stage's spans.
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     pub(crate) const fn operation(self) -> RuntimeOp {
         match self {
             Self::Spawned => RuntimeOp::AccountStartupSpawned,
@@ -214,7 +214,7 @@ impl AccountStartupStage {
 /// startup that made none for its whole wait (mdk#3145).
 #[derive(Clone, Debug)]
 pub(crate) struct AccountStartupProgress {
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     telemetry: marmot_observability::PerformanceRecorder,
     state: Arc<Mutex<StartupStageState>>,
     account_open: Arc<AccountOpenProgress>,
@@ -243,7 +243,7 @@ impl AccountOpenProgress {
 #[derive(Debug)]
 struct StartupStageState {
     stage: AccountStartupStage,
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     span: StageSpan,
     stage_entered: TokioInstant,
 }
@@ -252,7 +252,7 @@ struct StartupStageState {
 #[derive(Debug)]
 pub(crate) struct StartupStalled;
 
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 #[derive(Debug, Default)]
 struct StageSpan {
     observation: Option<Observation>,
@@ -261,7 +261,7 @@ struct StageSpan {
     expired: bool,
 }
 
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 impl StageSpan {
     fn end(&mut self, outcome: TelemetryOutcome) {
         if let Some(observation) = self.observation.take() {
@@ -274,7 +274,7 @@ impl StageSpan {
     }
 }
 
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 impl Drop for StageSpan {
     fn drop(&mut self) {
         self.end(TelemetryOutcome::Cancelled);
@@ -288,20 +288,20 @@ impl AccountStartupProgress {
         telemetry: &marmot_observability::PerformanceRecorder,
         account_open: Arc<AccountOpenProgress>,
     ) -> Self {
-        #[cfg(not(feature = "app-performance-telemetry"))]
+        #[cfg(not(any(test, feature = "app-performance-telemetry")))]
         let _ = telemetry;
         let stage = AccountStartupStage::Spawned;
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         let span = StageSpan {
             observation: Some(telemetry.observe(stage.operation())),
             expired: false,
         };
         Self {
-            #[cfg(feature = "app-performance-telemetry")]
+            #[cfg(any(test, feature = "app-performance-telemetry"))]
             telemetry: telemetry.clone(),
             state: Arc::new(Mutex::new(StartupStageState {
                 stage,
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 span,
                 stage_entered: TokioInstant::now(),
             })),
@@ -310,7 +310,7 @@ impl AccountStartupProgress {
     }
 
     pub(crate) fn enter(&self, stage: AccountStartupStage) {
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         let next = StageSpan {
             observation: Some(self.telemetry.observe(stage.operation())),
             expired: false,
@@ -318,7 +318,7 @@ impl AccountStartupProgress {
         let mut state = self.state();
         state.stage = stage;
         state.stage_entered = TokioInstant::now();
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         {
             let mut previous = std::mem::replace(&mut state.span, next);
             drop(state);
@@ -355,25 +355,25 @@ impl AccountStartupProgress {
     /// End the current stage's span: the worker signalled ready, or its open
     /// failed.
     pub(crate) fn finish(&self, outcome: TelemetryOutcome) {
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         {
             let mut span = std::mem::take(&mut self.state().span);
             span.end(outcome);
         }
-        #[cfg(not(feature = "app-performance-telemetry"))]
+        #[cfg(not(any(test, feature = "app-performance-telemetry")))]
         let _ = outcome;
     }
 
     /// Mark the ready-wait expired in the current stage and name it. The span
     /// stays in flight for as long as the worker's open is in that stage.
     pub(crate) fn expire(&self) -> AccountStartupStage {
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         {
             let mut state = self.state();
             state.span.expired = true;
             state.stage
         }
-        #[cfg(not(feature = "app-performance-telemetry"))]
+        #[cfg(not(any(test, feature = "app-performance-telemetry")))]
         {
             self.state().stage
         }
@@ -1164,7 +1164,7 @@ fn handle_startup_sync_command(
     deferred.push(DeferredStartupCommand::Command(Box::new(queued)));
 }
 
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 fn install_storage_telemetry(
     client: &AppClient,
     telemetry: &marmot_observability::PerformanceRecorder,
@@ -1218,12 +1218,12 @@ pub(crate) fn spawn_app_runtime_account_worker(
     startup_progress: AccountStartupProgress,
     shutdown: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     let telemetry = runtime.shared.observer.performance().clone();
     let worker = crate::client::boxed(move || {
         run_app_runtime_account_worker(runtime, commands, ready, startup_progress, shutdown)
     });
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     let worker = run_as_account_worker(telemetry, worker);
     tokio::spawn(worker)
 }
@@ -1345,7 +1345,7 @@ async fn run_app_runtime_account_worker(
             return;
         }
     };
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     install_storage_telemetry(&client, shared.observer.performance());
     client.runtime_telemetry = Some(shared.observer.performance().clone());
     client
@@ -2126,7 +2126,7 @@ async fn run_app_runtime_account_worker(
         if !client.has_pending_effect_projections()
             && let Some(turn) = recovery_runner.as_mut().and_then(SpawnedRunner::ready_turn)
         {
-            #[cfg(feature = "app-performance-telemetry")]
+            #[cfg(any(test, feature = "app-performance-telemetry"))]
             let _turn_unit = unit.time(UnitKind::RunnerTurn);
             let is_debt = turn.kind() == RunnerTurnKind::Debt;
             crate::client::boxed(|| {
@@ -3004,12 +3004,12 @@ async fn run_app_runtime_account_worker(
                 // delivery has been claimed, finish ingest + incidental
                 // publish + projection as one uncancelled worker operation;
                 // commands remain queued until that durable sequence lands.
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let delivery_started = matches!(&received, Ok(transport_nostr::AccountDeliveryReceive::Delivery(_)))
                     .then(PerformanceTimer::start);
                 // A delivery unit covers a received delivery or overflow, not
                 // a failed receive or the reconnect that follows a failure.
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let delivery_unit = received
                     .is_ok()
                     .then(|| unit.time(UnitKind::Delivery))
@@ -3040,7 +3040,7 @@ async fn run_app_runtime_account_worker(
                         Err(err)
                     }
                 };
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 if result.is_err() && let Some(started) = delivery_started {
                     shared.observer.performance().record(
                         AppPerformanceOperation::InboundDeliveryProjection,
@@ -3081,7 +3081,7 @@ async fn run_app_runtime_account_worker(
                         // invitation rows, which a recheck covers; a joined
                         // group's post-join history opened the unit already.
                         client.mark_read_state_recheck();
-                        #[cfg(feature = "app-performance-telemetry")]
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
                         if let Some(started) = delivery_started {
                             shared.observer.performance().record(
                                 AppPerformanceOperation::InboundDeliveryProjection,
@@ -3142,7 +3142,7 @@ async fn run_app_runtime_account_worker(
                         .await;
                     }
                     Err(err) => {
-                        #[cfg(feature = "app-performance-telemetry")]
+                        #[cfg(any(test, feature = "app-performance-telemetry"))]
                         drop(delivery_unit);
                         publish_app_runtime_account_error(
                             Emit::Quiescent(&client),
@@ -3294,7 +3294,7 @@ async fn run_app_runtime_account_worker(
                             reopen.finish_app(&reopened_result);
                             match reopened_result {
                                 Ok(mut reopened) => {
-                                    #[cfg(feature = "app-performance-telemetry")]
+                                    #[cfg(any(test, feature = "app-performance-telemetry"))]
                                     install_storage_telemetry(&reopened, shared.observer.performance());
                                     reopened.runtime_telemetry = Some(shared.observer.performance().clone());
                                     reopened.history_recovery.set_recovery_credits(shared.recovery_credit_pool());
@@ -3477,7 +3477,7 @@ async fn run_app_runtime_account_worker(
             // An idle worker waits for the runner's next turn here; the
             // loop's top serves one per pass while other work is ready.
             turn = next_runner_turn(&mut recovery_runner), if !client.has_pending_effect_projections() => {
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let _turn_unit = unit.time(UnitKind::RunnerTurn);
                 #[cfg(test)]
                 client.note_read_state_runner_turn();
@@ -6536,7 +6536,7 @@ async fn handle_account_worker_command(
     let account_id_hex = context.account_id_hex;
     let account_label = context.account_label;
     let command = queued.take_up();
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     let command = {
         let mut command = command;
         command.read_dispatched();
@@ -8995,7 +8995,7 @@ async fn publish_next_local_submission(
 ) -> Option<Duration> {
     #[cfg(test)]
     tests::secondary_retry_scheduler_tests::record_drain(account_id_hex);
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     let queued;
     let submission = {
         // Account-local admission may be waiting on storage. Do not park this
@@ -9012,7 +9012,7 @@ async fn publish_next_local_submission(
         };
         match storage.app_storage().next_local_submission() {
             Ok(Some(submission)) => {
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 {
                     queued = shared
                         .local_submission_queue
@@ -9030,7 +9030,7 @@ async fn publish_next_local_submission(
             Err(_) => return read_failed,
         }
     };
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     if let Some(queued) = queued {
         queued.finish(shared.observer.performance());
     }

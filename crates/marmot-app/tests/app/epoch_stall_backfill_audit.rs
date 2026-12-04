@@ -953,7 +953,7 @@ async fn a_clean_recovery_reported_as_a_passage_ends_the_arm_run() {
 /// completed delivery immediately before it. The escalation belongs to N's
 /// persisted boundary and therefore travels in the error's completed prefix
 /// when N+1 fails before ingest.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escalation_from_completed_delivery_survives_later_sync_failure() {
     let dir_bob = tempfile::tempdir().unwrap();
@@ -999,7 +999,7 @@ async fn escalation_from_completed_delivery_survives_later_sync_failure() {
     assert_eq!(escalation.arms, ESCALATION_ARM_THRESHOLD as u32);
 }
 
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compatibility_sync_retains_escalation_after_failure() {
     let dir_bob = tempfile::tempdir().unwrap();
@@ -1061,7 +1061,7 @@ async fn compatibility_sync_retains_escalation_after_failure() {
 /// A failed app-projection checkpoint excludes that batch's message/join
 /// outputs, but it must not discard the one-shot escalation raised by a durable
 /// engine outcome in the same batch.
-#[cfg(feature = "test-policy-overrides")]
+#[cfg(marmot_app_feature = "test-policy-overrides")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escalation_survives_failed_projection_checkpoint() {
     let dir_bob = tempfile::tempdir().unwrap();

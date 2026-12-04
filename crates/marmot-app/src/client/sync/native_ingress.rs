@@ -89,10 +89,10 @@ impl AppClient {
         &mut self,
         unit: Option<&crate::runtime::account_worker::WorkerUnitGauge>,
     ) -> Result<bool, AppError> {
-        #[cfg(not(feature = "app-performance-telemetry"))]
+        #[cfg(not(any(test, feature = "app-performance-telemetry")))]
         let _ = unit;
         let mut progressed = false;
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         let mut _delivery_unit = None;
         let mut inventory = super::InventoryBatch::default();
         for _ in 0..MAX_NATIVE_ADMISSION_PER_TURN {
@@ -102,7 +102,7 @@ impl AppClient {
             {
                 break;
             }
-            #[cfg(feature = "app-performance-telemetry")]
+            #[cfg(any(test, feature = "app-performance-telemetry"))]
             if !progressed {
                 _delivery_unit = unit
                     .and_then(|unit| unit.time(crate::runtime::account_worker::UnitKind::Delivery));

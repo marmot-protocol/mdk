@@ -61,6 +61,7 @@ MAX_SAMPLES = 5
 STRESS_FEATURES = {
     "cgka-engine": "test-policy-overrides,test-crash-hooks",
     "marmot-app": "test-policy-overrides",
+    "marmot-app-tests": "test-policy-overrides",
     "marmot-session": "test-policy-overrides",
     "wn-cli": "test-policy-overrides",
 }
