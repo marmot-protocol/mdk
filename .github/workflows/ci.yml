@@ -2,8 +2,10 @@ name: CI
 
 # Team pull requests run a fast static gate:
 # verified commit signatures, formatting, static/contract gates, cargo-audit,
-# and commit-trailer checks (advisory except the `just dependents-nextest`
-# record). Changes to binding inputs also generate the C header and references.
+# and commit-trailer checks (enforcing Local-Checks, Local-Review,
+# Release-Impact, and changelog.d consistency on every PR, plus
+# `just dependents-nextest` on team fast PRs). Changes to binding inputs also
+# generate the C header and references.
 # External/fork pull requests, `ci:full`
 # pull requests, `workflow_dispatch`, and `workflow_call` runs execute the full
 # CI matrix (`.github/CODEOWNERS` auto-requests owners for visibility on `.github/`
@@ -320,8 +322,10 @@ jobs:
           if-no-files-found: error
 
       - name: PR commit trailers
-        # Advisory, except on team PRs (fast mode, no compile here) a Rust crate
-        # change must record `just dependents-nextest` in `Local-Checks:`.
+        # Enforce Local-Checks, Local-Review, Release-Impact, and changelog
+        # consistency on every PR; require `just dependents-nextest` in
+        # Local-Checks on team fast PRs (where CI skips Rust tests), and keep
+        # it advisory on full-CI PRs (`ci:full` and external/fork PRs).
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -330,10 +334,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
-            # Never empty: bash 3.2 (macOS) rejects an empty "${array[@]}" under `set -u`.
-            args=(--advisory --base "$BASE_SHA" --head "$HEAD_SHA")
-            if [[ "$CI_MODE" == fast ]]; then
-              args+=(--enforce-dependents)
+            args=(--base "$BASE_SHA" --head "$HEAD_SHA")
+            if [[ "$CI_MODE" != fast ]]; then
+              args+=(--advisory-dependents)
             fi
             python3 scripts/check_pr_trailers.py "${args[@]}"
           fi

@@ -343,23 +343,28 @@ class PrTrailerTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertNotIn("release-impact", parsed)
 
-    def test_cli_strict_vs_advisory_mode(self) -> None:
+    def test_cli_enforces_required_trailers_and_fails_closed(self) -> None:
         tmp, repo, base = self.make_repo()
         try:
             head = self.commit_file(repo, "a.txt", "1", "Missing trailers")
-            stderr = io.StringIO()
-            with redirect_stderr(stderr):
-                code = trailers.main(["--root", str(repo), "--base", base, "--head", head])
-            self.assertEqual(code, 1)
-            self.assertIn("missing required trailer", stderr.getvalue())
+            for extra in ([], ["--advisory-dependents"]):
+                with self.subTest(case="missing-trailers", extra=extra):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        code = trailers.main(["--root", str(repo), "--base", base, "--head", head, *extra])
+                    self.assertEqual(code, 1)
+                    self.assertIn("::error title=PR trailers::", stdout.getvalue())
+                    self.assertIn("missing required trailer", stderr.getvalue())
 
-            stdout = io.StringIO()
-            with redirect_stdout(stdout):
-                code = trailers.main(
-                    ["--root", str(repo), "--base", base, "--head", head, "--advisory"]
-                )
-            self.assertEqual(code, 0)
-            self.assertIn("::warning title=PR trailers::", stdout.getvalue())
+                with self.subTest(case="invalid-range", extra=extra):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        code = trailers.main(
+                            ["--root", str(repo), "--base", base, "--head", "refs/heads/does-not-exist", *extra]
+                        )
+                    self.assertEqual(code, 1)
+                    self.assertIn("::error title=PR trailers::", stdout.getvalue())
+                    self.assertIn("failed to inspect", stderr.getvalue())
         finally:
             tmp.cleanup()
 
@@ -395,17 +400,53 @@ class PrTrailerTests(unittest.TestCase):
                         content = "changed\n"
                     head = self.commit_file(repo, path, content, f"Change\n\nLocal-Checks: {checks}\n{rest}")
                     args = ["--root", str(repo), "--base", base, "--head", head]
+                    strict_out, strict_err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(strict_out), redirect_stderr(strict_err):
+                        strict = trailers.main(args)
+                    adv_out, adv_err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(adv_out), redirect_stderr(adv_err):
+                        advisory_deps = trailers.main([*args, "--advisory-dependents"])
+                    if recorded:
+                        self.assertEqual((strict, advisory_deps), (0, 0), strict_err.getvalue() + adv_err.getvalue())
+                        self.assertIn("pr-trailers: OK", strict_out.getvalue())
+                        self.assertIn("pr-trailers: OK", adv_out.getvalue())
+                        self.assertNotIn("::warning", strict_out.getvalue())
+                        self.assertNotIn("::error", strict_out.getvalue())
+                        self.assertNotIn("::warning", adv_out.getvalue())
+                        self.assertNotIn("::error", adv_out.getvalue())
+                    else:
+                        self.assertEqual((strict, advisory_deps), (1, 0))
+                        self.assertIn("::error title=PR trailers::", strict_out.getvalue())
+                        self.assertIn("just dependents-nextest", strict_err.getvalue())
+                        self.assertIn("::warning title=PR trailers::", adv_out.getvalue())
+                        self.assertIn("just dependents-nextest", adv_out.getvalue())
+                        self.assertIn("pr-trailers: OK", adv_out.getvalue())
+
+            # A crate change missing Local-Review or Release-Impact still fails under
+            # --advisory-dependents while warning about the missing dependents-nextest record.
+            for missing_key, rest in (
+                ("Local-Review:", "Release-Impact: none\n"),
+                ("Release-Impact:", "Local-Review: human\n"),
+            ):
+                with self.subTest(missing_key=missing_key):
+                    git(repo, "checkout", "-q", "-B", "missing-trailer-crate", base)
+                    head = self.commit_file(
+                        repo,
+                        "crates/app/src/lib.rs",
+                        "missing trailer\n",
+                        f"Change\n\nLocal-Checks: cargo fmt\n{rest}",
+                    )
                     out, err = io.StringIO(), io.StringIO()
                     with redirect_stdout(out), redirect_stderr(err):
-                        strict = trailers.main(args)
-                        advisory = trailers.main([*args, "--advisory"])
-                        enforced = trailers.main([*args, "--advisory", "--enforce-dependents"])
-                    if recorded:
-                        self.assertEqual((strict, advisory, enforced), (0, 0, 0), err.getvalue() + out.getvalue())
-                    else:
-                        self.assertEqual((strict, advisory, enforced), (1, 0, 1))
-                        self.assertIn("just dependents-nextest", err.getvalue())
-                        self.assertIn("::error title=PR trailers::", out.getvalue())
+                        code = trailers.main(
+                            ["--root", str(repo), "--base", base, "--head", head, "--advisory-dependents"]
+                        )
+                    self.assertEqual(code, 1)
+                    self.assertIn("::warning title=PR trailers::", out.getvalue())
+                    self.assertIn("just dependents-nextest", out.getvalue())
+                    self.assertIn("::error title=PR trailers::", out.getvalue())
+                    self.assertIn(missing_key, out.getvalue())
+                    self.assertIn(missing_key, err.getvalue())
         finally:
             tmp.cleanup()
 

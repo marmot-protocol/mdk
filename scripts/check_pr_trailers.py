@@ -21,10 +21,10 @@ Landed-commit contract (for Stage 3 release tooling reading `master`):
 PR cross-checks (against the branch's merge-base with `base`):
   - A change to a Rust workspace crate (or a shared build input) requires
     `Local-Checks:` to record `just dependents-nextest` (land-change step 2),
-    except an automated Bisect Agent revert. `--enforce-dependents` makes this
-    one check block in `--advisory` mode; Required CI passes it only on team
-    PRs in fast mode, since `ci:full` PRs (release metadata PRs among them) run
-    the tests in CI.
+    except an automated Bisect Agent revert. `--advisory-dependents` downgrades
+    only this check to a warning for full-CI PRs (`CI_MODE != fast`, including
+    `ci:full` release/promotion PRs and external/fork PRs), which run the full
+    Rust CI test matrix.
   - Any added or modified `changelog.d/<slug>.md` with a `### Breaking changes`
     section requires `Release-Impact: minor`.
   - Any added or modified `changelog.d/<slug>.md` with other sections forbids
@@ -290,14 +290,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base", default="origin/master", help="base commit or ref")
     parser.add_argument("--head", default="HEAD", help="head commit or ref")
     parser.add_argument(
-        "--advisory",
+        "--advisory-dependents",
         action="store_true",
-        help="emit GitHub Actions warnings instead of failing (Phase 0-2 rollout mode)",
-    )
-    parser.add_argument(
-        "--enforce-dependents",
-        action="store_true",
-        help="with --advisory, still fail when a crate change does not record `just dependents-nextest`",
+        help=(
+            "downgrade missing `just dependents-nextest` to a warning for full-CI PRs "
+            "while keeping trailer and changelog checks strict"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -306,31 +304,18 @@ def main(argv: list[str] | None = None) -> int:
         dependents_errors = validate_dependents_tests(args.root, args.base, args.head)
     except subprocess.CalledProcessError as exc:
         msg = f"pr-trailers: failed to inspect {args.base}..{args.head}: {exc}"
-        if args.advisory:
-            print(f"::warning title=PR trailers::{msg}")
-            return 0
+        print(f"::error title=PR trailers::{msg}")
         print(msg, file=sys.stderr)
         return 1
 
-    if args.advisory:
-        enforced = dependents_errors if args.enforce_dependents else []
-        warnings = errors + ([] if args.enforce_dependents else dependents_errors)
-        for err in warnings:
-            print(f"::warning title=PR trailers::{err}")
+    warnings = dependents_errors if args.advisory_dependents else []
+    enforced = list(errors) + ([] if args.advisory_dependents else dependents_errors)
+
+    for err in warnings:
+        print(f"::warning title=PR trailers::{err}")
+    if enforced:
         for err in enforced:
             print(f"::error title=PR trailers::{err}")
-            print(f"pr-trailers: {err}", file=sys.stderr)
-        if enforced:
-            return 1
-        if warnings:
-            print(
-                f"pr-trailers: {len(warnings)} advisory warning(s) "
-                "(enforcement starts in Phase 3; see AGENTS.md)"
-            )
-            return 0
-    errors += dependents_errors
-    if errors:
-        for err in errors:
             print(f"pr-trailers: {err}", file=sys.stderr)
         return 1
 

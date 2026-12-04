@@ -16,8 +16,9 @@ description: >-
 Your machine is the only place this change is built and tested before it
 reaches `master` for most changes. Team PR CI (`Required CI`) runs static checks:
 commit signatures, formatting, static contracts, `cargo-audit`, and commit
-trailers (advisory, except that a Rust crate change must record `just
-dependents-nextest`). Binding inputs also trigger C header and reference generation.
+trailers (enforcing `Local-Checks:`, `Local-Review:`, `Release-Impact:`, and
+`changelog.d/` consistency on every PR, plus `just dependents-nextest` on team
+fast PRs). Binding inputs also trigger C header and reference generation.
 There is no merge queue, and `master`
 requires only `Required CI`, signed commits, and a branch that is up
 to date with `master`. A ready PR that goes green can be merged a minute later
@@ -278,9 +279,9 @@ less often, rebase onto `origin/master` before the final round.
 **Trailers.** Once both seats say `VERDICT: merge`, amend the signed tip
 commit message (`git commit --amend -S`, preserving `HEAD^{tree}`) to record
 `Local-Checks:` and `Local-Review:` while keeping the reviewed
-`Release-Impact:` unchanged, then verify with `just pr-trailers-check`. The
-CI trailer check is advisory apart from the `just dependents-nextest` record;
-for you all of it is required.
+`Release-Impact:` unchanged, then verify with `just pr-trailers-check`. `Required CI`
+enforces these trailers on every PR (with `just dependents-nextest` required
+on team fast PRs and advisory on `ci:full` / external PRs).
 
 ```text
 Local-Checks: <commands run locally>

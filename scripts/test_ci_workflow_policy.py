@@ -1660,7 +1660,7 @@ sha256sum() { shasum -a 256 "$@"; }
             self.assertFalse((Path(tmp) / "cargo-nextest-0.9.132").exists())
             self.assertFalse((Path(tmp) / "path").exists())
 
-    def test_pr_trailer_contract_and_advisory_step_resolve_pr_refs(self):
+    def test_pr_trailer_contract_and_enforced_step_resolve_pr_refs(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         changes = workflow.split("\n  changes:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
         rust_format = workflow.split("\n  rust-format:\n", 1)[1].split("\n  rust-audit:\n", 1)[0]
@@ -1669,9 +1669,11 @@ sha256sum() { shasum -a 256 "$@"; }
 
         script = workflow_step("ci.yml", "PR commit trailers")
         self.assertIn('python3 scripts/check_pr_trailers.py "${args[@]}"', script)
-        # Team PRs (fast mode) must fail when a crate change skips `just dependents-nextest`,
-        # so the step may not swallow the script's exit status.
-        self.assertIn('if [[ "$CI_MODE" == fast ]]; then\n    args+=(--enforce-dependents)', script)
+        # Team PRs (fast mode) enforce `just dependents-nextest`, while full-CI runs
+        # downgrade only that check and enforce every trailer and changelog check on all PRs.
+        self.assertIn('if [[ "$CI_MODE" != fast ]]; then\n    args+=(--advisory-dependents)', script)
+        self.assertNotIn("--advisory ", script)
+        self.assertNotIn("--enforce-dependents", script)
         self.assertNotIn("|| echo", script)
         self.assertNotIn("${{", script)
 
@@ -1747,7 +1749,10 @@ sha256sum() { shasum -a 256 "$@"; }
                 "Release-Impact: none\n",
             )
             crate_head = git("rev-parse", "HEAD")
-            for mode, expected in (("fast", 1), ("full", 0)):
+            for mode, expected, marker in (
+                ("fast", 1, "::error title=PR trailers::"),
+                ("full", 0, "::warning title=PR trailers::"),
+            ):
                 with self.subTest(mode=mode):
                     run = subprocess.run(
                         ["bash", "-c", script],
@@ -1758,7 +1763,52 @@ sha256sum() { shasum -a 256 "$@"; }
                         text=True,
                     )
                     self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                    self.assertIn(marker, run.stdout)
                     self.assertIn("just dependents-nextest", run.stdout)
+
+            # Missing trailers or changelog/Release-Impact mismatches fail in both fast and full modes.
+            git("checkout", "-b", "missing-trailers-branch", base_sha)
+            (repo / "note.txt").write_text("bad\n")
+            git("add", "note.txt")
+            git("commit", "-m", "Missing trailers")
+            bad_head = git("rev-parse", "HEAD")
+            for mode in ("fast", "full"):
+                with self.subTest(case="missing-trailers", mode=mode):
+                    run = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=repo,
+                        env={**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base_sha,
+                             "HEAD_SHA": bad_head, "CI_MODE": mode},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn("::error title=PR trailers::", run.stdout)
+
+            git("checkout", "-b", "changelog-mismatch-branch", base_sha)
+            (repo / "changelog.d").mkdir(exist_ok=True)
+            (repo / "changelog.d/breaking.md").write_text("### Breaking changes\n\n- Break.\n")
+            git("add", "changelog.d/breaking.md")
+            git(
+                "commit", "-m",
+                "Breaking change\n\n"
+                "Local-Checks: docs-only\n"
+                "Local-Review: human\n"
+                "Release-Impact: patch\n",
+            )
+            mismatch_head = git("rev-parse", "HEAD")
+            for mode in ("fast", "full"):
+                with self.subTest(case="changelog-mismatch", mode=mode):
+                    run = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=repo,
+                        env={**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base_sha,
+                             "HEAD_SHA": mismatch_head, "CI_MODE": mode},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn("::error title=PR trailers::", run.stdout)
 
 
 class CanaryWorkflowPolicyTests(unittest.TestCase):
