@@ -2228,6 +2228,16 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                 self.assertEqual(gate.returncode == 0, gate_ok)
 
 
+def _workflow_job_blocks(rel_path: str) -> dict[str, str]:
+    workflow = (ROOT / rel_path).read_text()
+    jobs_section = workflow.split("\njobs:\n", 1)[1]
+    return {
+        block.split(":\n", 1)[0]: block
+        for block in re.split(r"(?m)^  (?=[a-z0-9-]+:$)", jobs_section)
+        if ":\n" in block
+    }
+
+
 class SanitizersNightlyPolicyTests(unittest.TestCase):
     def test_sanitizers_nightly_is_scheduled_read_only_and_no_rust_cache(self) -> None:
         workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
@@ -2259,13 +2269,7 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
         # sanitizer job must install both `rust-src` (for `-Zbuild-std`) and
         # `llvm-tools-preview` (for `marmot-markdown/build.rs` sysroot `llvm-nm`/`llvm-objcopy`).
-        workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
-        jobs_section = workflow.split("\njobs:\n", 1)[1]
-        blocks = {
-            block.split(":\n", 1)[0]: block
-            for block in re.split(r"(?m)^  (?=[a-z0-9-]+:$)", jobs_section)
-            if ":\n" in block
-        }
+        blocks = _workflow_job_blocks(".github/workflows/sanitizers-nightly.yml")
         nightly_jobs = sorted(
             name for name, body in blocks.items() if re.search(r"(?m)^\s*cargo\s+\+nightly\b", body)
         )
@@ -2283,6 +2287,29 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
                     components.update(match.group(1).split(","))
                 self.assertIn("rust-src", components)
                 self.assertIn("llvm-tools-preview", components)
+
+
+class StorageFidelityNightlyPolicyTests(unittest.TestCase):
+    def test_non_relaxed_sqlcipher_installs_pinned_odin(self) -> None:
+        # `marmot-app-tests` pulls in `marmot-markdown`, whose build script requires
+        # the checksum-pinned Odin toolchain (`./.github/actions/setup-odin`).
+        sqlcipher_job = _workflow_job_blocks(".github/workflows/storage-fidelity-nightly.yml")[
+            "non-relaxed-sqlcipher"
+        ]
+        self.assertIn("marmot-app-tests", sqlcipher_job)
+        odin_idx = sqlcipher_job.find("uses: ./.github/actions/setup-odin")
+        nextest_idx = sqlcipher_job.find("cargo nextest run")
+        self.assertNotEqual(
+            odin_idx,
+            -1,
+            "non-relaxed-sqlcipher must install pinned Odin via ./.github/actions/setup-odin",
+        )
+        self.assertNotEqual(nextest_idx, -1)
+        self.assertLess(
+            odin_idx,
+            nextest_idx,
+            "./.github/actions/setup-odin must run before cargo nextest run",
+        )
 
 
 def _parse_workflow_yaml(paths: list[Path]) -> None:
