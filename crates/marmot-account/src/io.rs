@@ -281,11 +281,11 @@ pub(crate) fn write_private_json<T: Serialize>(
     value: &T,
 ) -> AccountHomeResult<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    write_file_atomically(path.as_ref(), &bytes, FileMode::Private)
+    write_file_atomically(path.as_ref(), &bytes, FileMode::Private, |_| {})
 }
 
 pub(crate) fn write_private_bytes(path: impl AsRef<Path>, bytes: &[u8]) -> AccountHomeResult<()> {
-    write_file_atomically(path.as_ref(), bytes, FileMode::Private)
+    write_file_atomically(path.as_ref(), bytes, FileMode::Private, |_| {})
 }
 
 /// Key material only: read it back with [`read_secret_json`].
@@ -294,7 +294,7 @@ pub(crate) fn write_secret_json<T: Serialize>(
     value: &T,
 ) -> AccountHomeResult<()> {
     let bytes = Zeroizing::new(serde_json::to_vec_pretty(value)?);
-    write_file_atomically(path.as_ref(), bytes.as_slice(), FileMode::Secret)
+    write_file_atomically(path.as_ref(), bytes.as_slice(), FileMode::Secret, |_| {})
 }
 
 /// Every mode publishes by renaming a synced owner-only temp file over the
@@ -310,7 +310,14 @@ enum FileMode {
     Secret,
 }
 
-fn write_file_atomically(path: &Path, bytes: &[u8], mode: FileMode) -> AccountHomeResult<()> {
+/// `after_temp_write` sees the temp file once it holds `bytes`, so tests can
+/// keep it open through a failed write's cleanup.
+fn write_file_atomically(
+    path: &Path,
+    bytes: &[u8],
+    mode: FileMode,
+    after_temp_write: impl FnOnce(&Path),
+) -> AccountHomeResult<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
@@ -334,6 +341,7 @@ fn write_file_atomically(path: &Path, bytes: &[u8], mode: FileMode) -> AccountHo
 
         file.sync_all()?;
         drop(file);
+        after_temp_write(&temp_path);
 
         let mut replaced_secret_file = if mode == FileMode::Secret {
             match open_file_for_zero_overwrite(path) {
@@ -623,21 +631,30 @@ mod tests {
         assert_eq!(mode(&secret_path), 0o600);
     }
 
+    /// A directory at the secret's path fails the write after the temp file
+    /// holds the secret, and a handle kept on that temp file reads it back.
     #[test]
     fn failed_secret_atomic_write_scrubs_temp_before_unlink() {
-        let source = include_str!("io.rs");
-        let cleanup = source
-            .split("if result.is_err()")
-            .nth(1)
-            .unwrap()
-            .split("result\n}")
-            .next()
-            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let secret_path = root.path().join("account").join("secret.json");
+        fs::create_dir_all(&secret_path).unwrap();
+        let secret = br#"{"secret":"key"}"#;
+        let mut temp = None;
+
+        let err = write_file_atomically(&secret_path, secret, FileMode::Secret, |temp_path| {
+            temp = Some((temp_path.to_path_buf(), File::open(temp_path).unwrap()));
+        })
+        .unwrap_err();
 
         assert!(
-            cleanup.find("overwrite_file_with_zeros").unwrap()
-                < cleanup.find("remove_file").unwrap()
+            matches!(&err, AccountHomeError::Io(err) if err.kind() == io::ErrorKind::IsADirectory),
+            "{err:?}"
         );
+        let (temp_path, mut temp_file) = temp.unwrap();
+        assert!(!temp_path.exists());
+        let mut unlinked_bytes = Vec::new();
+        temp_file.read_to_end(&mut unlinked_bytes).unwrap();
+        assert_eq!(unlinked_bytes, vec![0; secret.len()]);
     }
 
     #[test]
