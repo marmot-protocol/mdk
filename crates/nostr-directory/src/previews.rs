@@ -608,7 +608,8 @@ fn encode_share_reference(
     sources: &[TransportEndpoint],
 ) -> Option<String> {
     // A publisher's relay list can point a coordinate lookup to future versions.
-    let stream_coordinate = matches!(target, Target::Coordinate(_)) && event.kind.as_u16() == 30311;
+    let stream_coordinate =
+        matches!(target, Target::Coordinate(_)) && event.kind == Kind::LiveEvent;
     let mut advertised = event
         .tags
         .iter()
@@ -728,12 +729,11 @@ fn persist_refresh(
         {
             return Some(previous.clone());
         }
+        // A complete read without shareable hints settles the row, even when
+        // no relay returned the event, so it does not refetch indefinitely.
         encode_share_reference(target, event, sources)
             .or_else(|| previous.cloned())
-            .or_else(|| {
-                (fetched.complete && fetched.events.iter().any(|fetched| fetched.id == event.id))
-                    .then(String::new)
-            })
+            .or_else(|| fetched.complete.then(String::new))
     });
     if let Some(stored) = stored.filter(|stored| stored.row == row) {
         if !fetched.complete && stored.share_reference == share_reference {

@@ -591,20 +591,28 @@ fn sharing_omits_local_only_relay_hostnames() {
 }
 
 #[test]
-fn legacy_complete_event_can_gain_hints_after_an_empty_fetch() {
+fn legacy_event_settles_after_a_complete_fetch_and_can_still_gain_public_hints() {
     let conn = previews_table();
     let note = signed(&Keys::generate(), 1, 10, "note", Vec::new());
     let target = Target::EventId(note.id);
     let key = target.cache_key();
     write_row(&conn, &key, &shown_row(&note, None), None, true, 100).unwrap();
+    // A row from before hint retention refetches once stale.
+    let stored = read_row(&conn, &key).unwrap().unwrap();
+    assert!(needs_refresh(&target, Some(&stored), 100 + REFRESH_SECONDS));
 
+    // Every relay answered and none returned the event: settle, don't refetch forever.
     let empty = Fetched::new(Vec::new(), true);
     persist_refresh(&conn, &key, &target, &empty, 2_000).unwrap();
     let stored = read_row(&conn, &key).unwrap().unwrap();
-    assert!(needs_refresh(
-        &target,
-        Some(&stored),
-        2_000 + REFRESH_SECONDS
+    assert_eq!(stored.share_reference.as_deref(), Some(""));
+    assert!(!needs_refresh(&target, Some(&stored), u64::MAX));
+    assert!(matches!(
+        read_preview(&conn, &key).unwrap(),
+        Some(PublicEventPreview::Present {
+            share_reference: None,
+            ..
+        })
     ));
 
     let private = TransportEndpoint("wss://private.example/capability".into());
@@ -615,8 +623,7 @@ fn legacy_complete_event_can_gain_hints_after_an_empty_fetch() {
     };
     persist_refresh(&conn, &key, &target, &partial.into(), 3_900).unwrap();
     let stored = read_row(&conn, &key).unwrap().unwrap();
-    assert!(stored.share_reference.is_none());
-    assert!(needs_refresh(&target, Some(&stored), 3_900));
+    assert_eq!(stored.share_reference.as_deref(), Some(""));
 
     let source = TransportEndpoint("wss://source.example".into());
     let fetch = PublicEventFetch {
