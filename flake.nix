@@ -89,6 +89,10 @@
           # Compress the line tables linked into test binaries and libraries
           # (about a seventh of each); backtraces read them as before.
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clink-arg=-Wl,--compress-debug-sections=zlib"
+          # Delete an outgrown target/ (over 50 GB) before the next build.
+          if root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -f "$root/scripts/target_size_guard.py" ]; then
+            python3 "$root/scripts/target_size_guard.py" --throttle || true
+          fi
         '';
         runScript = pkgs.writeShellScript "development-shell" ''
           if [ "$#" -eq 0 ]; then
