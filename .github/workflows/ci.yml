@@ -388,6 +388,11 @@ jobs:
       - name: Naming gate (retired legacy tokens)
         run: ./scripts/check_legacy_naming.sh
 
+      - name: Test hygiene
+        run: |
+          python3 scripts/check_test_hygiene.py
+          python3 -B scripts/test_check_test_hygiene.py
+
       - name: Tracing and direct-output source audit
         run: |
           ./scripts/check_tracing_audit.sh

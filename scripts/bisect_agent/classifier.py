@@ -100,6 +100,7 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     # Rust format
     "Check formatting": ("just", "fmt-check"),
     "Naming gate (retired legacy tokens)": ("just", "naming-gate"),
+    "Test hygiene": ("just", "test-hygiene-gate"),
     "Tracing and direct-output source audit": ("just", "tracing-audit"),
     "C binding command-surface parity gate": ("just", "c-parity-gate"),
     "Generate UniFFI method reference and test the generator": ("just", "uniffi-docs-gate"),
