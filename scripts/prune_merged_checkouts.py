@@ -11,10 +11,11 @@ for an ovnfs checkout, which has its own branches, no local branch commits that
 are neither on a remote nor part of the merged head. A failed git or GitHub
 query keeps the checkout.
 
-Such an ovnfs checkout is removed; ovnfs refuses if it changed after it was
-inspected. A worktree has no such check, so only its target/ is deleted, unless
-a build or test uses it, and the command that removes the rest is printed. The
-checkout this runs in, the source folder and locked worktrees are left alone.
+Such an ovnfs checkout is inspected again after the GitHub query, then removed;
+ovnfs refuses if it changed after it was listed. A worktree has no such check,
+so only its target/ is deleted, unless a build or test uses it, and the command
+that removes the rest is printed. The checkout this runs in, the source folder
+and locked worktrees are left alone.
 
 Usage: python3 scripts/prune_merged_checkouts.py [--dry-run]
 """
@@ -37,7 +38,7 @@ import target_size_guard
 
 # Read-only git calls must not refresh the index: that write would change the
 # checkout's touched time, which guards the removal.
-GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+GIT_ENV = {**target_size_guard.GIT_ENV, "GIT_OPTIONAL_LOCKS": "0"}
 
 
 @dataclass(frozen=True)
@@ -71,8 +72,8 @@ def run(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]
     return subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, env=GIT_ENV)
 
 
-def verdict(state: State, merged_heads: set[str] | None) -> str | None:
-    """Why the checkout must stay, or None when its merged PR makes it safe to remove."""
+def local_reason(state: State) -> str | None:
+    """Why the checkout must stay whatever GitHub says, or None when it holds nothing else."""
     if None in (state.head, state.held, state.stashed, state.unpublished):
         return "git could not report its state"
     if state.branch is None:
@@ -84,6 +85,13 @@ def verdict(state: State, merged_heads: set[str] | None) -> str | None:
         return "stashed changes"
     if state.unpublished.strip():
         return "local commits outside the merged head"
+    return None
+
+
+def verdict(state: State, merged_heads: set[str] | None) -> str | None:
+    """Why the checkout must stay, or None when its merged PR makes it safe to remove."""
+    if reason := local_reason(state):
+        return reason
     if merged_heads is None:
         return "cannot query GitHub"
     if state.head not in merged_heads:
@@ -262,12 +270,17 @@ def main(argv: list[str] | None = None) -> int:
             continue
         state = inspect(checkout.path, checkout.source, worktree=checkout.is_worktree)
         # Ask GitHub only about a checkout that holds nothing else.
-        reason = verdict(state, {state.head}) or verdict(state, merged_heads(state.branch, checkout.path))
+        reason = local_reason(state) or verdict(state, merged_heads(state.branch, checkout.path))
         if reason:
             print(f"prune-checkouts: keep {checkout.name}: {reason}")
             continue
         if checkout.is_worktree:
             clear_worktree(checkout, state.branch, args.dry_run)
+            continue
+        # The GitHub query takes a while: a file written meanwhile, or a source-folder file that
+        # changed so this checkout's inherited copy is now the only one, keeps the checkout.
+        if inspect(checkout.path, checkout.source) != state:
+            print(f"prune-checkouts: keep {checkout.name}: it or the source folder changed while GitHub was asked")
             continue
         print(f"prune-checkouts: {'would remove' if args.dry_run else 'remove'} {checkout.name} ({state.branch} merged)")
         if args.dry_run:

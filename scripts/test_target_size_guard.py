@@ -134,6 +134,39 @@ class TargetSizeGuardTests(unittest.TestCase):
         self.guard("--limit-gb", "0")
         self.assertTrue(self.target.is_dir())
 
+    def test_a_bad_limit_is_refused_and_keeps_it(self):
+        for value in ("nan", "inf", "-1", "fifty"):
+            with self.subTest(value=value), \
+                    mock.patch.dict(os.environ, {"MDK_TARGET_LIMIT_GB": value}), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                target_size_guard.main([])
+            self.assertTrue(self.target.is_dir())
+        # Empty means unset: the 50 GB default keeps this small target.
+        self.guard(env={"MDK_TARGET_LIMIT_GB": ""})
+        self.assertTrue(self.target.is_dir())
+
+    def test_an_external_target_dir_is_removed_only_when_it_holds_no_tracked_file(self):
+        other = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(other)])
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        (other / "src.rs").write_text("")
+        (other / "sub").mkdir()
+        (other / "sub" / "lib.rs").write_text("")
+        subprocess.run(["git", "add", "src.rs", "sub"], cwd=other, check=True)
+        (other / ".rustc_info.json").write_text("{}")
+        (other / "sub" / ".rustc_info.json").write_text("{}")
+        # Another checkout's root, and a dir in it with tracked sources.
+        for kept in (other, other / "sub"):
+            with self.subTest(kept=kept):
+                self.guard("--limit-gb", "0", env={"CARGO_TARGET_DIR": str(kept)})
+                self.assertTrue((other / "sub" / "lib.rs").is_file())
+        # A dedicated Cargo cache outside any repository still goes.
+        cache = cargo_target(Path(tempfile.mkdtemp()).resolve() / "cache")
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(cache.parent)])
+        self.guard("--limit-gb", "0", env={"CARGO_TARGET_DIR": str(cache)})
+        self.assertFalse(cache.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

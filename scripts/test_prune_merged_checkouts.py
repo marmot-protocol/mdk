@@ -24,7 +24,7 @@ CLEAN = prune.State(branch="fix", head="aaaa", held="", stashed=False, unpublish
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
-        cwd=repo, check=True, capture_output=True, text=True,
+        cwd=repo, check=True, capture_output=True, text=True, env=prune.GIT_ENV,
     ).stdout.strip()
 
 
@@ -195,7 +195,8 @@ class WorktreeTests(unittest.TestCase):
 
 
 class RemovalTests(unittest.TestCase):
-    def test_removal_is_pinned_to_the_listed_instance_and_its_touched_time(self):
+    def removals(self, merged: set[str] | None, after_query: prune.State = CLEAN) -> list[tuple[str, ...]]:
+        """The `ovnfs rm` calls `main` makes for one clean checkout, given GitHub's merged heads and its state after."""
         listed = prune.Checkout("fix", Path("/co/fix"), Path("/src"), "ID1", "2026-01-01T00:00:00Z")
         calls = []
 
@@ -207,15 +208,26 @@ class RemovalTests(unittest.TestCase):
         with mock.patch.object(prune, "run", fake_run), \
                 mock.patch.object(prune.shutil, "which", return_value="/bin/ovnfs"), \
                 mock.patch.object(prune, "checkouts", return_value=[listed]), \
-                mock.patch.object(prune, "inspect", return_value=CLEAN), \
-                mock.patch.object(prune, "merged_heads", return_value={"aaaa"}), \
-                mock.patch.object(Path, "is_dir", return_value=True):
+                mock.patch.object(prune, "inspect", side_effect=[CLEAN, after_query]), \
+                mock.patch.object(prune, "merged_heads", return_value=merged), \
+                mock.patch.object(Path, "is_dir", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
             prune.main([])
-        removal = [c for c in calls if c[:2] == ("ovnfs", "rm")]
+        return [c for c in calls if c[:2] == ("ovnfs", "rm")]
+
+    def test_removal_is_pinned_to_the_listed_instance_and_its_touched_time(self):
         self.assertEqual(
-            removal,
+            self.removals({"aaaa"}),
             [("ovnfs", "rm", "fix", "--force", "--if-id=ID1", "--if-touched=2026-01-01T00:00:00Z")],
         )
+
+    def test_a_clean_checkout_stays_unless_github_reports_its_head_merged(self):
+        for merged in (None, set(), {"bbbb"}):
+            with self.subTest(merged=merged):
+                self.assertEqual(self.removals(merged), [])
+
+    def test_a_change_during_the_github_query_keeps_it(self):
+        self.assertEqual(self.removals({"aaaa"}, after_query=replace(CLEAN, held=".env")), [])
 
 
 if __name__ == "__main__":

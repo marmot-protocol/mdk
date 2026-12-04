@@ -17,6 +17,7 @@ import argparse
 from collections.abc import Callable
 import contextlib
 import fcntl
+import math
 import os
 from pathlib import Path
 import shutil
@@ -28,6 +29,13 @@ DEFAULT_LIMIT_GB = 50
 GB = 1 << 30
 THROTTLE_SECONDS = 600
 STAMP = ".size-guard-checked"
+# Repository-location variables, set inside git hooks for one, would point git
+# at another repository than the one at a call's working dir.
+GIT_LOCATION_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+)
+GIT_ENV = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
 
 
 def target_dir(env: dict[str, str], cwd: Path) -> Path | None:
@@ -35,11 +43,12 @@ def target_dir(env: dict[str, str], cwd: Path) -> Path | None:
 
     `CARGO_TARGET_DIR` is relative to `cwd`, as cargo reads it; otherwise the
     workspace's `target/` at the repository root. It is never a candidate when
-    it is the working dir, the repository or a parent of either, when it holds
-    a file git tracks, or when cargo has not marked it with `.rustc_info.json`.
+    it is the working dir, the repository or a parent of either, when it is a
+    repository root or holds a file git tracks, wherever it lies, or when cargo
+    has not marked it with `.rustc_info.json`.
     """
     root = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True
+        ["git", "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True, env=GIT_ENV
     )
     if root.returncode != 0:
         return None
@@ -49,15 +58,28 @@ def target_dir(env: dict[str, str], cwd: Path) -> Path | None:
     target = (cwd / configured).resolve() if configured else top / "target"
     if any(target == p or target in p.parents for p in (cwd, top)):
         return None
-    if not (target / ".rustc_info.json").is_file():
+    if not (target / ".rustc_info.json").is_file() or (target / ".git").exists():
         return None
-    if top in target.parents:
+    # Outside any repository it is a dedicated Cargo cache; inside one, its tracked files keep it.
+    owner = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], cwd=target, capture_output=True, text=True, env=GIT_ENV
+    )
+    if owner.returncode == 0:
         tracked = subprocess.run(
-            ["git", "ls-files", "-z", "--", str(target)], cwd=top, capture_output=True, text=True
+            ["git", "ls-files", "-z", "--", str(target)],
+            cwd=owner.stdout.strip(), capture_output=True, text=True, env=GIT_ENV,
         )
         if tracked.returncode != 0 or tracked.stdout:
             return None
     return target
+
+
+def limit_gb(text: str) -> float:
+    """A size limit in GB: a finite number, at least 0; empty means the default."""
+    value = float(text) if text.strip() else DEFAULT_LIMIT_GB
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"not a size in GB: {text!r}")
+    return value
 
 
 def size_bytes(path: Path) -> int:
@@ -127,7 +149,7 @@ def delete(target: Path, announce: Callable[[], None], dry_run: bool = False) ->
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
-        "--limit-gb", type=float, default=float(os.environ.get("MDK_TARGET_LIMIT_GB", DEFAULT_LIMIT_GB))
+        "--limit-gb", type=limit_gb, default=os.environ.get("MDK_TARGET_LIMIT_GB", str(DEFAULT_LIMIT_GB))
     )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--throttle", action="store_true")
