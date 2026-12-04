@@ -729,17 +729,11 @@ fn persist_refresh(
         {
             return Some(previous.clone());
         }
-        // A complete miss leaves a cached exact live event eligible to seek
-        // relay hints again after the stale interval.
-        let cached_live_event_missed = matches!(target, Target::EventId(_))
-            && event.kind == Kind::LiveEvent
-            && !fetched
-                .events
-                .iter()
-                .any(|fetched_event| fetched_event.id == event.id);
+        // A complete read without shareable hints settles the row, even when
+        // no relay returned the event, so it does not refetch indefinitely.
         encode_share_reference(target, event, sources)
             .or_else(|| previous.cloned())
-            .or_else(|| (fetched.complete && !cached_live_event_missed).then(String::new))
+            .or_else(|| fetched.complete.then(String::new))
     });
     if let Some(stored) = stored.filter(|stored| stored.row == row) {
         if !fetched.complete && stored.share_reference == share_reference {

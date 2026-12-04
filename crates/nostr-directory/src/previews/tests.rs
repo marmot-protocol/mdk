@@ -641,53 +641,6 @@ fn legacy_event_settles_after_a_complete_fetch_and_can_still_gain_public_hints()
 }
 
 #[test]
-fn cached_live_event_can_gain_hints_after_a_complete_miss() {
-    let conn = previews_table();
-    let stream = signed(
-        &Keys::generate(),
-        Kind::LiveEvent.as_u16(),
-        10,
-        "live",
-        Vec::new(),
-    );
-    let target = Target::EventId(stream.id);
-    let key = target.cache_key();
-    write_row(&conn, &key, &shown_row(&stream, None), None, true, 100).unwrap();
-
-    let empty = Fetched::new(Vec::new(), true);
-    let missed_at = 100 + REFRESH_SECONDS;
-    persist_refresh(&conn, &key, &target, &empty, missed_at).unwrap();
-    let stored = read_row(&conn, &key).unwrap().unwrap();
-    assert!(!needs_refresh(&target, Some(&stored), missed_at));
-    assert!(needs_refresh(
-        &target,
-        Some(&stored),
-        missed_at + REFRESH_SECONDS
-    ));
-
-    let source = TransportEndpoint("wss://source.example".into());
-    let fetched = PublicEventFetch {
-        sources: HashMap::from([(stream.id, vec![source.clone()])]),
-        events: vec![stream],
-        complete: true,
-    };
-    persist_refresh(
-        &conn,
-        &key,
-        &target,
-        &fetched.into(),
-        missed_at + REFRESH_SECONDS,
-    )
-    .unwrap();
-
-    let stored = read_row(&conn, &key).unwrap().unwrap();
-    assert!(!needs_refresh(&target, Some(&stored), u64::MAX));
-    let share = parse_reference(&stored.share_reference.unwrap()).unwrap();
-    assert_eq!(share.target, target);
-    assert_eq!(share.relay_hints, vec![source]);
-}
-
-#[test]
 fn rows_round_trip_and_trim_least_recently_used() {
     let keys = Keys::generate();
     let conn = previews_table();
