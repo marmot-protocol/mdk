@@ -6880,7 +6880,10 @@ async fn initial_profile_retry_returns_the_profile_a_running_bootstrap_publishes
 async fn generated_identity_returns_before_bootstrap_publication_unblocks() {
     let directory = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    relay.block_next_publish();
+    // Park the KeyPackage itself: the bootstrap batch publishes beside it, and
+    // parking whichever publish came first could let the KeyPackage through
+    // (mdk#3956).
+    relay.block_next_publish_of_kind(KIND_MARMOT_KEY_PACKAGE);
     let app = MarmotApp::with_relay(directory.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
     let runtime = MarmotAppRuntime::new(app.clone());
