@@ -310,6 +310,13 @@ fn the_tail_starts_past_released_seconds() {
     assert_eq!(owed(2), REQUESTED - 1, "released before the tail");
     assert_eq!(owed(3), REQUESTED, "released at its start");
     assert_eq!(owed(4), REQUESTED + 5, "released inside it");
+
+    let empty_with_oldest = [fact(vec![INBOX], count(0, Some(REQUESTED + 50)), false)];
+    assert_eq!(
+        inbox_owed_until(&LiveCoverage::opened_at(None), &empty_with_oldest, 5_000),
+        REQUESTED - 1,
+        "count.events == 0 must fall back to live_from even when oldest is set"
+    );
 }
 
 /// The runner's fence reads a count's emptiness and its oldest event: only a
@@ -915,12 +922,18 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
     let read = fixture.client.recovery_runner_live_counts().await;
     fixture.client.fence_live_frames(read.ticket, &[]).await;
     let before_write = reads(&fixture);
-    let _ = fixture.client.live_tails(&app, later).await;
+    let write_tails = fixture.client.live_tails(&app, later).await;
     assert_eq!(
         reads(&fixture) - before_write,
         2 * per_look,
         "non-empty coverage write must still observe adapter.replay_admission() twice"
     );
+    for route in routes(&fixture.client) {
+        assert!(
+            write_tails.owed_until(&route, &relay(), later) < later,
+            "non-empty coverage write must keep standing tail for {route:?}"
+        );
+    }
 
     // Part B: empty-count generation (`durable` non-empty with `range == None`,
     // so `slices.is_empty()`), with routed loss imported DURING the first

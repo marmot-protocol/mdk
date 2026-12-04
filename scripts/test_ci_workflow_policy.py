@@ -2257,13 +2257,51 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
         self.assertIn("cargo-mutants@26.2.0", workflow)
         self.assertIn('-- "${nextest_args[@]}"', workflow)
 
-        files = re.findall(r"(?m)^\s+file:\s+(\S+)$", workflow)
-        filters = re.findall(r'(?m)^\s+nextest_filter:\s+"([^"]+)"$', workflow)
-        self.assertEqual(len(files), 5)
-        self.assertEqual(len(filters), 5)
-        for rel_path in files:
+        doc = _load_workflow_yaml(".github/workflows/sanitizers-nightly.yml")
+        self.assertEqual(doc["env"]["CARGO_INCREMENTAL"], "0")
+        mutants_job = doc["jobs"]["cargo-mutants"]
+        self.assertEqual(mutants_job["env"]["CARGO_INCREMENTAL"], "1")
+        targets = mutants_job["strategy"]["matrix"]["target"]
+        expected_files = {
+            "crates/cgka-engine/src/convergence.rs",
+            "crates/cgka-engine/src/roster_key_binding.rs",
+            "crates/cgka-engine/src/app_components.rs",
+            "crates/storage-sqlite/src/app/recovery_coverage.rs",
+            "crates/marmot-app/src/client/history_recovery/recovery_coverage.rs",
+        }
+        seen_labels: set[str] = set()
+        by_file: dict[str, list[dict[str, object]]] = {}
+        for entry in targets:
+            label = str(entry["label"])
+            self.assertNotIn(label, seen_labels, f"duplicate label {label}")
+            seen_labels.add(label)
+            rel_path = str(entry["file"])
+            self.assertTrue((ROOT / rel_path).is_file(), f"missing mutant target {rel_path}")
+            timeout = str(entry["timeout"])
+            self.assertTrue(timeout.isdigit() and int(timeout) > 0, f"invalid timeout {timeout!r}")
+            cargo_tokens = str(entry["cargo_args"]).split()
+            self.assertTrue(
+                any(tok == "--lib" or tok.startswith("--test=") for tok in cargo_tokens),
+                f"expected explicit target scope (--lib or --test=...) in {cargo_tokens}",
+            )
+            self.assertTrue(str(entry["nextest_filter"]).strip())
+            by_file.setdefault(rel_path, []).append(entry)
+
+        self.assertEqual(set(by_file), expected_files)
+        for rel_path, entries in by_file.items():
             with self.subTest(file=rel_path):
-                self.assertTrue((ROOT / rel_path).is_file(), f"missing mutant target {rel_path}")
+                shards = [entry.get("shard") for entry in entries]
+                if any(shard is not None for shard in shards):
+                    self.assertTrue(all(shard is not None for shard in shards))
+                    parsed = [tuple(map(int, str(shard).split("/"))) for shard in shards]
+                    totals = {total for _, total in parsed}
+                    self.assertEqual(totals, {len(entries)})
+                    self.assertEqual(sorted(idx for idx, _ in parsed), list(range(len(entries))))
+                configs = {
+                    (entry["crate"], entry["cargo_args"], entry["nextest_filter"], str(entry["timeout"]))
+                    for entry in entries
+                }
+                self.assertEqual(len(configs), 1, f"inconsistent shard config for {rel_path}")
 
     def test_sanitizer_jobs_install_nightly_rust_src_and_llvm_tools_preview(self) -> None:
         # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
@@ -2310,6 +2348,33 @@ class StorageFidelityNightlyPolicyTests(unittest.TestCase):
             nextest_idx,
             "./.github/actions/setup-odin must run before cargo nextest run",
         )
+
+
+def _load_workflow_yaml(rel_path: str) -> dict:
+    path = ROOT / rel_path
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        loaded = yaml.safe_load(path.read_text())
+    else:
+        ruby = shutil.which("ruby")
+        if ruby is None:
+            raise RuntimeError(
+                "workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH"
+            )
+        proc = subprocess.run(
+            [ruby, "-rjson", "-ryaml", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        loaded = json.loads(proc.stdout)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path}: expected top-level YAML mapping")
+    return loaded
 
 
 def _parse_workflow_yaml(paths: list[Path]) -> None:

@@ -574,4 +574,198 @@ mod tests {
             assert_eq!(trace.rule_trace, expected_rules, "case {case}");
         }
     }
+
+    fn candidate(
+        id: &str,
+        fork_epoch: u64,
+        tip_epoch: u64,
+        tip_priority: CommitOrderingPriority,
+        committer: u8,
+        digest: u8,
+        app_witnesses: Vec<AppWitness>,
+    ) -> BranchCandidate {
+        BranchCandidate {
+            id: id.to_owned(),
+            fork_epoch,
+            tip_epoch,
+            tip_priority,
+            tip_committer: vec![committer],
+            tip_digest: [digest; 32],
+            app_witnesses,
+        }
+    }
+
+    #[test]
+    fn convergence_policy_validate_enforces_witness_override_bound() {
+        let valid_strict = ConvergencePolicy {
+            max_rewind_commits: 5,
+            max_witness_override_depth: 4,
+            ..ConvergencePolicy::default()
+        };
+        assert_eq!(valid_strict.validate(), Ok(()));
+
+        let valid_equal = ConvergencePolicy {
+            max_rewind_commits: 5,
+            max_witness_override_depth: 5,
+            ..ConvergencePolicy::default()
+        };
+        assert_eq!(valid_equal.validate(), Ok(()));
+
+        let invalid = ConvergencePolicy {
+            max_rewind_commits: 5,
+            max_witness_override_depth: 6,
+            ..ConvergencePolicy::default()
+        };
+        assert_eq!(
+            invalid.validate(),
+            Err(ConvergencePolicyError::WitnessOverrideExceedsRewind {
+                max_witness_override_depth: 6,
+                max_rewind_commits: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn is_branch_eligible_enforces_exact_rewind_horizon_boundary() {
+        let policy = ConvergencePolicy::default();
+        let at_fork = |fork_epoch| {
+            candidate(
+                "b",
+                fork_epoch,
+                10,
+                CommitOrderingPriority::Ordinary,
+                1,
+                1,
+                Vec::new(),
+            )
+        };
+        assert!(is_branch_eligible(10, &at_fork(12), &policy));
+        assert!(is_branch_eligible(10, &at_fork(6), &policy));
+        assert!(is_branch_eligible(10, &at_fork(5), &policy));
+        assert!(!is_branch_eligible(10, &at_fork(4), &policy));
+    }
+
+    #[test]
+    fn tip_priority_str_returns_stable_audit_labels() {
+        assert_eq!(
+            tip_priority_str(CommitOrderingPriority::Ordinary),
+            "ordinary"
+        );
+        assert_eq!(
+            tip_priority_str(CommitOrderingPriority::Privileged),
+            "privileged"
+        );
+    }
+
+    #[test]
+    fn select_canonical_branch_traced_records_rejections_losers_and_decisive_rule() {
+        let policy = ConvergencePolicy::default();
+        let witnesses_unsorted = vec![
+            AppWitness {
+                epoch: 9,
+                sender: vec![0x02],
+            },
+            AppWitness {
+                epoch: 8,
+                sender: vec![0x01],
+            },
+        ];
+        // Input deliberately not sorted by branch id; winner and runner_up tie on the
+        // first three rules and differ on tip_priority, tip_committer, and tip_digest.
+        let candidates = vec![
+            candidate(
+                "winner",
+                8,
+                9,
+                CommitOrderingPriority::Privileged,
+                0x02,
+                0x02,
+                witnesses_unsorted.clone(),
+            ),
+            candidate(
+                "stale",
+                4,
+                12,
+                CommitOrderingPriority::Privileged,
+                0x00,
+                0x00,
+                Vec::new(),
+            ),
+            candidate(
+                "runner_up",
+                8,
+                9,
+                CommitOrderingPriority::Ordinary,
+                0x01,
+                0x01,
+                witnesses_unsorted,
+            ),
+        ];
+
+        let trace = select_canonical_branch_traced(10, &candidates, &policy);
+        assert_eq!(trace.selected_branch_id.as_deref(), Some("winner"));
+        assert_eq!(trace.losing_branch_ids, vec!["runner_up", "stale"]);
+
+        let eval_ids: Vec<&str> = trace
+            .candidates
+            .iter()
+            .map(|c| c.branch_id.as_str())
+            .collect();
+        assert_eq!(eval_ids, vec!["runner_up", "stale", "winner"]);
+        assert!(trace.candidates[0].eligible);
+        assert!(trace.candidates[0].rejection_reasons.is_empty());
+        assert!(!trace.candidates[1].eligible);
+        assert_eq!(
+            trace.candidates[1].rejection_reasons,
+            vec!["beyond_rewind_horizon"]
+        );
+        assert!(trace.candidates[2].eligible);
+        assert!(trace.candidates[2].rejection_reasons.is_empty());
+        assert_eq!(
+            trace.candidates[2].app_witnesses,
+            vec![
+                AppWitness {
+                    epoch: 8,
+                    sender: vec![0x01],
+                },
+                AppWitness {
+                    epoch: 9,
+                    sender: vec![0x02],
+                },
+            ]
+        );
+
+        let rule = |name, winner_value: &str, other_value: &str, decisive| RuleEvaluation {
+            rule_name: name,
+            winner_branch_id: "winner".to_owned(),
+            other_branch_id: "runner_up".to_owned(),
+            winner_value: winner_value.to_owned(),
+            other_value: other_value.to_owned(),
+            decisive,
+        };
+        assert_eq!(
+            trace.rule_trace,
+            vec![
+                rule("effective_commit_depth", "1", "1", false),
+                rule("witness_quorum_met", "false", "false", false),
+                rule("app_witness_score", "2", "2", false),
+                rule("tip_priority", "privileged", "ordinary", true),
+                rule("tip_committer", "02", "01", false),
+                rule(
+                    "tip_digest",
+                    &hex::encode([0x02; 32]),
+                    &hex::encode([0x01; 32]),
+                    false
+                ),
+            ]
+        );
+
+        let all_ineligible = select_canonical_branch_traced(20, &candidates, &policy);
+        assert_eq!(all_ineligible.selected_branch_id, None);
+        assert!(all_ineligible.rule_trace.is_empty());
+        assert_eq!(
+            all_ineligible.losing_branch_ids,
+            vec!["runner_up", "stale", "winner"]
+        );
+    }
 }

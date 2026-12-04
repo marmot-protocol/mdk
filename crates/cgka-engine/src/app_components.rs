@@ -1441,7 +1441,7 @@ pub(crate) fn validate_joined_group_invariants(
 ///
 /// Legacy groups skip the Current-profile-only checks (account-devices,
 /// device-roster, required-extension set), but still enforce
-/// [`validate_group_lifecycle_transition`] so lifecycle-v1 transitions and
+/// [`validate_group_lifecycle_transition_inner`] so lifecycle-v1 transitions and
 /// terminal disband shape apply across both profiles.
 pub(crate) fn validate_current_profile_invariants_for_staged_commit(
     group: &MlsGroup,
@@ -1738,15 +1738,6 @@ pub(crate) fn staged_commit_disbands(
 /// Enforce lifecycle-v1 transition and terminal Commit shape at the shared
 /// staged-Commit chokepoint used by local sends, direct ingest, convergence
 /// replay, and fork recovery.
-#[allow(dead_code)]
-pub(crate) fn validate_group_lifecycle_transition(
-    group: &MlsGroup,
-    staged: &StagedCommit,
-    committer_index: LeafNodeIndex,
-) -> Result<(), EngineError> {
-    validate_group_lifecycle_transition_inner(group, staged, committer_index, None)
-}
-
 fn validate_group_lifecycle_transition_inner(
     group: &MlsGroup,
     staged: &StagedCommit,
@@ -1839,7 +1830,8 @@ fn validate_group_lifecycle_transition_inner(
         return Ok(());
     }
 
-    if !before_required || !after_required {
+    // Checks above on `!after_required` and `enabling` guarantee `before_required == after_required` here.
+    if !before_required {
         return Err(EngineError::Other(
             "commit is invalid: disband requires lifecycle-v1 in the parent and result".into(),
         ));
@@ -2515,13 +2507,10 @@ fn validate_app_component_bytes(
                     EngineError::Serialize(format!("invalid group lifecycle component: {error}"))
                 })
         }
-        // Device-roster bytes are context-dependent: GroupContext holds
-        // `DeviceRosterV1` state while `AppDataUpdate` carries a
-        // `DeviceRosterUpdateV1` diff, and an unrequired `0x800e` entry stays
-        // opaque unknown data (`device-roster-v1.md`). Validated contextually
-        // in `validate_device_roster_state`, `resolved_app_data_update`, and
+        // Device-roster (`0x800e`) and unknown component bytes are context-dependent
+        // or opaque here; `0x800e` is validated contextually in
+        // `validate_device_roster_state`, `resolved_app_data_update`, and
         // `validate_initial_app_component`.
-        DEVICE_ROSTER_COMPONENT_ID => Ok(()),
         _ => Ok(()),
     }
 }
@@ -2745,6 +2734,7 @@ mod tests {
     use super::*;
     use cgka_traits::app_components::default_group_components;
     use openmls::extensions::RequiredCapabilitiesExtension;
+    use openmls_traits::OpenMlsProvider;
 
     fn current_profile_extensions(
         required_components: impl IntoIterator<Item = AppComponentId>,
@@ -3638,6 +3628,13 @@ mod tests {
             ),
             (
                 commit,
+                Error::InvalidCommit(StageCommitError::AppDataUpdateValidationError(
+                    openmls::prelude::AppDataUpdateValidationError::CannotUpdateDictionaryDirectly,
+                )),
+                Some(InvalidEncoding),
+            ),
+            (
+                commit,
                 Error::InvalidCommit(StageCommitError::MissingProposal),
                 None,
             ),
@@ -3998,5 +3995,913 @@ mod tests {
                 "{state:?}: caller lifecycle override must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn admin_policy_is_empty_and_avatar_presence_helpers_handle_boundaries() {
+        use cgka_traits::app_components::{GroupAvatarUrlV1, encode_group_avatar_url_v1};
+
+        assert!(admin_policy_is_empty(&[0x00]));
+        assert!(!admin_policy_is_empty(&[0x00, 0xff]));
+        assert!(!admin_policy_is_empty(
+            &encode_admin_policy(&[[1; 32]]).unwrap()
+        ));
+        assert!(!admin_policy_is_empty(&[]));
+
+        let empty_url = encode_group_avatar_url_v1(&GroupAvatarUrlV1::default()).unwrap();
+        let present_url = encode_group_avatar_url_v1(&GroupAvatarUrlV1 {
+            url: "https://example.com/avatar.png".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!avatar_component_present(
+            GROUP_AVATAR_URL_COMPONENT_ID,
+            &empty_url
+        ));
+        assert!(avatar_component_present(
+            GROUP_AVATAR_URL_COMPONENT_ID,
+            &present_url
+        ));
+        assert!(avatar_component_present(
+            GROUP_AVATAR_URL_COMPONENT_ID,
+            &[0xff]
+        ));
+
+        let absent_image = [0u8; 5];
+        let present_image = encode_component_vectors(&[
+            &[1u8; 32],
+            &[2u8; 32],
+            &[3u8; 12],
+            &[4u8; 32],
+            b"image/png",
+        ]);
+        assert!(!group_image_present(&absent_image));
+        assert!(!avatar_component_present(
+            GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+            &absent_image
+        ));
+        assert!(group_image_present(&present_image));
+        assert!(avatar_component_present(
+            GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+            &present_image
+        ));
+        assert!(group_image_present(&[0xff]));
+        assert!(avatar_component_present(GROUP_PROFILE_COMPONENT_ID, &[]));
+    }
+
+    #[test]
+    fn initial_component_and_update_validators_reject_invalid_payloads_per_arm() {
+        let invalid = vec![0xff];
+        for component_id in [
+            NOSTR_ROUTING_COMPONENT_ID,
+            GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+            GROUP_AVATAR_URL_COMPONENT_ID,
+            GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+            AGENT_TEXT_STREAM_QUIC_COMPONENT_ID,
+            DEVICE_ROSTER_COMPONENT_ID,
+        ] {
+            let err = validate_initial_app_component(&AppComponentData {
+                component_id,
+                data: invalid.clone(),
+            })
+            .expect_err("invalid initial payload must fail");
+            assert!(
+                matches!(err, EngineError::Serialize(_)),
+                "unexpected initial error for {component_id:#06x}: {err:?}"
+            );
+        }
+
+        for component_id in [
+            APP_COMPONENTS_COMPONENT_ID,
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            NOSTR_ROUTING_COMPONENT_ID,
+            GROUP_BLOSSOM_IMAGE_COMPONENT_ID,
+            GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+            AGENT_TEXT_STREAM_QUIC_COMPONENT_ID,
+            GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
+            GROUP_ENCRYPTED_MEDIA_V2_COMPONENT_ID,
+            GROUP_LIFECYCLE_COMPONENT_ID,
+        ] {
+            let err = validate_app_component_update(&AppComponentData {
+                component_id,
+                data: invalid.clone(),
+            })
+            .expect_err("invalid component update must fail");
+            assert!(
+                matches!(err, EngineError::Serialize(_)),
+                "unexpected update error for {component_id:#06x}: {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            validate_app_component_update(&AppComponentData {
+                component_id: ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                data: invalid.clone(),
+            }),
+            Err(EngineError::Other(msg)) if msg.contains("LeafNode-only")
+        ));
+        assert!(matches!(
+            validate_message_retention(&invalid),
+            Err(EngineError::Serialize(_))
+        ));
+        assert!(matches!(
+            validate_agent_text_stream_policy(&invalid),
+            Err(EngineError::Serialize(_))
+        ));
+    }
+
+    #[test]
+    fn validate_resulting_leaf_capabilities_checks_proposals_and_credentials() {
+        use crate::engine::DEFAULT_CIPHERSUITE;
+        use openmls::prelude::{
+            BasicCredential, CredentialType, CredentialWithKey, MlsGroupCreateConfig,
+        };
+        use openmls_basic_credential::SignatureKeyPair;
+
+        let provider = openmls_rust_crypto::OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(DEFAULT_CIPHERSUITE.signature_algorithm()).unwrap();
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(vec![1; 32]).into(),
+            signature_key: signer.public().into(),
+        };
+        let group = MlsGroup::new(
+            &provider,
+            &signer,
+            &MlsGroupCreateConfig::builder()
+                .ciphersuite(DEFAULT_CIPHERSUITE)
+                .build(),
+            credential,
+        )
+        .unwrap();
+        let leaf = group_tree_leaves(&group).next().unwrap().1;
+        let none = AppComponentSet::default();
+
+        let missing_proposal = Extensions::from_vec(vec![Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(&[], &[ProposalType::Custom(0x0999)], &[]),
+        )])
+        .unwrap();
+        assert!(matches!(
+            validate_resulting_leaf_capabilities(std::iter::once(leaf), &missing_proposal, &none),
+            Err(EngineError::Other(msg)) if msg.contains("required MLS capability")
+        ));
+
+        let missing_credential = Extensions::from_vec(vec![Extension::RequiredCapabilities(
+            RequiredCapabilitiesExtension::new(&[], &[], &[CredentialType::X509]),
+        )])
+        .unwrap();
+        assert!(matches!(
+            validate_resulting_leaf_capabilities(std::iter::once(leaf), &missing_credential, &none),
+            Err(EngineError::Other(msg)) if msg.contains("required MLS capability")
+        ));
+    }
+
+    struct RawMember {
+        pk: [u8; 32],
+        provider: openmls_rust_crypto::OpenMlsRustCrypto,
+        signer: openmls_basic_credential::SignatureKeyPair,
+        group: MlsGroup,
+    }
+
+    fn raw_pubkey(seed: u8) -> [u8; 32] {
+        k256::schnorr::SigningKey::from_bytes((&[seed; 32]).into())
+            .unwrap()
+            .verifying_key()
+            .to_bytes()
+            .into()
+    }
+
+    fn raw_keypair(
+        byte: u8,
+    ) -> (
+        [u8; 32],
+        openmls_rust_crypto::OpenMlsRustCrypto,
+        openmls_basic_credential::SignatureKeyPair,
+        openmls::prelude::CredentialWithKey,
+    ) {
+        use crate::engine::DEFAULT_CIPHERSUITE;
+        use openmls::prelude::{BasicCredential, CredentialWithKey};
+        use openmls_basic_credential::SignatureKeyPair;
+
+        let pk = raw_pubkey(byte);
+        let provider = openmls_rust_crypto::OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(DEFAULT_CIPHERSUITE.signature_algorithm()).unwrap();
+        let cred = CredentialWithKey {
+            credential: BasicCredential::new(pk.to_vec()).into(),
+            signature_key: signer.public().into(),
+        };
+        (pk, provider, signer, cred)
+    }
+
+    fn raw_caps() -> openmls::prelude::Capabilities {
+        openmls::prelude::Capabilities::new(
+            None,
+            Some(&[crate::engine::DEFAULT_CIPHERSUITE]),
+            Some(&[
+                ExtensionType::RequiredCapabilities,
+                ExtensionType::AppDataDictionary,
+                ExtensionType::LastResort,
+                ExtensionType::Unknown(
+                    crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE,
+                ),
+            ]),
+            Some(&[
+                ProposalType::GroupContextExtensions,
+                ProposalType::AppDataUpdate,
+                ProposalType::SelfRemove,
+            ]),
+            Some(&[openmls::prelude::CredentialType::Basic]),
+        )
+    }
+
+    fn raw_leaf_extensions(advertised: &[AppComponentId]) -> Extensions<LeafNode> {
+        let mut dict = AppDataDictionary::new();
+        let set: BTreeSet<AppComponentId> = advertised.iter().copied().collect();
+        dict.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&set));
+        Extensions::from_vec(vec![Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dict),
+        )])
+        .unwrap()
+    }
+
+    fn raw_two_member_group(
+        dict: AppDataDictionary,
+        alice_advertised: &[AppComponentId],
+        bob_advertised: &[AppComponentId],
+    ) -> (RawMember, RawMember) {
+        use crate::engine::DEFAULT_CIPHERSUITE;
+        use openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY;
+        use openmls::prelude::{
+            KeyPackage, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyOut, StagedWelcome,
+        };
+
+        let (alice_pk, alice_provider, alice_signer, alice_cred) = raw_keypair(0x11);
+        let (bob_pk, bob_provider, bob_signer, bob_cred) = raw_keypair(0x22);
+        let caps = raw_caps();
+        let bob_kp = KeyPackage::builder()
+            .leaf_node_capabilities(caps.clone())
+            .leaf_node_extensions(raw_leaf_extensions(bob_advertised))
+            .build(DEFAULT_CIPHERSUITE, &bob_provider, &bob_signer, bob_cred)
+            .unwrap()
+            .key_package()
+            .clone();
+        let is_current = dict
+            .get(&APP_COMPONENTS_COMPONENT_ID)
+            .and_then(|bytes| decode_components_list(bytes).ok())
+            .is_some_and(|set| set.contains(&ACCOUNT_IDENTITY_PROOF_COMPONENT_ID));
+        let mut required_ext_types = vec![ExtensionType::AppDataDictionary];
+        if !is_current {
+            required_ext_types.push(ExtensionType::Unknown(
+                crate::account_identity_proof::ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE,
+            ));
+        }
+        let gc_exts = Extensions::from_vec(vec![
+            Extension::RequiredCapabilities(
+                openmls::extensions::RequiredCapabilitiesExtension::new(
+                    &required_ext_types,
+                    &[ProposalType::AppDataUpdate],
+                    &[],
+                ),
+            ),
+            Extension::AppDataDictionary(AppDataDictionaryExtension::new(dict)),
+        ])
+        .unwrap();
+        let create_cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(DEFAULT_CIPHERSUITE)
+            .capabilities(caps.clone())
+            .with_leaf_node_extensions(raw_leaf_extensions(alice_advertised))
+            .unwrap()
+            .with_group_context_extensions(gc_exts)
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut alice_group =
+            MlsGroup::new(&alice_provider, &alice_signer, &create_cfg, alice_cred).unwrap();
+        let (_commit, welcome, _) = alice_group
+            .add_members(&alice_provider, &alice_signer, &[bob_kp])
+            .unwrap();
+        alice_group.merge_pending_commit(&alice_provider).unwrap();
+        let MlsMessageBodyOut::Welcome(welcome_body) = welcome.body() else {
+            panic!("expected Welcome");
+        };
+        let join_cfg = MlsGroupJoinConfig::builder()
+            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        let bob_group =
+            StagedWelcome::new_from_welcome(&bob_provider, &join_cfg, welcome_body.clone(), None)
+                .unwrap()
+                .into_group(&bob_provider)
+                .unwrap();
+        (
+            RawMember {
+                pk: alice_pk,
+                provider: alice_provider,
+                signer: alice_signer,
+                group: alice_group,
+            },
+            RawMember {
+                pk: bob_pk,
+                provider: bob_provider,
+                signer: bob_signer,
+                group: bob_group,
+            },
+        )
+    }
+
+    fn process_proposal(
+        receiver: &mut RawMember,
+        msg: openmls::prelude::MlsMessageOut,
+    ) -> QueuedProposal {
+        use openmls::prelude::{MlsMessageIn, ProcessedMessageContent};
+        let proto = MlsMessageIn::from(msg).try_into_protocol_message().unwrap();
+        let ProcessedMessageContent::ProposalMessage(queued) = receiver
+            .group
+            .process_message(&receiver.provider, proto)
+            .unwrap()
+            .into_content()
+        else {
+            panic!("expected ProposalMessage");
+        };
+        *queued
+    }
+
+    fn build_and_process_commit(
+        committer: &mut RawMember,
+        receiver: &mut RawMember,
+        removals: Vec<LeafNodeIndex>,
+        proposals: Vec<Proposal>,
+    ) -> StagedCommit {
+        use openmls::prelude::{MlsMessageIn, ProcessedMessageContent};
+        use openmls_traits::OpenMlsProvider as _;
+
+        let mut builder = committer
+            .group
+            .commit_builder()
+            .consume_proposal_store(true)
+            .propose_removals(removals)
+            .add_proposals(proposals)
+            .load_psks(committer.provider.storage())
+            .unwrap();
+        let mut app_data = builder.app_data_dictionary_updater();
+        for proposal in builder.app_data_update_proposals() {
+            match proposal.operation() {
+                AppDataUpdateOperation::Update(data) => {
+                    app_data.set(ComponentData::from_parts(
+                        proposal.component_id(),
+                        data.clone(),
+                    ));
+                }
+                AppDataUpdateOperation::Remove => {
+                    app_data.remove(&proposal.component_id());
+                }
+            }
+        }
+        builder.with_app_data_dictionary_updates(app_data.changes());
+        let bundle = builder
+            .build(
+                committer.provider.rand(),
+                committer.provider.crypto(),
+                &committer.signer,
+                |_| true,
+            )
+            .unwrap()
+            .stage_commit(&committer.provider)
+            .unwrap();
+        let (commit_msg, _, _) = bundle.into_contents();
+        let proto = MlsMessageIn::from(commit_msg)
+            .try_into_protocol_message()
+            .unwrap();
+        let processed = receiver
+            .group
+            .process_message(&receiver.provider, proto)
+            .unwrap();
+        let resolved = match processed.content() {
+            ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) => {
+                let updates: Vec<_> = unresolved.app_data_update_proposals().cloned().collect();
+                let mut updater = receiver.group.app_data_dictionary_updater();
+                for proposal in updates {
+                    match proposal.operation() {
+                        AppDataUpdateOperation::Update(data) => {
+                            updater.set(ComponentData::from_parts(
+                                proposal.component_id(),
+                                data.clone(),
+                            ));
+                        }
+                        AppDataUpdateOperation::Remove => {
+                            updater.remove(&proposal.component_id());
+                        }
+                    }
+                }
+                receiver
+                    .group
+                    .resolve_app_data_commit(&receiver.provider, processed, updater.changes())
+                    .unwrap()
+            }
+            _ => processed,
+        };
+        let ProcessedMessageContent::StagedCommitMessage(staged) = resolved.into_content() else {
+            panic!("expected StagedCommitMessage");
+        };
+        *staged
+    }
+
+    #[test]
+    fn app_owned_entries_and_dictionary_validation_filter_and_validate() {
+        let mut dict = AppDataDictionary::new();
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
+        );
+        dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        dict.insert(
+            cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START - 1,
+            vec![1],
+        );
+        dict.insert(
+            cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START,
+            vec![2, 3],
+        );
+        dict.insert(
+            cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START + 5,
+            vec![4],
+        );
+        let (alice, _) = raw_two_member_group(
+            dict,
+            &[GROUP_ADMIN_POLICY_COMPONENT_ID],
+            &[GROUP_ADMIN_POLICY_COMPONENT_ID],
+        );
+        assert_eq!(
+            app_owned_component_entries_of_group(&alice.group),
+            vec![
+                (
+                    cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START,
+                    vec![2, 3]
+                ),
+                (
+                    cgka_traits::app_components::APP_OWNED_APP_COMPONENT_ID_START + 5,
+                    vec![4]
+                ),
+            ]
+        );
+        validate_app_component_dictionary(&alice.group).unwrap();
+
+        let mut bad_dict = AppDataDictionary::new();
+        bad_dict.insert(GROUP_ADMIN_POLICY_COMPONENT_ID, vec![0xff]);
+        let (bad_alice, _) = raw_two_member_group(bad_dict, &[], &[]);
+        assert!(matches!(
+            validate_app_component_dictionary(&bad_alice.group),
+            Err(EngineError::Serialize(_))
+        ));
+    }
+
+    #[test]
+    fn authorize_standalone_proposal_covers_non_list_lifecycle_roster_remove_and_legacy_gce() {
+        // Group with lifecycle required: covers non-APP_COMPONENTS update, keeping vs dropping
+        // 0x800c, and removing 0x800e when not required.
+        let mut dict = AppDataDictionary::new();
+        let req_with_lifecycle: BTreeSet<_> = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            GROUP_LIFECYCLE_COMPONENT_ID,
+        ]
+        .into();
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&req_with_lifecycle),
+        );
+        dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        dict.insert(
+            GROUP_LIFECYCLE_COMPONENT_ID,
+            encode_group_lifecycle_v1(GroupLifecycleV1::Active),
+        );
+        let (mut alice, mut bob) = raw_two_member_group(
+            dict,
+            &[
+                GROUP_ADMIN_POLICY_COMPONENT_ID,
+                GROUP_LIFECYCLE_COMPONENT_ID,
+            ],
+            &[
+                GROUP_ADMIN_POLICY_COMPONENT_ID,
+                GROUP_LIFECYCLE_COMPONENT_ID,
+            ],
+        );
+
+        let (profile_msg, _) = alice
+            .group
+            .propose_app_data_update(
+                &alice.provider,
+                &alice.signer,
+                GROUP_PROFILE_COMPONENT_ID,
+                AppDataUpdateOperation::Update(
+                    encode_group_profile("name", "desc").unwrap().into(),
+                ),
+            )
+            .unwrap();
+        let profile_prop = process_proposal(&mut bob, profile_msg);
+        authorize_standalone_proposal(&bob.group, &profile_prop).unwrap();
+
+        let (keep_lifecycle_msg, _) = alice
+            .group
+            .propose_app_data_update(
+                &alice.provider,
+                &alice.signer,
+                APP_COMPONENTS_COMPONENT_ID,
+                AppDataUpdateOperation::Update(encode_components_list(&req_with_lifecycle).into()),
+            )
+            .unwrap();
+        let keep_lifecycle_prop = process_proposal(&mut bob, keep_lifecycle_msg);
+        authorize_standalone_proposal(&bob.group, &keep_lifecycle_prop).unwrap();
+
+        let without_lifecycle: BTreeSet<_> = [GROUP_ADMIN_POLICY_COMPONENT_ID].into();
+        let (drop_lifecycle_msg, _) = alice
+            .group
+            .propose_app_data_update(
+                &alice.provider,
+                &alice.signer,
+                APP_COMPONENTS_COMPONENT_ID,
+                AppDataUpdateOperation::Update(encode_components_list(&without_lifecycle).into()),
+            )
+            .unwrap();
+        let drop_lifecycle_prop = process_proposal(&mut bob, drop_lifecycle_msg);
+        assert!(authorize_standalone_proposal(&bob.group, &drop_lifecycle_prop).is_err());
+
+        let (remove_roster_msg, _) = alice
+            .group
+            .propose_app_data_update(
+                &alice.provider,
+                &alice.signer,
+                DEVICE_ROSTER_COMPONENT_ID,
+                AppDataUpdateOperation::Remove,
+            )
+            .unwrap();
+        let remove_roster_prop = process_proposal(&mut bob, remove_roster_msg);
+        authorize_standalone_proposal(&bob.group, &remove_roster_prop).unwrap();
+
+        // Legacy group with no initial app_components list: standalone GCE setting 0x0001
+        // without 0x8003 must still be rejected.
+        let mut legacy_dict = AppDataDictionary::new();
+        legacy_dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        let (mut leg_alice, mut leg_bob) = raw_two_member_group(legacy_dict, &[], &[]);
+        let mut gce_exts = leg_alice.group.extensions().clone();
+        let mut gce_dict = gce_exts.app_data_dictionary().unwrap().dictionary().clone();
+        gce_dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&[GROUP_PROFILE_COMPONENT_ID].into()),
+        );
+        gce_exts
+            .add_or_replace(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(gce_dict),
+            ))
+            .unwrap();
+        let (gce_msg, _) = leg_alice
+            .group
+            .propose_group_context_extensions(&leg_alice.provider, gce_exts, &leg_alice.signer)
+            .unwrap();
+        let gce_prop = process_proposal(&mut leg_bob, gce_msg);
+        let gce_err = authorize_standalone_proposal(&leg_bob.group, &gce_prop)
+            .expect_err("legacy GCE introducing 0x0001 without 0x8003 must fail");
+        assert_eq!(gce_err.category, ProposalRejectionCategory::InvalidEncoding);
+    }
+
+    #[test]
+    fn staged_integrity_coupling_batch_and_admin_self_remove_enforce_guards() {
+        let gid = GroupId::new(vec![0x77; 16]);
+        let mut dict = AppDataDictionary::new();
+        let req: BTreeSet<_> = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            ACCOUNT_DEVICES_COMPONENT_ID,
+        ]
+        .into();
+        dict.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&req));
+        dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        dict.insert(ACCOUNT_DEVICES_COMPONENT_ID, vec![1, 2]);
+        let (mut alice, mut bob) = raw_two_member_group(dict, &[], &[]);
+
+        // Legacy group dropping 0x0001 must fail even when is_current is false.
+        let drop_0001 = build_and_process_commit(
+            &mut alice,
+            &mut bob,
+            vec![],
+            vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::remove(APP_COMPONENTS_COMPONENT_ID),
+            ))],
+        );
+        let err_0001 =
+            validate_app_component_integrity_for_staged_commit(&bob.group, &gid, &drop_0001)
+                .expect_err("legacy drop of 0x0001 must fail");
+        assert!(err_0001.to_string().contains("0x0001"), "{err_0001}");
+        alice
+            .group
+            .clear_pending_commit(alice.provider.storage())
+            .unwrap();
+        bob.group
+            .clear_pending_commit(bob.provider.storage())
+            .unwrap();
+
+        // Legacy group dropping required no-data component 0x800d must still fail (&& vs ||).
+        let drop_800d = build_and_process_commit(
+            &mut alice,
+            &mut bob,
+            vec![],
+            vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::remove(ACCOUNT_DEVICES_COMPONENT_ID),
+            ))],
+        );
+        let err_800d =
+            validate_app_component_integrity_for_staged_commit(&bob.group, &gid, &drop_800d)
+                .expect_err("legacy drop of 0x800d must fail");
+        assert!(err_800d.to_string().contains("0x800d"), "{err_800d}");
+        alice
+            .group
+            .clear_pending_commit(alice.provider.storage())
+            .unwrap();
+        bob.group
+            .clear_pending_commit(bob.provider.storage())
+            .unwrap();
+
+        // Committing an admin's SelfRemove proposal fails reject_admin_self_remove_proposals.
+        let sr_msg = alice
+            .group
+            .leave_group_via_self_remove(&alice.provider, &alice.signer)
+            .unwrap();
+        let sr_queued = process_proposal(&mut bob, sr_msg);
+        bob.group
+            .store_pending_proposal(bob.provider.storage(), sr_queued)
+            .unwrap();
+        let sr_staged = build_and_process_commit(&mut bob, &mut alice, vec![], vec![]);
+        assert!(matches!(
+            reject_admin_self_remove_proposals(&alice.group, &gid, &sr_staged),
+            Err(EngineError::AdminCannotSelfRemove { .. })
+        ));
+        alice
+            .group
+            .clear_pending_commit(alice.provider.storage())
+            .unwrap();
+        bob.group
+            .clear_pending_commit(bob.provider.storage())
+            .unwrap();
+
+        // Batch validation on a Current-profile device group accepts valid non-roster updates
+        // and rejects malformed 0x800e updates.
+        let mut roster_dict = AppDataDictionary::new();
+        roster_dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(
+                &[
+                    ACCOUNT_IDENTITY_PROOF_COMPONENT_ID,
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    DEVICE_ROSTER_COMPONENT_ID,
+                ]
+                .into(),
+            ),
+        );
+        roster_dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        roster_dict.insert(
+            DEVICE_ROSTER_COMPONENT_ID,
+            cgka_traits::app_components::encode_device_roster_v1(
+                &cgka_traits::app_components::DeviceRosterV1::default(),
+            )
+            .unwrap(),
+        );
+        let (roster_alice, _) = raw_two_member_group(roster_dict, &[], &[]);
+        let ok_profile_update = AppDataUpdateProposal::update(
+            GROUP_PROFILE_COMPONENT_ID,
+            encode_group_profile("ok", "desc").unwrap(),
+        );
+        validate_app_data_update_batch(&roster_alice.group, [&ok_profile_update]).unwrap();
+        let bad_roster_update =
+            AppDataUpdateProposal::update(DEVICE_ROSTER_COMPONENT_ID, vec![0xff]);
+        assert!(matches!(
+            validate_app_data_update_batch(&roster_alice.group, [&bad_roster_update]),
+            Err(EngineError::Serialize(_))
+        ));
+    }
+
+    #[test]
+    fn staged_commit_disbands_and_lifecycle_transitions_cover_edge_branches() {
+        // Active lifecycle group: non-disband commit, extra forbidden AppDataUpdate on disband,
+        // and clean disband.
+        let mut active_dict = AppDataDictionary::new();
+        let req_lc: BTreeSet<_> = [
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            GROUP_LIFECYCLE_COMPONENT_ID,
+        ]
+        .into();
+        active_dict.insert(APP_COMPONENTS_COMPONENT_ID, encode_components_list(&req_lc));
+        active_dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        active_dict.insert(
+            GROUP_LIFECYCLE_COMPONENT_ID,
+            encode_group_lifecycle_v1(GroupLifecycleV1::Active),
+        );
+        let (mut alice, mut bob) = raw_two_member_group(
+            active_dict,
+            &[GROUP_LIFECYCLE_COMPONENT_ID],
+            &[GROUP_LIFECYCLE_COMPONENT_ID],
+        );
+        let profile_only = build_and_process_commit(
+            &mut alice,
+            &mut bob,
+            vec![],
+            vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::update(
+                    GROUP_PROFILE_COMPONENT_ID,
+                    encode_group_profile("p", "d").unwrap(),
+                ),
+            ))],
+        );
+        assert!(!staged_commit_disbands(&bob.group, &profile_only).unwrap());
+        alice
+            .group
+            .clear_pending_commit(alice.provider.storage())
+            .unwrap();
+        bob.group
+            .clear_pending_commit(bob.provider.storage())
+            .unwrap();
+
+        // Legacy disband commit carrying an unrelated profile update must be rejected with
+        // "forbidden proposal" (not misinterpreted as an admin-policy update).
+        let alice_pk = alice.pk;
+        let forbidden_disband = build_and_process_commit(
+            &mut alice,
+            &mut bob,
+            vec![LeafNodeIndex::new(1)],
+            vec![
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_LIFECYCLE_COMPONENT_ID,
+                    encode_group_lifecycle_v1(GroupLifecycleV1::Disbanded),
+                ))),
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    encode_admin_policy(&[alice_pk]).unwrap(),
+                ))),
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_PROFILE_COMPONENT_ID,
+                    encode_group_profile("x", "y").unwrap(),
+                ))),
+            ],
+        );
+        assert!(matches!(
+            validate_group_lifecycle_transition_inner(
+                &bob.group,
+                &forbidden_disband,
+                LeafNodeIndex::new(0),
+                None,
+            ),
+            Err(EngineError::Other(msg)) if msg == "commit is invalid: disband contains a forbidden proposal"
+        ));
+        alice
+            .group
+            .clear_pending_commit(alice.provider.storage())
+            .unwrap();
+        bob.group
+            .clear_pending_commit(bob.provider.storage())
+            .unwrap();
+
+        let clean_disband = build_and_process_commit(
+            &mut alice,
+            &mut bob,
+            vec![LeafNodeIndex::new(1)],
+            vec![
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_LIFECYCLE_COMPONENT_ID,
+                    encode_group_lifecycle_v1(GroupLifecycleV1::Disbanded),
+                ))),
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    encode_admin_policy(&[alice_pk]).unwrap(),
+                ))),
+            ],
+        );
+        assert!(staged_commit_disbands(&bob.group, &clean_disband).unwrap());
+        validate_group_lifecycle_transition_inner(
+            &bob.group,
+            &clean_disband,
+            LeafNodeIndex::new(0),
+            None,
+        )
+        .unwrap();
+
+        // Parent with no lifecycle component: staged commit setting Disbanded has
+        // staged_commit_disbands == false; non-lifecycle legacy leaves pass ordinary commits;
+        // enabling lifecycle with an unrelated AppDataUpdate fails.
+        let mut no_lc_dict = AppDataDictionary::new();
+        no_lc_dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
+        );
+        no_lc_dict.insert(
+            GROUP_ADMIN_POLICY_COMPONENT_ID,
+            encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+        );
+        let (mut n_alice, mut n_bob) = raw_two_member_group(no_lc_dict, &[], &[]);
+
+        let no_lc_profile = build_and_process_commit(
+            &mut n_alice,
+            &mut n_bob,
+            vec![],
+            vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::update(
+                    GROUP_PROFILE_COMPONENT_ID,
+                    encode_group_profile("p", "d").unwrap(),
+                ),
+            ))],
+        );
+        validate_group_lifecycle_transition_inner(
+            &n_bob.group,
+            &no_lc_profile,
+            LeafNodeIndex::new(0),
+            None,
+        )
+        .unwrap();
+        n_alice
+            .group
+            .clear_pending_commit(n_alice.provider.storage())
+            .unwrap();
+        n_bob
+            .group
+            .clear_pending_commit(n_bob.provider.storage())
+            .unwrap();
+
+        let fake_disband = build_and_process_commit(
+            &mut n_alice,
+            &mut n_bob,
+            vec![],
+            vec![Proposal::AppDataUpdate(Box::new(
+                AppDataUpdateProposal::update(
+                    GROUP_LIFECYCLE_COMPONENT_ID,
+                    encode_group_lifecycle_v1(GroupLifecycleV1::Disbanded),
+                ),
+            ))],
+        );
+        assert!(!staged_commit_disbands(&n_bob.group, &fake_disband).unwrap());
+        n_alice
+            .group
+            .clear_pending_commit(n_alice.provider.storage())
+            .unwrap();
+        n_bob
+            .group
+            .clear_pending_commit(n_bob.provider.storage())
+            .unwrap();
+
+        let (mut lc_alice, mut lc_bob) = raw_two_member_group(
+            {
+                let mut d = AppDataDictionary::new();
+                d.insert(
+                    APP_COMPONENTS_COMPONENT_ID,
+                    encode_components_list(&[GROUP_ADMIN_POLICY_COMPONENT_ID].into()),
+                );
+                d.insert(
+                    GROUP_ADMIN_POLICY_COMPONENT_ID,
+                    encode_admin_policy(&[raw_pubkey(0x11)]).unwrap(),
+                );
+                d
+            },
+            &[GROUP_LIFECYCLE_COMPONENT_ID],
+            &[GROUP_LIFECYCLE_COMPONENT_ID],
+        );
+        let unrelated_enable = build_and_process_commit(
+            &mut lc_alice,
+            &mut lc_bob,
+            vec![],
+            vec![
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    APP_COMPONENTS_COMPONENT_ID,
+                    encode_components_list(&req_lc),
+                ))),
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_LIFECYCLE_COMPONENT_ID,
+                    encode_group_lifecycle_v1(GroupLifecycleV1::Active),
+                ))),
+                Proposal::AppDataUpdate(Box::new(AppDataUpdateProposal::update(
+                    GROUP_PROFILE_COMPONENT_ID,
+                    encode_group_profile("extra", "prop").unwrap(),
+                ))),
+            ],
+        );
+        assert!(matches!(
+            validate_group_lifecycle_transition_inner(
+                &lc_bob.group,
+                &unrelated_enable,
+                LeafNodeIndex::new(0),
+                None,
+            ),
+            Err(EngineError::Other(msg)) if msg == "commit is invalid: lifecycle enablement contains unrelated proposals"
+        ));
     }
 }
