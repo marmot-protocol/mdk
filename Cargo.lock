@@ -87,6 +87,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -98,6 +99,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -836,6 +838,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "transport-nostr-peeler",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -868,6 +871,7 @@ dependencies = [
  "tokio",
  "tracing",
  "web-time",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -887,6 +891,7 @@ dependencies = [
  "thiserror 2.0.18",
  "url",
  "web-time",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -1135,6 +1140,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -1726,6 +1732,7 @@ version = "0.21.0-dev"
 dependencies = [
  "libc",
  "tempfile",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3059,6 +3066,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "windows-native-keyring-store",
+ "workspace-hack",
  "zbus-secret-service-keyring-store",
  "zeroize",
 ]
@@ -3126,6 +3134,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "webpki-roots 1.0.10",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3185,6 +3194,7 @@ dependencies = [
  "tokio",
  "transport-nostr-adapter",
  "url",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3201,6 +3211,35 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "web-time",
+ "workspace-hack",
+]
+
+[[package]]
+name = "marmot-fuzz"
+version = "0.21.0-dev"
+dependencies = [
+ "base64",
+ "cgka-engine",
+ "cgka-traits",
+ "chacha20poly1305 0.10.1",
+ "clap",
+ "fs-private",
+ "hex",
+ "keyring-core",
+ "marmot-account",
+ "marmot-app",
+ "marmot-uniffi",
+ "nostr 0.45.7",
+ "rand 0.8.6",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "storage-sqlite",
+ "tempfile",
+ "tokio",
+ "transport-nostr-peeler",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3209,6 +3248,7 @@ version = "0.21.0-dev"
 dependencies = [
  "marmot-markdown-ast",
  "serde_json",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3216,6 +3256,7 @@ name = "marmot-markdown-ast"
 version = "0.21.0-dev"
 dependencies = [
  "serde",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3243,6 +3284,7 @@ dependencies = [
  "transport-nostr",
  "transport-nostr-adapter",
  "url",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3260,6 +3302,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+ "workspace-hack",
  "x25519-dalek",
  "zeroize",
 ]
@@ -3294,6 +3337,7 @@ dependencies = [
  "tracing",
  "transport-nostr-adapter",
  "transport-nostr-peeler",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3314,6 +3358,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3340,6 +3385,7 @@ dependencies = [
  "tracing-subscriber",
  "transport-nostr-peeler",
  "uniffi",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3350,6 +3396,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -3387,6 +3434,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -3572,6 +3620,7 @@ dependencies = [
  "transport-nostr-adapter",
  "transport-nostr-peeler",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5257,6 +5306,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "tracing-subscriber",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -5758,6 +5808,7 @@ dependencies = [
  "transport-nostr-adapter",
  "transport-nostr-peeler",
  "url",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5787,6 +5838,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "transport-nostr-peeler",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -5807,6 +5859,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "tokio",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -6577,6 +6630,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6601,6 +6655,7 @@ dependencies = [
  "tokio",
  "unicode-properties",
  "url",
+ "workspace-hack",
  "zeroize",
 ]
 
@@ -6616,6 +6671,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6632,6 +6688,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6647,6 +6704,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6662,6 +6720,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -6674,6 +6733,88 @@ dependencies = [
  "group",
  "hybrid-array",
  "primefield",
+]
+
+[[package]]
+name = "workspace-hack"
+version = "0.21.0-dev"
+dependencies = [
+ "aead 0.5.2",
+ "base64",
+ "bit-set",
+ "bit-vec",
+ "bitflags",
+ "camino",
+ "chacha20poly1305 0.10.1",
+ "clap",
+ "clap_builder",
+ "crossbeam-utils",
+ "crypto-common 0.1.7",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "curve25519-dalek",
+ "digest 0.10.7",
+ "digest 0.11.3",
+ "either",
+ "errno",
+ "form_urlencoded",
+ "futures",
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "hashbrown 0.17.0",
+ "hex",
+ "hybrid-array",
+ "libc",
+ "linux-raw-sys",
+ "log",
+ "memchr",
+ "miniz_oxide",
+ "nostr 0.44.8",
+ "nostr 0.45.7",
+ "num",
+ "num-bigint",
+ "num-traits",
+ "once_cell",
+ "percent-encoding",
+ "proc-macro2",
+ "quote",
+ "rand 0.8.6",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "rustls-webpki",
+ "secp256k1 0.30.0",
+ "semver",
+ "serde",
+ "serde_core",
+ "serde_json",
+ "sha2 0.11.0",
+ "simd-adler32",
+ "slab",
+ "smallvec",
+ "subtle",
+ "syn 2.0.117",
+ "tokio",
+ "tokio-rustls",
+ "tracing-core",
+ "typenum",
+ "uniffi",
+ "url",
+ "uuid",
+ "x25519-dalek",
+ "zerocopy",
+ "zeroize",
 ]
 
 [[package]]

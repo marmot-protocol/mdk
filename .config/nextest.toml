@@ -64,7 +64,7 @@ filter = 'package(marmot-app) & (test(tests::publication_progress::) | test(runt
 test-group = 'publication-progress'
 
 [[profile.default.overrides]]
-filter = 'package(transport-nostr-adapter) & binary(inbound_routing) & (test(=live_suffix_reuses_budget) | test(=oversized_replay_is_withheld))'
+filter = 'package(transport-nostr-adapter) & binary(=adapter) & (test(=inbound_routing::live_suffix_reuses_budget) | test(=inbound_routing::oversized_replay_is_withheld))'
 test-group = 'adapter-replay-bounds'
 
 [[profile.default.overrides]]
@@ -80,7 +80,7 @@ filter = 'package(cgka-conformance-simulator) & binary(app_runtime_journeys)'
 test-group = 'app-runtime-journeys'
 
 [[profile.default.overrides]]
-filter = 'package(marmot-session) & binary(nostr_stack) & test(chaos::)'
+filter = 'package(marmot-session) & binary(=session) & test(/^nostr_stack::.*chaos::/)'
 test-group = 'session-chaos'
 
 # These cross-process recovery cases each launch several runtimes and local

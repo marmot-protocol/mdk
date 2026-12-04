@@ -78,7 +78,9 @@ only in this crate's own tests or with the `test-support` feature, and do nothin
 - After a test process calls `relax_storage_for_test_process()`, every database it opens skips
   `cipher_memory_security` and uses `synchronous=NORMAL`. `marmot-app`'s constructors call it in its unit tests, and
   this crate's own unit tests start that way. The tests that pin the production settings never call it, and here they
-  call `use_production_storage_for_test_process()` first.
+  call `use_production_storage_for_test_process()` first. Setting `MDK_STRICT_STORAGE_DEFAULTS=1` (or `true`) in a
+  test process disables test-process relaxation and keeps `cipher_memory_security=ON` and `synchronous=FULL` active
+  (including in `in_memory_for_test()`).
 
 Long-lived connections are closeable so a host can release file locks before suspending; closing is terminal and
 surviving clones return `StorageError::Closed`.

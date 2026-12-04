@@ -429,6 +429,7 @@ pub(super) async fn run<H: RunnerHost>(
         answers: 0,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes: 0,
         newly_covered_seconds: 0,
         proved_seconds: 0,
         proved_events: 0,
@@ -530,6 +531,7 @@ pub(super) async fn run<H: RunnerHost>(
     facts.late = sink.late;
     if !plan.best_effort {
         report.unstaged_bytes = sink.unstaged_bytes;
+        report.fetched_bytes = sink.staged_bytes.saturating_add(sink.unstaged_bytes);
     }
     (report, facts)
 }

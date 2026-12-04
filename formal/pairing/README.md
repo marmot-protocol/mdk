@@ -1,42 +1,51 @@
 # Device-pairing authentication model
 
 `device_pairing_v1.spthy` describes the symbolic security boundary between
-code comparison, the ordered confirmations and a device-group Welcome. It is
-separate from the convergence model in [`../tamarin`](../tamarin/): that model
-starts with already-validated input. Temporal linking, restart and progress
-properties belong to TLA+, not this theory.
+code comparison, the ordered confirmations, indirect MLS Welcome key-package
+binding, device-roster key binding (`marmot#521`), and cross-group KeyPackage
+reservation (`D41`). It is separate from the convergence model in
+[`../tamarin`](../tamarin/): that model starts with already-validated input.
+Temporal linking, Welcome deadlines, quarantine, durable cancel markers, restart,
+and progress properties belong to `DeviceLinking.tla` under
+[`../liveness`](../liveness/), not this theory.
 
 The protocol source is Marmot's
 [`features/device-pairing.md`](https://github.com/marmot-protocol/marmot/blob/98171929665451d48c1ca1cf6dd9666a38e6ec0e/features/device-pairing.md),
-especially "Derivations", "Confirmation order" and the Welcome sender rule.
-The model introduces no protocol behavior or wire format.
+[`features/device-group.md`](https://github.com/marmot-protocol/marmot/blob/98171929665451d48c1ca1cf6dd9666a38e6ec0e/features/device-group.md),
+and device-roster key binding (`marmot#521`). The model introduces no protocol
+behavior or wire format.
 
 ## Claims and attacker
 
 The attacker reads, changes, delays, replays and injects all network traffic.
 This includes the capabilities of an account-key holder: the account's gift
 wrapping is deliberately not treated as authentication between devices. The
-attacker can choose its own DH exponents and signing keys and can construct
-validly signed Welcomes under those keys, including under the confirmed group
-id. Honest device-local ephemeral and MLS leaf-signing secrets are not
-compromised.
+attacker can choose its own DH exponents, HPKE-sealed joiner secrets for known
+public KeyPackages, and signing keys, and can construct validly signed Welcomes
+under those keys, including under the confirmed group id or for other groups.
+Honest device-local ephemeral, KeyPackage init, and MLS leaf-signing secrets
+are not compromised.
 
 The theory uses one configured account, unbounded fresh honest role instances
-and Tamarin's built-in DH, hash and signing theories. HKDF and HMAC are public
-uninterpreted function symbols: an attacker may compute them when it knows
-their inputs. Multiple honest existing identities may share a device-group
-id with distinct leaf-signing keys. Each identity keeps its group, slot and
-leaf key across sessions; changing those values, including a Move, is outside
-the model. Each role independently derives its SAS term from the shared
-secret, session, account, KeyPackageRef, approver slot and both public keys.
-`CodeCompare` checks equality of those actual derived terms. It does not
-assume equality of the desired confirmed group or Welcome signer; those are
-learned later from the authenticated existing-device confirmation.
+and Tamarin's built-in DH, hash, signing, and asymmetric-encryption
+(`aenc`/`adec`) theories. HKDF, HMAC, and the MLS confirmation tag
+(`kdf/2`, `mac/2`, `confirm_tag/2`) are public
+uninterpreted function symbols, while `aenc(~joiner_secret, kp_init_pk)` models
+HPKE sealing so only the holder of `~kp_init` can decrypt `~joiner_secret` and
+anyone may encrypt to known inputs. Multiple honest existing identities
+may share a device-group id with distinct leaf-signing keys, and an honest new
+device keeps a persistent slot and MLS leaf-signing key across multiple pairing
+sessions (including moving from a first device group into a second device group).
+Each role independently derives its SAS term from the shared secret, session,
+account, KeyPackageRef, approver slot and both public keys. `CodeCompare` checks
+equality of those actual derived terms. It does not assume equality of the
+desired confirmed group or Welcome signer; those are learned later from the
+authenticated existing-device confirmation.
 
 This is an ideal comparison assumption. The real seven-emoji code has only
 42 bits. The theory neither proves the one-in-2^42 guessing bound nor models
 truncation collisions, repeated guessing budgets, human comparison mistakes
-or a compromised display. It also does not verify X25519, HKDF, HMAC,
+or a compromised display. It also does not verify X25519, HKDF, HMAC, HPKE,
 constant-time code, MLS cryptography or parsing of bytes.
 
 | Lemma | Contract |
@@ -45,11 +54,18 @@ constant-time code, MLS cryptography or parsing of bytes.
 | `pairing_distinct_honest_approvers_share_a_group` | Two distinct honest devices can approve separate links into the same group. |
 | `pairing_same_session_mismatched_codes_reachable` | Substituted network keys can produce different codes for the same session. |
 | `pairing_other_sender_welcome_then_real_one_reachable` | A valid attacker-signed same-id Welcome can be rejected before the real one joins. |
+| `pairing_unbound_roster_welcome_rejected_then_real_one_reachable` | A confirmed-sender Welcome whose roster binds the new device's slot/ref to another key is rejected before the real one joins. |
+| `pairing_move_into_second_device_group_reachable` | One honest new-device identity can complete Welcome admission into a first device group and subsequently initiate a fresh pairing that reaches an authenticated existing-device confirmation into a second device group. |
+| `pairing_withdrawn_kp_can_join_other_group_reachable` | A KeyPackage released by withdrawing a waiting link can subsequently join another group. |
 | `pairing_new_confirmation_follows_existing_confirmation` | A new-device confirmation has a prior matching existing-device confirmation. |
 | `pairing_confirmed_group_and_sender_agree` | The existing confirmation verified by the new device agrees on session, account, publication event, KeyPackageRef, approver slot, group and signer. |
 | `pairing_existing_link_requires_new_confirmation` | An existing device establishes the matching link only after the new device sends its confirmation. |
 | `pairing_welcome_sender_matches_confirmation` | The expected-sender guard holds on accepted Welcomes; the authenticated-link theorem below establishes the origin. |
 | `pairing_welcome_requires_authenticated_existing_link` | Accepted Welcome evidence traces back to an established matching existing-device link. |
+| `pairing_welcome_indirect_kp_binding` | Accepted Welcome joiner secrets and KeyPackage init keys trace back to a matching `ExistingWelcome` via HPKE decapsulation and `GroupInfo` `confirmation_tag` verification. |
+| `pairing_welcome_binds_roster_key` | Accepted device-group Welcomes must trace back to a matching bound-roster `ExistingWelcomeSent` (never `ExistingWelcomeUnboundRoster`), enforcing `marmot#521` inline roster binding (`slot`, `KeyPackageRef`, and added leaf signature key). |
+| `pairing_d41_reserved_kp_blocks_other_group` | A confirmed link reserves its `KeyPackageRef` exclusively until `LinkWithdrawn` releases it (`D41`). |
+| `pairing_withdrawn_link_rejects_welcome` | Once a waiting link is withdrawn (`LinkWithdrawn`), its device-group Welcome can no longer be accepted. |
 
 The state space is not a bounded Rust execution. The symbolic rules permit
 unbounded fresh role instances and attacker traffic. A completed all-traces
@@ -58,7 +74,7 @@ the Rust runtime. An incomplete or timed-out search establishes no property.
 
 ## Implementation correspondence
 
-Correspondence was read at MDK `2e0c9859c3f344b8f746d903fde9307b9a3b892d`.
+Correspondence was read at MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`.
 
 | Modeled action or fact | Production owner | Existing implementation evidence |
 | --- | --- | --- |
@@ -66,7 +82,9 @@ Correspondence was read at MDK `2e0c9859c3f344b8f746d903fde9307b9a3b892d`.
 | Independent code derivations and `CodeCompare` | `sas.rs::SharedSecret::code`, `sas_info`; actual user comparison is a host obligation | `pairing_attack_substituted_answer_key_shows_different_codes`, `pairing_attack_swapped_key_package_ref_changes_the_code`, independent `pairing-v1.json` vectors |
 | `ExistingConfirm`, `NewVerifyAndConfirm` | `ExistingDevicePairing::confirm_link`; `NewDevicePairing::on_confirm`, `confirm_match`, `confirm_and_link`; `SharedSecret::mac`, `verify_mac` | `pairing_confirmations_go_in_a_fixed_order`, `pairing_attack_wrong_group_id_fails_the_confirmation`, `pairing_swapped_welcome_signer_fails_the_confirmation`, `pairing_attack_replayed_confirmation_from_another_session_fails` |
 | `ExistingVerifyNewConfirm` | `ExistingDevicePairing::on_confirm` and `link_tracked` | `pairing_lost_existing_device_confirmation_adds_nothing`, `pairing_lost_new_device_confirmation_adds_nothing_and_drops_the_link` |
-| `NewLink`, `AcceptWelcome` | `ConfirmedLink::allows_welcome_for`; engine `group_lifecycle.rs` admission against `DeviceGroupWelcomeExpectation` | `pairing_linked_new_device_accepts_only_the_confirmed_sender`, `the_link_welcome_joins_and_consumes_its_expectation`, `a_welcome_from_another_leaf_is_refused_and_the_real_one_still_joins` |
+| `NewLink`, `ReservedKeyPackage`, `CancelWaitingLink`, `AcceptOtherGroupWelcome*` | `ConfirmedLink::allows_welcome_for`; `group_lifecycle.rs::do_join_welcome` D41 cross-group reservation and `withdraw_confirmed_device_link` | `a_waiting_links_key_package_joins_no_other_group`, `a_welcome_after_the_wait_or_a_withdrawal_is_refused` |
+| `ExistingWelcome*`, `AcceptWelcome`, `RejectUnboundRosterWelcome` | `group_lifecycle.rs::do_join_welcome` (HPKE `JoinBuilder`, `GroupInfo` signature, `confirmation_tag`, `DeviceGroupWelcomeExpectation`, `marmot#521` inline roster binding) and `roster_key_binding.rs` | `the_link_welcome_joins_and_consumes_its_expectation`, `a_welcome_from_another_leaf_is_refused_and_the_real_one_still_joins`, `a_welcome_by_another_key_package_of_the_device_is_refused`, `a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused`, `receivers_hold_a_device_group_commit_to_key_binding` |
+| `NewDevice` identity reuse across groups | `device_group_moves.rs` (`prepare_device_group_move`) + `marmot-pairing` new-device slot/leaf continuity | `a_move_welcome_joins_without_cutting_original_trust`, `a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen` |
 
 These named Rust tests execute production pairing or OpenMLS/storage paths.
 They are correspondence witnesses, not a mechanically checked refinement
@@ -80,22 +98,26 @@ verification and sending, so their action facts share a timepoint. The runtime
 must durably record the expected link before publishing that confirmation;
 that crash boundary is not modeled here.
 
-`NewLink` is persistent historical evidence of an authenticated link, not a
-model of a retained database row. A separate linear `JoinPermit` represents
-the one-shot pending admission. Rejected Welcomes do not consume it.
-`AcceptWelcome` abstracts a successfully validated MLS Welcome as an
-unforgeable signed binding of the group, consumed KeyPackageRef and synthetic
-body, and consumes that permit once. This combines GroupInfo signature
-validation with Welcome/KeyPackage processing; it does not assert that the
-real GroupInfo signature directly covers a KeyPackageRef. That combined MLS
-binding is assumed, not proved here. Rust also checks required roster capability,
-expiry, other outstanding reservations and transaction rollback. Their
-implementation tests retain ownership; this theory does not prove them.
-
-Other exclusions are cancellation, expiry, competing-request refusal, rate
-limits, roster admission policy, device-group moves/reset, publication
-acknowledgement, removal, persistence and liveness. Omitting the request
-limits permits more honest answers; no availability claim follows.
+`!NewLink` is persistent historical evidence of an authenticated link, not a
+model of a retained database row. Linear `KeyPackageToken`,
+`ReservedKeyPackage`, and `ReleasedKeyPackage` enforce D41 one-shot KeyPackage
+exclusivity across a waiting link, withdrawal, and ordinary non-reserved joins
+(`AcceptOtherGroupWelcomeBeforeLink` and `AcceptOtherGroupWelcomeAfterWithdrawal`
+allow any unauthenticated non-link Welcome referencing `ref`, proving D41 even
+against minimal-prerequisite other-group Welcomes). `!PublishedKeyPackage` is
+consulted at `ExistingWelcome` and `ExistingWelcomeUnboundRoster` rather than
+during the DH/SAS steps so the confirmation handshake stays minimal.
+Rejected Welcomes do not consume `ReservedKeyPackage`. `AcceptWelcome` models
+indirect MLS `KeyPackageRef` binding explicitly: HPKE seals `joiner_secret` to
+the KeyPackage's `kp_init_pk`, `GroupInfo` signs `confirmation_tag` over
+`GroupContext` (carrying the added leaf and the `marmot#521` roster entry
+binding `slot`, `KeyPackageRef`, and added leaf signature key), and
+`confirmation_tag` derives from `joiner_secret`. It assumes OpenMLS enforces
+that cryptographic linkage without modeling tree hashing or AEAD encryption.
+Rust also checks expiry/delivery deadlines (`#3708`), rewind-restore quarantine
+(`#3281`/`#3395`), durable cancel markers (`#3946`), `awaited_by_a_link` reset
+cutoff bypass, and Move trust-cut timing; `formal/liveness/DeviceLinking.tla`
+and their implementation tests own those behaviors.
 
 ## Checking and sensitivity
 
@@ -112,16 +134,17 @@ regression and pairing model/control gate. The same checks run in the existing
 formal CI job. To select only the pairing theory and controls, run
 `python3 formal/pairing/verify_pairing.py --out target/formal-pairing`.
 
-The gate runs the whole theory, requires a verified result for every declared
-lemma, then requires the named falsification for each control below. It keeps
+The gate verifies every declared lemma on the baseline theory in declaration
+order, then requires the named falsification for each control below. It keeps
 the original source untouched and writes synthetic mutant theories, prover
 logs, command/timing/hash receipts and a report in a fresh timestamped output
 directory. Compact named outcomes and hashes are also printed in the job log;
 formal CI uploads the complete synthetic evidence even when a check fails.
 A timeout, tool error, missing summary, omitted lemma, incomplete
 proof or unexpected control result fails the gate. Default budgets are 600
-seconds for the whole theory and 180 seconds per control; command-line options
-may change those wall-time budgets, not the theory or proof domain.
+seconds total for the baseline theory (capped at 180 seconds per lemma) and
+180 seconds per control; command-line options may change those wall-time budgets,
+not the theory or proof domain.
 On timeout the runner sends SIGTERM, waits at most two seconds, then escalates
 to SIGKILL with a bounded reap wait. Its separate process-control regression
 uses a synthetic prover that demonstrably ignores SIGTERM; a killed process
@@ -129,12 +152,14 @@ is never counted as proof. If even the final reap wait expires, the receipt
 records `SIGKILL-unreaped` with no exit status and fails the check; it does not
 claim that an unresponsive process has exited.
 
-The confirmed-group/sender lemma is marked `reuse`; later lemmas can use its
-conclusion. The gate requires that lemma's own proof in the same whole-theory
-run, so it is not an unchecked authentication assumption. The four
-exists-trace lemmas establish reachability and keep the safety antecedents
-from being the only evidence. Tamarin may exit zero with an incomplete or
-falsified lemma; successful process exit alone is not the gate.
+Both `pairing_confirmed_group_and_sender_agree` and
+`pairing_existing_link_requires_new_confirmation` are marked `reuse`; later
+lemmas can use their conclusions. The gate requires both lemmas' own proofs in
+the baseline verification run, so they are not unchecked authentication
+assumptions. The seven exists-trace
+lemmas establish reachability and keep the safety antecedents from being the
+only evidence. Tamarin may exit zero with an incomplete or falsified lemma;
+successful process exit alone is not the gate.
 
 Sensitivity checks mutate the symbolic model in isolated scratch files:
 
@@ -152,8 +177,24 @@ Sensitivity checks mutate the symbolic model in isolated scratch files:
   `pairing_new_confirmation_follows_existing_confirmation` because of the
   missing earlier event, rather than invented metadata. This mutant reads the
   identity fact's public projection and reveals no secret key.
+- Remove the `confirmation_tag` equality in `AcceptWelcome`. A Welcome whose
+  HPKE-sealed `joiner_secret` was replaced by an adversary secret while reusing
+  a genuine signed `GroupInfo` must falsify `pairing_welcome_indirect_kp_binding`.
+- Remove the `roster_tag_key == new_leaf_pk` equality in `AcceptWelcome`. A
+  Welcome carrying an unbound roster entry from `ExistingWelcomeUnboundRoster`
+  must falsify `pairing_welcome_binds_roster_key`.
+- Allow `AcceptOtherGroupWelcomeAfterWithdrawal` to consume
+  `ReservedKeyPackage` instead of `ReleasedKeyPackage`. Another group's Welcome
+  consuming a waiting link's reserved KeyPackage must falsify
+  `pairing_d41_reserved_kp_blocks_other_group`.
+- Emit a distinct `WithdrawnReservedKeyPackage` fact from `CancelWaitingLink`
+  and add `AcceptWelcomeAfterWithdrawal` to accept a device-group Welcome from
+  it (acyclic equivalent of leaving the expectation live after withdrawal
+  without creating a `CancelWaitingLink` self-loop). Accepting a device-group
+  Welcome after withdrawal must falsify
+  `pairing_withdrawn_link_rejects_welcome`.
 
-These three mutation types require four named falsifications. The ordering
+These seven mutation types require eight named falsifications. The ordering
 and confirmed-binding lemmas deliberately share the same authenticated input
 in the baseline's atomic verification-and-confirmation rule; they are not
 independent cryptographic arguments.

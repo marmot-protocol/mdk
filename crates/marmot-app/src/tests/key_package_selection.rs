@@ -1529,6 +1529,10 @@ async fn direct_start_after_prewarm_reads_relay_lists() {
     app.close_storage().unwrap();
 }
 
+/// The outbox hop asks no relay discovery already asked in this lookup: a
+/// relay that answered need not be asked again, and one that stalled would
+/// hold the hop to its read deadline with no other relay to settle on
+/// (mdk#1813). A lookup whose discovery stalled stays unconfirmed either way.
 #[tokio::test(start_paused = true)]
 async fn lookup_reuses_answered_outbox() {
     let healthy = "wss://shared.example";
@@ -1585,17 +1589,6 @@ async fn lookup_reuses_answered_outbox() {
                 tokio::time::timeout(Duration::from_secs(5), entered.notified())
                     .await
                     .unwrap();
-                let (entered, pending_release) =
-                    fetcher.hold_fetches_for_kind(KIND_NIP65_RELAY_LIST);
-                let release = if listed_stalled {
-                    release.notify_one();
-                    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                        .await
-                        .unwrap();
-                    pending_release
-                } else {
-                    release
-                };
                 let early =
                     tokio::time::timeout(Duration::from_millis(100), packages_entered.notified())
                         .await;
@@ -1620,7 +1613,7 @@ async fn lookup_reuses_answered_outbox() {
                 .collect::<Vec<_>>();
             assert_eq!(
                 reads.len(),
-                if listed_stalled { 3 } else { 2 },
+                2,
                 "prewarmed={prewarmed}, listed_stalled={listed_stalled}: {reads:#?}"
             );
             assert_eq!(
@@ -1636,15 +1629,6 @@ async fn lookup_reuses_answered_outbox() {
                     .iter()
                     .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
             );
-            if listed_stalled {
-                assert_eq!(reads[1].endpoints, [TransportEndpoint(stalled.into())]);
-                assert!(
-                    reads[1]
-                        .queries
-                        .iter()
-                        .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
-                );
-            }
             key_package_read(reads.last().unwrap());
         }
         app.close_storage().unwrap();

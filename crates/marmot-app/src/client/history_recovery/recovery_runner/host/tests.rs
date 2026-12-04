@@ -283,11 +283,13 @@ async fn restart_goal_survey(client: &mut AppClient) -> super::super::select::Su
                     admission.live_fences().unwrap().is_empty(),
                     "restart debt and an empty live count never fence"
                 );
+                let given_up = admission.given_up_groups()?;
                 super::super::select::survey(
                     &turn,
                     &RecoveryRunnerPolicy::default(),
                     &super::super::admission::Stalled::default(),
                     &mut admission,
+                    &given_up,
                     None,
                 )
             })
@@ -498,6 +500,8 @@ async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
             first_until: owed.until_seconds,
             last_served_at: None,
             due_at: 0,
+            route_demoted: false,
+            route_due_at: 0,
             relay_unreachable_streak: 0,
             relay_cooldown: None,
             relay_observed_cap: None,
@@ -1279,11 +1283,13 @@ async fn failed_route_goal_writes(failed_steps: usize) {
         &mut client,
         &mut account.turns,
         host.debt_turn(|turn, admission| {
+            let given_up = admission.given_up_groups()?;
             super::super::select::survey(
                 turn,
                 &RecoveryRunnerPolicy::default(),
                 &super::super::admission::Stalled::default(),
                 admission,
+                &given_up,
                 None,
             )
         }),

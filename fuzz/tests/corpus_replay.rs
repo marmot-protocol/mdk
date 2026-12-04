@@ -1,0 +1,888 @@
+//! Corpus replay and contract regression suite for `marmot-fuzz`.
+//!
+//! Runs automatically in CI and `just dependents-nextest` whenever any of the
+//! four fuzzed boundary crates (`transport-nostr-peeler`, `cgka-engine`,
+//! `marmot-app`, `marmot-uniffi`) change.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::message::StoredMessagePayload;
+use cgka_traits::types::GroupId;
+use marmot_account::AccountHome;
+use marmot_app::{MarmotApp, MarmotAppConfig, MediaAttachmentReference};
+use marmot_fuzz::cursor::BoundedCursor;
+use marmot_fuzz::minimize::{DEFAULT_MINIMIZE_MAX_EVALS, minimize_bytes, minimize_bytes_bounded};
+use marmot_fuzz::privacy::{
+    check_corpus_bytes, check_corpus_path, check_fixture_path, check_report_json,
+};
+use marmot_fuzz::runner::replay_corpus;
+use marmot_fuzz::targets::marmot_media_events::fuzz_raw_event_json_bytes as fuzz_media_raw_json_bytes;
+use marmot_fuzz::targets::mls_ingest::{
+    fixture_determinism_snapshot, fuzz_stored_message_payload_bytes,
+};
+use marmot_fuzz::targets::nostr_peeler::fuzz_raw_event_json_bytes as fuzz_peeler_raw_json_bytes;
+use marmot_fuzz::targets::uniffi_media::{
+    OFFLINE_LOOPBACK_PORT, build_offline_template_for_port, fuzz_raw_public_event_json_bytes,
+    imeta_tag_for_reference, install_mock_keyring, offline_media_deployment,
+    offline_relay_url_for_port, open_offline_marmot_for_port, synthetic_v2_reference,
+    synthetic_v2_reference_for_port,
+};
+use marmot_fuzz::targets::{
+    fuzz_marmot_media_events, fuzz_mls_ingest, fuzz_nostr_peeler, fuzz_uniffi_media,
+};
+use marmot_fuzz::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS, TargetId};
+use marmot_uniffi::{
+    EncryptedMediaVersionFfi, MarmotKitError, MediaLocatorFfi, MessageTagFfi, parse_media_imeta_tag,
+};
+use storage_sqlite::StoredAppEvent;
+use transport_nostr_peeler::{KIND_MARMOT_GROUP_MESSAGE, NostrTransportEvent};
+
+const DETERMINISM_CHILD_ENV: &str = "MARMOT_FUZZ_DETERMINISM_CHILD";
+
+fn corpus_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus")
+}
+
+fn fixtures_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
+fn fixture_cases(file: &str) -> Vec<serde_json::Value> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/encrypted-media")
+        .join(file);
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read fixture {}: {err}", path.display()));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).expect("encrypted-media fixture is valid JSON");
+    parsed["cases"].as_array().expect("fixture cases").clone()
+}
+
+#[test]
+fn nostr_peeler_corpus_replay_and_duplicate_tag_contract() {
+    let report = replay_corpus(TargetId::NostrPeeler, &corpus_root())
+        .expect("nostr_peeler corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    assert!(report.corpus_seeds >= 4);
+
+    // Regression: duplicate single-valued tags (`h`, `p`, `e`, `relays`,
+    // `expiration`) including valueless duplicates must fail closed cleanly.
+    for tag_name in ["h", "p", "e", "relays", "expiration"] {
+        let mut duplicate = NostrTransportEvent::new_unsigned_at(
+            "22".repeat(32),
+            KIND_MARMOT_GROUP_MESSAGE,
+            vec![
+                vec![tag_name.to_owned()],
+                vec![tag_name.to_owned(), "aa".repeat(32)],
+            ],
+            "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=".to_owned(),
+            1_700_000_000,
+        );
+        assert!(
+            duplicate.single_tag_value(tag_name).is_err(),
+            "duplicate tag {tag_name} must never become first/last-wins"
+        );
+        if tag_name == "h" || tag_name == "expiration" {
+            duplicate.tags = vec![
+                vec![tag_name.to_owned(), "1700000100".to_owned()],
+                vec![tag_name.to_owned(), "1700000200".to_owned()],
+            ];
+            duplicate.id = duplicate.computed_id();
+            assert!(duplicate.to_transport_message().is_err());
+        }
+    }
+
+    // Clamp regression: oversized input > MAX_INPUT_BYTES must not panic.
+    let oversized = vec![0x02_u8; MAX_INPUT_BYTES + 128];
+    fuzz_nostr_peeler(&oversized);
+}
+
+#[test]
+fn mls_ingest_corpus_replay_storage_immutability_and_determinism() {
+    let report = replay_corpus(TargetId::MlsIngest, &corpus_root())
+        .expect("mls_ingest corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    assert!(report.corpus_seeds >= 5);
+
+    // Ensure the checked-in v2 StoredMessagePayload seed selects mode 0 + raw
+    // StoredMessagePayload branch and decodes cleanly before mutation.
+    let v2_seed = include_bytes!("../corpus/mls_ingest/seeds/05_mode0_stored_payload_v2.bin");
+    let mut cursor = BoundedCursor::new(v2_seed);
+    assert!(
+        cursor.take_u8() % 20 <= 11,
+        "checked-in v2 seed must select wire-projection/stored-payload mode"
+    );
+    assert!(cursor.take_len(MAX_SEQUENCE_STEPS).max(1) >= 1);
+    assert_eq!(
+        cursor.take_u8() % 3,
+        2,
+        "checked-in v2 seed must select raw StoredMessagePayload branch"
+    );
+    let embedded_v2 = cursor.take_bytes(2048);
+    assert!(embedded_v2.starts_with(b"MDKMP"));
+    assert!(
+        StoredMessagePayload::decode(&embedded_v2).is_ok(),
+        "checked-in v2 StoredMessagePayload seed must decode before mutation"
+    );
+
+    // Exercise all four weighted MLS sub-modes explicitly (0: wire decode,
+    // 12: replay/canonicalization, 15: fail-closed + group_b isolation,
+    // 18: twin-engine determinism).
+    for selector in [0x00_u8, 0x0c_u8, 0x0f_u8, 0x12_u8] {
+        let mut input = vec![selector; 64];
+        input[1] = 0x03;
+        fuzz_mls_ingest(&input);
+    }
+}
+
+#[test]
+fn mls_ingest_fixture_is_cross_process_deterministic() {
+    let exe = std::env::current_exe().expect("resolve current test executable");
+    let run_child = || -> serde_json::Value {
+        let output = Command::new(&exe)
+            .args([
+                "--exact",
+                "mls_fixture_determinism_child",
+                "--nocapture",
+                "--ignored",
+            ])
+            .env(DETERMINISM_CHILD_ENV, "1")
+            .output()
+            .expect("spawn determinism check subprocess");
+        assert!(
+            output.status.success(),
+            "mls_fixture_determinism_child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json_line = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with('{'))
+            .expect("child subprocess emitted JSON snapshot line");
+        serde_json::from_str(json_line).expect("parse child determinism JSON")
+    };
+
+    let process_one = run_child();
+    let process_two = run_child();
+    assert_eq!(
+        process_one, process_two,
+        "MLS fixture baseline and mutated wire output must be byte-identical across processes"
+    );
+    assert!(
+        process_one["group_a"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        process_one["group_b"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_ne!(process_one["group_a"], process_one["group_b"]);
+}
+
+#[test]
+#[ignore = "invoked in isolated child subprocess by cross-process determinism test"]
+fn mls_fixture_determinism_child() {
+    if std::env::var(DETERMINISM_CHILD_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    let sample_input = b"\x00\x03\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee";
+    let snapshot = fixture_determinism_snapshot(sample_input);
+    println!(
+        "{}",
+        serde_json::to_string(&snapshot).expect("serialize snapshot")
+    );
+}
+
+#[test]
+fn marmot_media_events_corpus_replay_and_fixture_parity() {
+    let report = replay_corpus(TargetId::MarmotMediaEvents, &corpus_root())
+        .expect("marmot_media_events corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    assert!(report.corpus_seeds >= 3);
+
+    let sender_hex = "11".repeat(32);
+    let group_id = GroupId::new(vec![0x33_u8; 16]);
+
+    // Frozen V1 vs V2 decode_received_event contract: invalid V1 rejects the
+    // message on kind-9 chat and kind-1111 NIP-22 comment, while invalid V2
+    // preserves the message with attachment-local rejection outcomes.
+    let invalid_v1_tag = vec![
+        "imeta".to_owned(),
+        "v encrypted-media-v1".to_owned(),
+        "m image/png".to_owned(),
+    ];
+    let v1_chat = MarmotAppEvent::new(
+        sender_hex.clone(),
+        1_700_000_000,
+        9,
+        vec![invalid_v1_tag.clone()],
+        "bad v1 chat",
+    );
+    assert!(
+        marmot_app::decode_received_event(
+            &v1_chat.encode().expect("encode v1 chat"),
+            &sender_hex,
+            None,
+            &group_id,
+            7,
+            None,
+            &"44".repeat(32),
+            1_700_000_001,
+            Some(1_700_000_000),
+            false,
+        )
+        .is_none(),
+        "invalid V1 media tag must reject carrying kind-9 chat"
+    );
+
+    let invalid_v2_tag = vec![
+        "imeta".to_owned(),
+        "v encrypted-media-v2".to_owned(),
+        "m image/png".to_owned(),
+    ];
+    let v2_comment = MarmotAppEvent::new(
+        sender_hex.clone(),
+        1_700_000_000,
+        1111,
+        vec![
+            vec!["E".to_owned(), "55".repeat(32)],
+            vec!["K".to_owned(), "9".to_owned()],
+            invalid_v2_tag.clone(),
+        ],
+        "bad v2 comment preserves message",
+    );
+    assert!(
+        marmot_app::decode_received_event(
+            &v2_comment.encode().expect("encode v2 comment"),
+            &sender_hex,
+            None,
+            &group_id,
+            7,
+            None,
+            &"44".repeat(32),
+            1_700_000_001,
+            Some(1_700_000_000),
+            false,
+        )
+        .is_some(),
+        "invalid V2 media tag must stay attachment-local and preserve message"
+    );
+
+    // Ensure shared golden fixtures satisfy the parser contract.
+    for file in ["imeta-v1.json", "imeta-v2.json"] {
+        for case in fixture_cases(file) {
+            let tag: Vec<String> = case["tag"]
+                .as_array()
+                .expect("tag array")
+                .iter()
+                .map(|v| v.as_str().expect("tag str").to_owned())
+                .collect();
+            let epoch = case["source_epoch"].as_u64().expect("source_epoch");
+            let parsed = marmot_app::parse_media_attachment(&tag, Some(epoch), false);
+            assert_eq!(parsed.is_ok(), case["valid"].as_bool().expect("valid flag"));
+        }
+    }
+
+    fuzz_marmot_media_events(&[0x00, 0x01, 0x02, 0x03]);
+}
+
+#[tokio::test]
+async fn uniffi_media_corpus_replay_and_offline_marmot_boundary() {
+    let report = replay_corpus(TargetId::UniffiMedia, &corpus_root())
+        .expect("uniffi_media corpus replay succeeds");
+    assert_eq!(
+        report.status, "ok",
+        "unexpected failure: {:?}",
+        report.failure
+    );
+    assert!(report.corpus_seeds >= 4);
+
+    fuzz_uniffi_media(&[0x00, 0x01, 0x02, 0x03]);
+    let seed_03 = include_bytes!("../corpus/uniffi_media/seeds/03_mode2_public_event_and_hex.bin");
+    let mut c03 = BoundedCursor::new(seed_03);
+    assert_eq!(c03.take_u8() % 4, 2);
+    assert_eq!(c03.take_string(300), "deadbeef");
+    assert_eq!(c03.rest(), br#"{"id":"00","kind":1}"#);
+    fuzz_uniffi_media(seed_03);
+    fuzz_uniffi_media(include_bytes!(
+        "../corpus/uniffi_media/seeds/04_mode3_offline_marmot_media.bin"
+    ));
+
+    // Verify FFI tag parse parity against the shared fixtures.
+    for file in ["imeta-v1.json", "imeta-v2.json"] {
+        for case in fixture_cases(file) {
+            let tag: Vec<String> = case["tag"]
+                .as_array()
+                .expect("tag array")
+                .iter()
+                .map(|v| v.as_str().expect("tag str").to_owned())
+                .collect();
+            let epoch = case["source_epoch"].as_u64().expect("source_epoch");
+            let res = parse_media_imeta_tag(MessageTagFfi { values: tag }, epoch);
+            assert_eq!(res.is_ok(), case["valid"].as_bool().expect("valid flag"));
+        }
+    }
+
+    // Exercise real offline AccountHome + solo V2 group + seeded mixed
+    // accepted/rejected imeta tags through `Marmot::build_media_imeta_tag`
+    // and `Marmot::list_media` without DNS or socket I/O.
+    install_mock_keyring();
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-uniffi-")
+        .tempdir()
+        .expect("create private temp dir");
+    let deployment = offline_media_deployment();
+    let account = AccountHome::open_with_keychain(dir.path(), deployment.keychain_service.clone())
+        .expect("open offline AccountHome")
+        .create_nostr_account()
+        .expect("create synthetic offline account");
+
+    let kit = open_offline_marmot_for_port(dir.path(), OFFLINE_LOOPBACK_PORT, deployment.clone());
+    kit.start().await.expect("start offline kit");
+    let group_id_hex = kit
+        .create_group(
+            account.label.clone(),
+            "offline-test-group".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("create offline solo group")
+        .group_id_hex
+        .expect("solo offline group creation yields group_id_hex");
+
+    // (a) Valid V2 reference builds cleanly and round-trips through parse_media_imeta_tag.
+    let valid_v2 = synthetic_v2_reference(0x19, "photo.png", "image/png");
+    let built_tag = kit
+        .build_media_imeta_tag(
+            account.label.clone(),
+            group_id_hex.clone(),
+            valid_v2.clone(),
+        )
+        .await
+        .expect("valid V2 reference builds imeta tag on V2 group");
+    let reparsed = parse_media_imeta_tag(built_tag, valid_v2.source_epoch)
+        .expect("built tag round-trips via parse_media_imeta_tag");
+    assert_eq!(
+        MediaAttachmentReference::from(reparsed),
+        MediaAttachmentReference::from(valid_v2.clone())
+    );
+
+    // (b) V1 reference on a V2 group fails closed with InvalidMediaReference.
+    // Use a public IPv4 literal (parsed purely in memory with zero DNS/sockets)
+    // so V1 loopback rejection does not shadow the V1-vs-V2 policy check.
+    let mut wrong_v1 = valid_v2.clone();
+    wrong_v1.version = EncryptedMediaVersionFfi::V1;
+    wrong_v1.locators = vec![MediaLocatorFfi {
+        kind: "blossom-v1".to_owned(),
+        value: format!("https://1.1.1.1/{}.bin", wrong_v1.ciphertext_sha256),
+    }];
+    let v1_err = kit
+        .build_media_imeta_tag(account.label.clone(), group_id_hex.clone(), wrong_v1)
+        .await
+        .expect_err("V1 reference must fail on V2 group");
+    assert!(
+        matches!(v1_err, MarmotKitError::InvalidMediaReference { .. }),
+        "expected InvalidMediaReference, got {v1_err:?}"
+    );
+
+    // (c) Mutated invalid reference with canary strings fails closed without leaking payloads.
+    let mut canary_ref = valid_v2.clone();
+    canary_ref.locators = vec![MediaLocatorFfi {
+        kind: "canary_unknown_token_88".to_owned(),
+        value: "https://canary-media-host-99.example/canary_secret_file_77.bin".to_owned(),
+    }];
+    canary_ref.file_name = "canary_secret_file_77.bin".to_owned();
+    let invalid_err = kit
+        .build_media_imeta_tag(account.label.clone(), group_id_hex.clone(), canary_ref)
+        .await
+        .expect_err("disallowed locator kind / mutated reference must fail");
+    let err_text = invalid_err.to_string();
+    assert!(err_text.len() <= 256);
+    assert!(!err_text.contains("canary_unknown_token_88"));
+    assert!(!err_text.contains("canary-media-host-99.example"));
+    assert!(!err_text.contains("canary_secret_file_77.bin"));
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close offline kit before seeding app event");
+    drop(kit);
+
+    // (d) Seed stored app message carrying accepted (0), rejected (1), accepted (2)
+    // imeta tags and verify Marmot::list_media preserves attachment_index & metadata.
+    let app = MarmotApp::try_with_relays_and_account_home_and_config(
+        dir.path(),
+        vec![offline_relay_url_for_port(OFFLINE_LOOPBACK_PORT)],
+        AccountHome::open_with_keychain(dir.path(), deployment.keychain_service.clone())
+            .expect("reopen AccountHome"),
+        MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_public_avatar_acquisition(false)
+            .with_deployment(deployment.clone().into()),
+    )
+    .expect("open MarmotApp for synthetic message seed")
+    .with_offline_noop_relay_client_for_test();
+    let second_v2 = synthetic_v2_reference(0x4b, "report.pdf", "application/pdf");
+    app.record_app_event_for_test(
+        &account.label,
+        &StoredAppEvent {
+            group_id_hex: group_id_hex.clone(),
+            message_id_hex: "55".repeat(32),
+            source_message_id_hex: Some("66".repeat(32)),
+            source_epoch: Some(0),
+            direction: "received".to_owned(),
+            sender: account.account_id_hex.clone(),
+            plaintext: "caption for gallery".to_owned(),
+            kind: 9,
+            tags: vec![
+                imeta_tag_for_reference(&valid_v2),
+                vec!["imeta".to_owned(), "v future".to_owned()],
+                imeta_tag_for_reference(&second_v2),
+            ],
+            recorded_at: 1_700_000_100,
+            received_at: 1_700_000_101,
+            origin_commit_id: None,
+            moderation_grant: false,
+        },
+    )
+    .expect("seed mixed accepted/rejected imeta StoredAppEvent");
+    app.close_storage().expect("close MarmotApp storage");
+    drop(app);
+
+    let kit = open_offline_marmot_for_port(dir.path(), OFFLINE_LOOPBACK_PORT, deployment);
+    let media = kit
+        .list_media(account.label, group_id_hex.clone(), Some(10))
+        .expect("list_media succeeds against offline stored message");
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0].attachment_index, 0);
+    assert_eq!(media[0].message_id_hex, "55".repeat(32));
+    assert_eq!(media[0].group_id_hex, group_id_hex);
+    assert_eq!(media[0].sender, account.account_id_hex);
+    assert_eq!(media[0].caption.as_deref(), Some("caption for gallery"));
+    assert_eq!(media[0].recorded_at, 1_700_000_100);
+    assert_eq!(media[0].received_at, 1_700_000_101);
+    assert_eq!(
+        MediaAttachmentReference::from(media[0].reference.clone()),
+        MediaAttachmentReference::from(valid_v2)
+    );
+    assert_eq!(media[1].attachment_index, 2);
+    assert_eq!(
+        MediaAttachmentReference::from(media[1].reference.clone()),
+        MediaAttachmentReference::from(second_v2)
+    );
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close offline kit");
+    drop(kit);
+}
+
+#[tokio::test]
+async fn uniffi_media_offline_fixture_makes_zero_tcp_connections() {
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set nonblocking loopback listener");
+    let port = listener.local_addr().expect("listener local addr").port();
+
+    let drain_connections = || -> usize {
+        let mut accepted = 0_usize;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    drop(stream);
+                    accepted += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("unexpected listener accept error: {err}"),
+            }
+        }
+        accepted
+    };
+
+    let tpl = build_offline_template_for_port(port, None);
+    assert_eq!(
+        drain_connections(),
+        0,
+        "offline fixture template creation must open 0 TCP connections"
+    );
+
+    let dir = tpl.materialize();
+    let kit = open_offline_marmot_for_port(dir.path(), port, tpl.deployment().clone());
+
+    kit.start().await.expect("start offline kit");
+    assert_eq!(
+        drain_connections(),
+        0,
+        "Marmot::start under offline noop relay client with AllowLoopback must open 0 TCP connections"
+    );
+
+    let valid_v2 = synthetic_v2_reference_for_port(port, 0x29, "diagram.png", "image/png");
+    let tag = kit
+        .build_media_imeta_tag(
+            tpl.account_label().to_owned(),
+            tpl.group_id_hex().to_owned(),
+            valid_v2.clone(),
+        )
+        .await
+        .expect("build_media_imeta_tag succeeds offline");
+    let reparsed = parse_media_imeta_tag(tag, valid_v2.source_epoch)
+        .expect("built tag round-trips through parse_media_imeta_tag");
+    assert_eq!(
+        MediaAttachmentReference::from(reparsed),
+        MediaAttachmentReference::from(valid_v2)
+    );
+    assert_eq!(
+        drain_connections(),
+        0,
+        "build_media_imeta_tag must open 0 TCP connections"
+    );
+
+    let media = kit
+        .list_media(
+            tpl.account_label().to_owned(),
+            tpl.group_id_hex().to_owned(),
+            Some(8),
+        )
+        .expect("list_media succeeds offline");
+    assert_eq!(media.len(), 2);
+    assert_eq!(media[0].attachment_index, 0);
+    assert_eq!(media[1].attachment_index, 2);
+    assert_eq!(
+        drain_connections(),
+        0,
+        "list_media must open 0 TCP connections"
+    );
+
+    kit.shutdown_and_close()
+        .await
+        .expect("shutdown and close offline kit");
+    drop(kit);
+    assert_eq!(
+        drain_connections(),
+        0,
+        "shutdown_and_close must open 0 TCP connections"
+    );
+}
+
+#[test]
+fn raw_json_entrypoints_enforce_collection_and_depth_bounds_before_decoding() {
+    let elems_67: Vec<String> = std::iter::once("\"t\"".to_owned())
+        .chain((0..66).map(|i| format!("\"v{i}\"")))
+        .collect();
+    let inner_67_json = format!(
+        "{{\"id\":\"{0}\",\"pubkey\":\"{0}\",\"created_at\":1700000000,\"kind\":9,\"tags\":[[{1}]],\"content\":\"hi\"}}",
+        "11".repeat(32),
+        elems_67.join(",")
+    );
+
+    let elems_64: Vec<String> = std::iter::once("\"t\"".to_owned())
+        .chain((0..63).map(|i| format!("\"v{i}\"")))
+        .collect();
+    let inner_64_json = format!(
+        "{{\"id\":\"{0}\",\"pubkey\":\"{0}\",\"created_at\":1700000000,\"kind\":9,\"tags\":[[{1}]],\"content\":\"hi\"}}",
+        "11".repeat(32),
+        elems_64.join(",")
+    );
+
+    let elems_65_array = format!(
+        "[{}]",
+        (0..65).map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    );
+    let depth_17_array = format!("{}0{}", "[".repeat(17), "]".repeat(17));
+    let depth_17_object = format!("{}0{}", "{\"k\":".repeat(17), "}".repeat(17));
+    let depth_16_array = format!("{}0{}", "[".repeat(16), "]".repeat(16));
+
+    for valid in [&inner_64_json, &depth_16_array] {
+        let payload = valid.as_bytes();
+        assert!(fuzz_peeler_raw_json_bytes(payload));
+        assert!(fuzz_media_raw_json_bytes(payload, 0, false));
+        assert!(fuzz_raw_public_event_json_bytes(payload));
+        assert!(fuzz_stored_message_payload_bytes(payload));
+    }
+
+    for over_bound in [
+        &inner_67_json,
+        &elems_65_array,
+        &depth_17_array,
+        &depth_17_object,
+    ] {
+        let payload = over_bound.as_bytes();
+        assert!(
+            !fuzz_peeler_raw_json_bytes(payload),
+            "nostr_peeler must reject over-bound raw JSON before deserialization"
+        );
+        assert!(
+            !fuzz_media_raw_json_bytes(payload, 0, false),
+            "marmot_media_events must reject over-bound raw JSON before decode_received_event"
+        );
+        assert!(
+            !fuzz_raw_public_event_json_bytes(payload),
+            "uniffi_media must reject over-bound raw JSON before verify_public_nostr_event_json"
+        );
+        assert!(
+            !fuzz_stored_message_payload_bytes(payload),
+            "mls_ingest must reject over-bound non-MDKMP legacy JSON before StoredMessagePayload::decode"
+        );
+
+        let mut mdkmp_framed = b"MDKMP".to_vec();
+        mdkmp_framed.extend_from_slice(payload);
+        assert!(
+            fuzz_stored_message_payload_bytes(&mdkmp_framed),
+            "MDKMP binary prefix must bypass legacy JSON bounds"
+        );
+
+        let mut peeler_in = vec![0x00_u8];
+        peeler_in.extend_from_slice(payload);
+        fuzz_nostr_peeler(&peeler_in);
+
+        // Selector 2 -> fuzz_decode_received_event; epoch (8B) + loopback (1B) + raw branch (true = 1B).
+        let mut media_in = vec![0x02_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        media_in.extend_from_slice(payload);
+        fuzz_marmot_media_events(&media_in);
+
+        // Selector 2 -> fuzz_public_event_and_reference_conversions; take_string(300) consumes a 2-byte LE u16 length (0).
+        let mut uniffi_in = vec![0x02_u8, 0x00, 0x00];
+        uniffi_in.extend_from_slice(payload);
+        fuzz_uniffi_media(&uniffi_in);
+
+        // Mode 0 (wire/payload projection), steps=1, raw wire branch (2 % 3 == 2), u16 LE length.
+        let mut mls_in = vec![0x00_u8, 0x01, 0x02];
+        let payload_len = u16::try_from(payload.len()).expect("test JSON payload fits u16");
+        mls_in.extend_from_slice(&payload_len.to_le_bytes());
+        mls_in.extend_from_slice(payload);
+        fuzz_mls_ingest(&mls_in);
+    }
+}
+
+#[test]
+fn corpora_and_minimizer_enforce_bounds_and_privacy_checks() {
+    let checked = check_corpus_path(&corpus_root()).expect("checked-in corpora pass privacy check");
+    assert!(
+        checked >= 15,
+        "expected all checked-in seeds and regressions"
+    );
+    let fixtures_checked =
+        check_fixture_path(&fixtures_root()).expect("checked-in fixtures pass privacy check");
+    assert!(
+        fixtures_checked >= 2,
+        "expected checked-in bob.sql and manifest.json fixtures"
+    );
+
+    assert!(check_corpus_bytes(&vec![0_u8; MAX_INPUT_BYTES + 1]).is_err());
+    assert!(check_corpus_bytes(b"nsec1syntheticmarker").is_err());
+    assert!(check_corpus_bytes(b"https://production.relay.org/blob").is_err());
+    assert!(check_corpus_bytes(b"wss://relay.example/group").is_ok());
+
+    let bad_report = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "nostr_peeler",
+        "unexpected_payload": "secret",
+    })
+    .to_string();
+    assert!(check_report_json(&bad_report).is_err());
+
+    // Minimizer contract: shrinks a redundant payload to the minimal failing bytes.
+    let bloated = b"prefix-padding-BADA-suffix-padding";
+    let min = minimize_bytes(bloated, DEFAULT_MINIMIZE_MAX_EVALS, |candidate| {
+        candidate.windows(4).any(|w| w == b"BADA")
+    });
+    assert_eq!(min, b"BADA");
+}
+
+#[test]
+fn privacy_check_scans_markdown_and_hidden_files_under_corpus() {
+    for rel_name in ["notes.md", ".hidden-marker"] {
+        let dir = tempfile::Builder::new()
+            .prefix("marmot-fuzz-corpus-scan-")
+            .tempdir()
+            .expect("create corpus tempdir");
+        let file = dir.path().join(rel_name);
+        std::fs::write(&file, b"synthetic marker nsec1leaked").expect("write test corpus file");
+        let errs = check_corpus_path(dir.path())
+            .expect_err("privacy check must scan markdown and hidden files under corpus root");
+        assert!(
+            errs.iter().any(|msg| msg.contains("nsec1")),
+            "expected sensitive marker violation for {rel_name}, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn report_privacy_check_enforces_schema_types_and_value_constraints() {
+    let valid_ok = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "nostr_peeler",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 100,
+        "elapsed_ms": 250,
+        "status": "ok",
+    })
+    .to_string();
+    assert!(check_report_json(&valid_ok).is_ok());
+
+    let valid_sha = "a".repeat(64);
+    let valid_failed = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "mls_ingest",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 10,
+        "elapsed_ms": 50,
+        "status": "failed",
+        "failure": {
+            "input_sha256": valid_sha,
+            "input_len": 12,
+            "error_class": "panic_runtime",
+        },
+    })
+    .to_string();
+    assert!(check_report_json(&valid_failed).is_ok());
+
+    let string_failure = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "nostr_peeler",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 100,
+        "elapsed_ms": 250,
+        "status": "ok",
+        "failure": "free-form text",
+    })
+    .to_string();
+    assert!(check_report_json(&string_failure).is_err());
+
+    let freeform_target = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "free-form text",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 100,
+        "elapsed_ms": 250,
+        "status": "ok",
+    })
+    .to_string();
+    assert!(check_report_json(&freeform_target).is_err());
+
+    let bad_error_class = serde_json::json!({
+        "schema_version": 1,
+        "mode": "fuzz",
+        "target": "mls_ingest",
+        "engine_version": "0.21.0-dev",
+        "seed": 1476,
+        "workers": 2,
+        "corpus_seeds": 4,
+        "iterations": 10,
+        "elapsed_ms": 50,
+        "status": "failed",
+        "failure": {
+            "input_sha256": valid_sha,
+            "input_len": 12,
+            "error_class": "free-form panic message",
+        },
+    })
+    .to_string();
+    assert!(check_report_json(&bad_error_class).is_err());
+
+    let failed_without_failure = serde_json::json!({
+        "schema_version": 1,
+        "mode": "replay",
+        "target": "mls_ingest",
+        "engine_version": "0.21.0-dev",
+        "seed": 0,
+        "workers": 1,
+        "corpus_seeds": 4,
+        "iterations": 4,
+        "elapsed_ms": 5,
+        "status": "failed",
+    })
+    .to_string();
+    assert!(check_report_json(&failed_without_failure).is_err());
+}
+
+#[test]
+fn minimize_bytes_bounded_respects_zero_eval_and_expired_deadline_before_baseline() {
+    let mut zero_eval_calls = 0_usize;
+    let out = minimize_bytes_bounded(b"abcdef", 0, None, |_| {
+        zero_eval_calls += 1;
+        true
+    });
+    assert_eq!(zero_eval_calls, 0);
+    assert_eq!(out, b"abcdef");
+
+    let expired = Some(Instant::now() - Duration::from_secs(1));
+    let mut expired_calls = 0_usize;
+    let out_expired = minimize_bytes_bounded(b"abcdef", 64, expired, |_| {
+        expired_calls += 1;
+        true
+    });
+    assert_eq!(expired_calls, 0);
+    assert_eq!(out_expired, b"abcdef");
+}
+
+#[test]
+fn privacy_and_replay_reject_oversized_corpus_file_with_bounded_read() {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-oversized-read-")
+        .tempdir()
+        .expect("create corpus tempdir");
+    let seeds_dir = dir.path().join("nostr_peeler").join("seeds");
+    std::fs::create_dir_all(&seeds_dir).expect("create seeds dir");
+
+    let mut payload = vec![b'A'; MAX_INPUT_BYTES + 4096];
+    let marker = b"nsec1syntheticmarker";
+    payload[MAX_INPUT_BYTES..MAX_INPUT_BYTES + marker.len()].copy_from_slice(marker);
+    std::fs::write(seeds_dir.join("oversized.bin"), &payload).expect("write oversized corpus file");
+
+    let privacy_errs =
+        check_corpus_path(dir.path()).expect_err("oversized corpus file must fail privacy check");
+    assert_eq!(privacy_errs.len(), 1, "unexpected errors: {privacy_errs:?}");
+    assert!(
+        privacy_errs[0].contains("MAX_INPUT_BYTES"),
+        "expected MAX_INPUT_BYTES error, got: {:?}",
+        privacy_errs
+    );
+    assert!(
+        !privacy_errs.iter().any(|msg| msg.contains("nsec1")),
+        "bounded read should stop before scanning past MAX_INPUT_BYTES: {privacy_errs:?}"
+    );
+
+    let replay_err = replay_corpus(TargetId::NostrPeeler, dir.path())
+        .expect_err("oversized corpus seed must fail replay");
+    assert!(
+        replay_err.contains("MAX_INPUT_BYTES"),
+        "expected MAX_INPUT_BYTES replay error, got: {replay_err}"
+    );
+}

@@ -222,4 +222,140 @@ mod tests {
         drop(clone);
         drop(MarmotRootRuntimeLease::try_acquire(root.path()).unwrap());
     }
+
+    #[test]
+    fn reconcile_pending_credential_cleanups_runs_on_exclusive_app_open_and_skips_when_runtime_busy()
+     {
+        use marmot_account::{
+            AccountHomeError, AccountHomeResult, AccountSecretStore, AccountSummary,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct TrackingSecretStore {
+            keys: Mutex<HashMap<String, String>>,
+            fail_remove: AtomicBool,
+            remove_calls: AtomicUsize,
+        }
+
+        impl AccountSecretStore for TrackingSecretStore {
+            fn has_secret_for_label(&self, _label: &str) -> AccountHomeResult<bool> {
+                Ok(false)
+            }
+
+            fn has_secret_for_account_id(&self, account_id_hex: &str) -> AccountHomeResult<bool> {
+                Ok(self.keys.lock().unwrap().contains_key(account_id_hex))
+            }
+
+            fn write_secret(
+                &self,
+                account: &AccountSummary,
+                keys: &nostr::prelude::Keys,
+            ) -> AccountHomeResult<()> {
+                self.keys.lock().unwrap().insert(
+                    account.account_id_hex.clone(),
+                    keys.secret_key().to_secret_hex(),
+                );
+                Ok(())
+            }
+
+            fn load_secret(
+                &self,
+                account: &AccountSummary,
+            ) -> AccountHomeResult<nostr::prelude::Keys> {
+                let secret = self
+                    .keys
+                    .lock()
+                    .unwrap()
+                    .get(&account.account_id_hex)
+                    .ok_or_else(|| {
+                        AccountHomeError::SecretNotFound(account.account_id_hex.clone())
+                    })?
+                    .clone();
+                nostr::prelude::Keys::parse(&secret).map_err(|_| AccountHomeError::InvalidSecretKey)
+            }
+
+            fn remove_secret(&self, account: &AccountSummary) -> AccountHomeResult<()> {
+                self.remove_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_remove.load(Ordering::SeqCst) {
+                    return Err(AccountHomeError::SecretStore(
+                        "injected removal failure".into(),
+                    ));
+                }
+                self.keys.lock().unwrap().remove(&account.account_id_hex);
+                Ok(())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(TrackingSecretStore::default());
+        let home = AccountHome::open_with_secret_store(root.path(), store.clone());
+        let keys = nostr::prelude::Keys::generate();
+        let nsec = nostr::nips::nip19::ToBech32::to_bech32(keys.secret_key()).unwrap();
+        let account = home.import_nostr_account(&nsec).unwrap();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&account.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+        store.fail_remove.store(false, Ordering::SeqCst);
+        store.remove_calls.store(0, Ordering::SeqCst);
+
+        let cleanups_dir = root.path().join(".pending-credential-cleanups");
+        assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 1);
+
+        let owner = MarmotRootRuntimeLease::try_acquire(root.path()).unwrap();
+        let busy = MarmotApp::try_with_relays_and_account_home_and_config(
+            root.path(),
+            Vec::new(),
+            AccountHome::open_with_secret_store(root.path(), store.clone()),
+            MarmotAppConfig::white_noise(),
+        );
+        assert!(matches!(busy, Err(AppError::RuntimeBusy)));
+        assert_eq!(store.remove_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            store
+                .has_secret_for_account_id(&account.account_id_hex)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 1);
+        drop(owner);
+
+        // A mismatched unleased AccountHome must never be reconciled when a
+        // different root is leased.
+        let other_root = tempfile::tempdir().unwrap();
+        let _other_app = MarmotApp::try_with_relays_and_account_home_and_config(
+            other_root.path(),
+            Vec::new(),
+            AccountHome::open_with_secret_store(root.path(), store.clone()),
+            MarmotAppConfig::white_noise(),
+        )
+        .unwrap();
+        assert_eq!(store.remove_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            store
+                .has_secret_for_account_id(&account.account_id_hex)
+                .unwrap()
+        );
+        drop(_other_app);
+
+        let app = MarmotApp::try_with_relays_and_account_home_and_config(
+            root.path(),
+            Vec::new(),
+            AccountHome::open_with_secret_store(root.path(), store.clone()),
+            MarmotAppConfig::white_noise(),
+        )
+        .unwrap();
+        assert_eq!(store.remove_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !store
+                .has_secret_for_account_id(&account.account_id_hex)
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 0);
+        drop(app);
+    }
 }

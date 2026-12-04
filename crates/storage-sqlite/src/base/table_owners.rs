@@ -90,6 +90,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side)] = &[
     ("account_recovery_epoch_gaps", Side::App),
     ("account_recovery_park_revision", Side::App),
     ("account_recovery_relays", Side::App),
+    ("account_recovery_route_budget", Side::App),
+    ("account_recovery_route_pacing", Side::App),
     ("account_recovery_staged", Side::App),
     ("account_recovery_unit_fences", Side::App),
     ("account_recovery_unit_spans", Side::App),

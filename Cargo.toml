@@ -27,12 +27,14 @@ members = [
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",
     "crates/cli",
+    "crates/workspace-hack",
     "integrations/terminal-harness",
     "integrations/claude/marmot",
     "integrations/codex/marmot",
     "integrations/opencode/marmot",
     "integrations/pi/marmot",
     "integrations/goose/marmot",
+    "fuzz",
 ]
 
 [workspace.package]
@@ -155,6 +157,8 @@ marmot-app = { path = "crates/marmot-app" }
 marmot-uniffi = { path = "crates/marmot-uniffi" }
 marmot-uniffi-macros = { path = "crates/marmot-uniffi-macros" }
 marmot-terminal-harness = { path = "integrations/terminal-harness" }
+# Generated feature unification (`just workspace-hack`, .config/hakari.toml).
+workspace-hack = { path = "crates/workspace-hack" }
 
 # hax-lib-macros 0.3.7 still declares the unmaintained proc-macro-error2
 # dependency under cfg(hax). Pin the upstream removal until the next hax
@@ -166,12 +170,30 @@ hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e5
 # merged 4.17.0 amalgamation until a crates.io release contains that lineage.
 libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
 
-# Dev and test builds keep full debug info for workspace crates and skip it for
-# dependencies, trimming local compile time and target/ size. CI already builds
-# everything with CARGO_PROFILE_{DEV,TEST}_DEBUG=0, so CI artifacts are
-# unchanged. `test` inherits these overrides from `dev`.
+# Dev and test builds give workspace crates line tables only, so panics and
+# backtraces keep file:line. Full variable-level debug info cost a quarter of
+# a cold build's CPU; opt in for a debugger session with
+# CARGO_PROFILE_DEV_DEBUG=full (tests: CARGO_PROFILE_TEST_DEBUG=full).
+# Dependencies get no debug info. CI already builds everything with
+# CARGO_PROFILE_{DEV,TEST}_DEBUG=0, so CI artifacts are unchanged. `test`
+# inherits these settings from `dev`. The Nix dev shell also keeps the DWARF
+# out of linked binaries (`split-debuginfo`, set in flake.nix because
+# Windows' MSVC target accepts only `packed`).
+#
+# Incremental compilation is off: its caches were most of a local target/
+# (marmot-app's alone ran to gigabytes per feature set) while a cold build ran
+# faster without them. CARGO_INCREMENTAL=1 turns it back on for an edit-rebuild
+# loop on one crate.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# Dependencies get no debug info and basic optimization: their code is most of
+# every linked test binary and bindings library, and opt-level 1 shrinks it
+# (and runs tests faster) without lengthening the build.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 # Build the bundled SQLCipher C code optimized in dev and test builds too. Every
 # test that opens a database replays the migrations, and at -O0 SQLite's own SQL

@@ -644,6 +644,23 @@ impl RuntimeSharedServices {
             .account_gate(account)
     }
 
+    fn reserve_in_flight_media_token(
+        &self,
+        account: &str,
+        group: &str,
+        token: &str,
+    ) -> Option<local_submission_queue::InFlightMediaTokenGuard> {
+        let key = self
+            .local_submission_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reserve_media_token(account, group, token)?;
+        Some(local_submission_queue::InFlightMediaTokenGuard::new(
+            self.local_submission_queue.clone(),
+            key,
+        ))
+    }
+
     pub(crate) fn recovery_credit_pool(
         &self,
     ) -> Arc<account_worker::recovery_credits::RecoveryCreditPool> {

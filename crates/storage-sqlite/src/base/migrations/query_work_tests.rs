@@ -941,9 +941,10 @@ fn recovery_hot_path_queries_stay_bounded_and_read_only() {
         }
         let app = store.app_storage();
         let changes_before = store.lock().unwrap().total_changes();
-        let (armed, probe_steps) = measure(&store, || app.arm_due_recovery_probes(10_000).unwrap());
+        let (armed, probe_steps) =
+            measure(&store, || app.arm_due_recovery_probes(10_000, 10).unwrap());
         assert_eq!(armed, 0);
-        let (pending, pending_steps) = measure(&store, || app.pending_recovery_probes().unwrap());
+        let (pending, pending_steps) = measure(&store, || app.pending_recovery_probes(10).unwrap());
         assert!(pending.is_empty());
         let (parked, parked_steps) = measure(&store, || app.parked_recovery_routes().unwrap());
         assert!(parked.is_empty());

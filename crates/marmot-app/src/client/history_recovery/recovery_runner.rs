@@ -111,6 +111,10 @@ pub(crate) struct RunnerRoute {
     /// The MLS group it carries, shared by a group's current and retained
     /// routes; `None` when the route is its own group.
     pub(crate) group_id: Option<Vec<u8>>,
+    /// The group's current local MLS epoch, when known (from the cached copy
+    /// metadata or `engine_storage.get_group`). Used to verify whether a
+    /// parked/dismissed `EpochGap` row is still at or above the local epoch.
+    pub(crate) local_epoch: Option<u64>,
     /// The relays that owe the route its history (decision 3): its operated
     /// relays when it lists any, otherwise all of them.
     pub(crate) required: Vec<String>,
@@ -714,8 +718,51 @@ enum LaneResult {
 #[derive(Clone)]
 struct LaneMeta {
     relay: String,
+    /// Distinct group keys served by this lane (primary + batch peers, empty
+    /// for `Inbox`), tracked with reference counts so demoted slow groups stay
+    /// capped at 1 concurrent relay lane.
+    groups: Vec<Vec<u8>>,
     probe_since: Option<u64>,
     connectivity_gen: u64,
+}
+
+/// Active background lanes' relay URLs and refcounted group keys.
+#[derive(Default)]
+struct InFlightLanes {
+    relays: BTreeSet<String>,
+    groups: BTreeMap<Vec<u8>, usize>,
+}
+
+impl InFlightLanes {
+    fn insert(&mut self, meta: &LaneMeta) {
+        debug_assert!(!self.relays.contains(&meta.relay));
+        self.relays.insert(meta.relay.clone());
+        for group in &meta.groups {
+            *self.groups.entry(group.clone()).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, meta: &LaneMeta) {
+        self.relays.remove(&meta.relay);
+        for group in &meta.groups {
+            if let Some(count) = self.groups.get_mut(group) {
+                if *count <= 1 {
+                    self.groups.remove(group);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.relays.clear();
+        self.groups.clear();
+    }
+
+    fn group_keys(&self) -> BTreeSet<Vec<u8>> {
+        self.groups.keys().cloned().collect()
+    }
 }
 
 /// Outcome returned by one relay lane to the runner loop so `Memory`,
@@ -1027,6 +1074,11 @@ struct SingleDebtSettle {
     fetch_audit: Option<audit::FetchAudit>,
     report: quantum::QuantumReport,
     peer_keys: Vec<UnitKey>,
+    /// Pre-attributed wire bytes from a fallback or failed multi-`#h` batch
+    /// (`(total_account_bytes, per_route_shares)`), charged once in
+    /// `settle_single_debt` so noisy batch peers spend their own route quota
+    /// without blaming primary route A or double-charging the account.
+    batch_charge: Option<(u64, Vec<(TransportReconciliationRoute, u64)>)>,
     end: marmot_forensics::RecoveryRunnerFetchEnd,
     started: Instant,
     would_not_compare: bool,
@@ -1089,6 +1141,7 @@ impl<H: RunnerHost> LaneContext<H> {
             fetch_audit,
             report,
             peer_keys,
+            batch_charge,
             end,
             started: _,
             would_not_compare,
@@ -1100,6 +1153,18 @@ impl<H: RunnerHost> LaneContext<H> {
             .turn(move |turn| {
                 for peer_key in &peer_keys {
                     open.refund_one(peer_key, turn.app, &policy.unit, turn.now);
+                }
+                if let Some((batch_bytes, route_bytes)) = &batch_charge {
+                    let route_refs: Vec<(&TransportReconciliationRoute, u64)> = route_bytes
+                        .iter()
+                        .map(|(route, bytes)| (route, *bytes))
+                        .collect();
+                    if let Err(error) =
+                        turn.app
+                            .charge_recovery_batch_bytes(*batch_bytes, &route_refs, turn.now)
+                    {
+                        log_failure("batch_charge_bytes", error);
+                    }
                 }
                 let settled = quantum::settle(turn, &plan, &report, &policy);
                 finish_settled_debt(
@@ -1148,8 +1213,8 @@ impl<H: RunnerHost> LaneContext<H> {
         meta: LaneMeta,
         entries: Vec<select::BegunBatchEntry>,
         audits: Vec<Option<audit::FetchAudit>>,
+        batch_bytes: u64,
         staged_routes: Vec<quantum::BatchRouteStage>,
-        fetched_bytes: u64,
         started: Instant,
     ) -> LaneOutcome {
         let policy = self.policy;
@@ -1166,8 +1231,30 @@ impl<H: RunnerHost> LaneContext<H> {
         let Some(settled_units) = self
             .host
             .turn(move |turn| {
+                // Charge the single wire-byte total and each route's attributed
+                // share once before per-route stage/settle transactions so a
+                // partial sibling storage fault never drops bytes from the
+                // account budget and never double-charges surviving siblings.
+                let batch_bytes_charged = if batch_bytes > 0 {
+                    let route_refs: Vec<(&TransportReconciliationRoute, u64)> = entries
+                        .iter()
+                        .zip(&staged_routes)
+                        .map(|(entry, stage)| (&entry.plan.key.route, stage.fetched_bytes))
+                        .collect();
+                    match turn
+                        .app
+                        .charge_recovery_batch_bytes(batch_bytes, &route_refs, turn.now)
+                    {
+                        Ok(()) => true,
+                        Err(error) => {
+                            log_failure("batch_charge_bytes", error);
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
                 let mut results = Vec::with_capacity(entries.len());
-                let mut remaining_bytes = fetched_bytes;
                 for (index, (((entry, staged_input), fetch_audit), raced)) in entries
                     .into_iter()
                     .zip(staged_routes)
@@ -1179,13 +1266,11 @@ impl<H: RunnerHost> LaneContext<H> {
                         turn,
                         &entry.plan,
                         &staged_input,
-                        remaining_bytes,
+                        batch_bytes_charged,
                         &policy,
                     );
                     match res {
                         Ok((report, outcome, after)) => {
-                            // Bytes committed on this route's transaction.
-                            remaining_bytes = 0;
                             finish_settled_debt(
                                 turn,
                                 &open,
@@ -1223,6 +1308,7 @@ impl<H: RunnerHost> LaneContext<H> {
                                 answers: 1,
                                 rate_limited: false,
                                 unstaged_bytes: 0,
+                                fetched_bytes: staged_input.fetched_bytes,
                                 newly_covered_seconds: 0,
                                 proved_seconds: staged_input.proved_seconds,
                                 proved_events: staged_input.proved_events,
@@ -1384,6 +1470,7 @@ impl<H: RunnerHost> LaneContext<H> {
                 fetch_audit,
                 report,
                 peer_keys: Vec::new(),
+                batch_charge: None,
                 end,
                 started,
                 would_not_compare,
@@ -1532,89 +1619,106 @@ impl<H: RunnerHost> LaneContext<H> {
         })
         .await;
 
-        let (primary_entry, primary_audit, peer_keys, report, batch_suppression) = match execution {
-            quantum::BatchExecution::Proven {
-                routes: staged_routes,
-                fetched_bytes,
-            } => {
-                return self
-                    .settle_proven_batch(
-                        meta,
-                        entries,
-                        audits,
-                        staged_routes,
-                        fetched_bytes,
-                        started,
+        let (primary_entry, primary_audit, peer_keys, report, batch_suppression, batch_charge) =
+            match execution {
+                quantum::BatchExecution::Proven {
+                    batch_bytes,
+                    routes: staged_routes,
+                } => {
+                    return self
+                        .settle_proven_batch(
+                            meta,
+                            entries,
+                            audits,
+                            batch_bytes,
+                            staged_routes,
+                            started,
+                        )
+                        .await;
+                }
+                quantum::BatchExecution::FallbackToPrimary {
+                    batch_bytes,
+                    primary_batch_bytes,
+                    route_bytes,
+                    batch_requests,
+                    batch_answers,
+                    batch_events,
+                    rate_limited: batch_rate_limited,
+                    observed_cap: batch_observed_cap,
+                    suppression,
+                } => {
+                    let mut primary_entry = entries.remove(0);
+                    let primary_audit = audits.remove(0);
+                    let peer_keys: Vec<UnitKey> =
+                        entries.into_iter().map(|entry| entry.plan.key).collect();
+                    if let Some(cap) = batch_observed_cap {
+                        primary_entry.plan.observed_cap =
+                            primary_entry.plan.observed_cap.max(Some(cap));
+                    }
+                    // Run ordinary single-route sweep on primary within the
+                    // remaining quantum deadline.
+                    let mut report =
+                        run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
+                            let plan = &primary_entry.plan;
+                            async move {
+                                quantum::run(&*self.host, plan, deadline, &preempt, &policy).await
+                            }
+                        })
+                        .await;
+                    report.requests = report.requests.saturating_add(batch_requests);
+                    report.answers = report.answers.saturating_add(batch_answers);
+                    report.events_fetched = report.events_fetched.saturating_add(batch_events);
+                    report.fetched_bytes = report.fetched_bytes.saturating_add(primary_batch_bytes);
+                    if batch_rate_limited && report.answers == batch_answers {
+                        report.rate_limited = true;
+                    }
+                    let batch_charge = (batch_bytes > 0).then_some((batch_bytes, route_bytes));
+                    (
+                        primary_entry,
+                        primary_audit,
+                        peer_keys,
+                        report,
+                        suppression,
+                        batch_charge,
                     )
-                    .await;
-            }
-            quantum::BatchExecution::FallbackToPrimary {
-                batch_bytes,
-                batch_requests,
-                batch_answers,
-                batch_events,
-                rate_limited: batch_rate_limited,
-                observed_cap: batch_observed_cap,
-                suppression,
-            } => {
-                let mut primary_entry = entries.remove(0);
-                let primary_audit = audits.remove(0);
-                let peer_keys: Vec<UnitKey> =
-                    entries.into_iter().map(|entry| entry.plan.key).collect();
-                if let Some(cap) = batch_observed_cap {
-                    primary_entry.plan.observed_cap =
-                        primary_entry.plan.observed_cap.max(Some(cap));
                 }
-                // Run ordinary single-route sweep on primary within the
-                // remaining quantum deadline.
-                let mut report = run_preemptible(&req.cancel, req.pass.as_ref(), |preempt| {
-                    let plan = &primary_entry.plan;
-                    async move { quantum::run(&*self.host, plan, deadline, &preempt, &policy).await }
-                })
-                .await;
-                report.requests = report.requests.saturating_add(batch_requests);
-                report.answers = report.answers.saturating_add(batch_answers);
-                report.events_fetched = report.events_fetched.saturating_add(batch_events);
-                report.unstaged_bytes = report.unstaged_bytes.saturating_add(batch_bytes);
-                if batch_rate_limited && report.answers == batch_answers {
-                    report.rate_limited = true;
-                }
-                (primary_entry, primary_audit, peer_keys, report, suppression)
-            }
-            quantum::BatchExecution::RelayFailed {
-                end,
-                batch_bytes,
-                batch_requests,
-                rate_limited,
-            } => {
-                let primary_entry = entries.remove(0);
-                let primary_audit = audits.remove(0);
-                let peer_keys: Vec<UnitKey> =
-                    entries.into_iter().map(|entry| entry.plan.key).collect();
-                let report = quantum::QuantumReport {
+                quantum::BatchExecution::RelayFailed {
                     end,
-                    requests: batch_requests,
-                    answers: 0,
+                    batch_bytes,
+                    batch_requests,
                     rate_limited,
-                    unstaged_bytes: batch_bytes,
-                    newly_covered_seconds: 0,
-                    proved_seconds: 0,
-                    proved_events: 0,
-                    events_fetched: 0,
-                    events_staged: 0,
-                    delta: primary_entry.plan.delta,
-                    observed_cap: primary_entry.plan.observed_cap,
-                    stop: None,
-                };
-                (
-                    primary_entry,
-                    primary_audit,
-                    peer_keys,
-                    report,
-                    quantum::BatchSuppression::None,
-                )
-            }
-        };
+                } => {
+                    let primary_entry = entries.remove(0);
+                    let primary_audit = audits.remove(0);
+                    let peer_keys: Vec<UnitKey> =
+                        entries.into_iter().map(|entry| entry.plan.key).collect();
+                    let report = quantum::QuantumReport {
+                        end,
+                        requests: batch_requests,
+                        answers: 0,
+                        rate_limited,
+                        unstaged_bytes: 0,
+                        fetched_bytes: 0,
+                        newly_covered_seconds: 0,
+                        proved_seconds: 0,
+                        proved_events: 0,
+                        events_fetched: 0,
+                        events_staged: 0,
+                        delta: primary_entry.plan.delta,
+                        observed_cap: primary_entry.plan.observed_cap,
+                        stop: None,
+                    };
+                    let batch_charge = (batch_bytes > 0).then_some((batch_bytes, Vec::new()));
+                    (
+                        primary_entry,
+                        primary_audit,
+                        peer_keys,
+                        report,
+                        quantum::BatchSuppression::None,
+                        batch_charge,
+                    )
+                }
+            };
         let report = preempted_by_transport_stop(&*self.host, report);
         let end = audit::sweep_end(report.end);
         self.settle_single_debt(SingleDebtSettle {
@@ -1624,6 +1728,7 @@ impl<H: RunnerHost> LaneContext<H> {
             fetch_audit: primary_audit,
             report,
             peer_keys,
+            batch_charge,
             end,
             started,
             would_not_compare: false,
@@ -1868,8 +1973,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     ) -> LaneRequest {
         let compares = self.memory.compares(&work.primary.key.relay);
         let probe_since = self.memory.probe_since(&work.primary);
+        let groups: Vec<Vec<u8>> = std::iter::once(&work.primary)
+            .chain(&work.batch_peers)
+            .filter_map(select::route_group_key)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let meta = LaneMeta {
             relay: work.primary.key.relay.clone(),
+            groups,
             probe_since,
             connectivity_gen: self.seen_connectivity_restored,
         };
@@ -1958,9 +2070,9 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     fn finish_background_lane(
         &mut self,
         outcome: LaneOutcome,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
     ) -> bool {
-        in_flight_relays.remove(&outcome.meta.relay);
+        in_flight.remove(&outcome.meta);
         matches!(self.apply_lane_outcome(outcome), Step::Stopped)
     }
 
@@ -1968,10 +2080,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         &mut self,
         joined: Result<LaneOutcome, tokio::task::JoinError>,
         lanes_empty: bool,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
     ) -> bool {
         match joined {
-            Ok(outcome) => self.finish_background_lane(outcome, in_flight_relays),
+            Ok(outcome) => self.finish_background_lane(outcome, in_flight),
             Err(error) => {
                 tracing::warn!(
                     target: TARGET,
@@ -1980,7 +2092,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                     "recovery relay lane task ended abnormally"
                 );
                 if lanes_empty {
-                    in_flight_relays.clear();
+                    in_flight.clear();
                 }
                 false
             }
@@ -1990,7 +2102,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn drain_lanes(
         &mut self,
         lanes: &mut JoinSet<LaneOutcome>,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
         lane_cancel: &CancellationToken,
     ) {
         if lanes.is_empty() {
@@ -1999,20 +2111,20 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         lane_cancel.cancel();
         while let Some(joined) = lanes.join_next().await {
             if let Ok(outcome) = joined {
-                self.finish_background_lane(outcome, in_flight_relays);
+                self.finish_background_lane(outcome, in_flight);
             }
         }
-        in_flight_relays.clear();
+        in_flight.clear();
     }
 
     async fn serve_request(
         &mut self,
         request: Request,
         lanes: &mut JoinSet<LaneOutcome>,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
         lane_cancel: &mut CancellationToken,
     ) -> bool {
-        self.drain_lanes(lanes, in_flight_relays, lane_cancel).await;
+        self.drain_lanes(lanes, in_flight, lane_cancel).await;
         if self.cancel.is_cancelled() {
             return true;
         }
@@ -2029,14 +2141,14 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         // deadlock on bounded `RunnerHost` turn channels), and `JoinSet::drop`
         // aborts any remaining tasks if the runner task itself is aborted.
         let mut lanes: JoinSet<LaneOutcome> = JoinSet::new();
-        let mut in_flight_relays: BTreeSet<String> = BTreeSet::new();
+        let mut in_flight = InFlightLanes::default();
         let mut lane_cancel = self.cancel.child_token();
         let max_lanes = self.policy.max_concurrent_relay_lanes.max(1);
 
         loop {
             if let Ok(request) = self.passes.try_recv() {
                 if self
-                    .serve_request(request, &mut lanes, &mut in_flight_relays, &mut lane_cancel)
+                    .serve_request(request, &mut lanes, &mut in_flight, &mut lane_cancel)
                     .await
                 {
                     break;
@@ -2049,12 +2161,12 @@ impl<H: RunnerHost> RecoveryRunner<H> {
 
             let next_due = if lanes.len() < max_lanes {
                 match self
-                    .plan_background_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+                    .plan_background_lanes(&mut lanes, &mut in_flight, &lane_cancel)
                     .await
                 {
                     PrepareExit::Stopped => break,
                     PrepareExit::Idle { next_due } => {
-                        self.retry_reconnects_by_excluding(&in_flight_relays, next_due)
+                        self.retry_reconnects_by_excluding(&in_flight.relays, next_due)
                     }
                 }
             } else {
@@ -2074,13 +2186,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 biased;
                 () = self.cancel.cancelled() => break,
                 Some(joined) = lanes.join_next(), if !lanes.is_empty() => {
-                    if self.handle_joined_lane(joined, lanes.is_empty(), &mut in_flight_relays) {
+                    if self.handle_joined_lane(joined, lanes.is_empty(), &mut in_flight) {
                         break;
                     }
                 }
                 Some(request) = self.passes.recv() => {
                     if self
-                        .serve_request(request, &mut lanes, &mut in_flight_relays, &mut lane_cancel)
+                        .serve_request(request, &mut lanes, &mut in_flight, &mut lane_cancel)
                         .await
                     {
                         break;
@@ -2102,7 +2214,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 () = sleep_for(sleep) => {}
             }
         }
-        self.drain_lanes(&mut lanes, &mut in_flight_relays, &lane_cancel)
+        self.drain_lanes(&mut lanes, &mut in_flight, &lane_cancel)
             .await;
         tracing::debug!(target: TARGET, method = "run", "recovery runner stopped");
     }
@@ -2115,7 +2227,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn prepare_pick(
         &mut self,
         pass: Option<&PassBound>,
-        active: Option<(&mut JoinSet<LaneOutcome>, &mut BTreeSet<String>)>,
+        active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
     ) -> Result<PreparedPick, PrepareExit> {
         if pass.is_none() {
             let woken = self.wake.borrow_and_update().has_changed();
@@ -2179,11 +2291,13 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                 } else {
                     epoch_gap::Advanced::default()
                 };
+                let given_up_groups = admission.given_up_groups()?;
                 let mut survey = select::survey(
                     turn,
                     &policy,
                     &stalled,
                     admission,
+                    &given_up_groups,
                     local_holds
                         .as_ref()
                         .map(|local_holds| select::BackgroundSurvey {
@@ -2253,7 +2367,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn plan_background_lanes(
         &mut self,
         lanes: &mut JoinSet<LaneOutcome>,
-        in_flight_relays: &mut BTreeSet<String>,
+        in_flight: &mut InFlightLanes,
         lane_cancel: &CancellationToken,
     ) -> PrepareExit {
         let PreparedPick {
@@ -2261,10 +2375,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             hints,
             admission_due,
             now,
-        } = match self
-            .prepare_pick(None, Some((lanes, in_flight_relays)))
-            .await
-        {
+        } = match self.prepare_pick(None, Some((lanes, in_flight))).await {
             Ok(prepared) => prepared,
             Err(exit) => return exit,
         };
@@ -2276,13 +2387,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         if available_slots == 0 {
             return PrepareExit::Idle { next_due: None };
         }
+        let in_flight_groups = in_flight.group_keys();
         let (picked, next_due) = match select::pick_many(
             survey,
             &mut self.memory,
             &hints,
             now,
             true,
-            in_flight_relays,
+            &in_flight.relays,
+            &in_flight_groups,
             available_slots,
             self.policy.max_quiet_sweep_batch_routes,
         ) {
@@ -2297,12 +2410,10 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
         };
         for work in picked {
-            let relay = work.primary.key.relay.clone();
             let fenced = hints.held.contains(&work.primary.key.route);
-            debug_assert!(!in_flight_relays.contains(&relay));
-            in_flight_relays.insert(relay);
             let ctx = self.lane_context();
             let req = self.build_lane_request(work, fenced, None, lane_cancel.child_token());
+            in_flight.insert(&req.meta);
             lanes.spawn(ctx.execute(req));
         }
         PrepareExit::Idle { next_due }
@@ -2381,6 +2492,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             Err(exit) => return exit.into_step(),
         };
         let empty = BTreeSet::new();
+        let empty_groups = BTreeSet::new();
         let work = match select::pick_many(
             survey,
             &mut self.memory,
@@ -2388,6 +2500,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             now,
             new_round,
             &empty,
+            &empty_groups,
             1,
             self.policy.max_quiet_sweep_batch_routes,
         ) {
@@ -2456,15 +2569,15 @@ impl<H: RunnerHost> RecoveryRunner<H> {
     async fn take_reconnects_with_lanes(
         &mut self,
         pass: Option<&PassBound>,
-        mut active: Option<(&mut JoinSet<LaneOutcome>, &mut BTreeSet<String>)>,
+        mut active: Option<(&mut JoinSet<LaneOutcome>, &mut InFlightLanes)>,
     ) -> Result<(), PrepareExit> {
         let mut relays = match active.as_ref() {
-            Some((_, in_flight_relays)) => {
+            Some((_, in_flight)) => {
                 let mut guard = self.reconnected();
                 let mut ready = BTreeSet::new();
                 let mut busy = BTreeSet::new();
                 for relay in std::mem::take(&mut *guard) {
-                    if in_flight_relays.contains(&relay) {
+                    if in_flight.relays.contains(&relay) {
                         busy.insert(relay);
                     } else {
                         ready.insert(relay);
@@ -2477,7 +2590,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
         };
         while let Some(relay) = relays.pop_first() {
             let caps_outcome = match active.as_mut() {
-                Some((lanes, in_flight_relays)) => {
+                Some((lanes, in_flight)) => {
                     let host = Arc::clone(&self.host);
                     let relay_for_caps = relay.clone();
                     let read = host.relay_caps(&relay_for_caps);
@@ -2490,7 +2603,7 @@ impl<H: RunnerHost> RecoveryRunner<H> {
                                 if self.handle_joined_lane(
                                     joined,
                                     lanes.is_empty(),
-                                    in_flight_relays,
+                                    in_flight,
                                 ) {
                                     break Err(PrepareExit::Stopped);
                                 }

@@ -247,10 +247,11 @@ pub(crate) struct Admission<'t> {
     captures: BTreeMap<(&'t TransportReconciliationRoute, &'t str), Vec<RecoveryCoverageRange>>,
     read: BTreeMap<GroupKey, Group>,
     relays_left: BTreeMap<&'t str, bool>,
-    /// The ranges each unit keeps fenced, and the account's staging, once
-    /// read.
+    /// The ranges each unit keeps fenced, the account's staging, and the
+    /// given-up `EpochGap` groups, once read.
     fenced: Option<BTreeMap<UnitKey, Vec<RecoveryCoverageRange>>>,
     staged: Option<RecoveryStagedUsage>,
+    given_up_groups: Option<BTreeSet<Vec<u8>>>,
 }
 
 impl<'t> Admission<'t> {
@@ -282,6 +283,7 @@ impl<'t> Admission<'t> {
             relays_left: BTreeMap::new(),
             fenced: None,
             staged: None,
+            given_up_groups: None,
         }
     }
 
@@ -289,6 +291,7 @@ impl<'t> Admission<'t> {
     /// goals, coverage, spans, unit state, or relay caps within this turn.
     pub(super) fn invalidate_debt(&mut self) {
         self.read.clear();
+        self.given_up_groups = None;
     }
 
     /// Clear cached stored fences and per-group snapshots after writing
@@ -311,6 +314,17 @@ impl<'t> Admission<'t> {
         self.relays_left.clear();
         self.fenced = None;
         self.staged = None;
+        self.given_up_groups = None;
+    }
+
+    /// Groups whose durable `EpochGap` recovery has given up (parked or
+    /// user-dismissed) and whose local epoch has not moved past the stalled
+    /// epoch, cached for this turn.
+    pub(super) fn given_up_groups(&mut self) -> StorageResult<BTreeSet<Vec<u8>>> {
+        if self.given_up_groups.is_none() {
+            self.given_up_groups = Some(super::epoch_gap::given_up_groups(&self.turn)?);
+        }
+        Ok(self.given_up_groups.clone().unwrap_or_default())
     }
 
     /// Whether staging holds `key` back: its relay is at the group's staging
@@ -514,10 +528,12 @@ impl<'t> Admission<'t> {
     }
 
     /// The groups a fence may hold: those with a live count's capture or a
-    /// unit that keeps a fence. Never the inbox.
+    /// unit that keeps a fence. Never the inbox, and never a parked/dismissed
+    /// `EpochGap` group (whose live `#h` frames must stay unfenced so a live
+    /// Commit can advance `local_epoch > stalled_epoch` and resume recovery).
     fn fence_groups(&mut self) -> StorageResult<BTreeSet<GroupKey>> {
         self.stored_fences()?;
-        Ok(self
+        let mut groups: BTreeSet<GroupKey> = self
             .captures
             .keys()
             .map(|(route, _)| *route)
@@ -529,7 +545,16 @@ impl<'t> Admission<'t> {
             )
             .filter(|route| **route != TransportReconciliationRoute::Inbox)
             .filter_map(|route| self.route_groups.get(route).cloned())
-            .collect())
+            .collect();
+        if !groups.is_empty() {
+            let given_up = self.given_up_groups()?;
+            if !given_up.is_empty() {
+                groups.retain(
+                    |key| !matches!(key, GroupKey::Group(group) if given_up.contains(group)),
+                );
+            }
+        }
+        Ok(groups)
     }
 
     /// The ranges each unit keeps fenced, read on first use.
@@ -1192,6 +1217,7 @@ mod tests {
         RunnerRoute {
             route: group_route(byte),
             group_id: Some(vec![byte; 16]),
+            local_epoch: None,
             required: required.iter().map(|relay| (*relay).to_owned()).collect(),
             best_effort: Vec::new(),
             unrecoverable: false,
@@ -1338,8 +1364,16 @@ mod tests {
         let mut admission = Admission::new(&turn);
         let _visits =
             epoch_gap::advance(&turn, &policy, &Stalled::default(), &mut admission).unwrap();
-        let surveyed =
-            select::survey(&turn, &policy, &Stalled::default(), &mut admission, None).unwrap();
+        let given_up = admission.given_up_groups().unwrap();
+        let surveyed = select::survey(
+            &turn,
+            &policy,
+            &Stalled::default(),
+            &mut admission,
+            &given_up,
+            None,
+        )
+        .unwrap();
         assert_eq!(surveyed.candidates.len(), 3);
         let fences_after_survey = admission.live_fences().unwrap();
         assert!(fences_after_survey == fences);

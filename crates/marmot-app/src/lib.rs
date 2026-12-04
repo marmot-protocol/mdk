@@ -251,6 +251,10 @@ pub use client::AppClient;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use client::AppClient;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use groups::decode_received_event;
+
 /// How many account read-state publishes the test oracle checked in this
 /// process (mdk#3273). The oracle runs only in marmot-app's own tests, so a
 /// downstream crate's tests read zero here even after a worker published.
@@ -721,7 +725,7 @@ pub(crate) struct MarmotAppInner {
     pub(crate) legacy_projection_open_hook: Arc<Mutex<Option<LegacyProjectionOpenHook>>>,
     #[cfg(test)]
     pub(crate) inventory_snapshot_between_reads: Arc<Mutex<Option<LegacyProjectionOpenHook>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) test_relay_client: Option<Arc<dyn NostrRelayClient>>,
     #[cfg(test)]
     pub(crate) audit_v5_peel_slot: Option<(String, Arc<Mutex<client::audit_v5_probe::PeelSlot>>)>,
@@ -2056,7 +2060,7 @@ impl MarmotApp {
                 legacy_projection_open_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
                 inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 test_relay_client: None,
                 #[cfg(test)]
                 audit_v5_peel_slot: None,
@@ -2187,7 +2191,7 @@ impl MarmotApp {
                 legacy_projection_open_hook: Arc::new(Mutex::new(None)),
                 #[cfg(test)]
                 inventory_snapshot_between_reads: Arc::new(Mutex::new(None)),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 test_relay_client: None,
                 #[cfg(test)]
                 audit_v5_peel_slot: None,
@@ -2240,6 +2244,15 @@ impl MarmotApp {
         let root = root.as_ref().to_path_buf();
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
+        if account_home.root() == root
+            && let Err(_err) = account_home.reconcile_pending_credential_cleanups()
+        {
+            tracing::warn!(
+                target: "marmot_app::account",
+                method = "try_with_relays_and_account_home_and_config",
+                "failed to reconcile pending credential cleanups on startup"
+            );
+        }
         let app =
             Self::with_relays_and_account_home_and_config(&root, relay_urls, account_home, config);
         *app.inner
@@ -2290,6 +2303,21 @@ impl MarmotApp {
             .await
     }
 
+    /// Persist one synthetic app event into the account's SQLCipher app storage
+    /// for offline FFI/media boundary tests and fuzz harnesses.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn record_app_event_for_test(
+        &self,
+        label: &str,
+        event: &storage_sqlite::StoredAppEvent,
+    ) -> Result<(), AppError> {
+        self.account_storage(label)?
+            .app_storage()
+            .record_app_event(event)?;
+        Ok(())
+    }
+
     /// Run one sync pass for the account on a client this call opens, owns
     /// and drops: the one-shot catch-up `wn sync` runs. Hosts that keep
     /// accounts running sync through [`MarmotAppRuntime`] instead.
@@ -2316,7 +2344,7 @@ impl MarmotApp {
     /// The relay plane a directly owned client opens on: full history, or a
     /// unit test's scripted relay client.
     fn direct_client_relay_plane(&self) -> MarmotRelayPlane {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(client) = &self.inner.test_relay_client {
             return MarmotRelayPlane::new(None, client.clone());
         }
@@ -8754,7 +8782,7 @@ impl MarmotApp {
                 entry,
             ))
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(client) = &self.inner.test_relay_client {
             return guard(client.clone());
         }
@@ -8796,7 +8824,7 @@ impl MarmotApp {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn with_test_relay_client<C>(mut self, client: Arc<C>) -> Self
     where
         C: NostrRelayClient + transport_nostr::DirectoryRelayFetcher + 'static,
@@ -8811,6 +8839,16 @@ impl MarmotApp {
         );
         inner.test_relay_client = Some(client);
         self
+    }
+
+    /// Replace the relay plane and directory fetcher with an in-memory no-op
+    /// client that performs zero DNS lookups and opens zero sockets, for
+    /// offline boundary tests and fuzz harnesses.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_offline_noop_relay_client_for_test(mut self) -> Self {
+        self.inner_mut().relay_caps = relay_caps::RelayCapsCache::disabled_for_test();
+        self.with_test_relay_client(Arc::new(OfflineNoopRelayClient::default()))
     }
 
     pub async fn register_external_signer<S>(
@@ -9001,6 +9039,91 @@ impl MarmotApp {
             .map(|endpoint| endpoint.0)
             .collect();
         NostrRoutingV1::new(nostr_group_id, relays).map_err(AppError::InvalidNostrRouting)
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct OfflineNoopRelayClient {
+    messages: Arc<transport_nostr::test_support::ScriptedRelayMessages>,
+}
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl transport_nostr::DirectoryRelayFetcher for OfflineNoopRelayClient {
+    async fn fetch_directory_events(
+        &self,
+        _request: transport_nostr::DirectoryFetchRequest,
+    ) -> Result<Vec<transport_nostr::DirectoryRelayEventRecord>, String> {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(feature = "test-support")]
+#[async_trait]
+impl NostrRelayClient for OfflineNoopRelayClient {
+    fn relay_notification_source(
+        &self,
+    ) -> Option<Arc<dyn transport_nostr_adapter::NostrRelayNotificationSource>> {
+        Some(self.messages.clone())
+    }
+
+    async fn reply_sent_nothing(
+        &self,
+        _account: Option<&MemberId>,
+        _endpoint: &TransportEndpoint,
+        subscription_id: &str,
+    ) -> bool {
+        self.messages.reply_sent_nothing(subscription_id)
+    }
+
+    async fn subscribe(
+        &self,
+        subscription: transport_nostr_adapter::NostrSubscription,
+    ) -> Result<(), cgka_traits::TransportAdapterError> {
+        let id = subscription.subscription_id();
+        for endpoint in subscription.endpoints() {
+            self.messages.eose(endpoint, &id);
+        }
+        Ok(())
+    }
+
+    async fn unsubscribe(
+        &self,
+        _subscription: transport_nostr_adapter::NostrSubscription,
+    ) -> Result<(), cgka_traits::TransportAdapterError> {
+        Ok(())
+    }
+
+    async fn unsubscribe_account(
+        &self,
+        _account_id: &MemberId,
+        _replacements: &[transport_nostr_adapter::NostrSubscription],
+    ) -> Result<(), cgka_traits::TransportAdapterError> {
+        Ok(())
+    }
+
+    async fn publish_event_for_account(
+        &self,
+        _account_id: &MemberId,
+        endpoints: &[TransportEndpoint],
+        event: &NostrTransportEvent,
+        required_acks: usize,
+    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
+    {
+        self.publish_event(endpoints, event, required_acks).await
+    }
+
+    async fn publish_event(
+        &self,
+        endpoints: &[TransportEndpoint],
+        _event: &NostrTransportEvent,
+        _required_acks: usize,
+    ) -> Result<transport_nostr_adapter::NostrPublishOutcome, cgka_traits::TransportAdapterError>
+    {
+        Ok(transport_nostr_adapter::NostrPublishOutcome::accepted(
+            endpoints.to_vec(),
+        ))
     }
 }
 

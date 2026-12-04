@@ -34,6 +34,7 @@ pub(crate) struct HistoryRecovery {
 /// perform zero `engine_storage.get_group` reads.
 pub(crate) struct SettledRecoveryCopy {
     pub(crate) install_epoch: u64,
+    pub(crate) local_epoch: u64,
     pub(crate) committed_generation: u64,
     pub(crate) welcome_created_at: Option<u64>,
     pub(crate) unrecoverable: bool,

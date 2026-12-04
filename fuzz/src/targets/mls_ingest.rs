@@ -1,0 +1,1413 @@
+//! Seam 2 fuzz target: `cgka-engine` OpenMLS projection and `Engine::ingest`
+//! convergence boundaries.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+#[cfg(test)]
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use cgka_engine::account_identity_proof::{
+    AccountIdentityProofRequest, AccountIdentityProofSigner,
+};
+use cgka_engine::canonicalization::{CanonicalizationPolicy, CanonicalizationState};
+use cgka_engine::openmls_projection::{
+    OpenMlsCandidatePath, OpenMlsCanonicalizationBatch, canonicalize_openmls_batch,
+    canonicalize_stored_openmls_messages, materialize_openmls_candidate_paths, project_mls_message,
+    replay_openmls_messages,
+};
+use cgka_engine::{Engine, EngineBuilder, ManualConvergenceClock};
+#[cfg(test)]
+use cgka_traits::MARMOT_APP_EVENT_KIND_CHAT;
+#[cfg(test)]
+use cgka_traits::app_components::{AppComponentData, NostrRoutingV1, encode_nostr_routing_v1};
+use cgka_traits::app_components::{NOSTR_ROUTING_COMPONENT_ID, default_group_components};
+#[cfg(test)]
+use cgka_traits::app_event::MarmotAppEvent;
+use cgka_traits::engine::CgkaEngine;
+#[cfg(test)]
+use cgka_traits::engine::{
+    CreateGroupRequest, KeyPackage, OutboundWelcome, SendIntent, SendResult,
+};
+use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::group::ProtocolProfile;
+use cgka_traits::group_context::GroupContextSnapshot;
+use cgka_traits::ingest::{IngestOutcome, PeeledContent, PeeledMessage};
+use cgka_traits::message::StoredMessagePayload;
+use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::storage::{GroupStorage, MessageStorage, StorageError, StorageProvider};
+use cgka_traits::transport::{
+    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+};
+use cgka_traits::types::{GroupId, MemberId, MessageId};
+use cgka_traits::{EntropySource, MonotonicClock, WallClock};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use fs_private::{create_new_private, set_private_file_mode};
+use nostr::prelude::{FinalizeEvent, Keys, SecretKey};
+use rand::rngs::StdRng;
+use rand::{RngCore, SeedableRng};
+#[cfg(test)]
+use rusqlite::types::ValueRef;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use storage_sqlite::{
+    SqlCipherHardening, SqlCipherKey, SqliteAccountStorage, SqliteStorageOptions,
+    open_hardened_sqlcipher,
+};
+use tempfile::TempDir;
+use tokio::runtime::{Builder, Runtime};
+
+use crate::cursor::BoundedCursor;
+use crate::json_bounds::validate_default_json_bounds;
+use crate::privacy::sha256_hex;
+use crate::{MAX_INPUT_BYTES, MAX_SEQUENCE_STEPS};
+
+const GROUP_EVENT_EXPORTER_KEY: &str = "marmot/group-event";
+const SEAL_NONCE_LEN: usize = 12;
+const FIXED_TIMESTAMP_SECS: u64 = 1_700_000_000;
+#[cfg(test)]
+const ALICE_KEY_BYTES: [u8; 32] = [0x17; 32];
+const BOB_KEY_BYTES: [u8; 32] = [0x29; 32];
+const BOB_DB_KEY_BYTES: [u8; 32] = [0x42; 32];
+#[cfg(test)]
+const ALICE_DB_KEY_BYTES: [u8; 32] = [0x31; 32];
+
+thread_local! {
+    static INGEST_RT: RefCell<Runtime> = RefCell::new(
+        Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build current-thread runtime without network io"),
+    );
+}
+
+#[derive(Clone)]
+struct FixedWallClock(u64);
+
+impl WallClock for FixedWallClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.0.saturating_mul(1_000)
+    }
+}
+
+#[derive(Clone)]
+struct FixedMonotonicClock(u64);
+
+impl MonotonicClock for FixedMonotonicClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.0)
+    }
+}
+
+struct SeededEntropy {
+    rng: Mutex<StdRng>,
+}
+
+impl SeededEntropy {
+    fn new(seed: u64) -> Self {
+        Self {
+            rng: Mutex::new(StdRng::seed_from_u64(seed)),
+        }
+    }
+}
+
+impl EntropySource for SeededEntropy {
+    fn fill_bytes(&self, dest: &mut [u8]) {
+        self.rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fill_bytes(dest);
+    }
+}
+
+#[derive(Clone)]
+struct NostrProofSigner {
+    keys: Keys,
+}
+
+impl AccountIdentityProofSigner for NostrProofSigner {
+    fn sign_account_identity_proof(
+        &self,
+        request: &AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        if self.keys.public_key().to_bytes().as_slice() != request.account_identity.as_slice() {
+            return Err("request account identity does not match harness key".into());
+        }
+        let event = request
+            .proof_event()
+            .and_then(|event| event.finalize(&self.keys).map_err(|err| err.to_string()))?;
+        request.signature_from_signed_event(event)
+    }
+}
+
+/// Epoch-faithful ChaCha20Poly1305 peeler modeling production `marmot/group-event`
+/// sealing with deterministic nonces so twin engines behave identically.
+struct EpochSealedPeeler;
+
+fn seal_nonce(plaintext: &[u8]) -> [u8; SEAL_NONCE_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"marmot-fuzz-epoch-seal-nonce/v1");
+    hasher.update(plaintext);
+    let digest = hasher.finalize();
+    let mut nonce = [0_u8; SEAL_NONCE_LEN];
+    nonce.copy_from_slice(&digest[..SEAL_NONCE_LEN]);
+    nonce
+}
+
+fn epoch_cipher(ctx: &GroupContextSnapshot) -> Result<ChaCha20Poly1305, PeelerError> {
+    let key = ctx
+        .exporter_secret(GROUP_EVENT_EXPORTER_KEY)
+        .ok_or_else(|| PeelerError::MissingContext {
+            label: GROUP_EVENT_EXPORTER_KEY.to_owned(),
+        })?;
+    ChaCha20Poly1305::new_from_slice(key)
+        .map_err(|err| PeelerError::WrapFailed(format!("group key: {err}")))
+}
+
+fn seal_group_bytes(plaintext: &[u8], ctx: &GroupContextSnapshot) -> Result<Vec<u8>, PeelerError> {
+    let nonce = seal_nonce(plaintext);
+    let ciphertext = epoch_cipher(ctx)?
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: b"",
+            },
+        )
+        .map_err(|_| PeelerError::WrapFailed("group encryption failed".to_owned()))?;
+    let mut out = Vec::with_capacity(SEAL_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn unseal_group_bytes(sealed: &[u8], ctx: &GroupContextSnapshot) -> Result<Vec<u8>, PeelerError> {
+    if sealed.len() <= SEAL_NONCE_LEN {
+        return Err(PeelerError::DecryptFailed);
+    }
+    let (nonce, ciphertext) = sealed.split_at(SEAL_NONCE_LEN);
+    epoch_cipher(ctx)?
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: b"",
+            },
+        )
+        .map_err(|_| PeelerError::DecryptFailed)
+}
+
+impl TransportPeeler for EpochSealedPeeler {
+    fn peel_group_message(
+        &self,
+        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        let bytes = unseal_group_bytes(&msg.message.payload, ctx)?;
+        Ok(PeeledMessage {
+            id: msg.message.id.clone(),
+            group_id: None,
+            sender: None,
+            content: PeeledContent::MlsMessage { bytes },
+            origin: msg.message.clone(),
+        })
+    }
+
+    fn wrap_group_message(
+        &self,
+        payload: &EncryptedPayload,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        let sealed = seal_group_bytes(&payload.ciphertext, ctx)?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"marmot-fuzz-transport-id/v1");
+        hasher.update(&sealed);
+        Ok(TransportMessage {
+            id: MessageId::new(hasher.finalize()[..16].to_vec()),
+            payload: sealed,
+            timestamp: Timestamp(FIXED_TIMESTAMP_SECS),
+            causal_deps: Vec::new(),
+            source: TransportSource("epoch-sealed".into()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
+            },
+        })
+    }
+}
+
+struct MlsFixtureTemplate {
+    bob_db_bytes: Vec<u8>,
+    group_a: GroupId,
+    route_a: Vec<u8>,
+    group_a_context: GroupContextSnapshot,
+    group_a_app_msg: TransportMessage,
+    group_a_app_mls_wire: Vec<u8>,
+    group_a_commit_msg: TransportMessage,
+    group_a_commit_mls_wire: Vec<u8>,
+    group_b: GroupId,
+    group_b_app_msg: TransportMessage,
+    welcome_raw_msg: TransportMessage,
+}
+
+const BOB_SQL: &str = include_str!("../../fixtures/mls_ingest/bob.sql");
+const MANIFEST_JSON: &str = include_str!("../../fixtures/mls_ingest/manifest.json");
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ManifestEnvelope {
+    GroupMessage { transport_group_id_hex: String },
+    Welcome { recipient_hex: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ManifestTransportMessage {
+    id_hex: String,
+    payload_hex: String,
+    timestamp_secs: u64,
+    causal_deps_hex: Vec<String>,
+    source: String,
+    envelope: ManifestEnvelope,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MlsFixtureManifest {
+    group_a_hex: String,
+    route_a_hex: String,
+    group_a_app_msg: ManifestTransportMessage,
+    group_a_app_mls_wire_hex: String,
+    group_a_commit_msg: ManifestTransportMessage,
+    group_a_commit_mls_wire_hex: String,
+    group_b_hex: String,
+    group_b_app_msg: ManifestTransportMessage,
+    welcome_raw_msg: ManifestTransportMessage,
+}
+
+impl ManifestTransportMessage {
+    #[cfg(test)]
+    fn from_transport(msg: &TransportMessage) -> Self {
+        let envelope = match &msg.envelope {
+            TransportEnvelope::GroupMessage { transport_group_id } => {
+                ManifestEnvelope::GroupMessage {
+                    transport_group_id_hex: hex::encode(transport_group_id),
+                }
+            }
+            TransportEnvelope::Welcome { recipient } => ManifestEnvelope::Welcome {
+                recipient_hex: hex::encode(recipient.as_slice()),
+            },
+        };
+        Self {
+            id_hex: hex::encode(msg.id.as_slice()),
+            payload_hex: hex::encode(&msg.payload),
+            timestamp_secs: msg.timestamp.0,
+            causal_deps_hex: msg
+                .causal_deps
+                .iter()
+                .map(|dep| hex::encode(dep.as_slice()))
+                .collect(),
+            source: msg.source.0.clone(),
+            envelope,
+        }
+    }
+
+    fn to_transport(&self) -> TransportMessage {
+        let envelope = match &self.envelope {
+            ManifestEnvelope::GroupMessage {
+                transport_group_id_hex,
+            } => TransportEnvelope::GroupMessage {
+                transport_group_id: hex::decode(transport_group_id_hex)
+                    .expect("valid manifest transport_group_id_hex"),
+            },
+            ManifestEnvelope::Welcome { recipient_hex } => TransportEnvelope::Welcome {
+                recipient: MemberId::new(
+                    hex::decode(recipient_hex).expect("valid manifest recipient_hex"),
+                ),
+            },
+        };
+        TransportMessage {
+            id: MessageId::new(hex::decode(&self.id_hex).expect("valid manifest id_hex")),
+            payload: hex::decode(&self.payload_hex).expect("valid manifest payload_hex"),
+            timestamp: Timestamp(self.timestamp_secs),
+            causal_deps: self
+                .causal_deps_hex
+                .iter()
+                .map(|dep| MessageId::new(hex::decode(dep).expect("valid manifest causal dep")))
+                .collect(),
+            source: TransportSource(self.source.clone()),
+            envelope,
+        }
+    }
+}
+
+fn fixture_template() -> &'static MlsFixtureTemplate {
+    static TEMPLATE: OnceLock<MlsFixtureTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(load_checked_in_template)
+}
+
+fn load_checked_in_template() -> MlsFixtureTemplate {
+    let manifest: MlsFixtureManifest =
+        serde_json::from_str(MANIFEST_JSON).expect("parse checked-in mls_ingest manifest.json");
+    let group_a = GroupId::new(hex::decode(&manifest.group_a_hex).expect("valid group_a_hex"));
+    let route_a = hex::decode(&manifest.route_a_hex).expect("valid route_a_hex");
+    let group_b = GroupId::new(hex::decode(&manifest.group_b_hex).expect("valid group_b_hex"));
+
+    let temp = tempfile::Builder::new()
+        .prefix("marmot-fuzz-mls-load-")
+        .tempdir()
+        .expect("create private temp dir for mls fixture load");
+    let bob_path = temp.path().join("bob.sqlite");
+    drop(create_new_private(&bob_path).expect("pre-create private bob.sqlite"));
+
+    let conn = rusqlite::Connection::open(&bob_path).expect("open bob sqlcipher target");
+    open_hardened_sqlcipher(
+        &conn,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        SqlCipherHardening::cipher_only(),
+    )
+    .expect("apply hardened sqlcipher to bob fixture db");
+    conn.execute_batch(BOB_SQL)
+        .expect("replay deterministic bob.sql fixture");
+    drop(conn);
+
+    let bob_store = SqliteAccountStorage::open_encrypted_with_options(
+        &bob_path,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("open encrypted bob storage after bob.sql replay");
+    let mut bob = build_deterministic_engine(bob_store.clone(), BOB_KEY_BYTES, 200);
+    bob.hydrate_all_stored_groups()
+        .expect("hydrate bob groups from deterministic bob.sql");
+    let bob_ctx_a = GroupContextSnapshot::from_context(
+        bob.group_context(&group_a)
+            .expect("bob group_a context from loaded fixture")
+            .as_ref(),
+        &[GROUP_EVENT_EXPORTER_KEY],
+    );
+    drop(bob);
+    bob_store.close().expect("close bob template db");
+
+    let bob_db_bytes = std::fs::read(&bob_path).expect("read deterministic bob.sqlite bytes");
+    MlsFixtureTemplate {
+        bob_db_bytes,
+        group_a,
+        route_a,
+        group_a_context: bob_ctx_a,
+        group_a_app_msg: manifest.group_a_app_msg.to_transport(),
+        group_a_app_mls_wire: hex::decode(&manifest.group_a_app_mls_wire_hex)
+            .expect("valid group_a_app_mls_wire_hex"),
+        group_a_commit_msg: manifest.group_a_commit_msg.to_transport(),
+        group_a_commit_mls_wire: hex::decode(&manifest.group_a_commit_mls_wire_hex)
+            .expect("valid group_a_commit_mls_wire_hex"),
+        group_b,
+        group_b_app_msg: manifest.group_b_app_msg.to_transport(),
+        welcome_raw_msg: manifest.welcome_raw_msg.to_transport(),
+    }
+}
+
+/// Produce a deterministic digest snapshot from the checked-in `mls_ingest`
+/// fixture and mutated wire output for `sample_input`, enabling cross-process
+/// determinism tests across fresh processes.
+#[must_use]
+pub fn fixture_determinism_snapshot(sample_input: &[u8]) -> serde_json::Value {
+    let tpl = fixture_template();
+    let (dir, storage) = open_bob_clone(tpl);
+    let fp_a = storage
+        .group_replay_state_fingerprint(&tpl.group_a)
+        .expect("fp_a");
+    let fp_b = storage
+        .group_replay_state_fingerprint(&tpl.group_b)
+        .expect("fp_b");
+    storage.close().expect("close snapshot clone storage");
+    drop(dir);
+
+    let mut cursor = BoundedCursor::new(&sample_input[..sample_input.len().min(MAX_INPUT_BYTES)]);
+    let mutated_wire = build_mutated_mls_wire(tpl, &mut cursor);
+
+    serde_json::json!({
+        "group_a": hex::encode(tpl.group_a.as_slice()),
+        "group_b": hex::encode(tpl.group_b.as_slice()),
+        "group_a_app_mls_wire_sha256": sha256_hex(&tpl.group_a_app_mls_wire),
+        "group_a_commit_mls_wire_sha256": sha256_hex(&tpl.group_a_commit_mls_wire),
+        "group_b_app_msg_payload_sha256": sha256_hex(&tpl.group_b_app_msg.payload),
+        "group_a_exporter_secret_sha256": sha256_hex(
+            tpl.group_a_context
+                .exporter_secret(GROUP_EVENT_EXPORTER_KEY)
+                .expect("group_a exporter secret"),
+        ),
+        "group_a_replay_fingerprint": format!("{fp_a:?}"),
+        "group_b_replay_fingerprint": format!("{fp_b:?}"),
+        "mutated_wire_sha256": sha256_hex(&mutated_wire),
+    })
+}
+
+fn sqlite_options() -> SqliteStorageOptions {
+    SqliteStorageOptions {
+        cipher_memory_security: false,
+        ..SqliteStorageOptions::default()
+    }
+}
+
+fn build_deterministic_engine(
+    storage: SqliteAccountStorage,
+    key_bytes: [u8; 32],
+    entropy_seed: u64,
+) -> Engine<SqliteAccountStorage> {
+    let secret = SecretKey::from_slice(&key_bytes).expect("fixed valid secret key");
+    let keys = Keys::new(secret);
+    let identity = keys.public_key().to_bytes().to_vec();
+    let mut supported = default_group_components();
+    supported.insert(NOSTR_ROUTING_COMPONENT_ID);
+    EngineBuilder::new(storage)
+        .identity(identity)
+        .account_identity_proof_signer(Arc::new(NostrProofSigner { keys }))
+        .supported_app_components(supported)
+        .protocol_profile(ProtocolProfile::Current)
+        .maintenance_sources(
+            Arc::new(FixedWallClock(FIXED_TIMESTAMP_SECS)),
+            Arc::new(SeededEntropy::new(entropy_seed)),
+        )
+        .monotonic_clock(Arc::new(FixedMonotonicClock(1_000)))
+        .convergence_clock(Arc::new(ManualConvergenceClock::new(
+            1_000,
+            FIXED_TIMESTAMP_SECS * 1_000,
+        )))
+        .peeler(Box::new(EpochSealedPeeler))
+        .build()
+        .expect("build deterministic fuzz Engine")
+}
+
+#[cfg(test)]
+fn routing_component(route: [u8; 32]) -> AppComponentData {
+    let routing = NostrRoutingV1::new(route, vec!["wss://relay.example".to_owned()])
+        .expect("valid routing component");
+    AppComponentData {
+        component_id: NOSTR_ROUTING_COMPONENT_ID,
+        data: encode_nostr_routing_v1(&routing).expect("encode routing component"),
+    }
+}
+
+#[cfg(test)]
+fn raw_welcome_message(welcome: &OutboundWelcome) -> TransportMessage {
+    let mut hasher = Sha256::new();
+    hasher.update(welcome.local_id.as_slice());
+    hasher.update(welcome.recipient.as_slice());
+    hasher.update(&welcome.payload.ciphertext);
+    TransportMessage {
+        id: MessageId::new(hasher.finalize().to_vec()),
+        payload: welcome.payload.ciphertext.clone(),
+        timestamp: Timestamp(FIXED_TIMESTAMP_SECS),
+        causal_deps: Vec::new(),
+        source: TransportSource("raw-inbox".into()),
+        envelope: TransportEnvelope::Welcome {
+            recipient: welcome.recipient.clone(),
+        },
+    }
+}
+
+#[cfg(test)]
+fn raw_welcome_peeled(msg: &TransportMessage) -> PeeledMessage {
+    PeeledMessage {
+        id: msg.id.clone(),
+        group_id: None,
+        sender: None,
+        content: PeeledContent::Welcome {
+            created_at: Some(msg.timestamp),
+            bytes: msg.payload.clone(),
+            key_package_event_id: None,
+        },
+        origin: msg.clone(),
+    }
+}
+
+#[cfg(test)]
+fn with_source(kp: KeyPackage, tag: u8) -> KeyPackage {
+    KeyPackage::with_source_event_id(kp.bytes().to_vec(), MessageId::new(vec![tag; 32]))
+        .with_protocol_profile(kp.protocol_profile)
+}
+
+#[cfg(test)]
+fn escape_sql_ident(name: &str) -> String {
+    name.replace('"', "\"\"")
+}
+
+#[cfg(test)]
+fn format_sql_value(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Null => "NULL".to_owned(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => format!("{f:?}"),
+        ValueRef::Text(bytes) => {
+            if bytes.contains(&0)
+                || bytes
+                    .iter()
+                    .any(|b| *b < 0x20 && *b != b'\n' && *b != b'\r' && *b != b'\t')
+            {
+                format!("CAST(X'{}' AS TEXT)", hex::encode_upper(bytes))
+            } else {
+                let text = std::str::from_utf8(bytes).expect("valid sqlite UTF-8 text");
+                format!("'{}'", text.replace('\'', "''"))
+            }
+        }
+        ValueRef::Blob(bytes) => format!("X'{}'", hex::encode_upper(bytes)),
+    }
+}
+
+#[cfg(test)]
+fn dump_sqlite_connection_to_sql(conn: &rusqlite::Connection) -> String {
+    let mut out = String::new();
+    out.push_str("-- Deterministic synthetic SQLite fixture for marmot-fuzz mls_ingest\n");
+    out.push_str("PRAGMA foreign_keys=OFF;\n");
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("read user_version");
+    if user_version != 0 {
+        out.push_str(&format!("PRAGMA user_version={user_version};\n"));
+    }
+    out.push_str("BEGIN TRANSACTION;\n");
+
+    let mut tables_stmt = conn
+        .prepare(
+            "SELECT name, sql FROM sqlite_schema \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL \
+             ORDER BY name ASC",
+        )
+        .expect("prepare sqlite_schema tables");
+    let tables: Vec<(String, String)> = tables_stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query sqlite_schema tables")
+        .collect::<Result<_, _>>()
+        .expect("collect tables");
+
+    for (name, create_sql) in &tables {
+        out.push_str(create_sql);
+        out.push_str(";\n");
+
+        let quoted = escape_sql_ident(name);
+        let mut row_stmt = conn
+            .prepare(&format!("SELECT * FROM \"{quoted}\""))
+            .expect("prepare table scan");
+        let col_count = row_stmt.column_count();
+        let mut rows = row_stmt.query([]).expect("query table rows");
+        let mut insert_lines = Vec::new();
+        while let Some(row) = rows.next().expect("step row") {
+            let mut values = Vec::with_capacity(col_count);
+            for idx in 0..col_count {
+                let val_ref = row.get_ref(idx).expect("get row value");
+                values.push(format_sql_value(val_ref));
+            }
+            insert_lines.push(format!(
+                "INSERT INTO \"{quoted}\" VALUES({});",
+                values.join(",")
+            ));
+        }
+        insert_lines.sort();
+        for line in insert_lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    let has_sequence: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sqlite_sequence')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("check sqlite_sequence");
+    if has_sequence {
+        out.push_str("DELETE FROM sqlite_sequence;\n");
+        let mut seq_stmt = conn
+            .prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name ASC")
+            .expect("prepare sqlite_sequence scan");
+        let seqs: Vec<(String, i64)> = seq_stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query sqlite_sequence")
+            .collect::<Result<_, _>>()
+            .expect("collect sqlite_sequence");
+        for (name, seq) in seqs {
+            out.push_str(&format!(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES('{}',{seq});\n",
+                name.replace('\'', "''")
+            ));
+        }
+    }
+
+    let mut objs_stmt = conn
+        .prepare(
+            "SELECT sql FROM sqlite_schema \
+             WHERE type IN ('index', 'trigger', 'view') AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL \
+             ORDER BY type ASC, name ASC",
+        )
+        .expect("prepare sqlite_schema indexes/views/triggers");
+    let objs: Vec<String> = objs_stmt
+        .query_map([], |row| row.get(0))
+        .expect("query sqlite_schema objects")
+        .collect::<Result<_, _>>()
+        .expect("collect objects");
+    for create_sql in objs {
+        out.push_str(&create_sql);
+        out.push_str(";\n");
+    }
+
+    out.push_str("COMMIT;\n");
+    out.push_str("PRAGMA foreign_keys=ON;\n");
+    out
+}
+
+#[cfg(test)]
+async fn generate_template_files(dir: &Path) -> (String, MlsFixtureManifest) {
+    let alice_path = dir.join("alice.sqlite");
+    let bob_path = dir.join("bob.sqlite");
+    let alice_store = SqliteAccountStorage::open_encrypted_with_options(
+        &alice_path,
+        &SqlCipherKey::raw(ALICE_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("open alice template db");
+    let bob_store = SqliteAccountStorage::open_encrypted_with_options(
+        &bob_path,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("open bob template db");
+
+    let mut alice = build_deterministic_engine(alice_store.clone(), ALICE_KEY_BYTES, 100);
+    let mut bob = build_deterministic_engine(bob_store.clone(), BOB_KEY_BYTES, 200);
+
+    let kp_a = with_source(bob.fresh_key_package().await.expect("bob kp_a"), 1);
+    let kp_b = with_source(bob.fresh_key_package().await.expect("bob kp_b"), 2);
+
+    let route_a = [0xa1_u8; 32];
+    let route_b = [0xb2_u8; 32];
+
+    let (group_a, res_a) = alice
+        .create_group(CreateGroupRequest {
+            name: "group-a".to_owned(),
+            description: "fuzz group a".to_owned(),
+            members: vec![kp_a],
+            required_features: Vec::new(),
+            app_components: vec![routing_component(route_a)],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .expect("create group_a");
+    let welcome_a = match res_a {
+        SendResult::FoundingGroupCreated { welcomes } => {
+            welcomes.into_iter().next().expect("welcome_a")
+        }
+        other => panic!("unexpected create_group_a result: {other:?}"),
+    };
+    let welcome_raw_msg = raw_welcome_message(&welcome_a);
+    let joined_a = bob
+        .join_welcome(
+            welcome_raw_msg.clone(),
+            raw_welcome_peeled(&welcome_raw_msg),
+        )
+        .await
+        .expect("bob join group_a");
+    assert_eq!(joined_a, group_a);
+
+    let (group_b, res_b) = alice
+        .create_group(CreateGroupRequest {
+            name: "group-b".to_owned(),
+            description: "fuzz group b".to_owned(),
+            members: vec![kp_b],
+            required_features: Vec::new(),
+            app_components: vec![routing_component(route_b)],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .expect("create group_b");
+    let welcome_b = match res_b {
+        SendResult::FoundingGroupCreated { welcomes } => {
+            welcomes.into_iter().next().expect("welcome_b")
+        }
+        other => panic!("unexpected create_group_b result: {other:?}"),
+    };
+    let welcome_b_msg = raw_welcome_message(&welcome_b);
+    let joined_b = bob
+        .join_welcome(welcome_b_msg.clone(), raw_welcome_peeled(&welcome_b_msg))
+        .await
+        .expect("bob join group_b");
+    assert_eq!(joined_b, group_b);
+
+    let alice_ctx_a = GroupContextSnapshot::from_context(
+        alice
+            .group_context(&group_a)
+            .expect("alice group_a context")
+            .as_ref(),
+        &[GROUP_EVENT_EXPORTER_KEY],
+    );
+
+    let alice_hex = hex::encode(alice.self_id().as_slice());
+    let inner_a = MarmotAppEvent::new(
+        alice_hex.clone(),
+        FIXED_TIMESTAMP_SECS,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "synthetic group a message",
+    )
+    .encode()
+    .expect("encode inner_a");
+    let group_a_app_msg = match alice
+        .send(SendIntent::AppMessage {
+            group_id: group_a.clone(),
+            payload: inner_a,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .expect("alice send app_a")
+    {
+        SendResult::ApplicationMessage { msg, .. } => msg,
+        other => panic!("unexpected app_a send result: {other:?}"),
+    };
+    let group_a_app_mls_wire =
+        unseal_group_bytes(&group_a_app_msg.payload, &alice_ctx_a).expect("unseal app_a");
+
+    let inner_b = MarmotAppEvent::new(
+        alice_hex,
+        FIXED_TIMESTAMP_SECS,
+        MARMOT_APP_EVENT_KIND_CHAT,
+        Vec::new(),
+        "synthetic group b message",
+    )
+    .encode()
+    .expect("encode inner_b");
+    let group_b_app_msg = match alice
+        .send(SendIntent::AppMessage {
+            group_id: group_b.clone(),
+            payload: inner_b,
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .expect("alice send app_b")
+    {
+        SendResult::ApplicationMessage { msg, .. } => msg,
+        other => panic!("unexpected app_b send result: {other:?}"),
+    };
+
+    // Also advance group_a with one real commit from Alice (leave Bob at epoch 1 so
+    // group_a_app_msg remains decryptable under epoch 1 in Bob's DB).
+    let group_a_commit_msg = match alice
+        .send(SendIntent::UpdateGroupData {
+            group_id: group_a.clone(),
+            name: Some("group-a-renamed".to_owned()),
+            description: None,
+        })
+        .await
+        .expect("alice update group_a")
+    {
+        SendResult::GroupEvolution { msg, pending, .. } => {
+            alice
+                .confirm_published(pending)
+                .await
+                .expect("confirm group_a update");
+            msg
+        }
+        other => panic!("unexpected group_a update result: {other:?}"),
+    };
+    let group_a_commit_mls_wire =
+        unseal_group_bytes(&group_a_commit_msg.payload, &alice_ctx_a).expect("unseal commit_a");
+
+    drop(alice);
+    drop(bob);
+    alice_store.close().expect("close alice db");
+    bob_store.close().expect("close bob template db");
+
+    let dump_conn = rusqlite::Connection::open(&bob_path).expect("open bob db for sql dump");
+    open_hardened_sqlcipher(
+        &dump_conn,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        SqlCipherHardening::cipher_only(),
+    )
+    .expect("unlock bob db for sql dump");
+    let sql_dump = dump_sqlite_connection_to_sql(&dump_conn);
+    drop(dump_conn);
+
+    let manifest = MlsFixtureManifest {
+        group_a_hex: hex::encode(group_a.as_slice()),
+        route_a_hex: hex::encode(route_a),
+        group_a_app_msg: ManifestTransportMessage::from_transport(&group_a_app_msg),
+        group_a_app_mls_wire_hex: hex::encode(group_a_app_mls_wire),
+        group_a_commit_msg: ManifestTransportMessage::from_transport(&group_a_commit_msg),
+        group_a_commit_mls_wire_hex: hex::encode(group_a_commit_mls_wire),
+        group_b_hex: hex::encode(group_b.as_slice()),
+        group_b_app_msg: ManifestTransportMessage::from_transport(&group_b_app_msg),
+        welcome_raw_msg: ManifestTransportMessage::from_transport(&welcome_raw_msg),
+    };
+
+    (sql_dump, manifest)
+}
+
+fn open_bob_clone(tpl: &MlsFixtureTemplate) -> (TempDir, SqliteAccountStorage) {
+    let dir = tempfile::Builder::new()
+        .prefix("marmot-fuzz-bob-")
+        .tempdir()
+        .expect("create private temp dir for bob db");
+    let db_path = dir.path().join("bob.sqlite");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    set_private_file_mode(&mut opts);
+    let mut file = opts.open(&db_path).expect("create private bob clone db");
+    file.write_all(&tpl.bob_db_bytes)
+        .expect("write bob template bytes");
+    drop(file);
+    let storage = SqliteAccountStorage::open_encrypted_with_options(
+        &db_path,
+        &SqlCipherKey::raw(BOB_DB_KEY_BYTES),
+        sqlite_options(),
+    )
+    .expect("open bob clone sqlite");
+    (dir, storage)
+}
+
+/// Bounded entrypoint for Seam 2 (`cgka-engine`).
+pub fn fuzz_mls_ingest(raw: &[u8]) {
+    let tpl = fixture_template();
+    let mut cursor = BoundedCursor::new(&raw[..raw.len().min(MAX_INPUT_BYTES)]);
+    match cursor.take_u8() % 20 {
+        0..=11 => fuzz_wire_projection_and_stored_payload(tpl, &mut cursor),
+        12..=14 => fuzz_openmls_replay_and_canonicalization(tpl, &mut cursor),
+        15..=17 => fuzz_engine_ingest_fail_closed_and_isolation(tpl, &mut cursor),
+        _ => fuzz_twin_engine_determinism(tpl, &mut cursor),
+    }
+}
+
+fn build_mutated_mls_wire(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'_>) -> Vec<u8> {
+    let base = match cursor.take_u8() % 3 {
+        0 => &tpl.group_a_app_mls_wire,
+        1 => &tpl.group_a_commit_mls_wire,
+        _ => return cursor.take_bytes(2048),
+    };
+    let mut out = base.clone();
+    mutate_wire_bytes(&mut out, cursor);
+    out
+}
+
+fn mutate_wire_bytes(out: &mut Vec<u8>, cursor: &mut BoundedCursor<'_>) {
+    let mutations = cursor.take_len(4);
+    for _ in 0..mutations {
+        if out.is_empty() {
+            break;
+        }
+        let op = cursor.take_u8() % 3;
+        let idx = usize::from(cursor.take_u16()) % out.len();
+        match op {
+            0 => out[idx] ^= cursor.take_u8().max(1),
+            1 if out.len() > 2 => {
+                out.truncate(idx.max(1));
+            }
+            _ => {
+                let extra = cursor.take_bytes(32);
+                let room = 4096_usize.saturating_sub(out.len());
+                out.extend_from_slice(&extra[..extra.len().min(room)]);
+            }
+        }
+    }
+}
+
+fn build_transport_wire_msg(wire_bytes: Vec<u8>, route: &[u8], step_idx: u8) -> TransportMessage {
+    let mut hasher = Sha256::new();
+    hasher.update(b"marmot-fuzz-wire-msg/v1");
+    hasher.update([step_idx]);
+    hasher.update(route);
+    hasher.update(&wire_bytes);
+    TransportMessage {
+        id: MessageId::new(hasher.finalize()[..16].to_vec()),
+        payload: wire_bytes,
+        timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step_idx)),
+        causal_deps: Vec::new(),
+        source: TransportSource("fuzz-mls".into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: route.to_vec(),
+        },
+    }
+}
+
+/// Decode `bytes` as a `StoredMessagePayload`, enforcing streaming raw-JSON
+/// structural bounds before the legacy non-`MDKMP` JSON fallback. Returns
+/// `false` if rejected by pre-parse JSON bounds before decoding.
+pub fn fuzz_stored_message_payload_bytes(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"MDKMP") && validate_default_json_bounds(bytes).is_err() {
+        return false;
+    }
+    let _ = StoredMessagePayload::decode(bytes).map(|decoded| {
+        if let Some(msg) = decoded.as_openmls_wire() {
+            let _ = project_mls_message(&msg.payload);
+        }
+    });
+    true
+}
+
+fn fuzz_wire_projection_and_stored_payload(
+    tpl: &MlsFixtureTemplate,
+    cursor: &mut BoundedCursor<'_>,
+) {
+    let steps = cursor.take_len(MAX_SEQUENCE_STEPS).max(1);
+    for step_idx in 0..steps {
+        if cursor.remaining() == 0 {
+            break;
+        }
+        let bytes = build_mutated_mls_wire(tpl, cursor);
+        let one = project_mls_message(&bytes).map_err(|err| err.to_string());
+        let two = project_mls_message(&bytes).map_err(|err| err.to_string());
+        assert_eq!(one, two, "project_mls_message must be deterministic");
+
+        // Exercise StoredMessagePayload::decode directly on raw bytes (legacy
+        // JSON or pre-encoded MDKMP v2 payloads), and separately construct +
+        // mutate a valid v2 binary StoredMessagePayload envelope so the binary
+        // decoder exercises its stored fields rather than stopping at version=1.
+        let _ = fuzz_stored_message_payload_bytes(&bytes);
+
+        let msg = build_transport_wire_msg(
+            bytes,
+            &tpl.route_a,
+            u8::try_from(step_idx).unwrap_or(u8::MAX),
+        );
+        let stored_payload = match cursor.take_u8() % 3 {
+            0 => StoredMessagePayload::openmls_wire(msg),
+            1 => StoredMessagePayload::raw_transport(msg),
+            _ => StoredMessagePayload::outbound_welcome(
+                msg,
+                Some(MessageId::new(vec![0xab; 16])),
+                Some(vec![0xcd; 32]),
+                Some(Timestamp(FIXED_TIMESTAMP_SECS + 3600)),
+            ),
+        };
+        if let Ok(mut encoded) = stored_payload.encode() {
+            mutate_wire_bytes(&mut encoded, cursor);
+            let _ = fuzz_stored_message_payload_bytes(&encoded);
+        }
+    }
+}
+
+fn fuzz_openmls_replay_and_canonicalization(
+    tpl: &MlsFixtureTemplate,
+    cursor: &mut BoundedCursor<'_>,
+) {
+    let (dir, storage) = open_bob_clone(tpl);
+    let fp_a_before = storage
+        .group_replay_state_fingerprint(&tpl.group_a)
+        .expect("fp_a_before");
+    let fp_b_before = storage
+        .group_replay_state_fingerprint(&tpl.group_b)
+        .expect("fp_b_before");
+    let group_a_before = storage.get_group(&tpl.group_a).expect("group_a_before");
+    let group_b_before = storage.get_group(&tpl.group_b).expect("group_b_before");
+
+    let steps = cursor.take_len(MAX_SEQUENCE_STEPS).max(1);
+    let mut messages = Vec::with_capacity(steps);
+    for step in 0..steps {
+        let msg = match cursor.take_u8() % 4 {
+            0 => {
+                let mut m = build_transport_wire_msg(
+                    tpl.group_a_commit_mls_wire.clone(),
+                    &tpl.route_a,
+                    step as u8,
+                );
+                m.id = tpl.group_a_commit_msg.id.clone();
+                m
+            }
+            1 => {
+                build_transport_wire_msg(tpl.group_a_app_mls_wire.clone(), &tpl.route_a, step as u8)
+            }
+            _ => {
+                let wire = build_mutated_mls_wire(tpl, cursor);
+                build_transport_wire_msg(wire, &tpl.route_a, step as u8)
+            }
+        };
+        messages.push(msg);
+    }
+
+    let _ = replay_openmls_messages(&storage, &tpl.group_a, &messages);
+    assert_eq!(
+        storage
+            .group_replay_state_fingerprint(&tpl.group_a)
+            .expect("fp_a"),
+        fp_a_before,
+        "replay_openmls_messages must leave group_a replay state unchanged"
+    );
+    assert_eq!(
+        storage.get_group(&tpl.group_a).expect("group_a_after"),
+        group_a_before
+    );
+    assert_eq!(
+        storage
+            .group_replay_state_fingerprint(&tpl.group_b)
+            .expect("fp_b"),
+        fp_b_before
+    );
+    assert_eq!(
+        storage.get_group(&tpl.group_b).expect("group_b_after"),
+        group_b_before
+    );
+
+    let split = (messages.len() / 2).max(1);
+    let paths = vec![OpenMlsCandidatePath {
+        branch_id: "branch-0".to_owned(),
+        messages: messages[..split].to_vec(),
+    }];
+    let _ = materialize_openmls_candidate_paths(&storage, &tpl.group_a, &paths);
+    assert_eq!(
+        storage
+            .group_replay_state_fingerprint(&tpl.group_a)
+            .expect("fp_a"),
+        fp_a_before,
+        "materialize_openmls_candidate_paths must leave group_a replay state unchanged"
+    );
+    assert_eq!(
+        storage.get_group(&tpl.group_a).expect("group_a_after"),
+        group_a_before
+    );
+    assert_eq!(
+        storage
+            .group_replay_state_fingerprint(&tpl.group_b)
+            .expect("fp_b"),
+        fp_b_before
+    );
+    assert_eq!(
+        storage.get_group(&tpl.group_b).expect("group_b_after"),
+        group_b_before
+    );
+
+    let state = CanonicalizationState {
+        current_tip_epoch: 1,
+        retained_anchor_epoch: 0,
+        last_convergence_relevant_input_ms: 1_000,
+        seen_message_ids: BTreeSet::new(),
+    };
+    let batch = OpenMlsCanonicalizationBatch {
+        state: state.clone(),
+        candidate_paths: paths,
+        pending_messages: messages[split..].to_vec(),
+        already_delivered_app_ids: BTreeSet::new(),
+        outbound_intents: Vec::new(),
+        policy: CanonicalizationPolicy::default(),
+        now_ms: 2_000,
+    };
+    let _ = canonicalize_openmls_batch(&storage, &tpl.group_a, batch);
+    let _ = canonicalize_stored_openmls_messages(
+        &storage,
+        &tpl.group_a,
+        state,
+        Vec::new(),
+        CanonicalizationPolicy::default(),
+        2_000,
+    );
+
+    assert_eq!(
+        storage
+            .group_replay_state_fingerprint(&tpl.group_b)
+            .expect("fp_b"),
+        fp_b_before,
+        "group_a projection/canonicalization must never touch group_b"
+    );
+
+    storage.close().expect("close bob clone storage");
+    drop(dir);
+}
+
+fn build_fuzzed_transport_msg(
+    tpl: &MlsFixtureTemplate,
+    cursor: &mut BoundedCursor<'_>,
+    step: u8,
+) -> TransportMessage {
+    match cursor.take_u8() % 6 {
+        0 => {
+            // Corrupt/fuzzed inner MLS bytes sealed cleanly under group_a's epoch secret
+            // so peeling succeeds and hands arbitrary bytes into OpenMLS / Engine::ingest.
+            let wire = build_mutated_mls_wire(tpl, cursor);
+            let sealed = seal_group_bytes(&wire, &tpl.group_a_context).unwrap_or(wire);
+            TransportMessage {
+                id: MessageId::new(vec![0x50_u8.wrapping_add(step); 16]),
+                payload: sealed,
+                timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step)),
+                causal_deps: Vec::new(),
+                source: TransportSource("fuzz-sealed-mls".into()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: tpl.route_a.clone(),
+                },
+            }
+        }
+        1 => {
+            // Unrecognized transport group route.
+            TransportMessage {
+                id: MessageId::new(vec![0x70_u8.wrapping_add(step); 16]),
+                payload: cursor.take_bytes(512),
+                timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step)),
+                causal_deps: Vec::new(),
+                source: TransportSource("fuzz-unknown-route".into()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: vec![0xee_u8.wrapping_add(step); 32],
+                },
+            }
+        }
+        2 => {
+            // Valid group_b ciphertext misrouted under group_a's route.
+            let mut cross = tpl.group_b_app_msg.clone();
+            cross.envelope = TransportEnvelope::GroupMessage {
+                transport_group_id: tpl.route_a.clone(),
+            };
+            cross
+        }
+        3 => {
+            // Malformed Welcome / inbox envelope.
+            let mut welcome = tpl.welcome_raw_msg.clone();
+            welcome.id = MessageId::new(vec![0x90_u8.wrapping_add(step); 16]);
+            welcome.payload = cursor.take_bytes(512);
+            if cursor.take_bool() {
+                welcome.envelope = TransportEnvelope::Welcome {
+                    recipient: MemberId::new(vec![0xff; 32]),
+                };
+            }
+            welcome
+        }
+        4 => {
+            if cursor.take_bool() {
+                tpl.group_a_app_msg.clone()
+            } else {
+                tpl.group_a_commit_msg.clone()
+            }
+        }
+        _ => {
+            // Raw unsealed bytes on group_a route (exercises peeler fail / deferral).
+            TransportMessage {
+                id: MessageId::new(vec![0xb0_u8.wrapping_add(step); 16]),
+                payload: cursor.take_bytes(1024),
+                timestamp: Timestamp(FIXED_TIMESTAMP_SECS + u64::from(step)),
+                causal_deps: Vec::new(),
+                source: TransportSource("fuzz-raw".into()),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: tpl.route_a.clone(),
+                },
+            }
+        }
+    }
+}
+
+fn outcome_tag(outcome: &Result<IngestOutcome, EngineError>) -> &'static str {
+    match outcome {
+        Ok(IngestOutcome::Processed) => "Processed",
+        Ok(IngestOutcome::GroupRecovery { .. }) => "GroupRecovery",
+        Ok(IngestOutcome::InboxSealed) => "InboxSealed",
+        Ok(IngestOutcome::Buffered { .. }) => "Buffered",
+        Ok(IngestOutcome::Ignored { .. }) => "Ignored",
+        Ok(IngestOutcome::LocalState { .. }) => "LocalState",
+        Ok(IngestOutcome::TransportDeferred { .. }) => "TransportDeferred",
+        Ok(IngestOutcome::ResourceRefused { .. }) => "ResourceRefused",
+        Ok(IngestOutcome::Stale { .. }) => "Stale",
+        Ok(IngestOutcome::Rejected { .. }) => "Rejected",
+        Err(EngineError::UnknownGroup(_)) => "ErrUnknownGroup",
+        Err(EngineError::Peeler(_)) => "ErrPeeler",
+        Err(EngineError::ForkedEpoch { .. }) => "ErrForkedEpoch",
+        Err(_) => "ErrOther",
+    }
+}
+
+fn fuzz_engine_ingest_fail_closed_and_isolation(
+    tpl: &MlsFixtureTemplate,
+    cursor: &mut BoundedCursor<'_>,
+) {
+    let (dir, storage) = open_bob_clone(tpl);
+    let mut bob = build_deterministic_engine(storage.clone(), BOB_KEY_BYTES, 900);
+    bob.hydrate_all_stored_groups().expect("hydrate bob groups");
+
+    let fp_b_before = storage
+        .group_replay_state_fingerprint(&tpl.group_b)
+        .expect("fp_b_before");
+    let epoch_b_before = bob.epoch(&tpl.group_b).expect("epoch_b");
+    let members_b_before = bob.members(&tpl.group_b).expect("members_b");
+
+    let steps = cursor.take_len(8).max(1);
+    INGEST_RT.with(|rt| {
+        let rt = rt.borrow();
+        rt.block_on(async {
+            for step in 0..steps {
+                let msg = build_fuzzed_transport_msg(tpl, cursor, step as u8);
+                let fp_a_before = storage
+                    .group_replay_state_fingerprint(&tpl.group_a)
+                    .expect("fp_a_before");
+                let epoch_a_before = bob.epoch(&tpl.group_a).expect("epoch_a");
+                let group_a_record_before =
+                    storage.get_group(&tpl.group_a).expect("group_a_before");
+                let writes_before = storage.write_count();
+
+                let outcome = bob.ingest_with_audit_context(&msg, None).await;
+                let rejected_without_mutation = matches!(
+                    outcome,
+                    Err(_)
+                        | Ok(IngestOutcome::Ignored { .. }
+                            | IngestOutcome::Rejected { .. }
+                            | IngestOutcome::Stale { .. }
+                            | IngestOutcome::LocalState { .. }
+                            | IngestOutcome::ResourceRefused { .. }
+                            | IngestOutcome::InboxSealed)
+                );
+                if rejected_without_mutation {
+                    assert_eq!(
+                        storage
+                            .group_replay_state_fingerprint(&tpl.group_a)
+                            .expect("fp_a_after"),
+                        fp_a_before,
+                        "rejected/ignored ingest must preserve group_a replay state"
+                    );
+                    assert_eq!(
+                        bob.epoch(&tpl.group_a).expect("epoch_a_after"),
+                        epoch_a_before
+                    );
+                    assert_eq!(
+                        storage.get_group(&tpl.group_a).expect("group_a_after"),
+                        group_a_record_before
+                    );
+                }
+                if matches!(outcome, Err(EngineError::UnknownGroup(_))) {
+                    assert_eq!(
+                        storage.write_count(),
+                        writes_before,
+                        "UnknownGroup ingest must perform zero SQLite writes"
+                    );
+                    assert!(matches!(
+                        storage.get_message(&msg.id),
+                        Err(StorageError::NotFound)
+                    ));
+                }
+
+                // Cross-group routing isolation: group_b must remain untouched.
+                assert_eq!(
+                    storage
+                        .group_replay_state_fingerprint(&tpl.group_b)
+                        .expect("fp_b_after"),
+                    fp_b_before
+                );
+                assert_eq!(bob.epoch(&tpl.group_b).expect("epoch_b"), epoch_b_before);
+                assert_eq!(
+                    bob.members(&tpl.group_b).expect("members_b"),
+                    members_b_before
+                );
+            }
+
+            let _ = bob.retry_deferred_peels(&tpl.group_a).await;
+            let _ = bob.advance_convergence_inputs(&tpl.group_a).await;
+            assert_eq!(
+                storage
+                    .group_replay_state_fingerprint(&tpl.group_b)
+                    .expect("fp_b_end"),
+                fp_b_before
+            );
+        });
+    });
+
+    drop(bob);
+    storage.close().expect("close bob ingest db");
+    drop(dir);
+}
+
+fn fuzz_twin_engine_determinism(tpl: &MlsFixtureTemplate, cursor: &mut BoundedCursor<'_>) {
+    let (dir_one, store_one) = open_bob_clone(tpl);
+    let (dir_two, store_two) = open_bob_clone(tpl);
+    let mut bob_one = build_deterministic_engine(store_one.clone(), BOB_KEY_BYTES, 777);
+    let mut bob_two = build_deterministic_engine(store_two.clone(), BOB_KEY_BYTES, 777);
+    bob_one
+        .hydrate_all_stored_groups()
+        .expect("hydrate bob_one groups");
+    bob_two
+        .hydrate_all_stored_groups()
+        .expect("hydrate bob_two groups");
+
+    let steps = cursor.take_len(8).max(1);
+    let sequence: Vec<TransportMessage> = (0..steps)
+        .map(|step| build_fuzzed_transport_msg(tpl, cursor, step as u8))
+        .collect();
+
+    INGEST_RT.with(|rt| {
+        let rt = rt.borrow();
+        rt.block_on(async {
+            for msg in &sequence {
+                let res_one = bob_one.ingest_with_audit_context(msg, None).await;
+                let res_two = bob_two.ingest_with_audit_context(msg, None).await;
+                assert_eq!(
+                    outcome_tag(&res_one),
+                    outcome_tag(&res_two),
+                    "twin engines must produce identical ingest outcomes"
+                );
+            }
+            let retry_one = bob_one.retry_deferred_peels(&tpl.group_a).await.ok();
+            let retry_two = bob_two.retry_deferred_peels(&tpl.group_a).await.ok();
+            assert_eq!(retry_one, retry_two);
+
+            let adv_one = bob_one.advance_convergence_inputs(&tpl.group_a).await.ok();
+            let adv_two = bob_two.advance_convergence_inputs(&tpl.group_a).await.ok();
+            assert_eq!(adv_one, adv_two);
+
+            assert_eq!(
+                bob_one.epoch(&tpl.group_a).ok(),
+                bob_two.epoch(&tpl.group_a).ok()
+            );
+            assert_eq!(
+                store_one
+                    .group_replay_state_fingerprint(&tpl.group_a)
+                    .expect("fp_a_one"),
+                store_two
+                    .group_replay_state_fingerprint(&tpl.group_a)
+                    .expect("fp_a_two"),
+                "twin engines diverged on group_a replay fingerprint"
+            );
+            assert_eq!(
+                store_one
+                    .group_replay_state_fingerprint(&tpl.group_b)
+                    .expect("fp_b_one"),
+                store_two
+                    .group_replay_state_fingerprint(&tpl.group_b)
+                    .expect("fp_b_two"),
+                "twin engines diverged on group_b replay fingerprint"
+            );
+        });
+    });
+
+    drop(bob_one);
+    drop(bob_two);
+    store_one.close().expect("close twin one storage");
+    store_two.close().expect("close twin two storage");
+    drop(dir_one);
+    drop(dir_two);
+}
+
+#[cfg(test)]
+mod fixture_generator {
+    use super::*;
+
+    #[test]
+    #[ignore = "regenerate deterministic MLS fuzz fixtures under fuzz/fixtures/mls_ingest"]
+    fn generate_mls_ingest_fixtures() {
+        let temp = tempfile::Builder::new()
+            .prefix("marmot-fuzz-mls-gen-")
+            .tempdir()
+            .expect("create private temp dir for mls fixture generation");
+        let rt = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build fixture generator runtime");
+        let (sql_dump, manifest) = rt.block_on(generate_template_files(temp.path()));
+
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/mls_ingest");
+        fs_private::create_dir_all_private(&fixture_dir).expect("create fixture dir");
+        fs_private::write_private(&fixture_dir.join("bob.sql"), sql_dump.as_bytes())
+            .expect("write bob.sql");
+        let json = serde_json::to_string_pretty(&manifest).expect("serialize manifest.json");
+        fs_private::write_private(
+            &fixture_dir.join("manifest.json"),
+            format!("{json}\n").as_bytes(),
+        )
+        .expect("write manifest.json");
+    }
+}

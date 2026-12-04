@@ -58,8 +58,8 @@ rejecting public or loopback addresses.
 - `src/relay_file_control.rs` — Owner-only file-based relay visibility control.
 - `src/bin/cgka-conformance-node.rs`, `src/bin/cgka-conformance-relay.rs` — Container participant node and
   campaign-only relay/loopback proxy.
-- `tests/distributed_runner.rs` (command construction, process boundary), `tests/lane_policy.rs`,
-  `tests/failure_corpus.rs`, `tests/container_runtime.rs` (ignored; real OCI runtime).
+- `tests/campaign/distributed_runner.rs` (command construction, process boundary), `tests/campaign/lane_policy.rs`,
+  `tests/campaign/failure_corpus.rs`, `tests/campaign/container_runtime.rs` (ignored; real OCI runtime).
 
 ## Invariants
 

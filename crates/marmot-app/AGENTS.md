@@ -1089,9 +1089,28 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   coverage ledger raises no notice: neither a broken unit's park nor a route's remainder is evidence that messages
   are missing (decided with Jeff, 2026-11-13; mdk#3308). Keep `HistoryNoticeCause::UnprovenHistory` for
   compatibility, never emitted. A broken unit probes quietly instead: every debt turn first arms the probes whose
-  time passed (`arm_due_recovery_probes`, in each host's `debt_turn`), a failed probe re-parks under the same
-  revision on a doubling interval (`RUNNER_PROBE_BASE_SECS` to `RUNNER_PROBE_CAP_SECS`), and the survey's
-  `probe_due` wakes an idle runner for the next one. `ledger_route_tag` stays for the runner's audit rows.
+  time passed (`arm_due_recovery_probes(now, max_broken_probes)`, in each host's `debt_turn`), a failed probe (`NoProgress`,
+  `Refused`, `Unreachable`, or `RateLimited`, while `Unanswered`/`LocalFailure` preserve the probe grant) re-parks under the same
+  revision on a doubling interval (`RUNNER_PROBE_BASE_SECS` to `RUNNER_PROBE_CAP_SECS`) for at most `RUNNER_MAX_BROKEN_PROBES` (10)
+  failed probes before going quiescent until fresh loss, explicit repair, or retention pruning clears its last
+  `PARKED_SPAN`, and the survey's `probe_due` wakes an idle runner only for uncapped, non-quiesced probes.
+  Durable per-route slow-group pacing and rolling-hour budgets (`account_recovery_route_pacing`, `account_recovery_route_budget`,
+  migration 0236; `Inbox`, open conversation windows `route.window`, and explicit `repair_full_history` exempt, with repair clearing
+  route pacing/budget on every post-rearm exit) isolate noisy or slow-crawling groups (pacing aggregates per route across its relays):
+  progressing `DeadlineReached` debt quanta and progressing incomplete high-byte/deadline re-check quanta (`DemoteOnly`) increment
+  `slow_streak` to demote background routes to class 4 behind healthy class 3, exclude them from quiet-sweep `batch_peers`, and cap
+  each demoted group via `InFlightLanes` to at most 1 concurrent relay lane after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2` without
+  imposing sleep backoff; `NoProgress`, non-moving re-check, or low-yield (`>= 1 MiB && < 60 s`) debt quanta (`Slow`) additionally
+  start exponential backoff (`30 s -> 30 m`) after `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`; proven and saturated (`FallbackToPrimary`)
+  quiet-sweep batches charge their single account total and per-route demultiplexed shares once via `charge_recovery_batch_bytes`
+  (preserving the single account total even across partial sibling storage faults, and attributing saturated batch bytes to busy
+  contributors instead of primary A); and per-route hourly caps (`600` quanta / `128 MiB`) pause only the offending group route
+  without tripping the account breaker. Parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and
+  user-dismissed (`retired = 1`) `EpochGap` groups whose `local_epoch <= stalled_epoch` are quiesced on `#h` routes
+  outside explicit repair (`given_up_groups`: zero periodic/post-cooldown NIP-77 rechecks, zero background `#h` sweeps,
+  excluded from `catching_up` and `live_fences` so `Inbox` replacement Welcomes and live `#h` Commits remain unfenced;
+  explicit `repair_full_history` unparks `exhausted = 1`, and advancing `local_epoch > stalled_epoch` automatically
+  resumes `#h` recovery). `ledger_route_tag` stays for the runner's audit rows.
   An Unrecoverable group's routes are suspended (`RunnerRoute.unrecoverable`, read from the engine's group record
   each debt turn): never scheduled, charged, broken or probed, left out of admission so what they staged is given
   back as an unlisted route's is. A

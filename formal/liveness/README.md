@@ -7,31 +7,42 @@ bounded selector-policy model; it is not stretched into a scheduler or crash/res
 
 ## What is modeled
 
-`ConvergenceLifecycle.tla` models unequal histories, eventual input closure, freeze/settle, a durable frozen revision
-plus a crash-lost volatile staged revision that is rehydrated on restart, temporary resource failure, a pending
-privileged administrative change, repeated member self-updates, and a joiner stranded on a losing branch. The only
-modeled repair for that joiner is a fresh-state rejoin; consumed signature state is not reused.
+`ConvergenceLifecycle.tla` (correspondence pinned at MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`) models unequal histories, eventual input closure, freeze/settle, a durable frozen revision plus a crash-lost volatile staged revision that is rehydrated on restart, backwards wall-clock fail-closed rebasing (`RestartWithBackwardClock`), replay slice yielding (`YieldSlice`, bounded by `MaxSliceYields = 1`), bounded pass-failure parking and explicit retry/new-input reopen (`PassAttemptFail`, `ExplicitRetryParkedPass`, `ReopenParkedOnNewInput`, with `MaxPassFailures = 2` scaling production `CONVERGENCE_PASS_PARK_AFTER_FAILURES = 12`), temporary resource failure, a pending privileged administrative change with bounded supersession re-issue (`SettlePassSupersedesAdmin`, `MaxOwnCommitReissues = 2` matching `MAX_OWN_COMMIT_REISSUE_ATTEMPTS = 2` literally), unbounded member self-updates while input remains open and before the collecting cutoff (`SelfUpdate`, cycling finite `revision \in {1, 2}` with no `selfUpdates < 3` step cap), pending `SelfRemove` wake preservation across settlement (`RequestSelfRemove`, `DriveSelfRemoveWake`), `Group.removed` realization and supersession (`RealizeDirectRemoval`, `SupersedeRemoval`), and a joiner stranded on a losing branch. The only modeled repair for that joiner is a fresh-state rejoin; consumed signature state is not reused.
 
-TLC is authoritative for temporal claims because fairness assumptions are explicit and infinite stuttering executions
-are part of the state space.
+TLC is authoritative for temporal claims because fairness assumptions are explicit and infinite stuttering executions are part of the state space.
 
 | File | Purpose |
 | --- | --- |
 | `ConvergenceLifecycle.tla` | The specification. |
-| `ConvergenceLifecycle.fair.cfg` | Fair configuration; must satisfy every temporal property. |
-| `ConvergenceLifecycle.unfair.cfg` | Fairness omitted; must produce an administrative-progress counterexample. |
-| `counterexamples/admin-starvation.scenario.json` | That counterexample as canonical Scenario IR. |
+| `ConvergenceLifecycle.fair.cfg` | Fair configuration (`FairRun = TRUE`, `MaxPassFailures = 2`, `MaxSliceYields = 1`, `MaxOwnCommitReissues = 2`); must satisfy every invariant and temporal property. |
+| `ConvergenceLifecycle.unfair.cfg` | Fairness omitted (`FairRun = FALSE`); must produce an administrative-progress counterexample (`AdminEventuallyResolves`). |
+| `verify_convergence_lifecycle.py` | Runs the fair check, unfair counterexample, 8 defect mutants (7 safety + 1 temporal liveness), and 8 reachability witnesses on `ConvergenceLifecycle.tla` (wired into `just tla-liveness`). |
+| `counterexamples/admin-starvation.scenario.json` | Committed Scenario IR witness projected from the core `lifecycle_model.rs` base subset (see [`## Rust mirror`](#rust-mirror) below); `ConvergenceLifecycle.unfair.cfg` checks `AdminEventuallyResolves` on the extended TLC model. |
 
-The fair configuration assumes:
+The fair configuration checks eight invariants (`TypeOK`, `FrozenRevisionPartitioned`, `SettledHistoriesEqual`, `ParkedPassRequiresBudget`, `BackwardClockFailsClosed`, `OwnCommitReissueBounded`, `SelfRemoveWakePreserved`, `NoFrozenPassWhileRemoved`) and five temporal properties (`InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, `StrandedJoinerCanRepair`, `FrozenCrashRecovers`, `PendingLeaveEventuallyDrives`), assuming:
 
 - convergence-relevant input eventually closes;
-- input closure, delivery, restart, resource recovery, freeze, settle, and permitted repair actions are strongly fair
-  (if repeatedly enabled, they are eventually scheduled despite recurrent crash/resource interference);
+- input closure, delivery, restart, resource recovery, freeze, settle, joiner repair, and armed `SelfRemove` wake are strongly fair
+  (if repeatedly enabled, they are eventually scheduled despite recurrent crash/resource/supersession interference);
 - retained inputs remain available through crash and temporary exhaustion.
 
-The unfair configuration omits those assumptions. Infinite valid self-updates violate eventual input closure; an
-enabled administrative action that is never chosen violates fair scheduling. Marmot v1 makes no progress guarantee in
-either execution.
+Note that `InputClosureLeadsToSettlement`, `AdminEventuallyResolves`, and `PendingLeaveEventuallyDrives` explicitly terminate at `passParked` or `removed` (unless `SupersedeRemoval` clears `removed`): a permanently failing batch parked at `MaxPassFailures` or a removed group copy is intentionally quiescent until an explicit retry, new selection input, or removal supersession arrives. `verify_convergence_lifecycle.py` checks 8 reachability witnesses (`fair-settlement`, `parked-pass`, `removal`, `admin-abandoned`, `backward-clock`, `slice-yield`, `superseded-removal`, `self-remove-wake`) proving that non-parked fair settlement as well as every modeled failure/recovery/removal branch is genuinely reachable, plus 8 named defect mutants: 7 safety mutants (`skip-rehydrate-on-restart`, `settle-without-synced-history`, `park-before-budget`, `omit-backward-clock-cutoff`, `allow-extra-reissue`, `drop-self-remove-wake-on-settle`, `allow-direct-removal-while-frozen`), one per non-trivial domain invariant, and 1 temporal liveness mutant (`drop-self-remove-fairness`, removing `SF_vars(DriveSelfRemoveWake)` to violate `PendingLeaveEventuallyDrives`).
+
+The unfair configuration omits fairness. Unbounded valid self-updates while `inputOpen = TRUE` violate eventual input closure; an enabled administrative action that is never chosen violates fair scheduling. Marmot v1 makes no progress guarantee in either execution.
+
+### Convergence lifecycle correspondence and bounds
+
+| Model action / state | Production owner | Corresponding Rust tests |
+| --- | --- | --- |
+| `SelfUpdate`, `CloseInput`, `FreezePass`, `SettlePass` | `Engine::load_or_open_convergence_pass`, `admit_into_convergence_pass`, `converge_stored_openmls_messages_with_deadline` (`crates/cgka-engine/src/distributed_convergence.rs`) | `crates/cgka-engine/tests/engine/distributed_convergence.rs` |
+| `PassAttemptFail`, `passParked`, `ExplicitRetryParkedPass`, `ReopenParkedOnNewInput` | `CONVERGENCE_PASS_PARK_AFTER_FAILURES` (12), `record_convergence_pass_failure`, `retry_failed_convergence_pass`, `reopen_failed_convergence_pass_on_new_input` (`distributed_convergence.rs`) | `a_failing_convergence_pass_backs_off_then_parks_after_its_budget`, `new_commit_input_reopens_a_parked_pass_and_an_application_does_not`, `an_explicit_retry_grants_one_attempt_and_a_failure_parks_again`, `a_failed_pass_keeps_its_backoff_and_park_across_a_restart` (`record_write_atomicity/convergence_pass_retry.rs`) |
+| `RestartWithBackwardClock`, `BackwardClockFailsClosed` | `normalize_convergence_pass_for_runtime` (`distributed_convergence.rs:200-253`, `ConvergenceCutoffCause::ClockDiscontinuity`) | `collecting_pass_restart_preserves_remaining_window_and_backward_clock_fails_closed` (`distributed_convergence.rs`) |
+| `YieldSlice`, `sliceYields` | `resolve_frozen_convergence_pass` + `canonicalize_stored_slice` (`FrozenPassResolution::Yielded`, `distributed_convergence.rs:2180-2209`) | `background_advance_yields_on_elapsed_budget_without_abandoning_rows` (`deferred_peel_lifecycle.rs`) |
+| `SettlePassSupersedesAdmin`, `reissueAttempts`, `adminAbandoned` | `MAX_OWN_COMMIT_REISSUE_ATTEMPTS` (2), `Engine::reissue_superseded_own_commit`, `SupersededIntentOutcome::Abandoned` (`crates/cgka-engine/src/own_commit_intent.rs`) | `superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone`, `superseded_invite_reissues_with_every_device_of_the_invited_account` (`distributed_convergence.rs`) |
+| `RequestSelfRemove`, `selfRemoveWakeArmed`, `DriveSelfRemoveWake` | `load_leave_request_state`, `leaving_groups`, `schedule_pending_convergence_group` (`distributed_convergence.rs:2627-2645`) | `a_restored_leave_request_that_owes_a_self_remove_wakes_its_group`, `selfremove_leave_request_reproposes_when_later_epoch_keeps_member` (`invite_leave.rs`) |
+| `RealizeDirectRemoval`, `SupersedeRemoval`, `removed`, `NoFrozenPassWhileRemoved` | `Group.removed`, `prepare_convergence_cutoff_delay_ms`, `emit_convergence_events` (`distributed_convergence.rs:1-23, 334-339`) | `a_host_advance_never_converges_a_removed_copy_again`, `superseded_self_removal_clears_removed_marker_and_restores_send` (`distributed_convergence.rs`) |
+
+Bounds and exclusions: `MaxPassFailures = 2` scales production `12` (`CONVERGENCE_PASS_PARK_AFTER_FAILURES`) and `MaxSliceYields = 1` bounds slice yields per frozen pass to keep TLC's temporal tableau compact; `MaxOwnCommitReissues = 2` matches production `MAX_OWN_COMMIT_REISSUE_ATTEMPTS = 2` literally. At most one crash, one resource failure, one direct removal, one removal supersession, and one explicit parked-pass retry occur per trace; numeric exponential backoff curves, multi-epoch graph replay, and storage byte limits remain outside this model.
 
 In production scheduling (`group_recovery_due`, `has_retryable_rejoin_offers`, `recovery_owed_given`), `SF_vars(RepairJoiner)`
 applies to enabled repair transitions only. Bounded automatic rejoin episodes that exhaust their retry budget park
@@ -66,9 +77,7 @@ The Rust/Stateright mirror is
 [`crates/cgka-conformance-simulator/src/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/src/lifecycle_model.rs),
 tested by
 [`crates/cgka-conformance-simulator/tests/convergence_verification/lifecycle_model.rs`](../../crates/cgka-conformance-simulator/tests/convergence_verification/lifecycle_model.rs).
-It is the trace/action-identity bridge, not the authority for infinite-run liveness. Stable ids such as
-`model-step-0:self_update` project into canonical Scenario IR, and a test checks that the committed counterexample
-compiles to the same action sequence.
+It mirrors the core pre-parking base subset (`self_updates_remaining: 3`, `collecting`/`frozen`/`settled`, crash/restart, resource failure, pending admin, and losing-joiner repair) as a trace/action-identity bridge into canonical Scenario IR — not the authority for infinite-run liveness or the extended bounds above (`SelfUpdate` cycling, pass parking/retry/reopen, backwards clock discontinuity, slice yields, 2x `OwnCommitIntent` reissue, `SelfRemove` wake, `Group.removed`), which `ConvergenceLifecycle.tla` owns. Stable ids such as `model-step-0:self_update` project into canonical Scenario IR, and a test checks that `counterexamples/admin-starvation.scenario.json` (projected from that core base subset under `StopUnfairly`) compiles to the same action sequence.
 
 ## Run
 
@@ -88,65 +97,98 @@ Both run in `just convergence-verification-ci`.
 ## Device-linking lifecycle
 
 `DeviceLinking.tla` is a separate, bounded model of a new device's first
-link and a fresh attempt under the same group id. Its protocol sources are
-[device pairing](https://github.com/marmot-protocol/marmot/blob/98171929665451d48c1ca1cf6dd9666a38e6ec0e/features/device-pairing.md)
-and [device-group joining and reset](https://github.com/marmot-protocol/marmot/blob/98171929665451d48c1ca1cf6dd9666a38e6ec0e/features/device-group.md).
-It does not change their rules. Cryptographic verification is abstracted
-here; the pairing role tests and independent derivation vectors retain
-ownership of the actual implementation checks.
+link, fresh same-group retry/reset, and Device-Group Move multiplexing across
+groups. Its protocol sources are
+[device pairing](https://github.com/marmot-protocol/marmot/blob/98171929665451d48c1ca1cf6dd9666a38e6ec0e/features/device-pairing.md),
+[device-group joining and reset](https://github.com/marmot-protocol/marmot/blob/98171929665451d48c1ca1cf6dd9666a38e6ec0e/features/device-group.md),
+and device-roster key binding (`marmot#521`). It does not change their rules.
+Cryptographic verification is abstracted here; the pairing role tests,
+`formal/pairing/device_pairing_v1.spthy`, and independent derivation vectors
+retain ownership of the actual cryptographic checks.
 
 ### Domain and claims
 
-There is one new device, one approver, one intended group/signing key, two
-fresh attempts/KeyPackageRefs, one other group/signing key for negative input,
-and at most one crash of the new device. Peer confirmations, Adds and emitted
-Welcomes are retained per attempt: local retry does not cancel peer work or
-erase old traffic. Incoming Welcomes explore both refs, groups, signers and
-required-roster flags. Time is abstracted to before/after expiry, not numerical
-clock arithmetic. Histories in `admission`, `durableBeforeSend`, `recordedRef`, `retired`
-and the peer sets are specification monitors, not new database fields.
-`recordedRef` independently remembers the current attempt's completed recording;
-`retired` latches withdrawal or expiry. Neither enables an action, and restart
-does not clear them. Only a fresh authenticated attempt resets these monitors;
-old traffic remains indexed by its original ref.
+There is one new device, one approver per group (`TargetGroup = 1, TargetSigner = 1`
+for first link; `TargetGroup = 2, TargetSigner = 2` for Move), two fresh
+attempts/KeyPackageRefs, at most one crash of the new device, and at most one
+rewind-restore quarantine fault (`RewindRestoreFailed`). Peer confirmations,
+Adds and emitted Welcomes are retained per attempt: local retry does not cancel
+peer work or erase old traffic, while `ExpireWelcomeDeadline(ref)` enforces the
+#3708 / D40 delivery deadline so expired Welcomes are never released. Incoming
+Welcomes explore both refs, groups, signers, roster key-binding states
+(`"none"`, `"unbound"`, `"bound"`), and pre-reset-cutoff timestamps (`preCutoff`).
+`TryOtherGroupWelcome(ref)` checks D41 cross-group KeyPackage reservation by
+refusing any currently expected, non-expired KeyPackage (`s.expectedRef`) while
+allowing unused, unreserved refs (`ref \notin (s.consumedByOther \cup s.consumedByJoin)`)
+to be genuinely consumed into `consumedByOther` for another group; `consumedByJoin`
+persists across `Reset`, `Retry`, and `StartMove` so a consumed KeyPackage can
+never be reused by a later link or other-group Welcome. `TryOrdinaryWelcome(preCutoff)`
+models an ordinary / non-link Welcome carrying a fresh unused non-link KeyPackage
+into the locally reset group (group 1) when `resetCutoff` is active: step 5f
+(`group_lifecycle.rs:1970-1980`) rejects it while any stored expectation exists
+for group 1 (even if expired, until withdrawn), and `resetCutoff` blocks `preCutoff`
+Welcomes (`group_lifecycle.rs:1734-1749`), while `TryWelcome` keeps `AwaitedByLink(ref, group)`
+so link repair bypasses `resetCutoff`. Time is abstracted to before/after expiry and
+before/after reset cutoff, not numerical clock arithmetic. Histories in `admission`,
+`ordinaryJoin`, `durableBeforeSend`, `recordedRef`, `retired`, `cancelPersisted`,
+`joinedWhileQuarantined`, `bypassedResetCutoff`, and the peer sets are
+specification monitors, not new database fields. `recordedRef` independently
+remembers the current attempt's completed recording; `retired` latches
+withdrawal or expiry; `cancelPersisted` latches when `Cancel` writes
+`.device-link-cancel.json` while awaiting a Welcome. Neither enables an action,
+and restart does not clear them. Only a fresh authenticated attempt (`Retry` or
+`StartMove`) resets per-attempt monitors; old peer traffic remains indexed by
+its original ref, and `consumedByJoin` / `consumedByOther` / `ordinaryJoin`
+track join, cross-group, and ordinary-join outcomes across attempts.
 
-The fair configuration checks confirmation order, recording the durable wait
-before publishing the new confirmation, current-ref/group/signer/roster
-admission, atomic expectation consumption, trust following a recorded join,
-and Made requiring selected first-Commit evidence. A pre-admission history
-monitor checks that no admission happened without a live expectation. An
-independent history invariant also forbids admission after this attempt was
-withdrawn or expired and binds it to the ref recorded for this attempt.
-Controls corrupting restart, withdrawal and expectation recording exercise
-that invariant across actions, separately from guard-consistency checks.
-`TypeOK` also checks the peer-confirmation/Add/publication provenance chain.
+The fair configuration checks confirmation order (`OrderedConfirm`), recording
+the durable wait before publishing the new confirmation
+(`DurableBeforeNewConfirm`), current-ref/group/signer/key-bound-roster admission
+(`WelcomeBound`, requiring `rosterState = "bound"` per `marmot#521`), atomic
+expectation consumption (`ExpectationConsumed`), trust following a recorded join
+(`TrustRequiresJoined`), Move original-trust retention until Made
+(`MoveKeepsOriginalTrustUntilMade`, `MoveCutRequiresFirstCommit`), Made
+requiring selected first-Commit evidence (`MadeRequiresFirstCommit`), live
+expectation at admission (`AdmissionRequiresLiveExpectation`), attempt history
+integrity across crash/restart (`AdmissionRespectsAttemptHistory`), durable
+cancel marker protection (`DurableCancelBlocksAdmission`), D41 cross-group
+exclusivity (`D41CrossGroupReserved`, asserting `(s.expected /\ ~s.expired) => s.expectedRef \notin s.consumedByOther`),
+rewind-restore quarantine blocking (`QuarantineBlocksWelcome`), reset-cutoff
+enforcement (`ResetCutoffEnforced == s.ordinaryJoin # "pre"`, while `TryWelcome`
+retains `AwaitedByLink(ref, group)` for link repair across a reset cutoff), and
+Welcome delivery-deadline gating (`NoWelcomeReleasedPastDeadline`).
 
-The temporal property is deliberately narrower than eventual successful
-linking: a pending Welcome wait eventually resolves. It assumes strongly fair
-restart, expiry, withdrawal, orphan-row cleanup, join recording and trust
-promotion. This means time eventually crosses the deadline and the required
-local writes eventually succeed. It makes no delivery guarantee during an
-indefinite outage. The unfair configuration must produce a pending-wait
-counterexample; it is not counted as a model defect.
+The temporal property `WaitingEventuallyResolved == s.waiting ~> ~s.waiting`
+verifies that every pending Welcome wait—including a joined Device-Group Move
+awaiting its first destination Commit or pre-Made failure—eventually resolves.
+It assumes strongly fair restart, expiry, withdrawal, orphan-row cleanup,
+join recording, trust promotion, `CommitMoveMade`, and
+`FailJoinedMoveBeforeMade`. This means time eventually crosses the deadline
+and the required local writes eventually succeed. It makes no delivery guarantee
+during an indefinite outage. The unfair configuration must produce a
+pending-wait counterexample; it is not counted as a model defect.
 
 ### Implementation correspondence and limits
 
-The correspondence baseline is MDK `2e0c9859c3f344b8f746d903fde9307b9a3b892d`.
+The correspondence baseline is MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`.
 Each successful store operation is abstracted as atomic only where the real
-store/engine provides that boundary. The two initial writes and the later app
-trust promotion are explicitly separate, so a crash can leave an orphan wait
-or a joined group the app has not promoted yet.
+store/engine provides that boundary. The two initial writes, the Move join vs.
+atomic `commit_device_group_move_made` cut, and the app trust promotion are
+explicitly separate, so a crash can leave an orphan wait, a durable cancel
+marker, a `Joined` move awaiting first-commit proof, or a joined first-link
+group the app has not promoted yet.
 
 | Actions | Production owner | Corresponding Rust checks |
 | --- | --- | --- |
-| `Answer`, `Reveal`, comparison and ordered confirmations | `marmot-pairing` role methods; app `on_new_device_linked` | `pairing_confirmations_go_in_a_fixed_order`; [`pairing_generated_schedules_preserve_confirmation_authority`](https://github.com/marmot-protocol/mdk/blob/5542e9cbdc761aa4a792746806cf9dd9f7ab65b8/crates/marmot-pairing/tests/lifecycle.rs#L32) (landed separately in #3018) |
-| `RecordAwaiting`, `RecordExpectation`, `PublishNewConfirm` | `AppClient::record_confirmed_device_link`, then `on_new_device_linked` sends | `a_waiting_row_left_without_its_expectation_is_dropped` |
-| Per-attempt `DeliverNewConfirm`, `ConfirmAdd`, `ReleaseWelcome` | app `approve_link`, `link_device_into_group`, `follow_link_publications` | `a_link_commit_that_failed_in_transit_links_once_it_lands`; `a_first_links_undelivered_welcome_is_published_again_until_it_lands` |
-| `TryWelcome` | engine `group_lifecycle.rs` expectation validation and transactional consumption | `the_link_welcome_joins_and_consumes_its_expectation`; wrong-leaf, wrong-KeyPackage, reserved-id and expired/withdrawn-Welcome tests in `account_devices/device_group_welcome.rs` |
-| `WithdrawExpectation`, `CleanWaitingRow`, `Restart` | app `withdraw_confirmed_device_link`, `end_welcome_waits`, `reconcile_pending_device_link_cancel` (`.device-link-cancel.json`), startup reconciliation | `an_expired_or_withdrawn_link_joins_no_welcome`; `a_waiting_row_left_without_its_expectation_is_dropped`; `cancelling_while_joining_survives_withdrawal_failure_and_restart`; `cancel_marker_after_admission_does_not_roll_back_joined_device_group`; `cancelling_after_restart_while_awaiting_welcome_refuses_late_welcome` |
-| `RecordJoin`, `PromoteTrust` | app `settle_held_device_group` writes the join record before changing trust | `a_join_the_app_never_saw_settles`; `a_restart_that_settles_trust_announces_it` |
-| `SelectFirstCommit`, `ObserveMade` | app `own_first_commit_landed`, `link_outcome` and `link_verdict` | `a_link_is_made_across_a_restart_by_the_new_devices_first_commit` |
-| `RequestReset`, `Reset`, `Retry` | app `reset_device_group_for_repair` and fresh pairing | `a_completed_link_can_disappear_from_the_approvers_selected_roster`; `a_device_whose_link_failed_links_again_into_the_same_device_group` |
+| `Answer`, `Reveal`, comparison and ordered confirmations | `marmot-pairing` role methods; app `on_new_device_linked` | `pairing_confirmations_go_in_a_fixed_order`; [`pairing_generated_schedules_preserve_confirmation_authority`](https://github.com/marmot-protocol/mdk/blob/5542e9cbdc761aa4a792746806cf9dd9f7ab65b8/crates/marmot-pairing/tests/lifecycle.rs#L32) |
+| `RecordAwaiting`, `RecordExpectation`, `PrepareMove`, `PublishNewConfirm` | `AppClient::record_confirmed_device_link`, `AccountDeviceSession::prepare_device_group_move`, then `on_new_device_linked` sends | `a_waiting_row_left_without_its_expectation_is_dropped`, `a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen` |
+| Per-attempt `DeliverNewConfirm`, `ConfirmAdd`, `ExpireWelcomeDeadline`, `ReleaseWelcome` | app `approve_link`, `link_device_into_group`, `follow_link_publications`; engine `welcome_deadline.rs` (`#3708`/D40) | `a_link_commit_that_failed_in_transit_links_once_it_lands`, `a_first_links_undelivered_welcome_is_published_again_until_it_lands`, `a_founding_welcome_keeps_its_delivery_deadline`, `a_links_welcome_keeps_its_delivery_deadline` |
+| `TryWelcome` (`rosterState = "bound"`, `preCutoff`, `AwaitedByLink`), `TryOrdinaryWelcome`, `TryOtherGroupWelcome` (`D41`) | engine `group_lifecycle.rs::do_join_welcome` + `roster_key_binding.rs` (`marmot#521`, `D41`, `awaited_by_a_link`) | `the_link_welcome_joins_and_consumes_its_expectation`, `a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused`, `receivers_hold_a_device_group_commit_to_key_binding`, `a_waiting_links_key_package_joins_no_other_group`, `a_device_that_forgot_its_device_group_joins_it_through_the_next_link` |
+| `FailRewindRestore`, `quarantined` | engine `distributed_convergence.rs` / `snapshot_guard.rs` / `group_lifecycle.rs::do_join_welcome` (`RewindRestoreFailed` quarantine `#3281`/`#3395`) | `a_failed_restore_refuses_a_rejoin_until_the_next_open`, `a_failed_restore_hides_a_rejoin_offer_until_the_next_open` |
+| `Cancel`, `cancelMarker`, `WithdrawExpectation`, `CleanWaitingRow`, `Restart` | app `withdraw_confirmed_device_link`, `end_welcome_waits`, `reconcile_pending_device_link_cancel` (`.device-link-cancel.json`, `#3946`), startup reconciliation | `an_expired_or_withdrawn_link_joins_no_welcome`, `a_waiting_row_left_without_its_expectation_is_dropped`, `cancelling_while_joining_survives_withdrawal_failure_and_restart`, `cancel_marker_after_admission_does_not_roll_back_joined_device_group`, `cancelling_after_restart_while_awaiting_welcome_refuses_late_welcome`, `cancelling_after_restart_while_move_waiting_refuses_late_welcome` |
+| `RecordJoin`, `PromoteTrust` | app `settle_held_device_group` writes the join record before changing trust | `a_join_the_app_never_saw_settles`, `a_restart_that_settles_trust_announces_it` |
+| `SelectFirstCommit`, `ObserveMade`, `StartMove`, `CommitMoveMade`, `FailJoinedMoveBeforeMade` | app `own_first_commit_landed`, `link_outcome`, `drive_device_group_moves`; session `record_device_group_move_made`; sqlite `commit_device_group_move_made` | `a_link_is_made_across_a_restart_by_the_new_devices_first_commit`, `a_move_welcome_joins_without_cutting_original_trust`, `a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen`, `a_failed_move_forgets_only_the_destination_without_restoring_old_trust` |
+| `RequestReset`, `Reset`, `Retry` | app `reset_device_group_for_repair` and fresh pairing | `a_completed_link_can_disappear_from_the_approvers_selected_roster`, `a_device_whose_link_failed_links_again_into_the_same_device_group`, `a_device_that_forgot_its_device_group_joins_it_through_the_next_link` |
 
 These are corresponding cases and production-owner checks, not a mechanically
 checked refinement theorem. The model does not run Rust. The separately landed generated role
@@ -178,14 +220,16 @@ explicit local reset: its busy, live-pairing, native-work and Move guards
 remain assumptions owned by runtime tests. `SelectFirstCommit` abstracts the
 real stable, quiet, selected matching-tag evidence; it does not verify the
 detector. The abstraction can admit schedules those guards exclude, so its
-reachability witnesses alone are not executable Rust traces. Full Move,
-failed-link undo, later branch loss, ordinary chat admission/data/credentials,
+reachability witnesses alone are not executable Rust traces. Full Move debt/carry
+cleanup (`carry_move_rejections`, `finish_old_moved_status`, `small_state`
+bootstrap), failed-link undo, later branch loss, ordinary chat admission/data/credentials,
 physical storage, clock rollback and the cryptographic implementation are
 outside this model. The native reset regression owns ordinary-data preservation.
-This model tracks device-group admission only. After a wait ends, an ordinary
-roster-less invitation can take the same id under normal chat admission; the
-model does not guarantee that every later same-id pairing can start or finish.
-The fresh-attempt witness establishes one reachable successful path.
+This model tracks device-group admission and D41 cross-group KP exclusion. After
+a wait ends, an ordinary roster-less invitation can take the same id under normal
+chat admission; the model does not guarantee that every later same-id pairing can
+start or finish. The fresh-attempt and Move witnesses establish reachable
+successful paths.
 
 ### Reproduce the linking checks
 
@@ -198,11 +242,17 @@ and then:
 python3 formal/liveness/verify_device_linking.py --out target/device-linking
 ```
 
-It requires the fair result, the unfair temporal counterexample, eleven named
+It requires the fair result, the unfair temporal counterexample, nineteen named
 model-mutant failures (order, durable-before-send, signer, fresh ref, roster,
-withdrawal, restart re-arming, restart clearing expiry, withdrawal retaining an
-expectation, stale-ref recording, blocked cleanup), and four expected-failure reachability probes (join, fresh
-same-group join, partial-record crash, old peer work surviving local retry).
+roster key-binding, D41 cross-group steal, Move promoting on Join, cancel marker
+lost on crash, ingest skipping cancel reconciliation, quarantine admitting
+Welcome, Welcome released past deadline, omitting the reset cutoff on ordinary Welcomes, withdrawal,
+restart re-arming, restart clearing expiry, withdrawal retaining an expectation,
+stale-ref recording, blocked cleanup), and eleven expected-failure reachability
+probes (join, fresh same-group join, partial-record crash, old peer work
+surviving local retry, Move made, durable cancel crash, reset cutoff bypass,
+quarantine restart join, D41 cross-group refusal, unreserved other-group KP
+consumption, post-cutoff ordinary join).
 Every run uses a fresh output directory and preserves source/config hashes,
 commands, state counts, exit status and logs, including incomplete runs.
 The per-case ceiling is 300 seconds; changing that budget changes no model
@@ -246,7 +296,7 @@ in-memory fields (`inFlight`, `tailOwned`) reset on crash or abandonment.
 
 | Model action / state | Production owner | Corresponding Rust tests |
 | --- | --- | --- |
-| `StartForegroundAttempt`, `RelayAckForeground`, `RelayFail*` | `AccountDeviceRuntime::drive_outbound_fanout` (`crates/marmot-session/src/runtime.rs`) | `crates/marmot-session/tests/runtime/frozen_fanout.rs` |
+| `StartForegroundAttempt`, `RelayAckForeground`, `RelayFail*` | `AccountDeviceRuntime::drive_outbound_fanout` (`crates/marmot-session/src/runtime.rs`) | `crates/marmot-session/tests/session/runtime/frozen_fanout.rs` |
 | `ConfirmMlsAndDetach`, `YieldConfirmedForegroundToDetached` | `drive_outbound_fanout` detaching in-flight `Sent` futures into `PreparedOutboundFanoutTail` (`crates/marmot-session/src/runtime/fanout_tails.rs`) | `quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellation`, `confirmed_secondary_retry_yields_into_detached_tail` |
 | `ExpireSecondaryTarget` | `OutboundFanout::abandon_secondary_targets` (`crates/traits/src/transport_adapter.rs`) + 24h secondary TTL in `drive_outbound_fanout` / `finish_outbound_fanout_tail` | `abandon_secondary_targets_only_permits_quorum_met_non_pending_fanouts`, `secondary_relays_expire_after_24h_on_confirmed_commit_and_accepted_app_message_while_pending_commit_never_expires` |
 | `DetachedTailAck`, `DetachedTailFail*`, `RetireFanout` | `AccountDeviceRuntime::finish_outbound_fanout_tail` (`HeldAttemptToken` reattachment) + `FanoutTailRuns::settle` (`crates/marmot-app/src/runtime/account_worker/fanout_tails.rs`) | `quorum_met_secondary_relay_finishes_in_detached_tail_without_cancellation`, `detached_fanout_tail_terminal_rejection_ends_target_and_retires_fanout`, `app_worker_completes_quorum_secondary_relay_in_background`, `a_shutdown_begun_from_send_answer_waits_for_detached_fanout_tail` |
@@ -339,6 +389,10 @@ These are corresponding production owners and Rust regression tests, not a mecha
 - **Documented production behaviors observed during modeling:**
   1. **Full-lane `ConnectivityRestored` deferral (`recovery_runner.rs:2013`):** `plan_background_lanes` (and thus `take_connectivity_restored`) runs only while `lanes.len() < max_lanes`. If all lane slots are occupied when `ConnectivityRestored` fires and an old gen-0 probe lane finishes `Unreachable` before `take_connectivity_restored` runs, `apply_lane_outcome` marks `(spell, false)` at `seen = 0` and the next `take_connectivity_restored` clears `(spell, false)` to `None` at `seen = 1` (so `NoStaleConnectivityGenClobber` still holds and the next reconnect in gen 1 arms a fresh probe, though unlike the partial-lane case an old armed probe does not carry over without a fresh reconnect or cooldown expiry).
   2. **Pre-expiry armed probe surviving an expired-cooldown failure (`select.rs:273-283, 298-303`, `recovery_runner.rs:1876, 1909-1912`):** if a reconnect arms `(spell, true)` during active cooldown, cooldown then expires before the relay is picked (`candidate.relay_cooldown = None` so `probe_since = None`), and that expired-cooldown attempt fails `Unreachable` (keeping the same `spellSince` via `COALESCE` and re-entering active cooldown), `spend_reconnect_probe(relay, None)` is a no-op and `(spell, true)` remains armed, allowing one immediate probe against the newly entered cooldown without a fresh reconnect. `AtMostOneProbePerSpellWithoutConnectivityRefresh` still holds (at most one cooldown-bypassing probe executes per spell).
+  3. **Durable per-route slow-group demotion, 1-lane cap, and fail-safe quiescence (`#3941` Workstream 7; `recovery_units.rs`, `select.rs`, `recovery_runner.rs`, `epoch_gap.rs`, `admission.rs`):** no model change to `RecoveryLaneScheduling.tla` or `InboundRecovery.tla` is required because:
+     - Slow-route exponential backoff is strictly bounded (`<= RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS = 30 min`) and rolling-hour route budgets (`240` quanta / `128 MiB`) roll over in `<= 60 min`, so every non-quiesced route remains eventually eligible (`route_due_at <= now`), preserving `OutageEventuallySettles` and `UnitsEventuallySettleAfterVisit`.
+     - The per-group 1-lane cap (`InFlightLanes::groups` + `excluded_demoted_groups` in `select::pick_many`) is a strict restriction on multi-lane dispatch that preserves `AtMostOneLanePerRelay` while guaranteeing healthy routes in classes `0..=3` strictly outrank demoted slow routes in class `4` and never starve behind a multi-relay slow group (`Inbox` and explicit `repair_full_history` remain exempt).
+     - `EpochGap` `#h` quiescence (`given_up_groups`) applies strictly to already-terminal/parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) or user-dismissed (`retired = 1`) rows while `local_epoch <= stalled_epoch` (preserving `InboundRecovery.tla`'s `NoVisitAfterTerminal` and keeping `Inbox` Welcomes and live `#h` Commits unfenced), and finite broken-unit probing (`RUNNER_MAX_BROKEN_PROBES = 10` plus `prune_spans_tx` cleanup) applies only after a unit has already transitioned to `Broken` (`unitState[r] = "Broken"`).
 
 | Model action / state | Production owner | Corresponding Rust tests |
 | --- | --- | --- |

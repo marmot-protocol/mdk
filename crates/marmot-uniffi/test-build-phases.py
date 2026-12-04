@@ -297,7 +297,8 @@ class BuildPhases(unittest.TestCase):
     def test_android_page_policy_follows_rustflags_precedence(self):
         self.run_phase("kotlin-bindings.sh", "native", ANDROID_ABIS="armeabi-v7a")
         thirty_two = [c for c in self.commands() if c["tool"] == "cargo"][-1]
-        self.assertEqual(thirty_two["args"][0], "build")
+        self.assertEqual(thirty_two["args"][0], "rustc")
+        self.assertNotIn("--", thirty_two["args"])
         self.assertNotIn("max-page-size", json.dumps(thirty_two))
         self.assertIsNone(thirty_two["rustflags"])
         self.log.unlink()
@@ -313,7 +314,7 @@ class BuildPhases(unittest.TestCase):
                 self.assertNotIn("max-page-size", json.dumps(command["target_rustflags"]))
                 self.assertNotIn("origin", json.dumps(command["target_rustflags"]))
             else:
-                self.assertEqual(command["args"][0], "build")
+                self.assertEqual(command["args"][0], "rustc")
                 self.assertNotIn("--", command["args"])
                 self.assertNotIn("max-page-size", json.dumps(command))
         self.log.unlink()

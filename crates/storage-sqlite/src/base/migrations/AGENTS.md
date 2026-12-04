@@ -26,5 +26,6 @@ Shared-store migrations are separate (`../../shared/migrations.rs`).
   ran to head and compared whole rows or trigger sets broke whenever a later migration touched the same table
   (#2691, #2725).
 - Non-migration files here are `#[cfg(test)]` modules: `media_open_upgrade_tests.rs` (with its `media_upgrade_prior.rs`
-  fixture bodies), `query_work_tests.rs`, `test_support.rs`, and `upgrade_v0_10_4_tests.rs` (loads
-  `../../../fixtures/account-v0.10.4.sql`; see `../../../fixtures/README.md`).
+  fixture bodies), `query_work_tests.rs`, `test_support.rs`, `upgrade_v0_10_4_tests.rs` (loads
+  `../../../fixtures/account-v0.10.4.sql`), and `upgrade_era_fixtures_tests.rs` (loads
+  `../../../fixtures/account-v0.{14.0,17.0,19.0}.sql`; see `../../../fixtures/README.md`).

@@ -2374,7 +2374,7 @@ mod delete_moderation_grant_tests {
 /// canonical id does not match or the inner `pubkey` is not the authenticated
 /// sender — both are integrity failures that must not reach the timeline.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_received_event(
+pub fn decode_received_event(
     payload: &[u8],
     sender_hex: &str,
     sender_display_name: Option<String>,

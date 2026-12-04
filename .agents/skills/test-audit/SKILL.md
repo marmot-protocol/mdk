@@ -164,10 +164,14 @@ the tests do.
 
 ## Cost
 
-- **Binaries.** Every `tests/*.rs` file is its own binary that links the
+- **Binaries.** Every test binary (a standalone `tests/*.rs` file, a
+  `tests/<harness>/main.rs`, or a `[[bin]]`'s own unit-test harness) links the
   whole dependency graph (OpenMLS, SQLCipher, nostr). Add a module to an
-  existing binary of the crate. A new file needs a reason: different
-  features, a nextest test group, or process isolation.
+  existing harness of the crate. A new binary needs a reason: different
+  features, a nextest test group, or process isolation. A `[[bin]]` of a
+  package with a library sets `test = false`; its unit tests run in the
+  library's test binary through a `#[cfg(test)] #[path = "bin/<name>.rs"]
+  mod <name>_bin;` in `lib.rs`.
 - **Time.** Await produced state; never sleep. Use `tokio::time::pause` or an
   injected clock where the code reads time. Reuse the existing harnesses
   (`HarnessClient` and `TransportBus`, the Nostr stack harness, the

@@ -47,7 +47,7 @@ before Cargo builds the shim; bitcode-only archives and deferred application-lin
 cargo test -p marmot-markdown
 odin test crates/marmot-markdown/odin
 # Regenerate golden fixtures only for an intentional output change, then review the diff:
-MARMOT_MD_UPDATE_GOLDEN=1 cargo test -p marmot-markdown --test golden
+MARMOT_MD_UPDATE_GOLDEN=1 cargo test -p marmot-markdown --test markdown golden::
 ```
 
 Use the crate README's measurement runner for parity-preserving performance work. Include native compilation and

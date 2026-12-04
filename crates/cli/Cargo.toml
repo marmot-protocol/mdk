@@ -12,13 +12,17 @@ default = []
 otlp-export = ["marmot-app/otlp-export"]
 test-policy-overrides = ["marmot-app/test-policy-overrides"]
 
+# Neither entrypoint has unit tests; `test = false` skips linking an empty test
+# binary for each. The integration tests run the built binaries.
 [[bin]]
 name = "wn"
 path = "src/main.rs"
+test = false
 
 [[bin]]
 name = "wnd"
 path = "src/bin/wnd.rs"
+test = false
 
 [dependencies]
 cgka-traits.workspace = true
@@ -44,3 +48,4 @@ nostr-relay-builder.workspace = true
 nostr-sdk.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+workspace-hack.workspace = true

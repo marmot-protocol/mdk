@@ -34,15 +34,17 @@ cutoff because production time-bounded slices guarantee no minimum message throu
 every participant's exact payload multiset, then fresh bidirectional messaging and recipient restart persistence.
 These latter checks strengthen the earlier private diagnostic driver and run only after full recovery.
 
-The test remains ignored in ordinary crate runs because it is slow. The dedicated **Public app 1024-message
-recovery** job in `.github/workflows/ci.yml` builds once, then selects each journey with `--exact` in its own timed
-step, in release mode without test-policy overrides. The second runs even if the first fails. The job
-uses the same conformance path classifier, and participates in **Required CI**. It uploads source provenance,
-expanded synthetic input and public observations, excluding participant databases and keys. It asserts successful
-recovery, not a particular failure count. A run that skips this job is not recovery evidence.
+The test remains ignored in ordinary crate runs because it is slow. It runs nightly in the dedicated
+`public-app-catchup` job in `.github/workflows/simulator-nightly.yml` (invoked daily by
+`.github/workflows/rc-releases.yml` and on demand via `workflow_dispatch`), NOT in
+`.github/workflows/ci.yml` / **Required CI**. That nightly job builds once, then selects each journey
+with `--exact` in its own timed step, in release mode without test-policy overrides. The second runs even if the
+first fails. It uploads source provenance, expanded synthetic input and public observations, excluding participant
+databases and keys. It asserts successful recovery, not a particular failure count. A run that skips this job
+is not recovery evidence.
 
 Set `MDK_BACKLOG_TRACE=1` to include aggregate engine preparation, retry-slice and transport-release diagnostics
-on stderr. The required recovery job enables this to distinguish slow preparation with zero attempts from
+on stderr. The nightly `public-app-catchup` job enables this to distinguish slow preparation with zero attempts from
 retry progress or resource release. Preparation and per-slice traces use debug level, enabled by this test flag,
 so idle sweeps do not add production INFO traffic. These traces contain counts, durations and fixed outcome labels; participant
 databases and keys remain excluded from uploaded evidence.
@@ -438,11 +440,15 @@ unsupported actions, incomplete oracle coverage, environment/setup failures and 
 the inputs to remove private engine assertions; those cases remain explicit gaps until a deliberate public companion
 exists. Cross-route restart cases already have such a companion family.
 
-The first inventory contains 408 cases at seeds 7, 42 and 17001. Thirty-six pass action preflight, all from
-`cross-route-restart-permutations/v1`; 372 require unsupported controls or observations. All other sampled families
-require exact engine observations, often alongside virtual time, private transport faults, or internal progress
-checks. This is a coverage gap, not 372 failed product executions. The inventory is bounded by the case counts in the
-tool; it is not an exhaustive enumeration of every arm in every family.
+The first inventory covered the 12 engine-era families (408 sampled cases across seeds 7, 42, and 17001), where
+36 passed action preflight (all from `cross-route-restart-permutations/v1`) and 372 (91.2%) were attrited at
+capability preflight on `AppRuntimeHarness` because they require exact engine observations, virtual time, private
+transport faults, or internal progress checks. Across the current 25-family inventory (`cgka-conformance-app-inventory`
+at those same three seeds, 606 sampled cases total: 408 across the 12 engine-era families plus 198 across the 13
+`public-app-*` families), 234 of 606 cases pass capability preflight while 372 remain preflight-attrited. This is a
+capability preflight gap (not 372 failed product executions), and capability preflight compatibility alone is not a
+runtime pass. The inventory is bounded by the case counts in the tool; it is not an exhaustive enumeration of every arm
+in every family.
 
 ### Maintained acceptance tests
 
@@ -522,7 +528,8 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo run --release --locked -p cgk
 ```
 
 The input preserves the logical workload, assertions, family version and seed. It does not preserve cryptographic
-randomness or socket scheduling. The separate 1,024-message regression remains its own required gate.
+randomness or socket scheduling. The separate 1,024-message regression remains a nightly gate in
+`.github/workflows/simulator-nightly.yml` (`public-app-catchup`), not **Required CI**.
 
 
 ### First generated execution results (2026-09-06, before recovery fixes)

@@ -53,7 +53,8 @@ use cgka_traits::capabilities::{
 };
 use cgka_traits::engine::{SendIntent, SendResult};
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
-use cgka_traits::{CgkaEngine, CommitOrderingPriority, GroupStorage};
+use cgka_traits::types::MemberId;
+use cgka_traits::{CgkaEngine, CommitOrderingPriority, EngineError, GroupStorage};
 use proptest::prelude::*;
 
 const REACTIONS_PROPOSAL: u16 = 0xF210;
@@ -194,10 +195,18 @@ fn ascii_label(max_len: usize) -> impl Strategy<Value = String> {
         .prop_map(|bytes| String::from_utf8(bytes).expect("generated ascii label"))
 }
 
+fn prop_commit_ordering_priority() -> impl Strategy<Value = CommitOrderingPriority> {
+    prop_oneof![
+        Just(CommitOrderingPriority::Ordinary),
+        Just(CommitOrderingPriority::Privileged),
+    ]
+}
+
 #[derive(Clone, Debug)]
 struct SelectorCandidateShape {
     fork_back: u64,
     tip_delta: u64,
+    tip_priority: CommitOrderingPriority,
     digest_rank: u64,
     witnesses: Vec<(u64, u8)>,
 }
@@ -213,13 +222,15 @@ fn selector_candidate_shape() -> impl Strategy<Value = SelectorCandidateShape> {
     (
         0u64..=10,
         0u64..=6,
+        prop_commit_ordering_priority(),
         any::<u16>(),
         prop::collection::vec((0u64..=6, 0u8..=5), 0..=8),
     )
         .prop_map(
-            |(fork_back, tip_delta, digest_seed, witnesses)| SelectorCandidateShape {
+            |(fork_back, tip_delta, tip_priority, digest_seed, witnesses)| SelectorCandidateShape {
                 fork_back,
                 tip_delta,
+                tip_priority,
                 digest_rank: digest_seed as u64,
                 witnesses,
             },
@@ -267,7 +278,7 @@ fn selector_case() -> impl Strategy<Value = SelectorCase> {
                         id: format!("branch-{index}"),
                         fork_epoch,
                         tip_epoch: fork_epoch.saturating_add(shape.tip_delta),
-                        tip_priority: CommitOrderingPriority::Ordinary,
+                        tip_priority: shape.tip_priority,
                         tip_committer: vec![index as u8],
                         // The selector's final modeled tie-breaker is the
                         // branch digest; keep generated digests unique so the
@@ -367,6 +378,8 @@ struct CanonicalDispositionCase {
     duplicate_losing_app: bool,
     duplicate_accepted_proposal: bool,
     order_variant: u8,
+    selected_priority: CommitOrderingPriority,
+    losing_priority: CommitOrderingPriority,
 }
 
 fn canonical_disposition_case() -> impl Strategy<Value = CanonicalDispositionCase> {
@@ -380,6 +393,8 @@ fn canonical_disposition_case() -> impl Strategy<Value = CanonicalDispositionCas
         any::<bool>(),
         any::<bool>(),
         0u8..=3,
+        prop_commit_ordering_priority(),
+        prop_commit_ordering_priority(),
     )
         .prop_map(
             |(
@@ -392,6 +407,8 @@ fn canonical_disposition_case() -> impl Strategy<Value = CanonicalDispositionCas
                 duplicate_losing_app,
                 duplicate_accepted_proposal,
                 order_variant,
+                selected_priority,
+                losing_priority,
             )| CanonicalDispositionCase {
                 selected_apps,
                 losing_apps,
@@ -402,6 +419,8 @@ fn canonical_disposition_case() -> impl Strategy<Value = CanonicalDispositionCas
                 duplicate_losing_app,
                 duplicate_accepted_proposal,
                 order_variant,
+                selected_priority,
+                losing_priority,
             },
         )
 }
@@ -410,13 +429,14 @@ fn canonical_branch(
     id: &str,
     fork_epoch: u64,
     tip_epoch: u64,
+    tip_priority: CommitOrderingPriority,
     digest_rank: u64,
 ) -> BranchCandidate {
     BranchCandidate {
         id: id.into(),
         fork_epoch,
         tip_epoch,
-        tip_priority: CommitOrderingPriority::Ordinary,
+        tip_priority,
         tip_committer: id.as_bytes().to_vec(),
         tip_digest: digest_from_u64(digest_rank),
         app_witnesses: vec![],
@@ -529,12 +549,12 @@ fn canonicalize_disposition_case(
         },
         vec![
             MaterializedCandidate {
-                branch: canonical_branch("selected", 1, 4, 0),
+                branch: canonical_branch("selected", 1, 4, case.selected_priority, 0),
                 commit_message_ids: vec!["selected-commit".into()],
                 consumed_proposal_ids: accepted_proposal_ids,
             },
             MaterializedCandidate {
-                branch: canonical_branch("losing", 1, 3, 255),
+                branch: canonical_branch("losing", 1, 3, case.losing_priority, 255),
                 commit_message_ids: vec!["losing-commit".into()],
                 consumed_proposal_ids: (0..case.losing_proposals)
                     .map(|i| format!("losing-proposal-{i}"))
@@ -830,6 +850,7 @@ fn commit_message(
     branch_id: &str,
     fork_epoch: u64,
     resulting_epoch: u64,
+    tip_priority: CommitOrderingPriority,
     digest_rank: u64,
 ) -> PeeledMessage {
     PeeledMessage {
@@ -842,7 +863,7 @@ fn commit_message(
             parent_branch_id: None,
             fork_epoch,
             resulting_epoch,
-            tip_priority: CommitOrderingPriority::Ordinary,
+            tip_priority,
             tip_digest: digest_from_u64(digest_rank),
             consumed_proposal_ids: vec![],
         },
@@ -852,12 +873,20 @@ fn commit_message(
 fn canonicalization_quiescence_gate_holds(
     settlement_quiescence_ms: u64,
     early_elapsed_ms: u64,
+    tip_priority: CommitOrderingPriority,
     payload_tag: u8,
 ) {
     let last_input_ms = 10_000;
-    let commit = commit_message("selected-commit", "selected", 1, 2, payload_tag as u64);
+    let commit = commit_message(
+        "selected-commit",
+        "selected",
+        1,
+        2,
+        tip_priority,
+        payload_tag as u64,
+    );
     let candidate = MaterializedCandidate {
-        branch: canonical_branch("selected", 1, 2, payload_tag as u64),
+        branch: canonical_branch("selected", 1, 2, tip_priority, payload_tag as u64),
         commit_message_ids: vec!["selected-commit".into()],
         consumed_proposal_ids: vec![],
     };
@@ -938,14 +967,20 @@ proptest! {
     /// same fixed point becomes Settled and releases outbound work.
     #[test]
     fn prop_quiescence_gate_controls_settlement(
-        (settlement_quiescence_ms, early_elapsed_ms, payload_tag) in
+        (settlement_quiescence_ms, early_elapsed_ms, tip_priority, payload_tag) in
             (1u64..=5_000).prop_flat_map(|stable| {
-                (Just(stable), 0..stable, any::<u8>())
+                (
+                    Just(stable),
+                    0..stable,
+                    prop_commit_ordering_priority(),
+                    any::<u8>(),
+                )
             }),
     ) {
         canonicalization_quiescence_gate_holds(
             settlement_quiescence_ms,
             early_elapsed_ms,
+            tip_priority,
             payload_tag,
         );
     }
@@ -1067,10 +1102,58 @@ fn reroute(
     msg
 }
 
+/// Set up a group with `active` founding members (`client-0` is admin) and
+/// `total - active` standby clients attached to the bus for mid-sequence `Invite`.
+async fn setup_group_with_standby(
+    active: usize,
+    total: usize,
+    bus: &TransportBus,
+) -> Vec<HarnessClient> {
+    assert!(active >= 2 && active <= total, "need active in 2..=total");
+    let mut clients: Vec<HarnessClient> = (0..total)
+        .map(|i| {
+            ClientBuilder::new(pad32(format!("client-{i}").as_bytes()))
+                .registry(registry())
+                .attach(bus)
+        })
+        .collect();
+    let mut invite_kps = Vec::with_capacity(active - 1);
+    for c in clients.iter_mut().take(active).skip(1) {
+        invite_kps.push(c.fresh_key_package().await);
+    }
+    let (_gid, pending) = clients[0]
+        .create_group_with_admins("prop", invite_kps, vec![], vec![])
+        .await;
+    clients[0].confirm(pending).await;
+    bus.deliver_all();
+    for c in clients.iter_mut().take(active).skip(1) {
+        c.tick().await;
+    }
+    for c in clients.iter_mut() {
+        c.drain_events();
+    }
+    clients
+}
+
 /// Result of replaying an intent schedule against the harness clients.
 struct DriveOutcome {
-    /// `still_member[i]` is true while client `i` is still in the group.
-    still_member: Vec<bool>,
+    /// `initial_founder[i]` marks clients that started the scenario as founding members.
+    initial_founder: Vec<bool>,
+    /// `continuous_founder[i]` stays true only while founding member `i` never
+    /// departed or suffered removal (for exact historical payload conservation).
+    continuous_founder: Vec<bool>,
+    /// `ever_invited[i]` marks clients for which at least one `Invite` commit was confirmed.
+    ever_invited: Vec<bool>,
+    /// `leave_requested[i]` records whether member `i` initiated a voluntary
+    /// `Leave` (`SelfRemove`). When a concurrent commit (e.g., `PromoteAdmin`)
+    /// wins without removing `i`, `i` stays on the converged roster while its
+    /// durable `LeaveRequest` keeps `engine.leave_in_progress(&gid) == true` and
+    /// intentionally rejects outbound `AppMessage` sends.
+    leave_requested: Vec<bool>,
+    /// Number of commits confirmed during `drive_intents`, used to detect
+    /// commit-free schedules (`0`) that must conserve all app payloads even
+    /// under non-sequential delivery.
+    commits_authored: usize,
     /// `own_sent_payloads[i]` collects the raw app payloads client `i`
     /// successfully published. Senders never receive their own messages as
     /// `MessageReceived` events, so the convergence payload-set check must add
@@ -1078,15 +1161,89 @@ struct DriveOutcome {
     own_sent_payloads: Vec<Vec<Vec<u8>>>,
 }
 
+fn local_admin_pubkeys(client: &HarnessClient) -> Option<Vec<[u8; 32]>> {
+    if !client.has_active_group() {
+        return None;
+    }
+    let gid = client.group_id();
+    client.engine().admin_pubkeys(&gid).ok()
+}
+
+fn local_is_admin(client: &HarnessClient) -> bool {
+    let self_id = client.member_id();
+    local_admin_pubkeys(client)
+        .is_some_and(|admins| admins.iter().any(|pk| pk.as_slice() == self_id.as_slice()))
+}
+
+fn client_sees_member(client: &HarnessClient, target_id: &MemberId) -> bool {
+    if !client.has_active_group() {
+        return false;
+    }
+    let gid = client.group_id();
+    client
+        .engine()
+        .members(&gid)
+        .is_ok_and(|members| members.iter().any(|member| &member.id == target_id))
+}
+
+fn active_member_count(clients: &[HarnessClient], still_member: &[bool]) -> usize {
+    (0..clients.len())
+        .filter(|&i| still_member[i] && clients[i].has_active_group())
+        .count()
+}
+
+async fn drain_quiescence(clients: &mut [HarnessClient], bus: &TransportBus) {
+    let mut quiet_passes = 0u8;
+    for _ in 0..32 {
+        let had_queued = bus.queued_len() > 0;
+        bus.deliver_all();
+        let mut had_pending = false;
+        for c in clients.iter_mut() {
+            let _ = c.tick().await;
+            for pending in c.pending_publication_refs() {
+                had_pending = true;
+                c.confirm(pending).await;
+            }
+        }
+        if !had_queued && !had_pending && bus.queued_len() == 0 {
+            quiet_passes += 1;
+            if quiet_passes >= 2 {
+                break;
+            }
+        } else {
+            quiet_passes = 0;
+        }
+    }
+}
+
+async fn record_confirmed_commit(
+    clients: &mut [HarnessClient],
+    bus: &TransportBus,
+    invited_in_flight: &mut [bool],
+    commits_authored: &mut usize,
+    drain_each_commit: bool,
+) {
+    *commits_authored += 1;
+    if drain_each_commit {
+        drain_quiescence(clients, bus).await;
+        invited_in_flight.fill(false);
+    }
+}
+
 async fn drive_intents(
     clients: &mut [HarnessClient],
     bus: &TransportBus,
     intents: &[HarnessIntent],
+    drain_each_commit: bool,
 ) -> DriveOutcome {
     let n = clients.len();
-    let bus_ids: Vec<_> = clients.iter().map(|c| c.bus_id).collect();
-    let group_ids: Vec<_> = clients.iter().map(|c| c.group_id()).collect();
-    let mut still_member = vec![true; n];
+    let mut still_member: Vec<bool> = (0..n).map(|i| clients[i].has_active_group()).collect();
+    let initial_founder = still_member.clone();
+    let mut continuous_founder = still_member.clone();
+    let mut ever_invited = vec![false; n];
+    let mut leave_requested = vec![false; n];
+    let mut invited_in_flight = vec![false; n];
+    let mut commits_authored = 0_usize;
     let mut own_sent_payloads: Vec<Vec<Vec<u8>>> = vec![Vec::new(); n];
     let mut app_event_seq = 0_u64;
 
@@ -1097,14 +1254,15 @@ async fn drive_intents(
                 payload,
             } => {
                 let idx = sender_idx % n;
-                if !still_member[idx] {
+                if !still_member[idx] || !clients[idx].has_active_group() {
                     continue;
                 }
-                let gid = group_ids[idx].clone();
+                let gid = clients[idx].group_id();
+                let bus_id = clients[idx].bus_id;
                 let sender = clients[idx].member_id();
                 let res = clients[idx]
                     .engine_mut()
-                    .send(cgka_traits::engine::SendIntent::AppMessage {
+                    .send(SendIntent::AppMessage {
                         group_id: gid.clone(),
                         payload: cgka_conformance_simulator::client::encode_harness_app_payload(
                             &sender,
@@ -1118,62 +1276,365 @@ async fn drive_intents(
                 app_event_seq = app_event_seq
                     .checked_add(1)
                     .expect("app event sequence exhausted");
-                if let Ok(cgka_traits::engine::SendResult::ApplicationMessage { msg, .. }) = res {
+                if let Ok(SendResult::ApplicationMessage { msg, .. }) = res {
                     own_sent_payloads[idx].push(payload.clone());
-                    bus.send(bus_ids[idx], reroute(msg, &gid));
+                    bus.send(bus_id, reroute(msg, &gid));
+                }
+            }
+            HarnessIntent::SelfUpdate { sender_idx } => {
+                let idx = sender_idx % n;
+                if !still_member[idx] || !clients[idx].has_active_group() {
+                    continue;
+                }
+                let res = clients[idx].try_self_update().await;
+                if let Ok(pending) = res {
+                    clients[idx].confirm(pending).await;
+                    record_confirmed_commit(
+                        clients,
+                        bus,
+                        &mut invited_in_flight,
+                        &mut commits_authored,
+                        drain_each_commit,
+                    )
+                    .await;
+                } else if drain_each_commit {
+                    panic!(
+                        "SelfUpdate for active member client-{idx} must succeed in sequential mode: {res:?}"
+                    );
+                }
+            }
+            HarnessIntent::UpdateGroupProfile {
+                sender_idx,
+                name_suffix,
+            } => {
+                let idx = sender_idx % n;
+                if !still_member[idx] || !clients[idx].has_active_group() {
+                    continue;
+                }
+                let is_admin = local_is_admin(&clients[idx]);
+                let res = clients[idx]
+                    .try_update_group_profile(Some(format!("prop-g-{name_suffix}")), None)
+                    .await;
+                if !is_admin {
+                    assert!(
+                        matches!(res, Err(EngineError::NotGroupAdmin { .. })),
+                        "non-admin UpdateGroupProfile must be rejected with NotGroupAdmin, got {res:?}"
+                    );
+                } else if let Ok(pending) = res {
+                    clients[idx].confirm(pending).await;
+                    record_confirmed_commit(
+                        clients,
+                        bus,
+                        &mut invited_in_flight,
+                        &mut commits_authored,
+                        drain_each_commit,
+                    )
+                    .await;
+                } else if drain_each_commit {
+                    panic!(
+                        "admin UpdateGroupProfile for client-{idx} must succeed in sequential mode: {res:?}"
+                    );
+                }
+            }
+            HarnessIntent::PromoteAdmin {
+                promoter_idx,
+                target_idx,
+            } => {
+                let promoter = promoter_idx % n;
+                let target = target_idx % n;
+                if promoter == target
+                    || !still_member[promoter]
+                    || !still_member[target]
+                    || !clients[promoter].has_active_group()
+                    || !clients[target].has_active_group()
+                {
+                    continue;
+                }
+                let target_id = clients[target].member_id();
+                if !client_sees_member(&clients[promoter], &target_id) {
+                    continue;
+                }
+                let Some(admins) = local_admin_pubkeys(&clients[promoter]) else {
+                    continue;
+                };
+                if admins
+                    .iter()
+                    .any(|pk| pk.as_slice() == target_id.as_slice())
+                {
+                    continue;
+                }
+                let mut next_admins: Vec<MemberId> = admins
+                    .into_iter()
+                    .map(|pk| MemberId::new(pk.to_vec()))
+                    .collect();
+                next_admins.push(target_id);
+                let is_admin = local_is_admin(&clients[promoter]);
+                let res = clients[promoter].update_admin_policy(next_admins).await;
+                if !is_admin {
+                    assert!(
+                        matches!(res, Err(EngineError::NotGroupAdmin { .. })),
+                        "non-admin PromoteAdmin must fail with NotGroupAdmin, got {res:?}"
+                    );
+                } else if let Ok(pending) = res {
+                    clients[promoter].confirm(pending).await;
+                    record_confirmed_commit(
+                        clients,
+                        bus,
+                        &mut invited_in_flight,
+                        &mut commits_authored,
+                        drain_each_commit,
+                    )
+                    .await;
+                } else if drain_each_commit {
+                    panic!(
+                        "admin PromoteAdmin for client-{promoter} must succeed in sequential mode: {res:?}"
+                    );
+                }
+            }
+            HarnessIntent::Invite {
+                inviter_idx,
+                invitee_idx,
+            } => {
+                for i in 0..n {
+                    if invited_in_flight[i] && clients[i].has_active_group() {
+                        invited_in_flight[i] = false;
+                    }
+                }
+                let inviter = inviter_idx % n;
+                let invitee = invitee_idx % n;
+                if inviter == invitee
+                    || !still_member[inviter]
+                    || !clients[inviter].has_active_group()
+                    || still_member[invitee]
+                    || clients[invitee].has_active_group()
+                    || invited_in_flight[invitee]
+                {
+                    continue;
+                }
+                let invitee_id = clients[invitee].member_id();
+                if client_sees_member(&clients[inviter], &invitee_id) {
+                    continue;
+                }
+                let is_admin = local_is_admin(&clients[inviter]);
+                let kp = clients[invitee].fresh_key_package().await;
+                let res = clients[inviter].try_invite(vec![kp]).await;
+                if !is_admin {
+                    assert!(
+                        matches!(res, Err(EngineError::NotGroupAdmin { .. })),
+                        "non-admin Invite must fail with NotGroupAdmin, got {res:?}"
+                    );
+                } else if let Ok(pending) = res {
+                    clients[inviter].confirm(pending).await;
+                    still_member[invitee] = true;
+                    continuous_founder[invitee] = false;
+                    ever_invited[invitee] = true;
+                    leave_requested[invitee] = false;
+                    invited_in_flight[invitee] = true;
+                    record_confirmed_commit(
+                        clients,
+                        bus,
+                        &mut invited_in_flight,
+                        &mut commits_authored,
+                        drain_each_commit,
+                    )
+                    .await;
+                } else if drain_each_commit {
+                    panic!(
+                        "admin Invite for client-{inviter} -> client-{invitee} must succeed in sequential mode: {res:?}"
+                    );
+                }
+            }
+            HarnessIntent::Remove {
+                remover_idx,
+                target_idx,
+            } => {
+                let remover = remover_idx % n;
+                let target = target_idx % n;
+                if remover == target
+                    || !still_member[remover]
+                    || !still_member[target]
+                    || !clients[remover].has_active_group()
+                    || active_member_count(clients, &still_member) <= 2
+                {
+                    continue;
+                }
+                let target_id = clients[target].member_id();
+                if !client_sees_member(&clients[remover], &target_id) {
+                    continue;
+                }
+                let is_admin = local_is_admin(&clients[remover]);
+                let res = clients[remover].try_remove_members(vec![target_id]).await;
+                if !is_admin {
+                    assert!(
+                        matches!(res, Err(EngineError::NotGroupAdmin { .. })),
+                        "non-admin Remove must fail with NotGroupAdmin, got {res:?}"
+                    );
+                } else if let Ok(pending) = res {
+                    clients[remover].confirm(pending).await;
+                    still_member[target] = false;
+                    continuous_founder[target] = false;
+                    invited_in_flight[target] = false;
+                    record_confirmed_commit(
+                        clients,
+                        bus,
+                        &mut invited_in_flight,
+                        &mut commits_authored,
+                        drain_each_commit,
+                    )
+                    .await;
+                } else if drain_each_commit {
+                    panic!(
+                        "admin Remove for client-{remover} -> client-{target} must succeed in sequential mode: {res:?}"
+                    );
                 }
             }
             HarnessIntent::Leave { sender_idx } => {
                 let idx = sender_idx % n;
-                if !still_member[idx] || idx == 0 {
-                    // Skip alice (admin; MIP-03 §149 blocks self-removal
-                    // when she'd be the last admin).
+                if !still_member[idx] || !clients[idx].has_active_group() {
                     continue;
                 }
-                let gid = group_ids[idx].clone();
-                let res = clients[idx]
-                    .engine_mut()
-                    .send(cgka_traits::engine::SendIntent::Leave {
-                        group_id: gid.clone(),
-                    })
-                    .await;
-                if let Ok(cgka_traits::engine::SendResult::Proposal { msg }) = res {
-                    bus.send(bus_ids[idx], reroute(msg, &gid));
-                    still_member[idx] = false;
+                if local_is_admin(&clients[idx]) {
+                    // Active admin must fail SelfRemove before stepping down
+                    // (member-departure.md:23-26).
+                    let leave_res = clients[idx].leave().await;
+                    assert!(
+                        matches!(leave_res, Err(EngineError::AdminCannotSelfRemove { .. })),
+                        "admin SelfRemove must fail with AdminCannotSelfRemove, got {leave_res:?}"
+                    );
+                    let admins = local_admin_pubkeys(&clients[idx]).unwrap_or_default();
+                    if admins.len() < 2 || active_member_count(clients, &still_member) <= 2 {
+                        continue;
+                    }
+                    let self_id = clients[idx].member_id();
+                    let remaining: Vec<MemberId> = admins
+                        .into_iter()
+                        .filter(|pk| pk.as_slice() != self_id.as_slice())
+                        .map(|pk| MemberId::new(pk.to_vec()))
+                        .collect();
+                    if let Ok(pending) = clients[idx].update_admin_policy(remaining).await {
+                        clients[idx].confirm(pending).await;
+                        record_confirmed_commit(
+                            clients,
+                            bus,
+                            &mut invited_in_flight,
+                            &mut commits_authored,
+                            drain_each_commit,
+                        )
+                        .await;
+                    } else {
+                        continue;
+                    }
+                    if clients[idx].leave().await.is_ok() {
+                        still_member[idx] = false;
+                        continuous_founder[idx] = false;
+                        leave_requested[idx] = true;
+                        invited_in_flight[idx] = false;
+                        if drain_each_commit {
+                            drain_quiescence(clients, bus).await;
+                            invited_in_flight.fill(false);
+                        }
+                    }
+                } else {
+                    if active_member_count(clients, &still_member) <= 2 {
+                        continue;
+                    }
+                    if clients[idx].leave().await.is_ok() {
+                        still_member[idx] = false;
+                        continuous_founder[idx] = false;
+                        leave_requested[idx] = true;
+                        invited_in_flight[idx] = false;
+                        if drain_each_commit {
+                            drain_quiescence(clients, bus).await;
+                            invited_in_flight.fill(false);
+                        }
+                    }
                 }
             }
         }
     }
     DriveOutcome {
-        still_member,
+        initial_founder,
+        continuous_founder,
+        ever_invited,
+        leave_requested,
+        commits_authored,
         own_sent_payloads,
     }
 }
 
-/// Assert that every still-member client converged on the same epoch, member
-/// set, group name, and application-payload set.
-///
-/// The module doc promises undisturbed clients converge on "the same epoch AND
-/// member set"; epoch equality alone would stay green under a membership or
-/// group-data branch fork, so this mirrors the richer `ClientsConverged`
-/// expectation in `vector.rs`:
-/// - **epoch** — scalar agreement, the original (and weakest) check;
-/// - **member fingerprint** — the full sorted member-id set, not just a count,
-///   so a membership-divergence fork is caught;
-/// - **group name** — branch-sensitive group-profile state that epoch and
-///   member equality cannot distinguish on a group-data fork;
-/// - **payload set** — each live client's received remote payloads unioned with
-///   its own accepted sends (which never come back as `MessageReceived`),
-///   compared as a sorted multiset so identical payloads still match.
-fn assert_live_clients_converged(clients: &mut [HarnessClient], outcome: &DriveOutcome) {
-    let live: Vec<usize> = (0..clients.len())
-        .filter(|i| outcome.still_member[*i])
+/// Assert that every currently active member converged on epoch, sorted member
+/// roster, group name, admin policy, (for sequential runs) continuous-founder
+/// app payload conservation, and post-convergence bidirectional decryptability.
+async fn assert_live_clients_converged(
+    clients: &mut [HarnessClient],
+    bus: &TransportBus,
+    outcome: &DriveOutcome,
+    check_payload_conservation: bool,
+) {
+    let all_active: Vec<usize> = (0..clients.len())
+        .filter(|&i| {
+            if !clients[i].has_active_group() {
+                return false;
+            }
+            let gid = clients[i].group_id();
+            let self_id = clients[i].member_id();
+            clients[i]
+                .engine()
+                .members(&gid)
+                .is_ok_and(|members| members.iter().any(|m| m.id == self_id))
+        })
         .collect();
-    if live.len() < 2 {
-        return;
+    assert!(
+        all_active.len() >= 2,
+        "expected at least 2 active clients after intent sequence, got {all_active:?}"
+    );
+    let anchor_idx = all_active
+        .iter()
+        .copied()
+        .find(|&i| outcome.continuous_founder[i])
+        .or_else(|| {
+            all_active
+                .iter()
+                .copied()
+                .find(|&i| outcome.initial_founder[i])
+        })
+        .unwrap_or(all_active[0]);
+    let canonical_roster: BTreeSet<Vec<u8>> = clients[anchor_idx]
+        .members()
+        .into_iter()
+        .map(|m| m.id.as_slice().to_vec())
+        .collect();
+    let (live, displaced): (Vec<usize>, Vec<usize>) = all_active
+        .into_iter()
+        .partition(|&i| canonical_roster.contains(clients[i].member_id().as_slice()));
+    assert!(
+        live.len() >= 2,
+        "expected at least 2 live members on the converged branch, got live={live:?} displaced={displaced:?}"
+    );
+    for &idx in &displaced {
+        assert!(
+            !outcome.continuous_founder[idx] && outcome.ever_invited[idx],
+            "only invited clients may be stranded outside the canonical roster, got client-{idx} (continuous_founder={}, initial_founder={}, ever_invited={})",
+            outcome.continuous_founder[idx],
+            outcome.initial_founder[idx],
+            outcome.ever_invited[idx]
+        );
+    }
+    if check_payload_conservation {
+        assert!(
+            displaced.is_empty(),
+            "sequential mode must not strand invitees on displaced branches: {displaced:?}"
+        );
     }
 
-    let fingerprint = |c: &mut HarnessClient, idx: usize| {
+    let mut expected_live_ids: Vec<Vec<u8>> = live
+        .iter()
+        .map(|&i| clients[i].member_id().as_slice().to_vec())
+        .collect();
+    expected_live_ids.sort();
+
+    let state_fingerprint = |c: &HarnessClient| {
+        let gid = c.group_id();
         let epoch = c.epoch().0;
         let mut member_ids: Vec<Vec<u8>> = c
             .members()
@@ -1182,17 +1643,24 @@ fn assert_live_clients_converged(clients: &mut [HarnessClient], outcome: &DriveO
             .collect();
         member_ids.sort();
         let group_name = c.group_name();
-        let mut payloads = c.received_app_payloads();
-        payloads.extend(outcome.own_sent_payloads[idx].iter().cloned());
-        payloads.sort();
-        (epoch, member_ids, group_name, payloads)
+        let mut admins = c
+            .engine()
+            .admin_pubkeys(&gid)
+            .expect("live member reads admin pubkeys");
+        admins.sort();
+        (epoch, member_ids, group_name, admins)
     };
 
     let first_idx = live[0];
-    let (first_epoch, first_members, first_name, first_payloads) =
-        fingerprint(&mut clients[first_idx], first_idx);
+    let (first_epoch, first_members, first_name, first_admins) =
+        state_fingerprint(&clients[first_idx]);
+    prop_assert(
+        first_members.clone(),
+        expected_live_ids,
+        "converged roster must equal exact set of live active clients",
+    );
     for &idx in &live[1..] {
-        let (epoch, members, name, payloads) = fingerprint(&mut clients[idx], idx);
+        let (epoch, members, name, admins) = state_fingerprint(&clients[idx]);
         prop_assert(epoch, first_epoch, "live clients must agree on epoch");
         prop_assert(
             members,
@@ -1205,34 +1673,91 @@ fn assert_live_clients_converged(clients: &mut [HarnessClient], outcome: &DriveO
             "live clients must agree on the converged group name",
         );
         prop_assert(
-            payloads,
-            first_payloads.clone(),
-            "live clients must agree on the converged app-payload set",
+            admins,
+            first_admins.clone(),
+            "live clients must agree on the converged admin set",
         );
+    }
+
+    if check_payload_conservation {
+        let founders: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&i| outcome.continuous_founder[i])
+            .collect();
+        if founders.len() >= 2 {
+            let payload_set = |c: &mut HarnessClient, idx: usize| {
+                let mut payloads = c.received_app_payloads();
+                payloads.extend(outcome.own_sent_payloads[idx].iter().cloned());
+                payloads.sort();
+                payloads
+            };
+            let first_payloads = payload_set(&mut clients[founders[0]], founders[0]);
+            for &idx in &founders[1..] {
+                let payloads = payload_set(&mut clients[idx], idx);
+                prop_assert(
+                    payloads,
+                    first_payloads.clone(),
+                    "continuous founding members must conserve all published app payloads",
+                );
+            }
+        }
+    }
+
+    // Active post-convergence bidirectional decryptability probe across live
+    // members that are not gated by an unresolved LeaveRequest.
+    let mut probe_clients: Vec<usize> = Vec::with_capacity(live.len());
+    for &idx in &live {
+        let gid = clients[idx].group_id();
+        let leaving = clients[idx]
+            .engine()
+            .leave_in_progress(&gid)
+            .expect("live member reads leave_in_progress");
+        if leaving {
+            assert!(
+                outcome.leave_requested[idx],
+                "live non-leaving client-{idx} unexpectedly stuck in leave_in_progress"
+            );
+        } else {
+            probe_clients.push(idx);
+        }
+    }
+    assert!(
+        probe_clients.len() >= 2,
+        "expected at least 2 live non-leaving members for decryptability probes, got {probe_clients:?} (live={live:?})"
+    );
+    for c in clients.iter_mut() {
+        c.drain_events();
+    }
+    let mut probes: Vec<(usize, Vec<u8>)> = Vec::with_capacity(probe_clients.len());
+    for &sender_idx in &probe_clients {
+        let probe = format!("probe-from-{sender_idx}").into_bytes();
+        clients[sender_idx].send_app(probe.clone()).await;
+        probes.push((sender_idx, probe));
+    }
+    drain_quiescence(clients, bus).await;
+    for &receiver_idx in &probe_clients {
+        let received = clients[receiver_idx].received_app_payloads();
+        for (sender_idx, probe) in &probes {
+            if *sender_idx == receiver_idx {
+                continue;
+            }
+            assert!(
+                received.contains(probe),
+                "post-convergence live client-{receiver_idx} failed to decrypt probe from client-{sender_idx}"
+            );
+        }
     }
 }
 
 fn convergence_with_event_conservation(intents: Vec<HarnessIntent>) {
-    let n = 3usize;
     rt().block_on(async {
         let bus = TransportBus::ordered();
-        let mut clients = setup_group(n, &bus).await;
-        let outcome = drive_intents(&mut clients, &bus, &intents).await;
+        let mut clients = setup_group_with_standby(3, 4, &bus).await;
+        let outcome = drive_intents(&mut clients, &bus, &intents, true).await;
+        drain_quiescence(&mut clients, &bus).await;
 
-        // Drive to quiescence.
-        for _ in 0..8 {
-            bus.deliver_all();
-            for c in clients.iter_mut() {
-                let _ = c.tick().await;
-            }
-            if bus.queued_len() == 0 {
-                break;
-            }
-        }
-
-        // Property (b) — every still-member client agrees on epoch, member set,
-        // group name, and the converged app-payload set.
-        assert_live_clients_converged(&mut clients, &outcome);
+        assert_live_clients_converged(&mut clients, &bus, &outcome, true).await;
     });
 }
 
@@ -1242,10 +1767,11 @@ proptest! {
         .. ProptestConfig::default()
     })]
 
-    /// Property (b) — convergence under arbitrary Send+Leave sequences.
+    /// Property (b) — convergence across Send, SelfUpdate, UpdateGroupProfile,
+    /// PromoteAdmin, Invite, Remove, and Leave sequences.
     #[test]
-    fn prop_convergence_under_send_leave_sequence(
-        intents in intent_seq(3, 1..10)
+    fn prop_convergence_under_intent_sequence(
+        intents in intent_seq(4, 1..12)
     ) {
         convergence_with_event_conservation(intents);
     }
@@ -1254,27 +1780,16 @@ proptest! {
 // ── Property (b) under varied delivery profiles ───────────────────────────
 
 fn convergence_under_profile(intents: Vec<HarnessIntent>, profile: DeliveryProfile) {
-    let n = 3usize;
     rt().block_on(async {
         let policy: DeliveryPolicy = profile.into_policy();
         let bus = TransportBus::with_policy(policy);
-        let mut clients = setup_group(n, &bus).await;
-        let outcome = drive_intents(&mut clients, &bus, &intents).await;
+        let mut clients = setup_group_with_standby(3, 4, &bus).await;
+        let outcome = drive_intents(&mut clients, &bus, &intents, false).await;
+        drain_quiescence(&mut clients, &bus).await;
 
-        // Quiesce.
-        for _ in 0..16 {
-            bus.deliver_all();
-            for c in clients.iter_mut() {
-                let _ = c.tick().await;
-            }
-            if bus.queued_len() == 0 {
-                break;
-            }
-        }
-
-        // Convergence assertion across live clients: epoch, member set, group
-        // name, and the converged app-payload set.
-        assert_live_clients_converged(&mut clients, &outcome);
+        let check_payload_conservation = outcome.commits_authored == 0;
+        assert_live_clients_converged(&mut clients, &bus, &outcome, check_payload_conservation)
+            .await;
     });
 }
 
@@ -1284,12 +1799,13 @@ proptest! {
         .. ProptestConfig::default()
     })]
 
-    /// Property (b) again, this time under a randomly-chosen
-    /// `DeliveryProfile`. Convergence must hold whether the bus is FIFO,
-    /// reverse, or seeded-shuffle.
+    /// Property (b) again across all `HarnessIntent` operations under a
+    /// randomly-chosen `DeliveryProfile`. Convergence and post-convergence
+    /// bidirectional decryptability must hold whether the bus is FIFO, reverse,
+    /// or seeded-shuffle.
     #[test]
     fn prop_convergence_under_varied_delivery(
-        intents in intent_seq(3, 1..8),
+        intents in intent_seq(4, 1..10),
         profile in delivery_profile(),
     ) {
         convergence_under_profile(intents, profile);

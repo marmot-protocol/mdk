@@ -8,7 +8,6 @@
 // Tests read stored records and OpenMLS state directly (see the crate clippy.toml).
 #![allow(clippy::disallowed_methods)]
 
-use async_trait::async_trait;
 use cgka_engine::account_identity_proof::{
     ACCOUNT_IDENTITY_PROOF_EXTENSION_TYPE, account_identity_proof_component,
     account_identity_proof_extension,
@@ -492,15 +491,6 @@ impl TransportPeeler for MockPeeler {
                 transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
             },
         })
-    }
-}
-
-struct BlockingWelcomeSizeCheck(tokio::sync::Notify);
-#[async_trait]
-impl WelcomeSizeCheck for BlockingWelcomeSizeCheck {
-    async fn oversized_welcome(&self, _welcomes: &[OutboundWelcome]) -> Option<EventSizeClass> {
-        self.0.notify_one();
-        std::future::pending().await
     }
 }
 
@@ -1521,127 +1511,6 @@ async fn current_group_initial_retention_rejects_unsupported_invitee_before_stat
                 .contains(GROUP_MESSAGE_RETENTION_COMPONENT_ID)
     ));
     assert!(alice.live_group_ids().unwrap().is_empty());
-}
-
-/// Cancelling the Welcome size check must clean up provisional MLS state in
-/// either profile without dropping the engine that owns it (mdk#3061).
-#[tokio::test]
-async fn cancelling_founding_retention_before_canonicalization_leaves_no_group() {
-    for profile in [ProtocolProfile::Current, ProtocolProfile::Legacy] {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("cancelled-creation.sqlite");
-        let database_key = SqlCipherKey::raw([0x61; 32]);
-        let storage = SqliteAccountStorage::open_encrypted(&database, &database_key).unwrap();
-        let supported = default_group_components()
-            .into_iter()
-            .chain([GROUP_MESSAGE_RETENTION_COMPONENT_ID])
-            .collect::<Vec<_>>();
-        let build_client = |identity: &[u8], storage| {
-            let builder = EngineBuilder::new(storage)
-                .identity(pad32(identity))
-                .account_identity_proof_signer(proof_signer(identity))
-                .supported_app_components(supported.clone())
-                .protocol_profile(profile)
-                .peeler(Box::new(MockPeeler));
-            if profile == ProtocolProfile::Legacy {
-                builder.legacy_compatibility_profile().build().unwrap()
-            } else {
-                builder.build().unwrap()
-            }
-        };
-        let mut bob = build_client(
-            b"bob-cancel-founding-retention",
-            SqliteAccountStorage::in_memory_for_test().unwrap(),
-        );
-        let bob_kp = bob.fresh_key_package().await.unwrap();
-        let request = CreateGroupRequest {
-            name: "cancel founding retention".into(),
-            description: String::new(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: if profile == ProtocolProfile::Current {
-                vec![AppComponentData {
-                    component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
-                    data: 300u64.to_be_bytes().to_vec(),
-                }]
-            } else {
-                vec![]
-            },
-            initial_admins: vec![],
-        };
-        let size_check = BlockingWelcomeSizeCheck(tokio::sync::Notify::new());
-        let mut alice = build_client(b"alice-cancel-founding-retention", storage.clone());
-        let before = encrypted_openmls_rows(&database, &database_key);
-        assert!(!before.is_empty(), "retain the creator's identity keys");
-        {
-            let creation = alice.create_group_with_optional_app_components_and_audit_context(
-                request.clone(),
-                Vec::new(),
-                Some(&size_check),
-                None,
-            );
-            tokio::pin!(creation);
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                tokio::select! {
-                    _ = size_check.0.notified() => {},
-                    result = &mut creation => panic!("size check must still be pending: {result:?}"),
-                }
-            })
-            .await
-            .expect("creation must reach its Welcome size check");
-            assert!(
-                encrypted_openmls_rows(&database, &database_key) != before,
-                "{profile:?}: cancellation must happen after OpenMLS wrote group state"
-            );
-        }
-        assert!(storage.list_groups().unwrap().is_empty(), "{profile:?}");
-        assert!(alice.live_group_ids().unwrap().is_empty(), "{profile:?}");
-        assert!(alice.drain_events().is_empty(), "{profile:?}");
-        assert!(
-            encrypted_openmls_rows(&database, &database_key) == before,
-            "{profile:?}: cancellation left orphaned OpenMLS state"
-        );
-        drop(alice);
-        drop(storage);
-
-        let storage = SqliteAccountStorage::open_encrypted(&database, &database_key).unwrap();
-        assert!(
-            encrypted_openmls_rows(&database, &database_key) == before,
-            "{profile:?}: orphaned state survived encrypted reopen"
-        );
-        let mut reopened = build_client(b"alice-cancel-founding-retention", storage);
-        reopened.hydrate_all_stored_groups().unwrap();
-        assert!(reopened.live_group_ids().unwrap().is_empty());
-        let (group_id, result) = reopened.create_group(request).await.unwrap();
-        let mut welcomes = match result {
-            SendResult::GroupCreated { pending, welcomes } => {
-                let welcomes = seal_and_bind(&mut reopened, &welcomes);
-                reopened.confirm_published(pending).await.unwrap();
-                welcomes
-            }
-            SendResult::FoundingGroupCreated { welcomes } => {
-                seal_and_bind(&mut reopened, &welcomes)
-            }
-            other => panic!("expected founding creation, got {other:?}"),
-        };
-        assert_eq!(welcomes.len(), 1);
-        assert_eq!(
-            join_raw(&mut bob, welcomes.remove(0)).await.unwrap(),
-            group_id
-        );
-        assert_eq!(
-            reopened.epoch(&group_id).unwrap(),
-            bob.epoch(&group_id).unwrap()
-        );
-        assert_eq!(reopened.members(&group_id).unwrap().len(), 2);
-        if profile == ProtocolProfile::Current {
-            assert_eq!(
-                bob.app_component(&group_id, GROUP_MESSAGE_RETENTION_COMPONENT_ID)
-                    .unwrap(),
-                Some(300u64.to_be_bytes().to_vec()),
-            );
-        }
-    }
 }
 
 /// A second Welcome write fails only after the first Welcome, group projection
@@ -5256,9 +5125,8 @@ async fn create_whose_welcome_fails_the_size_check_writes_no_group() {
         answer: Option<EventSizeClass>,
         judged: AtomicUsize,
     }
-    #[async_trait]
     impl WelcomeSizeCheck for Sizes {
-        async fn oversized_welcome(&self, welcomes: &[OutboundWelcome]) -> Option<EventSizeClass> {
+        fn oversized_welcome(&self, welcomes: &[OutboundWelcome]) -> Option<EventSizeClass> {
             self.judged.store(welcomes.len(), Ordering::SeqCst);
             self.answer
         }

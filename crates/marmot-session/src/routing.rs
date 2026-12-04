@@ -177,3 +177,39 @@ pub(crate) fn publish_target_group_id(target: &TransportPublishTarget) -> Option
         TransportPublishTarget::Inbox { .. } => None,
     }
 }
+
+/// The endpoints whose event limits an invite's size checks read (mdk#3499):
+/// the current route of `group_id`, which its commit is published to, and the
+/// inbox of each of `recipients`, which their Welcomes are. Each once. None
+/// without a recipient: only an invite's events are checked.
+pub(crate) fn size_check_endpoints<R: TransportRoutingPolicy + ?Sized>(
+    routing: &R,
+    group_id: Option<&GroupId>,
+    recipients: &[MemberId],
+) -> Vec<TransportEndpoint> {
+    if recipients.is_empty() {
+        return Vec::new();
+    }
+    let group = group_id.into_iter().flat_map(|group_id| {
+        routing
+            .group_subscriptions()
+            .into_iter()
+            .filter(move |route| route.group_id == *group_id && route.retained_since.is_none())
+            .flat_map(|route| route.endpoints)
+    });
+    // A recipient without a route fails when its Welcome is published.
+    let inboxes = recipients
+        .iter()
+        .filter_map(|recipient| routing.inbox_target(recipient).ok())
+        .flat_map(|target| match target {
+            TransportPublishTarget::Group { endpoints, .. }
+            | TransportPublishTarget::Inbox { endpoints, .. } => endpoints,
+        });
+    let mut endpoints = Vec::new();
+    for endpoint in group.chain(inboxes) {
+        if !endpoints.contains(&endpoint) {
+            endpoints.push(endpoint);
+        }
+    }
+    endpoints
+}

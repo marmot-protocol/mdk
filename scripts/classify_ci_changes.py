@@ -128,6 +128,8 @@ SPECIALIST_EXACT_PATHS = {
     ".github/workflows/bindings-profile.yml",
     ".github/workflows/bindings-profile-measurement.yml",
     ".github/workflows/convergence-hardening.yml",
+    ".github/workflows/fuzz-nightly.yml",
+    ".github/workflows/sanitizers-nightly.yml",
     ".github/workflows/simulator-nightly.yml",
     "Dockerfile.convergence-campaign",
     "crates/cgka-conformance-simulator/src/policy_cases.rs",
@@ -145,14 +147,22 @@ PLUGIN_ONLY_PREFIXES = (
     "integrations/openclaw/",
 )
 HERMES_PATHS = {
+    "Dockerfile.hermes-marmot",
     "scripts/install-hermes-marmot.sh",
     "scripts/hermes_marmot_configure_gateway.py",
     "scripts/hermes_marmot_dev_setup.sh",
     "scripts/hermes_marmot_verify_persisted_config.sh",
     "scripts/hermes_marmot_deterministic_e2e.sh",
+    "scripts/hermes_marmot_container_entrypoint.sh",
 }
 
-PLUGIN_ONLY_PATHS = HERMES_PATHS | {"scripts/install-openclaw-marmot.sh"}
+OPENCLAW_PATHS = {
+    "Dockerfile.openclaw-marmot",
+    "scripts/install-openclaw-marmot.sh",
+    "scripts/openclaw_marmot_container_entrypoint.sh",
+}
+
+PLUGIN_ONLY_PATHS = HERMES_PATHS | OPENCLAW_PATHS | {"docker-compose.yml"}
 
 
 def _is_documentation(path: str) -> bool:
@@ -188,6 +198,7 @@ def _is_recognized_specialist_path(path: str) -> bool:
         _crate_name(path) in CLASSIFIED_WORKSPACE_CRATES
         or path in ROOT_BUILD_PATHS
         or path in SPECIALIST_EXACT_PATHS
+        or path.startswith("fuzz/")
         or path.startswith("formal/tamarin/")
         or path.startswith("formal/pairing/")
         or path.startswith("formal/liveness/")
@@ -276,11 +287,13 @@ def classify(paths: list[str], *, force_all: bool = False) -> dict[str, bool]:
         "run_hermes": plugin_contract_changed or any(
             path.startswith("integrations/hermes/")
             or path in HERMES_PATHS
+            or path == "docker-compose.yml"
             for path in normalized
         ),
         "run_openclaw": plugin_contract_changed or any(
             path.startswith("integrations/openclaw/")
-            or path == "scripts/install-openclaw-marmot.sh"
+            or path in OPENCLAW_PATHS
+            or path == "docker-compose.yml"
             for path in normalized
         ),
         "run_installers": unclassified_path or root_build_changed or any(

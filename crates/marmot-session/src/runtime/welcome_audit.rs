@@ -245,7 +245,11 @@ where
     }
 
     fn record_v5_welcome_size(&self, v5: &V5Welcome, welcome: &TransportMessage) {
-        let Some(size_class) = self.adapter.event_size_class(welcome) else {
+        let Some(size_class) = self
+            .adapter
+            .event_len(welcome)
+            .map(cgka_traits::EventSizeClass::of_bytes)
+        else {
             return;
         };
         self.audit.record_v5_event(

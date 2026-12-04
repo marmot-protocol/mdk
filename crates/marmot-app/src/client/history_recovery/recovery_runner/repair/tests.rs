@@ -953,6 +953,7 @@ fn explicit_repair_still_rechecks_fresh_live_boundary_and_caught_up_units() {
     let runner_route = |route: &TransportReconciliationRoute, byte: u8| RunnerRoute {
         route: route.clone(),
         group_id: Some(vec![byte; 16]),
+        local_epoch: None,
         required: vec![RELAY.to_owned()],
         best_effort: Vec::new(),
         unrecoverable: false,
@@ -1059,11 +1060,13 @@ fn explicit_repair_still_rechecks_fresh_live_boundary_and_caught_up_units() {
 
     // 4) Survey under explicit repair schedules all three routes as due now.
     let mut survey_admission = Admission::new(&repair_turn);
+    let given_up = survey_admission.given_up_groups().unwrap();
     let surveyed = select::survey(
         &repair_turn,
         &policy,
         &Stalled::default(),
         &mut survey_admission,
+        &given_up,
         None,
     )
     .unwrap();
@@ -1172,6 +1175,7 @@ fn mid_repair_joined_routes_still_require_recheck_before_repair_certifies() {
         window: false,
         goal_until: None,
         welcome_floor: None,
+        local_epoch: None,
     };
     let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
 
@@ -1254,11 +1258,13 @@ fn mid_repair_joined_routes_still_require_recheck_before_repair_certifies() {
         repair_until: Some(requested),
     };
     let mut admission = Admission::new(&repair_turn);
+    let given_up = admission.given_up_groups().unwrap();
     let surveyed = select::survey(
         &repair_turn,
         &policy,
         &Stalled::default(),
         &mut admission,
+        &given_up,
         None,
     )
     .unwrap();
@@ -1341,11 +1347,13 @@ fn mid_repair_joined_routes_still_require_recheck_before_repair_certifies() {
         "mid-repair joined routes must NOT be certified before their NIP-77 re-check runs"
     );
     let mut recheck_admission = Admission::new(&repair_turn);
+    let after_given_up = recheck_admission.given_up_groups().unwrap();
     let after_debt = select::survey(
         &repair_turn,
         &policy,
         &Stalled::default(),
         &mut recheck_admission,
+        &after_given_up,
         None,
     )
     .unwrap();

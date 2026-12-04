@@ -71,7 +71,64 @@ fn capture_media_reply(tags: &[Vec<String>]) -> Result<Option<String>, AppError>
 }
 
 impl MarmotAppRuntime {
+    /// Reserve `client_token` for a sending media upload before any staging or
+    /// Blossom HTTP work. Every upload encrypts with fresh random nonces, so a
+    /// token already in flight or recorded in `local_message_submissions` would
+    /// always fail post-upload admission anyway.
+    async fn preflight_media_client_token(
+        &self,
+        account: &str,
+        group: &GroupId,
+        client_token: &str,
+    ) -> Result<local_submission_queue::InFlightMediaTokenGuard, AppError> {
+        self.accounts.shared.lifecycle().ensure_running()?;
+        let account = self.accounts.resolve(account)?;
+        self.accounts
+            .setup_records()
+            .require_onboarding_complete_for(&account)?;
+        if !account.can_sign() {
+            return Err(AccountHomeError::SecretNotFound(account.account_id_hex).into());
+        }
+        if account.signed_out {
+            return Err(AppError::RelayDirectory("account is signed out".into()));
+        }
+        let group_hex = hex::encode(group.as_slice());
+        let guard = self
+            .accounts
+            .shared
+            .reserve_in_flight_media_token(&account.account_id_hex, &group_hex, client_token)
+            .ok_or_else(|| {
+                AppError::InvalidAppMessagePayload(
+                    "client token is already bound to another submission".into(),
+                )
+            })?;
+        let app = self.accounts.app.clone();
+        let token = client_token.to_owned();
+        let label = account.label;
+        blocking_app_task(move || {
+            let existing = app
+                .account_storage(&label)?
+                .app_storage()
+                .local_submission(&group_hex, &token)?;
+            let Some(existing) = existing else {
+                return Ok(());
+            };
+            Err(AppError::InvalidAppMessagePayload(
+                if existing.state == 3 {
+                    "client token belongs to a rejected submission; use a new token"
+                } else {
+                    "client token is already bound to another submission"
+                }
+                .into(),
+            ))
+        })
+        .await?;
+        Ok(guard)
+    }
+
     /// Upload first, then durably admit the resulting message when `send` is set.
+    /// When `send` is set, rejects an already-bound, rejected, or in-flight
+    /// `client_token` before staging or uploading to Blossom.
     /// Cancellation does not abandon an upload already handed to this task.
     pub async fn upload_media_with_client_token(
         &self,
@@ -81,15 +138,20 @@ impl MarmotAppRuntime {
         client_token: String,
     ) -> Result<(MediaUploadResult, Option<crate::LocalSendAcceptance>), AppError> {
         validate_client_token(&client_token)?;
-        let reply_to = if request.send {
-            capture_media_reply(&request.message_tags)?
+        let (reply_to, token_guard) = if request.send {
+            let reply_to = capture_media_reply(&request.message_tags)?;
+            let guard = self
+                .preflight_media_client_token(account, group, &client_token)
+                .await?;
+            (reply_to, Some(guard))
         } else {
-            None
+            (None, None)
         };
         let runtime = self.clone();
         let account = account.to_owned();
         let group = group.clone();
         tokio::spawn(async move {
+            let _token_guard = token_guard;
             let send = request.send;
             request.send = false;
             let caption = request.caption.clone();
@@ -113,10 +175,12 @@ impl MarmotAppRuntime {
 
     /// File-backed twin of [`Self::upload_media_with_client_token`]. Snapshots
     /// and ciphertext are prepared from `source_path` before any PUT; nothing
-    /// is admitted until every upload completed. Cancellation observed before
-    /// admission starts prevents publication and releases optional staging;
-    /// once admission starts it is not interruptible, and the existing durable
-    /// queue then owns delivery (including uncertain-delivery recovery).
+    /// is admitted until every upload completed. When `send` is set, rejects an
+    /// already-bound, rejected, or in-flight `client_token` before staging or
+    /// uploading. Cancellation observed before admission starts prevents
+    /// publication and releases optional staging; once admission starts it is
+    /// not interruptible, and the existing durable queue then owns delivery
+    /// (including uncertain-delivery recovery).
     pub async fn upload_media_files_with_client_token(
         &self,
         account: &str,
@@ -127,15 +191,20 @@ impl MarmotAppRuntime {
     ) -> Result<(MediaUploadResult, Option<crate::LocalSendAcceptance>), AppError> {
         validate_client_token(&client_token)?;
         control.check()?;
-        let reply_to = if request.send {
-            capture_media_reply(&request.message_tags)?
+        let (reply_to, token_guard) = if request.send {
+            let reply_to = capture_media_reply(&request.message_tags)?;
+            let guard = self
+                .preflight_media_client_token(account, group, &client_token)
+                .await?;
+            (reply_to, Some(guard))
         } else {
-            None
+            (None, None)
         };
         let runtime = self.clone();
         let account = account.to_owned();
         let group = group.clone();
         tokio::spawn(async move {
+            let _token_guard = token_guard;
             let send = request.send;
             request.send = false;
             let caption = request.caption.clone();
