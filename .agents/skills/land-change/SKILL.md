@@ -383,8 +383,8 @@ Classify a failure by the job that failed, not by who opened the PR: a team
 PR labelled `ci:apple` or `ci:full` builds and tests Rust like an external
 one.
 
-**A static job** (`PR signatures`, `Classify CI changes`, `Rust format`,
-`Rust audit`: all an unlabelled team PR runs) compiles no Rust, so a failure
+**A static job** (`PR signatures`, `Classify CI changes`, `PR commit trailers`,
+`Rust format`, `Rust audit`: all an unlabelled team PR runs) compiles no Rust, so a failure
 is a signature, formatting, static-contract, trailer, or `cargo-audit`
 problem. Run the failing command locally (`cargo fmt --all --check`, the
 `just` gate the job names, `cargo --locked audit`), fix it, redo step 2 for

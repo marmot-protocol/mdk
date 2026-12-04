@@ -321,6 +321,25 @@ jobs:
           path: ${{ runner.temp }}/c-abi.diff
           if-no-files-found: error
 
+  pr-trailers:
+    name: PR commit trailers
+    # Run separately from `changes` so draft `ci:apple` / `ci:full` stand-in PRs
+    # (opened before local review) and external PRs still receive test results
+    # while `Required CI` blocks merge until all trailers pass.
+    if: needs.changes.outputs.ci_mode != 'warm'
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
       - name: PR commit trailers
         # Enforce Local-Checks, Local-Review, Release-Impact, and changelog
         # consistency on every PR; require `just dependents-nextest` in
@@ -330,7 +349,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CI_MODE: ${{ steps.mode.outputs.ci_mode }}
+          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
@@ -2128,6 +2147,7 @@ jobs:
     needs:
       - signatures
       - changes
+      - pr-trailers
       - rust-format
       - rust-audit
       - terminal-harness-installers
@@ -2159,7 +2179,7 @@ jobs:
       # A full run selects every job, so a skip there means a broken condition
       # rather than an unaffected lane. External/fork PRs and `ci:full` PRs must
       # be full runs; team PRs in fast mode must still pass signatures, changes,
-      # rust-format, and rust-audit.
+      # pr-trailers, rust-format, and rust-audit.
       - name: Require every selected core CI job to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -2190,6 +2210,7 @@ jobs:
               jq --exit-status --arg apple "$APPLE_OPT_IN" --arg c "${RUN_C:-false}" '
                 .signatures.result == "success"
                 and .changes.result == "success"
+                and .["pr-trailers"].result == "success"
                 and .["rust-format"].result == "success"
                 and .["rust-audit"].result == "success"
                 and ($c != "true" or .["c-smoke"].result == "success")

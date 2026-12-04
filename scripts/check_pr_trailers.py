@@ -29,11 +29,15 @@ PR cross-checks (against the branch's merge-base with `base`):
     section requires `Release-Impact: minor`.
   - Any added or modified `changelog.d/<slug>.md` with other sections forbids
     `Release-Impact: none`.
+  - Automated Bisect Agent reverts (`Local-Review: exempt (automated bisect
+    revert of <sha>)`) keep `Release-Impact: none` even when reverting a commit
+    that added or restored a `changelog.d/<slug>.md` fragment.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -224,6 +228,9 @@ def validate_range(root: Path, base: str, head: str) -> tuple[str | None, list[s
     errors.extend(validate_local_review(trailers.get("local-review")))
     impact, impact_errors = validate_release_impact(trailers.get("release-impact"))
     errors.extend(impact_errors)
+    is_bisect_revert = bool(
+        BISECT_REVERT_REVIEW.match((trailers.get("local-review") or "").strip())
+    )
 
     # Cross-check changelog.d/ fragments added or modified since the branch point
     # (merge-base), using -z so non-ASCII paths are never Git-quoted or skipped.
@@ -244,7 +251,7 @@ def validate_range(root: Path, base: str, head: str) -> tuple[str | None, list[s
                 f"{rel_path}: invalid changelog fragment ({'; '.join(parse_errors)})"
             )
             continue
-        if impact is None:
+        if impact is None or is_bisect_revert:
             continue
         if "Breaking changes" in sections and impact != "minor":
             errors.append(
@@ -299,12 +306,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    in_gha = os.environ.get("GITHUB_ACTIONS") == "true"
+
     try:
         impact, errors = validate_range(args.root, args.base, args.head)
         dependents_errors = validate_dependents_tests(args.root, args.base, args.head)
     except subprocess.CalledProcessError as exc:
         msg = f"pr-trailers: failed to inspect {args.base}..{args.head}: {exc}"
-        print(f"::error title=PR trailers::{msg}")
+        if in_gha:
+            print(f"::error title=PR trailers::{msg}")
         print(msg, file=sys.stderr)
         return 1
 
@@ -312,10 +322,13 @@ def main(argv: list[str] | None = None) -> int:
     enforced = list(errors) + ([] if args.advisory_dependents else dependents_errors)
 
     for err in warnings:
-        print(f"::warning title=PR trailers::{err}")
+        if in_gha:
+            print(f"::warning title=PR trailers::{err}")
+        print(f"pr-trailers: warning: {err}", file=sys.stderr)
     if enforced:
         for err in enforced:
-            print(f"::error title=PR trailers::{err}")
+            if in_gha:
+                print(f"::error title=PR trailers::{err}")
             print(f"pr-trailers: {err}", file=sys.stderr)
         return 1
 

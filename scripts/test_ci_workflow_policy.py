@@ -396,6 +396,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         passed = {
             "signatures": {"result": "success"},
             "changes": {"result": "success"},
+            "pr-trailers": {"result": "success"},
             "rust-format": {"result": "success"},
             "rust-audit": {"result": "success"},
             "ios-account-clippy": {"result": "success"},
@@ -424,6 +425,8 @@ class MergeGatePolicyTests(unittest.TestCase):
             ("pull_request", "fast", "true", "false", failed, False),
             ("pull_request", "fast", "true", "false", {**skipped, "signatures": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "changes": {"result": "skipped"}}, False),
+            ("pull_request", "fast", "true", "false", {**skipped, "pr-trailers": {"result": "skipped"}}, False),
+            ("pull_request", "fast", "true", "false", {**skipped, "pr-trailers": {"result": "failure"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-format": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-audit": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-audit": {"result": "failure"}}, False),
@@ -483,7 +486,10 @@ class MergeGatePolicyTests(unittest.TestCase):
 
     def test_requires_selected_c_job(self):
         script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
-        needs = {name: {"result": "success"} for name in ("signatures", "changes", "rust-format", "rust-audit")}
+        needs = {
+            name: {"result": "success"}
+            for name in ("signatures", "changes", "pr-trailers", "rust-format", "rust-audit")
+        }
         for selected, result, expected in (
             ("false", "skipped", True),
             ("true", "skipped", False),
@@ -1662,9 +1668,15 @@ sha256sum() { shasum -a 256 "$@"; }
 
     def test_pr_trailer_contract_and_enforced_step_resolve_pr_refs(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        changes = workflow.split("\n  changes:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
+        changes = workflow.split("\n  changes:\n", 1)[1].split("\n  pr-trailers:\n", 1)[0]
+        pr_trailers = workflow.split("\n  pr-trailers:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
         rust_format = workflow.split("\n  rust-format:\n", 1)[1].split("\n  rust-audit:\n", 1)[0]
         self.assertIn("fetch-depth: 0", changes)
+        self.assertNotIn("PR commit trailers", changes)
+        self.assertIn("needs: changes", pr_trailers)
+        self.assertIn("if: needs.changes.outputs.ci_mode != 'warm'", pr_trailers)
+        self.assertIn("fetch-depth: 0", pr_trailers)
+        self.assertIn("if: github.event_name == 'pull_request'", pr_trailers)
         self.assertIn("run: python3 scripts/test_check_pr_trailers.py", rust_format)
 
         script = workflow_step("ci.yml", "PR commit trailers")
@@ -1724,6 +1736,7 @@ sha256sum() { shasum -a 256 "$@"; }
                 cwd=repo,
                 env={
                     **os.environ,
+                    "GITHUB_ACTIONS": "true",
                     "EVENT_NAME": "pull_request",
                     "BASE_SHA": base_sha,
                     "HEAD_SHA": head_sha,
@@ -1757,8 +1770,8 @@ sha256sum() { shasum -a 256 "$@"; }
                     run = subprocess.run(
                         ["bash", "-c", script],
                         cwd=repo,
-                        env={**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base_sha,
-                             "HEAD_SHA": crate_head, "CI_MODE": mode},
+                        env={**os.environ, "GITHUB_ACTIONS": "true", "EVENT_NAME": "pull_request",
+                             "BASE_SHA": base_sha, "HEAD_SHA": crate_head, "CI_MODE": mode},
                         capture_output=True,
                         text=True,
                     )
@@ -1777,8 +1790,8 @@ sha256sum() { shasum -a 256 "$@"; }
                     run = subprocess.run(
                         ["bash", "-c", script],
                         cwd=repo,
-                        env={**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base_sha,
-                             "HEAD_SHA": bad_head, "CI_MODE": mode},
+                        env={**os.environ, "GITHUB_ACTIONS": "true", "EVENT_NAME": "pull_request",
+                             "BASE_SHA": base_sha, "HEAD_SHA": bad_head, "CI_MODE": mode},
                         capture_output=True,
                         text=True,
                     )
@@ -1802,8 +1815,8 @@ sha256sum() { shasum -a 256 "$@"; }
                     run = subprocess.run(
                         ["bash", "-c", script],
                         cwd=repo,
-                        env={**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base_sha,
-                             "HEAD_SHA": mismatch_head, "CI_MODE": mode},
+                        env={**os.environ, "GITHUB_ACTIONS": "true", "EVENT_NAME": "pull_request",
+                             "BASE_SHA": base_sha, "HEAD_SHA": mismatch_head, "CI_MODE": mode},
                         capture_output=True,
                         text=True,
                     )
