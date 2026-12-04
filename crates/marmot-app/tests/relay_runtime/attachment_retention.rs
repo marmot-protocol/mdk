@@ -136,7 +136,7 @@ async fn genuine_outgoing_upload_is_local_after_confirmed_send_and_restart() {
             })
         );
         if token_send {
-            check_failed_token_admission_releases_upload(&reopened, &group, &blossom).await;
+            check_reused_token_fails_before_upload(&reopened, &group, &blossom).await;
         }
         reopened.shutdown_and_close().await.unwrap();
         // Execute reads in a fresh native process while this fixture ledger remains alive.
@@ -240,9 +240,9 @@ fn fixture_bodies() -> Vec<Vec<u8>> {
     ]
 }
 
-/// A token conflict after PUT releases its unowned upload, and the next
-/// upload stages and completes without any download.
-async fn check_failed_token_admission_releases_upload(
+/// A reused token fails fast before PUT, and the next upload stages and
+/// completes without any download.
+async fn check_reused_token_fails_before_upload(
     runtime: &MarmotAppRuntime,
     group: &GroupId,
     blossom: &MockBlossom,
@@ -267,11 +267,11 @@ async fn check_failed_token_admission_releases_upload(
             .await
             .is_err()
     );
-    assert_eq!(blossom.ledger.puts.load(Ordering::SeqCst), before + 1);
+    assert_eq!(blossom.ledger.puts.load(Ordering::SeqCst), before);
     let mut request = request();
     request.send = false;
     assert!(runtime.upload_media("alice", group, request).await.is_ok());
-    assert_eq!(blossom.ledger.puts.load(Ordering::SeqCst), before + 2);
+    assert_eq!(blossom.ledger.puts.load(Ordering::SeqCst), before + 1);
     assert_eq!(blossom.ledger.gets.load(Ordering::SeqCst), 0);
     assert_eq!(blossom.ledger.heads.load(Ordering::SeqCst), 0);
 }

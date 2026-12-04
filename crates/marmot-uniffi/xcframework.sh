@@ -89,7 +89,7 @@ cd "$WORKSPACE_DIR"
 
 if [[ "$MODE" == native ]]; then
   rustup target add "$2"
-  cargo build --locked --release --timings -p "$CRATE_NAME" --target "$2" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$2" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
   exit 0
 fi
 
@@ -97,7 +97,7 @@ if [[ "$MODE" == generate ]]; then
   rm -rf "$BUILD_DIR/swift"
   mkdir -p "$BUILD_DIR/swift"
   echo "==> Building host dylib (used for binding generation)"
-  cargo build --locked --release --timings -p "$CRATE_NAME" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
   cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \
@@ -117,13 +117,13 @@ if [[ "$MODE" == all ]]; then
   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
   echo "==> Building host dylib (used for binding generation)"
-  cargo build --locked --release --timings -p "$CRATE_NAME" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Building iOS device target (aarch64-apple-ios)"
-  cargo build --locked --release --timings -p "$CRATE_NAME" --target aarch64-apple-ios ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings -p "$CRATE_NAME" --target aarch64-apple-ios --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Building iOS simulator target (aarch64-apple-ios-sim)"
-  cargo build --locked --release --timings -p "$CRATE_NAME" --target aarch64-apple-ios-sim ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  cargo rustc --locked --release --timings -p "$CRATE_NAME" --target aarch64-apple-ios-sim --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Swift bindings"
   cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \

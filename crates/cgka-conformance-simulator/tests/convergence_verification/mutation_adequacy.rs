@@ -19,29 +19,23 @@ async fn every_targeted_semantic_mutation_is_killed() {
 }
 
 #[tokio::test]
-async fn lifecycle_and_output_mutants_start_from_shared_baseline_observations() {
+async fn every_sentinel_starts_from_expected_baseline_observation() {
     let expected = [
+        (SemanticMutation::SelectorComparisonOrder, "witnessed"),
+        (SemanticMutation::WitnessSenderEpochDeduplication, "deeper"),
+        (SemanticMutation::AppWitnessAdmissionRemoval, "witnessed"),
+        (SemanticMutation::CutoffBoundaryAdmission, "exact-boundary"),
+        (
+            SemanticMutation::FrozenMemberPersistence,
+            "phase:Frozen:durable:Some(2):staged:Some(2)",
+        ),
         (
             SemanticMutation::SchedulerDeadlineRearm,
             "phase:Collecting:frozen:None",
         ),
-        (
-            // A losing branch inside the rewind horizon is still adoptable, so
-            // its output is parked rather than withdrawn. Either way it must
-            // never read `Accepted`, which is the mutant.
-            SemanticMutation::OutputInvalidation,
-            "DeferredLosingEligibleBranch",
-        ),
-        (SemanticMutation::PublicationAcknowledgement, "pending:2->0"),
-        (
-            SemanticMutation::RetainedHistoryExpirationBoundary,
-            "Accepted",
-        ),
-        (
-            SemanticMutation::GroupProfileProjection,
-            "expectation_failures:none",
-        ),
+        (SemanticMutation::PublicationAcknowledgement, "pending:1->0"),
     ];
+    assert_eq!(expected.len(), SemanticMutation::ALL.len());
     for (mutation, baseline) in expected {
         assert_eq!(
             run_mutation_sentinel(mutation).await.baseline_observation,

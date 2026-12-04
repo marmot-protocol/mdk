@@ -872,7 +872,7 @@ impl<S: StorageProvider> Engine<S> {
         // reach refuses the creation here, before its canonical write; the
         // cleanup guard removes the MLS group (mdk#2334).
         if let Some(check) = welcome_check
-            && let Some(size_class) = check.oversized_welcome(&welcomes).await
+            && let Some(size_class) = check.oversized_welcome(&welcomes)
         {
             return Err(EngineError::EventTooLarge {
                 artifact: cgka_traits::OversizedArtifact::Welcome,

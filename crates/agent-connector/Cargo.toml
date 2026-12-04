@@ -5,9 +5,11 @@ version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# Its unit tests run in the library's test binary (see lib.rs).
 [[bin]]
 name = "wn-agent"
 path = "src/bin/wn-agent.rs"
+test = false
 
 [dependencies]
 agent-control.workspace = true
@@ -32,6 +34,7 @@ zeroize.workspace = true
 storage-sqlite = { workspace = true, features = ["test-support"] }
 nostr-relay-builder.workspace = true
 tempfile.workspace = true
+workspace-hack.workspace = true
 
 [features]
 app-performance-telemetry = ["marmot-app/app-performance-telemetry"]

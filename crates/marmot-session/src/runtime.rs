@@ -63,13 +63,14 @@ use crate::key_package::{
 };
 use crate::routing::{
     StaticTransportRouting, TransportRoutingPolicy, publish_target_group_id, publish_target_kind,
-    publish_target_relay_urls,
+    publish_target_relay_urls, size_check_endpoints,
 };
 use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
     GroupAuthorityView, HydrationProgress, IngestEffects, KeyPackageMetadata,
     KeyPackageRequirements, PublishWork, QueuedIntentRef, SessionConfig, SessionEffects,
     SessionError, SessionOpenTimings, SessionResult, WelcomeHold, WelcomeWithdrawal,
+    key_package_recipients,
 };
 use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
@@ -4238,16 +4239,21 @@ where
 
     /// A founder's Welcome that fits none of the relays its publish would
     /// reach refuses the create before anything is written, with
-    /// `EngineError::EventTooLarge` (mdk#2334).
+    /// `EngineError::EventTooLarge` (mdk#2334). Those relays' limits are
+    /// warmed first, so the check inside the create waits on nothing
+    /// (mdk#3499).
     pub async fn prepare_create_group_with_optional_app_components_and_audit_context(
         &mut self,
         request: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        self.warm_size_check_limits(None, &key_package_recipients(&request.members))
+            .await;
         let sealer = Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
-            adapter: &self.adapter,
+            limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
         };
@@ -4274,9 +4280,12 @@ where
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        self.warm_size_check_limits(None, &key_package_recipients(&request.members))
+            .await;
         let sealer = Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
-            adapter: &self.adapter,
+            limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
         };
@@ -4332,6 +4341,7 @@ where
     }
 
     pub async fn send(&mut self, intent: SendIntent) -> AccountResult<AccountDeviceEffects> {
+        self.warm_invite_size_limits(&intent).await;
         let disposition_group = match &intent {
             SendIntent::AppMessage { group_id, .. } => Some(group_id.clone()),
             _ => None,
@@ -4383,6 +4393,7 @@ where
         context: AuditEventContext,
         origin: SendOrigin,
     ) -> AccountResult<AccountDeviceEffects> {
+        self.warm_invite_size_limits(&intent).await;
         let disposition_group = match &intent {
             SendIntent::AppMessage { group_id, .. } => Some(group_id.clone()),
             _ => None,
@@ -4468,12 +4479,13 @@ where
         // Only an invite: other commits that carry Welcomes (recovery, own
         // devices) keep their own handling of a Welcome that cannot be sent.
         let invite = matches!(intent, SendIntent::Invite { .. });
+        self.warm_invite_size_limits(&intent).await;
         let session_effects = self.send_session_intent(intent, context, origin).await?;
         let prepared = self.classify_prepared_session_send(session_effects).await?;
         let PreparedSessionSend::Commit(commit) = prepared else {
             return Ok(prepared);
         };
-        if invite && let Some((message_id, refusal)) = self.oversized_invite(&commit).await {
+        if invite && let Some((message_id, refusal)) = self.oversized_invite(&commit) {
             // This invite will never get a fanout. Retain its sealed ids for
             // the refusal audit, then retire the rows with the commit.
             if let Some(seals) = self.prepared_welcome_seals.remove(&commit.pending) {
@@ -4499,7 +4511,7 @@ where
     /// The commit's id and the oversized artifact when an invite must be
     /// refused before its commit is published (mdk#2334); see
     /// [`Self::oversized_invite_events`].
-    async fn oversized_invite(
+    fn oversized_invite(
         &self,
         prepared: &PreparedSessionCommit,
     ) -> Option<(cgka_traits::MessageId, InviteRefusal)> {
@@ -4515,9 +4527,7 @@ where
                 }
                 _ => None,
             })?;
-        let refusal = self
-            .oversized_invite_events(commit, &prepared.welcomes)
-            .await?;
+        let refusal = self.oversized_invite_events(commit, &prepared.welcomes)?;
         Some((commit.id.clone(), refusal))
     }
 
@@ -4525,42 +4535,66 @@ where
     /// relays' known limits, or a Welcome fits none of its invitee's inbox
     /// relays'. A relay with no known limit fits; one the adapter would never
     /// send to does not count. A direct invite and a queued one the drain
-    /// prepared are both judged here, before the commit is published.
-    ///
-    /// The future is boxed in this plain function so a caller's poll frame
-    /// holds only the box; see [`refuse_too_large`].
-    #[inline(never)]
+    /// prepared are both judged here, before the commit is published, by the
+    /// limits warmed before the command (mdk#3499).
     fn oversized_invite_events(
         &self,
         commit: &TransportMessage,
         welcomes: &[TransportMessage],
-    ) -> Pin<Box<impl Future<Output = Option<InviteRefusal>>>> {
-        Box::pin(async move {
-            // A commit or Welcome without a route fails when it is published.
-            let target = self.routing.publish_target(commit).ok()?;
-            let adapter = &self.adapter;
-            if let Some(size_class) = adapter.size_class_over_known_limits(commit, &target).await {
-                return Some(InviteRefusal::from(OversizedEvent {
-                    artifact: OversizedArtifact::Commit,
-                    size_class,
-                }));
-            }
-            // The same check a founding create runs on its Welcomes.
-            let welcome_sizes = WelcomeSizes {
-                adapter,
-                routing: &self.routing,
-                sealer: self.session.sealer.as_ref(),
-            };
-            let oversized_welcomes = welcome_sizes.oversized_welcomes(welcomes).await;
-            let (_, size_class) = oversized_welcomes.first()?.clone();
-            Some(InviteRefusal {
-                oversized: OversizedEvent {
-                    artifact: OversizedArtifact::Welcome,
-                    size_class,
-                },
-                oversized_welcomes: oversized_welcomes.into_iter().collect(),
+    ) -> Option<InviteRefusal> {
+        // A commit or Welcome without a route fails when it is published.
+        let target = self.routing.publish_target(commit).ok()?;
+        let limits = self.adapter.event_size_limits();
+        // An event the adapter cannot measure is judged by its publish.
+        let size_class = |message: &TransportMessage, target: &TransportPublishTarget| {
+            limits.size_class_over(self.adapter.event_len(message)?, target)
+        };
+        if let Some(size_class) = size_class(commit, &target) {
+            return Some(InviteRefusal::from(OversizedEvent {
+                artifact: OversizedArtifact::Commit,
+                size_class,
+            }));
+        }
+        let oversized_welcomes: Vec<_> = welcomes
+            .iter()
+            .filter_map(|welcome| {
+                let target = self.routing.publish_target(welcome).ok()?;
+                Some((welcome.id.clone(), size_class(welcome, &target)?))
             })
+            .collect();
+        let (_, size_class) = oversized_welcomes.first()?.clone();
+        Some(InviteRefusal {
+            oversized: OversizedEvent {
+                artifact: OversizedArtifact::Welcome,
+                size_class,
+            },
+            oversized_welcomes: oversized_welcomes.into_iter().collect(),
         })
+    }
+
+    /// Warm the event limits a size check of `recipients`' Welcomes, and of
+    /// the commit to `group_id` that adds them, reads (mdk#3499). Awaited
+    /// before the command, so the check inside it waits on nothing. A failed
+    /// lookup leaves its limit unknown, which admits the event.
+    async fn warm_size_check_limits(&self, group_id: Option<&GroupId>, recipients: &[MemberId]) {
+        let endpoints = size_check_endpoints(&self.routing, group_id, recipients);
+        if !endpoints.is_empty() {
+            self.adapter.warm_event_limits(&endpoints).await;
+        }
+    }
+
+    /// [`Self::warm_size_check_limits`] for an invite; no other intent is
+    /// checked for size.
+    async fn warm_invite_size_limits(&self, intent: &SendIntent) {
+        if let SendIntent::Invite {
+            group_id,
+            key_packages,
+            ..
+        } = intent
+        {
+            self.warm_size_check_limits(Some(group_id), &key_package_recipients(key_packages))
+                .await;
+        }
     }
 
     /// Split a prepared send into its commit and its sealed Welcomes. Bind
@@ -4824,6 +4858,9 @@ where
         // before the targeted lookup so this same scheduled pass can resume
         // those exact frozen bytes instead of waiting for another wake.
         let _ = self.session.ensure_group_hydrated(group_id)?;
+        // A queued invite this pass drains is checked for size.
+        let invitees = self.session.queued_invitees(group_id)?;
+        self.warm_size_check_limits(Some(group_id), &invitees).await;
         // Retry the group's already-frozen transport events before producing
         // any newer convergence work. This preserves send order and ensures a
         // scheduled outbound wake actually drives the exact retained bytes.
@@ -5235,7 +5272,7 @@ where
     pub fn group_maintenance_rows(&self) -> AccountResult<GroupMaintenanceRows> {
         let mut rows = GroupMaintenanceRows::default();
         let mut names_an_evolution = false;
-        for fanout in self.session.transport_fanouts()? {
+        for fanout in self.session.group_transport_fanouts()? {
             names_an_evolution |= fanout.evolution_id.is_some();
             if let Some(group_id) = fanout.group_id.clone() {
                 rows.fanouts.entry(group_id).or_default().push(fanout);
@@ -6683,7 +6720,7 @@ where
         // is, before its commit is published: one whose commit or Welcome
         // fits none of its relays is retired unsent (mdk#2334).
         if self.session.pending_is_queued_invite(pending)?
-            && let Some(refusal) = self.oversized_invite_events(&commit, &welcomes).await
+            && let Some(refusal) = self.oversized_invite_events(&commit, &welcomes)
         {
             self.note_sealing_commit(pending);
             self.queued_seal_refusals.insert(
@@ -9710,72 +9747,27 @@ fn transport_retry_delay_ms(target: &TransportFanoutTarget, now_ms: u64) -> Opti
     }))
 }
 
-/// The failure of an invite refused before its commit was published because
-/// an artifact of it fits none of its relays' known limits (mdk#2334).
-/// Welcomes judged against the relays their publish would reach: each by the
-/// target the routing policy resolves for it, and the adapter's own endpoint
-/// rule for that target (mdk#2334).
-struct WelcomeSizes<'a, A, R> {
-    adapter: &'a A,
+/// A founding create's Welcomes judged against the relays their publish
+/// would reach: each by the inbox target the routing policy resolves for its
+/// recipient, and the adapter's endpoint rule and cached limits for that
+/// target (mdk#2334, mdk#3499).
+struct WelcomeSizes<'a, R> {
+    limits: &'a dyn cgka_traits::EventSizeLimits,
     routing: &'a R,
     sealer: &'a dyn InboxSealer,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-impl<A, R> WelcomeSizeCheck for WelcomeSizes<'_, A, R>
-where
-    A: TransportAdapter,
-    R: TransportRoutingPolicy,
-{
-    async fn oversized_welcome(
+impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
+    fn oversized_welcome(
         &self,
         welcomes: &[OutboundWelcome],
     ) -> Option<cgka_traits::EventSizeClass> {
-        for welcome in welcomes {
+        welcomes.iter().find_map(|welcome| {
             // A Welcome without a route fails when it is published.
-            let Ok(target) = self.routing.inbox_target(&welcome.recipient) else {
-                continue;
-            };
-            let event_len = self.sealer.sealed_welcome_len(welcome);
-            if let Some(size_class) = self
-                .adapter
-                .size_class_over_event_len(event_len, &target)
-                .await
-            {
-                return Some(size_class);
-            }
-        }
-        None
-    }
-}
-
-impl<A, R> WelcomeSizes<'_, A, R>
-where
-    A: TransportAdapter,
-    R: TransportRoutingPolicy,
-{
-    /// Each of `welcomes` that fits none of its inbox relays' known limits,
-    /// with its size class, in order.
-    async fn oversized_welcomes(
-        &self,
-        welcomes: &[TransportMessage],
-    ) -> Vec<(cgka_traits::MessageId, cgka_traits::EventSizeClass)> {
-        // A Welcome without a route fails when it is published.
-        let checks = welcomes.iter().filter_map(|welcome| {
-            let target = self.routing.publish_target(welcome).ok()?;
-            Some(async move {
-                self.adapter
-                    .size_class_over_known_limits(welcome, &target)
-                    .await
-                    .map(|size_class| (welcome.id.clone(), size_class))
-            })
-        });
-        futures::future::join_all(checks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+            let target = self.routing.inbox_target(&welcome.recipient).ok()?;
+            self.limits
+                .size_class_over(self.sealer.sealed_welcome_len(welcome), &target)
+        })
     }
 }
 

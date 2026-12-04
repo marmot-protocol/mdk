@@ -122,17 +122,6 @@ impl RouteLifecycleStateV1 {
             .map(|branch| branch.id);
         self
     }
-
-    /// Deliberately inconsistent rule used only by mutation adequacy. It
-    /// terminalizes whatever provisional result a volatile route observed
-    /// rather than reconsidering the complete durable branch set.
-    pub(crate) fn settle_with_terminal_provisional_winner(mut self) -> Self {
-        if self.volatile_route.is_some() {
-            self.canonical_winner = self.volatile_provisional_winner;
-            return self;
-        }
-        self.settle()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -247,8 +236,9 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
             "reference_convergence::evaluate",
             "Models canonical selection and dispositions but not the production route that admitted the input.",
         ),
-        mutation_sentinel: AssuranceOwnerV1::covered(
-            "cutoff_boundary_admission and output_invalidation",
+        mutation_sentinel: AssuranceOwnerV1::partial(
+            "cutoff_boundary_admission and app_witness_admission_removal",
+            "Covers cutoff boundary eligibility and app-witness admission in cgka_engine::convergence; message_processor/ingest.rs input filtering and app output invalidation do not have local mutation sentinels.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "convergence-committer-selected/v1, convergence-witness-selected/v1, cross-route-own-commit-recovery/v1, and cross-route-retained-history-recovery/v1",
@@ -263,8 +253,9 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
             "reference_convergence::evaluate and lifecycle_model",
             "Selection and frozen-pass lifecycle are modeled separately; route equivalence is not yet a modeled transition.",
         ),
-        mutation_sentinel: AssuranceOwnerV1::covered(
-            "selector_comparison_order and frozen_member_persistence",
+        mutation_sentinel: AssuranceOwnerV1::partial(
+            "selector_comparison_order, witness_sender_epoch_deduplication, app_witness_admission_removal, cutoff_boundary_admission, and frozen_member_persistence",
+            "Selector rules exercise cgka_engine::convergence::select_canonical_branch and lifecycle rules exercise Stateright LifecycleModel; distributed_convergence.rs pass orchestration relies on integration suites and does not yet have a verified direct code-mutation gate.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-own-commit-recovery/v1, cross-route-retained-history-recovery/v1, stored convergence restart properties, convergence-chaos/v1, incumbent_committer_defers_to_deeper_convergence_branch, and rival_win_leaves_displaced_own_commit_reconsiderable",
@@ -279,8 +270,9 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
             "reference_convergence dependency closure and dispositions",
             "The symbolic model does not execute OpenMLS checkpoint or retained-anchor replay.",
         ),
-        mutation_sentinel: AssuranceOwnerV1::covered(
-            "retained_history_expiration_boundary and frozen_member_persistence",
+        mutation_sentinel: AssuranceOwnerV1::partial(
+            "frozen_member_persistence",
+            "Covers durable frozen-revision persistence in Stateright LifecycleModel; openmls_projection.rs checkpoint and materialization branches do not have a local mutation sentinel.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-own-commit-recovery/v1, cross-route-retained-history-recovery/v1, openmls_replay_probe, and replay-budget repair tests",
@@ -295,8 +287,9 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
             "lifecycle_model unequal-history transitions",
             "The model represents unequal input sets but not the production retained-relay query and replay route.",
         ),
-        mutation_sentinel: AssuranceOwnerV1::covered(
-            "retained_history_expiration_boundary and witness_sender_epoch_deduplication",
+        mutation_sentinel: AssuranceOwnerV1::partial(
+            "witness_sender_epoch_deduplication and cutoff_boundary_admission",
+            "Covers witness deduplication and cutoff eligibility in cgka_engine::convergence; retained-relay query and replay branches in message_processor/ingest.rs and openmls_projection.rs do not have a local mutation sentinel or verified direct code-mutation gate yet.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-retained-history-recovery/v1, retained-relay history equality, and chat-journey/v1 offline profile",
@@ -308,8 +301,9 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
         production_sites: CRASH_RESTART_RECOVERY_SITES,
         adopted_rule: "Durable candidate membership and frozen revision survive restart while volatile route hints and staged replay state do not define the result.",
         reference_model: AssuranceOwnerV1::covered("lifecycle_model crash and restart transitions"),
-        mutation_sentinel: AssuranceOwnerV1::covered(
-            "frozen_member_persistence and scheduler_deadline_rearm",
+        mutation_sentinel: AssuranceOwnerV1::partial(
+            "frozen_member_persistence, scheduler_deadline_rearm, and publication_acknowledgement",
+            "Lifecycle sentinels exercise Stateright LifecycleModel and publication acknowledgement exercises EngineHarnessSubject; production restart paths in engine.rs and distributed_convergence.rs are tested directly rather than mutated in-crate.",
         ),
         campaign: AssuranceOwnerV1::partial(
             "cross-route-own-commit-recovery/v1, cross-route-retained-history-recovery/v1, durable-phase kill matrix, and stored convergence restart properties",
@@ -323,7 +317,10 @@ pub const DECISION_ROUTE_INVENTORY: &[DecisionRouteInventoryEntryV1] = &[
         reference_model: AssuranceOwnerV1::covered(
             "reference_convergence application dispositions",
         ),
-        mutation_sentinel: AssuranceOwnerV1::covered("output_invalidation"),
+        mutation_sentinel: AssuranceOwnerV1::gap(
+            "none (synthetic output_invalidation sentinel retired)",
+            "Application-disposition mutability relies on scenario-input ledgers and regression tests rather than a local mutation sentinel or verified direct code-mutation gate.",
+        ),
         campaign: AssuranceOwnerV1::partial(
             "scenario-input ledgers and bidirectional decryptability probes, including both cross-route recovery regressions",
             "Selected and losing commits plus post-settlement probe traffic are accounted for; sender-visible application invalidation during branch replacement remains open.",

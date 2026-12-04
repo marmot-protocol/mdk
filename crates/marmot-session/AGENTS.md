@@ -171,7 +171,7 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
     publishes nothing and records no failure, since that Welcome is in flight.
     A confirmed recovery Welcome also waits while its native origin is `ConvergenceDeferred`: keep its exact bytes,
     watch and retry fanout, including across reopen and missed events. Only terminal origin loss retires that debt;
-    native re-adoption can make it owed again under its original deadline. `tests/runtime/hydrated_welcome.rs` owns
+    native re-adoption can make it owed again under its original deadline. `tests/session/runtime/hydrated_welcome.rs` owns
     encrypted recovery continuation, unrelated-group cancellation, parked retry retention and terminal pruning.
   - `runtime/welcome_outcomes.rs` — the sender's view of each outbound Welcome's delivery (mdk#1706). Never store a
     Welcome's state: `welcome_delivery_outcomes` derives it on every read from the engine's stored row
@@ -215,9 +215,9 @@ It must not own MLS internals, transport event parsing, SQLCipher key derivation
   engine and `SystemWallClock` and `OsEntropy` from `cgka_traits`. Persist wall-clock values and sampled jitter;
   use monotonic time only for in-process windows and timeouts.
 
-Tests: `tests/runtime.rs` plus `tests/runtime/` (frozen fanout, KeyPackage generator upgrade, component migration,
+Tests: `tests/session/runtime.rs` plus `tests/session/runtime/` (frozen fanout, KeyPackage generator upgrade, component migration,
 multi-device Welcome delivery, Welcome withdrawal, staged and owed Welcome delivery), and the session's
-`tests/session_lifecycle.rs` and `tests/nostr_stack.rs` (including `tests/nostr_stack/chaos.rs`).
+`tests/session/session_lifecycle.rs` and `tests/session/nostr_stack.rs` (including `tests/session/nostr_stack/chaos.rs`).
 
 ## Rules
 

@@ -254,12 +254,30 @@ class ClassifyCiChangesTests(unittest.TestCase):
         for path, lane in [
             ("integrations/hermes/marmot/adapter.py", "run_hermes"),
             ("scripts/hermes_marmot_deterministic_e2e.sh", "run_hermes"),
+            ("Dockerfile.hermes-marmot", "run_hermes"),
+            ("scripts/hermes_marmot_container_entrypoint.sh", "run_hermes"),
             ("integrations/openclaw/marmot/src/index.ts", "run_openclaw"),
             ("integrations/openclaw/marmot/README.md", "run_openclaw"),
+            ("Dockerfile.openclaw-marmot", "run_openclaw"),
+            ("scripts/openclaw_marmot_container_entrypoint.sh", "run_openclaw"),
         ]:
             with self.subTest(path=path):
                 selected = {key for key, run in classify([path]).items() if run}
                 self.assertEqual(selected, {lane})
+
+    def test_docker_compose_selects_both_plugin_lanes_without_binary_rebuild(self) -> None:
+        result = classify(["docker-compose.yml"])
+        self.assertEqual(
+            {lane for lane, run in result.items() if run},
+            {"run_hermes", "run_openclaw"},
+        )
+
+    def test_sanitizers_nightly_workflow_skips_specialist_and_plugin_lanes(self) -> None:
+        result = classify([".github/workflows/sanitizers-nightly.yml"])
+        self.assertEqual(
+            {lane for lane, run in result.items() if run},
+            {"run_full", "run_binaries"},
+        )
 
     def test_shared_control_contract_preserves_plugin_checks(self) -> None:
         for path in [
@@ -280,6 +298,24 @@ class ClassifyCiChangesTests(unittest.TestCase):
         self.assertFalse(lanes["run_hermes"])
         self.assertFalse(lanes["run_openclaw"])
         self.assertFalse(lanes["run_installers"])
+
+    def test_fuzz_paths_run_full_and_skip_unrelated_specialist_lanes(self) -> None:
+        for path in [
+            "fuzz/src/lib.rs",
+            "fuzz/corpus/nostr_peeler/seeds/01_valid_group_event.bin",
+            ".github/workflows/fuzz-nightly.yml",
+        ]:
+            with self.subTest(path=path):
+                lanes = classify([path])
+                self.assertTrue(lanes["run_full"])
+                self.assertTrue(lanes["run_binaries"])
+                self.assertFalse(lanes["run_c"])
+                self.assertFalse(lanes["run_conformance"])
+                self.assertFalse(lanes["run_ios"])
+                self.assertFalse(lanes["run_formal"])
+                self.assertFalse(lanes["run_hermes"])
+                self.assertFalse(lanes["run_openclaw"])
+                self.assertFalse(lanes["run_installers"])
 
     def test_empty_or_manual_classification_fails_open_to_full_ci(self) -> None:
         self.assertTrue(all(classify([]).values()))

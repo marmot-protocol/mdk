@@ -682,12 +682,14 @@ The main public types, for writing tests against the crate:
   histories, freeze/settle, crash/restart, temporary resource failure, administrative progress, and losing-branch joiner
   repair, and emits a minimal assumption-labeled starvation trace whose action kinds are drift-checked against committed
   Scenario IR.
-- `mutation_adequacy` — eleven simulator-only single-rule mutants with minimal deterministic witnesses, covering
-  selector order, witness dedup/admission, cutoff, frozen state, scheduler re-arm, invalidation, publication ack,
-  retention boundary, group-profile projection, and provisional-winner terminalization, without compiling mutation
-  switches into production. Lifecycle mutants run through the shared Rust transition model; publication
-  acknowledgement runs through an independent reference subject; the profile mutant runs the production-shaped engine
-  vector and changes only its app-facing projection.
+- `mutation_adequacy` — seven surviving single-rule sentinels over minimal deterministic witnesses covering
+  selector order, witness dedup/admission, cutoff boundary, frozen state, scheduler re-arm, and publication
+  acknowledgement, without compiling mutation switches into production. The selector sentinels run directly against
+  `cgka_engine::convergence::{select_canonical_branch, is_branch_eligible}` paired with reference-model checks;
+  lifecycle sentinels run through the executable Stateright `LifecycleModel`; and publication acknowledgement runs
+  through `EngineHarnessSubject` against real SQLite-backed clients. A standalone scheduled `cargo-mutants`
+  workflow is defined in `.github/workflows/sanitizers-nightly.yml` (not yet cited as active assurance evidence until
+  verified green).
 - `route_assurance` — machine-readable inventory of every production decision route and its independent model,
   mutation, and campaign ownership. Partial coverage and gaps stay explicit, and a green campaign cannot silently close
   a recorded counterexample. The human mirror is [`CONVERGENCE_ROUTE_MATRIX.md`](CONVERGENCE_ROUTE_MATRIX.md).

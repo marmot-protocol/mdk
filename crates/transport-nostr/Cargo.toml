@@ -34,3 +34,4 @@ url.workspace = true
 nostr-relay-builder.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
+workspace-hack.workspace = true

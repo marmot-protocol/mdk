@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -246,8 +248,15 @@ class PackagingPolicyTests(unittest.TestCase):
             "Cargo.lock",
             "integrations/hermes/marmot/**",
             "integrations/openclaw/marmot/**",
+            "docker-compose.yml",
+            "Dockerfile.hermes-marmot",
+            "Dockerfile.openclaw-marmot",
+            "scripts/hermes_marmot_container_entrypoint.sh",
+            "scripts/openclaw_marmot_container_entrypoint.sh",
         ):
             self.assertIn(f"- {expected_path}", pr_block)
+        self.assertIn("bash -n scripts/hermes_marmot_container_entrypoint.sh", wn_agent)
+        self.assertIn("bash -n scripts/openclaw_marmot_container_entrypoint.sh", wn_agent)
         for excluded_crate in ("crates/cgka-engine/**", "crates/marmot-app/**", "crates/storage-sqlite/**"):
             self.assertNotIn(excluded_crate, pr_block)
         self.assertIn(
@@ -1467,11 +1476,18 @@ class RunnerEvidenceTests(unittest.TestCase):
 
     def test_evidence_write_error_preserves_the_command_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
+            stdout_buf = io.BytesIO()
+            stdout = io.TextIOWrapper(stdout_buf, encoding="utf-8")
+            stderr = io.StringIO()
             with unittest.mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
                 with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("No space left on device")):
-                    code = ci_runner.run("full-disk", [sys.executable, "-c",
-                                                  "print('command failure evidence'); raise SystemExit(37)"])
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        code = ci_runner.run("full-disk", [sys.executable, "-c",
+                                                      "print('command failure evidence'); raise SystemExit(37)"])
+            stdout.flush()
             self.assertEqual(code, 37)
+            self.assertIn("command failure evidence", stdout_buf.getvalue().decode("utf-8"))
+            self.assertIn("CI evidence write failed: No space left on device", stderr.getvalue())
             outcome = json.loads(next((Path(tmp) / "mdk-ci-reports").glob("full-disk-*.json")).read_text())
             self.assertEqual(outcome["exit_code"], 37)
 
@@ -2147,6 +2163,193 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                     env={**os.environ, "OVERALL": doc["overall"]},
                 )
                 self.assertEqual(gate.returncode == 0, gate_ok)
+
+
+class SanitizersNightlyPolicyTests(unittest.TestCase):
+    def test_sanitizers_nightly_is_scheduled_read_only_and_no_rust_cache(self) -> None:
+        workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
+        trigger = workflow.split("\npermissions:\n", 1)[0]
+        self.assertIn("\n  schedule:\n", trigger)
+        self.assertIn("\n  workflow_dispatch:\n", trigger)
+        self.assertNotIn("pull_request:", trigger)
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertEqual(len(re.findall(r"(?m)^ +[a-z-]+: write$", workflow)), 0)
+        self.assertNotIn("secrets.", workflow)
+        # Deliberately omit Rust build caches here; ./.github/actions/setup-odin
+        # caches only the checksum-pinned Odin archive on master.
+        self.assertNotIn("Swatinem/rust-cache", workflow)
+        self.assertNotIn("actions/cache", workflow)
+        self.assertIn("./.github/actions/setup-odin", workflow)
+        self.assertIn("cargo-nextest@0.9.132", workflow)
+        self.assertIn("cargo-mutants@26.2.0", workflow)
+        self.assertIn('-- "${nextest_args[@]}"', workflow)
+
+        files = re.findall(r"(?m)^\s+file:\s+(\S+)$", workflow)
+        filters = re.findall(r'(?m)^\s+nextest_filter:\s+"([^"]+)"$', workflow)
+        self.assertEqual(len(files), 5)
+        self.assertEqual(len(filters), 5)
+        for rel_path in files:
+            with self.subTest(file=rel_path):
+                self.assertTrue((ROOT / rel_path).is_file(), f"missing mutant target {rel_path}")
+
+
+def _parse_workflow_yaml(paths: list[Path]) -> None:
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        for path in paths:
+            try:
+                loaded = yaml.safe_load(path.read_text())
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{path}: expected top-level YAML mapping")
+        return
+
+    ruby = shutil.which("ruby")
+    if ruby is None:
+        raise RuntimeError(
+            "workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH"
+        )
+    script = """
+require "yaml"
+abort("expected at least one path") if ARGV.empty?
+ARGV.each do |path|
+  count = 0
+  Psych.parse_stream(File.read(path)) do |doc|
+    count += 1
+    unless doc.is_a?(Psych::Nodes::Document) && doc.children.first.is_a?(Psych::Nodes::Mapping)
+      abort "#{path}: expected top-level YAML mapping"
+    end
+  end
+  abort "#{path}: empty YAML stream" if count == 0
+end
+"""
+    proc = subprocess.run(
+        [ruby, "-e", script, *(str(p) for p in paths)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise ValueError(detail)
+
+
+class WorkflowYamlSyntaxTests(unittest.TestCase):
+    def test_all_github_workflows_parse_as_valid_yaml_mappings(self) -> None:
+        workflows = sorted(
+            [
+                *(ROOT / ".github/workflows").glob("*.yml"),
+                *(ROOT / ".github/workflows").glob("*.yaml"),
+            ]
+        )
+        self.assertTrue(workflows, "expected workflow files under .github/workflows")
+        _parse_workflow_yaml(workflows)
+
+    def test_workflow_yaml_parser_rejects_misindented_step_inside_run_block(self) -> None:
+        bad_workflow = textwrap.dedent(
+            """\
+            name: broken
+            on: workflow_dispatch
+            jobs:
+              pack:
+                runs-on: ubuntu-latest
+                steps:
+                  - name: Build
+                    run: |
+                      set -euo pipefail
+                      echo "building"
+
+                  - name: Check OpenClaw container entrypoint syntax
+                    run: bash -n scripts/openclaw_marmot_container_entrypoint.sh
+                      cat > manifest.json <<EOF
+                      {
+                        "name": "openclaw-marmot-plugin"
+                      }
+                      EOF
+                      ( cd pkg && pnpm pack )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.yml"
+            bad_path.write_text(bad_workflow)
+            with self.assertRaises(ValueError):
+                _parse_workflow_yaml([bad_path])
+
+    def test_workflow_yaml_parser_normalizes_pyyaml_error_to_value_error(self) -> None:
+        class FakeYAMLError(Exception):
+            pass
+
+        class FakeYamlModule:
+            YAMLError = FakeYAMLError
+
+            @staticmethod
+            def safe_load(_content: str) -> object:
+                raise FakeYAMLError("mapping values are not allowed here")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.yml"
+            bad_path.write_text("name: broken\n")
+            with unittest.mock.patch.dict(sys.modules, {"yaml": FakeYamlModule}):
+                with self.assertRaises(ValueError):
+                    _parse_workflow_yaml([bad_path])
+
+
+class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
+    def test_fuzz_nightly_workflow_enforces_least_privilege_bounds_and_no_secrets(self):
+        workflow = (ROOT / ".github/workflows/fuzz-nightly.yml").read_text()
+        self.assertNotIn("pull_request:", workflow)
+        self.assertIn("  schedule:", workflow)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("write", workflow)
+        self.assertIn("timeout-minutes: 15", workflow)
+        self.assertIn("          save-if: false", workflow)
+        self.assertIn("          shared-key: rust-test", workflow)
+        self.assertIn("--jobs 2", workflow)
+        self.assertIn("retention-days: 7", workflow)
+        # Ensure dispatch inputs stay bound in env rather than interpolated in shell scripts,
+        # and reports/reproducers are staged and privacy-checked before entering $upload_root.
+        run_section = workflow.split("- name: Replay corpora and run bounded targets offline", 1)[1]
+        shell_body = run_section.split("run: |", 1)[1].split("\n      - name:", 1)[0]
+        run_net_isolated_block = shell_body.split("run_net_isolated() {", 1)[1].split("}\n", 1)[0]
+        self.assertIn("sudo -n unshare --net", run_net_isolated_block)
+        self.assertNotIn("${{", shell_body)
+        self.assertIn("target_max_seconds=60", shell_body)
+        self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
+        self.assertIn(
+            'run_net_isolated timeout "$((target_max_seconds + 10))" ./target/debug/marmot-fuzz fuzz',
+            shell_body,
+        )
+        self.assertIn("run_net_isolated timeout 45 ./target/debug/marmot-fuzz minimize", shell_body)
+        isolated_cmds = set()
+        for raw_line in shell_body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = re.search(r"\./target/debug/marmot-fuzz\s+(replay|fuzz|minimize)\b", stripped)
+            if match:
+                self.assertRegex(
+                    stripped,
+                    r'^(?:if\s+)?run_net_isolated\s+timeout\s+(?:"[^"]+"|\S+)\s+\./target/debug/marmot-fuzz\s+(replay|fuzz|minimize)\b',
+                    f"expected network isolation wrapper on fuzz command: {stripped}",
+                )
+                isolated_cmds.add(match.group(1))
+        self.assertEqual(isolated_cmds, {"replay", "fuzz", "minimize"})
+        self.assertIn("--probe-timeout-seconds 10", shell_body)
+        self.assertIn("--max-evals 64", shell_body)
+        self.assertIn("--max-seconds 35", shell_body)
+        self.assertIn('"$artifact_root/staged/reports"', shell_body)
+        self.assertIn('"$artifact_root/staged/reproducers"', shell_body)
+        self.assertNotIn('--report-out "$upload_root', shell_body)
+        self.assertNotIn('--report-out "${upload_root}', shell_body)
+        self.assertNotIn('--output "$upload_root', shell_body)
+        self.assertNotIn('--output "${upload_root}', shell_body)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ determinism, reachability, interaction-coverage, and promotion checks when addin
 - **File:** `app_runtime_journeys/main.rs`
   - **Owns:** Basic public app acceptance journeys and the explicit slow 1,024-message public catch-up gates,
     including the extra-epoch released-object replay regression (#1721),
-    also selected by the dedicated required public recovery CI job with production policy.
+    also selected by the nightly `public-app-catchup` job in `.github/workflows/simulator-nightly.yml` with production policy (not Required CI).
     Real local relay, SQLCipher roots, exact public payload/state checks, post-change messaging, and restart
     persistence. See `../APP_PATH_COVERAGE.md` for replay and evidence commands.
     `support/recovery_scorecard.rs` holds the large-account recovery scorecard: it asserts recovery correctness

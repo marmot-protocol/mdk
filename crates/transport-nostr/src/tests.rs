@@ -7628,11 +7628,85 @@ impl RelayEventLimits for KnownLimits {
         endpoint: &TransportEndpoint,
         _event_bytes: usize,
     ) -> Option<usize> {
+        self.cached_max_event_bytes(endpoint)
+    }
+
+    fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
         self.0
             .iter()
             .find(|(known, _)| known == endpoint)
             .map(|(_, limit)| *limit)
     }
+}
+
+/// [`KnownLimits`] whose cache learns a limit only when it is looked up, as
+/// a relay document is (mdk#3499).
+struct LookedUpLimits {
+    known: KnownLimits,
+    cached: StdMutex<Vec<(TransportEndpoint, usize)>>,
+}
+
+#[async_trait]
+impl RelayEventLimits for LookedUpLimits {
+    async fn max_event_bytes(
+        &self,
+        endpoint: &TransportEndpoint,
+        event_bytes: usize,
+    ) -> Option<usize> {
+        let limit = self.known.max_event_bytes(endpoint, event_bytes).await?;
+        self.cached.lock().unwrap().push((endpoint.clone(), limit));
+        Some(limit)
+    }
+
+    fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        KnownLimits(self.cached.lock().unwrap().clone()).cached_max_event_bytes(endpoint)
+    }
+}
+
+/// mdk#3499: the cached limits know only what a warm-up looked up. Before it
+/// an event over every relay's limit is admitted, as with unknown limits;
+/// after it the same event fits none of them. Nothing is sent either way.
+#[tokio::test]
+async fn the_cached_limits_know_what_the_warm_up_looked_up() {
+    let over: Vec<_> = (0..2)
+        .map(|n| TransportEndpoint(format!("wss://over-{n}.example")))
+        .collect();
+    let client = Arc::new(SizeRefusingClient::default());
+    let relay_plane = MarmotRelayPlane::new(Some(Duration::from_secs(30)), client.clone());
+    let adapter = relay_plane
+        .account_adapter(MemberId::new(vec![0xA1; 32]), client.clone())
+        .with_event_limits(Arc::new(LookedUpLimits {
+            known: KnownLimits(
+                over.iter()
+                    .map(|endpoint| (endpoint.clone(), 100))
+                    .collect(),
+            ),
+            cached: StdMutex::default(),
+        }));
+    let message = welcome_message();
+    let TransportEnvelope::Welcome { recipient } = message.envelope.clone() else {
+        panic!("a gift wrap is a Welcome");
+    };
+    let inbox = TransportPublishTarget::Inbox {
+        recipient,
+        endpoints: over.clone(),
+    };
+    let event_len = adapter.event_len(&message).unwrap();
+
+    assert_eq!(
+        adapter
+            .event_size_limits()
+            .size_class_over(event_len, &inbox),
+        None
+    );
+    adapter.warm_event_limits(&over).await;
+    assert_eq!(
+        adapter
+            .event_size_limits()
+            .size_class_over(event_len, &inbox),
+        Some(cgka_traits::EventSizeClass::of_bytes(event_len))
+    );
+    assert!(client.sent_to.lock().unwrap().is_empty());
 }
 
 /// Accepts the event everywhere except at relays that refuse it for size,
@@ -8063,8 +8137,8 @@ async fn the_size_preflight_counts_every_relay_a_publish_can_reach() {
     ] {
         assert_eq!(
             adapter
-                .size_class_over_known_limits(&message, &target)
-                .await,
+                .event_size_limits()
+                .size_class_over(adapter.event_len(&message).unwrap(), &target),
             expected,
             "{target:?}"
         );
@@ -8157,11 +8231,7 @@ async fn the_size_preflight_judges_the_relays_publish_reaches() {
         reached.append(&mut client.sent_to.lock().unwrap());
         reached.sort();
         reached.dedup();
-        let mut judged = adapter
-            .relay_plane
-            .inner
-            .relay_safety
-            .reachable_publish_endpoints(&target);
+        let mut judged = adapter.event_size_limits().publish_endpoints(&target);
         judged.sort();
         assert_eq!(judged, reached, "{target:?}");
     }

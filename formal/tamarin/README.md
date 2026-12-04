@@ -23,36 +23,51 @@ boundary of this convergence model.
 
 ## Scope
 
-The v0 model is intentionally abstract. It does not model MLS internals, transport timestamps, relay receipts, Nostr
-event ids, or OpenMLS serialization. It models only the convergence boundary:
+The v0 model is an intentionally abstract, **closed-fixture, zero-adversary**
+rule-composition model (pinned at MDK `e9ff4bf6f907740a88a1ffede141ae50101fbbe2`).
+It has zero `In`/`Out` network/adversary rules and does not model MLS
+internals, cryptographic signatures, transport timestamps, relay receipts,
+Nostr event ids, or OpenMLS serialization. Instead, scenario initializers
+supply bounded candidate sets, pre-computed symbolic scores, branch eligibility,
+quorum bounds, and retained anchors, and the rules check deterministic
+composition at the convergence boundary:
 
 - two honest clients see the same valid candidate set,
 - those clients may enumerate the candidate pair in different orders,
 - the engine loads a convergence policy before selecting or applying a branch,
 - a deterministic policy chooses one branch,
 - a branch outside policy evidence cannot be selected,
-- witness quorum can only act through a bounded override rule.
-- score comparison follows the same priority order as the Rust conformance selector.
-- branches beyond the rewind horizon are ineligible even when they have higher raw depth.
-- the retained anchor is computed from the loaded policy's rewind value.
-- a branch at or after an available retained anchor can be replayed from that anchor.
-- a missing retained anchor reports `MissingRetainedAnchor` and does not apply any canonical branch.
-- a commit older than the retained anchor is invalidated with `BeyondAnchor` and is never selected or applied.
-- accepted app messages become application-visible only after their canonical branch is applied.
-- app messages tied only to a losing branch are invalidated and never delivered as normal application output.
-- duplicate app witnesses from the same sender in the same epoch do not inflate witness score.
+- witness quorum can only act through a bounded override rule,
+- score comparison follows the same priority order as the Rust conformance selector,
+- branches beyond the rewind horizon are ineligible even when they have higher raw depth,
+- a branch at or after an available retained anchor can be replayed from that anchor,
+- a missing retained anchor reports `MissingRetainedAnchor` and does not apply any canonical branch,
+- a commit older than the retained anchor is invalidated with `BeyondAnchor` and is never selected or applied,
+- accepted app messages become application-visible only after their canonical branch is applied,
+- app messages tied only to a losing branch are invalidated and never delivered as normal application output,
 - stale rewind status is derived from retained anchor, branch fork epoch, rewind distance, configured limit, and the
-  distance ordering fact.
-- outbound intents are queued while convergence is syncing and released after the settlement gate opens.
-- three-branch candidate sets converge even when clients enumerate branches in different orders.
-- reordered, duplicated, and delayed delivery after peeling does not change canonical selection, duplicate the logical
-  pending input, or duplicate app output/disposition emission.
-- late withheld commits published after the retained anchor are rejected when their rewind distance exceeds policy.
+  distance ordering fact,
+- outbound intents are queued while convergence is syncing and released after the settlement gate opens,
+- three-branch candidate sets converge when one branch dominates both alternatives across pairwise derivations,
+- reordered, duplicated, and delayed delivery after peeling must normalize all pending inputs before releasing candidate
+  views to selection and never duplicate the logical pending input or app output/disposition emission,
+- late withheld commits published after the retained anchor are rejected when their rewind distance exceeds policy,
 - bounded generator seed cases preserve the expected selection reason.
 
 The starting model is [`distributed_convergence_v0.spthy`](distributed_convergence_v0.spthy). Bounded generated-family
 seeds live in [`policy_cases.json`](policy_cases.json). The Rust selector test and the Tamarin seed-rule generator both
 read that file.
+
+### Closed-Fixture Boundary
+
+Because `distributed_convergence_v0.spthy` models closed scenarios with
+initializer-supplied `Score`, `Eligible`, `QuorumMet`, `BoostAllowed`, and
+anchor facts (rather than deriving scores numerically from raw commits or
+exposing inputs to a Dolev-Yao adversary), it proves internal rule-composition
+and disposition handoffs under those bounded premises—not numeric score
+calculation, duplicate-witness counting, or adversarial wire attacks (those
+are owned by `crates/cgka-engine/src/convergence.rs` and
+`crates/cgka-conformance-simulator`).
 
 ## Targets
 
@@ -258,15 +273,15 @@ that is a model gap.
 
 ## Proof Inventory
 
-Every v0 lemma belongs to exactly one verification category:
+Every v0 lemma (74 total: 50 universal + 24 `exists-trace`) belongs to exactly one verification category:
 
 | Category | Lemmas |
 | --- | --- |
-| Agreement and selector safety | `same_input_set_converges`, `selected_branches_are_eligible`, `selected_branches_require_loaded_policy`, `effective_depth_selection_requires_score_order`, `quorum_tie_selection_requires_quorum_and_bound`, `witness_score_selection_requires_score_order`, `priority_tie_selection_requires_preceding_equality_and_lower_priority`, `committer_tie_selection_requires_preceding_equality_and_lower_committer`, `digest_tie_selection_requires_lower_digest`, `opponent_ineligible_selection_requires_stale_opponent`, `duplicate_witness_dedupe_selection_uses_distinct_sender_epochs`, `three_branch_selection_requires_dominance`, `generated_bounded_case_selection_matches_expected_reason`, `no_conflicting_better_for_same_run` |
-| Lifecycle and application-output safety | `applied_branch_requires_prior_selection`, `accepted_app_output_requires_applied_branch`, `application_visible_requires_accepted_app_output`, `losing_app_invalidation_requires_applied_different_branch`, `invalidated_apps_are_never_application_visible`, `app_invalidation_disposition_requires_invalidation`, `invalidated_dispositions_are_never_application_visible`, `accepted_app_output_once_per_client_app`, `app_invalidation_disposition_once_per_app`, `welcome_acceptance_requires_matching_commit_context`, `commit_after_welcome_requires_prior_welcome`, `welcome_replayed_commit_does_not_select_branch`, `welcome_replayed_commit_does_not_detect_fork`, `fork_detection_requires_prior_local_commit`, `accepted_proposal_requires_applied_consuming_branch`, `deferred_proposal_requires_applied_different_branch`, `deferred_proposal_requires_eligible_losing_branch`, `dropped_proposal_requires_applied_ineligible_branch`, `dropped_proposals_are_never_accepted`, `queued_outbound_requires_syncing`, `released_queued_outbound_requires_prior_queue`, `syncing_outbound_is_never_published_directly`, `settled_publish_requires_lifecycle_stable_state` |
-| Delivery safety | `released_delayed_input_requires_prior_delay`, `delivery_pending_input_requires_delivery_observation`, `delivery_pending_input_is_deduplicated`, `duplicate_delivery_requires_prior_pending_input`, `delivery_reordered_clients_select_same_branch`, `delivery_losing_app_never_application_visible` |
-| Retained-history safety | `computed_anchor_requires_loaded_policy_rewind`, `retained_anchor_replay_requires_available_anchor_and_policy`, `missing_retained_anchor_requires_missing_snapshot_and_policy`, `missing_retained_anchor_does_not_apply`, `beyond_anchor_invalidation_requires_source_before_anchor`, `beyond_anchor_invalidated_commits_are_never_selected`, `beyond_anchor_invalidated_commits_are_never_applied`, `stale_rewind_is_derived_from_anchor_and_distance`, `stale_branches_are_never_selected`, `late_withheld_rejection_requires_publish_after_anchor_and_stale` |
-| Executability and bounded-case coverage | `quorum_override_executable`, `raw_depth_lead_executable`, `witness_score_tie_executable`, `digest_tie_executable`, `stale_rewind_executable`, `duplicate_witness_dedupe_executable`, `outbound_queue_release_executable`, `outbound_settled_publish_executable`, `three_branch_permutation_executable`, `withheld_published_after_anchor_executable`, `retained_anchor_within_horizon_executable`, `missing_retained_anchor_executable`, `beyond_anchor_invalidated_executable`, `commit_application_app_output_executable`, `welcome_before_commit_handoff_executable`, `own_commit_fork_handoff_executable`, `proposal_canonical_consumption_executable`, `delivery_order_robustness_executable`, `generated_quorum_override_executable`, `generated_quorum_capped_by_depth_executable`, `generated_depth_priority_executable`, `generated_witness_priority_executable`, `generated_priority_tie_executable`, `generated_committer_tie_executable`, `generated_digest_priority_executable` |
+| Agreement and selector safety | `same_input_set_converges`, `selected_branches_are_eligible`, `selected_branches_require_loaded_policy`, `effective_depth_selection_requires_score_order`, `quorum_tie_selection_requires_quorum_and_bound`, `witness_score_selection_requires_score_order`, `priority_tie_selection_requires_preceding_equality_and_lower_priority`, `committer_tie_selection_requires_preceding_equality_and_lower_committer`, `digest_tie_selection_requires_lower_digest`, `opponent_ineligible_selection_requires_stale_opponent`, `three_branch_selection_requires_dominance`, `generated_bounded_case_selection_matches_expected_reason`, `no_conflicting_better_for_same_run` |
+| Lifecycle and application-output safety | `applied_branch_requires_prior_selection`, `accepted_app_output_requires_applied_branch`, `losing_app_invalidation_requires_applied_different_branch`, `invalidated_apps_are_never_application_visible`, `app_invalidation_disposition_requires_invalidation`, `invalidated_dispositions_are_never_application_visible`, `accepted_app_output_once_per_client_app`, `app_invalidation_disposition_once_per_app`, `welcome_acceptance_requires_matching_commit_context`, `commit_after_welcome_requires_prior_welcome`, `welcome_replayed_commit_does_not_select_branch`, `welcome_replayed_commit_does_not_detect_fork`, `fork_detection_requires_prior_local_commit`, `accepted_proposal_requires_applied_consuming_branch`, `deferred_proposal_requires_applied_different_branch`, `dropped_proposal_requires_applied_ineligible_branch`, `dropped_proposals_are_never_accepted`, `queued_outbound_requires_syncing`, `released_queued_outbound_requires_prior_queue`, `syncing_outbound_is_never_published_directly`, `settled_publish_requires_lifecycle_stable_state` |
+| Delivery safety | `released_delayed_input_requires_prior_delay`, `delivery_pending_input_requires_delivery_observation`, `delivery_pending_input_is_deduplicated`, `duplicate_delivery_requires_prior_pending_input`, `delivery_reordered_clients_select_same_branch`, `delivery_selection_requires_normalized_pending_inputs`, `delivery_losing_app_never_application_visible` |
+| Retained-history safety | `retained_anchor_replay_requires_available_anchor_and_policy`, `missing_retained_anchor_requires_missing_snapshot_and_policy`, `missing_retained_anchor_does_not_apply`, `beyond_anchor_invalidation_requires_source_before_anchor`, `beyond_anchor_invalidated_commits_are_never_selected`, `beyond_anchor_invalidated_commits_are_never_applied`, `stale_rewind_is_derived_from_anchor_and_distance`, `stale_branches_are_never_selected`, `late_withheld_rejection_requires_publish_after_anchor_and_stale` |
+| Executability and bounded-case coverage | `quorum_override_executable`, `raw_depth_lead_executable`, `witness_score_tie_executable`, `digest_tie_executable`, `stale_rewind_executable`, `outbound_queue_release_executable`, `outbound_settled_publish_executable`, `three_branch_permutation_executable`, `withheld_published_after_anchor_executable`, `retained_anchor_within_horizon_executable`, `missing_retained_anchor_executable`, `beyond_anchor_invalidated_executable`, `commit_application_app_output_executable`, `welcome_before_commit_handoff_executable`, `own_commit_fork_handoff_executable`, `proposal_canonical_consumption_executable`, `delivery_order_robustness_executable`, `generated_quorum_override_executable`, `generated_quorum_capped_by_depth_executable`, `generated_depth_priority_executable`, `generated_witness_priority_executable`, `generated_priority_tie_executable`, `generated_committer_tie_executable`, `generated_digest_priority_executable` |
 
 The inventory classifies proof scope; it is not a coverage claim for clocks, restart, durable pass generations,
 fairness, resource exhaustion, or unbounded self-update traffic.

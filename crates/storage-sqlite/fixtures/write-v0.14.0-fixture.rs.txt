@@ -1,0 +1,242 @@
+//! Deterministic real-writer fixture generator for `account-v0.14.0.sql`.
+//!
+//! Run inside a checkout of tag `v0.14.0` (`3fb4b4759ac676b0c21c4c3527074866c9fa4c89`):
+//! ```sh
+//! cargo run --offline --locked -p storage-sqlite --example write_fixture -- \
+//!     <encrypted-out.sqlite> <plain-out.sqlite>
+//! sqlite3 <plain-out.sqlite> .dump > crates/storage-sqlite/fixtures/account-v0.14.0.sql
+//! ```
+//! Key used for the encrypted write pass: `SqlCipherKey::raw([0x14; 32])`.
+
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use cgka_traits::capabilities::GroupCapabilities;
+use cgka_traits::group::{Group, Member, ProtocolProfile};
+use cgka_traits::storage::GroupStorage as _;
+use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+use media_store::{Category, MediaStore};
+use sha2::{Digest, Sha256};
+use storage_sqlite::{
+    AttachmentKeepMedia, AvatarFileImage, AvatarImageFormat, AvatarPublication, LocalSubmission,
+    SqlCipherHardening, SqlCipherKey, SqliteAccountStorage, SqliteMediaCatalog,
+    StoredAccountGroup, StoredAccountState, StoredAppEvent, StoredEpochBackfillIntent,
+    StoredEpochStallEvidence, StoredMessageDraftAttachment, open_hardened_sqlcipher,
+};
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let enc_path = PathBuf::from(args.next().expect("encrypted sqlite output path"));
+    let plain_path = PathBuf::from(args.next().expect("plaintext sqlite output path"));
+    assert!(args.next().is_none(), "expected <enc_path> <plain_path>");
+
+    if let Some(parent) = enc_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    if let Some(parent) = plain_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let _ = std::fs::remove_file(&enc_path);
+    let _ = std::fs::remove_file(&plain_path);
+
+    let key = SqlCipherKey::raw([0x14; 32]);
+    let store = SqliteAccountStorage::open_encrypted(&enc_path, &key).unwrap();
+    assert_eq!(store.migration_summary().0, 116);
+
+    let group_bytes = [0x14_u8; 16];
+    let group_id = GroupId::new(group_bytes.to_vec());
+    let group_hex = hex::encode(group_bytes);
+    let local_member_hex = "11".repeat(32);
+    let peer_member_hex = "22".repeat(32);
+
+    store
+        .put_group(&Group {
+            id: group_id.clone(),
+            name: "v0.14.0 Fixture Chat".to_owned(),
+            description: "Synthetic real-writer v0.14.0 era account".to_owned(),
+            epoch: EpochId(3),
+            members: vec![
+                Member {
+                    id: MemberId::new([0x11; 32].to_vec()),
+                    credential: b"cred-alice-v014".to_vec(),
+                },
+                Member {
+                    id: MemberId::new([0x22; 32].to_vec()),
+                    credential: b"cred-bob-v014".to_vec(),
+                },
+            ],
+            required_capabilities: GroupCapabilities::default(),
+            protocol_profile: ProtocolProfile::Current,
+            removed: false,
+            unrecoverable: false,
+            disbanded: None,
+            join_epoch: EpochId(1),
+            local_copy_install_epoch: EpochId(1),
+            local_copy_welcome_created_at: None,
+        })
+        .unwrap();
+
+    use cgka_traits::storage::MessageStorage as _;
+    store
+        .put_ingress_dedup_marker(&MessageId::new([0xD4; 32].to_vec()))
+        .unwrap();
+    store
+        .put_processed_transport_id(&group_id, &MessageId::new([0xE4; 32].to_vec()))
+        .unwrap();
+
+    let app = store.app_storage();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "v014-account".to_owned(),
+            seen_events: vec!["a1".repeat(32)],
+            last_transport_timestamp: Some(1_770_000_100),
+            groups: vec![StoredAccountGroup {
+                group_id_hex: group_hex.clone(),
+                endpoint: "wss://relay.example".to_owned(),
+                profile_name: "v0.14.0 Fixture Chat".to_owned(),
+                profile_description: "Synthetic v0.14.0 era chat".to_owned(),
+                image_hash_hex: String::new(),
+                image_key_hex: String::new(),
+                image_nonce_hex: String::new(),
+                image_upload_key_hex: String::new(),
+                image_media_type: None,
+                admin_keys_hex: local_member_hex.clone(),
+                archived: false,
+                pending_confirmation: false,
+                member_count: Some(2),
+                direct_member_ids_hex: Some(vec![local_member_hex.clone(), peer_member_hex.clone()]),
+                presentation_member_ids_hex: Some(vec![
+                    local_member_hex.clone(),
+                    peer_member_hex.clone(),
+                ]),
+                welcomer_account_id_hex: None,
+                via_welcome_message_id_hex: None,
+                nostr_routing_last_epoch: 3,
+                prior_nostr_routes: Vec::new(),
+                self_membership: Default::default(),
+                components: Vec::new(),
+            }],
+        },
+        64,
+        300,
+    )
+    .unwrap();
+
+    let root_msg_hex = "b1".repeat(32);
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: group_hex.clone(),
+        message_id_hex: root_msg_hex.clone(),
+        source_message_id_hex: None,
+        source_epoch: Some(3),
+        direction: "inbound".to_owned(),
+        sender: peer_member_hex.clone(),
+        plaintext: "hello from v0.14.0".to_owned(),
+        kind: 9,
+        tags: vec![vec!["h".to_owned(), "00".repeat(32)]],
+        recorded_at: 1_770_000_050,
+        received_at: 1_770_000_055,
+        origin_commit_id: None,
+        moderation_grant: false,
+    })
+    .unwrap();
+
+    let no_mentions = |_sender: &str, _tags: &[Vec<String>]| false;
+    app.ensure_chat_list_rows(&local_member_hex, &no_mentions)
+        .unwrap();
+    app.set_chat_pinned(&group_hex, true).unwrap();
+
+    app.save_message_draft(
+        &group_hex,
+        "draft from v0.14.0",
+        Some(&root_msg_hex),
+        &[StoredMessageDraftAttachment {
+            id: "att-v014-1".to_owned(),
+            file_name: "note.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            plaintext: b"synthetic-v014-inline-bytes".to_vec(),
+            dim: Some("16x16".to_owned()),
+            thumbhash: None,
+            duration_seconds: None,
+            waveform_samples: Vec::new(),
+        }],
+    )
+    .unwrap();
+
+    app.insert_local_submission(&LocalSubmission {
+        group_id_hex: group_hex.clone(),
+        client_token: "token-v014-1".to_owned(),
+        message_id_hex: "c1".repeat(32),
+        request_hash: vec![0x01; 32],
+        payload_hash: vec![0x02; 32],
+        payload: Some(b"pending-v014-payload".to_vec()),
+        request_json: Some("{\"kind\":9}".to_owned()),
+        state: 0,
+        outcome_json: None,
+    })
+    .unwrap();
+
+    app.set_attachment_keep_media(AttachmentKeepMedia::OneYear)
+        .unwrap();
+
+    let avatar_ref = app
+        .bind_avatar_source(&peer_member_hex, "https://cdn.example/avatar-v014.png")
+        .unwrap();
+    let avatar_bytes = b"\x89PNG\r\n\x1a\nsynthetic-avatar-v014".to_vec();
+    let avatar_digest: [u8; 32] = Sha256::digest(&avatar_bytes).into();
+    let avatar_file_image =
+        AvatarFileImage::new(avatar_bytes.len() as u64, AvatarImageFormat::Png, 32, 32).unwrap();
+    let avatar_status = app.avatar_status(&avatar_ref, 1_770_000_070).unwrap();
+    let avatar_pub = AvatarPublication::new(
+        app.clone(),
+        avatar_ref,
+        avatar_status.content_revision,
+        avatar_file_image,
+        Some(1_770_010_000),
+    )
+    .unwrap();
+    let media_dir = enc_path.parent().unwrap().join("media-v014");
+    let media_store = MediaStore::new(&media_dir, SqliteMediaCatalog::new(app.clone()));
+    let mut avatar_cursor = Cursor::new(avatar_bytes);
+    media_store
+        .publish(
+            &avatar_pub,
+            Category::Cache,
+            &mut avatar_cursor,
+            avatar_file_image.byte_len(),
+            avatar_digest,
+            1_770_000_080,
+            &|| false,
+        )
+        .unwrap();
+
+    app.record_account_delivery_loss("v014-account", 1, 2, 1_770_000_090)
+        .unwrap();
+    app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+        group_id_hex: group_hex.clone(),
+        stalled_epoch: 2,
+    }])
+    .unwrap();
+    app.record_recovery_evidence(
+        &[StoredEpochStallEvidence {
+            group_id_hex: group_hex,
+            stalled_epoch: 2,
+            fruitless_completions: 1,
+            fruitless_reported: false,
+            last_arm_at_ms: 1_770_000_095,
+        }],
+        1,
+    )
+    .unwrap();
+
+    media_store.close();
+    drop(app);
+    store.close().unwrap();
+
+    let conn = rusqlite::Connection::open(&enc_path).unwrap();
+    open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH DATABASE '{}' AS plain KEY ''; SELECT sqlcipher_export('plain'); DETACH DATABASE plain;",
+        plain_path.display()
+    ))
+    .unwrap();
+}

@@ -611,6 +611,17 @@ impl Marmot {
         let runtime = app.runtime();
         Ok(Arc::new(Self { app, runtime }))
     }
+
+    /// Wrap an already-constructed [`MarmotApp`] (e.g. one configured with an
+    /// offline no-op relay client) for Rust-side boundary tests and fuzzers.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn from_app_for_test(app: MarmotApp) -> Result<Arc<Self>, MarmotKitError> {
+        let tokio_handle = tokio_runtime::handle()?;
+        let _entered = tokio_handle.enter();
+        let runtime = app.runtime();
+        Ok(Arc::new(Self { app, runtime }))
+    }
 }
 
 pub use subscriptions::PresentedChatListSubscription;
@@ -866,3 +877,12 @@ mod tests {
         );
     }
 }
+
+// The `uniffi-bindgen` binary's unit tests run in this library's test binary
+// (with the `cli` feature the binary requires), so it needs no test harness of
+// its own (`test = false` in Cargo.toml).
+#[cfg(all(test, feature = "cli"))]
+// The binary loads `swift_awaits_completion.rs` itself, a second copy here.
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "bin/uniffi-bindgen.rs"]
+mod uniffi_bindgen_bin;

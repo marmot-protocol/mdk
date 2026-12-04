@@ -907,14 +907,13 @@ impl AppClient {
         self.recovery_seam_owed = Some(true);
         self.queue_epoch_gap_handoffs();
         self.refresh_account_recovery().await?;
-        let active_demands = self.has_actionable_recovery_demands(
-            &self
-                .app
-                .account_storage(&self.state.label)?
-                .app_storage()
-                .pending_recovery_demands()?,
-        );
-        self.recovery_seam_owed = Some(self.recovery_owed_given(Some(active_demands)));
+        let demands = self
+            .app
+            .account_storage(&self.state.label)?
+            .app_storage()
+            .pending_recovery_demands()?;
+        let active_demands = self.has_actionable_recovery_demands(&demands);
+        self.recovery_seam_owed = Some(self.recovery_owed_given(Some(&demands)));
         Ok(
             if self.history_recovery.has_buffered_epoch_gap_arms() || active_demands {
                 EpochBackfillRunOutcome::Deferred

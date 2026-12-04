@@ -98,6 +98,13 @@
           "alice",
           "bob"
         ]
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice",
+          "bob"
+        ]
       }
     ]
   },
@@ -140,6 +147,20 @@
     {
       "type": "convergence_decision",
       "selected_tip_epoch": 2
+    },
+    {
+      "type": "clients_exactly_equivalent",
+      "clients": [
+        "alice",
+        "bob"
+      ]
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice",
+        "bob"
+      ]
     }
   ]
 }

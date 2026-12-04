@@ -59,10 +59,10 @@ the cancels to send.
 
 ## Tests
 
-- `tests/vectors.rs`: known answers from `testdata/pairing_vectors.py`, an independent Python implementation, through
+- `tests/pairing/vectors.rs`: known answers from `testdata/pairing_vectors.py`, an independent Python implementation, through
   both state machines, plus the emoji table's digest.
-- `tests/attacks.rs`: each attack the code defends against, shown failing.
-- `tests/lifecycle.rs`: expiry, the rate limit, competing requests and cancellation, plus a bounded generated-schedule
+- `tests/pairing/attacks.rs`: each attack the code defends against, shown failing.
+- `tests/pairing/lifecycle.rs`: expiry, the rate limit, competing requests and cancellation, plus a bounded generated-schedule
   property that interleaves confirmation, replay, cancellation, expiry and unrelated-session traffic through the real
   roles. It checks confirmation authority, withdrawal by immediately delivered cancels and ended-session replay.
   It does not model delayed or lost cancels, durable Welcome delivery or restart.

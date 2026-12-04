@@ -294,6 +294,15 @@ pub(crate) enum RecoveredDelivery {
     },
 }
 
+/// Whether `ingest_received_delivery_once` flushes `refresh_group_routes` and
+/// `save_state` before returning or lets a staged admission batch coalesce
+/// plain-event checkpoints into one flush at batch end (mdk#3941).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryFlush {
+    Immediate,
+    Deferred,
+}
+
 /// What one drain loop saw on the wire.
 ///
 /// `deliveries` counts receives the drain ingested; `skipped` counts those it
@@ -2765,10 +2774,15 @@ impl AppClient {
     ) -> Result<SyncSummary, (SyncSummary, bool, bool, AppError, SyncFailureStage)> {
         // A spilled delivery gets exactly the live path's one ingest attempt.
         let result = self
-            .ingest_received_delivery_once(&delivery, true, InventoryWrite::Immediate)
+            .ingest_received_delivery_once(
+                &delivery,
+                true,
+                InventoryWrite::Immediate,
+                DeliveryFlush::Immediate,
+            )
             .await;
         self.settle_spilled_delivery();
-        result.map(|(summary, _, _)| summary)
+        result.map(|(summary, _, _, _)| summary)
     }
 
     /// Admit one delivery a comparison fetched through the ordinary ingest
@@ -2779,7 +2793,39 @@ impl AppClient {
         delivery: &cgka_traits::TransportDelivery,
         inventory_write: InventoryWrite,
     ) -> Result<(SyncSummary, RecoveredDelivery, Option<InventoryRecord>), AppError> {
-        if self.transport_receipts()?.skips(delivery)? {
+        self.admit_recovered_delivery_with_flush(
+            delivery,
+            inventory_write,
+            DeliveryFlush::Immediate,
+        )
+        .await
+        .map(|(summary, settled, record, _)| (summary, settled, record))
+        .map_err(|(error, _)| error)
+    }
+
+    /// Admit one comparison-fetched delivery with explicit flush control
+    /// (mdk#3941). Returns `(summary, settled, inventory_record, flushed)` on
+    /// success, or `(error, persist_failed)` on failure where `persist_failed`
+    /// indicates `save_state`/`refresh_group_routes` already ran and failed.
+    pub(crate) async fn admit_recovered_delivery_with_flush(
+        &mut self,
+        delivery: &cgka_traits::TransportDelivery,
+        inventory_write: InventoryWrite,
+        flush: DeliveryFlush,
+    ) -> Result<
+        (
+            SyncSummary,
+            RecoveredDelivery,
+            Option<InventoryRecord>,
+            bool,
+        ),
+        (AppError, bool),
+    > {
+        let already_held = self
+            .transport_receipts()
+            .and_then(|mut receipts| receipts.skips(delivery))
+            .map_err(|error| (error, false))?;
+        if already_held {
             let inventory_record = match inventory_write {
                 InventoryWrite::Immediate => {
                     self.record_durable_transport_reconciliation_delivery(delivery);
@@ -2788,30 +2834,70 @@ impl AppClient {
                 InventoryWrite::NativeTurn => transport_reconciliation_record(delivery),
             };
             self.adapter.release_account_delivery(&delivery.message.id);
+            // If an earlier deferred batch failed its flush after recording
+            // seen events in memory, a retry hits `AlreadyHeld` here while the
+            // SQLite `seen_events` save is still pending: report `flushed = false`
+            // so the batch flushes before `settle_staged_recovery_events`.
+            let flushed = !self.has_pending_recovered_batch_save();
             return Ok((
                 SyncSummary::default(),
                 RecoveredDelivery::AlreadyHeld,
                 inventory_record,
+                flushed,
             ));
         }
-        self.ingest_received_delivery_once(delivery, false, inventory_write)
+        self.ingest_received_delivery_once(delivery, false, inventory_write, flush)
             .await
-            .map_err(|(summary, _, _, error, _)| {
+            .map_err(|(summary, _, routes_dirty, error, stage)| {
                 self.pending_applied_sync_summary.merge(summary);
-                error
+                self.pending_runtime_group_subscription_refresh |= routes_dirty;
+                (error, matches!(stage, SyncFailureStage::StatePersist))
             })
     }
 
-    /// Ingest one delivery and checkpoint it. A live delivery (`live_cursor`)
-    /// may also promote the transport cursor with that checkpoint; see
-    /// [`Self::seal_transport_cursor`].
+    /// Whether deferred recovered deliveries still have unsaved seen-event,
+    /// group-projection, frontier-clear, or application-ack state awaiting a
+    /// checkpoint save.
+    pub(crate) fn has_pending_recovered_batch_save(&self) -> bool {
+        self.pending_seen_event_count > 0
+            || !self.pending_group_projection_updates.is_empty()
+            || !self.pending_local_group_deletion_frontier_clears.is_empty()
+            || !self.pending_application_event_acks.is_empty()
+    }
+
+    /// Flush deferred `refresh_group_routes` and `save_state` work accumulated
+    /// by [`DeliveryFlush::Deferred`] deliveries in one staged admission batch.
+    pub(crate) fn flush_recovered_delivery_batch(&mut self) -> Result<(), AppError> {
+        let had_group_updates = !self.pending_group_projection_updates.is_empty();
+        if had_group_updates {
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
+        let refresh = self.refresh_group_routes()?;
+        if !had_group_updates || refresh.state_pruned {
+            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
+        }
+        self.pending_runtime_group_subscription_refresh |= refresh.routing_changed;
+        Ok(())
+    }
+
+    /// Ingest one delivery and optionally checkpoint it. A live delivery
+    /// (`live_cursor`) always flushes and may promote the transport cursor; see
+    /// [`Self::seal_transport_cursor`]. A [`DeliveryFlush::Deferred`] plain
+    /// delivery skips the per-event route refresh and checkpoint save so a
+    /// staged admission batch can flush once at batch end.
     async fn ingest_received_delivery_once(
         &mut self,
         delivery: &cgka_traits::TransportDelivery,
         live_cursor: bool,
         inventory_write: InventoryWrite,
+        flush: DeliveryFlush,
     ) -> Result<
-        (SyncSummary, RecoveredDelivery, Option<InventoryRecord>),
+        (
+            SyncSummary,
+            RecoveredDelivery,
+            Option<InventoryRecord>,
+            bool,
+        ),
         (SyncSummary, bool, bool, AppError, SyncFailureStage),
     > {
         let cursor_before_secs = self.state.last_transport_timestamp;
@@ -2866,87 +2952,99 @@ impl AppClient {
             self.remember_seen_event(event_id);
         }
         let routes_dirty = ingested.routes_dirty;
-        let promote = if live_cursor {
-            self.live_cursor_promotion_ready().await.map_err(|error| {
-                (
-                    summary.clone(),
-                    true,
-                    routes_dirty,
-                    error,
-                    SyncFailureStage::StatePersist,
-                )
-            })?
-        } else {
-            false
-        };
-        // A membership-changing ingest is already durable. Persist its app
-        // projection before route reconciliation or subscription refresh can
-        // fail, matching the catch-up checkpoint below.
-        if routes_dirty {
-            let sealed = promote.then(|| self.seal_transport_cursor());
-            if let Err(error) = self.save_state_with_pending_local_group_deletion_frontier_clears()
-            {
-                if let Some(sealed) = sealed {
-                    self.abandon_transport_cursor(sealed);
+        let flush_now = flush == DeliveryFlush::Immediate
+            || live_cursor
+            || routes_dirty
+            || !self.pending_group_projection_updates.is_empty()
+            || !self.pending_local_group_deletion_frontier_clears.is_empty()
+            || self.device_unlinked()
+            || self.has_pending_effect_projections();
+        if flush_now {
+            let promote = if live_cursor {
+                self.live_cursor_promotion_ready().await.map_err(|error| {
+                    (
+                        summary.clone(),
+                        true,
+                        routes_dirty,
+                        error,
+                        SyncFailureStage::StatePersist,
+                    )
+                })?
+            } else {
+                false
+            };
+            // A membership-changing ingest is already durable. Persist its app
+            // projection before route reconciliation or subscription refresh can
+            // fail, matching the catch-up checkpoint below.
+            if routes_dirty {
+                let sealed = promote.then(|| self.seal_transport_cursor());
+                if let Err(error) =
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()
+                {
+                    if let Some(sealed) = sealed {
+                        self.abandon_transport_cursor(sealed);
+                    }
+                    return Err((
+                        summary,
+                        true,
+                        routes_dirty,
+                        error,
+                        SyncFailureStage::StatePersist,
+                    ));
                 }
-                return Err((
-                    summary,
-                    true,
-                    routes_dirty,
-                    error,
-                    SyncFailureStage::StatePersist,
-                ));
-            }
-            if let Some(sealed) = sealed {
-                self.record_transport_cursor_advanced(
-                    marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    &sealed,
-                );
-            }
-        }
-        let refresh = match self.refresh_group_routes() {
-            Ok(refresh) => refresh,
-            Err(error) => {
-                return Err((
-                    summary,
-                    true,
-                    routes_dirty,
-                    error,
-                    SyncFailureStage::StatePersist,
-                ));
-            }
-        };
-        // The routes-dirty save above already persisted this delivery's app
-        // projection; save again only when that first save did not run, or
-        // when route retirement just mutated persisted group state. The
-        // routing-table delta lives in memory and obligates a subscription
-        // refresh, not a second identical state write.
-        if !routes_dirty || refresh.state_pruned {
-            // With dirty routes the first save already persisted it.
-            let sealed = (promote && !routes_dirty).then(|| self.seal_transport_cursor());
-            if let Err(error) = self.save_state_with_pending_local_group_deletion_frontier_clears()
-            {
                 if let Some(sealed) = sealed {
-                    self.abandon_transport_cursor(sealed);
+                    self.record_transport_cursor_advanced(
+                        marmot_forensics::TransportCursorTrigger::LivePromotion,
+                        &sealed,
+                    );
                 }
-                return Err((
-                    summary,
-                    true,
-                    routes_dirty,
-                    error,
-                    SyncFailureStage::StatePersist,
-                ));
             }
-            if let Some(sealed) = sealed {
-                self.record_transport_cursor_advanced(
-                    marmot_forensics::TransportCursorTrigger::LivePromotion,
-                    &sealed,
-                );
+            let refresh = match self.refresh_group_routes() {
+                Ok(refresh) => refresh,
+                Err(error) => {
+                    return Err((
+                        summary,
+                        true,
+                        routes_dirty,
+                        error,
+                        SyncFailureStage::StatePersist,
+                    ));
+                }
+            };
+            // The routes-dirty save above already persisted this delivery's app
+            // projection; save again only when that first save did not run, or
+            // when route retirement just mutated persisted group state. The
+            // routing-table delta lives in memory and obligates a subscription
+            // refresh, not a second identical state write.
+            if !routes_dirty || refresh.state_pruned {
+                // With dirty routes the first save already persisted it.
+                let sealed = (promote && !routes_dirty).then(|| self.seal_transport_cursor());
+                if let Err(error) =
+                    self.save_state_with_pending_local_group_deletion_frontier_clears()
+                {
+                    if let Some(sealed) = sealed {
+                        self.abandon_transport_cursor(sealed);
+                    }
+                    return Err((
+                        summary,
+                        true,
+                        routes_dirty,
+                        error,
+                        SyncFailureStage::StatePersist,
+                    ));
+                }
+                if let Some(sealed) = sealed {
+                    self.record_transport_cursor_advanced(
+                        marmot_forensics::TransportCursorTrigger::LivePromotion,
+                        &sealed,
+                    );
+                }
             }
+            self.pending_runtime_group_subscription_refresh |=
+                routes_dirty || refresh.routing_changed;
         }
-        self.pending_runtime_group_subscription_refresh |= routes_dirty || refresh.routing_changed;
         self.drain_epoch_stall_escalations(&mut summary);
-        Ok((summary, settled, ingested.inventory_record))
+        Ok((summary, settled, ingested.inventory_record, flush_now))
     }
 
     fn checkpoint_error_stage_and_cursor(

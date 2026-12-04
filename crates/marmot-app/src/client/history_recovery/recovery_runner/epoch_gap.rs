@@ -34,15 +34,56 @@ pub(super) struct Advanced {
     pub(super) active_groups: BTreeSet<Vec<u8>>,
 }
 
+/// Groups whose durable `EpochGap` recovery has given up — either parked
+/// (`exhausted = 1` or `parked_at_ms IS NOT NULL`) or user-dismissed
+/// (`retired = 1`) — and whose current local epoch has not advanced past the
+/// stalled epoch.
+///
+/// Bypassed during explicit `repair_full_history` (`turn.repair_until.is_some()`)
+/// so explicit repair still sweeps and re-checks every route (`repair::rearm`
+/// unparks `exhausted = 1` while leaving dismissed `retired = 1` rows intact).
+/// Once a live Commit or Welcome advances `local_epoch > stalled_epoch`, the
+/// group drops out immediately and normal `#h` recovery resumes.
+pub(super) fn given_up_groups(turn: &DebtTurn<'_>) -> StorageResult<BTreeSet<Vec<u8>>> {
+    if turn.repair_until.is_some() {
+        return Ok(BTreeSet::new());
+    }
+    let gaps = turn.app.recovery_given_up_epoch_gaps()?;
+    if gaps.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut epochs: BTreeMap<&[u8], u64> = BTreeMap::new();
+    for route in turn.routes {
+        if let (Some(group_id), Some(local_epoch)) = (route.group_id.as_deref(), route.local_epoch)
+        {
+            epochs
+                .entry(group_id)
+                .and_modify(|seen| *seen = (*seen).max(local_epoch))
+                .or_insert(local_epoch);
+        }
+    }
+    Ok(gaps
+        .into_iter()
+        .filter(|(group_id, stalled_epoch)| {
+            epochs
+                .get(group_id.as_slice())
+                .is_none_or(|local_epoch| *local_epoch <= *stalled_epoch)
+        })
+        .map(|(group_id, _)| group_id)
+        .collect())
+}
+
 /// Prepare due return visits and report the earliest future one. This runs in
-/// the existing runner's short worker turn, before selecting ordinary debt.
-pub(super) fn advance(
-    turn: &DebtTurn<'_>,
+/// the existing runner's short worker turn, before selecting ordinary debt,
+/// reusing the turn's `admission` cache and invalidating cached debt snapshots
+/// only when a new visit actually opens.
+pub(super) fn advance<'t>(
+    turn: &DebtTurn<'t>,
     policy: &RecoveryRunnerPolicy,
     stalled: &Stalled,
+    admission: &mut Admission<'t>,
 ) -> StorageResult<Advanced> {
     let app = turn.app;
-    let mut admission = Admission::new(turn);
     let mut next = None;
     let mut started = false;
     let mut visit_ends = BTreeMap::new();
@@ -190,16 +231,22 @@ pub(super) fn advance(
                 .min(policy.unit.backoff_cap_seconds);
             if app.finish_recovery_epoch_gap_retry(
                 gap.ticket, gap.visits, turn.now, delay, exhausted,
-            )? && !exhausted
-            {
-                next = sooner(next, Some(turn.now.saturating_add(delay)));
+            )? {
+                if exhausted {
+                    admission.invalidate_debt();
+                } else {
+                    next = sooner(next, Some(turn.now.saturating_add(delay)));
+                }
             }
         } else {
             if gap.next_retry_at_seconds > turn.now {
                 next = sooner(next, Some(gap.next_retry_at_seconds));
                 continue;
             }
-            started |= app.begin_recovery_epoch_gap_retry_scoped(gap.ticket, &scopes, turn.now)?;
+            if app.begin_recovery_epoch_gap_retry_scoped(gap.ticket, &scopes, turn.now)? {
+                admission.invalidate_debt();
+                started = true;
+            }
         }
     }
     Ok(Advanced {

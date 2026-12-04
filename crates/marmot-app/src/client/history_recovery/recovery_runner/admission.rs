@@ -235,8 +235,8 @@ impl Group {
 }
 
 /// The account's groups as one debt turn reads them, each on first use.
-pub(super) struct Admission<'t> {
-    turn: &'t DebtTurn<'t>,
+pub(crate) struct Admission<'t> {
+    turn: DebtTurn<'t>,
     /// Each group's routes, and the group of each. A suspended group is
     /// left out, as an unlisted one is: its staged events would only fill
     /// the frozen copy's deferred input, so they are given back and owed
@@ -247,14 +247,15 @@ pub(super) struct Admission<'t> {
     captures: BTreeMap<(&'t TransportReconciliationRoute, &'t str), Vec<RecoveryCoverageRange>>,
     read: BTreeMap<GroupKey, Group>,
     relays_left: BTreeMap<&'t str, bool>,
-    /// The ranges each unit keeps fenced, and the account's staging, once
-    /// read.
+    /// The ranges each unit keeps fenced, the account's staging, and the
+    /// given-up `EpochGap` groups, once read.
     fenced: Option<BTreeMap<UnitKey, Vec<RecoveryCoverageRange>>>,
     staged: Option<RecoveryStagedUsage>,
+    given_up_groups: Option<BTreeSet<Vec<u8>>>,
 }
 
 impl<'t> Admission<'t> {
-    pub(super) fn new(turn: &'t DebtTurn<'t>) -> Self {
+    pub(crate) fn new(turn: &DebtTurn<'t>) -> Self {
         let mut groups: BTreeMap<GroupKey, Vec<&RunnerRoute>> = BTreeMap::new();
         let mut route_groups = BTreeMap::new();
         for route in turn.routes.iter().filter(|route| !suspended(route)) {
@@ -274,7 +275,7 @@ impl<'t> Admission<'t> {
             }
         }
         Self {
-            turn,
+            turn: *turn,
             groups,
             route_groups,
             captures,
@@ -282,7 +283,48 @@ impl<'t> Admission<'t> {
             relays_left: BTreeMap::new(),
             fenced: None,
             staged: None,
+            given_up_groups: None,
         }
+    }
+
+    /// Clear cached per-group debt/frontier snapshots after a write mutates
+    /// goals, coverage, spans, unit state, or relay caps within this turn.
+    pub(super) fn invalidate_debt(&mut self) {
+        self.read.clear();
+        self.given_up_groups = None;
+    }
+
+    /// Clear cached stored fences and per-group snapshots after writing
+    /// `account_recovery_unit_fences` within this turn.
+    pub(super) fn invalidate_fences(&mut self) {
+        self.fenced = None;
+        self.read.clear();
+    }
+
+    /// Clear cached staging totals and per-group snapshots after reclaiming or
+    /// discarding rows from `account_recovery_staged` within this turn.
+    pub(super) fn invalidate_staged(&mut self) {
+        self.staged = None;
+        self.read.clear();
+    }
+
+    /// Clear all cached reads in this `Admission`.
+    pub(super) fn invalidate_all(&mut self) {
+        self.read.clear();
+        self.relays_left.clear();
+        self.fenced = None;
+        self.staged = None;
+        self.given_up_groups = None;
+    }
+
+    /// Groups whose durable `EpochGap` recovery has given up (parked or
+    /// user-dismissed) and whose local epoch has not moved past the stalled
+    /// epoch, cached for this turn.
+    pub(super) fn given_up_groups(&mut self) -> StorageResult<BTreeSet<Vec<u8>>> {
+        if self.given_up_groups.is_none() {
+            self.given_up_groups = Some(super::epoch_gap::given_up_groups(&self.turn)?);
+        }
+        Ok(self.given_up_groups.clone().unwrap_or_default())
     }
 
     /// Whether staging holds `key` back: its relay is at the group's staging
@@ -357,7 +399,7 @@ impl<'t> Admission<'t> {
         Ok(routes)
     }
 
-    fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
+    pub(super) fn live_fences(&mut self) -> StorageResult<Vec<LiveFence>> {
         let mut fences = Vec::new();
         let keys = self.fence_groups()?;
         self.read_groups(&keys)?;
@@ -375,75 +417,80 @@ impl<'t> Admission<'t> {
 
     /// Keep each unit's owed capture ranges, at most `per_unit`, so the fence
     /// survives a restart, and drop ranges nothing owes any more, or those a
-    /// relay no longer required keeps.
+    /// relay no longer required keeps. Invalidates cached fences and group
+    /// snapshots only when at least one write occurs.
     fn record_fences(&mut self, per_unit: usize) -> StorageResult<()> {
         let app = self.turn.app;
         let keys = self.fence_groups()?;
         self.read_groups(&keys)?;
+        let mut updates = Vec::new();
         for key in keys {
             let group = self.group(&key)?;
-            let changed = group
-                .members
-                .iter()
-                .filter_map(|member| {
-                    let fences = bounded(member.fences.clone(), per_unit);
-                    (fences != member.stored).then(|| (member.key.clone(), fences))
-                })
-                .collect::<Vec<_>>();
-            for (unit, fences) in changed {
-                app.set_recovery_unit_fences(&unit.route, &unit.relay, &fences)?;
+            for member in &group.members {
+                let fences = bounded(member.fences.clone(), per_unit);
+                if fences != member.stored {
+                    updates.push((member.key.clone(), fences));
+                }
             }
         }
-        let demoted = self
-            .fenced
-            .iter()
-            .flat_map(BTreeMap::keys)
-            .filter(|unit| {
-                self.route_groups
-                    .get(&unit.route)
-                    .and_then(|key| self.read.get(key))
-                    .is_some_and(|group| !group.members.iter().any(|member| member.key == **unit))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for unit in demoted {
-            app.set_recovery_unit_fences(&unit.route, &unit.relay, &[])?;
+        for unit in self.fenced.iter().flat_map(BTreeMap::keys).filter(|unit| {
+            self.route_groups
+                .get(&unit.route)
+                .and_then(|key| self.read.get(key))
+                .is_some_and(|group| !group.members.iter().any(|member| member.key == **unit))
+        }) {
+            updates.push((unit.clone(), Vec::new()));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        // Invalidate before writing so even a partial error leaves no stale
+        // fence/group cache in this `Admission`.
+        self.invalidate_fences();
+        for (unit, fences) in updates {
+            app.set_recovery_unit_fences(&unit.route, &unit.relay, &fences)?;
         }
         Ok(())
     }
 
     /// Give back what routes the runner no longer lists, or has suspended,
     /// staged: nothing would admit it, and it would count against the
-    /// account's bound for good.
-    fn reclaim_unlisted(&mut self) -> StorageResult<()> {
+    /// account's bound for good. Returns the listed routes that still hold
+    /// staged events so [`Self::releasable`] avoids a second route-list query.
+    fn reclaim_unlisted(&mut self) -> StorageResult<BTreeSet<TransportReconciliationRoute>> {
         let app = self.turn.app;
-        let unlisted = app
-            .staged_recovery_routes()?
-            .into_iter()
-            .filter(|route| !self.route_groups.contains_key(route))
-            .collect::<Vec<_>>();
-        if unlisted.is_empty() {
-            return Ok(());
+        let mut listed = BTreeSet::new();
+        let mut unlisted = Vec::new();
+        for route in app.staged_recovery_routes()? {
+            if self.route_groups.contains_key(&route) {
+                listed.insert(route);
+            } else {
+                unlisted.push(route);
+            }
         }
-        let rows = app.reclaim_staged_recovery_routes(&unlisted)?;
-        tracing::debug!(
-            target: TARGET,
-            method = "reclaim_unlisted",
-            routes = unlisted.len(),
-            rows = rows,
-        );
-        Ok(())
+        if !unlisted.is_empty() {
+            self.invalidate_staged();
+            let rows = app.reclaim_staged_recovery_routes(&unlisted)?;
+            tracing::debug!(
+                target: TARGET,
+                method = "reclaim_unlisted",
+                routes = unlisted.len(),
+                rows = rows,
+            );
+        }
+        Ok(listed)
     }
 
     /// Up to `per_turn` staged events below their groups' frontiers, oldest
     /// first, from groups not `held`. Rows that no longer decode are
     /// discarded instead, and nothing is released that turn.
-    fn releasable(&mut self, per_turn: usize, held: &BTreeSet<GroupKey>) -> StorageResult<Batch> {
+    fn releasable(
+        &mut self,
+        per_turn: usize,
+        held: &BTreeSet<GroupKey>,
+        staged: &BTreeSet<TransportReconciliationRoute>,
+    ) -> StorageResult<Batch> {
         let app = self.turn.app;
-        let staged = app
-            .staged_recovery_routes()?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
         let keys = self
             .groups
             .iter()
@@ -463,6 +510,7 @@ impl<'t> Admission<'t> {
             events.extend(read.events.into_iter().map(|event| (key.clone(), event)));
         }
         if !undecodable.is_empty() {
+            self.invalidate_staged();
             for event_id in &undecodable {
                 app.discard_undecodable_staged_recovery_event(event_id)?;
             }
@@ -480,10 +528,12 @@ impl<'t> Admission<'t> {
     }
 
     /// The groups a fence may hold: those with a live count's capture or a
-    /// unit that keeps a fence. Never the inbox.
+    /// unit that keeps a fence. Never the inbox, and never a parked/dismissed
+    /// `EpochGap` group (whose live `#h` frames must stay unfenced so a live
+    /// Commit can advance `local_epoch > stalled_epoch` and resume recovery).
     fn fence_groups(&mut self) -> StorageResult<BTreeSet<GroupKey>> {
         self.stored_fences()?;
-        Ok(self
+        let mut groups: BTreeSet<GroupKey> = self
             .captures
             .keys()
             .map(|(route, _)| *route)
@@ -495,7 +545,16 @@ impl<'t> Admission<'t> {
             )
             .filter(|route| **route != TransportReconciliationRoute::Inbox)
             .filter_map(|route| self.route_groups.get(route).cloned())
-            .collect())
+            .collect();
+        if !groups.is_empty() {
+            let given_up = self.given_up_groups()?;
+            if !given_up.is_empty() {
+                groups.retain(
+                    |key| !matches!(key, GroupKey::Group(group) if given_up.contains(group)),
+                );
+            }
+        }
+        Ok(groups)
     }
 
     /// The ranges each unit keeps fenced, read on first use.
@@ -868,12 +927,15 @@ struct Batch {
 }
 
 /// Plan one admission turn: give back what unlisted routes staged, record the
-/// units' fences, then pick what may be released.
-fn plan(
-    turn: &DebtTurn<'_>,
+/// units' fences, then pick what may be released, reusing `admission` across
+/// epoch-gap checks, fence updates, staging reads, and the host's trailing
+/// live-fence refresh.
+fn plan<'t>(
+    turn: &DebtTurn<'t>,
     policy: &RecoveryRunnerPolicy,
     held: &BTreeSet<GroupKey>,
     allow_epoch_gap: bool,
+    admission: &mut Admission<'t>,
 ) -> StorageResult<Batch> {
     // Retry selection shares this already-required worker turn. A merely
     // pending gap must not add another scheduling round trip to every batch.
@@ -883,17 +945,16 @@ fn plan(
             all: false,
             groups: held.clone(),
         };
-        if super::epoch_gap::advance(turn, policy, &stalled)?.started {
+        if super::epoch_gap::advance(turn, policy, &stalled, admission)?.started {
             return Ok(Batch {
                 events: Vec::new(),
                 discarded: 0,
             });
         }
     }
-    let mut admission = Admission::new(turn);
-    admission.reclaim_unlisted()?;
+    let staged = admission.reclaim_unlisted()?;
     admission.record_fences(policy.fences_per_unit)?;
-    admission.releasable(policy.admission_per_turn, held)
+    admission.releasable(policy.admission_per_turn, held, &staged)
 }
 
 /// How an admission pass ended: when admission next has something to retry,
@@ -996,8 +1057,8 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             let allow_epoch_gap =
                 self.policy.effective_wake_scope(pass) == super::WakeScope::AllDebt;
             let batch = match self
-                .debt_turn(pass, move |turn| {
-                    plan(turn, &policy, &planned, allow_epoch_gap)
+                .debt_turn(pass, move |turn, admission| {
+                    plan(turn, &policy, &planned, allow_epoch_gap, admission)
                 })
                 .await
             {
@@ -1117,5 +1178,375 @@ impl<H: RunnerHost> RecoveryRunner<H> {
             }
             self.admission.failures = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::history_recovery::recovery_runner::tails::LiveTailRead;
+    use crate::client::history_recovery::recovery_runner::{EMPTY_ROUTES, epoch_gap, select};
+    use cgka_traits::transport::{Timestamp, TransportEnvelope, TransportMessage, TransportSource};
+    use cgka_traits::{
+        MemberId, MessageId, TransportDelivery, TransportDeliveryPlane, TransportDeliverySource,
+    };
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    use storage_sqlite::{
+        CopyFloorReason, RecoveryCoverageProof, RecoveryCoverageSlice, RecoveryStagedSlice,
+        SqliteAccountStorage, StoredEpochBackfillIntent,
+    };
+
+    const RELAY: &str = "wss://admission-reuse.example";
+    const OTHER: &str = "wss://admission-other.example";
+    const NOW: u64 = 1_500_000;
+
+    struct StaticTails(u64);
+
+    impl LiveTailRead for StaticTails {
+        fn history_end(&self, _route: &TransportReconciliationRoute, _relay: &str) -> Option<u64> {
+            Some(self.0)
+        }
+    }
+
+    fn group_route(byte: u8) -> TransportReconciliationRoute {
+        TransportReconciliationRoute::Group([byte; 32])
+    }
+
+    fn runner_route(byte: u8, required: &[&str]) -> RunnerRoute {
+        RunnerRoute {
+            route: group_route(byte),
+            group_id: Some(vec![byte; 16]),
+            local_epoch: None,
+            required: required.iter().map(|relay| (*relay).to_owned()).collect(),
+            best_effort: Vec::new(),
+            unrecoverable: false,
+            window: false,
+            goal_until: None,
+            welcome_floor: None,
+        }
+    }
+
+    fn staged_delivery(
+        route_byte: u8,
+        id_byte: u8,
+        created_at: u64,
+        payload_len: usize,
+    ) -> TransportDelivery {
+        let source = TransportSource("nostr".to_owned());
+        TransportDelivery {
+            account_id: MemberId::new(vec![1; 32]),
+            group_id_hint: None,
+            message: TransportMessage {
+                id: MessageId::new(vec![id_byte; 32]),
+                payload: vec![id_byte; payload_len],
+                timestamp: Timestamp(created_at),
+                causal_deps: Vec::new(),
+                source: source.clone(),
+                envelope: TransportEnvelope::GroupMessage {
+                    transport_group_id: vec![route_byte; 32],
+                },
+            },
+            received_at: Timestamp(created_at),
+            source: TransportDeliverySource {
+                transport: source,
+                plane: TransportDeliveryPlane::Group,
+                endpoint: None,
+                subscription_id: Some("recovery".to_owned()),
+                wire: None,
+            },
+        }
+    }
+
+    /// Reusing one `Admission` across phases of a `debt_turn` (and `begin_turn`)
+    /// eliminates redundant fence/staging queries in steady state while
+    /// refreshing coherently whenever `reclaim_unlisted`, `record_fences`, or
+    /// `epoch_gap::advance` mutates underlying tables.
+    #[test]
+    fn debt_turn_reuses_one_admission_snapshot_and_refreshes_coherently_on_writes() {
+        thread_local! {
+            static FENCE_READS: Cell<usize> = const { Cell::new(0) };
+            static STAGED_ROUTE_READS: Cell<usize> = const { Cell::new(0) };
+            static STAGED_TOTAL_READS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn count_sql(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event {
+                if sql.contains("FROM account_recovery_unit_fences") {
+                    FENCE_READS.with(|c| c.set(c.get() + 1));
+                }
+                if sql.contains("SELECT DISTINCT route_kind, route_id FROM account_recovery_staged")
+                {
+                    STAGED_ROUTE_READS.with(|c| c.set(c.get() + 1));
+                }
+                if sql.contains("COUNT(*), COALESCE(SUM(bytes), 0)")
+                    && sql.contains("account_recovery_staged")
+                {
+                    STAGED_TOTAL_READS.with(|c| c.set(c.get() + 1));
+                }
+            }
+        }
+        let reset_counts = || {
+            FENCE_READS.with(|c| c.set(0));
+            STAGED_ROUTE_READS.with(|c| c.set(0));
+            STAGED_TOTAL_READS.with(|c| c.set(0));
+        };
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let app = storage.app_storage();
+        let floor = NOW - 3_600;
+        let routes = vec![
+            runner_route(1, &[RELAY]),
+            runner_route(2, &[RELAY]),
+            runner_route(3, &[RELAY]),
+        ];
+        let route_keys: Vec<_> = routes.iter().map(|r| r.route.clone()).collect();
+        app.widen_recovery_coverage_goals(&route_keys, floor, CopyFloorReason::Clamp)
+            .unwrap();
+        let capture = RecoveryCoverageRange {
+            since_seconds: NOW - 600,
+            until_seconds: NOW - 300,
+        };
+        // Persist steady-state fences matching `live_counts` so `record_fences`
+        // performs zero writes on steady-state turns.
+        for route in &route_keys {
+            app.set_recovery_unit_fences(route, RELAY, &[capture])
+                .unwrap();
+        }
+        let live_counts = vec![LiveCount {
+            routes: route_keys.clone(),
+            relay: RELAY.to_owned(),
+            since: capture.since_seconds,
+            oldest_seen: Some(capture.until_seconds),
+        }];
+        let tails = StaticTails(NOW);
+        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let policy = RecoveryRunnerPolicy::default();
+        let turn = DebtTurn {
+            app: &app,
+            routes: &routes,
+            inbox: [0; 32],
+            now: NOW,
+            tails: &tails,
+            live_counts: &live_counts,
+            live_held_frames: &EMPTY_ROUTES,
+            audit: &noop_audit,
+            audits: false,
+            repair_until: None,
+        };
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+            .unwrap();
+
+        // Part 1a: Steady-state `admission::plan` + trailing `live_fences`
+        // shares one `Admission`: 1 fence-table read, 1 staged-routes read.
+        reset_counts();
+        let mut admission = Admission::new(&turn);
+        let batch = plan(&turn, &policy, &BTreeSet::new(), true, &mut admission).unwrap();
+        assert!(batch.events.is_empty());
+        let fences = admission.live_fences().unwrap();
+        assert_eq!(fences.len(), 3);
+        assert_eq!(
+            FENCE_READS.with(Cell::get),
+            1,
+            "plan + trailing live_fences must read account_recovery_unit_fences only once"
+        );
+        assert_eq!(
+            STAGED_ROUTE_READS.with(Cell::get),
+            1,
+            "reclaim_unlisted + releasable must read staged_recovery_routes only once"
+        );
+
+        // Part 1b: Steady-state `epoch_gap::advance` + `select::survey` +
+        // trailing `live_fences` shares one `Admission`: 1 fence read and 1
+        // staged-total read across all 3 routes.
+        reset_counts();
+        let mut admission = Admission::new(&turn);
+        let _visits =
+            epoch_gap::advance(&turn, &policy, &Stalled::default(), &mut admission).unwrap();
+        let given_up = admission.given_up_groups().unwrap();
+        let surveyed = select::survey(
+            &turn,
+            &policy,
+            &Stalled::default(),
+            &mut admission,
+            &given_up,
+            None,
+        )
+        .unwrap();
+        assert_eq!(surveyed.candidates.len(), 3);
+        let fences_after_survey = admission.live_fences().unwrap();
+        assert!(fences_after_survey == fences);
+        assert_eq!(
+            FENCE_READS.with(Cell::get),
+            1,
+            "epoch_gap + survey + trailing live_fences must read account_recovery_unit_fences only once"
+        );
+        assert_eq!(
+            STAGED_TOTAL_READS.with(Cell::get),
+            1,
+            "survey across 3 routes must query staged_recovery_total only once"
+        );
+
+        // Part 1c: `select::begin_batch` across primary + 2 peers shares one
+        // `Admission`: 1 staged-total read for all 3 routes.
+        reset_counts();
+        let mut admission = Admission::new(&turn);
+        let begun = select::begin_batch(
+            &turn,
+            &mut admission,
+            &surveyed.candidates[0],
+            &surveyed.candidates[1..],
+            None,
+            false,
+            &policy,
+            None,
+        )
+        .unwrap();
+        assert!(begun.is_some());
+        assert_eq!(
+            STAGED_TOTAL_READS.with(Cell::get),
+            1,
+            "begin_batch across 3 routes must query staged_recovery_total only once"
+        );
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        // Part 2a: Coherence across `reclaim_unlisted` — cached `staged` total
+        // must refresh so backpressure lifts immediately after reclamation.
+        let unlisted = group_route(99);
+        let delivery = staged_delivery(99, 77, NOW - 100, 128);
+        app.stage_recovery_slice(
+            &RecoveryStagedSlice {
+                route: &unlisted,
+                relay: RELAY,
+                events: &[delivery],
+                fetched_bytes: 128,
+                covered: &[],
+                proof: RecoveryCoverageProof::SweepSlice,
+                mark: app.recovery_coverage_mark().unwrap(),
+            },
+            NOW,
+        )
+        .unwrap();
+        let tight_bounds = RecoveryStagingBounds {
+            group_events: 100,
+            group_bytes: 100_000,
+            account_bytes: 1,
+        };
+        let key_other_relay = UnitKey {
+            route: route_keys[0].clone(),
+            relay: OTHER.to_owned(),
+        };
+        let mut admission = Admission::new(&turn);
+        assert!(
+            admission
+                .backpressured(&key_other_relay, &tight_bounds, false)
+                .unwrap(),
+            "unlisted staged bytes must initially trigger account backpressure"
+        );
+        let listed = admission.reclaim_unlisted().unwrap();
+        assert!(listed.is_empty());
+        assert!(
+            !admission
+                .backpressured(&key_other_relay, &tight_bounds, false)
+                .unwrap(),
+            "reclaim_unlisted must invalidate cached staged usage on the same Admission"
+        );
+
+        // Part 2b: Coherence across `record_fences` — coalescing > per_unit
+        // capture ranges (and dropping demoted-relay fences) refreshes `Admission`.
+        let r1 = &route_keys[0];
+        let old_range = RecoveryCoverageRange {
+            since_seconds: NOW - 900,
+            until_seconds: NOW - 800,
+        };
+        let new_range = RecoveryCoverageRange {
+            since_seconds: NOW - 400,
+            until_seconds: NOW - 300,
+        };
+        // Cover the gap between `old_range` and `new_range`, and store a stale
+        // demoted-relay fence on `OTHER` (not in `routes[0].required`).
+        app.set_recovery_unit_fences(r1, RELAY, &[old_range, new_range])
+            .unwrap();
+        app.set_recovery_unit_fences(r1, OTHER, &[old_range])
+            .unwrap();
+        let coalescing_turn = DebtTurn {
+            live_counts: &[],
+            ..turn
+        };
+        let mut admission = Admission::new(&coalescing_turn);
+        admission.record_fences(1).unwrap();
+        let coalesced_fences = admission.live_fences().unwrap();
+        let fresh_fences = live_fences(&coalescing_turn).unwrap();
+        assert!(coalesced_fences == fresh_fences);
+        assert_eq!(
+            app.recovery_unit_fences()
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.route == *r1 && f.relay == OTHER)
+                .count(),
+            0,
+            "demoted relay fence must be cleared"
+        );
+        assert_eq!(
+            app.recovery_unit_fences()
+                .unwrap()
+                .into_iter()
+                .filter(|f| f.route == *r1 && f.relay == RELAY)
+                .map(|f| f.range)
+                .collect::<Vec<_>>(),
+            vec![RecoveryCoverageRange {
+                since_seconds: old_range.since_seconds,
+                until_seconds: new_range.until_seconds,
+            }]
+        );
+
+        // Part 2c: Coherence across `epoch_gap::advance` — uncovering debt inside
+        // a stored capture invalidates cached groups so trailing `live_fences`
+        // immediately restores the fence on the same `Admission`.
+        let g2 = &route_keys[1];
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: g2,
+                relay: RELAY,
+                since_seconds: floor,
+                until_seconds: NOW,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            }],
+            NOW,
+        )
+        .unwrap();
+        app.set_recovery_unit_fences(g2, RELAY, &[capture]).unwrap();
+        let single_g2_routes = vec![routes[1].clone()];
+        let g2_turn = DebtTurn {
+            routes: &single_g2_routes,
+            live_counts: &[],
+            ..turn
+        };
+        let mut admission = Admission::new(&g2_turn);
+        assert!(
+            admission.live_fences().unwrap().is_empty(),
+            "covered capture has no owed debt before epoch-gap visit"
+        );
+        app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode([2u8; 16]),
+            stalled_epoch: 1,
+        }])
+        .unwrap();
+        let advanced =
+            epoch_gap::advance(&g2_turn, &policy, &Stalled::default(), &mut admission).unwrap();
+        assert!(advanced.started);
+        let restored = admission.live_fences().unwrap();
+        assert!(
+            restored
+                == vec![LiveFence {
+                    routes: vec![g2.clone()],
+                    release_before: capture.since_seconds,
+                }],
+            "epoch_gap::advance opening a visit must invalidate cached debt on the same Admission"
+        );
     }
 }

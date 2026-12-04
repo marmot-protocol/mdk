@@ -14,11 +14,15 @@
 //! - Only a required relay whose recorded caps show NIP-77 is re-checked. A
 //!   cap-only relay's count proofs cannot re-check anything (decision 2), and
 //!   a best-effort relay is never re-checked.
-//! - A pass falls due 6 h after the last full one, and at once when its state
-//!   says so: a unit no pass has finished yet, explicit repair
-//!   (`rearm_all_recovery_units`), or a relay that answers or
-//!   reconnects after a cooldown longer than an hour (storage makes its
-//!   re-checks due in the write that ends the cooldown).
+//! - A pass falls due 24 h after the last full one (or after a fresh unit's
+//!   initial catch-up / one-shot baseline seeding), and at once when its state
+//!   says so: explicit repair (`rearm_all_recovery_units`), an explicit
+//!   `make_recovery_recheck_due` call, or a relay that answers after a cooldown
+//!   longer than an hour (storage makes its re-checks due from
+//!   `cooldown_since - skew` in the write that ends the cooldown while
+//!   preserving the full-pass deadline, or promotes directly to a full pass
+//!   when already overdue). Epoch-gap return visits recover through their own
+//!   debt sweep ([`super::epoch_gap`]).
 //! - The runner picks one only when no debt unit is eligible (`select::pick`).
 //! - Each quantum resumes where the pass got to, and settlement records where
 //!   that now is. A failed or cut quantum un-covers nothing: the pass resumes
@@ -32,21 +36,22 @@
 //! A re-check never touches the unit's retry state
 //! (`settle_recovery_recheck`): its ranges are not debt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cgka_traits::storage::StorageResult;
 use storage_sqlite::{
-    RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRecheckPass, RecoverySpanRetirement,
-    RecoveryStagedSlice, RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
-    TRANSPORT_RECONCILIATION_RETENTION_SECS,
+    RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRecheckPass, RecoveryRoutePacingUpdate,
+    RecoveryRouteSchedule, RecoverySpanRetirement, RecoveryStagedSlice, RecoveryUnit,
+    RecoveryUnitOutcome, SqliteAppStorage, TRANSPORT_RECONCILIATION_RETENTION_SECS,
+    TransportReconciliationRoute,
 };
 use transport_nostr_adapter::compare::CompareEnd;
-use transport_nostr_adapter::sweep::{RelayCaps, SweepRange};
+use transport_nostr_adapter::sweep::{RelayCaps, SweepEnd, SweepRange};
 
 use super::admission::{Admission, Stalled};
 use super::compare::{CompareFacts, ComparePlan, local_items, recorded_caps};
 use super::quantum::{QuantumReport, classify};
-use super::select::{Candidate, RelaySurveyHealth, relay_health, suspended};
+use super::select::{Candidate, RelaySurveyHealth, relay_health, route_pacing_for, suspended};
 use super::{
     DebtTurn, RecoveryRunnerPolicy, RunnerRoute, UnitKey, WorkerTurn, fetch_route, recovery_caps,
 };
@@ -85,7 +90,7 @@ fn due_at(pass: RecoveryRecheckPass, policy: &RecoveryRunnerPolicy) -> u64 {
         RecoveryRecheckPass {
             completed_at_seconds: Some(at),
             ..
-        } => at.saturating_add(policy.recheck_interval_seconds),
+        } => at.saturating_add(policy.unit.recheck_interval_seconds),
     }
 }
 
@@ -93,12 +98,20 @@ fn due_at(pass: RecoveryRecheckPass, policy: &RecoveryRunnerPolicy) -> u64 {
 /// due. A due pass with nothing left to check is left out. A unit of a group
 /// admission cannot drain (`stalled`), or whose relay staging holds back, is
 /// blocked: what a re-check finds is staged like any fetched history.
-/// Writes nothing.
+///
+/// Outside explicit repair (`turn.repair_until.is_none()`), newly observed
+/// `LiveBoundary`-only NIP-77 units that owe coverage (`owed_seconds > 0`) and
+/// have no unit row yet are seeded once via `seed_recovery_recheck_baselines`
+/// so their first periodic re-check defers by one full interval; steady-state
+/// turns take zero SQLite write locks.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn survey(
     turn: &DebtTurn<'_>,
     policy: &RecoveryRunnerPolicy,
     stalled: &Stalled,
     admission: &mut Admission<'_>,
+    given_up_groups: &BTreeSet<Vec<u8>>,
+    route_schedules: &BTreeMap<TransportReconciliationRoute, RecoveryRouteSchedule>,
     unit_states: &BTreeMap<UnitKey, RecoveryUnit>,
     relay_healths: &mut BTreeMap<String, RelaySurveyHealth>,
 ) -> StorageResult<Vec<Candidate>> {
@@ -108,6 +121,13 @@ pub(super) fn survey(
     let mut entries = Vec::new();
     let mut due_queries = Vec::new();
     for route in turn.routes {
+        if route
+            .group_id
+            .as_deref()
+            .is_some_and(|group_id| given_up_groups.contains(group_id))
+        {
+            continue;
+        }
         for (relay, best_effort) in route.relays() {
             if best_effort {
                 continue;
@@ -129,7 +149,7 @@ pub(super) fn survey(
             let unit = unit_states.get(&key);
             let pass = unit.map(|unit| unit.recheck).unwrap_or_default();
             let due = due_at(pass, policy);
-            let position = start(now, pass);
+            let position = start(turn, route, pass);
             let due_index = if due <= now {
                 let index = due_queries.len();
                 due_queries.push((&route.route, relay, position, turn.checked_until(route)));
@@ -141,21 +161,50 @@ pub(super) fn survey(
         }
     }
     let owed_seconds = app.recovery_recheck_owed_seconds(&due_queries)?;
+    let mut unseeded_keys = BTreeSet::new();
+    let mut unseeded_pairs: Vec<(&TransportReconciliationRoute, &str)> = Vec::new();
+    if turn.repair_until.is_none() {
+        for (route, key, unit, pass, _, _, due_index) in &entries {
+            if unit.is_none()
+                && !suspended(route)
+                && pass.position_seconds.is_none()
+                && due_index.is_some_and(|index| owed_seconds[index] > 0)
+                && unseeded_keys.insert(key.clone())
+            {
+                unseeded_pairs.push((&route.route, key.relay.as_str()));
+            }
+        }
+    }
+    if !unseeded_pairs.is_empty() {
+        app.seed_recovery_recheck_baselines(&unseeded_pairs, now)?;
+    }
+    let seeded_due = now.saturating_add(policy.unit.recheck_interval_seconds);
     let mut candidates = Vec::new();
     for (route, key, unit, pass, due, position, due_index) in entries {
-        let to_check = match due_index {
-            Some(index) => {
-                let seconds = owed_seconds[index];
-                if seconds == 0 && pass.position_seconds.is_none() {
-                    continue;
+        let (due, to_check) = if unseeded_keys.contains(&key) {
+            (seeded_due, 0)
+        } else {
+            let to_check = match due_index {
+                Some(index) => {
+                    let seconds = owed_seconds[index];
+                    if seconds == 0 && pass.position_seconds.is_none() {
+                        continue;
+                    }
+                    seconds
                 }
-                seconds
-            }
-            None => 0,
+                None => 0,
+            };
+            (due, to_check)
         };
         let health = relay_health(app, relay_healths, &key.relay, now)?;
         let held_back =
             stalled.holds(route) || admission.backpressured(&key, &policy.staging, false)?;
+        let (route_demoted, route_due_at) = route_pacing_for(
+            &route.route,
+            route_schedules,
+            &policy.unit,
+            turn.repair_until.is_some() || route.window,
+        );
         candidates.push(Candidate {
             key,
             group_id: route.group_id.clone(),
@@ -166,6 +215,8 @@ pub(super) fn survey(
             first_until: position,
             last_served_at: unit.and_then(|unit| unit.last_served_at_seconds),
             due_at: due,
+            route_demoted,
+            route_due_at,
             relay_unreachable_streak: health.unreachable_streak,
             relay_cooldown: health.cooldown,
             relay_observed_cap: None,
@@ -177,9 +228,17 @@ pub(super) fn survey(
 }
 
 /// Where `pass` checks from: where it got to, never below the retention
-/// floor.
-fn start(now: u64, pass: RecoveryRecheckPass) -> u64 {
-    now.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
+/// floor, and outside an explicit repair (`turn.repair_until.is_none()`) never
+/// below the route's non-retiring Welcome scheduling floor.
+fn start(turn: &DebtTurn<'_>, route: &RunnerRoute, pass: RecoveryRecheckPass) -> u64 {
+    let welcome_floor = if turn.repair_until.is_none() {
+        route.welcome_floor.unwrap_or(0)
+    } else {
+        0
+    };
+    turn.now
+        .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
+        .max(welcome_floor)
         .max(pass.position_seconds.unwrap_or(0))
 }
 
@@ -198,7 +257,7 @@ pub(super) fn owed(
     let seconds = turn.app.recovery_recheck_owed_seconds(&[(
         &key.route,
         key.relay.as_str(),
-        start(turn.now, pass),
+        start(turn, route, pass),
         turn.checked_until(route),
     )])?[0];
     Ok((seconds > 0 || pass.position_seconds.is_some()).then_some(seconds))
@@ -272,6 +331,7 @@ fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// known ones are recorded first, as for a debt unit.
 pub(super) fn begin(
     turn: &DebtTurn<'_>,
+    admission: &mut Admission<'_>,
     key: &UnitKey,
     caps: Option<RelayCaps>,
     policy: &RecoveryRunnerPolicy,
@@ -288,8 +348,24 @@ pub(super) fn begin(
     }) else {
         return Ok(None);
     };
+    if turn.repair_until.is_none()
+        && let Some(group_id) = route.group_id.as_deref()
+        && app.recovery_epoch_gap_given_up(group_id, route.local_epoch)?
+    {
+        return Ok(None);
+    }
+    if turn.repair_until.is_none()
+        && !route.window
+        && app
+            .recovery_route_schedule(&key.route, &policy.unit, now)?
+            .route_due_at()
+            > now
+    {
+        return Ok(None);
+    }
     if let Some(read) = caps.map(recovery_caps) {
         let rearmed = app.record_recovery_relay_caps(&key.relay, Some(read), now)?;
+        admission.invalidate_debt();
         super::audit::rearmed(
             turn.audit,
             marmot_forensics::RecoveryRunnerChange::CapsRearmed,
@@ -310,21 +386,19 @@ pub(super) fn begin(
     };
     let unit = app.recovery_unit(&key.route, &key.relay)?;
     let pass = unit.as_ref().map(|unit| unit.recheck).unwrap_or_default();
-    if due_at(pass, policy) > now
-        || Admission::new(turn).backpressured(key, &policy.staging, false)?
-    {
+    if due_at(pass, policy) > now || admission.backpressured(key, &policy.staging, false)? {
         return Ok(None);
     }
     // Below the inventory's floor the account's held set is incomplete, so a
     // comparison there would fetch what it holds; below a rejoined copy's
-    // floor everything belongs to a previous copy before rejoin.
+    // floor everything belongs to a previous copy before rejoin; outside an
+    // explicit repair, `start` also honors a Welcome-joined route's
+    // non-retiring `welcome_floor`.
     let inventory_since = app.transport_reconciliation_inventory_since(&key.route, now)?;
     let copy_floor = app.recovery_route_copy_floor(&key.route)?;
-    let start = now
-        .saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
+    let start = start(turn, route, pass)
         .max(inventory_since)
-        .max(copy_floor)
-        .max(pass.position_seconds.unwrap_or(0));
+        .max(copy_floor);
     let (ranges, covered_ranges) = ranges_to_check(app, key, start, turn.checked_until(route))?;
     let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else {
         app.record_recovery_recheck(&key.route, &key.relay, pass.revision, start, true, now)?;
@@ -340,13 +414,23 @@ pub(super) fn begin(
     }
     let local = local_items(app, &key.route, &inventory.items, first.since, last.until)?;
     let mark = app.recovery_coverage_mark()?;
-    // The unit's planned caps are its debt's: a re-check keeps them.
-    app.begin_recovery_unit_attempt(
-        &key.route,
-        &key.relay,
-        unit.as_ref().and_then(|unit| unit.planned_caps),
-        now,
-    )?;
+    // The unit's planned caps are its debt's: a re-check keeps them. If no
+    // unit row existed yet (e.g. a route that joined mid-repair), insert it
+    // with `recheck_completed_at_seconds = NULL` before charging the attempt so
+    // an interrupted/failed re-check never looks completed.
+    if unit.is_none() {
+        app.with_transaction(|| {
+            app.ensure_recovery_units_for_repair(&[(&key.route, key.relay.as_str())])?;
+            app.begin_recovery_unit_attempt(&key.route, &key.relay, None, now)
+        })?;
+    } else {
+        app.begin_recovery_unit_attempt(
+            &key.route,
+            &key.relay,
+            unit.as_ref().and_then(|unit| unit.planned_caps),
+            now,
+        )?;
+    }
     Ok(Some(RecheckPlan {
         compare: ComparePlan {
             key: key.clone(),
@@ -361,6 +445,35 @@ pub(super) fn begin(
         },
         pass,
     }))
+}
+
+fn classify_route_pacing(
+    outcome: RecoveryUnitOutcome,
+    report: &QuantumReport,
+    complete: bool,
+    moved: bool,
+    policy: &RecoveryRunnerPolicy,
+) -> RecoveryRoutePacingUpdate {
+    use RecoveryUnitOutcome as Outcome;
+    match outcome {
+        Outcome::Unreachable
+        | Outcome::RateLimited
+        | Outcome::Unanswered
+        | Outcome::LocalFailure
+        | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
+        Outcome::Advanced | Outcome::NothingOwed | Outcome::NoProgress => {
+            let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes && !complete;
+            if !moved {
+                RecoveryRoutePacingUpdate::Slow
+            } else if report.end == SweepEnd::DeadlineReached || low_yield {
+                RecoveryRoutePacingUpdate::DemoteOnly
+            } else if complete {
+                RecoveryRoutePacingUpdate::Reset
+            } else {
+                RecoveryRoutePacingUpdate::Unchanged
+            }
+        }
+    }
 }
 
 /// Settle a re-check quantum: charge the bytes no staged batch charged,
@@ -385,6 +498,7 @@ pub(super) fn settle(
     );
     let complete = facts.end == CompareEnd::Finished && report.stop.is_none();
     let moved = complete || facts.checked_through.is_some();
+    let route_pacing = classify_route_pacing(outcome, report, complete, moved, policy);
     turn.app.with_transaction(|| {
         if report.unstaged_bytes > 0 {
             turn.app.stage_recovery_slice(
@@ -400,10 +514,11 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        turn.app.settle_recovery_recheck(
+        turn.app.settle_recovery_recheck_with_pacing(
             &key.route,
             &key.relay,
             outcome,
+            route_pacing,
             &policy.unit,
             turn.now,
         )?;

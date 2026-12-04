@@ -48,6 +48,7 @@ before adding behavior or bindings.
 | CLI / daemon surface | `crates/cli/AGENTS.md` |
 | Multi-client harness / vectors | `crates/cgka-conformance-simulator/AGENTS.md` (`src/`, `tests/`, `vectors/` have their own) |
 | Container/VM convergence campaigns | `crates/convergence-campaign-runner/AGENTS.md` |
+| Bounded parser fuzzing harnesses & corpora | `fuzz/AGENTS.md` |
 | Architecture docs | `docs/AGENTS.md` and `docs/marmot-architecture/AGENTS.md` |
 | Formal model | `formal/tamarin/AGENTS.md` |
 | Formal verification method, proof coverage, and model-to-code correspondence | `.agents/skills/formal-verification/SKILL.md` |
@@ -204,7 +205,9 @@ Widen only for these changes:
   `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`. It compiles every dependent and the
   feature-gated test targets (`test-crash-hooks`, `test-policy-overrides`) that default builds skip.
 - Shared build inputs (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `Justfile`, `vendor/`) or
-  `.github/workflows/`: `just fast-ci` once.
+  `.github/workflows/`: `just fast-ci` once. After adding, removing, or changing the features of a dependency, run
+  `just workspace-hack` first and commit what it changes (`crates/workspace-hack`, see `.config/hakari.toml`); a new
+  crate takes `workspace-hack.workspace = true` under `[dev-dependencies]`.
 - Convergence, delivery, branch-selection, or multi-client behavior: `just simulator-smoke` (the Canary smoke
   selection).
 - Formal model: `just tamarin`.

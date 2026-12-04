@@ -1,22 +1,30 @@
 //! Deterministic semantic mutation sentinels for the convergence contract.
 //!
-//! Mutants live only in this simulator module. Each one changes exactly one
-//! rule over a minimal input, then records whether the adopted behavior differs.
-//! Production code is never compiled with a mutation feature.
+//! Each sentinel pairs real production behavior (`cgka_engine::convergence`
+//! selectors, `EngineHarnessSubject` outbound acknowledgement state, or the
+//! executable Stateright `LifecycleModel`) against a single-rule semantic
+//! mutant over a minimal input and checks that the adopted observation
+//! differs. Production code is never compiled with a mutation feature; a
+//! standalone scheduled `cargo-mutants` workflow is defined in
+//! `.github/workflows/sanitizers-nightly.yml` (not yet cited as active
+//! assurance evidence until verified green).
 
+use cgka_engine::convergence::{
+    AppWitness, BranchCandidate, ConvergencePolicy, is_branch_eligible, select_canonical_branch,
+};
+use cgka_traits::engine::CommitOrderingPriority;
+use cgka_traits::group::ProtocolProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::lifecycle_model::{
     LifecycleActionKind, LifecycleModel, LifecycleMutation, LifecycleState, PassPhase,
 };
 use crate::reference_convergence::{
-    ReferenceAppMessage, ReferenceCandidate, ReferenceDisposition, ReferenceInput, ReferencePolicy,
-    ReferencePriority, ReferenceWitness, WitnessMode, compare, evaluate, score, select,
+    ReferenceCandidate, ReferencePolicy, ReferencePriority, ReferenceWitness, select,
 };
-use crate::route_assurance::{DecisionRouteId, RouteBranchV1, RouteLifecycleStateV1};
 use crate::{
-    ConvergenceSubject, ReferenceModelSubject, SubjectCreateGroup, SubjectOutboundOutcome,
-    VectorFixture, run_vector_fixture_report,
+    ConvergenceSubject, EngineHarnessSubject, HarnessStorageMode, SubjectCreateGroup,
+    SubjectOutboundOutcome,
 };
 
 macro_rules! semantic_mutations {
@@ -49,11 +57,7 @@ semantic_mutations! {
     CutoffBoundaryAdmission => "cutoff_boundary_admission",
     FrozenMemberPersistence => "frozen_member_persistence",
     SchedulerDeadlineRearm => "scheduler_deadline_rearm",
-    OutputInvalidation => "output_invalidation",
     PublicationAcknowledgement => "publication_acknowledgement",
-    RetainedHistoryExpirationBoundary => "retained_history_expiration_boundary",
-    GroupProfileProjection => "group_profile_projection",
-    ProvisionalWinnerTerminalization => "provisional_winner_terminalization",
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,13 +89,7 @@ pub async fn run_mutation_sentinel(mutation: SemanticMutation) -> MutationSentin
         SemanticMutation::CutoffBoundaryAdmission => cutoff_sentinel(),
         SemanticMutation::FrozenMemberPersistence => frozen_persistence_sentinel(),
         SemanticMutation::SchedulerDeadlineRearm => scheduler_rearm_sentinel(),
-        SemanticMutation::OutputInvalidation => output_invalidation_sentinel(),
         SemanticMutation::PublicationAcknowledgement => publication_ack_sentinel().await,
-        SemanticMutation::RetainedHistoryExpirationBoundary => expiration_sentinel(),
-        SemanticMutation::GroupProfileProjection => group_profile_projection_sentinel().await,
-        SemanticMutation::ProvisionalWinnerTerminalization => {
-            provisional_winner_terminalization_sentinel()
-        }
     };
     MutationSentinelResult {
         mutation,
@@ -100,120 +98,125 @@ pub async fn run_mutation_sentinel(mutation: SemanticMutation) -> MutationSentin
     }
 }
 
-fn provisional_winner_terminalization_sentinel() -> (String, String) {
-    let routed = RouteLifecycleStateV1::new(vec![
-        RouteBranchV1 {
-            id: 1,
-            effective_depth: 1,
-            ordering_key: 0,
-        },
-        RouteBranchV1 {
-            id: 2,
-            effective_depth: 2,
-            ordering_key: 1,
-        },
-    ])
-    .observe_route(DecisionRouteId::StoredConvergence, Some(1));
-    let baseline = routed.clone().settle().canonical_winner;
-    let mutant = routed
-        .settle_with_terminal_provisional_winner()
-        .canonical_winner;
-    (format!("winner:{baseline:?}"), format!("winner:{mutant:?}"))
-}
-
-async fn group_profile_projection_sentinel() -> (String, String) {
-    let fixture: VectorFixture =
-        serde_json::from_str(include_str!("../vectors/group-profile-update.v1.json"))
-            .expect("group-profile mutation vector parses");
-    let report = run_vector_fixture_report(&fixture)
-        .await
-        .expect("group-profile mutation baseline executes");
-    let observed = report
-        .observed_trace
-        .expect("group-profile mutation baseline records observations");
-    let baseline_failures = fixture.compare_observed_trace(&observed);
-    assert!(
-        baseline_failures.is_empty(),
-        "group-profile mutation baseline must satisfy the real vector oracle: {baseline_failures:#?}"
-    );
-
-    // Mutant: the commit advances protocol state, but the app-facing profile
-    // projection remains on the previous values. Mutate only that projection
-    // boundary, then run the same portable expected-value oracle.
-    let mut mutant_observed = observed;
-    for observation in &mut mutant_observed.observations {
-        observation.group_name = "before".into();
-        observation.group_description.clear();
-    }
-    let mutant_failures = fixture.compare_observed_trace(&mutant_observed);
-    assert!(
-        mutant_failures
-            .iter()
-            .all(|failure| failure.kind == "group_profile_mismatch"),
-        "profile projection mutant must be rejected specifically by the group-profile oracle: {mutant_failures:#?}"
-    );
-    assert!(
-        !mutant_failures.is_empty(),
-        "profile projection mutant unexpectedly survived"
-    );
-
-    (
-        "expectation_failures:none".into(),
-        format!(
-            "expectation_failures:group_profile_mismatch:{}",
-            mutant_failures.len()
-        ),
-    )
-}
-
-fn candidate(id: &str, depth: u64, digest: u8) -> ReferenceCandidate {
-    ReferenceCandidate {
+fn prod_candidate(id: &str, depth: u64, digest: u8) -> BranchCandidate {
+    BranchCandidate {
         id: id.into(),
         fork_epoch: 1,
         tip_epoch: 1 + depth,
-        tip_priority: ReferencePriority::Ordinary,
+        tip_priority: CommitOrderingPriority::Ordinary,
         tip_committer: b"alice".to_vec(),
         tip_digest: [digest; 32],
         app_witnesses: Vec::new(),
     }
 }
 
-fn selected(candidates: &[ReferenceCandidate], policy: &ReferencePolicy) -> String {
+fn to_reference_policy(policy: &ConvergencePolicy) -> ReferencePolicy {
+    ReferencePolicy {
+        witness_quorum_senders_per_epoch: policy.witness_quorum_senders_per_epoch,
+        witness_quorum_epochs: policy.witness_quorum_epochs,
+        max_witness_override_depth: policy.max_witness_override_depth,
+        max_rewind_commits: policy.max_rewind_commits,
+        ..ReferencePolicy::default()
+    }
+}
+
+fn to_reference_candidate(candidate: &BranchCandidate) -> ReferenceCandidate {
+    ReferenceCandidate {
+        id: candidate.id.clone(),
+        fork_epoch: candidate.fork_epoch,
+        tip_epoch: candidate.tip_epoch,
+        tip_priority: match candidate.tip_priority {
+            CommitOrderingPriority::Privileged => ReferencePriority::Privileged,
+            CommitOrderingPriority::Ordinary => ReferencePriority::Ordinary,
+        },
+        tip_committer: candidate.tip_committer.clone(),
+        tip_digest: candidate.tip_digest,
+        app_witnesses: candidate
+            .app_witnesses
+            .iter()
+            .map(|witness| ReferenceWitness {
+                epoch: witness.epoch,
+                sender: witness.sender.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn selected_prod(candidates: &[BranchCandidate], policy: &ConvergencePolicy) -> String {
+    select_canonical_branch(6, candidates, policy)
+        .map(|candidate| candidate.id.clone())
+        .unwrap_or_else(|| "none".into())
+}
+
+fn selected_ref(candidates: &[ReferenceCandidate], policy: &ReferencePolicy) -> String {
     let refs: Vec<&ReferenceCandidate> = candidates.iter().collect();
     select(6, &refs, policy)
         .map(|candidate| candidate.id.clone())
         .unwrap_or_else(|| "none".into())
 }
 
+fn baseline_selected_matching_reference(
+    candidates: &[BranchCandidate],
+    policy: &ConvergencePolicy,
+    context: &str,
+) -> String {
+    let baseline = selected_prod(candidates, policy);
+    let ref_policy = to_reference_policy(policy);
+    let ref_candidates: Vec<ReferenceCandidate> =
+        candidates.iter().map(to_reference_candidate).collect();
+    assert_eq!(
+        baseline,
+        selected_ref(&ref_candidates, &ref_policy),
+        "{context}"
+    );
+    baseline
+}
+
 fn selector_order_sentinel() -> (String, String) {
-    let policy = ReferencePolicy {
+    let policy = ConvergencePolicy {
         witness_quorum_senders_per_epoch: 2,
         witness_quorum_epochs: 1,
         max_witness_override_depth: 1,
-        ..ReferencePolicy::default()
+        ..ConvergencePolicy::default()
     };
-    let mut witnessed = candidate("witnessed", 1, 0xff);
+    let mut witnessed = prod_candidate("witnessed", 1, 0xff);
     witnessed.app_witnesses = vec![
-        ReferenceWitness {
+        AppWitness {
             epoch: 2,
             sender: b"alice".to_vec(),
         },
-        ReferenceWitness {
+        AppWitness {
             epoch: 2,
             sender: b"bob".to_vec(),
         },
     ];
-    let deeper = candidate("deeper", 2, 0x00);
+    let deeper = prod_candidate("deeper", 2, 0x00);
     let candidates = vec![witnessed, deeper];
-    let baseline = selected(&candidates, &policy);
+    let baseline = baseline_selected_matching_reference(
+        &candidates,
+        &policy,
+        "production selector must match reference selector on witnessed vs deeper fork",
+    );
+
     let mutant = candidates
         .iter()
         .max_by(|a, b| {
-            // Mutant: raw depth is incorrectly compared before effective depth.
-            a.tip_epoch
-                .saturating_sub(a.fork_epoch)
-                .cmp(&b.tip_epoch.saturating_sub(b.fork_epoch))
-                .then_with(|| compare(&score(a, &policy), &score(b, &policy)))
+            let score_a = a.score(&policy);
+            let score_b = b.score(&policy);
+            // Mutant: raw valid commit depth incorrectly precedes effective depth.
+            score_a
+                .valid_commit_depth
+                .cmp(&score_b.valid_commit_depth)
+                .then_with(|| {
+                    score_a
+                        .effective_commit_depth
+                        .cmp(&score_b.effective_commit_depth)
+                })
+                .then_with(|| score_a.witness_quorum_met.cmp(&score_b.witness_quorum_met))
+                .then_with(|| score_a.app_witness_score.cmp(&score_b.app_witness_score))
+                .then_with(|| score_b.tip_priority.cmp(&score_a.tip_priority))
+                .then_with(|| score_b.tip_committer.cmp(&score_a.tip_committer))
+                .then_with(|| score_b.tip_digest.cmp(&score_a.tip_digest))
         })
         .unwrap()
         .id
@@ -222,20 +225,26 @@ fn selector_order_sentinel() -> (String, String) {
 }
 
 fn witness_dedup_sentinel() -> (String, String) {
-    let policy = ReferencePolicy::default();
-    let mut repeated = candidate("repeated", 1, 0xff);
+    let policy = ConvergencePolicy::default();
+    let mut repeated = prod_candidate("repeated", 1, 0xff);
     repeated.app_witnesses = vec![
-        ReferenceWitness {
+        AppWitness {
             epoch: 2,
             sender: b"alice".to_vec(),
         },
-        ReferenceWitness {
+        AppWitness {
             epoch: 2,
             sender: b"alice".to_vec(),
         },
     ];
-    let deeper = candidate("deeper", 2, 0x00);
-    let baseline = selected(&[repeated.clone(), deeper.clone()], &policy);
+    let deeper = prod_candidate("deeper", 2, 0x00);
+    let baseline = baseline_selected_matching_reference(
+        &[repeated.clone(), deeper.clone()],
+        &policy,
+        "production selector must match reference selector on duplicate witness sender",
+    );
+
+    // Mutant: counts raw witness messages instead of distinct (epoch, sender) pairs.
     let mutant_quorum = repeated.app_witnesses.len()
         >= policy.witness_quorum_senders_per_epoch * policy.witness_quorum_epochs;
     let mutant = if mutant_quorum {
@@ -247,29 +256,45 @@ fn witness_dedup_sentinel() -> (String, String) {
 }
 
 fn witness_admission_sentinel() -> (String, String) {
-    let policy = ReferencePolicy::default();
-    let mut witnessed = candidate("witnessed", 1, 0xff);
+    let policy = ConvergencePolicy::default();
+    let mut witnessed = prod_candidate("witnessed", 1, 0xff);
     witnessed.app_witnesses = vec![
-        ReferenceWitness {
+        AppWitness {
             epoch: 2,
             sender: b"alice".to_vec(),
         },
-        ReferenceWitness {
+        AppWitness {
             epoch: 2,
             sender: b"bob".to_vec(),
         },
     ];
-    let deeper = candidate("deeper", 2, 0x00);
-    let baseline = selected(&[witnessed.clone(), deeper.clone()], &policy);
+    let deeper = prod_candidate("deeper", 2, 0x00);
+    let baseline = baseline_selected_matching_reference(
+        &[witnessed.clone(), deeper.clone()],
+        &policy,
+        "production selector must match reference selector when app witnesses break the tie",
+    );
+
+    // Mutant: disables app witness admission on the real production selector.
     witnessed.app_witnesses.clear();
-    let mutant = selected(&[witnessed, deeper], &policy);
+    let mutant = selected_prod(&[witnessed, deeper], &policy);
     (baseline, mutant)
 }
 
 fn cutoff_sentinel() -> (String, String) {
-    let policy = ReferencePolicy::default();
-    let boundary = candidate("exact-boundary", 1, 0);
-    let baseline = selected(std::slice::from_ref(&boundary), &policy);
+    let policy = ConvergencePolicy::default();
+    let boundary = prod_candidate("exact-boundary", 1, 0);
+    assert!(
+        is_branch_eligible(6, &boundary, &policy),
+        "exact max_rewind_commits boundary must remain eligible in cgka-engine"
+    );
+    let baseline = baseline_selected_matching_reference(
+        std::slice::from_ref(&boundary),
+        &policy,
+        "production cutoff boundary must match reference selector",
+    );
+
+    // Mutant: strict `<` excludes the exact max_rewind_commits boundary.
     let mutant_eligible = 6u64.saturating_sub(boundary.fork_epoch) < policy.max_rewind_commits;
     let mutant = if mutant_eligible {
         boundary.id
@@ -358,34 +383,16 @@ fn scheduler_rearm_sentinel() -> (String, String) {
     )
 }
 
-fn output_invalidation_sentinel() -> (String, String) {
-    let input = ReferenceInput {
-        current_tip_epoch: 3,
-        retained_anchor_epoch: 1,
-        candidates: vec![candidate("winner", 2, 0), candidate("losing", 1, 1)],
-        commits: Vec::new(),
-        proposals: Vec::new(),
-        app_messages: vec![ReferenceAppMessage {
-            message_id: "losing-output".into(),
-            sender: b"alice".to_vec(),
-            epoch: 2,
-            decrypts_on_branches: vec!["losing".into()],
-            authenticated: true,
-            authorized: true,
-        }],
-        policy: ReferencePolicy::default(),
-        witness_mode: WitnessMode::Disabled,
-    };
-    let baseline = evaluate(&input).dispositions["losing-output"];
-    let mutant = ReferenceDisposition::Accepted;
-    (format!("{baseline:?}"), format!("{mutant:?}"))
-}
-
 async fn publication_ack_observation(acknowledge: bool) -> String {
     let clients = vec!["alice".to_owned(), "bob".to_owned()];
     let invitees = vec!["bob".to_owned()];
     let initial_admins = vec!["alice".to_owned()];
-    let mut subject = ReferenceModelSubject::new(&clients).expect("reference subject");
+    let mut subject = EngineHarnessSubject::new(
+        &clients,
+        ProtocolProfile::Current,
+        HarnessStorageMode::InMemorySqlite,
+    )
+    .expect("engine harness subject");
     subject
         .create_group(SubjectCreateGroup {
             action_id: "mutation-step-0:create_group",
@@ -397,14 +404,14 @@ async fn publication_ack_observation(acknowledge: bool) -> String {
             pending: "create",
         })
         .await
-        .expect("reference group creation emits publication work");
+        .expect("engine group creation emits publication work");
     let before = subject
         .structural_progress()
         .expect("pending-work observation before acknowledgement")
         .outbound_awaiting_acknowledgement;
     let outbound = subject
         .poll_outbound("alice")
-        .expect("reference outbound publication work");
+        .expect("engine outbound publication work");
     assert_eq!(before, outbound.len());
     if acknowledge {
         for artifact in outbound {
@@ -415,7 +422,7 @@ async fn publication_ack_observation(acknowledge: bool) -> String {
                     SubjectOutboundOutcome::Accepted,
                 )
                 .await
-                .expect("accepted acknowledgement clears reference publication work");
+                .expect("accepted acknowledgement clears engine publication work");
         }
     }
     let after = subject
@@ -430,35 +437,4 @@ async fn publication_ack_sentinel() -> (String, String) {
         publication_ack_observation(true).await,
         publication_ack_observation(false).await,
     )
-}
-
-fn expiration_sentinel() -> (String, String) {
-    let input = ReferenceInput {
-        current_tip_epoch: 6,
-        retained_anchor_epoch: 1,
-        candidates: vec![ReferenceCandidate {
-            id: "winner".into(),
-            fork_epoch: 1,
-            tip_epoch: 6,
-            tip_priority: ReferencePriority::Ordinary,
-            tip_committer: b"alice".to_vec(),
-            tip_digest: [0; 32],
-            app_witnesses: Vec::new(),
-        }],
-        commits: Vec::new(),
-        proposals: Vec::new(),
-        app_messages: vec![ReferenceAppMessage {
-            message_id: "boundary-message".into(),
-            sender: b"alice".to_vec(),
-            epoch: 1,
-            decrypts_on_branches: vec!["winner".into()],
-            authenticated: true,
-            authorized: true,
-        }],
-        policy: ReferencePolicy::default(),
-        witness_mode: WitnessMode::Disabled,
-    };
-    let baseline = evaluate(&input).dispositions["boundary-message"];
-    let mutant = ReferenceDisposition::InvalidatedBeyondAppRetention;
-    (format!("{baseline:?}"), format!("{mutant:?}"))
 }

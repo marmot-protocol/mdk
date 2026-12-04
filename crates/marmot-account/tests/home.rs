@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use marmot_account::{
     AccountHome, AccountHomeError, AccountHomeResult, AccountSecretStore, AccountSetupKind,
     AccountSetupPhase, AccountSetupState, AccountSummary, ExternalSecretMode, KeychainSecretStore,
-    Nip46Removal, Nip46SessionRecord,
+    Nip46Removal, Nip46SessionRecord, PendingCredentialCleanupReport,
 };
 use nostr::nips::nip19::FromBech32;
 use nostr::nips::nip49::{EncryptedSecretKey, KeySecurity};
@@ -2028,6 +2028,8 @@ struct MemorySecretStore {
     interrupt_after_write: AtomicBool,
     fail_remove: AtomicBool,
     fail_remove_after_delete: AtomicBool,
+    fail_remove_keys: Mutex<HashSet<String>>,
+    remove_calls: Mutex<Vec<String>>,
 }
 
 impl AccountSecretStore for MemorySecretStore {
@@ -2110,16 +2112,19 @@ impl AccountSecretStore for MemorySecretStore {
     }
 
     fn remove_secret(&self, account: &marmot_account::AccountSummary) -> AccountHomeResult<()> {
-        if self.fail_remove.load(Ordering::SeqCst) {
-            return Err(AccountHomeError::SecretStore(
-                "injected removal failure".into(),
-            ));
-        }
         let lookup_key = if self.account_id_keyed.load(Ordering::SeqCst) {
             &account.account_id_hex
         } else {
             &account.label
         };
+        self.remove_calls.lock().unwrap().push(lookup_key.clone());
+        if self.fail_remove.load(Ordering::SeqCst)
+            || self.fail_remove_keys.lock().unwrap().contains(lookup_key)
+        {
+            return Err(AccountHomeError::SecretStore(
+                "injected removal failure".into(),
+            ));
+        }
         self.keys.lock().unwrap().remove(lookup_key);
         if self.fail_remove_after_delete.load(Ordering::SeqCst) {
             return Err(AccountHomeError::SecretStore(
@@ -2622,4 +2627,908 @@ fn remove_public_account_scrubs_orphaned_same_id_credential_unless_signing_twin_
             .to_hex(),
         signing_twin.account_id_hex
     );
+}
+
+#[test]
+fn reconcile_pending_credential_cleanup_recovers_after_post_commit_signing_secret_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    store.account_id_keyed.store(true, Ordering::SeqCst);
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let secret_hex = keys.secret_key().to_secret_hex();
+    let nsec = nostr::nips::nip19::ToBech32::to_bech32(keys.secret_key()).unwrap();
+    let account = home.import_nostr_account(&nsec).unwrap();
+
+    store.fail_remove.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home.remove_account(&account.label),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+
+    let tombstones: Vec<_> = std::fs::read_dir(dir.path().join(".wipe-tombstones"))
+        .unwrap()
+        .collect();
+    assert!(tombstones.is_empty());
+
+    let cleanups_dir = dir.path().join(".pending-credential-cleanups");
+    #[cfg(unix)]
+    assert_eq!(file_mode(&cleanups_dir), 0o700);
+    let journal_entries: Vec<_> = std::fs::read_dir(&cleanups_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(journal_entries.len(), 1);
+    let journal_path = &journal_entries[0];
+    #[cfg(unix)]
+    assert_eq!(file_mode(journal_path), 0o600);
+    let raw_journal = std::fs::read_to_string(journal_path).unwrap();
+    assert!(!raw_journal.contains(&secret_hex));
+    assert!(!raw_journal.contains(&nsec));
+    let journal_json: serde_json::Value = serde_json::from_str(&raw_journal).unwrap();
+    assert_eq!(journal_json["version"], 1);
+    assert_eq!(journal_json["label"], account.label);
+    assert_eq!(journal_json["account_id_hex"], account.account_id_hex);
+    assert!(journal_json["tombstone_name"].is_string());
+    assert_eq!(journal_json["remove_signing_secret"], true);
+    assert_eq!(journal_json["remove_external_database_secret"], false);
+
+    store.remove_calls.lock().unwrap().clear();
+    let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    assert!(reopened.accounts().unwrap().is_empty());
+    assert!(reopened.accounts_strict().unwrap().is_empty());
+    assert!(matches!(
+        reopened.account(&account.label),
+        Err(AccountHomeError::UnknownAccount(_))
+    ));
+    assert!(
+        store.remove_calls.lock().unwrap().is_empty(),
+        "open and read-only lookups must not reconcile or touch the secret store"
+    );
+
+    assert_eq!(
+        reopened.reconcile_pending_credential_cleanups().unwrap(),
+        PendingCredentialCleanupReport {
+            reconciled: 0,
+            pending: 1,
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(journal_path).unwrap(),
+        raw_journal,
+        "journal must remain immutable across failed retry without rewrite"
+    );
+    assert!(
+        std::fs::read_dir(&cleanups_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry.file_name().to_string_lossy().contains(".old.")),
+        "no .old. replacement artifact may exist in pending cleanups directory"
+    );
+    assert!(
+        store
+            .has_secret_for_account_id(&account.account_id_hex)
+            .unwrap()
+    );
+
+    store.fail_remove.store(false, Ordering::SeqCst);
+    store.remove_calls.lock().unwrap().clear();
+    assert_eq!(
+        reopened.reconcile_pending_credential_cleanups().unwrap(),
+        PendingCredentialCleanupReport {
+            reconciled: 1,
+            pending: 0,
+        }
+    );
+    assert!(
+        !store
+            .has_secret_for_account_id(&account.account_id_hex)
+            .unwrap()
+    );
+    assert_eq!(
+        store.remove_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&account.account_id_hex)
+    );
+    assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 0);
+    assert_eq!(
+        reopened.reconcile_pending_credential_cleanups().unwrap(),
+        PendingCredentialCleanupReport::default()
+    );
+
+    // Part B: bare AccountHome callers recover automatically on mutation without
+    // calling reconcile_pending_credential_cleanups() explicitly.
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Arc::new(MemorySecretStore::default());
+    store2.account_id_keyed.store(true, Ordering::SeqCst);
+    let home2 = AccountHome::open_with_secret_store(dir2.path(), store2.clone());
+    let imported2 = home2.import_nostr_account(&nsec).unwrap();
+    store2.fail_remove.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        home2.remove_account(&imported2.label),
+        Err(AccountHomeError::SecretStore(_))
+    ));
+    store2.fail_remove.store(false, Ordering::SeqCst);
+
+    let reopened2 = AccountHome::open_with_secret_store(dir2.path(), store2);
+    let reimported = reopened2.import_nostr_account(&nsec).unwrap();
+    assert_eq!(reimported.account_id_hex, imported2.account_id_hex);
+    assert_eq!(
+        reopened2
+            .load_signing_keys(&reimported.label)
+            .unwrap()
+            .public_key(),
+        keys.public_key()
+    );
+}
+
+#[test]
+fn reconcile_pending_credential_cleanup_handles_external_signer_partial_failure() {
+    // Case A: external DB secret deletion fails while same-ID signing secret succeeds.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let ext_keys = nostr::prelude::Keys::generate();
+        let ext_pubkey = ext_keys.public_key().to_hex();
+        let ext_nsec = nostr::nips::nip19::ToBech32::to_bech32(ext_keys.secret_key()).unwrap();
+        // Seed a surviving same-ID signing credential from a previous install.
+        {
+            let first_dir = tempfile::tempdir().unwrap();
+            let first_home = AccountHome::open_with_secret_store(first_dir.path(), store.clone());
+            first_home.import_nostr_account(&ext_nsec).unwrap();
+        }
+
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let ext = home.add_external_signer_account(&ext_pubkey).unwrap();
+        home.external_database_secret(&ext.label, ExternalSecretMode::Create)
+            .unwrap();
+        let ext_db_key = store
+            .keys
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|key| *key != &ext.account_id_hex)
+            .unwrap()
+            .clone();
+
+        store
+            .fail_remove_keys
+            .lock()
+            .unwrap()
+            .insert(ext_db_key.clone());
+        assert!(matches!(
+            home.remove_account(&ext.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+        assert!(
+            !store
+                .has_secret_for_account_id(&ext.account_id_hex)
+                .unwrap(),
+            "signing credential removal succeeded immediately and must not stay pending"
+        );
+        assert!(store.has_secret_for_account_id(&ext_db_key).unwrap());
+
+        let cleanups_dir = dir.path().join(".pending-credential-cleanups");
+        let journal_path = std::fs::read_dir(&cleanups_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw_journal = std::fs::read_to_string(&journal_path).unwrap();
+        let journal: serde_json::Value = serde_json::from_str(&raw_journal).unwrap();
+        assert_eq!(journal["remove_external_database_secret"], true);
+        assert_eq!(journal["remove_signing_secret"], true);
+        assert!(journal["tombstone_name"].is_string());
+
+        store.fail_remove_keys.lock().unwrap().clear();
+        store.remove_calls.lock().unwrap().clear();
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert!(store.remove_calls.lock().unwrap().contains(&ext_db_key));
+        assert!(store.keys.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 0);
+    }
+
+    // Case B: signing secret deletion fails while external DB secret succeeds.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let ext_keys = nostr::prelude::Keys::generate();
+        let ext_pubkey = ext_keys.public_key().to_hex();
+        let ext_nsec = nostr::nips::nip19::ToBech32::to_bech32(ext_keys.secret_key()).unwrap();
+        {
+            let first_dir = tempfile::tempdir().unwrap();
+            let first_home = AccountHome::open_with_secret_store(first_dir.path(), store.clone());
+            first_home.import_nostr_account(&ext_nsec).unwrap();
+        }
+
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let ext = home.add_external_signer_account(&ext_pubkey).unwrap();
+        home.external_database_secret(&ext.label, ExternalSecretMode::Create)
+            .unwrap();
+        let ext_db_key = store
+            .keys
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|key| *key != &ext.account_id_hex)
+            .unwrap()
+            .clone();
+
+        store
+            .fail_remove_keys
+            .lock()
+            .unwrap()
+            .insert(ext.account_id_hex.clone());
+        assert!(matches!(
+            home.remove_account(&ext.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+        assert!(!store.has_secret_for_account_id(&ext_db_key).unwrap());
+        assert!(
+            store
+                .has_secret_for_account_id(&ext.account_id_hex)
+                .unwrap()
+        );
+
+        let cleanups_dir = dir.path().join(".pending-credential-cleanups");
+        let journal_path = std::fs::read_dir(&cleanups_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw_journal = std::fs::read_to_string(&journal_path).unwrap();
+        let journal: serde_json::Value = serde_json::from_str(&raw_journal).unwrap();
+        assert_eq!(journal["remove_external_database_secret"], true);
+        assert_eq!(journal["remove_signing_secret"], true);
+        assert!(journal["tombstone_name"].is_string());
+
+        store.fail_remove_keys.lock().unwrap().clear();
+        store.remove_calls.lock().unwrap().clear();
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert!(
+            store
+                .remove_calls
+                .lock()
+                .unwrap()
+                .contains(&ext.account_id_hex)
+        );
+        assert!(store.keys.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 0);
+    }
+
+    // Case C: re-adding the external signer auto-reconciles the stale DB secret
+    // so a fresh DB secret is minted rather than reusing the old wiped one.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let ext_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
+        let ext = home.add_external_signer_account(&ext_pubkey).unwrap();
+        let old_db_key = home
+            .external_database_secret(&ext.label, ExternalSecretMode::Create)
+            .unwrap();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&ext.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+        store.fail_remove.store(false, Ordering::SeqCst);
+
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store);
+        let readded = reopened.add_external_signer_account(&ext_pubkey).unwrap();
+        let new_db_key = reopened
+            .external_database_secret(&readded.label, ExternalSecretMode::Create)
+            .unwrap();
+        assert_ne!(new_db_key.as_slice(), old_db_key.as_slice());
+    }
+}
+
+#[test]
+fn reconcile_pending_credential_cleanup_recovers_mid_wipe_crash_without_touching_unrelated_tombstones()
+ {
+    #[cfg(unix)]
+    use std::io::Read;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemorySecretStore::default());
+    store.account_id_keyed.store(true, Ordering::SeqCst);
+    let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    let wiped = home.create_account("wiped").unwrap();
+
+    let tombstone_root = dir.path().join(".wipe-tombstones");
+    fs_private::create_dir_all_private(&tombstone_root).unwrap();
+    let named_tombstone = tombstone_root.join("wiped.999.0");
+    std::fs::rename(home.account_dir(&wiped.label), &named_tombstone).unwrap();
+    let local_secret = named_tombstone.join("secret.json");
+    let external_secret = named_tombstone.join(marmot_account::EXTERNAL_SQLCIPHER_SECRET_FILE);
+    fs_private::write_private(&local_secret, b"mid-wipe-local-secret").unwrap();
+    fs_private::write_private(&external_secret, b"mid-wipe-external-secret").unwrap();
+    #[cfg(unix)]
+    let (mut local_fd, mut external_fd) = (
+        std::fs::File::open(&local_secret).unwrap(),
+        std::fs::File::open(&external_secret).unwrap(),
+    );
+
+    let unrelated_dir = tombstone_root.join("other");
+    std::fs::create_dir_all(&unrelated_dir).unwrap();
+    let unrelated_file = unrelated_dir.join("keep.txt");
+    std::fs::write(&unrelated_file, b"KEEP_ME").unwrap();
+
+    let cleanups_dir = dir.path().join(".pending-credential-cleanups");
+    fs_private::create_dir_all_private(&cleanups_dir).unwrap();
+    let journal_path = cleanups_dir.join("wiped.999.0.json");
+    fs_private::write_private(
+        &journal_path,
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "label": wiped.label,
+            "account_id_hex": wiped.account_id_hex,
+            "tombstone_name": "wiped.999.0",
+            "remove_signing_secret": true,
+            "remove_external_database_secret": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+    assert_eq!(
+        reopened.reconcile_pending_credential_cleanups().unwrap(),
+        PendingCredentialCleanupReport {
+            reconciled: 1,
+            pending: 0,
+        }
+    );
+    assert!(!named_tombstone.exists());
+    assert_eq!(std::fs::read(&unrelated_file).unwrap(), b"KEEP_ME");
+    assert!(!journal_path.exists());
+    assert!(
+        !store
+            .has_secret_for_account_id(&wiped.account_id_hex)
+            .unwrap()
+    );
+    #[cfg(unix)]
+    {
+        let mut local_bytes = Vec::new();
+        local_fd.read_to_end(&mut local_bytes).unwrap();
+        assert!(!local_bytes.is_empty());
+        assert!(local_bytes.iter().all(|b| *b == 0));
+
+        let mut external_bytes = Vec::new();
+        external_fd.read_to_end(&mut external_bytes).unwrap();
+        assert!(!external_bytes.is_empty());
+        assert!(external_bytes.iter().all(|b| *b == 0));
+    }
+
+    // Traversal and symlink safety: crafted or symlinked tombstones must never
+    // reach outside `.wipe-tombstones/`.
+    let outside_dir = dir.path().join("outside-target");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_keep = outside_dir.join("keep.txt");
+    std::fs::write(&outside_keep, b"OUTSIDE_UNTOUCHED").unwrap();
+    fs_private::write_private(
+        &cleanups_dir.join("escape.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "label": "escaped",
+            "account_id_hex": wiped.account_id_hex,
+            "tombstone_name": "../outside-target",
+            "remove_signing_secret": false,
+            "remove_external_database_secret": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let (symlink_target_dir, symlink_keep) = {
+        let symlink_target = tempfile::tempdir().unwrap();
+        let keep = symlink_target.path().join("keep.txt");
+        std::fs::write(&keep, b"SYMLINK_UNTOUCHED").unwrap();
+        std::os::unix::fs::symlink(symlink_target.path(), tombstone_root.join("symlinked"))
+            .unwrap();
+        fs_private::write_private(
+            &cleanups_dir.join("symlinked.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "label": "symlinked",
+                "account_id_hex": wiped.account_id_hex,
+                "tombstone_name": "symlinked",
+                "remove_signing_secret": false,
+                "remove_external_database_secret": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (symlink_target, keep)
+    };
+
+    let report = reopened.reconcile_pending_credential_cleanups().unwrap();
+    assert_eq!(report.reconciled, 0);
+    #[cfg(unix)]
+    {
+        assert_eq!(report.pending, 2);
+        assert_eq!(std::fs::read(&symlink_keep).unwrap(), b"SYMLINK_UNTOUCHED");
+        drop(symlink_target_dir);
+    }
+    #[cfg(not(unix))]
+    assert_eq!(report.pending, 1);
+    assert_eq!(std::fs::read(&outside_keep).unwrap(), b"OUTSIDE_UNTOUCHED");
+}
+
+#[test]
+fn reconcile_pending_credential_cleanup_preserves_live_account_and_signing_twin_credentials() {
+    // Part A: pre-commit crash journals must never delete credentials belonging
+    // to still-live accounts.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let live_local = home.create_account("live-local").unwrap();
+        let ext_pubkey = nostr::prelude::Keys::generate().public_key().to_hex();
+        let live_ext = home.add_external_signer_account(&ext_pubkey).unwrap();
+        let live_ext_db_secret = home
+            .external_database_secret(&live_ext.label, ExternalSecretMode::Create)
+            .unwrap();
+
+        let cleanups_dir = dir.path().join(".pending-credential-cleanups");
+        fs_private::create_dir_all_private(&cleanups_dir).unwrap();
+        fs_private::write_private(
+            &cleanups_dir.join("precommit-local.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "label": live_local.label,
+                "account_id_hex": live_local.account_id_hex,
+                "tombstone_name": "live-local.999.0",
+                "remove_signing_secret": true,
+                "remove_external_database_secret": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs_private::write_private(
+            &cleanups_dir.join("precommit-ext.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "label": live_ext.label,
+                "account_id_hex": live_ext.account_id_hex,
+                "tombstone_name": null,
+                "remove_signing_secret": false,
+                "remove_external_database_secret": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 2,
+                pending: 0,
+            }
+        );
+        assert_eq!(std::fs::read_dir(&cleanups_dir).unwrap().count(), 0);
+        assert_eq!(
+            reopened
+                .load_signing_keys(&live_local.label)
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            live_local.account_id_hex
+        );
+        assert_eq!(
+            reopened
+                .external_database_secret(&live_ext.label, ExternalSecretMode::Existing)
+                .unwrap()
+                .as_slice(),
+            live_ext_db_secret.as_slice()
+        );
+    }
+
+    // Part B: live signing twin sharing `account_id_hex` must preserve the
+    // shared credential in an account-id-keyed store.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let keys = nostr::prelude::Keys::generate();
+        let account_id = keys.public_key().to_hex();
+        let alice = home
+            .import_account("alice", &keys.secret_key().to_secret_hex())
+            .unwrap();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&alice.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+
+        let bob = AccountSummary {
+            label: "bob".to_owned(),
+            account_id_hex: account_id.clone(),
+            local_signing: true,
+            external_signing: false,
+            signed_out: false,
+            unlinked: false,
+        };
+        let bob_dir = dir.path().join("accounts").join(&bob.label);
+        std::fs::create_dir_all(&bob_dir).unwrap();
+        fs_private::write_private(
+            &bob_dir.join("account.json"),
+            &serde_json::to_vec(&bob).unwrap(),
+        )
+        .unwrap();
+
+        store.fail_remove.store(false, Ordering::SeqCst);
+        store.remove_calls.lock().unwrap().clear();
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert!(
+            store.remove_calls.lock().unwrap().is_empty(),
+            "shared credential must not be deleted while signing twin `bob` lives"
+        );
+        assert!(store.has_secret_for_account_id(&account_id).unwrap());
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".pending-credential-cleanups"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            reopened
+                .load_signing_keys("bob")
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            account_id
+        );
+    }
+
+    // Part C: reusing the same label for a different identity while vault
+    // removal still fails must preserve the pending obligation until the vault
+    // recovers, then delete only the wiped identity's credential.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let keys_a = nostr::prelude::Keys::generate();
+        let nsec_a = nostr::nips::nip19::ToBech32::to_bech32(keys_a.secret_key()).unwrap();
+        let alice_a = home
+            .import_account("alice", &keys_a.secret_key().to_secret_hex())
+            .unwrap();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&alice_a.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+
+        let keys_b = nostr::prelude::Keys::generate();
+        let alice_b = home
+            .import_account("alice", &keys_b.secret_key().to_secret_hex())
+            .unwrap();
+        assert_ne!(alice_a.account_id_hex, alice_b.account_id_hex);
+
+        // Lookup failures while a different identity holds the label must keep
+        // the cleanup pending rather than assuming the live label owns it.
+        store.fail_account_id_lookup.store(true, Ordering::SeqCst);
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 0,
+                pending: 1,
+            }
+        );
+
+        // Once reads work again but removal still fails, the obligation stays
+        // queued in the journal.
+        store.fail_account_id_lookup.store(false, Ordering::SeqCst);
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 0,
+                pending: 1,
+            }
+        );
+        assert!(
+            store
+                .has_secret_for_account_id(&alice_a.account_id_hex)
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".pending-credential-cleanups"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // When the vault recovers, only wiped identity A is deleted; live
+        // identity B keeps its credential and A can be re-imported cleanly.
+        store.fail_remove.store(false, Ordering::SeqCst);
+        store.remove_calls.lock().unwrap().clear();
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert_eq!(
+            store.remove_calls.lock().unwrap().as_slice(),
+            std::slice::from_ref(&alice_a.account_id_hex)
+        );
+        assert!(
+            !store
+                .has_secret_for_account_id(&alice_a.account_id_hex)
+                .unwrap()
+        );
+        assert_eq!(
+            reopened
+                .load_signing_keys("alice")
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            alice_b.account_id_hex
+        );
+        let reimported_a = reopened.import_nostr_account(&nsec_a).unwrap();
+        assert_eq!(reimported_a.account_id_hex, alice_a.account_id_hex);
+    }
+
+    // Part D: label-only stores (`has_secret_for_account_id` == false) must
+    // never delete a newly created same-label account's secret on reconcile.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let keys_b = nostr::prelude::Keys::generate();
+        let alice_b = home
+            .import_account("alice", &keys_b.secret_key().to_secret_hex())
+            .unwrap();
+        let wiped_id_a = nostr::prelude::Keys::generate().public_key().to_hex();
+
+        let cleanups_dir = dir.path().join(".pending-credential-cleanups");
+        fs_private::create_dir_all_private(&cleanups_dir).unwrap();
+        fs_private::write_private(
+            &cleanups_dir.join("alice.999.0.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "label": "alice",
+                "account_id_hex": wiped_id_a,
+                "tombstone_name": null,
+                "remove_signing_secret": true,
+                "remove_external_database_secret": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        store.remove_calls.lock().unwrap().clear();
+        assert_eq!(
+            home.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert!(store.remove_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            home.load_signing_keys("alice")
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            alice_b.account_id_hex
+        );
+    }
+
+    // Part E: on a label-keyed store (`has_secret_for_account_id` == false),
+    // importing the wiped identity under a different label creates a separate
+    // credential entry for the new label, so reconciling the old label's
+    // pending journal must delete the old label's independent credential
+    // without touching the twin's entry.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        assert!(!store.account_id_keyed.load(Ordering::SeqCst));
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let keys = nostr::prelude::Keys::generate();
+        let secret_hex = keys.secret_key().to_secret_hex();
+        let alice = home.import_account("alice", &secret_hex).unwrap();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&alice.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+
+        let bob = home.import_account("bob", &secret_hex).unwrap();
+        assert_eq!(bob.account_id_hex, alice.account_id_hex);
+
+        store.fail_remove.store(false, Ordering::SeqCst);
+        store.remove_calls.lock().unwrap().clear();
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert_eq!(
+            store.remove_calls.lock().unwrap().as_slice(),
+            &["alice".to_owned()]
+        );
+        assert!(!store.has_secret_for_label("alice").unwrap());
+        assert!(store.has_secret_for_label("bob").unwrap());
+        assert_eq!(
+            reopened
+                .load_signing_keys("bob")
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            bob.account_id_hex
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".pending-credential-cleanups"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn reconcile_pending_credential_cleanup_removes_orphaned_secrets_after_public_readd() {
+    // Part A: Failed external-signing wipe followed by same-identity
+    // `add_public_account` must still reconcile and delete the orphaned
+    // external database secret once the vault recovers, without disturbing the
+    // live public account.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store.account_id_keyed.store(true, Ordering::SeqCst);
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let keys = nostr::prelude::Keys::generate();
+        let pubkey_hex = keys.public_key().to_hex();
+        let ext = home.add_external_signer_account(&pubkey_hex).unwrap();
+        let _ext_db_secret = home
+            .external_database_secret(&ext.label, ExternalSecretMode::Create)
+            .unwrap();
+        let ext_db_key = store
+            .keys
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|key| *key != &ext.account_id_hex)
+            .unwrap()
+            .clone();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&ext.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+
+        let public_readd = home.add_public_account(&pubkey_hex).unwrap();
+        assert_eq!(public_readd.label, ext.label);
+        assert_eq!(public_readd.account_id_hex, ext.account_id_hex);
+        assert!(!public_readd.external_signing);
+        assert!(!public_readd.local_signing);
+
+        store.fail_remove.store(false, Ordering::SeqCst);
+        store.remove_calls.lock().unwrap().clear();
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert!(
+            store.remove_calls.lock().unwrap().contains(&ext_db_key),
+            "orphaned external database credential must be removed when only a public account exists"
+        );
+        assert!(
+            store.keys.lock().unwrap().is_empty(),
+            "both external database and orphaned signing keys must be removed"
+        );
+        assert!(matches!(
+            reopened.external_database_secret(&public_readd.label, ExternalSecretMode::Existing),
+            Err(AccountHomeError::InvalidSecretKey)
+        ));
+        assert_eq!(reopened.account(&public_readd.label).unwrap(), public_readd);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".pending-credential-cleanups"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    // Part B: Failed local-signing wipe followed by same-identity
+    // `add_public_account` must still delete the orphaned signing secret once
+    // the vault recovers on both account-id-keyed and label-keyed stores.
+    for account_id_keyed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemorySecretStore::default());
+        store
+            .account_id_keyed
+            .store(account_id_keyed, Ordering::SeqCst);
+        let home = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        let keys = nostr::prelude::Keys::generate();
+        let nsec = nostr::nips::nip19::ToBech32::to_bech32(keys.secret_key()).unwrap();
+        let pubkey_hex = keys.public_key().to_hex();
+        let local = home.import_nostr_account(&nsec).unwrap();
+
+        store.fail_remove.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            home.remove_account(&local.label),
+            Err(AccountHomeError::SecretStore(_))
+        ));
+
+        let public_readd = home.add_public_account(&pubkey_hex).unwrap();
+        assert_eq!(public_readd.label, local.label);
+        assert_eq!(public_readd.account_id_hex, local.account_id_hex);
+        assert!(!public_readd.local_signing);
+
+        store.fail_remove.store(false, Ordering::SeqCst);
+        store.remove_calls.lock().unwrap().clear();
+        let reopened = AccountHome::open_with_secret_store(dir.path(), store.clone());
+        assert_eq!(
+            reopened.reconcile_pending_credential_cleanups().unwrap(),
+            PendingCredentialCleanupReport {
+                reconciled: 1,
+                pending: 0,
+            }
+        );
+        assert!(
+            !store.remove_calls.lock().unwrap().is_empty(),
+            "orphaned signing credential must be removed when only a public account exists"
+        );
+        assert!(
+            !store.has_secret_for_account_id(&pubkey_hex).unwrap(),
+            "account-id signing credential must be removed"
+        );
+        assert!(
+            !store.has_secret_for_label(&public_readd.label).unwrap(),
+            "label signing credential must be removed"
+        );
+        assert_eq!(reopened.account(&public_readd.label).unwrap(), public_readd);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".pending-credential-cleanups"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }

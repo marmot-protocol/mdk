@@ -2590,13 +2590,42 @@ impl MarmotRelayPlane {
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
     ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, false)
+            .await
+    }
+
+    /// [`Self::fetch_directory_events_with_completion`] that stops waiting
+    /// for relays still reading a second after one finished with records
+    /// ([`DirectoryFetchRequest::settling`]). Only for reads whose caller
+    /// uses what an incomplete read returned: a read that settled proves no
+    /// absence, so a caller that needed one gets an incomplete answer.
+    #[doc(hidden)]
+    pub async fn fetch_directory_events_settling(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+    ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, true)
+            .await
+    }
+
+    async fn fetch_strict_directory_events(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+        settle: bool,
+    ) -> Result<DirectoryFetchOutcome, String> {
         let endpoints = self
             .inner
             .relay_safety
             .sanitize_endpoints(endpoints, "directory fetch")?;
+        let mut request = DirectoryFetchRequest::new(endpoints, queries)?;
+        if settle {
+            request = request.settling();
+        }
         self.inner
             .directory
-            .fetch_events_with_completion(DirectoryFetchRequest::new(endpoints, queries)?)
+            .fetch_events_with_completion(request)
             .await
     }
 
@@ -5259,42 +5288,31 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
         }
     }
 
-    fn event_size_class(
-        &self,
-        message: &cgka_traits::TransportMessage,
-    ) -> Option<cgka_traits::EventSizeClass> {
+    fn event_len(&self, message: &cgka_traits::TransportMessage) -> Option<usize> {
         let event = NostrTransportEvent::from_transport_message(message).ok()?;
-        Some(cgka_traits::EventSizeClass::of_bytes(event_json_bytes(
-            &event,
-        )))
+        Some(event_json_bytes(&event))
     }
 
-    async fn size_class_over_known_limits(
-        &self,
-        message: &cgka_traits::TransportMessage,
-        target: &cgka_traits::TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
-        // An unreadable payload is refused by `publish` itself.
-        let event = NostrTransportEvent::from_transport_message(message).ok()?;
-        self.size_class_over_event_len(event_json_bytes(&event), target)
-            .await
+    async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
+        let Some(limits) = self.event_limits.as_deref() else {
+            return;
+        };
+        // As for an event no known limit admits, so no lookup is skipped.
+        futures::future::join_all(
+            endpoints
+                .iter()
+                .map(|endpoint| limits.max_event_bytes(endpoint, usize::MAX)),
+        )
+        .await;
     }
 
-    async fn size_class_over_event_len(
-        &self,
-        event_len: usize,
-        target: &cgka_traits::TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
+    fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
         // Judge the endpoints `publish` can reach, by the rule it applies to
-        // each request, and refuse them by the limits it applies.
-        let endpoints = self
-            .relay_plane
-            .inner
-            .relay_safety
-            .reachable_publish_endpoints(target);
-        let (_, refused) =
-            refuse_over_known_limits(self.event_limits.as_deref(), &endpoints, event_len).await;
-        cgka_traits::EventSizeClass::from_rejected_targets(&endpoints, &refused)
+        // each request, and by the limits it applies.
+        Arc::new(known_limits::CachedEventLimits {
+            limits: self.event_limits.clone(),
+            relay_safety: self.relay_plane.inner.relay_safety.clone(),
+        })
     }
 }
 

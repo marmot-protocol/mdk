@@ -111,8 +111,8 @@ several files in the same crate); methods shared across those files are `pub(cra
 - `src/tests.rs` — white-box test suite exercising the above `pub(crate)` internals.
 - `src/test_support.rs` — test-only hooks and benchmark output (the file name is load-bearing for the workspace
   direct-output audit in `crates/cgka-conformance-simulator/tests/tracing_audit.rs`).
-- `tests/identity_security.rs` — black-box `import-identity` prompt/file security tests (Unix only).
-- `tests/doctor_cli.rs` — black-box `wn-agent doctor` exit code, JSON shape and redaction tests (Unix only).
+- `tests/connector/identity_security.rs` — black-box `import-identity` prompt/file security tests (Unix only).
+- `tests/connector/doctor_cli.rs` — black-box `wn-agent doctor` exit code, JSON shape and redaction tests (Unix only).
 
 ## Verification
 

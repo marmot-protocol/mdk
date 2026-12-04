@@ -26,6 +26,7 @@ getrandom = { version = "0.2", features = ["js"] }
 [dev-dependencies]
 criterion.workspace = true
 insta.workspace = true
+workspace-hack.workspace = true
 
 [[bench]]
 name = "stored_message_codec"

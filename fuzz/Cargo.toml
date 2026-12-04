@@ -1,0 +1,39 @@
+[package]
+name = "marmot-fuzz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Bounded native fuzzing harnesses, synthetic seed corpora, and triage runner for MDK parser and ingest boundaries."
+
+[[bin]]
+name = "marmot-fuzz"
+path = "src/bin/marmot-fuzz.rs"
+# All tests live under `fuzz/tests/` and lib tests; keep the CLI binary test-free (#3968).
+test = false
+
+[dependencies]
+base64.workspace = true
+cgka-engine.workspace = true
+cgka-traits.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+fs-private.workspace = true
+hex.workspace = true
+keyring-core.workspace = true
+marmot-account.workspace = true
+marmot-app = { workspace = true, features = ["test-support"] }
+marmot-uniffi = { workspace = true, features = ["test-support"] }
+nostr.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+storage-sqlite = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+tokio.workspace = true
+transport-nostr-peeler.workspace = true
+
+[dev-dependencies]
+workspace-hack.workspace = true

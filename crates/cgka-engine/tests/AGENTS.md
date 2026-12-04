@@ -333,7 +333,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     read gives; a stray GroupContext entry is removed; a pending standalone Add of a device without support stays out
     of the Commit. The legacy refusal is in `engine/account_devices.rs`'s legacy test.
 
-- **File:** `engine/account_devices/device_roster.rs` (test-policy builds only)
+- **File:** `engine/account_devices/device_roster.rs`
   - **Owns:** `marmot.account.device-roster.v1` (0x800e, mdk#2628 item 3.1): a device group holds its roster from
     creation; a roster update is a diff every member applies to the parent's roster, and a committer that writes the
     update's bytes as the state is dropped; the roster's own invariants, one tag signature key per device included; every leaf is one
@@ -348,7 +348,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     Its `device_roster/replay_backend.rs` child owns apply-only departure-record backend classification, complete native/protocol
     rollback with explicit pass retry progress, and encrypted reopen with the same retained Commit (#3171).
 
-- **File:** `engine/account_devices/link_device.rs` (test-policy builds only)
+- **File:** `engine/account_devices/link_device.rs`
   - **Owns:** The link Commit (mdk#2628 item 3.3b), `LinkDevice`: one privileged admin Commit that adds the linked
     device and sets its roster entry, accepted by every member, with the device joining through its Welcome. Each
     refusal leaves the group as it was: not a device group, another account's KeyPackage, a device already in the
@@ -367,9 +367,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   `account_devices/staging_atomicity.rs` owns late LinkDevice, AddOwnAccountDevices and UnlinkDevice projection
   faults before a pending ref is exposed: real SQLCipher faults after outbound staging, complete independent prior
   rows restored, physical failure/success reopens, same-KeyPackage retry with actual transport/sibling joins for
-  additions and an accepted removal for Unlink (mdk#3106, mdk#3127). It runs in policy-test builds.
+  additions and an accepted removal for Unlink (mdk#3106, mdk#3127).
 
-- **File:** `engine/account_devices/device_group_welcome.rs` (test-policy builds only)
+- **File:** `engine/account_devices/device_group_welcome.rs`
   - **Owns:** Which Welcome a new device joins its device group through (mdk#2628 D28, D30): only the one a stored
     expectation names, from the existing device's leaf and before the wait ends, which the join consumes. A
     device-group Welcome no link expects, a forged one from another leaf, a chat Welcome under the reserved id, and a
@@ -378,7 +378,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     fact, not a protocol rule, mdk#2628 D33), which lets a first link's Confirm name the creator's key before the
     group exists.
 
-- **File:** `engine/account_devices/device_tag.rs` (test-policy builds only)
+- **File:** `engine/account_devices/device_tag.rs`
   - **Owns:** `marmot.member.device-tag.v1` (0x800f, mdk#2628 item 3.1d) through the engine: a member leaf whose tag
     verifies under a roster device's key reads as that device, in the current tree only, or, read at an epoch, in the
     tree of that epoch (a past one from its own retained anchor, writing nothing; one with no anchor reads nothing); a
@@ -400,7 +400,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     transaction as their records and stay out of the KeyPackage inventory; a request stops earlier records counting
     without deleting their keys, is answered once, and past the per-sibling cap is answered with the newest ones handed over again (D42); records that no longer
     advertise this client's capabilities stop counting; an ordinary Welcome never consumes one; and a hand-off keeps
-    only KeyPackages tagged as its sender's slot (D33; the tagged case runs in test-policy builds only). A sibling
+    only KeyPackages tagged as its sender's slot (D33). A sibling
     Welcome (3.5b) consumes only the private KeyPackage it names, issued to its sender, and one back into a chat still
     held active is held, writing nothing, until that copy reads removed or unrecoverable. One carried no later than a
     local forget is refused for that carrier alone, so the same Welcome in a later carrier joins.
@@ -416,10 +416,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     never a self-update or a Leave, and only while the group requires 0x800d. A refused queued same-account Add is
     retired and announced exactly once without blocking the self-update behind it; this queue-progress proof does
     not pin which validation layer refused it. Same-account leaf-limit refusal with a valid tagged sender and private
-    KeyPackage is owned by `sibling_welcomes.rs`. A successful Add needs the device roster, so those tests run in
-    test-policy builds only.
+    KeyPackage is owned by `sibling_welcomes.rs`.
 
-- **File:** `engine/account_devices/sibling_welcomes.rs` (test-policy builds only)
+- **File:** `engine/account_devices/sibling_welcomes.rs`
   - **Owns:** The sibling Welcome a same-account Add owes (mdk#2628 3.5b-2): owed only once its Commit confirms, and
     failed by a rollback or a restart before it; one carrier at a time, and only that carrier delivers or fails it; owed
     no more once its KeyPackage expires or its chat is disbanded; every refusal (a published KeyPackage, this device's
@@ -444,9 +443,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   The engine cases also pin the carried list's exact row/carrier and Ready/Held/Withdrawn visibility across
   reconstruction. App effects dispatch remains in the app's held-carrier journey.
 
-- **File:** `engine/account_devices/tagged_siblings.rs` (test-policy builds only)
+- **File:** `engine/account_devices/tagged_siblings.rs`
   - **Owns:** No tests. Its fixtures (`tagged_devices`, `tag_devices`, `found_routed_group`,
-    `found_group_routed_with`, `handed`, `assert_joins_from`) are how the gated same-account tests in
+    `found_group_routed_with`, `handed`, `assert_joins_from`) are how the same-account tests in
     `sibling_welcomes.rs`, `send_intents.rs`, `creation.rs` and `device_tag.rs` add a sibling: tagged devices, a chat
     that names relays, optionally with further leaves of an account, and a join through the sibling Welcome the Add
     owes.

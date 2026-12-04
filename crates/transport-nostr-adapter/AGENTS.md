@@ -33,11 +33,11 @@ for reconnect/backoff and relay status mechanics.
 | `src/finite_req.rs` | Finite requests (#2885): history REQs sent through `Relay::send_msg` under reserved ids, whose replies a transport wrapper takes off the connection before nostr-sdk's reader and the caller's task verifies and counts. |
 | `src/sdk_client.rs` | Optional `nostr-sdk` relay client implementation and SDK planning tests. |
 | `src/telemetry.rs` | Relay delivery telemetry: cross-relay arrival spread (phase 1) and subscription sync timing / initial-sync gate (phase 2); local-time, aggregate, privacy-safe. |
-| `tests/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
-| `tests/acquisition_contract.rs` | Request validation and optional-boundary shape tests. |
-| `tests/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |
-| `tests/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included. |
-| `tests/relay_limit_subscriptions.rs` | `sdk`-gated subscription behavior against `tests/support/limit_relay.rs`, a proxy enforcing strfry 1.1.3's per-connection limits (REQ and NEG caps, filter shape, 500 limit clamp). |
+| `tests/adapter/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
+| `tests/adapter/acquisition_contract.rs` | Request validation and optional-boundary shape tests. |
+| `tests/adapter/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |
+| `tests/adapter/time_sliced_sweep.rs` | `sdk`-gated sweep over the wire through `limit_relay.rs`: 500 clamp including raw500/validated499 with1,200valid events (#2885), NIP-77 saturated second, an inconclusive second (a listed id withheld, a malformed NEG-MSG, or repeated id-fetch events that cut a one-id reply; retried and never saturated), resume, rate-limited CLOSED, NIP-67 hints (the proxy's wok mode): `more` splits, `finish` changes nothing, `auth` leaves the slice owed, and a slice retried after authentication proves nothing (a scripted auth-gated relay with an unpublished cap); replies cut mid-stream (the proxy's stall) report every byte read, a comparison's fetch included. |
+| `tests/adapter/relay_limit_subscriptions.rs` | `sdk`-gated subscription behavior against `tests/support/limit_relay.rs`, a proxy enforcing strfry 1.1.3's per-connection limits (REQ and NEG caps, filter shape, 500 limit clamp). |
 
 ## Invariants
 
@@ -242,14 +242,21 @@ for reconnect/backoff and relay status mechanics.
   set for it stayed under `COMPARE_SET_LIMIT` and every id the relay holds there was fetched or already held; a
   withheld id, a filled set or a cut leaves its window unproven, and a window that cannot shrink below one second
   ends `SaturatedWindow`. Certify oldest first, so a cut proves the prefix below the oldest unfetched difference.
+  When `relay_set <= set_limit` and `missing.len() > events_left`, bound over-budget narrowings (using a small
+  timestamp-guidance probe when clustered differences defeat the first proportional narrow, and falling back to a
+  direct bounded uncertified fetch at the narrowing cap) so bursty windows never binary-search thrash, while never
+  certifying any window whose missing ids were not all fetched.
   A relay without NIP-77 or a refused comparison proves nothing and ends the call; never read it as an empty set.
 - No NIP-67 hint proves a slice; only counting does. `more` splits, `auth` asks for authentication as an
   `auth-required:` refusal does (the finite request retries once after it; a slice still hinted stays owed), and
-  `finish` is never read. A reply retried after authentication (`FiniteReply::retried`) joins two pages, so it proves
-  nothing: the slice is asked once more, authenticated, and only that page counts (a relay that asks to
-  authenticate again stands as the `auth-required` refusal): a misread `finish`
-  would skip history while a misread `more` only costs requests. The collector takes hints from nostr-sdk's typed
-  EOSE (`RelayMessage::EndOfStoredEvents { hints }`). Do not add a hint-based `SliceProof`.
+  `finish` is never read. A reply retried after authentication joins two pages only when the unauthenticated attempt
+  received EVENT frames (`FiniteFetchOutcome::merged_pre_auth_page`, `first.raw_items > 0`), in which case it proves
+  nothing and the slice is asked once more, authenticated, so only that page counts (a relay that asks to
+  authenticate again stands as the `auth-required` refusal). When the pre-AUTH refusal or `auth`-hinted EOSE carried
+  zero EVENT frames, the retry ran with the full budget as one clean authenticated page and is accepted directly
+  without a third REQ. A misread `finish` would skip history while a misread `more` only costs requests. The
+  collector takes hints from nostr-sdk's typed EOSE (`RelayMessage::EndOfStoredEvents { hints }`). Do not add a
+  hint-based `SliceProof`.
 - Every `SdkSweepRelay` REQ and every `acquire_history` request is a finite request (`src/finite_req.rs`), which
   `NostrSdkRelayClient::from_builder` installs under the builder's transport; a client built with `new` cannot make
   one: its sweep relays read as unreachable and `acquire_history` returns `Unsupported`. A finite request's id starts with `ID_PREFIX`, which no SDK or adapter id does. Its REQ goes out through
@@ -378,5 +385,5 @@ cargo test -p transport-nostr-adapter --features sdk
 Run the ignored unchanged-subscription latency diagnostic manually, outside the ordinary suite:
 
 ```sh
-cargo test -p transport-nostr-adapter --locked --test inbound_routing unchanged_sync_latency -- --ignored --exact --nocapture
+cargo test -p transport-nostr-adapter --locked --test adapter inbound_routing::unchanged_sync_latency -- --ignored --exact --nocapture
 ```

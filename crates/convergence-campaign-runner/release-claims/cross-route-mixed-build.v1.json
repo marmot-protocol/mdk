@@ -26,11 +26,7 @@
     "app_witness_admission_removal": true,
     "cutoff_boundary_admission": true,
     "frozen_member_persistence": true,
-    "group_profile_projection": true,
-    "output_invalidation": true,
-    "provisional_winner_terminalization": true,
     "publication_acknowledgement": true,
-    "retained_history_expiration_boundary": true,
     "scheduler_deadline_rearm": true,
     "selector_comparison_order": true,
     "witness_sender_epoch_deduplication": true

@@ -381,7 +381,7 @@ Build the current source image and run the real-container tests:
 ```sh
 docker build -f Dockerfile.convergence-campaign -t marmot-conformance:local .
 CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
-  cargo test -p convergence-campaign-runner --test container_runtime --locked -- --ignored
+  cargo test -p convergence-campaign-runner --test campaign --locked -- container_runtime:: --ignored
 ```
 
 Retain the exact four-party checkpoint artifacts:
@@ -389,8 +389,8 @@ Retain the exact four-party checkpoint artifacts:
 ```sh
 CGKA_CONVERGENCE_IMAGE=marmot-conformance:local \
 CGKA_DISTRIBUTED_ARTIFACTS_DIR="$PWD/target/convergence-manual/distributed-container-evidence" \
-  cargo test -p convergence-campaign-runner --test container_runtime --locked \
-    four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
+  cargo test -p convergence-campaign-runner --test campaign --locked \
+    container_runtime::four_party_cross_route_recovery_containers_match_unified_route -- --ignored --exact
 ```
 
 The runner creates an isolated relay/network and one non-root participant container per member. Each participant owns

@@ -1083,3 +1083,329 @@ async fn only_requested_route_events_can_satisfy_a_difference() {
     assert_eq!(sink.batches[0].events, good);
     assert_eq!(sink.bytes + report.unadmitted_bytes, incoming_bytes);
 }
+
+#[tokio::test(start_paused = true)]
+async fn clustered_difference_in_wide_range_avoids_narrowing_storm_and_certifies_safely() {
+    let month = SweepRange {
+        since: T0,
+        until: T0 + 30 * DAY - 1,
+    };
+    let cases: [(&str, SweepRange, u64, usize, u32); 4] = [
+        (
+            "537 events in 5m burst at day 12, budget 200",
+            SweepRange {
+                since: T0 + 12 * DAY,
+                until: T0 + 12 * DAY + 300,
+            },
+            537,
+            200,
+            25,
+        ),
+        (
+            "3000 events in 10m burst at start of 30d, budget 2048",
+            SweepRange {
+                since: T0,
+                until: T0 + 600,
+            },
+            3_000,
+            2_048,
+            20,
+        ),
+        (
+            "1500 events in 5m burst at start of 30d, budget 200 (7.5x > break threshold)",
+            SweepRange {
+                since: T0,
+                until: T0 + 300,
+            },
+            1_500,
+            200,
+            60,
+        ),
+        (
+            "600 events in single second at day 25 of 30d, budget 200",
+            SweepRange {
+                since: T0 + 25 * DAY,
+                until: T0 + 25 * DAY,
+            },
+            600,
+            200,
+            20,
+        ),
+    ];
+
+    for (label, burst, count, max_events, max_total_requests) in cases {
+        let mut factory = EventFactory::new();
+        let missing = factory.spread(burst, count);
+        let relay = ModelRelay::holding(missing.clone());
+        let mut held: Vec<LocalItem> = Vec::new();
+        let mut staged = Vec::new();
+        let mut since = month.since;
+        let mut calls = 0u32;
+        let mut total_requests = 0u32;
+        let single_second_burst = burst.since == burst.until;
+
+        loop {
+            calls += 1;
+            assert!(calls <= 15, "{label}: did not finish in 15 calls");
+            let range = SweepRange {
+                since,
+                until: month.until,
+            };
+            let held_before: HashSet<EventId> = held.iter().map(|item| item.id).collect();
+            let (report, sink) = compare(&relay, range, &held, policy(max_events)).await;
+            total_requests += report.stats.requests;
+
+            assert!(
+                report.stats.narrowings <= 4,
+                "{label} call {calls}: narrowing storm ({} narrowings)",
+                report.stats.narrowings
+            );
+            assert_contiguous(&report.certified, since);
+
+            let fetched_this_call: usize = sink.batches.iter().map(|b| b.events.len()).sum();
+            assert!(
+                fetched_this_call <= max_events,
+                "{label} call {calls}: fetched {fetched_this_call} > {max_events}"
+            );
+
+            // NoFalseCertification: every event on the relay inside a certified
+            // window must already be held or admitted in that certified batch.
+            let mut held_now = held_before;
+            for batch in &sink.batches {
+                assert!(
+                    batch.events.windows(2).all(|pair| {
+                        (pair[0].created_at, pair[0].id) <= (pair[1].created_at, pair[1].id)
+                    }),
+                    "{label}: batch not oldest-first"
+                );
+                for event in &batch.events {
+                    held_now.insert(event.id);
+                }
+                if batch.certified {
+                    for event in relay.in_window(batch.window) {
+                        assert!(
+                            held_now.contains(&event.id),
+                            "{label}: NoFalseCertification violated for event at {} in {:?}",
+                            event.created_at.as_secs(),
+                            batch.window
+                        );
+                    }
+                }
+                staged.extend(batch.events.iter().cloned());
+                held.extend(local(&batch.events));
+            }
+            held.sort();
+            held.dedup();
+
+            if let Some(last) = report.certified.last() {
+                since = last.until + 1;
+            }
+            if report.end == CompareEnd::Finished {
+                break;
+            }
+            assert_eq!(report.end, CompareEnd::BudgetSpent, "{label}");
+            if !single_second_burst {
+                assert!(
+                    !report.certified.is_empty(),
+                    "{label} call {calls}: multi-second burst certified no prefix"
+                );
+            }
+        }
+
+        assert!(
+            total_requests <= max_total_requests,
+            "{label}: too many requests ({total_requests} > {max_total_requests})"
+        );
+        let fetched = relay.fetched();
+        let unique: HashSet<_> = fetched.iter().copied().collect();
+        assert_eq!(fetched.len(), unique.len(), "{label}: duplicate id fetch");
+        let wanted: HashSet<_> = missing.iter().map(|e| e.id).collect();
+        let got: HashSet<_> = staged.iter().map(|e| e.id).collect();
+        assert_eq!(got, wanted, "{label}: missing or extra events");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_and_fallback_preserve_no_false_certification_on_stop_paths() {
+    let month = SweepRange {
+        since: T0,
+        until: T0 + 30 * DAY - 1,
+    };
+    let burst = SweepRange {
+        since: T0,
+        until: T0 + 300,
+    };
+
+    // 1. Withheld ids during the timestamp-guidance probe: stops Withheld,
+    // certifies nothing, admits only the returned valid events uncertified,
+    // and keeps byte accounting exact.
+    {
+        let events = signed_spread(burst, 600);
+        let mut by_id = events.clone();
+        by_id.sort_by_key(|e| e.id);
+        let mut relay = ModelRelay::holding(events);
+        // Withhold every seventh event in sorted id order so any multi-event
+        // probe hits both returned and withheld ids without coupling to exact
+        // probe indices.
+        for event in by_id.iter().step_by(7) {
+            relay.withheld.insert(event.id);
+        }
+        let (report, sink) = compare(&relay, month, &[], policy(200)).await;
+        assert_eq!(report.end, CompareEnd::Withheld);
+        assert!(report.certified.is_empty());
+        assert_eq!(sink.batches.len(), 1);
+        assert!(!sink.batches[0].certified);
+        let asked: HashSet<EventId> = relay.fetched().into_iter().collect();
+        assert!(!asked.is_empty());
+        assert!(!sink.batches[0].events.is_empty());
+        assert!(sink.batches[0].events.len() < asked.len());
+        for event in &sink.batches[0].events {
+            assert!(asked.contains(&event.id));
+            assert!(!relay.withheld.contains(&event.id));
+        }
+        let expected_bytes: u64 = sink.batches[0]
+            .events
+            .iter()
+            .map(|e| e.as_json().len() as u64)
+            .sum();
+        assert_eq!(sink.bytes + report.unadmitted_bytes, expected_bytes);
+    }
+
+    // 2. Post-probe comparison fails with Unreachable: all already-probed
+    // events are flushed uncertified (never dropped), nothing is certified,
+    // and byte accounting stays exact.
+    {
+        let events = signed_spread(burst, 600);
+        let relay = ModelRelay::holding(events.clone());
+        let all_ids: Vec<EventId> = events.iter().map(|e| e.id).collect();
+        relay.compare_replies.lock().unwrap().extend([
+            CompareReply::Compared {
+                missing: all_ids.clone(),
+                relay_set: all_ids.len(),
+            },
+            CompareReply::Compared {
+                missing: all_ids.clone(),
+                relay_set: all_ids.len(),
+            },
+            CompareReply::Unreachable(UnreachableKind::Disconnected),
+        ]);
+        let (report, sink) = compare(&relay, month, &[], policy(200)).await;
+        assert_eq!(
+            report.end,
+            CompareEnd::Unreachable(UnreachableKind::Disconnected)
+        );
+        assert!(report.certified.is_empty());
+        assert_eq!(sink.batches.len(), 1);
+        assert!(!sink.batches[0].certified);
+        assert_eq!(sink.batches[0].events.len(), 50);
+        assert_eq!(report.stats.events, 50);
+        let expected_bytes: u64 = sink.batches[0]
+            .events
+            .iter()
+            .map(|e| e.as_json().len() as u64)
+            .sum();
+        assert_eq!(sink.bytes + report.unadmitted_bytes, expected_bytes);
+    }
+
+    // 3. Narrowing-cap direct fallback (tiny budget below probe threshold):
+    // hits the narrowing ceiling, fetches directly uncertified without
+    // certifying any second, and finishes cleanly on subsequent calls with no
+    // duplicate id fetches.
+    {
+        let mut factory = EventFactory::new();
+        let missing = factory.spread(
+            SweepRange {
+                since: T0,
+                until: T0 + 100,
+            },
+            10,
+        );
+        let relay = ModelRelay::holding(missing.clone());
+        let mut held: Vec<LocalItem> = Vec::new();
+        let mut staged = Vec::new();
+        let mut since = month.since;
+        let mut saw_uncertified_fallback = false;
+        for call in 1..=10 {
+            let range = SweepRange {
+                since,
+                until: month.until,
+            };
+            let (report, sink) = compare(&relay, range, &held, policy(3)).await;
+            assert!(
+                report.stats.narrowings <= 4,
+                "call {call}: narrowing storm ({})",
+                report.stats.narrowings
+            );
+            assert_contiguous(&report.certified, since);
+            if report.certified.is_empty() && report.end == CompareEnd::BudgetSpent {
+                saw_uncertified_fallback = true;
+                assert_eq!(sink.batches.len(), 1);
+                assert!(!sink.batches[0].certified);
+                assert_eq!(sink.batches[0].events.len(), 3);
+            }
+            for batch in &sink.batches {
+                staged.extend(batch.events.iter().cloned());
+                held.extend(local(&batch.events));
+            }
+            held.sort();
+            held.dedup();
+            if let Some(last) = report.certified.last() {
+                since = last.until + 1;
+            }
+            if report.end == CompareEnd::Finished {
+                break;
+            }
+            assert_eq!(report.end, CompareEnd::BudgetSpent);
+        }
+        assert!(
+            saw_uncertified_fallback,
+            "expected narrowing-cap uncertified fallback"
+        );
+        let fetched = relay.fetched();
+        let unique: HashSet<_> = fetched.iter().copied().collect();
+        assert_eq!(fetched.len(), unique.len(), "duplicate id fetch");
+        assert_eq!(
+            staged.iter().map(|e| e.id).collect::<HashSet<_>>(),
+            missing.iter().map(|e| e.id).collect::<HashSet<_>>()
+        );
+    }
+
+    // 4. SinkFailed on the certified batch after a probe: returns SinkFailed,
+    // certifies nothing, and never calls `sink.admit` a second time to flush
+    // remaining prefetched events.
+    {
+        struct RejectOnceSink(usize);
+        #[async_trait]
+        impl CompareSink for RejectOnceSink {
+            async fn admit(
+                &mut self,
+                _window: SweepRange,
+                _certified: bool,
+                _events: Vec<Event>,
+                _bytes: u64,
+            ) -> Result<(), SweepSinkError> {
+                self.0 += 1;
+                Err(SweepSinkError)
+            }
+        }
+        let events = signed_spread(burst, 600);
+        let relay = ModelRelay::holding(events);
+        let mut sink = RejectOnceSink(0);
+        let report = run_comparison(
+            CompareRequest {
+                route: route(),
+                range: month,
+                local: &[],
+                deadline: None,
+                policy: policy(200),
+            },
+            &relay,
+            &mut sink,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(report.end, CompareEnd::SinkFailed);
+        assert!(report.certified.is_empty());
+        assert_eq!(sink.0, 1, "must not call sink.admit again after SinkFailed");
+    }
+}

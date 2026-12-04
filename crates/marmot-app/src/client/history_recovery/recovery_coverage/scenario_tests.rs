@@ -675,3 +675,63 @@ async fn a_deferred_open_starts_the_goal_at_the_durable_welcome_floor() {
         "deferred startup must not pin the group to the 30-day retention floor"
     );
 }
+
+/// `recovery_runner_routes_at` derives `welcome_floor` dynamically from the
+/// cached `welcome_created_at` against `now`: founder groups (`None`) always
+/// yield `None`, and a future-skewed Welcome (`welcome > now`) yields `None`
+/// while `now < welcome` and automatically yields `Some(history_floor(welcome))`
+/// once `now >= welcome` without a restart or cache invalidation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_routes_computes_welcome_floor_dynamically_for_future_skewed_welcome() {
+    use cgka_traits::storage::GroupStorage;
+
+    let mut fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let now = unix_now_seconds();
+    let group_route_for = |client: &AppClient, at: u64| {
+        client
+            .recovery_runner_routes_at(at)
+            .unwrap()
+            .into_iter()
+            .find(|route| route.group_id.as_deref() == Some(fixture.group.as_slice()))
+            .expect("the group is routed")
+    };
+
+    // Founder group (`local_copy_welcome_created_at == None`) gets `None`.
+    fixture.client.settle_recovery_rejoins(&app, now).unwrap();
+    assert_eq!(group_route_for(&fixture.client, now).welcome_floor, None);
+    for inbox in fixture
+        .client
+        .recovery_runner_routes_at(now)
+        .unwrap()
+        .into_iter()
+        .filter(|route| route.route == TransportReconciliationRoute::Inbox)
+    {
+        assert_eq!(inbox.welcome_floor, None);
+    }
+
+    // Future-skewed Welcome (`welcome_at > now`): yields `None` while
+    // `now < welcome_at`, and automatically yields `Some(history_floor(welcome_at))`
+    // once `now >= welcome_at` using the same cached entry (no restart or re-settle).
+    let welcome_at = now + 10 * 60;
+    let mut record = fixture.storage.get_group(&fixture.group).unwrap();
+    record.local_copy_welcome_created_at = Some(cgka_traits::transport::Timestamp(welcome_at));
+    fixture.storage.put_group(&record).unwrap();
+    fixture.client.settle_recovery_rejoins(&app, now).unwrap();
+
+    assert_eq!(
+        group_route_for(&fixture.client, now).welcome_floor,
+        None,
+        "future-skewed Welcome must yield None while now < welcome"
+    );
+    assert_eq!(
+        group_route_for(&fixture.client, welcome_at - 1).welcome_floor,
+        None,
+        "one second before welcome still yields None"
+    );
+    assert_eq!(
+        group_route_for(&fixture.client, welcome_at).welcome_floor,
+        Some(crate::history_floor(welcome_at).0),
+        "once now >= welcome, welcome_floor activates automatically without restart or cache invalidation"
+    );
+}

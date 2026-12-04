@@ -159,6 +159,9 @@ mod query_work_tests;
 #[path = "migrations/test_support.rs"]
 mod test_support;
 #[cfg(test)]
+#[path = "migrations/upgrade_era_fixtures_tests.rs"]
+mod upgrade_era_fixtures_tests;
+#[cfg(test)]
 #[path = "migrations/upgrade_v0_10_4_tests.rs"]
 mod upgrade_v0_10_4_tests;
 
@@ -456,6 +459,10 @@ mod migration_0233_drop_gen2_recovery_tables;
 mod migration_0234_chat_list_unread_mentions;
 #[path = "migrations/0235_openmls_write_epoch.rs"]
 mod migration_0235_openmls_write_epoch;
+#[path = "migrations/0236_recovery_route_pacing.rs"]
+mod migration_0236_recovery_route_pacing;
+#[path = "migrations/0237_transport_fanout_schedule.rs"]
+mod migration_0237_transport_fanout_schedule;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1720,6 +1727,18 @@ const MIGRATIONS: &[Migration] = &[
         name: "0235_openmls_write_epoch",
         suspend_foreign_keys: &[],
         apply: migration_0235_openmls_write_epoch::apply,
+    },
+    Migration {
+        version: 236,
+        name: "0236_recovery_route_pacing",
+        suspend_foreign_keys: &[],
+        apply: migration_0236_recovery_route_pacing::apply,
+    },
+    Migration {
+        version: 237,
+        name: "0237_transport_fanout_schedule",
+        suspend_foreign_keys: &[],
+        apply: migration_0237_transport_fanout_schedule::apply,
     },
 ];
 

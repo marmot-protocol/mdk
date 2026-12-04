@@ -397,8 +397,6 @@ struct HopProgress {
     cleared: HashSet<usize>,
     /// Cleared members whose read was complete and not from the future.
     completed: HashSet<usize>,
-    /// Completed relay reads within a hop that did not finish on every relay.
-    answered: HashMap<usize, BTreeSet<RelayUrl>>,
 }
 
 /// Under [`MemberResolutionPolicy::Partial`], when each step that waits for
@@ -1070,11 +1068,21 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                             )
                         })
                         .collect();
-                    let outcome = directory
-                        .relay_plane
-                        .fetch_directory_events_with_completion(endpoints.clone(), queries)
-                        .await
-                        .map_err(DirectoryError::RelayDirectory);
+                    // One member's read settles on the relays that answered.
+                    // A batch waits for every relay: an incomplete batch is
+                    // read again member by member.
+                    let outcome = if members.len() == 1 {
+                        directory
+                            .relay_plane
+                            .fetch_directory_events_settling(endpoints.clone(), queries)
+                            .await
+                    } else {
+                        directory
+                            .relay_plane
+                            .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                            .await
+                    }
+                    .map_err(DirectoryError::RelayDirectory);
                     (directory, endpoints, members, outcome)
                 }))
                 .filter_map(future::ready)
@@ -1117,7 +1125,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                                 .collect();
                             let retry = directory
                                 .relay_plane
-                                .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                                .fetch_directory_events_settling(endpoints.clone(), queries)
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
                             Ok::<_, DirectoryError>(vec![(index, endpoints, retry, hints)])
@@ -1170,10 +1178,6 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             }
             if outcome.complete {
                 progress.completed.insert(index);
-            } else if !outcome.complete_endpoints.is_empty() {
-                progress
-                    .answered
-                    .insert(index, endpoint_identities(&outcome.complete_endpoints));
             }
         }
         Ok(progress)
@@ -1261,7 +1265,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
         let mut invalid_outboxes = HashSet::new();
         let mut outbox_groups = Vec::with_capacity(by_outboxes.len());
         for (endpoints, indices) in by_outboxes {
-            // Check the route limit before removing relays already read.
+            // Check the route limit before removing relays already asked.
             let Ok(mut endpoints) = self
                 .relay_plane
                 .sanitize_relay_endpoints(endpoints, "member inbox outbox admission")
@@ -1269,18 +1273,17 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                 invalid_outboxes.extend(indices);
                 continue;
             };
+            // Every member here asked each directory relay in the first hop.
+            // Asking one again repeats a read it answered or stalled on: a
+            // stall would hold the hop to its read deadline with no other
+            // relay to settle on, and a member whose discovery stalled stays
+            // unconfirmed either way (mdk#1813). The groups keep their author
+            // sets: a relay may truncate a merged batch.
             endpoints.retain(|endpoint| {
-                !RelayUrl::parse(endpoint.as_str()).is_ok_and(|relay| {
-                    indices.iter().all(|index| {
-                        first_hop
-                            .answered
-                            .get(index)
-                            .is_some_and(|answered| answered.contains(&relay))
-                    })
-                })
+                !RelayUrl::parse(endpoint.as_str())
+                    .is_ok_and(|relay| first_hop_relays.contains(&relay))
             });
             if !endpoints.is_empty() {
-                // A relay that answered each original group may truncate a merged batch.
                 outbox_groups.push((endpoints, indices));
             }
         }
@@ -1472,7 +1475,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                     let asked = endpoints.clone();
                     let result = directory
                         .relay_plane
-                        .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                        .fetch_directory_events_settling(endpoints.clone(), queries)
                         .await
                         .map(|outcome| {
                             let coverage = MemberKeyPackageReadCoverage::of_read(&asked, &outcome);
@@ -1590,7 +1593,7 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
                         let result = async {
                             let fetched = directory
                                 .relay_plane
-                                .fetch_directory_events_with_completion(endpoints.clone(), queries)
+                                .fetch_directory_events_settling(endpoints.clone(), queries)
                                 .await
                                 .map_err(DirectoryError::RelayDirectory)?;
                             let coverage =

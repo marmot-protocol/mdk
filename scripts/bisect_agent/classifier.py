@@ -57,6 +57,12 @@ NEXTEST_PASS_RE = re.compile(
     re.MULTILINE,
 )
 
+# Python `unittest` failure summary markers (`=` * 70 followed by `ERROR:`/`FAIL:`
+# and a terminal `FAILED (...)` line). Used to scope infra-pattern matching away
+# from stdout/stderr emitted by earlier passing tests in the same unittest run.
+UNITTEST_FAILURE_BLOCK_RE = re.compile(r"^={70}\n(?:ERROR|FAIL): ", re.MULTILINE)
+UNITTEST_FAILED_SUMMARY_RE = re.compile(r"^FAILED \(", re.MULTILINE)
+
 # Hosted job names that require macOS or Windows and cannot be reproduced on Linux mdk-ci-1.
 NON_LINUX_JOB_MARKERS: tuple[str, ...] = (
     "iOS keychain",
@@ -193,8 +199,10 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
         "-p",
         "convergence-campaign-runner",
         "--test",
-        "failure_corpus",
+        "campaign",
         "--locked",
+        "-E",
+        "test(/^failure_corpus::/)",
     ),
     "Run focused convergence regressions": ("just", "focused-convergence-regressions"),
     "Run simulator doctests": ("cargo", "test", "-p", "cgka-conformance-simulator", "--doc", "--locked"),
@@ -302,14 +310,20 @@ def is_infra_failure(log_excerpt: str, conclusion: str = "failure") -> bool:
 
     Never classifies output containing an actual nextest `FAIL` line as an infra error
     (network/relay tests legitimately print strings like `Connection reset by peer` or
-    `HTTP 502` when asserting error handling).
+    `HTTP 502` when asserting error handling). When a Python `unittest` failure summary
+    is present, matches infra patterns only from the failure block onward so passing
+    tests' simulated error output earlier in the run cannot mask a later failure.
     """
     cleaned = normalize_log_text(log_excerpt)
     if NEXTEST_FAIL_RE.search(cleaned):
         return False
     if conclusion in {"timed_out", "cancelled", "startup_failure"}:
         return True
-    return any(pattern.search(cleaned) for pattern in INFRA_PATTERNS)
+    scan_text = cleaned
+    unittest_failure = UNITTEST_FAILURE_BLOCK_RE.search(cleaned)
+    if unittest_failure and UNITTEST_FAILED_SUMMARY_RE.search(cleaned, unittest_failure.end()):
+        scan_text = cleaned[unittest_failure.start():]
+    return any(pattern.search(scan_text) for pattern in INFRA_PATTERNS)
 
 
 def is_non_linux_job(job_name: str) -> bool:

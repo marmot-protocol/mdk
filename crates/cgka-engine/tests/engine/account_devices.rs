@@ -94,46 +94,36 @@ mod activation;
 #[path = "account_devices/private_key_packages.rs"]
 mod private_key_packages;
 
-// These roster fixtures use policy-test builds (mdk#2628 D98).
-#[cfg(feature = "test-policy-overrides")]
+// Roster fixtures (mdk#2628 item 3.1).
 #[path = "account_devices/device_roster.rs"]
 mod device_roster;
 
-// These link Commit fixtures use the same policy-test roster setup
-// (mdk#2628 3.3b).
-#[cfg(feature = "test-policy-overrides")]
+// Link Commit fixtures (mdk#2628 3.3b).
 #[path = "account_devices/link_device.rs"]
 mod link_device;
 
 // A device group joins only through the Welcome its link expects
 // (mdk#2628 D28, D30).
-#[cfg(feature = "test-policy-overrides")]
 #[path = "account_devices/device_group_welcome.rs"]
 mod device_group_welcome;
 
-#[cfg(feature = "test-policy-overrides")]
 #[path = "account_devices/device_tag.rs"]
 mod device_tag;
 
 // The rosters a device applied record the tag signature keys they listed
 // (mdk#2761).
-#[cfg(feature = "test-policy-overrides")]
 #[path = "account_devices/roster_tag_keys.rs"]
 mod roster_tag_keys;
 
-// These sibling Welcome fixtures use the policy-test device-group setup
-// (mdk#2628 3.5b).
-#[cfg(feature = "test-policy-overrides")]
+// Sibling Welcome fixtures (mdk#2628 3.5b).
 #[path = "account_devices/sibling_welcomes.rs"]
 mod sibling_welcomes;
 
 // The setup every test that adds a sibling to a chat shares.
-#[cfg(feature = "test-policy-overrides")]
 #[path = "account_devices/tagged_siblings.rs"]
 mod tagged_siblings;
 
 // Late writes before a link or same-account Add hands off its pending ref.
-#[cfg(feature = "test-policy-overrides")]
 #[path = "account_devices/staging_atomicity.rs"]
 mod staging_atomicity;
 
@@ -2374,7 +2364,6 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
     .await;
 }
 
-#[cfg(feature = "test-policy-overrides")]
 async fn assert_priorities(
     committer: &Device,
     commit: &TransportMessage,
