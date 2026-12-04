@@ -16,6 +16,7 @@ mod ingest;
 mod invite_leave;
 mod mip03_guards;
 mod pending_commit_recovery;
+mod pq_provider_kats;
 mod publish_lifecycle;
 mod record_write_atomicity;
 mod scaffold;

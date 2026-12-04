@@ -55,7 +55,7 @@ fn tag_for(
     signer: &SignatureKeyPair,
 ) -> Vec<u8> {
     seal_device_tag(
-        &RustCrypto::default(),
+        &new_crypto(),
         &roster.leaf_tag_key,
         slot,
         signer,
@@ -924,7 +924,7 @@ async fn device_group_proposal_profile_read_failure_keeps_native_receive_retryab
     let laptop = siblings.remove(0);
     let mut new_device = roster_device(account);
     let package = new_device.engine.fresh_key_package().await.unwrap();
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, laptop.storage.mls_storage());
     let (proposal, _) = load_group(&laptop, &gid)

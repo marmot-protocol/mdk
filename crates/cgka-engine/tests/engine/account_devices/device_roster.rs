@@ -314,7 +314,7 @@ pub(super) fn leaf_signature_key(key_package: &KeyPackage) -> Vec<u8> {
 
 /// Whether `device` holds any OpenMLS state for `gid`.
 fn holds_mls_state(device: &Device, gid: &GroupId) -> bool {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, device.storage.mls_storage());
     MlsGroup::load(
@@ -1090,7 +1090,7 @@ fn standalone_rotating_update(
     signer: &SignatureKeyPair,
     extensions: Extensions<LeafNode>,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, sender.storage.mls_storage());
     let (message, _) = load_group(sender, gid)

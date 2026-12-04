@@ -21,6 +21,7 @@
 //! signature made with the same key.
 
 use crate::engine::Engine;
+use crate::provider::{EngineCrypto, new_crypto};
 pub use cgka_traits::app_components::DeviceTagClaim;
 use cgka_traits::app_components::{
     DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DEVICE_TAG_NONCE_LEN, DeviceRosterV1,
@@ -35,7 +36,6 @@ use openmls::group::{MlsGroup, StagedCommit};
 use openmls::messages::proposals::Proposal;
 use openmls::prelude::LeafNode;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::random::OpenMlsRand;
 use openmls_traits::signatures::Signer;
@@ -47,7 +47,7 @@ const SIGN_LABEL: &[u8] = b"MLS 1.0 Marmot DeviceTag";
 
 // Reading only verifies and opens, so it needs no RNG-bearing provider of the
 // caller's; this one never draws randomness.
-static VERIFY_CRYPTO: LazyLock<RustCrypto> = LazyLock::new(RustCrypto::default);
+static VERIFY_CRYPTO: LazyLock<EngineCrypto> = LazyLock::new(new_crypto);
 
 /// The `0x800f` entry for a leaf whose signature key is
 /// `leaf_signature_key`: `slot` signed by `tag_signer`, the device's tag
@@ -658,7 +658,7 @@ mod tests {
 
     fn spec_tag() -> Vec<u8> {
         seal_with_nonce(
-            &RustCrypto::default(),
+            &new_crypto(),
             &LEAF_TAG_KEY,
             &SLOT,
             &tag_signer(),
@@ -731,7 +731,7 @@ mod tests {
         );
         let other_leaf_key = [0x67; 32];
         let rekeyed = seal_device_tag(
-            &RustCrypto::default(),
+            &new_crypto(),
             &LEAF_TAG_KEY,
             &SLOT,
             &tag_signer(),
@@ -880,7 +880,7 @@ mod tests {
         let own = OwnDeviceTag::find(roster.clone(), Some(SLOT), signer.public()).unwrap();
         assert_eq!(own.slot, SLOT);
         // Its MLS key signs the tag and is also the leaf's signature key.
-        let tag = own.seal(&RustCrypto::default(), &signer).unwrap();
+        let tag = own.seal(&new_crypto(), &signer).unwrap();
         assert_eq!(
             read_entry(&tag, signer.public(), &roster),
             DeviceTagClaim::Device(SLOT)
@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn sealing_draws_a_fresh_nonce_and_reads_back() {
-        let crypto = RustCrypto::default();
+        let crypto = new_crypto();
         let seal = || {
             seal_device_tag(
                 &crypto,

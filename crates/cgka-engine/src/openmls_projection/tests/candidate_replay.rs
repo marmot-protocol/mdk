@@ -13,7 +13,7 @@ use crate::engine::test_support::{
     PassthroughPeeler, SeedProofSigner, carried, join_raw, seal_and_bind, signing_key,
 };
 use crate::message_processor::MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS;
-use crate::provider::EngineOpenMlsProvider;
+use crate::provider::{EngineOpenMlsProvider, new_crypto};
 use crate::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
 use cgka_traits::engine::{CgkaEngine, CreateGroupRequest, SendIntent, SendResult};
 use cgka_traits::maintenance::MonotonicClock as _;
@@ -27,7 +27,6 @@ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::group::MlsGroup;
 use openmls::prelude::{MlsMessageIn, ProcessedMessageContent};
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -161,7 +160,7 @@ async fn genuine_non_protocol_bodies_keep_their_projection_choices() {
     );
     join_raw(&mut bob, welcome).await;
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let group = MlsGroup::load(
@@ -206,7 +205,7 @@ fn observer_self_update_proposal(
     storage: &SqliteAccountStorage,
     group_id: &GroupId,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mut group = MlsGroup::load(
@@ -388,7 +387,7 @@ async fn strict_cutover_legacy_add_proposal_rejected_in_direct_replay() {
     let group_id = group_with(&mut alice, &mut [&mut bob]).await;
 
     let carol_kp = carol.fresh_key_package().await.unwrap();
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let alice_provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -459,7 +458,7 @@ fn rival_commit_inner(
     group_id: &GroupId,
     advance: bool,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -512,7 +511,7 @@ fn rival_commit_inner(
 /// Grinding successors out of a device ([`rival_commit`]) needs it standing
 /// where those successors fork from.
 fn adopt_branch(storage: &SqliteAccountStorage, group_id: &GroupId, commit: &TransportMessage) {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -740,7 +739,7 @@ async fn encrypted_replay_graph_fixture_with_apps(
             ));
         }
         if with_apps {
-            let crypto = RustCrypto::default();
+            let crypto = new_crypto();
             let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
                 &crypto,
                 alice_store.mls_storage(),
@@ -2405,7 +2404,7 @@ async fn own_pathless_replay() {
     else {
         panic!("expected KeyPackage");
     };
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let key_package = key_package
         .validate(&crypto, openmls::prelude::ProtocolVersion::Mls10)
         .unwrap();

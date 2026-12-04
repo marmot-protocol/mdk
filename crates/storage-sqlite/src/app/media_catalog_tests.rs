@@ -648,17 +648,26 @@ fn page_clamps_usize_max_limit_instead_of_negative_sqlite_limit() {
     let id = publish(&harness, &store, 0, b"bounded");
 
     TRACED_SQL.with_borrow_mut(Vec::clear);
-    harness.storage.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(record_media_files_sql),
-    );
+    harness
+        .storage
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(record_media_files_sql),
+        )
+        .unwrap();
 
     let rows = harness.catalog().page(None, usize::MAX).unwrap();
     harness
         .storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     assert_eq!(rows, vec![(id, FileState::Ready)]);
     let sqls = TRACED_SQL.with_borrow(Clone::clone);
     let expected_limit = format!("LIMIT {}", i64::try_from(usize::MAX).unwrap_or(i64::MAX));

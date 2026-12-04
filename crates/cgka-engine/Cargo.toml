@@ -37,9 +37,8 @@ nostr.workspace = true
 sha2.workspace = true
 web-time.workspace = true
 # Pure-Rust secp256k1 used only to validate that a Marmot credential identity
-# is a well-formed BIP-340 x-only public key (foundation/identity.md). Already
-# resolved transitively via openmls_rust_crypto -> hpke-rs-rust-crypto -> k256;
-# enabling the `schnorr` feature here pulls in BIP-340 x-only point validation.
+# is a well-formed BIP-340 x-only public key (foundation/identity.md) via the
+# `schnorr` feature.
 k256 = { version = "0.14", default-features = false, features = ["schnorr"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -61,6 +60,10 @@ sha2.workspace = true
 chacha20poly1305.workspace = true
 criterion.workspace = true
 futures.workspace = true
+openmls = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_rust_crypto = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
 workspace-hack.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

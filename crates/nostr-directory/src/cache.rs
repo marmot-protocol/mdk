@@ -1165,16 +1165,20 @@ mod tests {
         let ids = (1..=1000)
             .map(|id| format!("{id:064x}"))
             .collect::<Vec<_>>();
-        cache.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let TraceEvent::Stmt(_, sql) = event
-                    && sql.starts_with("SELECT")
-                {
-                    SELECTS.set(SELECTS.get() + 1);
-                }
-            }),
-        );
+        cache
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("SELECT")
+                    {
+                        SELECTS.set(SELECTS.get() + 1);
+                    }
+                }),
+            )
+            .unwrap();
         for id in &ids {
             assert!(cache.entry(id).unwrap().is_some());
         }
@@ -1184,7 +1188,8 @@ mod tests {
         cache
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         cache
             .lock()
             .unwrap()

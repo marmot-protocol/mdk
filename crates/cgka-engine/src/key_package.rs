@@ -7,7 +7,7 @@
 
 use crate::capabilities::leaf_capabilities;
 use crate::engine::Engine;
-use crate::provider::EngineOpenMlsProvider;
+use crate::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use cgka_traits::Timestamp;
 use cgka_traits::engine::KeyPackage;
 use cgka_traits::error::EngineError;
@@ -18,7 +18,6 @@ use openmls::prelude::{
     Lifetime, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut, ProtocolVersion,
 };
 use openmls::treesync::LeafNodeSource;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
@@ -31,7 +30,7 @@ mod validation_crypto {
     use super::*;
     use std::sync::LazyLock;
 
-    static CRYPTO: LazyLock<RustCrypto> = LazyLock::new(RustCrypto::default);
+    static CRYPTO: LazyLock<EngineCrypto> = LazyLock::new(new_crypto);
 
     pub(super) fn validate(
         kp: openmls::prelude::KeyPackageIn,

@@ -1299,7 +1299,7 @@ mod same_account_welcome {
         group_id: &GroupId,
         key_package: &cgka_traits::engine::KeyPackage,
     ) -> Vec<u8> {
-        let crypto = openmls_rust_crypto::RustCrypto::default();
+        let crypto = cgka_engine::provider::new_crypto();
         let provider = cgka_engine::provider::EngineOpenMlsProvider::<SqliteAccountStorage>::new(
             &crypto,
             storage.mls_storage(),

@@ -244,7 +244,7 @@ async fn a_pending_add_of_an_unsupported_device_stays_out_of_the_activation() {
         .fresh_key_package()
         .await
         .unwrap();
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob.storage.mls_storage());
     let mut bob_group = load_group(&bob, &gid);

@@ -3067,12 +3067,17 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+        .unwrap();
     let bulk = app.recovery_unit_debts(&queries).unwrap();
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     let stmt_count = DEBT_SQL_COUNT.with(Cell::get);
 
     assert!(
@@ -3099,12 +3104,17 @@ fn bulk_recovery_unit_debts_matches_per_unit_reads_across_states_and_uses_consta
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+        .unwrap();
     assert!(app.recovery_unit_debts(&[]).unwrap().is_empty());
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     assert_eq!(DEBT_SQL_COUNT.with(Cell::get), 0);
 }
 
@@ -3219,12 +3229,17 @@ fn bulk_recovery_recheck_owed_seconds_matches_edge_cases_and_uses_constant_queri
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+        .unwrap();
     let actual = app.recovery_recheck_owed_seconds(&queries).unwrap();
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     let stmt_count = RECHECK_SQL_COUNT.with(Cell::get);
 
     assert_eq!(actual, expected);
@@ -3631,12 +3646,17 @@ fn route_pacing_and_budget_survive_reopen_and_enforce_hourly_cap() {
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql));
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_sql))
+        .unwrap();
     let bulk = app.recovery_route_schedules(&policy, NOW + 20).unwrap();
     storage
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     assert_eq!(
         ROUTE_SCHEDULE_SQL_COUNT.with(Cell::get),
         2,

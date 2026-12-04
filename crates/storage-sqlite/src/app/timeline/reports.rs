@@ -1090,9 +1090,10 @@ mod tests {
                 m
             })
             .collect::<Vec<_>>();
-        let conn = s.lock().unwrap();
+        let mut conn = s.lock().unwrap();
         QUERIES.with(|count| count.set(0));
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
         hydrate(&conn, &mut messages).unwrap();
         assert_eq!(QUERIES.with(Cell::get), 3);
         for (n, m) in messages.iter().enumerate() {
@@ -1100,7 +1101,11 @@ mod tests {
         }
         hydrate(&conn, &mut []).unwrap();
         assert_eq!(QUERIES.with(Cell::get), 3, "empty pages need no query");
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        conn.trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     }
     #[test]
     fn indexed_report_and_label_pages_are_bounded() {

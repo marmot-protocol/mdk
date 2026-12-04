@@ -12,7 +12,7 @@
 use cgka_engine::canonicalization::DroppedMessageReason;
 use cgka_engine::commit_class::classify_staged_commit;
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::provider::EngineOpenMlsProvider;
+use cgka_engine::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, Engine, EngineBuilder};
 use cgka_traits::app_components::{
     AppComponentData, GROUP_ADMIN_POLICY_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID,
@@ -40,7 +40,7 @@ use openmls::prelude::{
 };
 use openmls::schedule::PreSharedKeyId;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::{OpenMlsRustCrypto, RustCrypto};
+use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use sha2::Digest as _;
 use storage_sqlite::SqliteAccountStorage;
@@ -195,7 +195,7 @@ fn proposal_transport(
 
 fn self_update_proposal(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     sender: &MemberId,
     group_id: &GroupId,
 ) -> TransportMessage {
@@ -210,7 +210,7 @@ fn self_update_proposal(
 
 fn app_data_update_proposal(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     sender: &MemberId,
     group_id: &GroupId,
     data: Vec<u8>,
@@ -231,7 +231,7 @@ fn app_data_update_proposal(
 
 fn unsupported_psk_proposal(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     sender: &MemberId,
     group_id: &GroupId,
 ) -> TransportMessage {
@@ -247,7 +247,7 @@ fn unsupported_psk_proposal(
 
 fn raw_self_remove_proposal(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     sender: &MemberId,
     group_id: &GroupId,
 ) -> TransportMessage {
@@ -293,7 +293,7 @@ async fn establish_current_group(
 /// can construct raw commits of arbitrary shape against the real group state.
 fn load_group_and_signer<'a>(
     storage: &'a SqliteAccountStorage,
-    crypto: &'a RustCrypto,
+    crypto: &'a EngineCrypto,
     member: &MemberId,
     group_id: &GroupId,
 ) -> (MlsGroup, SignatureKeyPair) {
@@ -322,7 +322,7 @@ fn load_group_and_signer<'a>(
 /// group can be reused.
 fn requires_admin_for_proposals(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     mls_group: &mut MlsGroup,
     signer: &SignatureKeyPair,
     proposals: Vec<Proposal>,
@@ -351,7 +351,7 @@ fn requires_admin_for_proposals(
 
 fn spoofed_self_update_commit(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     attacker: &MemberId,
     victim: &MemberId,
     group_id: &GroupId,
@@ -388,7 +388,7 @@ fn spoofed_self_update_commit(
 
 fn spoofed_update_proposal(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     attacker: &MemberId,
     victim: &MemberId,
     group_id: &GroupId,
@@ -424,7 +424,7 @@ fn spoofed_update_proposal(
 
 fn commit_pending_proposals(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     committer: &MemberId,
     group_id: &GroupId,
     proposal: &TransportMessage,
@@ -454,7 +454,7 @@ fn commit_pending_proposals(
 
 fn store_pending_proposal(
     storage: &SqliteAccountStorage,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     member: &MemberId,
     group_id: &GroupId,
     proposal: &TransportMessage,
@@ -585,7 +585,7 @@ async fn inbound_self_update_rejects_account_identity_spoofing() {
     join_raw(&mut bob, welcome_for_bob).await.unwrap();
 
     let before_epoch = alice.epoch(&group_id).expect("alice has group");
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let spoofed = spoofed_self_update_commit(
         &bob_storage,
         &crypto,
@@ -654,7 +654,7 @@ async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     join_raw(&mut bob, welcome_for_bob).await.unwrap();
     join_raw(&mut carol, welcome_for_carol).await.unwrap();
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let spoofed_proposal = spoofed_update_proposal(
         &bob_storage,
         &crypto,
@@ -776,7 +776,7 @@ async fn current_by_reference_non_admin_update_is_rejected_at_commit() {
         .expect("bob applies Carol's invite");
     join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let proposal = self_update_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
     store_pending_proposal(
         &carol_storage,
@@ -863,7 +863,7 @@ async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay
         .expect("bob applies Carol's invite");
     join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let dave_kp = build_current_with_storage(b"dave-committer-check")
         .0
         .fresh_key_package()
@@ -942,7 +942,7 @@ async fn standalone_update_authorization_is_profile_specific() {
     let group_id =
         establish_current_group(&mut alice, &mut bob, false, "current-proposal-policy").await;
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let current_update = self_update_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
     let outcome = alice.ingest(current_update).await.unwrap();
     assert!(
@@ -1024,7 +1024,7 @@ async fn standalone_proposal_gate_distinguishes_authorization_encoding_support_a
     let self_remove_group =
         establish_current_group(&mut alice, &mut frank, true, "invalid-self-remove").await;
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let invalid_component = app_data_update_proposal(
         &bob_storage,
         &crypto,
@@ -1142,7 +1142,7 @@ async fn external_join_proposal_is_rejected_before_pending_state() {
     );
     assert!(alice.drain_auto_publish().is_empty());
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mls_group = MlsGroup::load(
@@ -1169,7 +1169,7 @@ async fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
         .unwrap();
     let (mut bob, bob_storage) = build_current_with_storage(b"bob-stale-proposal");
     let group_id = establish_current_group(&mut alice, &mut bob, false, "stale-proposal").await;
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let stale_self_remove =
         raw_self_remove_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
 
@@ -1487,7 +1487,7 @@ async fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_ps
     };
     alice.confirm_published(pending).await.unwrap();
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let (mut group, signer) =
         load_group_and_signer(&alice_storage, &crypto, &alice.self_id(), &group_id);
 
@@ -1609,7 +1609,7 @@ async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
 
     // The staged commit on alice's group is a SelfRemove-only commit. The
     // allowlist must classify it as a shape a non-admin is permitted to make.
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());

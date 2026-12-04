@@ -287,7 +287,7 @@ impl<S: StorageProvider> Drop for NewGroupCleanupGuard<S> {
         }
         let mls_gid = openmls::group::GroupId::from_slice(self.group_id.as_slice());
         let cleanup = self.storage.with_transaction(|storage| {
-            let crypto = openmls_rust_crypto::RustCrypto::default();
+            let crypto = crate::provider::new_crypto();
             let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
             // Deletes the group its own create just made (see clippy.toml).
             #[allow(clippy::disallowed_methods)]

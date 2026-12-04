@@ -325,11 +325,11 @@ fn preview_query_work() {
                 .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
                 .unwrap();
             {
-                let conn = store.lock().unwrap();
+                let mut conn = store.lock().unwrap();
                 conn.flush_prepared_statement_cache();
                 conn.trace_v2(
                     TraceEventCodes::SQLITE_TRACE_PROFILE,
-                    Some(|event| {
+                    Some(|event: TraceEvent<'_>| {
                         let TraceEvent::Profile(statement, _) = event else {
                             return;
                         };
@@ -346,7 +346,8 @@ fn preview_query_work() {
                             Ordering::Relaxed,
                         );
                     }),
-                );
+                )
+                .unwrap();
             }
             let row = store
                 .app_storage()
@@ -356,7 +357,8 @@ fn preview_query_work() {
             store
                 .lock()
                 .unwrap()
-                .trace_v2(TraceEventCodes::empty(), None);
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
             assert_eq!(
                 row.last_message.unwrap().message_id_hex,
                 if direction == "pending-after" {

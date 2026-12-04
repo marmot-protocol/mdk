@@ -2764,7 +2764,8 @@ mod tests {
         storage
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_coverage_sql));
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_coverage_sql))
+            .unwrap();
         record(
             &app,
             &route,
@@ -2777,7 +2778,8 @@ mod tests {
         storage
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
 
         assert_eq!(
             ranges(&app, &route, RELAY_A),

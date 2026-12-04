@@ -1,8 +1,8 @@
 //! [`Engine<S>`] is the OpenMLS-backed [`CgkaEngine`] implementation.
 //!
-//! Generic over `S: cgka_traits::StorageProvider`. Holds OpenMLS RustCrypto
-//! for the crypto + rand half of OpenMLS's provider surface, materializing an
-//! `EngineOpenMlsProvider` on demand per MLS call.
+//! Generic over `S: cgka_traits::StorageProvider`. Holds the engine's OpenMLS
+//! crypto + rand provider ([`crate::provider::EngineCrypto`]), materializing
+//! an `EngineOpenMlsProvider` on demand per MLS call.
 //!
 //! This file owns construction, trait dispatch, event drains, and small
 //! read-only helpers. Group creation, ingest/send, publish lifecycle,
@@ -13,6 +13,7 @@ use crate::convergence_clock::{ConvergenceClock, ConvergenceTime, SystemConverge
 use crate::feature_registry::FeatureRegistry;
 use crate::identity::Identity;
 pub use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeResendOutcome};
+use crate::provider::{EngineCrypto, new_crypto};
 use crate::queued_intent_refusal::QueuedIntentRetirement;
 use async_trait::async_trait;
 use cgka_traits::OutboundFanout;
@@ -47,7 +48,6 @@ use marmot_forensics::{
     ForensicRecorder, NoopRecorder,
 };
 use openmls::prelude::{ProcessedMessageContent, Proposal};
-use openmls_rust_crypto::RustCrypto;
 pub use openmls_traits::types::Ciphersuite;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -359,7 +359,7 @@ pub(crate) struct ScheduledSelfRemoveAutoCommit {
 /// over the caller-provided storage backend and transport peeler.
 pub struct Engine<S: StorageProvider> {
     pub(crate) storage: Arc<S>,
-    pub(crate) crypto: RustCrypto,
+    pub(crate) crypto: EngineCrypto,
     pub(crate) identity: Identity,
     pub(crate) registry: FeatureRegistry,
     pub(crate) supported_app_components: AppComponentSet,
@@ -845,7 +845,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             crate::openmls_projection::recover_interrupted_rewind_guards_at_open(&self.storage)?,
         );
 
-        let crypto = RustCrypto::default();
+        let crypto = new_crypto();
         let identity = Identity::load_or_generate(
             self.ciphersuite,
             identity_bytes,

@@ -737,15 +737,23 @@ fn delete_local_group_data_uses_group_id_indexes_on_large_tables() {
         )
         .unwrap();
     TRACED_SQLS.with_borrow_mut(Vec::clear);
-    store.lock().unwrap().trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(record_queries),
-    );
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(record_queries),
+        )
+        .unwrap();
     store.delete_local_group_data("AABB").unwrap();
     store
         .lock()
         .unwrap()
-        .trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, None);
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
 
     let sqls = TRACED_SQLS.take();
     assert!(

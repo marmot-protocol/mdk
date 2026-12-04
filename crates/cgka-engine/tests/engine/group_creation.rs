@@ -5500,7 +5500,7 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
                 alice.confirm_published(pending).await.unwrap();
             }
 
-            let crypto = openmls_rust_crypto::RustCrypto::default();
+            let crypto = cgka_engine::provider::new_crypto();
             let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
                 &crypto,
                 alice_storage.mls_storage(),

@@ -30,7 +30,7 @@ use cgka_engine::canonicalization::{CanonicalizationResult, DroppedMessageReason
 use cgka_engine::commit_class::{CommitAuthorityError, CommitClass, authorize_staged_commit};
 use cgka_engine::convergence::BranchSelectionTrace;
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::provider::EngineOpenMlsProvider;
+use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::{
     ConvergenceClock, DEFAULT_CIPHERSUITE, Engine, EngineBuilder, ManualConvergenceClock,
 };
@@ -64,7 +64,7 @@ use openmls::credentials::NewSignerBundle;
 use openmls::extensions::{
     AppDataDictionary, AppDataDictionaryExtension, Extension, ExtensionValidator, Extensions,
 };
-use openmls::group::MlsGroup;
+use openmls::group::{AppDataUpdateValidationError, CreateCommitError, MlsGroup};
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal, Proposal};
 use openmls::prelude::{
     CommitMessageBundle, CredentialWithKey, KeyPackage as MlsKeyPackage, LeafNode,
@@ -72,7 +72,7 @@ use openmls::prelude::{
 };
 use openmls::prelude::{LeafNodeIndex, ProcessedMessageContent};
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::{OpenMlsRustCrypto, RustCrypto};
+use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
@@ -278,7 +278,7 @@ fn a_stored_history_key_from_another_suite_is_refused_without_replacement() {
     use cgka_traits::storage::{AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage as _};
     use openmls_traits::types::Ciphersuite;
     let device = device(b"alice", true);
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let other_suite = Ciphersuite::try_from(3u16).unwrap();
     assert_ne!(other_suite, DEFAULT_CIPHERSUITE);
     let pair = cgka_engine::history_key::generate_history_key_pair(&crypto, other_suite).unwrap();
@@ -624,7 +624,7 @@ fn device_signer(device: &Device) -> SignatureKeyPair {
 }
 
 fn load_group(device: &Device, gid: &GroupId) -> MlsGroup {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, device.storage.mls_storage());
     MlsGroup::load(
@@ -642,8 +642,7 @@ fn parse_key_package(kp: &KeyPackage) -> MlsKeyPackage {
     else {
         panic!("expected a KeyPackage")
     };
-    kp.validate(&RustCrypto::default(), ProtocolVersion::Mls10)
-        .unwrap()
+    kp.validate(&new_crypto(), ProtocolVersion::Mls10).unwrap()
 }
 
 fn group_transport(message: MlsMessageOut, gid: &GroupId, source: &str) -> TransportMessage {
@@ -699,7 +698,7 @@ async fn key_package_with_account_devices_data(
     if in_key_package {
         builder = builder.key_package_extensions(with_account_devices_entry(Extensions::empty()));
     }
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, device.storage.mls_storage());
     let bundle = builder
@@ -871,15 +870,18 @@ fn group_info_account_devices_entry() -> Vec<Extension> {
 }
 
 /// The Commit [`craft`] builds, with its Welcome when it adds members.
-fn craft_bundle(
+fn try_craft_bundle(
     sender: &Device,
     gid: &GroupId,
     parts: Parts,
-) -> (
-    Result<CommitClass, CommitAuthorityError>,
-    CommitMessageBundle,
-) {
-    let crypto = RustCrypto::default();
+) -> Result<
+    (
+        Result<CommitClass, CommitAuthorityError>,
+        CommitMessageBundle,
+    ),
+    CreateCommitError,
+> {
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, sender.storage.mls_storage());
     let mut group = load_group(sender, gid);
@@ -941,7 +943,7 @@ fn craft_bundle(
         updater.set(ComponentData::from_parts(component_id, state.into()));
     }
     builder.with_app_data_dictionary_updates(updater.changes());
-    let bundle = match &parts.new_signer {
+    let built = match &parts.new_signer {
         None => builder.build(
             provider.rand(),
             provider.crypto(),
@@ -955,10 +957,16 @@ fn craft_bundle(
             new_signer_bundle(sender, gid, new_signer),
             |_| true,
         ),
-    }
-    .expect("raw OpenMLS builds the commit")
-    .stage_commit(&provider)
-    .expect("raw OpenMLS stages the commit");
+    };
+    let bundle = match built {
+        Ok(bundle) => bundle
+            .stage_commit(&provider)
+            .expect("raw OpenMLS stages the commit"),
+        Err(err) => {
+            group.clear_pending_proposals(provider.storage()).unwrap();
+            return Err(err);
+        }
+    };
     let verdict = authorize_staged_commit(
         &group,
         gid,
@@ -968,7 +976,18 @@ fn craft_bundle(
     );
     group.clear_pending_commit(provider.storage()).unwrap();
     group.clear_pending_proposals(provider.storage()).unwrap();
-    (verdict, bundle)
+    Ok((verdict, bundle))
+}
+
+fn craft_bundle(
+    sender: &Device,
+    gid: &GroupId,
+    parts: Parts,
+) -> (
+    Result<CommitClass, CommitAuthorityError>,
+    CommitMessageBundle,
+) {
+    try_craft_bundle(sender, gid, parts).expect("raw OpenMLS builds the commit")
 }
 
 /// A Commit `sender` builds with raw OpenMLS, bypassing the engine's checks:
@@ -1007,7 +1026,7 @@ fn standalone_app_data_update(
     component_id: u16,
     operation: AppDataUpdateOperation,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, sender.storage.mls_storage());
     let (message, _) = load_group(sender, gid)
@@ -1057,7 +1076,7 @@ fn standalone_dictionary_extensions(
     component_id: u16,
     bytes: Vec<u8>,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, sender.storage.mls_storage());
     let mut group = load_group(sender, gid);
@@ -1277,13 +1296,38 @@ async fn group_context_data_is_rejected_once_required() {
         "AppDataUpdate targets account-devices",
     );
 
-    for operation in [
-        AppDataUpdateProposal::update(ACCOUNT_DEVICES_COMPONENT_ID, vec![1]),
-        AppDataUpdateProposal::remove(ACCOUNT_DEVICES_COMPONENT_ID),
-    ] {
-        let crafted = crafted_commit(&alice, &gid, vec![], vec![operation], None);
-        assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
-    }
+    let crafted = crafted_commit(
+        &alice,
+        &gid,
+        vec![],
+        vec![AppDataUpdateProposal::update(
+            ACCOUNT_DEVICES_COMPONENT_ID,
+            vec![1],
+        )],
+        None,
+    );
+    assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
+
+    // `openmls#2286` (enforcing `draft-ietf-mls-extensions §4.7-4`) rejects
+    // `AppDataUpdateProposal::remove` when the component already has no entry
+    // in `GroupContext`'s `AppDataDictionary`.
+    let removed = try_craft_bundle(
+        &alice,
+        &gid,
+        Parts {
+            app_data: vec![AppDataUpdateProposal::remove(ACCOUNT_DEVICES_COMPONENT_ID)],
+            ..Parts::default()
+        },
+    );
+    assert!(
+        matches!(
+            removed,
+            Err(CreateCommitError::AppDataUpdateValidationError(
+                AppDataUpdateValidationError::CannotRemoveNonexistentComponent
+            ))
+        ),
+        "raw OpenMLS must reject removing absent account-devices data: {removed:?}",
+    );
 
     // The committer's state is unchanged, so its next valid commit is the
     // child of the same parent the rejected commits named.
@@ -2399,7 +2443,7 @@ async fn assert_priorities_with_clocks(
 /// An Add proposal of `kp` by `sender`, built with raw OpenMLS. The sender's
 /// own proposal store is left empty.
 fn standalone_add(sender: &Device, gid: &GroupId, kp: &KeyPackage) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, sender.storage.mls_storage());
     let mut group = load_group(sender, gid);
