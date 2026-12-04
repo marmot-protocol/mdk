@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::AsyncReadExt;
+use transport_nostr_adapter::tls::test_support::{
+    parse_client_hello_groups, read_client_hello_handshake,
+};
 
 async fn resolve(endpoint: &str, ips: &[&str]) -> Result<PinnedCollector, CollectorRequestError> {
     let ips = ips.iter().map(|ip| ip.parse().unwrap()).collect();
@@ -257,27 +259,7 @@ async fn connect_timeout_bounds_a_stalled_tls_handshake() {
             let (mut stream, _) = listener.accept().await.unwrap();
             // Handshake messages can span TLS records. A TCP accept or one
             // readable byte alone does not establish ClientHello readiness.
-            let mut handshake = Vec::new();
-            loop {
-                let mut record = [0; 5];
-                stream.read_exact(&mut record).await.unwrap();
-                assert_eq!(record[0], 22, "expected a TLS handshake record");
-                let length = usize::from(u16::from_be_bytes([record[3], record[4]]));
-                assert!((1..=18_432).contains(&length));
-                let start = handshake.len();
-                handshake.resize(start + length, 0);
-                stream.read_exact(&mut handshake[start..]).await.unwrap();
-                if handshake.len() >= 4 {
-                    assert_eq!(handshake[0], 1, "expected ClientHello");
-                    let hello_length = usize::from(handshake[1]) * 65_536
-                        + usize::from(handshake[2]) * 256
-                        + usize::from(handshake[3]);
-                    assert!((1..=65_536).contains(&hello_length));
-                    if handshake.len() >= 4 + hello_length {
-                        break;
-                    }
-                }
-            }
+            let _handshake = read_client_hello_handshake(&mut stream).await;
             hello_sent.send(()).unwrap();
             // Deliberately withhold ServerHello; no certificate or trust
             // validation is fabricated by this connection-deadline fixture.
@@ -409,4 +391,32 @@ fn retired_hosts_match_exactly_ignoring_case_and_trailing_dots() {
     ] {
         assert!(!host_is_retired(&host), "{host}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collector_client_hello_offers_x25519mlkem768_first() {
+    hand_in_direct_http_builder();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "https://localhost:{}/v1/metrics",
+        listener.local_addr().unwrap().port()
+    );
+    let pin = resolve(&endpoint, &["127.0.0.1"]).await.unwrap();
+    let client = pin.build_client().unwrap();
+    let accept = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let handshake = read_client_hello_handshake(&mut stream).await;
+        drop(stream);
+        handshake
+    };
+    let (handshake, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(accept, client.get(pin.url).send())
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+
+    let (key_share_groups, supported_groups) = parse_client_hello_groups(&handshake);
+    assert_eq!(key_share_groups, vec![0x11EC, 0x001D]);
+    assert_eq!(supported_groups.first().copied(), Some(0x11EC));
 }

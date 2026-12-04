@@ -93,6 +93,9 @@ mod replay_ingress;
 mod sdk_client;
 pub mod sweep;
 mod telemetry;
+#[cfg(feature = "sdk")]
+#[doc(hidden)]
+pub mod tls;
 
 pub use acquisition::{
     DeliveryRoute, MAX_DELIVERY_LOSS_ROUTES, NostrAcquisitionCancellation, NostrAcquisitionEnd,

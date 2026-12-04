@@ -33,6 +33,8 @@ for reconnect/backoff and relay status mechanics.
 | `src/finite_req.rs` | Finite requests (#2885): history REQs sent through `Relay::send_msg` under reserved ids, whose replies a transport wrapper takes off the connection before nostr-sdk's reader and the caller's task verifies and counts. |
 | `src/sdk_client.rs` | Optional `nostr-sdk` relay client implementation and SDK planning tests. |
 | `src/telemetry.rs` | Relay delivery telemetry: cross-relay arrival spread (phase 1) and subscription sync timing / initial-sync gate (phase 2); local-time, aggregate, privacy-safe. |
+| `src/network_proxy.rs` | Optional `sdk`-gated SOCKS5 proxy and direct-relay dial policy for `NostrSdkRelayClient` and `NativeRelayTransport`. |
+| `src/tls.rs` | Optional `sdk`-gated explicit `rustls` + `ring` + `libcrux-ml-kem` provider and `ClientConfig` builders offering `X25519MLKEM768` (`0x11EC`, RFC 10024) first with 1-RTT `X25519` fallback. |
 | `tests/adapter/inbound_routing.rs` | Public behavior tests for group delivery, welcome delivery, group sync, and publish. |
 | `tests/adapter/acquisition_contract.rs` | Request validation and optional-boundary shape tests. |
 | `tests/adapter/publish_accounting.rs` | Direct-adapter publish admission, classification, and cancellation tests, with or without `sdk`. |

@@ -345,11 +345,20 @@ impl WebSocketTransport for NativeRelayTransport {
                 "user-agent",
                 tungstenite::http::HeaderValue::from_static(SDK_USER_AGENT),
             );
-            // Reuse the SDK's underlying WebSocket/TLS implementation and trust
-            // roots; its higher-level stream constructor is not public.
-            let (socket, _) = Box::pin(tokio_tungstenite::client_async_tls(request, tcp))
-                .await
-                .map_err(Error::transport)?;
+            // Use the explicit PQ-capable rustls ClientConfig (`X25519MLKEM768`
+            // first, `webpki-roots`), keeping `ws://` plaintext for admitted
+            // loopback endpoints.
+            let connector = tokio_tungstenite::Connector::Rustls(Arc::new(
+                crate::tls::websocket_client_config(),
+            ));
+            let (socket, _) = Box::pin(tokio_tungstenite::client_async_tls_with_config(
+                request,
+                tcp,
+                None,
+                Some(connector),
+            ))
+            .await
+            .map_err(Error::transport)?;
             let (tx, rx) = socket.split();
             let sink: WebSocketSink = Box::pin(TransportSink(tx));
             let stream: WebSocketStream = Box::pin(rx.map(|message| {
@@ -633,5 +642,35 @@ mod tests {
         ] {
             assert!(parse_proxy(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn native_wss_client_hello_offers_x25519mlkem768_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = Url::parse(&format!("wss://127.0.0.1:{port}")).unwrap();
+        let transport = NativeRelayTransport {
+            authenticated: None,
+        };
+
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let handshake =
+                crate::tls::test_support::read_client_hello_handshake(&mut stream).await;
+            drop(stream);
+            handshake
+        };
+
+        let (handshake, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(accept, transport.connect(&url, None))
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+
+        let (key_share_groups, supported_groups) =
+            crate::tls::test_support::parse_client_hello_groups(&handshake);
+        assert_eq!(key_share_groups, vec![0x11EC, 0x001D]);
+        assert_eq!(supported_groups.first().copied(), Some(0x11EC));
     }
 }
