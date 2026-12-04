@@ -60,6 +60,21 @@ before adding behavior or bindings.
 | Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md` |
 | Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md` |
 
+## Local disk hygiene
+
+Build output is the one thing on a shared machine that grows without bound, so clean up after yourself:
+
+- Work in a separate checkout per task: an ovnfs checkout when ovnfs is installed, otherwise a git worktree
+  (`wt switch --create <branch>` with [worktrunk](https://worktrunk.dev), or `git worktree add -b <branch> <path>`).
+  Once its PR merges, remove it: `ovnfs rm --force <name>`, `wt remove -D <branch>`, or `git worktree remove <path>`
+  then `git branch -D <branch>` (squash merges leave the branch commits unreachable, hence the forced deletion).
+  Agents usually stop at a green PR before it merges, so start every task by running `just prune-checkouts`. For
+  this repository's checkouts whose PR merged at their current head and that hold no other work, it removes an ovnfs
+  checkout, and deletes a worktree's `target/` and prints the command that removes the rest.
+- The dev shell (`flake.nix`) deletes `target/` (or `CARGO_TARGET_DIR`) on entry once it passes 50 GB
+  (`MDK_TARGET_LIMIT_GB`); a running build or test keeps it. Reaching the limit means something built far more
+  variants than it needed: find out what instead of raising the limit.
+
 ## Landing changes
 
 Every change reaches `master` through a reviewed, signed squash PR; nobody pushes directly to `master` and there is
