@@ -22,8 +22,11 @@ pub(crate) fn http_builder(
     builder: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder, &'static str> {
     // Remove explicit and environment proxies first: NO_PROXY must not bypass
-    // the chosen proxy, and ALL_PROXY must not replace it.
-    let builder = builder.no_proxy();
+    // the chosen proxy, and ALL_PROXY must not replace it. Also install the
+    // explicit PQ-capable HTTP/1.1 rustls ClientConfig (`X25519MLKEM768` first).
+    let builder = builder
+        .no_proxy()
+        .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config());
     match process_proxy::socks5_proxy()? {
         Some(config) => {
             // socks5h would ignore resolve_to_addrs and allow proxy-side DNS

@@ -8,7 +8,7 @@ description = "Nostr transport adapter for Marmot CGKA transport messages."
 
 [features]
 default = []
-sdk = ["dep:nostr-gossip", "dep:nostr-sdk", "dep:async-wsocket", "dep:socket2", "dep:tokio-happy-eyeballs", "dep:tokio-socks", "dep:tokio-tungstenite", "dep:zeroize"]
+sdk = ["dep:nostr-gossip", "dep:nostr-sdk", "dep:async-wsocket", "dep:libcrux-ml-kem", "dep:rustls", "dep:socket2", "dep:tokio-happy-eyeballs", "dep:tokio-socks", "dep:tokio-tungstenite", "dep:webpki-roots", "dep:zeroize"]
 # Test hooks for crates that drive the adapter in their own tests. Never
 # enable in app artifacts.
 test-support = []
@@ -20,10 +20,12 @@ base64.workspace = true
 cgka-traits.workspace = true
 futures.workspace = true
 hex.workspace = true
+libcrux-ml-kem = { workspace = true, optional = true }
 marmot-pairing.workspace = true
 nostr.workspace = true
 nostr-gossip = { workspace = true, optional = true }
 nostr-sdk = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -34,6 +36,7 @@ tokio-tungstenite = { workspace = true, optional = true }
 tokio-util.workspace = true
 tracing.workspace = true
 transport-nostr-peeler.workspace = true
+webpki-roots = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
@@ -42,5 +45,6 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 [dev-dependencies]
 nostr-memory = { git = "https://github.com/nostrdevkit/nostr", rev = "4904ffb85f60178375a1dda659a61793f36f03b8" }
 nostr-relay-builder.workspace = true
+openssl.workspace = true
 tokio = { workspace = true, features = ["net", "test-util"] }
 workspace-hack.workspace = true

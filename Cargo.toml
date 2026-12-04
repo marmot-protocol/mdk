@@ -108,6 +108,9 @@ async-wsocket = "0.17"
 tokio-happy-eyeballs = "0.1.0"
 tokio-socks = "0.5.2"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
+libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["mlkem768"] }
 zeroize = "1"
 # Recovery words for backups (mdk#2628 4.4): 12 BIP-39 English words. Already
 # in the lockfile through nostr's NIP-06 support.

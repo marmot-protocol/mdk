@@ -2132,7 +2132,7 @@ async fn resolve_pinned_media_host_for_url(
     resolve_media_host_with(url, allow_loopback, &system_dns_resolver()).await
 }
 
-// `media_http_builder` applies the process proxy policy.
+// `media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS.
 #[allow(clippy::disallowed_methods)]
 fn build_shared_media_http_client(
     resolver: VettedMediaResolver,
@@ -2144,29 +2144,11 @@ fn build_shared_media_http_client(
     if pooling == MediaPooling::Unpooled {
         builder = builder
             .pool_max_idle_per_host(0)
-            .use_preconfigured_tls(unresumed_tls_config());
+            .use_preconfigured_tls(transport_nostr_adapter::tls::http1_unresumed_client_config());
     }
     builder
         .build()
         .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
-}
-
-/// The TLS configuration reqwest builds for its rustls backend (the bundled
-/// Mozilla roots, ring, HTTP/1.1), with session resumption off: no ticket
-/// or session id carries from one connection to the next.
-fn unresumed_tls_config() -> rustls::ClientConfig {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring supports the default TLS versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::disabled();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    config
 }
 
 /// Every media client's policy: the process proxy, no redirects (each hop
@@ -2859,5 +2841,53 @@ mod resolver_tests {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "ok");
         server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use transport_nostr_adapter::tls::test_support::{
+        parse_client_hello_groups, read_client_hello_handshake,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blossom_pooled_and_unpooled_clients_offer_x25519mlkem768_first() {
+        for pooling in [MediaPooling::Transport, MediaPooling::Unpooled] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut pins = HashMap::new();
+            pins.insert("localhost".to_owned(), vec!["127.0.0.1:0".parse().unwrap()]);
+            let resolver = VettedMediaResolver {
+                pins: Arc::new(StdMutex::new(pins)),
+                allow_loopback: true,
+                resolver: Arc::new(|_, _| {
+                    Box::pin(async { panic!("localhost is pinned for this test") })
+                }),
+            };
+            let client =
+                build_shared_media_http_client(resolver, Some(MEDIA_HTTP_READ_TIMEOUT), pooling)
+                    .unwrap();
+
+            let accept = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let handshake = read_client_hello_handshake(&mut stream).await;
+                drop(stream);
+                handshake
+            };
+
+            let url = format!("https://localhost:{port}/blob");
+            let (handshake, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(accept, client.get(url).send())
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+
+            let (key_share_groups, supported_groups) = parse_client_hello_groups(&handshake);
+            assert_eq!(key_share_groups, vec![0x11EC, 0x001D]);
+            assert_eq!(supported_groups.first().copied(), Some(0x11EC));
+        }
     }
 }
