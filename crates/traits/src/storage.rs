@@ -4,10 +4,9 @@
 //! (at `CURRENT_VERSION`) to form the single `S: StorageProvider` type
 //! carried by the engine. The engine uses static storage dispatch.
 //!
-//! **Invariant:** storage trait methods are **sync**. OpenMLS's storage
-//! surface is sync; async concerns live above storage (on the engine). If a
-//! future backend needs async I/O (e.g. a remote KV), it can wrap sync
-//! methods in `tokio::task::spawn_blocking`.
+//! **Invariant:** storage trait methods are synchronous, as are OpenMLS and
+//! the engine. A host that needs to keep blocking storage work off an async
+//! executor can schedule the engine operation on a blocking worker.
 
 use crate::app_components::AppComponentData;
 use crate::capabilities::CapabilityRequirement;

@@ -14,7 +14,7 @@
 //!   writes commits before its restore. A failed restore fails the savepoint,
 //!   which undoes the whole window and leaves live state as it was, wherever
 //!   the caller's transaction boundary is. Tracking backends use this boundary
-//!   for short historical peel-context captures, before any async peeler runs.
+//!   for short historical peel-context captures, before peeling.
 //!   This needs a backend with atomic group savepoints
 //!   (`StorageProvider::has_atomic_group_savepoints`). Elsewhere nothing can
 //!   contain the window, so it commits as it goes and writes only the guard's

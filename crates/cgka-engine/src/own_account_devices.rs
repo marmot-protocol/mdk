@@ -136,7 +136,7 @@ fn sibling_welcome_row_id(commit_id: &MessageId, key_package_ref: &[u8]) -> Mess
 }
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_send_add_own_account_devices(
+    pub(crate) fn do_send_add_own_account_devices(
         &mut self,
         group_id: GroupId,
         siblings: Vec<SiblingKeyPackage>,
@@ -148,7 +148,6 @@ impl<S: StorageProvider> Engine<S> {
             ));
         }
         self.do_send_own_account_devices(group_id, siblings, forwarded, Vec::new(), ADD)
-            .await
     }
 
     /// Refuse now a same-account Add whose siblings a direct send would
@@ -231,7 +230,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    pub(crate) async fn do_send_remove_own_account_devices(
+    pub(crate) fn do_send_remove_own_account_devices(
         &mut self,
         group_id: GroupId,
         leaf_signature_keys: Vec<Vec<u8>>,
@@ -253,10 +252,9 @@ impl<S: StorageProvider> Engine<S> {
             leaf_signature_keys,
             REMOVE,
         )
-        .await
     }
 
-    async fn do_send_own_account_devices(
+    fn do_send_own_account_devices(
         &mut self,
         group_id: GroupId,
         siblings: Vec<SiblingKeyPackage>,

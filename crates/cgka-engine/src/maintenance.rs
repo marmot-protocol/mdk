@@ -273,7 +273,7 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
-    pub(crate) async fn stage_replay_rotation(
+    pub(crate) fn stage_replay_rotation(
         &mut self,
         group_id: &GroupId,
     ) -> Result<bool, EngineError> {
@@ -291,11 +291,9 @@ impl<S: StorageProvider> Engine<S> {
             msg,
             pending,
             welcomes,
-        } = self
-            .do_send_ready(SendIntent::SelfUpdate {
-                group_id: group_id.clone(),
-            })
-            .await?
+        } = self.do_send_ready(SendIntent::SelfUpdate {
+            group_id: group_id.clone(),
+        })?
         else {
             return Err(EngineError::Backend(
                 "replay rotation produced no commit".into(),

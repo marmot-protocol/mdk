@@ -8,9 +8,9 @@ thread_local! {
     pub(super) static SCANNED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "measurement: synthetic retained commit prefixes, encrypted file storage"]
-async fn measure_negative_application_discovery_prefix() {
+fn measure_negative_application_discovery_prefix() {
     for rows in [0_u64, 100, 1_000, 10_000] {
         let directory = tempfile::tempdir().unwrap();
         let storage = storage_sqlite::SqliteAccountStorage::open_encrypted(
@@ -29,10 +29,9 @@ async fn measure_negative_application_discovery_prefix() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = created {
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
         }
         let payload = MarmotAppEvent::new(
             hex::encode(engine.self_id().as_slice()),
@@ -50,7 +49,6 @@ async fn measure_negative_application_discovery_prefix() {
                 group_id: group.clone(),
                 payload,
             })
-            .await
             .unwrap()
         else {
             panic!("application");
@@ -72,12 +70,11 @@ async fn measure_negative_application_discovery_prefix() {
             .send(SendIntent::SelfUpdate {
                 group_id: group.clone(),
             })
-            .await
             .unwrap()
         else {
             panic!("commit");
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         let encoded = StoredMessagePayload::openmls_wire(commit).encode().unwrap();
         // Synthetic copies isolate read/decode cost, not valid distinct commit
         // generation or end-to-end convergence. Tip metadata is moved only to

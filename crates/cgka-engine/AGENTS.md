@@ -172,8 +172,8 @@ message is sealed under the sender's current-epoch exporter secret with no epoch
 later traffic stays `PeelDeferred` on devices that adopted the other branch, contributes nothing, and the fork never
 heals. So candidate branch states are part of a group's *peel context*:
 `openmls_projection::candidate_branch_peel` materializes each candidate under a `SnapshotRollbackGuard`, captures its
-tip's owned `GroupContextSnapshot` (exporter secret derived while the state exists), and rolls back before any async
-peel runs. `Engine::retry_deferred_peels` offers those contexts to every retained row through the ordinary ingest seam.
+tip's owned `GroupContextSnapshot` (exporter secret derived while the state exists), and rolls back before the
+sweep peels. `Engine::retry_deferred_peels` offers those contexts to every retained row through the ordinary ingest seam.
 
 - **Gating.** The sweep returns before context work on an empty backlog; collection stops at the cheap "two commits
   share a source epoch" check before any replay; at most `MAX_CANDIDATE_BRANCH_PEEL_CONTEXTS` branches are
@@ -199,7 +199,7 @@ peel runs. `Engine::retry_deferred_peels` offers those contexts to every retaine
   split. Never infer "healed" from an empty context set. Routing live-readable application traffic into the
   convergence seam keys on `has_branch_contexts`.
 - **Every deferred-peel generation drains as a complete batch.** Contested and uncontested sweeps persist a
-  `DeferredPeelGeneration` barrier before recovering rows; it survives slices, cancellation, and restart, and clears
+  `DeferredPeelGeneration` barrier before recovering rows; it survives slices and restart, and clears
   only after every retained row tried the final fingerprint (uncontested per-row convergence can otherwise prune the
   only epoch state that decrypts later rows). Live ingest keeps its immediate drain. Regression: the simulator's
   `tests/simulator/offline_catchup_regression.rs`.
@@ -222,7 +222,7 @@ peel runs. `Engine::retry_deferred_peels` offers those contexts to every retaine
   opted-in backends capture and restore each missing anchor under an exclusive transaction/savepoint and stamp the
   cache before releasing it. Untracked backends keep uncached committing peels. Candidate replay may rebase existing
   entries only after coherent, equal pre/post content observations; never absorb another writer's generation.
-  Restore live state before an await. Never persist this secret-bearing cache or extend epoch retention.
+  Restore live state before peeling. Never persist this secret-bearing cache or extend epoch retention.
   Prepare an envelope once per ingest; reuse its prepared bytes across candidate keys.
 - Readiness queries all deferred rows via the storage state filter; never limit it to an already-attempted prefix.
 - `message_processor/application_replay.rs` spends the remaining allowance on retained canonical applications after

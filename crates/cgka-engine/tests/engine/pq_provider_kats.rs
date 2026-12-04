@@ -434,8 +434,8 @@ fn valid_identity(seed: &[u8]) -> Vec<u8> {
     }
 }
 
-#[tokio::test]
-async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
+#[test]
+fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     assert_eq!(
         DEFAULT_CIPHERSUITE,
         Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
@@ -450,7 +450,7 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .unwrap();
 
     // KeyPackage advertisement must be strictly 0x0001 and must not advertise PQ suites.
-    let kp = engine.fresh_key_package().await.unwrap();
+    let kp = engine.fresh_key_package().unwrap();
     let MlsMessageBodyIn::KeyPackage(kp_in) = MlsMessageIn::tls_deserialize_exact(kp.bytes())
         .unwrap()
         .extract()
@@ -487,7 +487,6 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
 
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -532,7 +531,7 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
         .build()
         .unwrap();
-    let control_0x0001_kp = peer_engine.fresh_key_package().await.unwrap();
+    let control_0x0001_kp = peer_engine.fresh_key_package().unwrap();
     let control_meta = cgka_engine::key_package_metadata(&control_0x0001_kp).unwrap();
     let MlsMessageBodyIn::KeyPackage(control_kp_in) =
         MlsMessageIn::tls_deserialize_exact(control_0x0001_kp.bytes())
@@ -643,7 +642,6 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     create_req.members = vec![admissible_pq_kp];
     let create_err = engine
         .create_group(create_req)
-        .await
         .expect_err("production create_group must reject an otherwise admissible PQ KeyPackage");
     assert!(
         matches!(create_err, EngineError::Backend(ref msg) if msg.starts_with("add_members:") && msg.contains("InvalidAddProposalCiphersuiteOrVersion")),
@@ -689,7 +687,6 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         engine.self_id(),
     );
     let welcome_err = support::raw_inbox::join_raw(&mut engine, pq_welcome_msg)
-        .await
         .expect_err("production engine must reject an inbound PQ Welcome");
     assert!(
         matches!(welcome_err, EngineError::MissingWelcomeKeyPackage),

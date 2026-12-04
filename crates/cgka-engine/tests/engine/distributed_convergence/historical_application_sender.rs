@@ -16,29 +16,29 @@ enum MembershipChange {
     Rejoin,
 }
 
-#[tokio::test]
-async fn historical_sender_survives_removal() {
+#[test]
+fn historical_sender_survives_removal() {
     for delivery in [Delivery::Direct, Delivery::BufferedAfterRestart] {
-        check_historical_sender(delivery, MembershipChange::Remove, false).await;
+        check_historical_sender(delivery, MembershipChange::Remove, false);
     }
 }
 
-#[tokio::test]
-async fn historical_sender_survives_leaf_reuse() {
+#[test]
+fn historical_sender_survives_leaf_reuse() {
     for delivery in [Delivery::Direct, Delivery::BufferedAfterRestart] {
-        check_historical_sender(delivery, MembershipChange::Replace, false).await;
-        check_historical_sender(delivery, MembershipChange::Rejoin, false).await;
+        check_historical_sender(delivery, MembershipChange::Replace, false);
+        check_historical_sender(delivery, MembershipChange::Rejoin, false);
     }
 }
 
-#[tokio::test]
-async fn historical_sender_cannot_impersonate_replacement_member() {
+#[test]
+fn historical_sender_cannot_impersonate_replacement_member() {
     for delivery in [Delivery::Direct, Delivery::BufferedAfterRestart] {
-        check_historical_sender(delivery, MembershipChange::Replace, true).await;
+        check_historical_sender(delivery, MembershipChange::Replace, true);
     }
 }
 
-async fn check_historical_sender(
+fn check_historical_sender(
     delivery: Delivery,
     change: MembershipChange,
     forge_replacement_author: bool,
@@ -52,27 +52,22 @@ async fn check_historical_sender(
             name: "historical sender".into(),
             description: "".into(),
             members: vec![
-                bob.fresh_key_package().await.unwrap(),
-                carol.fresh_key_package().await.unwrap(),
+                bob.fresh_key_package().unwrap(),
+                carol.fresh_key_package().unwrap(),
             ],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected group creation, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome_for(&welcomes, b"bob"))
-        .await
-        .unwrap();
-    join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome_for(&welcomes, b"bob")).unwrap();
+    join_raw(&mut carol, welcome_for(&welcomes, b"carol")).unwrap();
     let source_epoch = bob.epoch(&group).unwrap();
     let old_leaf = bob.own_leaf_index(&group).unwrap();
     let content = b"sent before removal";
@@ -82,7 +77,7 @@ async fn check_historical_sender(
         let payload = app_payload_for(&david, content);
         raw_app_message_with_payload(&bob_storage, &bob.self_id(), &group, &payload)
     } else {
-        send_app(&mut bob, &group, content.to_vec()).await
+        send_app(&mut bob, &group, content.to_vec())
     };
     let (removal, pending) = evolution(
         alice
@@ -90,10 +85,9 @@ async fn check_historical_sender(
                 group_id: group.clone(),
                 members: vec![bob.self_id()],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     if matches!(change, MembershipChange::Rejoin) {
         // The returning device must learn its removal before accepting a
         // replacement Welcome through the normal authenticated join path.
@@ -111,10 +105,9 @@ async fn check_historical_sender(
         let invite = alice
             .send(SendIntent::Invite {
                 group_id: group.clone(),
-                key_packages: vec![joining.fresh_key_package().await.unwrap()],
+                key_packages: vec![joining.fresh_key_package().unwrap()],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let (pending, welcomes) = match invite {
             SendResult::GroupEvolution {
@@ -123,15 +116,15 @@ async fn check_historical_sender(
             other => panic!("expected invite, got {other:?}"),
         };
         let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).await.unwrap();
-        join_raw(joining, welcomes.remove(0)).await.unwrap();
+        alice.confirm_published(pending).unwrap();
+        join_raw(joining, welcomes.remove(0)).unwrap();
         assert_eq!(joining.own_leaf_index(&group).unwrap(), old_leaf);
     }
     assert!(alice.epoch(&group).unwrap() > source_epoch);
     alice.drain_events();
     match delivery {
         Delivery::Direct => {
-            let result = alice.ingest(message.clone()).await.unwrap();
+            let result = alice.ingest(message.clone()).unwrap();
             if forge_replacement_author {
                 assert_eq!(
                     result,
@@ -153,7 +146,6 @@ async fn check_historical_sender(
             alice.drain_events();
             alice
                 .advance_convergence_inputs_until_settled(&group, 2_000_000)
-                .await
                 .unwrap();
         }
     }
@@ -192,7 +184,7 @@ async fn check_historical_sender(
         assert_eq!(epoch, &source_epoch);
         assert_eq!(app_content(payload), content);
         // Redelivery must not surface a second copy after consuming the ratchet.
-        alice.ingest(message).await.unwrap();
+        alice.ingest(message).unwrap();
         assert!(
             !alice
                 .drain_events()

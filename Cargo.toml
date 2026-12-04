@@ -137,7 +137,7 @@ uuid = { version = "1", features = ["v4"] }
 proptest = "1"
 insta = { version = "1", features = ["json"] }
 stateright = "0.31.0"
-criterion = { version = "0.5", features = ["async_tokio"] }
+criterion = "0.5"
 
 # workspace-internal
 fs-private = { path = "crates/fs-private" }

@@ -479,7 +479,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Finish an account-inbox delivery addressed to this client, given the
     /// caller's unseal result. A failed unseal gets the disposition a failed
     /// peel got before sealing left the engine.
-    pub(crate) async fn ingest_welcome_unsealed(
+    pub(crate) fn ingest_welcome_unsealed(
         &mut self,
         msg: &TransportMessage,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, PeelerError>,
@@ -521,14 +521,11 @@ impl<S: StorageProvider> Engine<S> {
         // id could be recovered, then return a typed stale outcome. Storage and
         // truly internal transition failures still propagate.
         let joined = match prepared {
-            Ok(prepared) => {
-                self.do_join_welcome(
-                    msg.clone(),
-                    prepared,
-                    group_lifecycle::WelcomeRoute::Delivery,
-                )
-                .await
-            }
+            Ok(prepared) => self.do_join_welcome(
+                msg.clone(),
+                prepared,
+                group_lifecycle::WelcomeRoute::Delivery,
+            ),
             Err(error) => Err(error),
         };
         self.welcome_join_outcome(msg, content_id, key_package_claim, joined)
@@ -624,15 +621,16 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
-    pub(crate) async fn ingest_group_message(
+    pub(crate) fn ingest_group_message(
         &mut self,
         msg: &TransportMessage,
         transport_group_id: Vec<u8>,
     ) -> Result<IngestOutcome, EngineError> {
-        match self
-            .ingest_group_message_from_sweep(msg, transport_group_id, DeferredPeelSweep::LIVE)
-            .await?
-        {
+        match self.ingest_group_message_from_sweep(
+            msg,
+            transport_group_id,
+            DeferredPeelSweep::LIVE,
+        )? {
             GroupMessageIngestOutcome::Outcome(outcome) => Ok(outcome),
             GroupMessageIngestOutcome::Deferred(group_id) => {
                 let lineage = self.deferral_lineage(&group_id)?;
@@ -649,7 +647,7 @@ impl<S: StorageProvider> Engine<S> {
     /// recovered application message is routed (see the evidence guard below).
     /// Every other step, from dedup to terminal classification, is shared with
     /// the ordinary path.
-    pub(super) async fn ingest_group_message_from_sweep(
+    pub(super) fn ingest_group_message_from_sweep(
         &mut self,
         msg: &TransportMessage,
         transport_group_id: Vec<u8>,
@@ -951,15 +949,12 @@ impl<S: StorageProvider> Engine<S> {
         let peeled = match peel_result {
             Ok(p) => p,
             Err(PeelerError::DecryptFailed) => {
-                let recovered = match self
-                    .try_peel_group_message_from_recovery_contexts(
-                        prepared.as_ref(),
-                        &group_id,
-                        current_epoch,
-                        sweep,
-                    )
-                    .await
-                {
+                let recovered = match self.try_peel_group_message_from_recovery_contexts(
+                    prepared.as_ref(),
+                    &group_id,
+                    current_epoch,
+                    sweep,
+                ) {
                     Ok(peel) => {
                         self.engine_metrics
                             .note_past_peel_context_derivations(peel.derived_contexts);
@@ -1086,15 +1081,12 @@ impl<S: StorageProvider> Engine<S> {
                 message_epoch,
                 context_epoch,
             }) => {
-                let recovered = match self
-                    .try_peel_group_message_from_recovery_contexts(
-                        prepared.as_ref(),
-                        &group_id,
-                        current_epoch,
-                        sweep,
-                    )
-                    .await
-                {
+                let recovered = match self.try_peel_group_message_from_recovery_contexts(
+                    prepared.as_ref(),
+                    &group_id,
+                    current_epoch,
+                    sweep,
+                ) {
                     Ok(peel) => {
                         self.engine_metrics
                             .note_past_peel_context_derivations(peel.derived_contexts);
@@ -2074,7 +2066,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    pub(crate) async fn stage_due_self_remove_auto_commit(
+    pub(crate) fn stage_due_self_remove_auto_commit(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
@@ -2119,9 +2111,7 @@ impl<S: StorageProvider> Engine<S> {
 
             self.scheduled_self_remove_auto_commits
                 .remove(&schedule.proposal_id);
-            let replayed = self
-                .replay_scheduled_self_remove_auto_commit(schedule.clone())
-                .await;
+            let replayed = self.replay_scheduled_self_remove_auto_commit(schedule.clone());
             match replayed {
                 Err(error) => {
                     // A failed preparation has not consumed the retained
@@ -2141,7 +2131,7 @@ impl<S: StorageProvider> Engine<S> {
         }
     }
 
-    async fn replay_scheduled_self_remove_auto_commit(
+    fn replay_scheduled_self_remove_auto_commit(
         &mut self,
         schedule: ScheduledSelfRemoveAutoCommit,
     ) -> Result<ScheduledAutoCommitReplay, EngineError> {
@@ -2177,10 +2167,11 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(ScheduledAutoCommitReplay::NotApplicable);
         }
 
-        if self
-            .stage_auto_commit_for_queued_proposals(&schedule.group_id, &mut mls_group, selected)
-            .await?
-        {
+        if self.stage_auto_commit_for_queued_proposals(
+            &schedule.group_id,
+            &mut mls_group,
+            selected,
+        )? {
             Ok(ScheduledAutoCommitReplay::Staged)
         } else {
             self.schedule_self_remove_auto_commit(
@@ -2273,7 +2264,7 @@ impl<S: StorageProvider> Engine<S> {
             .collect())
     }
 
-    async fn stage_auto_commit_for_queued_proposals(
+    fn stage_auto_commit_for_queued_proposals(
         &mut self,
         group_id: &GroupId,
         mls_group: &mut MlsGroup,
@@ -2886,7 +2877,7 @@ impl<S: StorageProvider> Engine<S> {
     /// passes the group's cache, so each historical anchor is materialized
     /// once, live state restored, and the owned context reused until canonical
     /// state changes. Ordinary live inputs share the same group-owned cache.
-    async fn try_peel_group_message_from_recovery_contexts(
+    fn try_peel_group_message_from_recovery_contexts(
         &self,
         prepared: Option<&PreparedGroupMessage<'_>>,
         group_id: &GroupId,
@@ -2924,10 +2915,9 @@ impl<S: StorageProvider> Engine<S> {
             current_epoch,
             sweep.past_contexts,
         )
-        .await
     }
 
-    async fn try_peel_group_message_from_available_snapshots(
+    fn try_peel_group_message_from_available_snapshots(
         &self,
         msg: &PreparedGroupMessage<'_>,
         group_id: &GroupId,
@@ -2993,7 +2983,7 @@ impl<S: StorageProvider> Engine<S> {
         snapshot_name: &str,
         cache: Option<&PastPeelContextCache>,
     ) -> Result<Option<Arc<PastPeelContext>>, EngineError> {
-        // Restore live state before calling an async peeler. Contexts own only
+        // Restore live state before peeling. Contexts own only
         // the exporter material and authenticated retention policy they need.
         let mut hasher = Sha256::new();
         hasher.update(b"cgka-engine-peel-restore/v2");

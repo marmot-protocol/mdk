@@ -49,9 +49,8 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   - **Owns:** `EngineBuilder` validation and empty-engine behavior
 
 - **File:** `engine/group_creation.rs`
-  - **Owns:** Fresh KeyPackage, create, join welcome, confirm; cancelled founding creation
-    in both profiles restores independently read encrypted MLS rows before reopen/retry; a late second Welcome-write
-    failure cleans group/message/route rows in both profiles and permits same-engine retry and recipient joins; creator component admission,
+  - **Owns:** Fresh KeyPackage, create, join welcome, confirm; a late second Welcome-write failure cleans
+    group/message/route rows in both profiles and permits same-engine retry and recipient joins; creator component admission,
     exact-length and staged-source exporter assembly, and snapshot-name privacy.
     Pure exporter prefix, overlength and unknown-label policy belongs in `../src/group_context_view.rs::tests`
 

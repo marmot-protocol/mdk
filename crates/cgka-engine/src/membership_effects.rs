@@ -286,8 +286,8 @@ mod tests {
 
     /// Selected historical metadata must agree with the authenticated live leaf,
     /// without inventing restoration when the source copy was already active.
-    #[tokio::test]
-    async fn active_selection_normalizes_removed_metadata_without_false_restoration() {
+    #[test]
+    fn active_selection_normalizes_removed_metadata_without_false_restoration() {
         let mut engine = test_engine();
         let (group, created) = engine
             .create_group(CreateGroupRequest {
@@ -298,12 +298,11 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("legacy creation");
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         engine.drain_events();
         for source_removed in [false, true] {
             for selected_removed in [false, true] {
@@ -334,8 +333,8 @@ mod tests {
 
     /// A reused slot and account still represent a different device when its
     /// authenticated leaf key changes. Replayed unchanged prefixes stay silent.
-    #[tokio::test]
-    async fn membership_effects_distinguish_reused_leaf_keys_and_suppress_common_prefix() {
+    #[test]
+    fn membership_effects_distinguish_reused_leaf_keys_and_suppress_common_prefix() {
         let mut engine = test_engine();
         let (group, created) = engine
             .create_group(CreateGroupRequest {
@@ -346,12 +345,11 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("legacy creation");
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         engine.drain_events();
         let unchanged = engine.canonical_membership_snapshot(&group).unwrap();
         engine

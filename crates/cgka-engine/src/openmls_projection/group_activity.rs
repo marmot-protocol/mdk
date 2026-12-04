@@ -186,8 +186,8 @@ mod tests {
 
     /// Existing legacy state can contain unknown display encodings even though
     /// its next MLS self-update is valid. Capture must not veto that update.
-    #[tokio::test]
-    async fn malformed_legacy_display_components_do_not_block_valid_mls_evolution() {
+    #[test]
+    fn malformed_legacy_display_components_do_not_block_valid_mls_evolution() {
         use cgka_traits::group::ProtocolProfile;
         use openmls::extensions::{AppDataDictionaryExtension, Extension, Extensions};
         use openmls::group::{MlsGroupCreateConfig, PURE_PLAINTEXT_WIRE_FORMAT_POLICY};
@@ -202,12 +202,11 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("legacy creation");
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         let extensions = engine
             .with_mls_group(&id, |group| Ok(group.extensions().clone()))
             .unwrap();

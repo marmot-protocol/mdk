@@ -35,7 +35,7 @@ fn numbered_send(carol: &Engine<SqliteAccountStorage>, index: usize) -> MarmotAp
     )
 }
 
-async fn send(
+fn send(
     carol: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     event: &MarmotAppEvent,
@@ -47,30 +47,28 @@ async fn send(
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
 }
 
-#[tokio::test]
-async fn a_send_never_overtakes_the_senders_queued_sends() {
+#[test]
+fn a_send_never_overtakes_the_senders_queued_sends() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol =
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock.clone());
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "send-order").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "send-order");
 
     let self_update = alice
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     let (commit, pending) = evolution(self_update);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let settled_epoch = alice.epoch(&group_id).unwrap();
     assert!(matches!(
-        carol.ingest(route(commit, &group_id)).await.unwrap(),
+        carol.ingest(route(commit, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 
@@ -85,7 +83,7 @@ async fn a_send_never_overtakes_the_senders_queued_sends() {
     };
 
     for (index, event) in sends[..QUEUED].iter().enumerate() {
-        let result = send(&mut carol, &group_id, event).await;
+        let result = send(&mut carol, &group_id, event);
         assert!(
             matches!(result, SendResult::Queued { .. }),
             "send {index} waits for the unsettled Commit: {result:?}"
@@ -98,7 +96,7 @@ async fn a_send_never_overtakes_the_senders_queued_sends() {
     let mut prepared = Vec::new();
     let mut after_settling = Vec::new();
     for event in &sends[QUEUED..] {
-        let result = send(&mut carol, &group_id, event).await;
+        let result = send(&mut carol, &group_id, event);
         assert_eq!(carol.epoch(&group_id).unwrap(), settled_epoch);
         assert!(!carol.has_pending_convergence_inputs(&group_id).unwrap());
         after_settling.push(matches!(result, SendResult::Queued { .. }));
@@ -112,7 +110,7 @@ async fn a_send_never_overtakes_the_senders_queued_sends() {
         if !carol.has_queued_outbound_intents(&group_id).unwrap() {
             break;
         }
-        for result in carol.advance_convergence(&group_id).await.unwrap() {
+        for result in carol.advance_convergence(&group_id).unwrap() {
             if let SendResult::ApplicationMessage { msg, .. } = &result {
                 let (_, intent_id) = carol
                     .regenerated_queued_intent_for_message(&msg.id)
@@ -152,7 +150,7 @@ async fn a_send_never_overtakes_the_senders_queued_sends() {
     alice.drain_events();
     let mut undecrypted = Vec::new();
     for (index, msg) in published {
-        let outcome = alice.ingest(msg).await.unwrap();
+        let outcome = alice.ingest(msg).unwrap();
         if !matches!(outcome, IngestOutcome::Processed) {
             undecrypted.push((index, outcome));
         }
@@ -186,11 +184,11 @@ async fn a_send_never_overtakes_the_senders_queued_sends() {
 /// An intent that never queues is refused, not queued, while an earlier one
 /// waits for the drain, as it is while the group settles: an epoch-pinned
 /// message would otherwise encrypt under whatever epoch the drain finds.
-#[tokio::test]
-async fn a_pinned_send_behind_a_queued_one_is_refused() {
+#[test]
+fn a_pinned_send_behind_a_queued_one_is_refused() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "pinned").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "pinned");
     let pin = alice.epoch_pin(&group_id).unwrap();
     let pinned_epoch = pin.epoch;
     let pinned_payload = app_payload_for(&alice, "media bound to its epoch");
@@ -203,10 +201,9 @@ async fn a_pinned_send_behind_a_queued_one_is_refused() {
 
     let outbox = alice
         .queue_app_message(group_id.clone(), app_payload_for(&alice, "from the outbox"))
-        .await
         .unwrap();
     assert!(matches!(outbox, SendResult::Queued { .. }), "{outbox:?}");
-    let refused = alice.send(pinned_send()).await;
+    let refused = alice.send(pinned_send());
     assert!(
         matches!(
             refused,
@@ -224,7 +221,7 @@ async fn a_pinned_send_behind_a_queued_one_is_refused() {
         "the refused send left nothing queued"
     );
 
-    let drained = alice.advance_convergence(&group_id).await.unwrap();
+    let drained = alice.advance_convergence(&group_id).unwrap();
     let [SendResult::ApplicationMessage { msg, .. }] = drained.as_slice() else {
         panic!("the drain prepares only the outbox message: {drained:?}");
     };
@@ -232,7 +229,7 @@ async fn a_pinned_send_behind_a_queued_one_is_refused() {
         .regenerated_queued_intent_for_message(&msg.id)
         .unwrap();
     alice.confirm_queued_outbound_intent(&intent_id).unwrap();
-    let sent = alice.send(pinned_send()).await.unwrap();
+    let sent = alice.send(pinned_send()).unwrap();
     assert!(
         matches!(sent, SendResult::ApplicationMessage { source_epoch, .. } if source_epoch == pinned_epoch),
         "{sent:?}"
@@ -242,17 +239,16 @@ async fn a_pinned_send_behind_a_queued_one_is_refused() {
 /// A queued intent the drain prepared and the host has not yet confirmed or
 /// retried holds no later send: its generation is already taken, so a send
 /// made then is prepared at once, at the next one.
-#[tokio::test]
-async fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
+#[test]
+fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "in-flight").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "in-flight");
     let outbox = alice
         .queue_app_message(group_id.clone(), app_payload_for(&alice, "from the outbox"))
-        .await
         .unwrap();
     assert!(matches!(outbox, SendResult::Queued { .. }), "{outbox:?}");
-    let drained = alice.advance_convergence(&group_id).await.unwrap();
+    let drained = alice.advance_convergence(&group_id).unwrap();
     let [SendResult::ApplicationMessage { msg, .. }] = drained.as_slice() else {
         panic!("the drain prepares the outbox message: {drained:?}");
     };
@@ -264,7 +260,6 @@ async fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     assert!(
         matches!(later, SendResult::ApplicationMessage { .. }),
@@ -285,15 +280,15 @@ async fn a_drained_intent_awaiting_its_outcome_holds_no_later_send() {
 /// A queued change the settled state already holds is done at drain: nothing
 /// to publish confirms it, so the drain retires it rather than leave it
 /// waiting forever with every later send queued behind it.
-#[tokio::test]
-async fn a_queued_change_already_made_holds_no_later_send() {
+#[test]
+fn a_queued_change_already_made_holds_no_later_send() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "no-change").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "no-change");
     let enable = SendIntent::EnableDisbanding {
         group_id: group_id.clone(),
     };
-    let direct = alice.send(enable.clone()).await.unwrap();
+    let direct = alice.send(enable.clone()).unwrap();
     assert!(
         matches!(direct, SendResult::NoChange { .. }),
         "a new group can already be disbanded: {direct:?}"
@@ -301,13 +296,12 @@ async fn a_queued_change_already_made_holds_no_later_send() {
 
     let outbox = alice
         .queue_app_message(group_id.clone(), app_payload_for(&alice, "from the outbox"))
-        .await
         .unwrap();
     assert!(matches!(outbox, SendResult::Queued { .. }), "{outbox:?}");
-    let again = alice.send(enable).await.unwrap();
+    let again = alice.send(enable).unwrap();
     assert!(matches!(again, SendResult::Queued { .. }), "{again:?}");
 
-    let drained = alice.advance_convergence(&group_id).await.unwrap();
+    let drained = alice.advance_convergence(&group_id).unwrap();
     let [
         SendResult::ApplicationMessage { msg, .. },
         SendResult::NoChange { .. },
@@ -333,7 +327,6 @@ async fn a_queued_change_already_made_holds_no_later_send() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     assert!(
         matches!(later, SendResult::ApplicationMessage { .. }),
@@ -352,7 +345,7 @@ struct Published {
 impl Published {
     /// Publish one send result as the host does: a group change is
     /// confirmed, and a drained message's queued intent with it.
-    async fn take(
+    fn take(
         &mut self,
         engine: &mut Engine<SqliteAccountStorage>,
         group_id: &GroupId,
@@ -367,7 +360,7 @@ impl Published {
                 pending,
             } => {
                 let welcomes = seal_and_bind(engine, &welcomes);
-                engine.confirm_published(pending).await.unwrap();
+                engine.confirm_published(pending).unwrap();
                 self.welcomes.extend(welcomes);
                 (msg, "commit")
             }
@@ -382,13 +375,13 @@ impl Published {
     }
 
     /// The scheduled drain, run until the group's queue is empty.
-    async fn drain(&mut self, engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
+    fn drain(&mut self, engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
         for _ in 0..8 {
             if !engine.has_queued_outbound_intents(group_id).unwrap() {
                 return;
             }
-            for result in engine.advance_convergence(group_id).await.unwrap() {
-                self.take(engine, group_id, result).await;
+            for result in engine.advance_convergence(group_id).unwrap() {
+                self.take(engine, group_id, result);
             }
         }
         panic!("the drain never emptied the queue");
@@ -399,7 +392,7 @@ impl Published {
 /// decrypts as `content@epoch`, each epoch it moves to as `-> epoch`. A
 /// Commit it buffers is settled at once. A message it cannot read adds
 /// nothing, so an outcome is not asserted.
-async fn read(
+fn read(
     receiver: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     messages: &[TransportMessage],
@@ -408,7 +401,7 @@ async fn read(
     let mut seen = Vec::new();
     for msg in messages {
         let epoch = receiver.epoch(group_id).ok();
-        if let Ok(IngestOutcome::Buffered { .. }) = receiver.ingest(msg.clone()).await {
+        if let Ok(IngestOutcome::Buffered { .. }) = receiver.ingest(msg.clone()) {
             let _ = receiver.converge_stored_openmls_messages_at(group_id, 1_000_000);
         }
         for event in receiver.drain_events() {
@@ -429,14 +422,14 @@ async fn read(
 }
 
 /// Alice, carol (an admin) and bob, at the group's first epoch.
-async fn three_member_group(
+fn three_member_group(
     alice: &mut Engine<SqliteAccountStorage>,
     carol: &mut Engine<SqliteAccountStorage>,
     bob: &mut Engine<SqliteAccountStorage>,
 ) -> GroupId {
     let members = vec![
-        carol.fresh_key_package().await.unwrap(),
-        bob.fresh_key_package().await.unwrap(),
+        carol.fresh_key_package().unwrap(),
+        bob.fresh_key_package().unwrap(),
     ];
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -447,52 +440,43 @@ async fn three_member_group(
             app_components: vec![],
             initial_admins: vec![carol.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = create else {
         panic!("expected GroupCreated, got {create:?}");
     };
     let welcomes = seal_and_bind(alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(carol, welcome_for(&welcomes, b"carol"))
-        .await
-        .unwrap();
-    join_raw(bob, welcome_for(&welcomes, b"bob")).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(carol, welcome_for(&welcomes, b"carol")).unwrap();
+    join_raw(bob, welcome_for(&welcomes, b"bob")).unwrap();
     group_id
 }
 
-async fn queue_message(
-    engine: &mut Engine<SqliteAccountStorage>,
-    group_id: &GroupId,
-    content: &str,
-) {
+fn queue_message(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId, content: &str) {
     let queued = engine
         .queue_app_message(group_id.clone(), app_payload_for(engine, content))
-        .await
         .unwrap();
     assert!(matches!(queued, SendResult::Queued { .. }), "{queued:?}");
 }
 
 /// A leave made while a message waits in the queue goes out after it: the
 /// message the member sent before leaving still reaches the group.
-#[tokio::test]
-async fn a_leave_behind_a_queued_message_goes_out_after_it() {
+#[test]
+fn a_leave_behind_a_queued_message_goes_out_after_it() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
     let (mut bob, bob_storage) = build_client(b"bob");
-    let group_id = three_member_group(&mut alice, &mut carol, &mut bob).await;
+    let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = bob.epoch(&group_id).unwrap().0;
-    queue_message(&mut bob, &group_id, "sent before leaving").await;
+    queue_message(&mut bob, &group_id, "sent before leaving");
 
     let leave = bob
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     let leave_queued = matches!(leave, SendResult::Queued { .. });
     let mut published = Published::default();
-    published.take(&mut bob, &group_id, leave).await;
+    published.take(&mut bob, &group_id, leave);
     // The Leave is accepted but has not prepared its durable leaving gate.
     // This later send legitimately queues; the drain must notice that gate
     // immediately after preparing the Leave, preserving its prepared prefix.
@@ -503,7 +487,6 @@ async fn a_leave_behind_a_queued_message_goes_out_after_it() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     let SendResult::Queued {
         intent_id: later_id,
@@ -514,7 +497,6 @@ async fn a_leave_behind_a_queued_message_goes_out_after_it() {
     };
     let drained = bob
         .advance_convergence(&group_id)
-        .await
         .expect("a new leave gate must return its already-prepared prefix");
     assert!(
         matches!(
@@ -527,7 +509,7 @@ async fn a_leave_behind_a_queued_message_goes_out_after_it() {
         "the new leave gate must preserve the prepared prefix: {drained:?}"
     );
     for result in drained {
-        published.take(&mut bob, &group_id, result).await;
+        published.take(&mut bob, &group_id, result);
     }
     let remaining = bob_storage.list_queued_outbound_intents(&group_id).unwrap();
     assert_eq!(
@@ -536,11 +518,11 @@ async fn a_leave_behind_a_queued_message_goes_out_after_it() {
         "the newly prepared Leave gate must retain the later queued application"
     );
     assert_eq!(remaining[0].id, later_id);
-    assert!(bob.advance_convergence(&group_id).await.unwrap().is_empty());
+    assert!(bob.advance_convergence(&group_id).unwrap().is_empty());
     assert!(bob.drain_auto_publish().is_empty());
 
     assert_eq!(
-        read(&mut alice, &group_id, &published.messages).await,
+        read(&mut alice, &group_id, &published.messages),
         vec![format!("sent before leaving@{epoch}")],
         "alice reads the message bob sent before leaving"
     );
@@ -552,31 +534,31 @@ async fn a_leave_behind_a_queued_message_goes_out_after_it() {
 /// would hold the queue until the removal discarded the message, so it waits
 /// behind the message, and the drain records it after preparing the message.
 /// The step-down follows from that request.
-#[tokio::test]
-async fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
+#[test]
+fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, carol_storage) = build_client(b"carol");
     let (mut bob, _bob_storage) = build_client(b"bob");
-    let group_id = three_member_group(&mut alice, &mut carol, &mut bob).await;
+    let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = carol.epoch(&group_id).unwrap().0;
-    queue_message(&mut carol, &group_id, "sent before stepping down").await;
+    queue_message(&mut carol, &group_id, "sent before stepping down");
 
     let step_down_and_leave = || SendIntent::StepDownAndLeave {
         group_id: group_id.clone(),
     };
-    let leave = carol.send(step_down_and_leave()).await.unwrap();
+    let leave = carol.send(step_down_and_leave()).unwrap();
     assert!(
         matches!(leave, SendResult::Queued { .. }),
         "the leave waits behind the queued message: {leave:?}"
     );
     assert!(!carol.leave_in_progress(&group_id).unwrap());
     assert_eq!(
-        carol.send(step_down_and_leave()).await.unwrap(),
+        carol.send(step_down_and_leave()).unwrap(),
         leave,
         "asking again returns the queued leave"
     );
 
-    let drained = carol.advance_convergence(&group_id).await.unwrap();
+    let drained = carol.advance_convergence(&group_id).unwrap();
     assert!(
         matches!(
             drained.as_slice(),
@@ -589,7 +571,7 @@ async fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
     );
     let mut published = Published::default();
     for result in drained {
-        published.take(&mut carol, &group_id, result).await;
+        published.take(&mut carol, &group_id, result);
     }
     assert!(carol.leave_in_progress(&group_id).unwrap());
     assert!(
@@ -600,17 +582,17 @@ async fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
         "the drain retires the leave it recorded"
     );
 
-    carol.advance_convergence(&group_id).await.unwrap();
+    carol.advance_convergence(&group_id).unwrap();
     let mut staged = carol.drain_auto_publish();
     assert_eq!(staged.len(), 1, "the step-down");
     let step_down = staged.remove(0);
-    carol.confirm_published(step_down.pending).await.unwrap();
+    carol.confirm_published(step_down.pending).unwrap();
     published.messages.push(route(step_down.msg, &group_id));
-    carol.advance_convergence(&group_id).await.unwrap();
+    carol.advance_convergence(&group_id).unwrap();
     assert_eq!(carol.drain_auto_proposals().len(), 1, "the SelfRemove");
 
     assert_eq!(
-        read(&mut alice, &group_id, &published.messages).await,
+        read(&mut alice, &group_id, &published.messages),
         vec![
             format!("sent before stepping down@{epoch}"),
             format!("-> {}", epoch + 1)
@@ -624,38 +606,38 @@ async fn an_admins_leave_behind_a_queued_message_goes_out_after_it() {
 /// so the drain records it and the re-drive blocks it as the last admin's,
 /// which its user can cancel. Asking again meanwhile returns the queued
 /// leave rather than refusing the last admin.
-#[tokio::test]
-async fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() {
+#[test]
+fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, carol_storage) = build_client(b"carol");
     let (mut bob, _bob_storage) = build_client(b"bob");
-    let group_id = three_member_group(&mut alice, &mut carol, &mut bob).await;
-    queue_message(&mut carol, &group_id, "sent before leaving").await;
+    let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
+    queue_message(&mut carol, &group_id, "sent before leaving");
     let step_down_and_leave = || SendIntent::StepDownAndLeave {
         group_id: group_id.clone(),
     };
-    let leave = carol.send(step_down_and_leave()).await.unwrap();
+    let leave = carol.send(step_down_and_leave()).unwrap();
     assert!(matches!(leave, SendResult::Queued { .. }), "{leave:?}");
 
     // alice, the other admin, steps down before carol's drain runs.
-    let SendResult::LeaveRequested { .. } = alice.send(step_down_and_leave()).await.unwrap() else {
+    let SendResult::LeaveRequested { .. } = alice.send(step_down_and_leave()).unwrap() else {
         panic!("alice's leave is recorded");
     };
-    alice.advance_convergence(&group_id).await.unwrap();
+    alice.advance_convergence(&group_id).unwrap();
     let mut staged = alice.drain_auto_publish();
     assert_eq!(staged.len(), 1, "alice's step-down");
     let step_down = staged.remove(0);
-    alice.confirm_published(step_down.pending).await.unwrap();
-    read(&mut carol, &group_id, &[route(step_down.msg, &group_id)]).await;
+    alice.confirm_published(step_down.pending).unwrap();
+    read(&mut carol, &group_id, &[route(step_down.msg, &group_id)]);
     assert_eq!(carol.admin_pubkeys(&group_id).unwrap().len(), 1);
     assert_eq!(
-        carol.send(step_down_and_leave()).await.unwrap(),
+        carol.send(step_down_and_leave()).unwrap(),
         leave,
         "asking again returns the queued leave"
     );
 
     carol.drain_events();
-    let drained = carol.advance_convergence(&group_id).await.unwrap();
+    let drained = carol.advance_convergence(&group_id).unwrap();
     assert!(
         matches!(
             drained.as_slice(),
@@ -674,7 +656,7 @@ async fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() 
             .all(|record| !matches!(record.intent, SendIntent::StepDownAndLeave { .. })),
         "the drain retires the leave it recorded"
     );
-    carol.advance_convergence(&group_id).await.unwrap();
+    carol.advance_convergence(&group_id).unwrap();
     assert_eq!(
         carol_storage
             .leave_request(&group_id)
@@ -695,34 +677,31 @@ async fn an_admins_queued_leave_is_blocked_once_its_account_is_the_last_admin() 
 
 /// An invite made while a message waits in the queue is committed after it,
 /// so the invitee never reads a message sent before it was invited.
-#[tokio::test]
-async fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
+#[test]
+fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
     let (mut dave, _dave_storage) = build_client(b"dave");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "invite").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "invite");
     let epoch = alice.epoch(&group_id).unwrap().0;
-    queue_message(&mut alice, &group_id, "sent before the invite").await;
+    queue_message(&mut alice, &group_id, "sent before the invite");
 
     let invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![dave.fresh_key_package().await.unwrap()],
+            key_packages: vec![dave.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let invite_queued = matches!(invite, SendResult::Queued { .. });
     let mut published = Published::default();
-    published.take(&mut alice, &group_id, invite).await;
-    published.drain(&mut alice, &group_id).await;
+    published.take(&mut alice, &group_id, invite);
+    published.drain(&mut alice, &group_id);
 
-    join_raw(&mut dave, welcome_for(&published.welcomes, b"dave"))
-        .await
-        .unwrap();
+    join_raw(&mut dave, welcome_for(&published.welcomes, b"dave")).unwrap();
     dave.drain_events();
     assert_eq!(
-        dave.ingest(published.messages[0].clone()).await.unwrap(),
+        dave.ingest(published.messages[0].clone()).unwrap(),
         IngestOutcome::Stale {
             reason: cgka_traits::ingest::StaleReason::PreMembership
         }
@@ -730,7 +709,7 @@ async fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
     // Keep the original complete publication window, including the commit
     // already installed by the Welcome, without hiding infrastructure errors.
     for message in &published.messages[1..] {
-        dave.ingest(message.clone()).await.unwrap();
+        dave.ingest(message.clone()).unwrap();
     }
     assert!(
         !dave
@@ -740,7 +719,7 @@ async fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
         "dave never reads a message sent before his invite"
     );
     assert_eq!(
-        read(&mut carol, &group_id, &published.messages).await,
+        read(&mut carol, &group_id, &published.messages),
         vec![
             format!("sent before the invite@{epoch}"),
             format!("-> {}", epoch + 1)
@@ -749,10 +728,10 @@ async fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
     assert_eq!(published.kinds, vec!["message", "commit"]);
     assert!(invite_queued, "the invite waits behind the queued message");
 
-    let post_join = send_app(&mut alice, &group_id, b"sent after the invite".to_vec()).await;
+    let post_join = send_app(&mut alice, &group_id, b"sent after the invite".to_vec());
     let routed = route(post_join, &group_id);
     assert_eq!(
-        dave.ingest(routed.clone()).await.unwrap(),
+        dave.ingest(routed.clone()).unwrap(),
         IngestOutcome::Processed
     );
     let received: Vec<_> = dave
@@ -779,7 +758,7 @@ async fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
     assert_eq!(*received_epoch, EpochId(epoch + 1));
     assert_eq!(app_content(payload), b"sent after the invite");
     assert_eq!(
-        dave.ingest(routed).await.unwrap(),
+        dave.ingest(routed).unwrap(),
         IngestOutcome::Ignored {
             category: cgka_traits::ingest::InputRejectionCategory::Duplicate,
         }
@@ -794,28 +773,27 @@ async fn an_invite_behind_a_queued_message_never_shows_it_to_the_invitee() {
 
 /// A removal made while a message waits in the queue is committed after it,
 /// so the removed member still reads the message sent while it was a member.
-#[tokio::test]
-async fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
+#[test]
+fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
     let (mut bob, _bob_storage) = build_client(b"bob");
-    let group_id = three_member_group(&mut alice, &mut carol, &mut bob).await;
+    let group_id = three_member_group(&mut alice, &mut carol, &mut bob);
     let epoch = alice.epoch(&group_id).unwrap().0;
-    queue_message(&mut alice, &group_id, "sent before the removal").await;
+    queue_message(&mut alice, &group_id, "sent before the removal");
 
     let remove = alice
         .send(SendIntent::RemoveMembers {
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let remove_queued = matches!(remove, SendResult::Queued { .. });
     let mut published = Published::default();
-    published.take(&mut alice, &group_id, remove).await;
-    published.drain(&mut alice, &group_id).await;
+    published.take(&mut alice, &group_id, remove);
+    published.drain(&mut alice, &group_id);
 
-    let bob_seen = read(&mut bob, &group_id, &published.messages).await;
+    let bob_seen = read(&mut bob, &group_id, &published.messages);
     assert_eq!(
         bob_seen.first(),
         Some(&format!("sent before the removal@{epoch}")),
@@ -827,11 +805,11 @@ async fn a_removal_behind_a_queued_message_lets_the_removed_member_read_it() {
 
 /// A message made while a group change waits in the queue is encrypted after
 /// the change, so every member applies the change first.
-#[tokio::test]
-async fn a_message_behind_a_queued_group_change_applies_after_it() {
+#[test]
+fn a_message_behind_a_queued_group_change_applies_after_it() {
     let (mut alice, alice_storage) = build_client(b"alice");
     let (mut carol, _carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "change").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "change");
     let epoch = alice.epoch(&group_id).unwrap().0;
     // Queued as a send made while the group settled would be.
     queue_intent(
@@ -853,15 +831,14 @@ async fn a_message_behind_a_queued_group_change_applies_after_it() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     let message_queued = matches!(message, SendResult::Queued { .. });
     let mut published = Published::default();
-    published.take(&mut alice, &group_id, message).await;
-    published.drain(&mut alice, &group_id).await;
+    published.take(&mut alice, &group_id, message);
+    published.drain(&mut alice, &group_id);
 
     assert_eq!(
-        read(&mut carol, &group_id, &published.messages).await,
+        read(&mut carol, &group_id, &published.messages),
         vec![
             format!("-> {}", epoch + 1),
             format!("sent after the rename@{}", epoch + 1)
@@ -880,7 +857,7 @@ impl cgka_traits::maintenance::EntropySource for ZeroEntropy {
     }
 }
 
-async fn queue_identical(
+fn queue_identical(
     carol: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     payload: &[u8],
@@ -892,7 +869,6 @@ async fn queue_identical(
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::Queued { intent_id, .. } => intent_id,
@@ -900,7 +876,7 @@ async fn queue_identical(
     }
 }
 
-async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
+fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let clock = ManualConvergenceClock::new(1_000, 10_000);
@@ -921,8 +897,7 @@ async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     } else {
         build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock)
     };
-    let group_id =
-        create_reservation_test_group(&mut alice, &mut carol, "queue-id-collision").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "queue-id-collision");
 
     // Hold a live `PendingPublish` on Carol so subsequent sends queue immediately in the same
     // frozen convergence millisecond.
@@ -930,7 +905,6 @@ async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
@@ -938,8 +912,8 @@ async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     };
 
     let payload = app_payload_for(&carol, "identical queued message");
-    let id_a = queue_identical(&mut carol, &group_id, &payload).await;
-    let id_b = queue_identical(&mut carol, &group_id, &payload).await;
+    let id_a = queue_identical(&mut carol, &group_id, &payload);
+    let id_b = queue_identical(&mut carol, &group_id, &payload);
     assert_ne!(id_a, id_b);
     assert_eq!(
         carol_storage
@@ -952,7 +926,7 @@ async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     // Simulate draining/deleting the first queued row while keeping the second alive in the
     // exact same millisecond, then re-queue the identical intent.
     carol_storage.delete_queued_outbound_intent(&id_a).unwrap();
-    let id_c = queue_identical(&mut carol, &group_id, &payload).await;
+    let id_c = queue_identical(&mut carol, &group_id, &payload);
     assert_ne!(
         id_c, id_b,
         "re-queued intent in the same ms must not collide with surviving row id_b (use_zero_entropy={use_zero_entropy})"
@@ -974,12 +948,12 @@ async fn assert_requeue_in_same_ms_is_collision_free(use_zero_entropy: bool) {
     assert!(surviving_ids.contains(&id_c));
 }
 
-#[tokio::test]
-async fn requeuing_identical_intent_after_draining_first_in_same_ms_does_not_collide() {
-    assert_requeue_in_same_ms_is_collision_free(false).await;
+#[test]
+fn requeuing_identical_intent_after_draining_first_in_same_ms_does_not_collide() {
+    assert_requeue_in_same_ms_is_collision_free(false);
 }
 
-#[tokio::test]
-async fn requeuing_identical_intent_with_constant_entropy_does_not_collide() {
-    assert_requeue_in_same_ms_is_collision_free(true).await;
+#[test]
+fn requeuing_identical_intent_with_constant_entropy_does_not_collide() {
+    assert_requeue_in_same_ms_is_collision_free(true);
 }

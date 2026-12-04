@@ -26,7 +26,6 @@ openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true
 openmls_traits.workspace = true
 tls_codec = { workspace = true, features = ["derive", "std"] }
-async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde = { workspace = true }
@@ -48,7 +47,6 @@ openmls = { workspace = true, features = ["js"] }
 rand.workspace = true
 storage-sqlite = { workspace = true, features = ["storage-format-benchmarks", "test-support"] }
 rusqlite.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
 tempfile.workspace = true
 # Integration tests derive deterministic, spec-valid x-only secp256k1 identities
 # from ergonomic seed labels (see the `pad32` helper in tests/).
@@ -59,15 +57,11 @@ sha2.workspace = true
 # binding uses, so engine visibility in tests matches production.
 chacha20poly1305.workspace = true
 criterion.workspace = true
-futures.workspace = true
 openmls = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_rust_crypto = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_traits = { workspace = true, features = ["draft-ietf-mls-pq-ciphersuites"] }
 workspace-hack.workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [[bench]]
 name = "group_lifecycle"

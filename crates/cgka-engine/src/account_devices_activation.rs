@@ -201,7 +201,7 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    pub(crate) async fn do_enable_account_devices(
+    pub(crate) fn do_enable_account_devices(
         &mut self,
         group_id: GroupId,
     ) -> Result<SendResult, EngineError> {
@@ -227,6 +227,5 @@ impl<S: StorageProvider> Engine<S> {
         };
         drop(mls_group);
         self.do_send_app_data_updates(group_id, updates, removals)
-            .await
     }
 }

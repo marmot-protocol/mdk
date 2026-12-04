@@ -117,15 +117,15 @@ fn sealed_payload_is_opaque_to_a_context_that_holds_a_different_epoch_secret() {
     ));
 }
 
-#[tokio::test]
-async fn ordinary_delivery_still_converges_when_the_transport_seals_per_epoch() {
+#[test]
+fn ordinary_delivery_still_converges_when_the_transport_seals_per_epoch() {
     // The visibility model must not break the uncontested path: a member that
     // shares the sender's epoch state peels and applies exactly as before.
     let mut alice = build_client(b"sealed-alice");
     let (mut bob, bob_storage) = build_client_with_storage(b"sealed-bob");
     let mut carol = build_client(b"sealed-carol");
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "sealed".into(),
@@ -135,17 +135,16 @@ async fn ordinary_delivery_still_converges_when_the_transport_seals_per_epoch() 
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected create result: {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     assert!(
         bob_storage
             .list_group_snapshots(&group_id)
@@ -154,24 +153,23 @@ async fn ordinary_delivery_still_converges_when_the_transport_seals_per_epoch() 
         "a Welcome join must atomically retain its joined epoch for later sibling-branch peeling"
     );
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let commit = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("unexpected invite result: {other:?}"),
     };
 
-    bob.ingest(route(commit, &group_id)).await.unwrap();
+    bob.ingest(route(commit, &group_id)).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .expect("an uncontested sealed commit must settle");
 
@@ -185,8 +183,8 @@ async fn ordinary_delivery_still_converges_when_the_transport_seals_per_epoch() 
     );
 }
 
-#[tokio::test]
-async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read() {
+#[test]
+fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read() {
     // The split-brain shape. Two members commit from the same epoch; the rival
     // then stacks a second commit, making its branch strictly deeper. Every
     // message after the fork is sealed under the SENDER's branch state, so the
@@ -216,7 +214,7 @@ async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read()
     let mut eve = build_client(b"split-eve");
     let mut frank = build_client(b"split-frank");
 
-    let rival_kp = rival.fresh_key_package().await.unwrap();
+    let rival_kp = rival.fresh_key_package().unwrap();
     let (group_id, create) = incumbent
         .create_group(CreateGroupRequest {
             name: "split".into(),
@@ -226,30 +224,28 @@ async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read()
             app_components: vec![],
             initial_admins: vec![rival.self_id()],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut incumbent, &welcomes).remove(0);
-            incumbent.confirm_published(pending).await.unwrap();
+            incumbent.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected create result: {other:?}"),
     };
-    join_raw(&mut rival, welcome).await.unwrap();
+    join_raw(&mut rival, welcome).unwrap();
     assert_eq!(incumbent.epoch(&group_id).unwrap().0, 1);
     assert_eq!(rival.epoch(&group_id).unwrap().0, 1);
 
     // The fork: both admins commit from epoch 1, neither having seen the other.
-    let david_kp = david.fresh_key_package().await.unwrap();
-    let eve_kp = eve.fresh_key_package().await.unwrap();
+    let david_kp = david.fresh_key_package().unwrap();
+    let eve_kp = eve.fresh_key_package().unwrap();
     let incumbent_pending = match incumbent
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![david_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
@@ -261,36 +257,31 @@ async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read()
             key_packages: vec![eve_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            rival.confirm_published(pending).await.unwrap();
+            rival.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("unexpected rival invite result: {other:?}"),
     };
     // Confirm the incumbent's own commit so it is on its own branch at epoch 2.
-    incumbent
-        .confirm_published(incumbent_pending)
-        .await
-        .unwrap();
+    incumbent.confirm_published(incumbent_pending).unwrap();
     assert_eq!(incumbent.epoch(&group_id).unwrap().0, 2);
 
     // The rival branch grows deeper: a second commit from ITS epoch 2, sealed
     // under a state the incumbent has never entered.
-    let frank_kp = frank.fresh_key_package().await.unwrap();
+    let frank_kp = frank.fresh_key_package().unwrap();
     let rival_follow_on = match rival
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![frank_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            rival.confirm_published(pending).await.unwrap();
+            rival.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("unexpected rival follow-on result: {other:?}"),
@@ -299,10 +290,7 @@ async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read()
 
     // The rival's ROOT shares the incumbent's epoch-1 state, so the retained
     // anchor unseals it and it enters convergence as a same-epoch rival.
-    let root_outcome = incumbent
-        .ingest(route(rival_root, &group_id))
-        .await
-        .unwrap();
+    let root_outcome = incumbent.ingest(route(rival_root, &group_id)).unwrap();
     assert!(
         matches!(root_outcome, IngestOutcome::Buffered { .. }),
         "the rival root must enter convergence, got {root_outcome:?}"
@@ -310,10 +298,7 @@ async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read()
     // The follow-on is sealed under a state this device has never entered, so
     // direct ingest cannot read it at all. This is the premise of the test, not
     // a defect: only a pass that materializes the rival branch can unseal it.
-    let follow_on_outcome = incumbent
-        .ingest(route(rival_follow_on, &group_id))
-        .await
-        .unwrap();
+    let follow_on_outcome = incumbent.ingest(route(rival_follow_on, &group_id)).unwrap();
     assert!(
         matches!(follow_on_outcome, IngestOutcome::TransportDeferred { .. }),
         "the rival follow-on must be unreadable at direct ingest, got {follow_on_outcome:?}"
@@ -325,7 +310,6 @@ async fn incumbent_adopts_a_deeper_rival_branch_whose_traffic_only_it_can_read()
     for _ in 0..4 {
         incumbent
             .converge_and_drain_queued_outbound_intents(&group_id, u64::MAX)
-            .await
             .unwrap();
     }
 
@@ -415,12 +399,12 @@ fn is_commit(mls_bytes: &[u8]) -> bool {
 /// that eventually retires it — and must never be left retained with nothing
 /// able to move it. The group must also stay live: an unreadable eviction-era
 /// row is not evidence of anything.
-#[tokio::test]
-async fn a_reopened_row_this_copy_can_no_longer_peel_lands_in_the_deferred_peel_lifecycle() {
+#[test]
+fn a_reopened_row_this_copy_can_no_longer_peel_lands_in_the_deferred_peel_lifecycle() {
     let mut alice = build_client(b"sealed-alice-evict");
     let (mut bob, bob_storage) = build_client_with_storage(b"sealed-bob-evict");
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "sealed-evict".into(),
@@ -430,17 +414,16 @@ async fn a_reopened_row_this_copy_can_no_longer_peel_lands_in_the_deferred_peel_
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected create result: {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Alice removes bob and he realizes it.
     let removal = match alice
@@ -448,16 +431,15 @@ async fn a_reopened_row_this_copy_can_no_longer_peel_lands_in_the_deferred_peel_
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("unexpected remove result: {other:?}"),
     };
-    bob.ingest(route(removal, &group_id)).await.unwrap();
+    bob.ingest(route(removal, &group_id)).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .unwrap();
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
@@ -469,11 +451,10 @@ async fn a_reopened_row_this_copy_can_no_longer_peel_lands_in_the_deferred_peel_
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("unexpected self-update result: {other:?}"),
@@ -497,26 +478,25 @@ async fn a_reopened_row_this_copy_can_no_longer_peel_lands_in_the_deferred_peel_
         .unwrap();
 
     // The admin re-adds bob and he joins.
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let rejoin_welcome = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![bob_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution {
             welcomes, pending, ..
         } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected invite result: {other:?}"),
     };
-    join_raw(&mut bob, rejoin_welcome).await.unwrap();
+    join_raw(&mut bob, rejoin_welcome).unwrap();
     let events = bob.drain_events();
 
     let state = bob_storage.get_message(&routed_era.id).unwrap().state;
@@ -580,17 +560,17 @@ fn chat_payload(engine: &Engine<SqliteAccountStorage>, body: &str) -> Vec<u8> {
 }
 
 /// Commit one group evolution and confirm it published.
-async fn evolve(engine: &mut Engine<SqliteAccountStorage>, intent: SendIntent) -> TransportMessage {
-    match engine.send(intent).await.unwrap() {
+fn evolve(engine: &mut Engine<SqliteAccountStorage>, intent: SendIntent) -> TransportMessage {
+    match engine.send(intent).unwrap() {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
     }
 }
 
-async fn chat(
+fn chat(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     body: &str,
@@ -603,7 +583,6 @@ async fn chat(
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -613,7 +592,7 @@ async fn chat(
 
 /// Create a two-member group, remove bob, and let him realize the removal.
 /// Returns the pair plus bob's storage and the group id.
-async fn alice_and_a_removed_bob(
+fn alice_and_a_removed_bob(
     tag: &[u8],
 ) -> (
     Engine<SqliteAccountStorage>,
@@ -624,7 +603,7 @@ async fn alice_and_a_removed_bob(
     let mut alice = build_client(&[b"sealed-alice-", tag].concat());
     let (mut bob, bob_storage) = build_client_with_storage(&[b"sealed-bob-", tag].concat());
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: String::from_utf8_lossy(tag).into_owned(),
@@ -634,17 +613,16 @@ async fn alice_and_a_removed_bob(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected create result: {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     let removal = evolve(
         &mut alice,
@@ -652,9 +630,8 @@ async fn alice_and_a_removed_bob(
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         },
-    )
-    .await;
-    bob.ingest(route(removal, &group_id)).await.unwrap();
+    );
+    bob.ingest(route(removal, &group_id)).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .unwrap();
     assert!(bob_storage.get_group(&group_id).unwrap().removed);
@@ -664,27 +641,26 @@ async fn alice_and_a_removed_bob(
 }
 
 /// Re-add bob and hand back the Welcome stamped with its invitation time.
-async fn readd(
+fn readd(
     alice: &mut Engine<SqliteAccountStorage>,
     bob: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     created_at: u64,
 ) -> TransportMessage {
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let welcome = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![bob_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution {
             welcomes, pending, ..
         } => {
             let welcome = seal_and_bind(alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected invite result: {other:?}"),
@@ -707,12 +683,12 @@ fn deferred_rows(storage: &SqliteAccountStorage, group_id: &GroupId) -> usize {
 /// them — the envelope time against this copy's Welcome — and leave everything
 /// at or after the Welcome in the deferred lifecycle, where the commit's
 /// arrival re-peels it.
-#[tokio::test]
-async fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"future").await;
+#[test]
+fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers() {
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"future");
 
-    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT).await;
-    join_raw(&mut bob, welcome).await.unwrap();
+    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
+    join_raw(&mut bob, welcome).unwrap();
     let mut events = bob.drain_events();
 
     // Alice advances the group and speaks from the new epoch. Bob is served
@@ -723,31 +699,30 @@ async fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers
             SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             },
-        )
-        .await,
+        ),
         &group_id,
         WELCOME_CREATED_AT + 60,
     );
     let expected_payload = chat_payload(&alice, "from the epoch ahead");
     let ahead = route_at(
-        chat(&mut alice, &group_id, "from the epoch ahead").await,
+        chat(&mut alice, &group_id, "from the epoch ahead"),
         &group_id,
         WELCOME_CREATED_AT + 90,
     );
 
-    let outcome = bob.ingest(ahead.clone()).await.unwrap();
+    let outcome = bob.ingest(ahead.clone()).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::TransportDeferred { .. }),
         "a message this copy cannot open YET must keep its retry, got {outcome:?}"
     );
     assert_eq!(deferred_rows(&bob_storage, &group_id), 1);
 
-    bob.ingest(commit).await.unwrap();
+    bob.ingest(commit).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .unwrap();
     events.extend(bob.drain_events());
 
-    bob.retry_deferred_peels(&group_id).await.unwrap();
+    bob.retry_deferred_peels(&group_id).unwrap();
     events.extend(bob.drain_events());
     let mut delivered = 0;
     for event in events {
@@ -795,12 +770,12 @@ async fn unopenable_traffic_from_an_epoch_this_copy_has_not_reached_still_defers
 /// this copy's Welcome that backfill can only re-fetch history this copy can
 /// never open, so the release happens either way and only the announcement is
 /// suppressed — a wrong guess delays recovery evidence but loses no message.
-#[tokio::test]
-async fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"release").await;
+#[test]
+fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"release");
 
-    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT).await;
-    join_raw(&mut bob, welcome).await.unwrap();
+    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
 
     // Alice advances and speaks from the new epoch; the commit is withheld, so
@@ -810,15 +785,14 @@ async fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
         SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         },
-    )
-    .await;
+    );
     let predating = route_at(
-        chat(&mut alice, &group_id, "from before this copy").await,
+        chat(&mut alice, &group_id, "from before this copy"),
         &group_id,
         WELCOME_CREATED_AT - 4 * 3600,
     );
     let live = route_at(
-        chat(&mut alice, &group_id, "from after this copy").await,
+        chat(&mut alice, &group_id, "from after this copy"),
         &group_id,
         PAST_THE_WELCOME_MARGIN + 60,
     );
@@ -827,7 +801,7 @@ async fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
     for msg in [&predating, &live] {
         assert!(
             matches!(
-                bob.ingest(msg.clone()).await.unwrap(),
+                bob.ingest(msg.clone()).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ),
             "both rows are retained: a timestamp is never grounds to refuse one"
@@ -838,7 +812,7 @@ async fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
 
     let mut events = Vec::new();
     for _ in 0..8 {
-        bob.retry_deferred_peels(&group_id).await.unwrap();
+        bob.retry_deferred_peels(&group_id).unwrap();
         events.extend(bob.drain_events());
         if deferred_rows(&bob_storage, &group_id) == 0 {
             break;
@@ -879,14 +853,14 @@ fn unix_seconds_now() -> u64 {
 /// it. An inviter running fast — or lying outright — would otherwise place the
 /// floor ahead of every message that follows, and the copy would treat its own
 /// live traffic as the group's history.
-#[tokio::test]
-async fn a_welcome_dated_in_the_future_is_clamped_to_this_devices_clock() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"clamp").await;
+#[test]
+fn a_welcome_dated_in_the_future_is_clamped_to_this_devices_clock() {
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"clamp");
 
     let far_future = u64::MAX;
-    let welcome = readd(&mut alice, &mut bob, &group_id, far_future).await;
+    let welcome = readd(&mut alice, &mut bob, &group_id, far_future);
     let before_join = unix_seconds_now();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     let after_join = unix_seconds_now();
 
     let recorded = bob_storage
@@ -913,12 +887,12 @@ async fn a_welcome_dated_in_the_future_is_clamped_to_this_devices_clock() {
 /// rebuild (mdk#2257). They carry the same filter live detection applies: a row
 /// older than this copy's Welcome is expected history, not evidence this device
 /// is behind, so it is skipped before the limit counts.
-#[tokio::test]
-async fn deferred_stall_evidence_lists_current_epoch_rows_newer_than_the_welcome() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"evidence").await;
+#[test]
+fn deferred_stall_evidence_lists_current_epoch_rows_newer_than_the_welcome() {
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"evidence");
 
-    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT).await;
-    join_raw(&mut bob, welcome).await.unwrap();
+    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
     let bob_epoch = bob.group_record(&group_id).unwrap().epoch;
 
@@ -929,26 +903,25 @@ async fn deferred_stall_evidence_lists_current_epoch_rows_newer_than_the_welcome
         SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         },
-    )
-    .await;
+    );
     let predating = route_at(
-        chat(&mut alice, &group_id, "from before this copy").await,
+        chat(&mut alice, &group_id, "from before this copy"),
         &group_id,
         WELCOME_CREATED_AT - 4 * 3600,
     );
     let first = route_at(
-        chat(&mut alice, &group_id, "first after this copy").await,
+        chat(&mut alice, &group_id, "first after this copy"),
         &group_id,
         PAST_THE_WELCOME_MARGIN + 60,
     );
     let second = route_at(
-        chat(&mut alice, &group_id, "second after this copy").await,
+        chat(&mut alice, &group_id, "second after this copy"),
         &group_id,
         PAST_THE_WELCOME_MARGIN + 90,
     );
     for msg in [&predating, &first, &second] {
         assert!(matches!(
-            bob.ingest(msg.clone()).await.unwrap(),
+            bob.ingest(msg.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -994,12 +967,12 @@ async fn deferred_stall_evidence_lists_current_epoch_rows_newer_than_the_welcome
 /// the engine row without journaling a replay release, retiring `seen_events`,
 /// deleting recovery inventory, uncovering coverage, or arming an epoch gap
 /// (even when the row has no inventory record, e.g. after 30-day retention).
-#[tokio::test]
-async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"expired").await;
+#[test]
+fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
+    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"expired");
 
-    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT).await;
-    join_raw(&mut bob, welcome).await.unwrap();
+    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT);
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
     bob_storage
         .app_storage()
@@ -1017,13 +990,12 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
         SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         },
-    )
-    .await;
+    );
     let route = storage_sqlite::TransportReconciliationRoute::Group([9; 32]);
     let with_inventory = TransportMessage {
         id: MessageId::new(vec![0x61; 32]),
         ..route_at(
-            chat(&mut alice, &group_id, "post-welcome with inventory").await,
+            chat(&mut alice, &group_id, "post-welcome with inventory"),
             &group_id,
             PAST_THE_WELCOME_MARGIN + 60,
         )
@@ -1031,7 +1003,7 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
     let without_inventory = TransportMessage {
         id: MessageId::new(vec![0x62; 32]),
         ..route_at(
-            chat(&mut alice, &group_id, "post-welcome without inventory").await,
+            chat(&mut alice, &group_id, "post-welcome without inventory"),
             &group_id,
             PAST_THE_WELCOME_MARGIN + 120,
         )
@@ -1039,7 +1011,7 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
     let predating = TransportMessage {
         id: MessageId::new(vec![0x5a; 32]),
         ..route_at(
-            chat(&mut alice, &group_id, "from before this copy").await,
+            chat(&mut alice, &group_id, "from before this copy"),
             &group_id,
             WELCOME_CREATED_AT,
         )
@@ -1047,7 +1019,7 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
     bob.set_deferred_peel_residence_ms(0);
     for msg in [&with_inventory, &without_inventory, &predating] {
         assert!(matches!(
-            bob.ingest(msg.clone()).await.unwrap(),
+            bob.ingest(msg.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -1077,7 +1049,7 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
         .unwrap();
 
     for _ in 0..8 {
-        bob.retry_deferred_peels(&group_id).await.unwrap();
+        bob.retry_deferred_peels(&group_id).unwrap();
         if deferred_rows(&bob_storage, &group_id) == 0 {
             break;
         }
@@ -1136,8 +1108,8 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
 /// checked only `retained_anchor_epoch`. A commit claiming an epoch before the
 /// joiner's own history therefore steered convergence onto an absent anchor and
 /// durably halted a healthy group as `Unrecoverable`.
-#[tokio::test]
-async fn candidate_branch_recovery_enforces_copy_history_floor() {
+#[test]
+fn candidate_branch_recovery_enforces_copy_history_floor() {
     use cgka_traits::engine::GroupEvent;
     use cgka_traits::transport::TransportSource;
     use sha2::{Digest, Sha256};
@@ -1146,7 +1118,7 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
     let (mut bob, _bob_storage) = build_client_with_storage(b"cb-floor-bob");
     let (mut carol, carol_storage) = build_client_with_storage(b"cb-floor-carol");
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "cb-history-floor".into(),
@@ -1156,17 +1128,16 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let bob_welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("unexpected create result: {other:?}"),
     };
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
 
     let snapshot_of = |engine: &Engine<SqliteAccountStorage>| {
@@ -1185,14 +1156,13 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
     let epoch1_ctx = snapshot_of(&alice);
 
     // Carol joins late at epoch 2 (`join_epoch == 2`, `local_copy_install_epoch == 2`).
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (invite_commit, carol_welcome) = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution {
@@ -1201,12 +1171,12 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
             welcomes,
         } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             (msg, welcome)
         }
         other => panic!("unexpected invite result: {other:?}"),
     };
-    join_raw(&mut carol, carol_welcome).await.unwrap();
+    join_raw(&mut carol, carol_welcome).unwrap();
     carol.drain_events();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(2));
     assert_eq!(
@@ -1222,9 +1192,7 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
     );
 
     // Bob catches up to epoch 2, then Alice and Bob fork at epoch 2.
-    bob.ingest(route(invite_commit.clone(), &group_id))
-        .await
-        .unwrap();
+    bob.ingest(route(invite_commit.clone(), &group_id)).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .unwrap();
     assert_eq!(bob.epoch(&group_id).unwrap(), EpochId(2));
@@ -1234,33 +1202,25 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
         SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         },
-    )
-    .await;
+    );
     let bob_rival_commit = evolve(
         &mut bob,
         SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         },
-    )
-    .await;
+    );
     let bob_rival_epoch3_ctx = snapshot_of(&bob);
 
     // Carol adopts Alice's epoch-2 commit (now at epoch 3), then buffers Bob's
     // epoch-2 rival so Carol's graph is contested with a candidate-branch
     // context for Bob's epoch-3 tip.
-    carol
-        .ingest(route(alice_branch_commit, &group_id))
-        .await
-        .unwrap();
+    carol.ingest(route(alice_branch_commit, &group_id)).unwrap();
     carol
         .converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .unwrap();
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(3));
 
-    let rival_outcome = carol
-        .ingest(route(bob_rival_commit, &group_id))
-        .await
-        .unwrap();
+    let rival_outcome = carol.ingest(route(bob_rival_commit, &group_id)).unwrap();
     assert!(
         matches!(rival_outcome, IngestOutcome::Buffered { .. }),
         "bob's epoch-2 rival must enter convergence; got {rival_outcome:?}"
@@ -1285,7 +1245,7 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
     };
 
     // Direct ingest cannot peel under Alice's branch, so the message defers.
-    let deferred = carol.ingest(below_floor_msg).await.unwrap();
+    let deferred = carol.ingest(below_floor_msg).unwrap();
     assert!(
         matches!(deferred, IngestOutcome::TransportDeferred { .. }),
         "rival-branch-sealed message must defer on direct ingest; got {deferred:?}"
@@ -1296,7 +1256,6 @@ async fn candidate_branch_recovery_enforces_copy_history_floor() {
     for _ in 0..4 {
         let _ = carol
             .converge_and_drain_queued_outbound_intents(&group_id, u64::MAX)
-            .await
             .unwrap();
     }
     let settled = carol

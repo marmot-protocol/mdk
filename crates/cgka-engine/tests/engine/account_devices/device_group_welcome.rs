@@ -26,11 +26,9 @@ fn chosen() -> GroupId {
 
 /// `creator` founds the device group under [`chosen`], adding `key_package`,
 /// and returns its Welcome.
-async fn found_under_chosen(creator: &mut Device, key_package: KeyPackage) -> TransportMessage {
+fn found_under_chosen(creator: &mut Device, key_package: KeyPackage) -> TransportMessage {
     let initial = roster(&[(1, "Phone"), (2, "Laptop")]);
-    let (_, created) = create_under(creator, &initial, vec![key_package], &chosen())
-        .await
-        .unwrap();
+    let (_, created) = create_under(creator, &initial, vec![key_package], &chosen()).unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
@@ -49,30 +47,30 @@ fn holds(device: &Device, gid: &GroupId) -> bool {
     device.engine.epoch(gid).is_ok()
 }
 
-#[tokio::test]
-async fn the_link_welcome_joins_and_consumes_its_expectation() {
+#[test]
+fn the_link_welcome_joins_and_consumes_its_expectation() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
-    let welcome = found_under_chosen(&mut phone, key_package).await;
+    let welcome = found_under_chosen(&mut phone, key_package);
 
-    assert_joins(&mut laptop, &welcome, &chosen(), &phone).await;
+    assert_joins(&mut laptop, &welcome, &chosen(), &phone);
     assert_eq!(expectation_of(&laptop), None, "the join consumed it");
 }
 
 /// The refusal is the delivery's, not the Welcome's (mdk#3514): one that
 /// arrives before the link is confirmed joins from the existing device's next
 /// delivery once it is.
-#[tokio::test]
-async fn a_device_group_welcome_no_link_expects_is_refused() {
+#[test]
+fn a_device_group_welcome_no_link_expects_is_refused() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
-    let welcome = found_under_chosen(&mut phone, key_package.clone()).await;
+    let key_package = laptop.engine.fresh_key_package().unwrap();
+    let welcome = found_under_chosen(&mut phone, key_package.clone());
 
     assert_eq!(
-        join_outcome(&mut laptop, &welcome).await,
+        join_outcome(&mut laptop, &welcome),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     assert!(!holds(&laptop, &chosen()));
@@ -82,47 +80,47 @@ async fn a_device_group_welcome_no_link_expects_is_refused() {
         id: MessageId::new(b"phone-resends-the-link-welcome".to_vec()),
         ..welcome
     };
-    assert_joins(&mut laptop, &resend, &chosen(), &phone).await;
+    assert_joins(&mut laptop, &resend, &chosen(), &phone);
 }
 
 /// Someone holding the account key reads the confirmed group id, founds
 /// their own device group under it with the new device's KeyPackage, and
 /// gets their Welcome there first. It is refused, and the real Welcome still
 /// joins.
-#[tokio::test]
-async fn a_welcome_from_another_leaf_is_refused_and_the_real_one_still_joins() {
+#[test]
+fn a_welcome_from_another_leaf_is_refused_and_the_real_one_still_joins() {
     let mut phone = roster_device(b"alice");
     let mut key_holder = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
 
-    let forged = found_under_chosen(&mut key_holder, key_package.clone()).await;
+    let forged = found_under_chosen(&mut key_holder, key_package.clone());
     assert_eq!(
-        join_outcome(&mut laptop, &forged).await,
+        join_outcome(&mut laptop, &forged),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     assert!(!holds(&laptop, &chosen()));
     assert!(expectation_of(&laptop).is_some(), "the expectation stays");
 
-    let real = found_under_chosen(&mut phone, key_package).await;
-    assert_joins(&mut laptop, &real, &chosen(), &phone).await;
+    let real = found_under_chosen(&mut phone, key_package);
+    assert_joins(&mut laptop, &real, &chosen(), &phone);
 }
 
 /// The new device joins only by the KeyPackage it confirmed (D41): a Welcome
 /// from the confirmed leaf into the confirmed group that adds it by another
 /// of its KeyPackages is refused, and the expectation stays.
-#[tokio::test]
-async fn a_welcome_by_another_key_package_of_the_device_is_refused() {
+#[test]
+fn a_welcome_by_another_key_package_of_the_device_is_refused() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
-    let confirmed = laptop.engine.fresh_key_package().await.unwrap();
-    let other = laptop.engine.fresh_key_package().await.unwrap();
+    let confirmed = laptop.engine.fresh_key_package().unwrap();
+    let other = laptop.engine.fresh_key_package().unwrap();
     expect_link_welcome(&mut laptop, &chosen(), &phone, &confirmed);
 
-    let welcome = found_under_chosen(&mut phone, other).await;
+    let welcome = found_under_chosen(&mut phone, other);
     assert_eq!(
-        join_outcome(&mut laptop, &welcome).await,
+        join_outcome(&mut laptop, &welcome),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     assert!(!holds(&laptop, &chosen()));
@@ -133,16 +131,14 @@ async fn a_welcome_by_another_key_package_of_the_device_is_refused() {
 /// founded alone, adding `key_package` with `entry` at `joiner_slot`. Raw
 /// OpenMLS builds the Commit, so the sender rule that every Add binds its
 /// leaf's key does not apply. `joiner` expects that phone's Welcome.
-async fn welcome_with_entry(
+fn welcome_with_entry(
     joiner: &mut Device,
     key_package: &KeyPackage,
     joiner_slot: DeviceSlotId,
     entry: DeviceEntryV1,
 ) -> TransportMessage {
     let mut phone = roster_device(b"alice");
-    create_under(&mut phone, &roster(&[(1, "Phone")]), vec![], &chosen())
-        .await
-        .unwrap();
+    create_under(&mut phone, &roster(&[(1, "Phone")]), vec![], &chosen()).unwrap();
     expect_link_welcome(joiner, &chosen(), &phone, key_package);
     let mut resulting = super::device_roster::roster_of(&phone, &chosen());
     resulting.devices.insert(joiner_slot, entry.clone());
@@ -172,11 +168,11 @@ async fn welcome_with_entry(
 /// whose roster leaves that entry without the key, binds it to another key,
 /// or puts it at another slot, is refused and the expectation stays. The
 /// Welcome whose roster binds it joins.
-#[tokio::test]
-async fn a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused() {
+#[test]
+fn a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused() {
     let mut laptop = roster_device(b"alice");
     super::device_tag::hold_slot(&laptop, slot(2));
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     let bound = announced_entry(&roster(&[(2, "Laptop")]), &slot(2), &key_package);
     let refused_cases = [
         (
@@ -196,9 +192,9 @@ async fn a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused() {
         (slot(3), bound.clone()),
     ];
     for (n, (joiner_slot, entry)) in refused_cases.into_iter().enumerate() {
-        let welcome = welcome_with_entry(&mut laptop, &key_package, joiner_slot, entry).await;
+        let welcome = welcome_with_entry(&mut laptop, &key_package, joiner_slot, entry);
         assert_eq!(
-            join_outcome(&mut laptop, &welcome).await,
+            join_outcome(&mut laptop, &welcome),
             refused(InputRejectionCategory::AuthorizationFailed),
             "case {n}"
         );
@@ -206,9 +202,9 @@ async fn a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused() {
         assert!(expectation_of(&laptop).is_some(), "the expectation stays");
     }
 
-    let welcome = welcome_with_entry(&mut laptop, &key_package, slot(2), bound).await;
+    let welcome = welcome_with_entry(&mut laptop, &key_package, slot(2), bound);
     assert_eq!(
-        join_outcome(&mut laptop, &welcome).await,
+        join_outcome(&mut laptop, &welcome),
         IngestOutcome::Processed
     );
     assert!(holds(&laptop, &chosen()));
@@ -218,12 +214,12 @@ async fn a_welcome_whose_roster_binds_the_new_device_elsewhere_is_refused() {
 /// (D41), so a chat Welcome that adds the new device by it is refused and
 /// cannot take what the device-group Welcome needs. A link whose wait ended
 /// reserves nothing.
-#[tokio::test]
-async fn a_waiting_links_key_package_joins_no_other_group() {
+#[test]
+fn a_waiting_links_key_package_joins_no_other_group() {
     let mut phone = roster_device(b"alice");
     let mut bob = roster_device(b"bob");
     let mut laptop = roster_device(b"alice");
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
     let chat = |key_package: KeyPackage| CreateGroupRequest {
         name: String::new(),
@@ -234,26 +230,22 @@ async fn a_waiting_links_key_package_joins_no_other_group() {
         initial_admins: vec![],
     };
 
-    let (chat_id, created) = bob
-        .engine
-        .create_group(chat(key_package.clone()))
-        .await
-        .unwrap();
+    let (chat_id, created) = bob.engine.create_group(chat(key_package.clone())).unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let welcomes = seal_and_bind(&mut bob.engine, &welcomes);
     assert_eq!(
-        join_outcome(&mut laptop, &welcomes[0]).await,
+        join_outcome(&mut laptop, &welcomes[0]),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     assert!(!holds(&laptop, &chat_id));
-    let real = found_under_chosen(&mut phone, key_package).await;
-    assert_joins(&mut laptop, &real, &chosen(), &phone).await;
+    let real = found_under_chosen(&mut phone, key_package);
+    assert_joins(&mut laptop, &real, &chosen(), &phone);
 
     // The tablet's wait already ended: its KeyPackage joins a chat.
     let mut tablet = roster_device(b"alice");
-    let key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let key_package = tablet.engine.fresh_key_package().unwrap();
     tablet
         .engine
         .expect_device_group_welcome(&DeviceGroupWelcomeExpectation {
@@ -263,22 +255,22 @@ async fn a_waiting_links_key_package_joins_no_other_group() {
             expires_at: 0,
         })
         .unwrap();
-    let (chat_id, created) = bob.engine.create_group(chat(key_package)).await.unwrap();
+    let (chat_id, created) = bob.engine.create_group(chat(key_package)).unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let welcomes = seal_and_bind(&mut bob.engine, &welcomes);
-    assert_joins(&mut tablet, &welcomes[0], &chat_id, &bob).await;
+    assert_joins(&mut tablet, &welcomes[0], &chat_id, &bob);
 }
 
 /// A chat Welcome under the reserved id would take it from the device group.
 /// It is refused while the link waits, and the device group still joins.
-#[tokio::test]
-async fn a_chat_welcome_under_the_reserved_id_is_refused() {
+#[test]
+fn a_chat_welcome_under_the_reserved_id_is_refused() {
     let mut phone = roster_device(b"alice");
     let mut key_holder = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     expect_link_welcome(&mut laptop, &chosen(), &phone, &key_package);
 
     let (_, created) = key_holder
@@ -297,30 +289,29 @@ async fn a_chat_welcome_under_the_reserved_id_is_refused() {
             NO_WELCOME_DEADLINE,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
     let welcomes = seal_and_bind(&mut key_holder.engine, &welcomes);
     assert_eq!(
-        join_outcome(&mut laptop, &welcomes[0]).await,
+        join_outcome(&mut laptop, &welcomes[0]),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     assert!(!holds(&laptop, &chosen()));
 
-    let real = found_under_chosen(&mut phone, key_package).await;
-    assert_joins(&mut laptop, &real, &chosen(), &phone).await;
+    let real = found_under_chosen(&mut phone, key_package);
+    assert_joins(&mut laptop, &real, &chosen(), &phone);
 }
 
 /// The founding Welcome of a device group created for a link keeps the
 /// link's delivery deadline, and the creator counts it as settled from then
 /// on: it is never published once the new device stopped waiting (D40).
-#[tokio::test]
-async fn a_founding_welcome_keeps_its_delivery_deadline() {
+#[test]
+fn a_founding_welcome_keeps_its_delivery_deadline() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
-    let key_package = laptop.engine.fresh_key_package().await.unwrap();
+    let key_package = laptop.engine.fresh_key_package().unwrap();
     let deadline = Timestamp(1_700_000_600);
 
     let (_, created) = phone
@@ -335,7 +326,6 @@ async fn a_founding_welcome_keeps_its_delivery_deadline() {
             deadline,
             None,
         )
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
@@ -359,13 +349,13 @@ async fn a_founding_welcome_keeps_its_delivery_deadline() {
     );
 }
 
-#[tokio::test]
-async fn a_welcome_after_the_wait_or_a_withdrawal_is_refused() {
+#[test]
+fn a_welcome_after_the_wait_or_a_withdrawal_is_refused() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let mut tablet = roster_device(b"alice");
-    let laptop_key_package = laptop.engine.fresh_key_package().await.unwrap();
-    let tablet_key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let laptop_key_package = laptop.engine.fresh_key_package().unwrap();
+    let tablet_key_package = tablet.engine.fresh_key_package().unwrap();
 
     // The laptop's wait already ended.
     laptop
@@ -392,11 +382,11 @@ async fn a_welcome_after_the_wait_or_a_withdrawal_is_refused() {
             .unwrap()
     );
 
-    let founding = found_under_chosen(&mut phone, laptop_key_package).await;
-    let (_, linked) = link_under_chosen(&mut phone, tablet_key_package, 3, "Tablet").await;
+    let founding = found_under_chosen(&mut phone, laptop_key_package);
+    let (_, linked) = link_under_chosen(&mut phone, tablet_key_package, 3, "Tablet");
     for (device, welcome) in [(&mut laptop, &founding), (&mut tablet, &linked)] {
         assert_eq!(
-            join_outcome(device, welcome).await,
+            join_outcome(device, welcome),
             refused(InputRejectionCategory::AuthorizationFailed)
         );
         assert!(!holds(device, &chosen()));
@@ -405,7 +395,7 @@ async fn a_welcome_after_the_wait_or_a_withdrawal_is_refused() {
 
 /// `linker` links the device in `key_package` into the device group under
 /// [`chosen`], at slot `n`, and returns the link's Commit and Welcome.
-async fn link_under_chosen(
+fn link_under_chosen(
     linker: &mut Device,
     key_package: KeyPackage,
     n: u8,
@@ -427,13 +417,12 @@ async fn link_under_chosen(
             roster_update,
             deliver_until: NO_WELCOME_DEADLINE,
         })
-        .await
         .unwrap()
     else {
         panic!("a link is a group evolution")
     };
     let welcomes = seal_and_bind(&mut linker.engine, &welcomes);
-    linker.engine.confirm_published(pending).await.unwrap();
+    linker.engine.confirm_published(pending).unwrap();
     let welcome = welcomes.into_iter().next().expect("one Welcome");
     (route_to_group(&msg, &chosen()), welcome)
 }
@@ -442,14 +431,14 @@ async fn link_under_chosen(
 /// at Confirm through the Commit that adds that device: the founding Add,
 /// and a later link's Commit, with or without an UpdatePath (D41). Each new
 /// device joins through the key it confirmed.
-#[tokio::test]
-async fn the_key_a_new_device_confirmed_signs_the_commit_that_adds_it() {
+#[test]
+fn the_key_a_new_device_confirmed_signs_the_commit_that_adds_it() {
     let mut phone = roster_device(b"alice");
     let mut laptop = roster_device(b"alice");
     let mut tablet = roster_device(b"alice");
     let confirmed = phone.engine.own_signature_key();
-    let laptop_key_package = laptop.engine.fresh_key_package().await.unwrap();
-    let tablet_key_package = tablet.engine.fresh_key_package().await.unwrap();
+    let laptop_key_package = laptop.engine.fresh_key_package().unwrap();
+    let tablet_key_package = tablet.engine.fresh_key_package().unwrap();
     for (device, key_package) in [
         (&mut laptop, &laptop_key_package),
         (&mut tablet, &tablet_key_package),
@@ -464,8 +453,8 @@ async fn the_key_a_new_device_confirmed_signs_the_commit_that_adds_it() {
             })
             .unwrap();
     }
-    let founding = found_under_chosen(&mut phone, laptop_key_package).await;
-    assert_joins(&mut laptop, &founding, &chosen(), &phone).await;
+    let founding = found_under_chosen(&mut phone, laptop_key_package);
+    assert_joins(&mut laptop, &founding, &chosen(), &phone);
     let leaf = phone.engine.own_leaf_index(&chosen()).unwrap();
     let phone_leaf = |device: &Device| {
         load_group(device, &chosen())
@@ -475,17 +464,17 @@ async fn the_key_a_new_device_confirmed_signs_the_commit_that_adds_it() {
     };
     assert_eq!(phone_leaf(&phone).signature_key, confirmed);
 
-    let (commit, linked) = link_under_chosen(&mut phone, tablet_key_package, 3, "Tablet").await;
-    assert_accepted(&mut laptop, &commit, &chosen()).await;
-    assert_joins(&mut tablet, &linked, &chosen(), &phone).await;
+    let (commit, linked) = link_under_chosen(&mut phone, tablet_key_package, 3, "Tablet");
+    assert_accepted(&mut laptop, &commit, &chosen());
+    assert_joins(&mut tablet, &linked, &chosen(), &phone);
     for device in [&phone, &laptop, &tablet] {
         assert_eq!(phone_leaf(device).signature_key, confirmed);
     }
 }
 
-#[tokio::test]
-async fn a_device_signs_every_leaf_with_its_one_signature_key() {
-    let (phone, laptop, gid) = super::device_roster::phone_and_laptop().await;
+#[test]
+fn a_device_signs_every_leaf_with_its_one_signature_key() {
+    let (phone, laptop, gid) = super::device_roster::phone_and_laptop();
     let phone_leaf = phone.engine.own_leaf_index(&gid).unwrap();
     let laptop_leaf = laptop.engine.own_leaf_index(&gid).unwrap();
     let group = load_group(&phone, &gid);
@@ -500,8 +489,8 @@ async fn a_device_signs_every_leaf_with_its_one_signature_key() {
 
 /// The actual authenticated encrypted join and expectation/Joined write are
 /// one native transaction. Join alone never changes the trusted namespace.
-#[tokio::test]
-async fn a_move_welcome_joins_without_cutting_original_trust() {
+#[test]
+fn a_move_welcome_joins_without_cutting_original_trust() {
     use cgka_traits::storage::OutboundIntentStorage as _;
     use storage_sqlite::{
         DeviceGroupMovePhase, DeviceGroupRecord, DeviceGroupTrust, FirstTrustedRoster, SqlCipherKey,
@@ -515,7 +504,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
     let mut destination_creator = roster_device(b"alice");
     let original = GroupId::new(vec![0x41; 17]);
     super::device_tag::hold_slot(&moving, slot(2));
-    let original_package = moving.engine.fresh_key_package().await.unwrap();
+    let original_package = moving.engine.fresh_key_package().unwrap();
     let original_ref = hex::encode(key_package_ref(&original_package));
     expect_link_welcome(&mut moving, &original, &original_creator, &original_package);
     let mut original_roster = roster(&[(1, "Original"), (2, "Moving")]);
@@ -527,13 +516,12 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         vec![original_package],
         &original,
     )
-    .await
     .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("founding Welcome")
     };
     let welcomes = seal_and_bind(&mut original_creator.engine, &welcomes);
-    assert_joins(&mut moving, &welcomes[0], &original, &original_creator).await;
+    assert_joins(&mut moving, &welcomes[0], &original, &original_creator);
     moving
         .engine
         .set_device_tag_group(Some(original.clone()))
@@ -543,8 +531,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         slot(2),
         &original,
         &mut [&mut original_creator],
-    )
-    .await;
+    );
     let original_roster = super::device_roster::roster_of(&moving, &original);
     let app = moving.storage.app_storage();
     let original_hex = hex::encode(original.as_slice());
@@ -569,7 +556,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
     )
     .unwrap()
     .unwrap();
-    let destination_package = moving.engine.fresh_key_package().await.unwrap();
+    let destination_package = moving.engine.fresh_key_package().unwrap();
     expect_link_welcome(
         &mut moving,
         &chosen(),
@@ -590,7 +577,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         app.prepare_device_group_move(&expected, &slot(2), 12)
             .unwrap()
     );
-    let welcome = found_under_chosen(&mut destination_creator, destination_package).await;
+    let welcome = found_under_chosen(&mut destination_creator, destination_package);
     let fault = rusqlite::Connection::open(&path).unwrap();
     storage_sqlite::open_hardened_sqlcipher(
         &fault,
@@ -599,7 +586,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
     )
     .unwrap();
     fault.execute_batch("CREATE TRIGGER fail_move_join BEFORE UPDATE OF phase ON device_group_moves WHEN NEW.phase = 1 BEGIN SELECT RAISE(ABORT, 'native move joined checkpoint failed'); END;").unwrap();
-    let failed = ingest_raw(&mut moving.engine, welcome.clone()).await;
+    let failed = ingest_raw(&mut moving.engine, welcome.clone());
     assert!(
         matches!(failed, Err(EngineError::Storage(cgka_traits::storage::StorageError::Backend(ref message))) if message.contains("native move joined checkpoint failed")),
         "{failed:?}"
@@ -616,7 +603,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         DeviceGroupTrust::Linked
     );
     fault.execute_batch("DROP TRIGGER fail_move_join").unwrap();
-    assert_joins(&mut moving, &welcome, &chosen(), &destination_creator).await;
+    assert_joins(&mut moving, &welcome, &chosen(), &destination_creator);
     let movement = app.device_group_move(&chosen()).unwrap().unwrap();
     assert_eq!(movement.phase, DeviceGroupMovePhase::Joined);
     assert_eq!(movement.original_key_package_ref_hex, original_ref);
@@ -671,9 +658,8 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
             entry: Box::new(own_entry),
         },
         &chosen(),
-    )
-    .await;
-    assert_accepted(&mut destination_creator, &commit, &chosen()).await;
+    );
+    assert_accepted(&mut destination_creator, &commit, &chosen());
     let destination_roster = super::device_roster::roster_of(&moving, &chosen());
     assert!(
         moving
@@ -696,7 +682,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         ),
         cgka_traits::app_components::DeviceTagClaim::Device(slot(2))
     );
-    let still_original = moving.engine.fresh_key_package().await.unwrap();
+    let still_original = moving.engine.fresh_key_package().unwrap();
     let key_package = parse_key_package(&still_original);
     assert_eq!(
         cgka_engine::device_tag::device_tag_claim(key_package.leaf_node(), &original_roster),
@@ -717,9 +703,8 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         &mut moving,
         SendIntent::SelfUpdate { group_id: chosen() },
         &chosen(),
-    )
-    .await;
-    assert_accepted(&mut destination_creator, &updated, &chosen()).await;
+    );
+    assert_accepted(&mut destination_creator, &updated, &chosen());
     assert_eq!(
         app.device_group_move(&chosen()).unwrap().unwrap().phase,
         DeviceGroupMovePhase::Joined
@@ -784,11 +769,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
     let expected_old =
         super::device_roster::roster_of(&moving, &original).devices[&slot(2)].clone();
     assert_eq!(expected_old.rename_id, Some([0x72; 16]));
-    let pending_package = destination_creator
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let pending_package = destination_creator.engine.fresh_key_package().unwrap();
     super::send_intents::store_pending_add(&moving, &original, &pending_package);
     assert_eq!(
         super::send_intents::pending_proposals(&moving, &original),
@@ -799,8 +780,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         slot: slot(2),
         expected: Box::new(expected_old.clone()),
     };
-    let SendResult::GroupEvolution { pending, .. } =
-        moving.engine.send(intent.clone()).await.unwrap()
+    let SendResult::GroupEvolution { pending, .. } = moving.engine.send(intent.clone()).unwrap()
     else {
         panic!("old status Commit");
     };
@@ -839,7 +819,7 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         super::send_intents::pending_proposals(&moving, &original),
         1
     );
-    moving.engine.publish_failed(pending).await.unwrap();
+    moving.engine.publish_failed(pending).unwrap();
     assert_eq!(
         super::send_intents::pending_proposals(&moving, &original),
         1,
@@ -864,7 +844,6 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
     } = moving
         .engine
         .queue_app_message(original.clone(), heartbeat)
-        .await
         .unwrap()
     else {
         panic!("the public outbox owns the old application");
@@ -877,7 +856,6 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         .send(SendIntent::SelfUpdate {
             group_id: original.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("the self-update queues behind the actual old outbox");
@@ -902,7 +880,6 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         for result in moving
             .engine
             .converge_and_drain_queued_outbound_intents(&original, 1_000_000)
-            .await
             .unwrap()
         {
             match result {
@@ -911,7 +888,6 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
                         original_creator
                             .engine
                             .ingest(route_to_group(&msg, &original))
-                            .await
                             .unwrap(),
                         IngestOutcome::Processed
                     );
@@ -926,13 +902,12 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
                         .unwrap();
                 }
                 SendResult::GroupEvolution { msg, pending, .. } => {
-                    moving.engine.confirm_published(pending).await.unwrap();
+                    moving.engine.confirm_published(pending).unwrap();
                     assert_accepted(
                         &mut original_creator,
                         &route_to_group(&msg, &original),
                         &original,
-                    )
-                    .await;
+                    );
                 }
                 other => panic!("unexpected old queued output: {other:?}"),
             }
@@ -972,8 +947,8 @@ async fn a_move_welcome_joins_without_cutting_original_trust() {
         moving.engine.own_signature_key(),
         "the original own signer is unchanged"
     );
-    let marked = send_commit(&mut moving, intent, &original).await;
-    assert_accepted(&mut original_creator, &marked, &original).await;
+    let marked = send_commit(&mut moving, intent, &original);
+    assert_accepted(&mut original_creator, &marked, &original);
     let mut expected_moved = expected_old;
     expected_moved.status = cgka_traits::app_components::DeviceStatusV1::Moved;
     let old_after = super::device_roster::roster_of(&moving, &original);

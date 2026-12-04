@@ -273,7 +273,7 @@ mod tests {
     use crate::provider::EngineOpenMlsProvider;
     use cgka_traits::types::GroupId;
 
-    async fn create_confirmed_group(engine: &mut Engine<SqliteAccountStorage>) -> GroupId {
+    fn create_confirmed_group(engine: &mut Engine<SqliteAccountStorage>) -> GroupId {
         let (group_id, created) = engine
             .create_group(CreateGroupRequest {
                 name: "cache".into(),
@@ -283,12 +283,11 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("expected a legacy creation");
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         group_id
     }
 
@@ -305,12 +304,12 @@ mod tests {
 
     /// A write to one group's OpenMLS state makes that group's cached object
     /// stale and leaves every other group's cached object current.
-    #[tokio::test]
-    async fn a_write_to_one_group_keeps_other_groups_cached() {
+    #[test]
+    fn a_write_to_one_group_keeps_other_groups_cached() {
         let storage = SqliteAccountStorage::in_memory().unwrap();
         let mut engine = test_engine_with_storage(storage.clone());
-        let written = create_confirmed_group(&mut engine).await;
-        let untouched = create_confirmed_group(&mut engine).await;
+        let written = create_confirmed_group(&mut engine);
+        let untouched = create_confirmed_group(&mut engine);
         for group_id in [&written, &untouched] {
             engine.with_mls_group(group_id, |_| Ok(())).unwrap();
             assert!(serves_cached(&engine, group_id));
@@ -381,8 +380,8 @@ mod tests {
         assert_eq!(cached, expected);
     }
 
-    #[tokio::test]
-    async fn group_context_tracks_storage_after_rollback_and_foreign_writes() {
+    #[test]
+    fn group_context_tracks_storage_after_rollback_and_foreign_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.sqlite");
         let key = SqlCipherKey::raw([0x43; 32]);
@@ -400,12 +399,11 @@ mod tests {
                     app_components: vec![],
                     initial_admins: vec![],
                 })
-                .await
                 .unwrap();
             let SendResult::GroupCreated { pending, .. } = created else {
                 panic!("expected a legacy creation");
             };
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
             assert_eq!(engine.group_context(&group_id).unwrap().epoch(), EpochId(0));
             assert_eq!(engine.group_context(&group_id).unwrap().epoch(), EpochId(0));
 

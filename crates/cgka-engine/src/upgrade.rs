@@ -20,7 +20,7 @@ use openmls::prelude::{ExtensionType, ProposalType};
 use tls_codec::Serialize as _;
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_upgrade_group_capabilities(
+    pub(crate) fn do_upgrade_group_capabilities(
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendResult, EngineError> {

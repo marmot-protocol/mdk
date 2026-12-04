@@ -260,14 +260,14 @@ fn raw_self_remove_proposal(
     proposal_transport(message, group_id, "raw-self-remove")
 }
 
-async fn establish_current_group(
+fn establish_current_group(
     creator: &mut Engine<SqliteAccountStorage>,
     invitee: &mut Engine<SqliteAccountStorage>,
     invitee_is_admin: bool,
     name: &str,
 ) -> GroupId {
     let invitee_id = invitee.self_id();
-    let invitee_kp = invitee.fresh_key_package().await.unwrap();
+    let invitee_kp = invitee.fresh_key_package().unwrap();
     let (group_id, create) = creator
         .create_group(CreateGroupRequest {
             name: name.into(),
@@ -277,7 +277,6 @@ async fn establish_current_group(
             app_components: vec![],
             initial_admins: invitee_is_admin.then_some(invitee_id).into_iter().collect(),
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::FoundingGroupCreated { welcomes } => {
@@ -285,7 +284,7 @@ async fn establish_current_group(
         }
         other => panic!("expected FoundingGroupCreated, got {other:?}"),
     };
-    join_raw(invitee, welcome).await.unwrap();
+    join_raw(invitee, welcome).unwrap();
     group_id
 }
 
@@ -552,8 +551,8 @@ fn external_join_proposal_with_signature(
     }
 }
 
-#[tokio::test]
-async fn inbound_self_update_rejects_account_identity_spoofing() {
+#[test]
+fn inbound_self_update_rejects_account_identity_spoofing() {
     // A non-admin self-update is an allowed commit shape, but the new update
     // path leaf must still prove and preserve the committer's account identity.
     // Without Marmot's per-update validation, OpenMLS accepts a self-update that
@@ -561,7 +560,7 @@ async fn inbound_self_update_rejects_account_identity_spoofing() {
     // Alice's admin account pubkey.
     let (mut alice, _alice_storage) = build_with_storage(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -572,17 +571,16 @@ async fn inbound_self_update_rejects_account_identity_spoofing() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome_for_bob = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome_for_bob).await.unwrap();
+    join_raw(&mut bob, welcome_for_bob).unwrap();
 
     let before_epoch = alice.epoch(&group_id).expect("alice has group");
     let crypto = new_crypto();
@@ -596,7 +594,7 @@ async fn inbound_self_update_rejects_account_identity_spoofing() {
 
     let spoofed_id = canonicalization_message_id(&spoofed);
 
-    let outcome = alice.ingest(spoofed).await.unwrap();
+    let outcome = alice.ingest(spoofed).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Buffered { .. }),
         "same-epoch commits are classified against the frozen pass, got {outcome:?}"
@@ -618,8 +616,8 @@ async fn inbound_self_update_rejects_account_identity_spoofing() {
     assert_eq!(alice.epoch(&group_id).unwrap(), before_epoch);
 }
 
-#[tokio::test]
-async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
+#[test]
+fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     // Preserve standalone proof rejection and the later by-reference refusal.
     // Because the rejected proposal is never re-admitted, the later commit
     // does not independently isolate the staged Update proof validator.
@@ -629,8 +627,8 @@ async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     let (mut alice, alice_storage) = build_with_storage(b"alice");
     let (mut bob, bob_storage) = build_with_storage(b"bob");
     let (mut carol, carol_storage) = build_with_storage(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -641,18 +639,17 @@ async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcome_for_bob, welcome_for_carol) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             (welcomes.remove(0), welcomes.remove(0))
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome_for_bob).await.unwrap();
-    join_raw(&mut carol, welcome_for_carol).await.unwrap();
+    join_raw(&mut bob, welcome_for_bob).unwrap();
+    join_raw(&mut carol, welcome_for_carol).unwrap();
 
     let crypto = new_crypto();
     let spoofed_proposal = spoofed_update_proposal(
@@ -666,8 +663,8 @@ async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
         MessageId::new(sha2::Sha256::digest(&spoofed_proposal.payload).to_vec());
 
     for outcome in [
-        alice.ingest(spoofed_proposal.clone()).await.unwrap(),
-        carol.ingest(spoofed_proposal.clone()).await.unwrap(),
+        alice.ingest(spoofed_proposal.clone()).unwrap(),
+        carol.ingest(spoofed_proposal.clone()).unwrap(),
     ] {
         assert!(
             matches!(
@@ -701,7 +698,7 @@ async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     );
     let commit_id = canonicalization_message_id(&by_reference_commit);
 
-    let outcome = carol.ingest(by_reference_commit).await.unwrap();
+    let outcome = carol.ingest(by_reference_commit).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Buffered { .. }),
         "same-epoch commits are classified against the frozen pass, got {outcome:?}"
@@ -745,21 +742,19 @@ async fn inbound_by_reference_update_rejects_account_identity_spoofing() {
     );
 }
 
-#[tokio::test]
-async fn current_by_reference_non_admin_update_is_rejected_at_commit() {
+#[test]
+fn current_by_reference_non_admin_update_is_rejected_at_commit() {
     let (mut alice, alice_storage) = build_current_with_storage(b"alice-by-ref-current");
     let (mut bob, bob_storage) = build_current_with_storage(b"bob-by-ref-current");
     let (mut carol, carol_storage) = build_current_with_storage(b"carol-by-ref-current");
-    let group_id =
-        establish_current_group(&mut alice, &mut bob, false, "current-by-reference").await;
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let group_id = establish_current_group(&mut alice, &mut bob, false, "current-by-reference");
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (commit, pending, welcomes) = match invite {
         SendResult::GroupEvolution {
@@ -770,11 +765,11 @@ async fn current_by_reference_non_admin_update_is_rejected_at_commit() {
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(commit).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(commit).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .expect("bob applies Carol's invite");
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
 
     let crypto = new_crypto();
     let proposal = self_update_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
@@ -795,7 +790,7 @@ async fn current_by_reference_non_admin_update_is_rejected_at_commit() {
     let before_epoch = carol.epoch(&group_id).expect("carol has current group");
 
     let commit_id = canonicalization_message_id(&commit);
-    let outcome = carol.ingest(commit).await.unwrap();
+    let outcome = carol.ingest(commit).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Buffered { .. }),
         "same-epoch commits are classified against the frozen pass, got {outcome:?}"
@@ -821,8 +816,8 @@ async fn current_by_reference_non_admin_update_is_rejected_at_commit() {
 /// by reference; the proposal passes on its own, so the committer check is
 /// the only refusal. Carol's replay drops the Commit with the category,
 /// records one `Rejection` for it and stays at the parent (mdk#2647).
-#[tokio::test]
-async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
+#[test]
+fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay() {
     use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
 
     let audit_dir = tempfile::TempDir::new().unwrap();
@@ -839,14 +834,13 @@ async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay
         .recorder(Box::new(recorder))
         .build()
         .unwrap();
-    let group_id = establish_current_group(&mut alice, &mut bob, false, "committer-check").await;
+    let group_id = establish_current_group(&mut alice, &mut bob, false, "committer-check");
     let invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![carol.fresh_key_package().await.unwrap()],
+            key_packages: vec![carol.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution {
         msg,
@@ -857,17 +851,16 @@ async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay
         panic!("expected GroupEvolution, got {invite:?}");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    bob.ingest(msg).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    bob.ingest(msg).unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .expect("bob applies Carol's invite");
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
 
     let crypto = new_crypto();
     let dave_kp = build_current_with_storage(b"dave-committer-check")
         .0
         .fresh_key_package()
-        .await
         .unwrap();
     let MlsMessageBodyIn::KeyPackage(dave_kp) =
         MlsMessageIn::tls_deserialize_exact(dave_kp.bytes())
@@ -890,7 +883,7 @@ async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay
         .clear_pending_proposals(provider.storage())
         .unwrap();
     let proposal = proposal_transport(add, &group_id, "raw-add");
-    let outcome = carol.ingest(proposal.clone()).await.unwrap();
+    let outcome = carol.ingest(proposal.clone()).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Processed),
         "an admin's Add proposal is admitted: {outcome:?}"
@@ -900,7 +893,7 @@ async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay
     let commit_id = canonicalization_message_id(&commit);
     let before_epoch = carol.epoch(&group_id).unwrap();
 
-    carol.ingest(commit).await.unwrap();
+    carol.ingest(commit).unwrap();
     let result = carol
         .converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .expect("the committer check is a terminal disposition");
@@ -935,16 +928,15 @@ async fn a_non_admin_committing_an_admins_proposal_fails_authorization_on_replay
     );
 }
 
-#[tokio::test]
-async fn standalone_update_authorization_is_profile_specific() {
+#[test]
+fn standalone_update_authorization_is_profile_specific() {
     let (mut alice, _alice_storage) = build_current_with_storage(b"alice-current");
     let (mut bob, bob_storage) = build_current_with_storage(b"bob-current");
-    let group_id =
-        establish_current_group(&mut alice, &mut bob, false, "current-proposal-policy").await;
+    let group_id = establish_current_group(&mut alice, &mut bob, false, "current-proposal-policy");
 
     let crypto = new_crypto();
     let current_update = self_update_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
-    let outcome = alice.ingest(current_update).await.unwrap();
+    let outcome = alice.ingest(current_update).unwrap();
     assert!(
         matches!(
             outcome,
@@ -961,7 +953,7 @@ async fn standalone_update_authorization_is_profile_specific() {
     // default; it follows the group's independently classified wire profile.
     let (mut legacy_alice, _legacy_alice_storage) = build_with_storage(b"alice-legacy");
     let (mut legacy_bob, legacy_bob_storage) = build_with_storage(b"bob-legacy");
-    let legacy_bob_kp = legacy_bob.fresh_key_package().await.unwrap();
+    let legacy_bob_kp = legacy_bob.fresh_key_package().unwrap();
     let (legacy_group_id, create) = legacy_alice
         .create_group(CreateGroupRequest {
             name: "legacy-proposal-policy".into(),
@@ -971,17 +963,16 @@ async fn standalone_update_authorization_is_profile_specific() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let welcome = seal_and_bind(&mut legacy_alice, &welcomes).remove(0);
-            legacy_alice.confirm_published(pending).await.unwrap();
+            legacy_alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut legacy_bob, welcome).await.unwrap();
+    join_raw(&mut legacy_bob, welcome).unwrap();
     let legacy_update = self_update_proposal(
         &legacy_bob_storage,
         &crypto,
@@ -989,13 +980,13 @@ async fn standalone_update_authorization_is_profile_specific() {
         &legacy_group_id,
     );
     assert!(matches!(
-        legacy_alice.ingest(legacy_update).await.unwrap(),
+        legacy_alice.ingest(legacy_update).unwrap(),
         IngestOutcome::Processed
     ));
 }
 
-#[tokio::test]
-async fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_signature() {
+#[test]
+fn standalone_proposal_gate_distinguishes_authorization_encoding_support_and_signature() {
     use marmot_forensics::{AuditEvent, AuditEventKind, JsonlRecorder};
 
     let audit_dir = tempfile::TempDir::new().unwrap();
@@ -1015,14 +1006,13 @@ async fn standalone_proposal_gate_distinguishes_authorization_encoding_support_a
     let (mut carol, carol_storage) = build_current_with_storage(b"carol-proposal-gate");
     let (mut dave, dave_storage) = build_current_with_storage(b"dave-proposal-gate");
     let (mut frank, frank_storage) = build_current_with_storage(b"frank-proposal-gate");
-    let invalid_group =
-        establish_current_group(&mut alice, &mut bob, true, "invalid-component").await;
+    let invalid_group = establish_current_group(&mut alice, &mut bob, true, "invalid-component");
     let unauthorized_group =
-        establish_current_group(&mut alice, &mut carol, false, "unauthorized-component").await;
+        establish_current_group(&mut alice, &mut carol, false, "unauthorized-component");
     let unsupported_group =
-        establish_current_group(&mut alice, &mut dave, false, "unsupported-proposal").await;
+        establish_current_group(&mut alice, &mut dave, false, "unsupported-proposal");
     let self_remove_group =
-        establish_current_group(&mut alice, &mut frank, true, "invalid-self-remove").await;
+        establish_current_group(&mut alice, &mut frank, true, "invalid-self-remove");
 
     let crypto = new_crypto();
     let invalid_component = app_data_update_proposal(
@@ -1072,7 +1062,7 @@ async fn standalone_proposal_gate_distinguishes_authorization_encoding_support_a
             ProposalRejectionCategory::InvalidSelfRemove,
         ),
     ] {
-        let outcome = alice.ingest(proposal).await.unwrap();
+        let outcome = alice.ingest(proposal).unwrap();
         assert_eq!(
             outcome,
             IngestOutcome::Rejected {
@@ -1110,11 +1100,11 @@ async fn standalone_proposal_gate_distinguishes_authorization_encoding_support_a
     }
 }
 
-#[tokio::test]
-async fn external_join_proposal_is_rejected_before_pending_state() {
+#[test]
+fn external_join_proposal_is_rejected_before_pending_state() {
     let (mut alice, alice_storage) = build_with_storage(b"alice-external-join");
     let mut bob = build(b"bob-external-join");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "external-join-rejection".into(),
@@ -1124,18 +1114,17 @@ async fn external_join_proposal_is_rejected_before_pending_state() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match create {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let proposal =
         external_join_proposal_with_signature(&group_id, alice.epoch(&group_id).unwrap().0, true);
     assert_eq!(
-        alice.ingest(proposal).await.unwrap(),
+        alice.ingest(proposal).unwrap(),
         IngestOutcome::Rejected {
             category: ProposalRejectionCategory::UnsupportedProposal,
         }
@@ -1154,8 +1143,8 @@ async fn external_join_proposal_is_rejected_before_pending_state() {
     assert!(mls_group.pending_proposals().next().is_none());
 }
 
-#[tokio::test]
-async fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
+#[test]
+fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
     let clock = cgka_engine::ManualConvergenceClock::new(1_000, 10_000);
     let alice_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = EngineBuilder::new(alice_storage.clone())
@@ -1168,7 +1157,7 @@ async fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
         .build()
         .unwrap();
     let (mut bob, bob_storage) = build_current_with_storage(b"bob-stale-proposal");
-    let group_id = establish_current_group(&mut alice, &mut bob, false, "stale-proposal").await;
+    let group_id = establish_current_group(&mut alice, &mut bob, false, "stale-proposal");
     let crypto = new_crypto();
     let stale_self_remove =
         raw_self_remove_proposal(&bob_storage, &crypto, &bob.self_id(), &group_id);
@@ -1179,15 +1168,14 @@ async fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
             name: Some("advanced".into()),
             description: None,
         })
-        .await
         .unwrap();
     let pending = match update {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
-    let outcome = alice.ingest(stale_self_remove).await.unwrap();
+    let outcome = alice.ingest(stale_self_remove).unwrap();
     assert!(
         matches!(
             outcome,
@@ -1217,13 +1205,7 @@ async fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
         None
     );
     clock.advance_ms(1_000);
-    assert!(
-        alice
-            .advance_convergence(&group_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(alice.advance_convergence(&group_id).unwrap().is_empty());
     assert!(alice.drain_auto_publish().is_empty());
     assert_eq!(
         alice
@@ -1245,7 +1227,7 @@ async fn stale_standalone_proposal_never_schedules_or_reenters_pending_state() {
 /// has authored a `Leave` proposal. Carol therefore cannot authenticate that
 /// proposal's sender until the competing parent arrives, which is the
 /// parent-dependent shape both tests below need.
-async fn carol_holding_a_parent_dependent_fork_proposal() -> (
+fn carol_holding_a_parent_dependent_fork_proposal() -> (
     Engine<SqliteAccountStorage>,
     SqliteAccountStorage,
     GroupId,
@@ -1258,8 +1240,8 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
     let (mut david, _david_storage) = build_with_storage(b"david-parent-dependent");
     let (mut eve, _eve_storage) = build_with_storage(b"eve-parent-dependent");
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "parent-dependent-proposal".into(),
@@ -1269,31 +1251,29 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes[0].clone()).await.unwrap();
-    join_raw(&mut carol, welcomes[1].clone()).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes[0].clone()).unwrap();
+    join_raw(&mut carol, welcomes[1].clone()).unwrap();
 
-    let david_kp = david.fresh_key_package().await.unwrap();
+    let david_kp = david.fresh_key_package().unwrap();
     let alice_invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![david_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (alice_commit, alice_pending) = match alice_invite {
         SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(alice_pending).await.unwrap();
+    alice.confirm_published(alice_pending).unwrap();
     carol
         .buffer_openmls_convergence_message_at(&group_id, alice_commit, 1_000)
         .expect("buffer alice branch commit");
@@ -1302,14 +1282,13 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
         .expect("settle alice branch and retain the epoch-one anchor");
     assert_eq!(carol.epoch(&group_id).unwrap().0, 2);
 
-    let eve_kp = eve.fresh_key_package().await.unwrap();
+    let eve_kp = eve.fresh_key_package().unwrap();
     let bob_invite = bob
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![eve_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (bob_commit, bob_pending, bob_welcomes) = match bob_invite {
         SendResult::GroupEvolution {
@@ -1320,7 +1299,7 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let bob_welcomes = seal_and_bind(&mut bob, &bob_welcomes);
-    bob.confirm_published(bob_pending).await.unwrap();
+    bob.confirm_published(bob_pending).unwrap();
     let eve_welcome = bob_welcomes
         .into_iter()
         .find(|welcome| {
@@ -1330,13 +1309,12 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
             )
         })
         .expect("bob welcome for eve");
-    join_raw(&mut eve, eve_welcome).await.unwrap();
+    join_raw(&mut eve, eve_welcome).unwrap();
 
     let fork_proposal = match eve
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::Proposal { msg } => msg,
@@ -1345,14 +1323,14 @@ async fn carol_holding_a_parent_dependent_fork_proposal() -> (
     (carol, carol_storage, group_id, fork_proposal, bob_commit)
 }
 
-#[tokio::test]
-async fn parent_dependent_proposal_waits_for_retained_fork_parent() {
+#[test]
+fn parent_dependent_proposal_waits_for_retained_fork_parent() {
     let (mut carol, carol_storage, group_id, fork_proposal, bob_commit) =
-        carol_holding_a_parent_dependent_fork_proposal().await;
+        carol_holding_a_parent_dependent_fork_proposal();
     let proposal_message_id = MessageId::new(sha2::Sha256::digest(&fork_proposal.payload).to_vec());
     let proposal_id = canonicalization_message_id(&fork_proposal);
 
-    let ingest_outcome = carol.ingest(fork_proposal).await.unwrap();
+    let ingest_outcome = carol.ingest(fork_proposal).unwrap();
     assert!(
         matches!(ingest_outcome, IngestOutcome::Buffered { .. }),
         "parent-dependent authentication must defer until the candidate parent arrives, got {ingest_outcome:?}"
@@ -1405,10 +1383,10 @@ async fn parent_dependent_proposal_waits_for_retained_fork_parent() {
 /// ingest does not retire the wrapper here then nothing does: the row would be
 /// re-peeled on every later publish-cycle replay while still holding whatever
 /// retry budget its lifecycle charges.
-#[tokio::test]
-async fn a_retained_wrapper_is_retired_when_its_proposal_waits_for_its_fork_parent() {
+#[test]
+fn a_retained_wrapper_is_retired_when_its_proposal_waits_for_its_fork_parent() {
     let (mut carol, carol_storage, group_id, fork_proposal, _bob_commit) =
-        carol_holding_a_parent_dependent_fork_proposal().await;
+        carol_holding_a_parent_dependent_fork_proposal();
 
     // Re-wrapped under a distinct transport id: wrapper and content are then
     // two rows, which is the only shape that has a wrapper to retire at all.
@@ -1428,14 +1406,13 @@ async fn a_retained_wrapper_is_retired_when_its_proposal_waits_for_its_fork_pare
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .expect("self-update stages")
     {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     assert!(matches!(
-        carol.ingest(wrapper.clone()).await.unwrap(),
+        carol.ingest(wrapper.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(
@@ -1445,7 +1422,7 @@ async fn a_retained_wrapper_is_retired_when_its_proposal_waits_for_its_fork_pare
 
     // The replay peels the retained row, fails sender authentication on the
     // still-missing fork parent, and hands the content to the pass.
-    carol.publish_failed(pending).await.unwrap();
+    carol.publish_failed(pending).unwrap();
 
     assert_eq!(
         carol_storage.get_message(&wrapper.id).unwrap().state,
@@ -1453,22 +1430,22 @@ async fn a_retained_wrapper_is_retired_when_its_proposal_waits_for_its_fork_pare
         "the seam that buffers the proposal owns retiring its wrapper"
     );
     assert!(matches!(
-        carol.ingest(wrapper).await.unwrap(),
+        carol.ingest(wrapper).unwrap(),
         IngestOutcome::Ignored {
             category: cgka_traits::ingest::InputRejectionCategory::Duplicate
         }
     ));
 }
 
-#[tokio::test]
-async fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_psk() {
+#[test]
+fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_psk() {
     // This classifier boundary covers pure SelfUpdate and repeated PSK
     // preparation. The real SelfRemove-only shape has its own test below.
     let (mut alice, alice_storage) = build_with_storage(b"alice");
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1479,13 +1456,12 @@ async fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_ps
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match create {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let crypto = new_crypto();
     let (mut group, signer) =
@@ -1534,8 +1510,8 @@ async fn ordinary_commit_allowlist_accepts_self_update_and_requires_admin_for_ps
     );
 }
 
-#[tokio::test]
-async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
+#[test]
+fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
     // spec/protocol-core/group-messaging.md:46-53 shape (b): a SelfRemove-only
     // commit that processes a pending SelfRemove proposal by reference is
     // allowed for non-admins. We drive the engine's real auto-commit (bob, a
@@ -1555,8 +1531,8 @@ async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
         .unwrap();
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1567,23 +1543,21 @@ async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome_bob = welcomes.remove(0);
-    join_raw(&mut bob, welcome_bob).await.unwrap();
+    join_raw(&mut bob, welcome_bob).unwrap();
 
     // Bob (non-admin) self-removes -> SelfRemove proposal.
     let leave = bob
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     let proposal = match leave {
         SendResult::Proposal { msg } => msg,
@@ -1596,7 +1570,7 @@ async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
         ..proposal
     };
     // Alice ingests bob's SelfRemove and schedules the deferred auto-commit.
-    let outcome = alice.ingest(routed).await.unwrap();
+    let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
     clock.advance_ms(
         alice
@@ -1604,7 +1578,7 @@ async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
             .unwrap()
             .unwrap(),
     );
-    let advanced = alice.advance_convergence(&group_id).await.unwrap();
+    let advanced = alice.advance_convergence(&group_id).unwrap();
     assert!(advanced.is_empty());
 
     // The staged commit on alice's group is a SelfRemove-only commit. The
@@ -1634,16 +1608,16 @@ async fn non_admin_commit_allowlist_accepts_self_remove_only_commit() {
     );
 }
 
-#[tokio::test]
-async fn own_selfremove_echo_is_ignored_without_auto_commit() {
+#[test]
+fn own_selfremove_echo_is_ignored_without_auto_commit() {
     // A locally sent SelfRemove returning as a transport echo is classified
     // OwnEcho before MLS/proposal policy. This checks that echo filter and no
     // auto-published commit, not auto_committer's we_are_target decision.
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "guards".into(),
@@ -1653,24 +1627,22 @@ async fn own_selfremove_echo_is_ignored_without_auto_commit() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcome_for_bob, _welcome_for_carol) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             (welcomes.remove(0), welcomes.remove(0))
         }
         _ => unreachable!(),
     };
-    join_raw(&mut bob, welcome_for_bob).await.unwrap();
+    join_raw(&mut bob, welcome_for_bob).unwrap();
 
     // Bob produces his own SelfRemove proposal.
     let proposal = match bob
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::Proposal { msg } => msg,
@@ -1686,7 +1658,7 @@ async fn own_selfremove_echo_is_ignored_without_auto_commit() {
         },
         ..proposal
     };
-    let outcome = bob.ingest(routed).await.unwrap();
+    let outcome = bob.ingest(routed).unwrap();
     assert!(
         matches!(
             outcome,
@@ -1706,13 +1678,13 @@ async fn own_selfremove_echo_is_ignored_without_auto_commit() {
 
 // Admin cannot self-remove when they are the only admin.
 
-#[tokio::test]
-async fn admin_cannot_self_remove_when_only_admin() {
+#[test]
+fn admin_cannot_self_remove_when_only_admin() {
     // Alice creates a group with Bob. Alice is sole admin by creator policy,
     // so her attempt to leave is rejected.
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "alone".into(),
@@ -1722,11 +1694,10 @@ async fn admin_cannot_self_remove_when_only_admin() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     match create {
         SendResult::GroupCreated { pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
         }
         _ => unreachable!(),
     }
@@ -1734,7 +1705,6 @@ async fn admin_cannot_self_remove_when_only_admin() {
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .err()
         .unwrap();
     match err {
@@ -1745,15 +1715,15 @@ async fn admin_cannot_self_remove_when_only_admin() {
     }
 }
 
-#[tokio::test]
-async fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
+#[test]
+fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
     // Self-demotion travels as an admin-policy component update, so MIP-03
     // §150 has to hold on that route too: the sole admin's demotion leaves
     // the group with no admin at all. The refusal is a policy verdict and must
     // name itself as one, not as a malformed payload.
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "sole-admin-self-demote".into(),
@@ -1763,11 +1733,10 @@ async fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     match create {
         SendResult::GroupCreated { pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     }
@@ -1782,7 +1751,6 @@ async fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
                 data: empty_admin_policy,
             }],
         })
-        .await
         .err()
         .unwrap();
     match err {
@@ -1793,16 +1761,16 @@ async fn sole_admin_emptying_the_admin_policy_is_refused_as_admin_depletion() {
     }
 }
 
-#[tokio::test]
-async fn admin_cannot_self_remove_even_when_co_admin_present() {
+#[test]
+fn admin_cannot_self_remove_even_when_co_admin_present() {
     // Alice creates a group with bob, bootstrapping bob as a co-admin.
     // The Marmot admin policy now requires admins to leave the admin set
     // before sending a SelfRemove proposal.
     let mut alice = build(b"alice");
     let mut bob = build(b"bob");
     let mut carol = build(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let bob_id = bob.self_id();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1813,24 +1781,21 @@ async fn admin_cannot_self_remove_even_when_co_admin_present() {
             app_components: vec![],
             initial_admins: vec![bob_id],
         })
-        .await
         .unwrap();
 
     let (welcome_for_bob, _welcome_for_carol) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             (welcomes.remove(0), welcomes.remove(0))
         }
         _ => unreachable!(),
     };
-    join_raw(&mut bob, welcome_for_bob).await.unwrap();
+    join_raw(&mut bob, welcome_for_bob).unwrap();
 
-    let res = alice
-        .send(SendIntent::Leave {
-            group_id: group_id.clone(),
-        })
-        .await;
+    let res = alice.send(SendIntent::Leave {
+        group_id: group_id.clone(),
+    });
     match res {
         Err(cgka_traits::EngineError::AdminCannotSelfRemove {
             group_id: err_group,
@@ -1841,8 +1806,8 @@ async fn admin_cannot_self_remove_even_when_co_admin_present() {
     }
 }
 
-#[tokio::test]
-async fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance() {
+#[test]
+fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance() {
     use cgka_traits::GroupLifecycleState;
     let (mut alice, _) = build_with_storage(b"alice");
     let mut bob = build(b"bob");
@@ -1851,17 +1816,16 @@ async fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance(
         .create_group(CreateGroupRequest {
             name: "authority demotion".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![bob_id.clone()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("founding commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let initial = alice.group_authority(&group_id).unwrap();
     assert!(initial.facts.is_admin);
     assert_eq!(initial.facts.admin_count, 2);
@@ -1877,7 +1841,6 @@ async fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance(
                     data: policy.clone(),
                 }],
             })
-            .await
             .unwrap();
         let SendResult::GroupEvolution { pending, .. } = sent else {
             panic!("admin update commit");
@@ -1890,14 +1853,14 @@ async fn compact_authority_tracks_self_demotion_only_after_canonical_acceptance(
         );
         assert_eq!(staged.facts.admin_count, 2);
         if accept {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             let committed = alice.group_authority(&group_id).unwrap();
             assert_eq!(committed.lifecycle, GroupLifecycleState::Stable);
             assert!(committed.facts.is_member);
             assert!(!committed.facts.is_admin);
             assert_eq!(committed.facts.admin_count, 1);
         } else {
-            alice.publish_failed(pending).await.unwrap();
+            alice.publish_failed(pending).unwrap();
             assert_eq!(alice.group_authority(&group_id).unwrap(), initial);
         }
     }

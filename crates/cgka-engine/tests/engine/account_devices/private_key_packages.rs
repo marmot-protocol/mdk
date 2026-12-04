@@ -69,8 +69,8 @@ fn private_durable_rows(
 
 /// A real failed second insertion must undo earlier stock changes, the first
 /// new record and both new private bundles, through encrypted file reopens.
-#[tokio::test]
-async fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
+#[test]
+fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_retry() {
     use cgka_traits::storage::StorageError;
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
     let directory = tempfile::tempdir().unwrap();
@@ -89,7 +89,7 @@ async fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_ret
         Box::new(MockPeeler),
         None,
     );
-    let public = phone.engine.fresh_key_package().await.unwrap();
+    let public = phone.engine.fresh_key_package().unwrap();
     assert_eq!(
         phone
             .engine
@@ -268,10 +268,10 @@ async fn failed_private_issuance_preserves_keys_and_stock_through_reopen_and_ret
     storage.close().unwrap();
 }
 
-#[tokio::test]
-async fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
+#[test]
+fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
     let mut phone = device(b"alice", true);
-    let public = phone.engine.fresh_key_package().await.unwrap();
+    let public = phone.engine.fresh_key_package().unwrap();
     assert_eq!(
         phone
             .engine
@@ -353,8 +353,8 @@ async fn private_key_packages_keep_their_keys_and_stay_out_of_the_inventory() {
     assert_eq!(phone.storage.stored_key_package_bundles().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn a_request_stops_earlier_records_counting_and_is_answered_once() {
+#[test]
+fn a_request_stops_earlier_records_counting_and_is_answered_once() {
     let mut phone = device(b"alice", true);
     phone
         .engine
@@ -415,8 +415,8 @@ async fn a_request_stops_earlier_records_counting_and_is_answered_once() {
 /// stops once the sibling holds the cap's worth of unexpired records; a
 /// request after that is answered with the newest ones it was given, handed
 /// over again (mdk#2628 D42), and only once.
-#[tokio::test]
-async fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
+#[test]
+fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
     let mut phone = device(b"alice", true);
     let want = cgka_engine::private_key_packages::MAX_PRIVATE_KEY_PACKAGE_WANT as usize;
     let cap = cgka_engine::private_key_packages::MAX_RETAINED_PRIVATE_KEY_PACKAGES;
@@ -492,8 +492,8 @@ async fn repeated_requests_keep_earlier_keys_up_to_the_cap() {
 
 /// When this client's capabilities change, what it issued before stops
 /// counting, so upkeep replaces it; the keys stay until used or expired.
-#[tokio::test]
-async fn outdated_private_key_packages_stop_counting() {
+#[test]
+fn outdated_private_key_packages_stop_counting() {
     let mut phone = device(b"alice", false);
     phone
         .engine
@@ -534,8 +534,8 @@ async fn outdated_private_key_packages_stop_counting() {
 /// A private KeyPackage joins only through a sibling Welcome from the device
 /// group. Whoever adds it with an ordinary Welcome, the device refuses it as
 /// not addressed to it and keeps its key.
-#[tokio::test]
-async fn an_ordinary_welcome_never_consumes_a_private_key_package() {
+#[test]
+fn an_ordinary_welcome_never_consumes_a_private_key_package() {
     let mut phone = device(b"alice", true);
     let mut bob = device(b"bob", true);
     phone
@@ -543,10 +543,10 @@ async fn an_ordinary_welcome_never_consumes_a_private_key_package() {
         .issue_private_key_packages(&SLOT, 1, None, NOW)
         .unwrap();
     let private = private_key_packages(&phone).remove(0);
-    let (_, welcomes) = create(&mut bob, vec![private], vec![]).await.unwrap();
+    let (_, welcomes) = create(&mut bob, vec![private], vec![]).unwrap();
 
     assert_eq!(
-        join_outcome(&mut phone, &welcomes[0]).await,
+        join_outcome(&mut phone, &welcomes[0]),
         refused(InputRejectionCategory::NotAddressedToThisDevice)
     );
     assert_eq!(phone.engine.issued_private_key_packages().unwrap().len(), 1);
@@ -569,7 +569,7 @@ fn sibling_welcome(
     }
 }
 
-async fn join_sibling(
+fn join_sibling(
     device: &mut Device,
     carrier: &[u8],
     welcome: &SiblingWelcome,
@@ -577,7 +577,6 @@ async fn join_sibling(
     device
         .engine
         .join_sibling_welcome(&hash_id(carrier), welcome, None)
-        .await
         .unwrap()
 }
 
@@ -586,8 +585,8 @@ async fn join_sibling(
 /// sibling Welcome only when it names that KeyPackage and the phone's slot,
 /// and the join deletes its record. A sibling Welcome consumes no other
 /// KeyPackage, and a used one never joins again.
-#[tokio::test]
-async fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_sender() {
+#[test]
+fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_sender() {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
     laptop
@@ -597,15 +596,13 @@ async fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_send
     let issued = laptop.engine.issued_private_key_packages().unwrap();
     let private = current(issued[0].key_package.clone());
     let reference = issued[0].key_package_ref.clone();
-    let (gid, welcomes) = create(&mut phone, vec![private.clone()], vec![])
-        .await
-        .unwrap();
+    let (gid, welcomes) = create(&mut phone, vec![private.clone()], vec![]).unwrap();
     let welcome = &welcomes[0];
 
     // A delivery, a sender the KeyPackage was not issued to and another ref
     // all leave it held, and the Welcome open.
     assert_eq!(
-        join_outcome(&mut laptop, welcome).await,
+        join_outcome(&mut laptop, welcome),
         refused(InputRejectionCategory::NotAddressedToThisDevice)
     );
     for (carrier, refusal) in [
@@ -619,7 +616,7 @@ async fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_send
         ),
     ] {
         assert_eq!(
-            join_sibling(&mut laptop, carrier, &refusal).await,
+            join_sibling(&mut laptop, carrier, &refusal),
             Settled(refused(InputRejectionCategory::NotAddressedToThisDevice))
         );
     }
@@ -643,7 +640,7 @@ async fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_send
     };
     let sibling = SiblingWelcome::decode(&sibling.encode().unwrap()).unwrap();
     assert_eq!(
-        join_sibling(&mut laptop, b"461", &sibling).await,
+        join_sibling(&mut laptop, b"461", &sibling),
         Settled(IngestOutcome::Processed)
     );
     assert!(laptop.engine.epoch(&gid).is_ok());
@@ -687,37 +684,35 @@ async fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_send
     // The same Welcome in another message is a duplicate, and another chat's
     // Welcome for the used KeyPackage finds no key.
     assert_eq!(
-        join_sibling(&mut laptop, b"461 again", &sibling).await,
+        join_sibling(&mut laptop, b"461 again", &sibling),
         Settled(refused(InputRejectionCategory::Duplicate))
     );
-    let (_, again) = create(&mut phone, vec![private], vec![]).await.unwrap();
+    let (_, again) = create(&mut phone, vec![private], vec![]).unwrap();
     assert_eq!(
         join_sibling(
             &mut laptop,
             b"used",
             &sibling_welcome(&again[0], SLOT, &reference)
-        )
-        .await,
+        ),
         Settled(refused(InputRejectionCategory::MissingWelcomeKeyPackage))
     );
 
     // A sibling Welcome for a published KeyPackage consumes nothing; its
     // delivery still joins.
-    let public = laptop.engine.fresh_key_package().await.unwrap();
+    let public = laptop.engine.fresh_key_package().unwrap();
     let public_ref =
         hex::decode(key_package_metadata(&public).unwrap().key_package_ref_hex).unwrap();
-    let (other, welcomes) = create(&mut phone, vec![public], vec![]).await.unwrap();
+    let (other, welcomes) = create(&mut phone, vec![public], vec![]).unwrap();
     assert_eq!(
         join_sibling(
             &mut laptop,
             b"public",
             &sibling_welcome(&welcomes[0], SLOT, &public_ref)
-        )
-        .await,
+        ),
         Settled(refused(InputRejectionCategory::NotAddressedToThisDevice))
     );
     assert_eq!(
-        join_outcome(&mut laptop, &welcomes[0]).await,
+        join_outcome(&mut laptop, &welcomes[0]),
         IngestOutcome::Processed
     );
     assert!(laptop.engine.epoch(&other).is_ok());
@@ -725,7 +720,7 @@ async fn a_sibling_welcome_joins_with_the_private_key_package_issued_to_its_send
 
 /// The phone removes the laptop from `gid` and invites it back with
 /// `key_package`: the removal commit and the laptop's new Welcome.
-async fn remove_and_add_back(
+fn remove_and_add_back(
     phone: &mut Device,
     laptop: &Device,
     gid: &GroupId,
@@ -738,8 +733,7 @@ async fn remove_and_add_back(
             leaf_signature_keys: vec![signature_key(laptop, gid)],
         },
         gid,
-    )
-    .await;
+    );
     let SendResult::GroupEvolution {
         welcomes, pending, ..
     } = phone
@@ -749,19 +743,18 @@ async fn remove_and_add_back(
             key_packages: vec![key_package],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
     };
     let welcomes = seal_and_bind(&mut phone.engine, &welcomes);
-    phone.engine.confirm_published(pending).await.unwrap();
+    phone.engine.confirm_published(pending).unwrap();
     (remove, welcomes.into_iter().next().unwrap())
 }
 
 /// The laptop takes in the commit removing it from `gid`.
-async fn remove_laptop(laptop: &mut Device, gid: &GroupId, remove: TransportMessage) {
-    laptop.engine.ingest(remove).await.unwrap();
+fn remove_laptop(laptop: &mut Device, gid: &GroupId, remove: TransportMessage) {
+    laptop.engine.ingest(remove).unwrap();
     laptop
         .engine
         .converge_stored_openmls_messages_at(gid, 1_000_000)
@@ -806,8 +799,8 @@ fn assert_held_wrote_nothing(
 /// held: it names the chat and writes nothing, however often it is tried.
 /// Once the copy reads removed, the same Welcome joins and consumes its
 /// KeyPackage, and another carrier of it is a duplicate.
-#[tokio::test]
-async fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
+#[test]
+fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
     laptop
@@ -816,18 +809,17 @@ async fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
         .unwrap();
     let issued = laptop.engine.issued_private_key_packages().unwrap();
     let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).await.unwrap();
+    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
     assert_eq!(
         join_sibling(
             &mut laptop,
             b"first",
             &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref)
-        )
-        .await,
+        ),
         Settled(IngestOutcome::Processed)
     );
 
-    let (remove, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1)).await;
+    let (remove, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
     let original = phone.storage.invitation_admission(&gid).unwrap().unwrap();
     let sibling = SiblingWelcome {
         invitation_generation: Some(original.generation),
@@ -837,7 +829,7 @@ async fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
     let keys = laptop.storage.stored_key_package_bundles().unwrap().len();
     for _ in 0..2 {
         assert_eq!(
-            join_sibling(&mut laptop, b"held", &sibling).await,
+            join_sibling(&mut laptop, b"held", &sibling),
             SiblingWelcomeJoin::Held {
                 group_id: gid.clone()
             }
@@ -846,9 +838,9 @@ async fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
         assert!(laptop.storage.invitation_admission(&gid).unwrap().is_none());
     }
 
-    remove_laptop(&mut laptop, &gid, remove).await;
+    remove_laptop(&mut laptop, &gid, remove);
     assert_eq!(
-        join_sibling(&mut laptop, b"held", &sibling).await,
+        join_sibling(&mut laptop, b"held", &sibling),
         Settled(IngestOutcome::Processed)
     );
     assert!(!laptop.engine.group_record(&gid).unwrap().removed);
@@ -882,15 +874,15 @@ async fn a_sibling_welcome_into_a_chat_still_held_waits_for_its_removal() {
             .is_empty()
     );
     assert_eq!(
-        join_sibling(&mut laptop, b"another carrier", &sibling).await,
+        join_sibling(&mut laptop, b"another carrier", &sibling),
         Settled(refused(InputRejectionCategory::Duplicate))
     );
 }
 
 /// A copy branch selection found unrecoverable lets go of a held sibling
 /// Welcome too: it joins as the repair, as any valid Welcome does.
-#[tokio::test]
-async fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
+#[test]
+fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
     laptop
@@ -899,17 +891,16 @@ async fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
         .unwrap();
     let issued = laptop.engine.issued_private_key_packages().unwrap();
     let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).await.unwrap();
+    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
     join_sibling(
         &mut laptop,
         b"first",
         &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref),
-    )
-    .await;
-    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1)).await;
+    );
+    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
     let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
     assert_eq!(
-        join_sibling(&mut laptop, b"held", &sibling).await,
+        join_sibling(&mut laptop, b"held", &sibling),
         SiblingWelcomeJoin::Held {
             group_id: gid.clone()
         }
@@ -919,7 +910,7 @@ async fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
     record.unrecoverable = true;
     laptop.storage.put_group(&record).unwrap();
     assert_eq!(
-        join_sibling(&mut laptop, b"held", &sibling).await,
+        join_sibling(&mut laptop, b"held", &sibling),
         Settled(IngestOutcome::Processed)
     );
     let record = laptop.engine.group_record(&gid).unwrap();
@@ -934,8 +925,8 @@ async fn a_held_sibling_welcome_joins_a_chat_whose_copy_is_unrecoverable() {
 /// no later than the laptop forgot the chat is refused for that carrier
 /// alone, its KeyPackage still issued, so the same Welcome sent again in a
 /// carrier dated after the forget joins.
-#[tokio::test]
-async fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
+#[test]
+fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
     laptop
@@ -944,14 +935,13 @@ async fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() 
         .unwrap();
     let issued = laptop.engine.issued_private_key_packages().unwrap();
     let private = |index: usize| current(issued[index].key_package.clone());
-    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).await.unwrap();
+    let (gid, welcomes) = create(&mut phone, vec![private(0)], vec![]).unwrap();
     join_sibling(
         &mut laptop,
         b"first",
         &sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref),
-    )
-    .await;
-    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1)).await;
+    );
+    let (_, welcome) = remove_and_add_back(&mut phone, &laptop, &gid, private(1));
     let sibling = sibling_welcome(&welcome, SLOT, &issued[1].key_package_ref);
     assert!(laptop.engine.forget_group_local(&gid).unwrap());
     let cutoff = laptop
@@ -964,7 +954,6 @@ async fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() 
         laptop
             .engine
             .join_sibling_welcome(&hash_id(b"before"), &sibling, Some(cutoff))
-            .await
             .unwrap(),
         Settled(refused(InputRejectionCategory::InvalidEncoding))
     );
@@ -980,7 +969,6 @@ async fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() 
         laptop
             .engine
             .join_sibling_welcome(&hash_id(b"after"), &sibling, Some(Timestamp(cutoff.0 + 1)))
-            .await
             .unwrap(),
         Settled(IngestOutcome::Processed)
     );
@@ -994,8 +982,8 @@ async fn a_sibling_welcome_carried_before_a_forget_joins_from_a_later_carrier() 
 /// of its own account's, so a join counts it only from a Welcome its own
 /// account authored; one relaying another account's Commit forwards nothing
 /// (mdk#3546).
-#[tokio::test]
-async fn a_sibling_welcome_another_account_authored_forwards_nothing() {
+#[test]
+fn a_sibling_welcome_another_account_authored_forwards_nothing() {
     let mut bob = device(b"bob", true);
     let mut laptop = device(b"alice", true);
     laptop
@@ -1008,7 +996,6 @@ async fn a_sibling_welcome_another_account_authored_forwards_nothing() {
         vec![current(issued[0].key_package.clone())],
         vec![],
     )
-    .await
     .unwrap();
     let sibling = SiblingWelcome {
         forwarded: ForwardedInvitation {
@@ -1018,7 +1005,7 @@ async fn a_sibling_welcome_another_account_authored_forwards_nothing() {
         ..sibling_welcome(&welcomes[0], SLOT, &issued[0].key_package_ref)
     };
     assert_eq!(
-        join_sibling(&mut laptop, b"relayed", &sibling).await,
+        join_sibling(&mut laptop, b"relayed", &sibling),
         Settled(IngestOutcome::Processed)
     );
     assert!(
@@ -1037,12 +1024,12 @@ async fn a_sibling_welcome_another_account_authored_forwards_nothing() {
 }
 
 /// A sibling Welcome decodes only from its exact encoding.
-#[tokio::test]
-async fn a_sibling_welcome_decodes_only_its_exact_encoding() {
+#[test]
+fn a_sibling_welcome_decodes_only_its_exact_encoding() {
     let mut phone = device(b"alice", true);
     let mut laptop = device(b"alice", true);
-    let public = laptop.engine.fresh_key_package().await.unwrap();
-    let (_, welcomes) = create(&mut phone, vec![public], vec![]).await.unwrap();
+    let public = laptop.engine.fresh_key_package().unwrap();
+    let (_, welcomes) = create(&mut phone, vec![public], vec![]).unwrap();
     let sibling = SiblingWelcome {
         relays: vec!["wss://one".into(), "wss://two".into()],
         ..sibling_welcome(&welcomes[0], SLOT, &[1; 32])
@@ -1139,7 +1126,7 @@ async fn a_sibling_welcome_decodes_only_its_exact_encoding() {
     for refused in [&bytes[..bytes.len() - 1], &trailing, &version, &bytes[..65]] {
         assert_serialize_error(SiblingWelcome::decode(refused), "invalid sibling Welcome");
     }
-    let not_welcome = not_a_welcome(&mut laptop).await;
+    let not_welcome = not_a_welcome(&mut laptop);
     for (refused, reason) in [
         (
             SiblingWelcome {
@@ -1274,21 +1261,15 @@ async fn a_sibling_welcome_decodes_only_its_exact_encoding() {
 }
 
 /// A KeyPackage's bytes, which are no Welcome.
-async fn not_a_welcome(device: &mut Device) -> Vec<u8> {
-    device
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap()
-        .bytes()
-        .to_vec()
+fn not_a_welcome(device: &mut Device) -> Vec<u8> {
+    device.engine.fresh_key_package().unwrap().bytes().to_vec()
 }
 
-#[tokio::test]
-async fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
+#[test]
+fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
     let mut phone = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    let phone_public = phone.engine.fresh_key_package().await.unwrap();
+    let phone_public = phone.engine.fresh_key_package().unwrap();
     phone
         .engine
         .issue_private_key_packages(&SLOT, 2, None, NOW)
@@ -1370,10 +1351,8 @@ async fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
         PrivateKeyPackageHandOff::decode(&wire(&twenty_one)),
         "invalid private KeyPackage hand-off",
     );
-    let bob_key_package = bob.engine.fresh_key_package().await.unwrap();
-    let (_, welcomes) = create(&mut phone, vec![bob_key_package], vec![])
-        .await
-        .unwrap();
+    let bob_key_package = bob.engine.fresh_key_package().unwrap();
+    let (_, welcomes) = create(&mut phone, vec![bob_key_package], vec![]).unwrap();
     assert_serialize_error(
         PrivateKeyPackageHandOff::decode(&wire(&welcomes[0].payload)),
         "invalid private KeyPackage hand-off",
@@ -1384,23 +1363,23 @@ async fn a_hand_off_round_trips_and_takes_no_untagged_key_package() {
 /// as the issuer's slot, so a hand-off from that slot takes it and one in
 /// another slot's name does not. Another account, expiry and a last-resort
 /// KeyPackage are still refused.
-#[tokio::test]
-async fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
+#[test]
+fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
     use super::device_roster::{phone_and_laptop, roster_of, slot};
     use super::device_tag::{hold_slot, set_own_key};
 
-    let (mut phone, mut laptop, gid) = phone_and_laptop().await;
+    let (mut phone, mut laptop, gid) = phone_and_laptop();
     hold_slot(&laptop, slot(2));
     laptop
         .engine
         .set_device_tag_group(Some(gid.clone()))
         .unwrap();
-    set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]).await;
+    set_own_key(&mut laptop, slot(2), &gid, &mut [&mut phone]);
     laptop
         .engine
         .issue_private_key_packages(&slot(1), 2, None, NOW)
         .unwrap();
-    let laptop_public = laptop.engine.fresh_key_package().await.unwrap();
+    let laptop_public = laptop.engine.fresh_key_package().unwrap();
     let roster = roster_of(&phone, &gid);
     let alice = phone.engine.self_id();
     let bob = device(b"bob", true).engine.self_id();
@@ -1444,8 +1423,8 @@ async fn a_hand_off_takes_key_packages_tagged_as_its_sender() {
 /// held ones cannot serve only while the sibling's leaf in the device group
 /// advertises what that chat requires (mdk#2883). A sibling whose client
 /// lacks a required component would only issue more that lack it.
-#[tokio::test]
-async fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve_a_chat() {
+#[test]
+fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve_a_chat() {
     use super::device_roster::{roster_device, roster_of, slot};
     use super::tagged_siblings::tag_devices;
     use cgka_traits::app_components::{
@@ -1473,7 +1452,7 @@ async fn a_siblings_device_group_leaf_tells_whether_its_key_packages_could_serve
         storage,
     };
     // The laptop's client does not support message retention.
-    let (phone, others, device_group) = tag_devices(vec![phone, roster_device(b"alice")]).await;
+    let (phone, others, device_group) = tag_devices(vec![phone, roster_device(b"alice")]);
     let laptop = &others[0];
     let requirements = |components: Vec<AppComponentData>| {
         phone

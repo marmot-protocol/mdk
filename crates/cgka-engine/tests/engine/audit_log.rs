@@ -204,8 +204,8 @@ fn synthetic_welcome_for(recipient: MemberId, msg_id_byte: u8) -> TransportMessa
     }
 }
 
-#[tokio::test]
-async fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
+#[test]
+fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("audit.jsonl");
     let recorder = JsonlRecorder::open(&path, "test-engine-abc".to_string()).unwrap();
@@ -227,7 +227,7 @@ async fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     let foreign = MemberId::new(vec![0x33; 32]);
     let msg = synthetic_welcome_for(foreign, 0xaa);
     let expected_id = hex::encode(msg.id.as_slice());
-    let outcome = engine.ingest(msg).await.expect("ingest");
+    let outcome = engine.ingest(msg).expect("ingest");
     assert!(
         matches!(
             outcome,
@@ -315,8 +315,8 @@ async fn audit_log_records_ingest_entry_and_outcome_via_jsonl() {
     );
 }
 
-#[tokio::test]
-async fn epoch_confirmed_inherits_operation_human_action() {
+#[test]
+fn epoch_confirmed_inherits_operation_human_action() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("audit.jsonl");
     let recorder = JsonlRecorder::open(&path, "test-engine-epoch".to_string()).unwrap();
@@ -353,12 +353,11 @@ async fn epoch_confirmed_inherits_operation_human_action() {
             },
             Some(audit_context),
         )
-        .await
         .expect("create group");
     let SendResult::GroupCreated { pending, .. } = send_result else {
         panic!("expected GroupCreated send result");
     };
-    engine.confirm_published(pending).await.expect("confirm");
+    engine.confirm_published(pending).expect("confirm");
     drop(engine);
 
     let events: Vec<AuditEvent> = std::fs::read_to_string(&path)
@@ -418,8 +417,8 @@ async fn epoch_confirmed_inherits_operation_human_action() {
     assert_eq!(state_human_action.origin, "local_user");
 }
 
-#[tokio::test]
-async fn audit_log_records_transport_received_before_ingest_entry() {
+#[test]
+fn audit_log_records_transport_received_before_ingest_entry() {
     // Requirement #8: when the transport layer supplies a wire envelope, the
     // engine records a `transport_received` row carrying it before `ingest_entry`
     // for the same message.
@@ -462,7 +461,6 @@ async fn audit_log_records_transport_received_before_ingest_entry() {
     };
     engine
         .ingest_with_audit_context(&msg, Some(transport_context))
-        .await
         .expect("ingest");
     drop(engine);
 
@@ -510,8 +508,8 @@ async fn audit_log_records_transport_received_before_ingest_entry() {
     }
 }
 
-#[tokio::test]
-async fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
+#[test]
+fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
     use cgka_engine::engine::AuditedIngest;
     use cgka_traits::ingest::InputRejectionCategory;
 
@@ -523,10 +521,9 @@ async fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
         current_profile_engine(b"inbox-receiver", Box::new(StubPeeler), Some(&audit));
     let mut messages = Vec::new();
     for _ in 0..2 {
-        let key_package = receiver.fresh_key_package().await.unwrap();
+        let key_package = receiver.fresh_key_package().unwrap();
         let (_, SendResult::FoundingGroupCreated { welcomes }) = sender
             .create_group(group_request(vec![key_package]))
-            .await
             .unwrap()
         else {
             panic!("expected a founding Welcome");
@@ -574,7 +571,6 @@ async fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
     for (msg, transport, _) in &deliveries {
         let AuditedIngest::InboxSealed(continuation) = receiver
             .begin_ingest_with_audit_context(msg, Some(transport.clone()))
-            .await
             .unwrap()
         else {
             panic!("expected the delivery to wait for unseal");
@@ -584,13 +580,12 @@ async fn overlapping_inbox_ingests_keep_each_deliveries_audit_context() {
     for (continuation, (msg, _, expected)) in pending.into_iter().zip(&deliveries) {
         let outcome = receiver
             .ingest_unsealed_with_audit_context(continuation, Ok(raw_unseal(msg)))
-            .await
             .unwrap();
         assert_eq!(&outcome, expected);
     }
     let replay = provenance(first, "wss://four.example");
     assert!(matches!(
-        receiver.begin_ingest_with_audit_context(first, Some(replay.clone())).await.unwrap(),
+        receiver.begin_ingest_with_audit_context(first, Some(replay.clone())).unwrap(),
         AuditedIngest::Complete(outcome) if outcome == duplicate
     ));
     drop(receiver);
@@ -690,8 +685,8 @@ fn group_delivery_context(msg: &TransportMessage, group_id: &GroupId) -> AuditTr
 /// A relay replay of a message the engine already processed or sent records
 /// only its outcome row, which keeps the delivery's transport context. A
 /// message ingest works on keeps its full evidence, entry first (mdk#3300).
-#[tokio::test]
-async fn ignored_replays_record_only_their_outcome() {
+#[test]
+fn ignored_replays_record_only_their_outcome() {
     use cgka_traits::SendIntent;
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::ingest::InputRejectionCategory;
@@ -727,18 +722,17 @@ async fn ignored_replays_record_only_their_outcome() {
     .unwrap();
     let mut alice = build(b"replay-alice", None);
     let mut bob = build(b"replay-bob", Some(recorder));
-    let bob_key_package = bob.fresh_key_package().await.unwrap();
+    let bob_key_package = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(group_request(vec![bob_key_package]))
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("expected group creation");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
-    let send = async |engine: &mut Engine<SqliteAccountStorage>, body: &str| {
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
+    let send = |engine: &mut Engine<SqliteAccountStorage>, body: &str| {
         let payload = MarmotAppEvent::new(
             hex::encode(engine.self_id().as_slice()),
             1_700_000_000,
@@ -755,7 +749,6 @@ async fn ignored_replays_record_only_their_outcome() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         else {
             panic!("expected application message");
@@ -767,8 +760,8 @@ async fn ignored_replays_record_only_their_outcome() {
             ..msg
         }
     };
-    let peer = send(&mut alice, "from alice").await;
-    let own = send(&mut bob, "from bob").await;
+    let peer = send(&mut alice, "from alice");
+    let own = send(&mut bob, "from bob");
     for (msg, expected) in [
         (&peer, None),
         (&peer, Some(InputRejectionCategory::Duplicate)),
@@ -776,7 +769,6 @@ async fn ignored_replays_record_only_their_outcome() {
     ] {
         let outcome = bob
             .ingest_with_audit_context(msg, Some(group_delivery_context(msg, &group_id)))
-            .await
             .unwrap();
         match expected {
             None => assert!(matches!(outcome, IngestOutcome::Processed), "{outcome:?}"),
@@ -849,8 +841,8 @@ async fn ignored_replays_record_only_their_outcome() {
 
 /// Queued logical sends retain their audit identity when a fresh engine prepares
 /// their wire artifacts, without representing queue IDs as published messages.
-#[tokio::test]
-async fn queued_application_audit_correlates_preparation_after_restart() {
+#[test]
+fn queued_application_audit_correlates_preparation_after_restart() {
     use cgka_traits::{MarmotAppEvent, SendIntent};
     use marmot_forensics::v5::{BuildProfile, Platform, Producer, Record};
     use storage_sqlite::SqlCipherKey;
@@ -893,19 +885,17 @@ async fn queued_application_audit_correlates_preparation_after_restart() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("expected legacy group creation");
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     let first = MarmotAppEvent::new(hex::encode(&identity), 1, 9, vec![], "private-first");
     let second = MarmotAppEvent::new(hex::encode(&identity), 2, 9, vec![], "private-second");
     for event in [&first, &second] {
         assert!(matches!(
             engine
                 .queue_app_message(group_id.clone(), event.encode().unwrap())
-                .await
                 .unwrap(),
             SendResult::Queued { .. }
         ));
@@ -915,7 +905,6 @@ async fn queued_application_audit_correlates_preparation_after_restart() {
     engine.hydrate_all_stored_groups().unwrap();
     let prepared = engine
         .converge_and_drain_queued_outbound_intents(&group_id, u64::MAX / 2)
-        .await
         .unwrap();
     assert_eq!(prepared.len(), 2, "both retained sends must prepare");
     let wire_ids: Vec<_> = prepared
@@ -935,17 +924,14 @@ async fn queued_application_audit_correlates_preparation_after_restart() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     assert!(matches!(
-        engine
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload: b"malformed-private-fixture".to_vec(),
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .await,
+        engine.send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: b"malformed-private-fixture".to_vec(),
+            expected_epoch: None,
+            only_to_members: None,
+        }),
         Err(cgka_traits::EngineError::InvalidAppMessagePayload(_))
     ));
     drop(engine);
@@ -1039,8 +1025,8 @@ async fn queued_application_audit_correlates_preparation_after_restart() {
 /// On a completed creation the operation context still covers every row up to
 /// and including the trailing `group_context` row, which is recorded without a
 /// context of its own after the outcome, and nothing after the call returns.
-#[tokio::test]
-async fn completed_group_creation_keeps_its_context_until_it_returns() {
+#[test]
+fn completed_group_creation_keeps_its_context_until_it_returns() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("audit.jsonl");
     let audit = jsonl_audit(&path, "test-engine-completed-create");
@@ -1051,7 +1037,6 @@ async fn completed_group_creation_keeps_its_context_until_it_returns() {
             group_request(vec![]),
             Some(human_action_context("create_group")),
         )
-        .await
         .expect("create group");
     record_context_free_rows(&engine, &audit);
     drop((engine, audit));

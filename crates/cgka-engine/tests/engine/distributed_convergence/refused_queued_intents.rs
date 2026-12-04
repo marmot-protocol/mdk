@@ -12,7 +12,7 @@ use cgka_traits::app_event::MARMOT_APP_EVENT_KIND_AGENT_STREAM_START;
 
 /// Alice's confirmed Commit that leaves only alice an admin, routed for
 /// delivery to carol.
-async fn alice_demotes_carol(
+fn alice_demotes_carol(
     alice: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
 ) -> TransportMessage {
@@ -24,10 +24,9 @@ async fn alice_demotes_carol(
                 data: encode_admin_policy_for_test(&[alice.self_id()]),
             }],
         })
-        .await
         .unwrap();
     let (commit, pending) = evolution(result);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     route(commit, group_id)
 }
 
@@ -62,25 +61,23 @@ impl DemotedDrain {
 
 /// Carol queues `intent` behind alice's unsettled demotion of her, then a
 /// self-update behind it, and drains three times. Every drain must succeed.
-async fn drain_after_demotion(intent: impl FnOnce(&GroupId) -> SendIntent) -> DemotedDrain {
+fn drain_after_demotion(intent: impl FnOnce(&GroupId) -> SendIntent) -> DemotedDrain {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, carol_storage) = build_client(b"carol");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "refused-queued").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "refused-queued");
 
-    let demotion = alice_demotes_carol(&mut alice, &group_id).await;
+    let demotion = alice_demotes_carol(&mut alice, &group_id);
     assert!(matches!(
-        carol.ingest(demotion).await.unwrap(),
+        carol.ingest(demotion).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
-    let intent_id = match carol.send(intent(&group_id)).await {
+    let intent_id = match carol.send(intent(&group_id)) {
         Ok(SendResult::Queued { intent_id, .. }) => intent_id,
         other => panic!("the change waits for the demotion to settle: {other:?}"),
     };
-    let queued = carol
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .await;
+    let queued = carol.send(SendIntent::SelfUpdate {
+        group_id: group_id.clone(),
+    });
     assert!(
         matches!(queued, Ok(SendResult::Queued { .. })),
         "{queued:?}"
@@ -93,7 +90,6 @@ async fn drain_after_demotion(intent: impl FnOnce(&GroupId) -> SendIntent) -> De
         drained.extend(
             carol
                 .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000 + pass * 1_000)
-                .await
                 .expect("a refused queued intent must not fail the drain"),
         );
         events.extend(carol.drain_events());
@@ -151,24 +147,22 @@ fn assert_refused_and_retired(drain: &DemotedDrain, intent_kind: &str) {
     );
 }
 
-#[tokio::test]
-async fn a_queued_rename_refused_after_demotion_is_retired_and_never_prepared_again() {
+#[test]
+fn a_queued_rename_refused_after_demotion_is_retired_and_never_prepared_again() {
     let mut drain = drain_after_demotion(|group_id| SendIntent::UpdateGroupData {
         group_id: group_id.clone(),
         name: Some("renamed by a demoted admin".into()),
         description: None,
-    })
-    .await;
+    });
     assert_refused_and_retired(&drain, "update_group_data");
 
     let (_, pending) = evolution(drain.drained.remove(0));
-    drain.carol.confirm_published(pending).await.unwrap();
+    drain.carol.confirm_published(pending).unwrap();
     assert!(drain.queued().is_empty());
     for pass in 0..2 {
         let again = drain
             .carol
             .converge_and_drain_queued_outbound_intents(&drain.group_id, 2_000_000 + pass)
-            .await
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
     }
@@ -187,41 +181,38 @@ async fn a_queued_rename_refused_after_demotion_is_retired_and_never_prepared_ag
     );
 }
 
-#[tokio::test]
-async fn a_queued_invite_refused_after_demotion_is_retired() {
+#[test]
+fn a_queued_invite_refused_after_demotion_is_retired() {
     let (mut dave, _dave_storage) = build_client(b"dave");
-    let dave_kp = dave.fresh_key_package().await.unwrap();
+    let dave_kp = dave.fresh_key_package().unwrap();
     let drain = drain_after_demotion(|group_id| SendIntent::Invite {
         group_id: group_id.clone(),
         key_packages: vec![dave_kp],
         initial_admins: vec![],
-    })
-    .await;
+    });
     assert_refused_and_retired(&drain, "invite");
 }
 
-#[tokio::test]
-async fn a_queued_removal_refused_after_demotion_is_retired() {
+#[test]
+fn a_queued_removal_refused_after_demotion_is_retired() {
     let alice_id = build_client(b"alice").0.self_id();
     let drain = drain_after_demotion(|group_id| SendIntent::RemoveMembers {
         group_id: group_id.clone(),
         members: vec![alice_id],
-    })
-    .await;
+    });
     assert_refused_and_retired(&drain, "remove_members");
 }
 
-#[tokio::test]
-async fn a_queued_enable_disbanding_refused_after_demotion_is_retired() {
+#[test]
+fn a_queued_enable_disbanding_refused_after_demotion_is_retired() {
     let drain = drain_after_demotion(|group_id| SendIntent::EnableDisbanding {
         group_id: group_id.clone(),
-    })
-    .await;
+    });
     assert_refused_and_retired(&drain, "enable_disbanding");
 }
 
-#[tokio::test]
-async fn a_queued_admin_policy_edit_refused_after_demotion_is_retired() {
+#[test]
+fn a_queued_admin_policy_edit_refused_after_demotion_is_retired() {
     let carol_id = build_client(b"carol").0.self_id();
     let drain = drain_after_demotion(|group_id| SendIntent::UpdateAppComponents {
         group_id: group_id.clone(),
@@ -229,39 +220,36 @@ async fn a_queued_admin_policy_edit_refused_after_demotion_is_retired() {
             component_id: GROUP_ADMIN_POLICY_COMPONENT_ID,
             data: encode_admin_policy_for_test(&[carol_id]),
         }],
-    })
-    .await;
+    });
     assert_refused_and_retired(&drain, "update_app_components");
 }
 
 /// An Invite whose KeyPackage a direct send would refuse is refused when sent
 /// during convergence, not queued: the sender is answered at once, as from a
 /// direct send, rather than by a later refusal announcement.
-#[tokio::test]
-async fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
+#[test]
+fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queued() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
     let (mut dave, _dave_storage) = build_client(b"dave");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "bad-key-package").await;
-    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "bad-key-package");
+    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
     assert!(matches!(
-        carol.ingest(rename).await.unwrap(),
+        carol.ingest(rename).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 
-    let valid_key_package = dave.fresh_key_package().await.unwrap();
+    let valid_key_package = dave.fresh_key_package().unwrap();
     let mut key_package = valid_key_package.clone();
     // The KeyPackage's signature is its last field.
     *key_package.bytes.last_mut().unwrap() ^= 0x01;
-    let sent = carol
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![key_package],
-            initial_admins: vec![],
-        })
-        .await;
+    let sent = carol.send(SendIntent::Invite {
+        group_id: group_id.clone(),
+        key_packages: vec![key_package],
+        initial_admins: vec![],
+    });
     assert!(
         matches!(&sent, Err(cgka_traits::error::EngineError::Backend(reason)) if reason.starts_with("key_package validate:")),
         "{sent:?}"
@@ -279,7 +267,6 @@ async fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queu
             key_packages: vec![valid_key_package],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(valid, SendResult::Queued { .. }), "{valid:?}");
     assert_eq!(
@@ -294,16 +281,16 @@ async fn an_invite_with_a_bad_key_package_signature_is_refused_before_it_is_queu
 /// A retired agent stream start (kind 1200) queued before an upgrade is
 /// retired at drain, never published (agent-text-stream-quic-v1.md,
 /// "Retirement"), and the chat queued behind it still goes out.
-#[tokio::test]
-async fn a_queued_retired_stream_start_is_retired_not_published() {
+#[test]
+fn a_queued_retired_stream_start_is_retired_not_published() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let carol_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut carol = build_client_with_storage_and_clock(b"carol", carol_storage.clone(), clock);
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "stream-start").await;
-    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "stream-start");
+    let rename = alice_rename_commit(&mut alice, &group_id, "unsettled");
     assert!(matches!(
-        carol.ingest(rename).await.unwrap(),
+        carol.ingest(rename).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
 
@@ -317,15 +304,12 @@ async fn a_queued_retired_stream_start_is_retired_not_published() {
             MarmotAppEvent::new(carol_hex.clone(), created_at, kind, vec![], "x".to_owned())
                 .encode()
                 .unwrap();
-        match carol
-            .send(SendIntent::AppMessage {
-                group_id: group_id.clone(),
-                payload,
-                expected_epoch: None,
-                only_to_members: None,
-            })
-            .await
-        {
+        match carol.send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload,
+            expected_epoch: None,
+            only_to_members: None,
+        }) {
             Ok(SendResult::Queued { intent_id, .. }) => intent_ids.push(intent_id),
             other => panic!("the send waits for the rename to settle: {other:?}"),
         }
@@ -334,7 +318,6 @@ async fn a_queued_retired_stream_start_is_retired_not_published() {
 
     let drained = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let events = carol.drain_events();
 
@@ -363,12 +346,12 @@ async fn a_queued_retired_stream_start_is_retired_not_published() {
 /// new member: one queued in the offline outbox before the Add arrived, and
 /// one sent while the Add was unsettled. One that lists the new member still
 /// goes out, and a direct send is refused the same way.
-#[tokio::test]
-async fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
+#[test]
+fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() {
     let (mut alice, _alice_storage) = build_client(b"alice");
     let (mut carol, carol_storage) = build_client(b"carol");
     let (mut dave, _dave_storage) = build_client(b"dave");
-    let group_id = create_reservation_test_group(&mut alice, &mut carol, "only-to-members").await;
+    let group_id = create_reservation_test_group(&mut alice, &mut carol, "only-to-members");
     let carol_hex = hex::encode(carol.self_id().as_slice());
     let members = vec![alice.self_id(), carol.self_id()];
     let payload = |created_at| {
@@ -394,17 +377,13 @@ async fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() 
     };
 
     let outbox_payload = payload(1_700_000_000);
-    let outbox_intent = queued(
-        carol
-            .queue_app_message_with_audit_context(
-                group_id.clone(),
-                outbox_payload,
-                Some(members.clone()),
-                None,
-            )
-            .await,
-    );
-    let dave_kp = dave.fresh_key_package().await.unwrap();
+    let outbox_intent = queued(carol.queue_app_message_with_audit_context(
+        group_id.clone(),
+        outbox_payload,
+        Some(members.clone()),
+        None,
+    ));
+    let dave_kp = dave.fresh_key_package().unwrap();
     let (add, pending) = evolution(
         alice
             .send(SendIntent::Invite {
@@ -412,30 +391,24 @@ async fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() 
                 key_packages: vec![dave_kp],
                 initial_admins: vec![],
             })
-            .await
             .unwrap(),
     );
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert!(matches!(
-        carol.ingest(route(add, &group_id)).await.unwrap(),
+        carol.ingest(route(add, &group_id)).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let sent_payload = payload(1_700_000_001);
-    let sent_intent = queued(carol.send(message(sent_payload, members.clone())).await);
+    let sent_intent = queued(carol.send(message(sent_payload, members.clone())));
     let for_dave = payload(1_700_000_002);
-    queued(
-        carol
-            .send(message(
-                for_dave,
-                vec![alice.self_id(), carol.self_id(), dave.self_id()],
-            ))
-            .await,
-    );
+    queued(carol.send(message(
+        for_dave,
+        vec![alice.self_id(), carol.self_id(), dave.self_id()],
+    )));
     carol.drain_events();
 
     let drained = carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let events = carol.drain_events();
 
@@ -470,7 +443,7 @@ async fn a_queued_message_not_for_a_new_member_is_refused_once_the_add_merges() 
 
     let direct = payload(1_700_000_003);
     assert!(matches!(
-        carol.send(message(direct, members)).await,
+        carol.send(message(direct, members)),
         Err(cgka_traits::error::EngineError::AppMessageNewMembers)
     ));
 }

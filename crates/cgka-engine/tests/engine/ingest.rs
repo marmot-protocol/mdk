@@ -411,8 +411,8 @@ fn app_content(payload: &[u8]) -> Vec<u8> {
         .into_bytes()
 }
 
-#[tokio::test]
-async fn send_app_message_passes_retention_metadata_to_peeler() {
+#[test]
+fn send_app_message_passes_retention_metadata_to_peeler() {
     let seen_metadata = Arc::new(Mutex::new(Vec::new()));
     let mut supported = default_group_components();
     supported.insert(GROUP_MESSAGE_RETENTION_COMPONENT_ID);
@@ -440,13 +440,12 @@ async fn send_app_message_passes_retention_metadata_to_peeler() {
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match created {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("unexpected create result: {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let payload = app_payload_for(&alice, b"expiring hello");
     let sent = alice
@@ -456,7 +455,6 @@ async fn send_app_message_passes_retention_metadata_to_peeler() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
     assert!(matches!(sent, SendResult::ApplicationMessage { .. }));
 
@@ -480,8 +478,8 @@ async fn send_app_message_passes_retention_metadata_to_peeler() {
 /// the disband-tombstone branch in `ingest_group_message_from_sweep` calls
 /// `put_ingress_dedup_marker` and does *not* set this flag, so its redelivery
 /// short-circuits to `Ignored { Duplicate }` instead.
-#[tokio::test]
-async fn ingest_unknown_group_message_leaves_the_object_unpersisted() {
+#[test]
+fn ingest_unknown_group_message_leaves_the_object_unpersisted() {
     let mut engine = build_client(b"a");
     let msg = TransportMessage {
         id: MessageId::new(vec![7; 4]),
@@ -494,7 +492,7 @@ async fn ingest_unknown_group_message_leaves_the_object_unpersisted() {
         },
     };
 
-    let outcome = engine.ingest(msg.clone()).await.unwrap();
+    let outcome = engine.ingest(msg.clone()).unwrap();
     assert!(matches!(
         outcome,
         IngestOutcome::Ignored {
@@ -508,7 +506,7 @@ async fn ingest_unknown_group_message_leaves_the_object_unpersisted() {
 
     // The contract the report exists to protect: same-id redelivery is not a
     // duplicate, because there is no durable record for it to duplicate.
-    let redelivered = engine.ingest(msg).await.unwrap();
+    let redelivered = engine.ingest(msg).unwrap();
     assert!(
         matches!(
             redelivered,
@@ -524,8 +522,8 @@ async fn ingest_unknown_group_message_leaves_the_object_unpersisted() {
     );
 }
 
-#[tokio::test]
-async fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
+#[test]
+fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut engine = build_client_with_storage(storage.clone(), b"malformed-welcome");
     let message_id = MessageId::new(vec![0x67; 32]);
@@ -541,7 +539,6 @@ async fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
     };
 
     let outcome = ingest_raw(&mut engine, msg.clone())
-        .await
         .expect("malformed welcome is a per-message rejection outcome");
     assert!(matches!(
         outcome,
@@ -553,9 +550,8 @@ async fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
     drop(engine);
 
     let mut reopened = build_client_with_storage(storage, b"malformed-welcome");
-    let replay = ingest_raw(&mut reopened, msg)
-        .await
-        .expect("poisoned welcome must not hard-error after restart");
+    let replay =
+        ingest_raw(&mut reopened, msg).expect("poisoned welcome must not hard-error after restart");
     assert!(matches!(
         replay,
         IngestOutcome::Ignored {
@@ -564,11 +560,11 @@ async fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
     ));
 }
 
-#[tokio::test]
-async fn rewrapped_identical_welcome_uses_content_dedup() {
+#[test]
+fn rewrapped_identical_welcome_uses_content_dedup() {
     let mut alice = build_client(b"alice-welcome-content-dedup");
     let mut bob = build_client(b"bob-welcome-content-dedup");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (_group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "content dedup".into(),
@@ -578,19 +574,18 @@ async fn rewrapped_identical_welcome_uses_content_dedup() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match created {
         SendResult::GroupCreated { welcomes, pending } => {
             let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcome
         }
         other => panic!("expected group create, got {other:?}"),
     };
 
     assert!(matches!(
-        ingest_raw(&mut bob, welcome.clone()).await.unwrap(),
+        ingest_raw(&mut bob, welcome.clone()).unwrap(),
         IngestOutcome::Processed
     ));
     bob.drain_events();
@@ -599,7 +594,7 @@ async fn rewrapped_identical_welcome_uses_content_dedup() {
         id: MessageId::new(vec![0x68; 32]),
         ..welcome
     };
-    let outcome = ingest_raw(&mut bob, rewrapped).await.unwrap();
+    let outcome = ingest_raw(&mut bob, rewrapped).unwrap();
     assert!(matches!(
         outcome,
         IngestOutcome::Ignored {
@@ -612,11 +607,11 @@ async fn rewrapped_identical_welcome_uses_content_dedup() {
     );
 }
 
-#[tokio::test]
-async fn peel_deferred_message_retries_instead_of_short_circuiting() {
+#[test]
+fn peel_deferred_message_retries_instead_of_short_circuiting() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client_with_peeler(b"bob", Box::new(FailOncePeeler::new()));
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -627,7 +622,6 @@ async fn peel_deferred_message_retries_instead_of_short_circuiting() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -635,8 +629,8 @@ async fn peel_deferred_message_retries_instead_of_short_circuiting() {
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
     let msg = match alice
         .send(SendIntent::AppMessage {
@@ -645,7 +639,6 @@ async fn peel_deferred_message_retries_instead_of_short_circuiting() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -657,10 +650,10 @@ async fn peel_deferred_message_retries_instead_of_short_circuiting() {
         _ => unreachable!(),
     };
 
-    let first = bob.ingest(msg.clone()).await.unwrap();
+    let first = bob.ingest(msg.clone()).unwrap();
     assert!(matches!(first, IngestOutcome::TransportDeferred { .. }));
 
-    let second = bob.ingest(msg).await.unwrap();
+    let second = bob.ingest(msg).unwrap();
     assert!(matches!(second, IngestOutcome::Processed));
     let events = bob.drain_events();
     assert!(
@@ -671,8 +664,8 @@ async fn peel_deferred_message_retries_instead_of_short_circuiting() {
     );
 }
 
-#[tokio::test]
-async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
+#[test]
+fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
     let mut alice = build_client(b"alice");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage_and_peeler(
@@ -680,7 +673,7 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
         b"bob",
         Box::new(MalformedShortPayloadPeeler),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -691,7 +684,6 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -699,8 +691,8 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
     // Anyone can publish to a group's cleartext routing tag without being a
     // member, so structurally-invalid content is ordinary hostile input. It
@@ -719,7 +711,6 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
     let garbage_id = garbage.id.clone();
     let outcome = bob
         .ingest(garbage)
-        .await
         .expect("malformed input must classify as rejected, not abort ingest");
     assert!(
         matches!(
@@ -746,7 +737,6 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -757,7 +747,7 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
         },
         _ => unreachable!(),
     };
-    let after = bob.ingest(msg).await.unwrap();
+    let after = bob.ingest(msg).unwrap();
     assert!(matches!(after, IngestOutcome::Processed));
     let events = bob.drain_events();
     assert!(
@@ -768,7 +758,7 @@ async fn malformed_group_message_is_rejected_and_does_not_wedge_ingest() {
     );
 }
 
-async fn assert_typed_terminal_transport_rejection(
+fn assert_typed_terminal_transport_rejection(
     rejection: BoundaryRejection,
     expected_outcome: IngestOutcome,
 ) {
@@ -780,7 +770,7 @@ async fn assert_typed_terminal_transport_rejection(
             path: BoundaryRejectionPath::Direct,
         }),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -791,7 +781,6 @@ async fn assert_typed_terminal_transport_rejection(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -799,8 +788,8 @@ async fn assert_typed_terminal_transport_rejection(
         }
         other => panic!("expected group create, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
     let rejected = TransportMessage {
         id: hash_id(b"terminal transport rejection"),
@@ -814,13 +803,11 @@ async fn assert_typed_terminal_transport_rejection(
     };
     let outcome = bob
         .ingest(rejected.clone())
-        .await
         .expect("boundary rejection is terminal input, not a drain failure");
     assert_eq!(outcome, expected_outcome);
 
     let duplicate = bob
         .ingest(rejected)
-        .await
         .expect("redelivery short-circuits after terminal rejection");
     assert!(matches!(
         duplicate,
@@ -830,7 +817,7 @@ async fn assert_typed_terminal_transport_rejection(
     ));
 }
 
-async fn assert_snapshot_fallback_terminal_transport_rejection(
+fn assert_snapshot_fallback_terminal_transport_rejection(
     rejection: BoundaryRejection,
     initial_failure: InitialPeelFailure,
     expected_outcome: IngestOutcome,
@@ -848,7 +835,7 @@ async fn assert_snapshot_fallback_terminal_transport_rejection(
         }),
     );
     let mut carol = build_client(b"carol-snapshot-boundary-rejection");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -859,7 +846,6 @@ async fn assert_snapshot_fallback_terminal_transport_rejection(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -867,21 +853,20 @@ async fn assert_snapshot_fallback_terminal_transport_rejection(
         }
         other => panic!("expected group create, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             TransportMessage {
                 envelope: TransportEnvelope::GroupMessage {
                     transport_group_id: group_id.as_slice().to_vec(),
@@ -909,13 +894,11 @@ async fn assert_snapshot_fallback_terminal_transport_rejection(
     };
     let outcome = bob
         .ingest(rejected.clone())
-        .await
         .expect("snapshot-fallback boundary rejection is terminal, not a drain failure");
     assert_eq!(outcome, expected_outcome);
 
     let duplicate = bob
         .ingest(rejected)
-        .await
         .expect("redelivery short-circuits after snapshot-fallback rejection");
     assert_eq!(
         duplicate,
@@ -925,30 +908,28 @@ async fn assert_snapshot_fallback_terminal_transport_rejection(
     );
 }
 
-#[tokio::test]
-async fn invalid_transport_signature_is_typed_terminal_input() {
+#[test]
+fn invalid_transport_signature_is_typed_terminal_input() {
     assert_typed_terminal_transport_rejection(
         BoundaryRejection::InvalidSignature,
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidSignature,
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn wrong_transport_recipient_is_typed_terminal_input() {
+#[test]
+fn wrong_transport_recipient_is_typed_terminal_input() {
     assert_typed_terminal_transport_rejection(
         BoundaryRejection::WrongRecipient,
         IngestOutcome::Ignored {
             category: InputRejectionCategory::WrongRecipient,
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn wrong_transport_welcome_recipient_is_typed_terminal_input() {
+#[test]
+fn wrong_transport_welcome_recipient_is_typed_terminal_input() {
     let mut engine = build_client(b"welcome-wrong-recipient");
     let rejected = TransportMessage {
         id: hash_id(b"wrong transport welcome recipient"),
@@ -963,7 +944,6 @@ async fn wrong_transport_welcome_recipient_is_typed_terminal_input() {
 
     let outcome = engine
         .ingest(rejected.clone())
-        .await
         .expect("wrong-recipient welcome is terminal input, not a drain failure");
     assert_eq!(
         outcome,
@@ -974,7 +954,6 @@ async fn wrong_transport_welcome_recipient_is_typed_terminal_input() {
 
     let duplicate = engine
         .ingest(rejected)
-        .await
         .expect("redelivery short-circuits after wrong-recipient welcome");
     assert_eq!(
         duplicate,
@@ -984,11 +963,11 @@ async fn wrong_transport_welcome_recipient_is_typed_terminal_input() {
     );
 }
 
-#[tokio::test]
-async fn welcome_ingest_stops_before_unsealing() {
+#[test]
+fn welcome_ingest_stops_before_unsealing() {
     let mut alice = build_client(b"sealed-inbox-alice");
     let mut bob = build_client(b"sealed-inbox-bob");
-    let key_package = bob.fresh_key_package().await.unwrap();
+    let key_package = bob.fresh_key_package().unwrap();
     let (_, created) = alice
         .create_group(CreateGroupRequest {
             name: "sealed inbox".into(),
@@ -998,37 +977,36 @@ async fn welcome_ingest_stops_before_unsealing() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("expected legacy group creation")
     };
     let message = seal_and_bind(&mut alice, &welcomes).remove(0);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     for _ in 0..2 {
         assert_eq!(
-            bob.ingest(message.clone()).await.unwrap(),
+            bob.ingest(message.clone()).unwrap(),
             IngestOutcome::InboxSealed
         );
     }
     let mut other = welcomes.into_iter().next().unwrap();
     other.recipient = alice.self_id();
     assert_eq!(
-        bob.ingest(raw_seal(&other)).await.unwrap(),
+        bob.ingest(raw_seal(&other)).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::WrongRecipient,
         }
     );
     let unsealed = raw_unseal(&message);
     assert_eq!(
-        bob.ingest_unsealed(message, Ok(unsealed)).await.unwrap(),
+        bob.ingest_unsealed(message, Ok(unsealed)).unwrap(),
         IngestOutcome::Processed
     );
 }
 
-#[tokio::test]
-async fn unseal_errors_keep_peel_dispositions() {
+#[test]
+fn unseal_errors_keep_peel_dispositions() {
     use InputRejectionCategory::{InvalidEncoding, InvalidSignature, WrongRecipient};
 
     let mut engine = build_client(b"failed-inbox-unseal");
@@ -1068,7 +1046,7 @@ async fn unseal_errors_keep_peel_dispositions() {
         });
         let expected_error = format!("{error:?}");
         let replay = matches!(error, PeelerError::WrongRecipient).then(|| message.clone());
-        let outcome = engine.ingest_unsealed(message, Err(error)).await;
+        let outcome = engine.ingest_unsealed(message, Err(error));
         if let Some(category) = rejection {
             assert_eq!(
                 outcome.unwrap(),
@@ -1083,7 +1061,7 @@ async fn unseal_errors_keep_peel_dispositions() {
         }
         if let Some(message) = replay {
             assert_eq!(
-                engine.ingest(message).await.unwrap(),
+                engine.ingest(message).unwrap(),
                 IngestOutcome::Ignored {
                     category: InputRejectionCategory::Duplicate,
                 }
@@ -1092,36 +1070,34 @@ async fn unseal_errors_keep_peel_dispositions() {
     }
 }
 
-#[tokio::test]
-async fn invalid_transport_signature_after_decrypt_failed_fallback_is_terminal() {
+#[test]
+fn invalid_transport_signature_after_decrypt_failed_fallback_is_terminal() {
     assert_snapshot_fallback_terminal_transport_rejection(
         BoundaryRejection::InvalidSignature,
         InitialPeelFailure::DecryptFailed,
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidSignature,
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn wrong_transport_recipient_after_stale_epoch_fallback_is_terminal() {
+#[test]
+fn wrong_transport_recipient_after_stale_epoch_fallback_is_terminal() {
     assert_snapshot_fallback_terminal_transport_rejection(
         BoundaryRejection::WrongRecipient,
         InitialPeelFailure::StaleEpoch,
         IngestOutcome::Ignored {
             category: InputRejectionCategory::WrongRecipient,
         },
-    )
-    .await;
+    );
 }
 
-#[tokio::test]
-async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
+#[test]
+fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     let mut alice = build_client(b"alice-post-peel");
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage(storage.clone(), b"bob-post-peel");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -1132,7 +1108,6 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -1140,8 +1115,8 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
         }
         other => panic!("expected group create, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
     // The pass-through test peeler represents a valid authenticated wrapper;
     // only the carried MLS bytes are malformed. This must be a per-message
@@ -1160,7 +1135,6 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     let garbage_content_id = content_id(&garbage);
     let outcome = bob
         .ingest(garbage)
-        .await
         .expect("malformed post-peel MLS bytes must not abort ingest");
     assert!(matches!(
         outcome,
@@ -1183,7 +1157,7 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     // A syntactically valid MLS object with a non-message body follows a
     // separate terminal branch. Its exact wrapper needs the same durable alias
     // because replay cannot rely on historical peel context after restart.
-    let key_package = bob.fresh_key_package().await.unwrap();
+    let key_package = bob.fresh_key_package().unwrap();
     let unsupported = TransportMessage {
         id: hash_id(b"authenticated wrapper with unsupported MLS body"),
         payload: key_package.bytes,
@@ -1198,7 +1172,6 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     let unsupported_content_id = content_id(&unsupported);
     let unsupported_outcome = bob
         .ingest(unsupported.clone())
-        .await
         .expect("unsupported post-peel MLS body must not abort ingest");
     assert!(matches!(
         unsupported_outcome,
@@ -1224,7 +1197,6 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -1235,10 +1207,7 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
         },
         other => panic!("expected app message, got {other:?}"),
     };
-    assert!(matches!(
-        bob.ingest(msg).await.unwrap(),
-        IngestOutcome::Processed
-    ));
+    assert!(matches!(bob.ingest(msg).unwrap(), IngestOutcome::Processed));
     assert!(bob.drain_events().iter().any(
         |event| matches!(event, GroupEvent::MessageReceived { payload, .. } if app_content(payload) == b"after post-peel garbage")
     ));
@@ -1248,7 +1217,6 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     assert_eq!(
         reopened
             .ingest(unsupported)
-            .await
             .expect("unsupported wrapper replay must short-circuit after restart"),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate
@@ -1256,8 +1224,8 @@ async fn post_peel_invalid_mls_inputs_are_terminal_and_restart_deduplicated() {
     );
 }
 
-#[tokio::test]
-async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_rollback() {
+#[test]
+fn malformed_message_buffered_during_pending_publish_lands_terminal_after_rollback() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_client_with_storage_and_peeler(
         storage.clone(),
@@ -1265,7 +1233,7 @@ async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_
         Box::new(MalformedShortPayloadPeeler),
     );
     let mut bob = build_client(b"bob-pending");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -1276,13 +1244,12 @@ async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match result {
         SendResult::GroupCreated { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     // Stage a commit so the group sits in PendingPublish — the window where
     // inbound input is persisted `Retryable` for replay BEFORE the peeler
@@ -1293,7 +1260,6 @@ async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_
             name: Some("doomed".into()),
             description: None,
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
@@ -1310,7 +1276,7 @@ async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_
             transport_group_id: group_id.as_slice().to_vec(),
         },
     };
-    let buffered = alice.ingest(garbage.clone()).await.unwrap();
+    let buffered = alice.ingest(garbage.clone()).unwrap();
     assert!(
         matches!(buffered, IngestOutcome::Buffered { .. }),
         "pre-peel buffering during PendingPublish is the tested entry \
@@ -1329,10 +1295,10 @@ async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_
     // the garbage now peels `Malformed` for the first time. The terminal
     // contract: once classification has run, the attacker-keyed row must not
     // stay in a non-terminal state that re-enters replay forever.
-    alice.publish_failed(staged).await.unwrap();
+    alice.publish_failed(staged).unwrap();
     expected_row.state = MessageState::Failed;
     assert_eq!(storage.get_message(&garbage.id).unwrap(), expected_row);
-    let after_replay = alice.ingest(garbage).await.unwrap();
+    let after_replay = alice.ingest(garbage).unwrap();
     assert_eq!(
         after_replay,
         IngestOutcome::Ignored {
@@ -1342,8 +1308,8 @@ async fn malformed_message_buffered_during_pending_publish_lands_terminal_after_
     );
 }
 
-#[tokio::test]
-async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest() {
+#[test]
+fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest() {
     // Simulates a trait-permitted non-Nostr peeler whose `Malformed` verdict is
     // context-dependent: the direct peel at the live epoch returns
     // `DecryptFailed`, driving ingest into the retained-snapshot fallback, where
@@ -1363,7 +1329,7 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
         }),
     );
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -1374,7 +1340,6 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -1382,24 +1347,23 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
     // Alice invites Carol so a commit advances the group and Bob retains an
     // anchor snapshot at the pre-commit epoch — the snapshot the fallback rolls
     // back to and peels against below.
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             TransportMessage {
                 envelope: TransportEnvelope::GroupMessage {
                     transport_group_id: group_id.as_slice().to_vec(),
@@ -1438,7 +1402,6 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
     };
     let outcome = bob
         .ingest(garbage)
-        .await
         .expect("malformed snapshot-fallback peel must classify, not abort ingest");
     assert!(
         matches!(
@@ -1459,7 +1422,6 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -1470,7 +1432,7 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
         },
         _ => unreachable!(),
     };
-    let after = bob.ingest(msg).await.unwrap();
+    let after = bob.ingest(msg).unwrap();
     assert!(matches!(after, IngestOutcome::Processed));
     let events = bob.drain_events();
     assert!(
@@ -1481,14 +1443,14 @@ async fn malformed_via_snapshot_fallback_is_rejected_and_does_not_wedge_ingest()
     );
 }
 
-#[tokio::test]
-async fn ingest_own_created_message_returns_own_echo() {
+#[test]
+fn ingest_own_created_message_returns_own_echo() {
     // Alice sends an app message, then ingests her own outbound message
     // (which might be echoed by the transport). The engine should classify
     // this as OwnEcho via the sent_message_ids set.
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1499,13 +1461,12 @@ async fn ingest_own_created_message_returns_own_echo() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match &create {
         SendResult::GroupCreated { pending, .. } => *pending,
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let app_msg = match alice
         .send(SendIntent::AppMessage {
@@ -1514,7 +1475,6 @@ async fn ingest_own_created_message_returns_own_echo() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -1528,7 +1488,7 @@ async fn ingest_own_created_message_returns_own_echo() {
         },
         ..app_msg
     };
-    let outcome = alice.ingest(routed).await.unwrap();
+    let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(
         outcome,
         IngestOutcome::Ignored {
@@ -1542,12 +1502,12 @@ async fn ingest_own_created_message_returns_own_echo() {
 /// contain an outbound MLS message that OpenMLS itself recognizes as ours.
 /// If that echo was buffered before peeling, the library-level `OwnPrivateMessage`
 /// fallback must retire the raw retry row instead of leaving it replayable.
-#[tokio::test]
-async fn buffered_legacy_own_echo_retires_raw_retry_row() {
+#[test]
+fn buffered_legacy_own_echo_retires_raw_retry_row() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_client_with_storage(storage.clone(), b"alice-legacy-own-echo");
     let mut bob = build_client(b"bob-legacy-own-echo");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1558,15 +1518,14 @@ async fn buffered_legacy_own_echo_retires_raw_retry_row() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcomes) = match create {
         SendResult::GroupCreated { pending, welcomes } => (pending, welcomes),
         other => panic!("expected GroupCreated, got {other:?}"),
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Roll the local store back across the send to model a legacy database
     // that has the MLS group state but no durable sent-content marker.
@@ -1579,7 +1538,6 @@ async fn buffered_legacy_own_echo_retires_raw_retry_row() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -1615,7 +1573,6 @@ async fn buffered_legacy_own_echo_retires_raw_retry_row() {
             name: Some("pending".into()),
             description: None,
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
@@ -1631,7 +1588,7 @@ async fn buffered_legacy_own_echo_retires_raw_retry_row() {
     };
     assert!(
         matches!(
-            alice.ingest(echoed).await.unwrap(),
+            alice.ingest(echoed).unwrap(),
             IngestOutcome::Buffered { .. }
         ),
         "the own echo must enter through the raw retry lifecycle"
@@ -1641,7 +1598,7 @@ async fn buffered_legacy_own_echo_retires_raw_retry_row() {
         MessageState::Retryable
     );
 
-    alice.publish_failed(staged).await.unwrap();
+    alice.publish_failed(staged).unwrap();
 
     assert_eq!(
         storage.get_message(&own_content_id).unwrap().state,
@@ -1662,8 +1619,8 @@ async fn buffered_legacy_own_echo_retires_raw_retry_row() {
     );
 }
 
-#[tokio::test]
-async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
+#[test]
+fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
     // Alice's hot-process sent-message cache is gone after restart. A re-wrapped
     // echo with a fresh transport id must still hit a durable content-derived
     // Sent marker and classify as OwnEcho instead of being processed again.
@@ -1677,7 +1634,7 @@ async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
         let alice_store = SqliteAccountStorage::open_encrypted(&alice_path, &key).unwrap();
         let mut alice = build_client_with_storage(alice_store, b"alice-own-restart");
         let mut bob = build_client(b"bob-own-restart");
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
 
         let (gid, create) = alice
             .create_group(CreateGroupRequest {
@@ -1688,14 +1645,13 @@ async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         group_id = gid.clone();
         let pending = match create {
             SendResult::GroupCreated { pending, .. } => pending,
             _ => unreachable!(),
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
 
         app_msg = match alice
             .send(SendIntent::AppMessage {
@@ -1704,7 +1660,6 @@ async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         {
             SendResult::ApplicationMessage { msg, .. } => msg,
@@ -1730,7 +1685,7 @@ async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
         ..app_msg
     };
 
-    let outcome = alice.ingest(rewrapped.clone()).await.unwrap();
+    let outcome = alice.ingest(rewrapped.clone()).unwrap();
     assert!(
         matches!(
             outcome,
@@ -1763,7 +1718,7 @@ async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
     let mut alice = build_client_with_storage(twice_reopened, b"alice-own-restart");
     alice.hydrate_all_stored_groups().unwrap();
     assert!(matches!(
-        alice.ingest(rewrapped).await.unwrap(),
+        alice.ingest(rewrapped).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate
         }
@@ -1776,8 +1731,8 @@ async fn rewrapped_own_openmls_message_after_restart_returns_own_echo() {
     );
 }
 
-#[tokio::test]
-async fn welcome_before_commit_yields_already_at_epoch() {
+#[test]
+fn welcome_before_commit_yields_already_at_epoch() {
     // Post create_group-simplification (we no longer emit a commit for the
     // initial group, only welcomes — see group_lifecycle.rs), this scenario
     // plays out on INVITE commits instead: if a new member joins via
@@ -1793,7 +1748,7 @@ async fn welcome_before_commit_yields_already_at_epoch() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -1804,7 +1759,6 @@ async fn welcome_before_commit_yields_already_at_epoch() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (create_pending, bob_welcome) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -1812,17 +1766,16 @@ async fn welcome_before_commit_yields_already_at_epoch() {
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(create_pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(create_pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (invite_commit, carol_welcome, invite_pending) = match invite {
         SendResult::GroupEvolution {
@@ -1832,10 +1785,10 @@ async fn welcome_before_commit_yields_already_at_epoch() {
         } => (msg, seal_and_bind(&mut alice, &welcomes).remove(0), pending),
         _ => unreachable!(),
     };
-    alice.confirm_published(invite_pending).await.unwrap();
+    alice.confirm_published(invite_pending).unwrap();
 
     // Carol joins via welcome (epoch 2).
-    join_raw(&mut carol, carol_welcome).await.unwrap();
+    join_raw(&mut carol, carol_welcome).unwrap();
 
     // Carol ingests the invite commit (epoch 1 → 2) — her MLS is already
     // at epoch 2, so process_message returns WrongEpoch, which we classify
@@ -1846,7 +1799,7 @@ async fn welcome_before_commit_yields_already_at_epoch() {
         },
         ..invite_commit
     };
-    let outcome = carol.ingest(routed).await.unwrap();
+    let outcome = carol.ingest(routed).unwrap();
     assert!(
         matches!(
             outcome,
@@ -1860,11 +1813,11 @@ async fn welcome_before_commit_yields_already_at_epoch() {
 
 // ── Happy path: send+ingest AppMessage ──────────────────────────────────────
 
-#[tokio::test]
-async fn send_app_message_round_trips_to_another_client() {
+#[test]
+fn send_app_message_round_trips_to_another_client() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -1875,7 +1828,6 @@ async fn send_app_message_round_trips_to_another_client() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match &result {
         SendResult::GroupCreated { pending, .. } => *pending,
@@ -1885,8 +1837,8 @@ async fn send_app_message_round_trips_to_another_client() {
         SendResult::GroupCreated { welcomes, .. } => seal_and_bind(&mut alice, &welcomes).remove(0),
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
 
     // Alice sends an app message.
@@ -1897,7 +1849,6 @@ async fn send_app_message_round_trips_to_another_client() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap();
 
     let msg = match send_res {
@@ -1913,7 +1864,7 @@ async fn send_app_message_round_trips_to_another_client() {
         ..msg
     };
 
-    let outcome = bob.ingest(routed).await.unwrap();
+    let outcome = bob.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
 
     let events = bob.drain_events();
@@ -1927,12 +1878,12 @@ async fn send_app_message_round_trips_to_another_client() {
     assert!(got_it, "expected MessageReceived; got {events:?}");
 }
 
-#[tokio::test]
-async fn pending_application_delivery_replays_after_restart_until_acknowledged() {
+#[test]
+fn pending_application_delivery_replays_after_restart_until_acknowledged() {
     let mut alice = build_client(b"alice-outbox");
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage(bob_storage.clone(), b"bob-outbox");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -1943,7 +1894,6 @@ async fn pending_application_delivery_replays_after_restart_until_acknowledged()
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -1951,9 +1901,9 @@ async fn pending_application_delivery_replays_after_restart_until_acknowledged()
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome_id = welcome.id.clone();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
     bob_storage
         .delete_pending_application_events(&[welcome_id])
@@ -1966,7 +1916,6 @@ async fn pending_application_delivery_replays_after_restart_until_acknowledged()
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -1978,10 +1927,7 @@ async fn pending_application_delivery_replays_after_restart_until_acknowledged()
         _ => unreachable!(),
     };
 
-    assert!(matches!(
-        bob.ingest(msg).await.unwrap(),
-        IngestOutcome::Processed
-    ));
+    assert!(matches!(bob.ingest(msg).unwrap(), IngestOutcome::Processed));
     let pending_events = bob_storage.list_pending_application_events().unwrap();
     assert_eq!(pending_events.len(), 1);
     let pending_message_id = match &pending_events[0] {
@@ -2013,12 +1959,12 @@ async fn pending_application_delivery_replays_after_restart_until_acknowledged()
     );
 }
 
-#[tokio::test]
-async fn pending_group_join_replays_after_restart_until_acknowledged() {
+#[test]
+fn pending_group_join_replays_after_restart_until_acknowledged() {
     let mut alice = build_client(b"alice-join-outbox");
     let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut bob = build_client_with_storage(bob_storage.clone(), b"bob-join-outbox");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (_, result) = alice
         .create_group(CreateGroupRequest {
@@ -2029,7 +1975,6 @@ async fn pending_group_join_replays_after_restart_until_acknowledged() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -2037,9 +1982,9 @@ async fn pending_group_join_replays_after_restart_until_acknowledged() {
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let welcome_id = welcome.id.clone();
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     assert!(bob.drain_events().iter().any(
         |event| matches!(event, GroupEvent::GroupJoined { via_welcome, .. }
                 if via_welcome == &welcome_id)
@@ -2066,12 +2011,12 @@ async fn pending_group_join_replays_after_restart_until_acknowledged() {
     );
 }
 
-#[tokio::test]
-async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
+#[test]
+fn inbound_group_message_during_pending_publish_replays_after_rollback() {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
     let mut carol = build_client(b"carol");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -2082,7 +2027,6 @@ async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (create_pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -2090,8 +2034,8 @@ async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(create_pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(create_pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
     alice.drain_events();
     bob.drain_events();
 
@@ -2102,7 +2046,6 @@ async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -2114,21 +2057,20 @@ async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
         _ => unreachable!(),
     };
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let invite_pending = match alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
 
-    let outcome = alice.ingest(bob_msg).await.unwrap();
+    let outcome = alice.ingest(bob_msg).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Buffered { .. }),
         "expected buffering while PendingPublish, got {outcome:?}"
@@ -2141,7 +2083,7 @@ async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
         "buffered message must not emit before rollback"
     );
 
-    alice.publish_failed(invite_pending).await.unwrap();
+    alice.publish_failed(invite_pending).unwrap();
     let events = alice.drain_events();
     let replayed = events.iter().any(
         |e| matches!(e, GroupEvent::MessageReceived { payload, .. } if app_content(payload) == b"arrived while alice was pending"),
@@ -2158,8 +2100,8 @@ async fn inbound_group_message_during_pending_publish_replays_after_rollback() {
 /// terminal state: the content-derived row now carries the real verdict, so
 /// leaving the raw row `Retryable` only makes replay re-peel it wastefully on
 /// every subsequent publish cycle.
-#[tokio::test]
-async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
+#[test]
+fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
     let peels = Arc::new(Mutex::new(0usize));
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let alice_storage = storage.clone();
@@ -2171,7 +2113,7 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
         }),
     );
     let mut bob = build_client(b"bob-buffered-retire");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -2182,7 +2124,6 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (create_pending, bob_welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -2190,8 +2131,8 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(create_pending).await.unwrap();
-    join_raw(&mut bob, bob_welcome).await.unwrap();
+    alice.confirm_published(create_pending).unwrap();
+    join_raw(&mut bob, bob_welcome).unwrap();
     alice.drain_events();
     bob.drain_events();
 
@@ -2202,7 +2143,6 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -2222,14 +2162,13 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
             name: Some("pending".into()),
             description: None,
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
 
-    let buffered = alice.ingest(bob_msg).await.unwrap();
+    let buffered = alice.ingest(bob_msg).unwrap();
     assert!(
         matches!(buffered, IngestOutcome::Buffered { .. }),
         "peer message during PendingPublish must buffer, got {buffered:?}"
@@ -2245,7 +2184,7 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
         "the buffered raw transport row is persisted Retryable pending replay"
     );
 
-    alice.publish_failed(staged).await.unwrap();
+    alice.publish_failed(staged).unwrap();
     assert!(
         alice.drain_events().iter().any(
             |e| matches!(e, GroupEvent::MessageReceived { payload, .. } if app_content(payload) == b"arrived while alice was pending"),
@@ -2271,13 +2210,12 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
             name: Some("pending-again".into()),
             description: None,
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { pending, .. } => pending,
         _ => unreachable!(),
     };
-    alice.publish_failed(staged_again).await.unwrap();
+    alice.publish_failed(staged_again).unwrap();
     assert_eq!(
         *peels.lock().unwrap(),
         1,
@@ -2295,14 +2233,14 @@ async fn buffered_retryable_peer_message_is_retired_terminal_after_replay() {
 
 /// Drive Alice + Bob into a shared group and return both engines plus the
 /// group id, ready for app-message ingest assertions.
-async fn alice_bob_in_group() -> (
+fn alice_bob_in_group() -> (
     Engine<SqliteAccountStorage>,
     Engine<SqliteAccountStorage>,
     cgka_traits::types::GroupId,
 ) {
     let mut alice = build_client(b"alice");
     let mut bob = build_client(b"bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, result) = alice
         .create_group(CreateGroupRequest {
@@ -2313,7 +2251,6 @@ async fn alice_bob_in_group() -> (
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcome) = match result {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -2321,8 +2258,8 @@ async fn alice_bob_in_group() -> (
         }
         _ => unreachable!(),
     };
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcome).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     bob.drain_events();
     (alice, bob, group_id)
 }
@@ -2333,9 +2270,9 @@ async fn alice_bob_in_group() -> (
 /// outcome: the canonical dedup id is derived from the recovered MLS bytes, not
 /// the outer transport event id (foundation/wire-envelopes.md,
 /// protocol-core/inbound-processing.md "Message identity").
-#[tokio::test]
-async fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
-    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+#[test]
+fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
     let msg = match alice
         .send(SendIntent::AppMessage {
@@ -2344,7 +2281,6 @@ async fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => msg,
@@ -2359,7 +2295,7 @@ async fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
         ..msg.clone()
     };
     assert!(matches!(
-        bob.ingest(first).await.unwrap(),
+        bob.ingest(first).unwrap(),
         IngestOutcome::Processed
     ));
     let delivered = bob
@@ -2388,7 +2324,7 @@ async fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
     };
     assert!(
         matches!(
-            bob.ingest(rewrapped).await.unwrap(),
+            bob.ingest(rewrapped).unwrap(),
             IngestOutcome::Ignored {
                 category: InputRejectionCategory::Duplicate
             }
@@ -2407,9 +2343,9 @@ async fn rewrapped_mls_message_with_new_transport_id_is_a_duplicate() {
 /// Two genuinely different MLS messages (different inner bytes) MUST NOT be
 /// collapsed by content-derived dedup — only byte-identical re-wraps are
 /// duplicates.
-#[tokio::test]
-async fn distinct_mls_messages_are_not_collapsed_by_content_dedup() {
-    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+#[test]
+fn distinct_mls_messages_are_not_collapsed_by_content_dedup() {
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
     for body in [b"first distinct".as_slice(), b"second distinct".as_slice()] {
         let msg = match alice
@@ -2419,7 +2355,6 @@ async fn distinct_mls_messages_are_not_collapsed_by_content_dedup() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         {
             SendResult::ApplicationMessage { msg, .. } => msg,
@@ -2432,7 +2367,7 @@ async fn distinct_mls_messages_are_not_collapsed_by_content_dedup() {
             ..msg
         };
         assert!(
-            matches!(bob.ingest(routed).await.unwrap(), IngestOutcome::Processed),
+            matches!(bob.ingest(routed).unwrap(), IngestOutcome::Processed),
             "distinct message {body:?} must be applied, not deduped",
         );
     }
@@ -2455,9 +2390,9 @@ async fn distinct_mls_messages_are_not_collapsed_by_content_dedup() {
 /// Draining an oversized backlog (> RETAINED_EVENT_CAPACITY) hands the buffer
 /// off to the caller while preserving ordered, once-only delivery and leaving
 /// the engine able to ingest and drain subsequent messages.
-#[tokio::test]
-async fn oversized_drain_preserves_order_and_continues_delivering() {
-    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+#[test]
+fn oversized_drain_preserves_order_and_continues_delivering() {
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
     const BACKLOG: usize = 256;
 
     for i in 0..=BACKLOG {
@@ -2469,7 +2404,6 @@ async fn oversized_drain_preserves_order_and_continues_delivering() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         else {
             unreachable!();
@@ -2481,7 +2415,7 @@ async fn oversized_drain_preserves_order_and_continues_delivering() {
             ..msg
         };
         assert!(matches!(
-            bob.ingest(routed).await.unwrap(),
+            bob.ingest(routed).unwrap(),
             IngestOutcome::Processed
         ));
         if i == BACKLOG - 1 {
@@ -2517,12 +2451,12 @@ async fn oversized_drain_preserves_order_and_continues_delivering() {
 /// decryption failure) MUST be terminalized per-group (`MessageState::Failed`,
 /// `IngestOutcome::Ignored { category: InvalidEncoding }`) instead of returning
 /// `Err(EngineError::Backend("process_message: ..."))` (mdk#4011).
-#[tokio::test]
-async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backend_error() {
+#[test]
+fn corrupted_openmls_application_ciphertext_is_terminalized_without_backend_error() {
     use openmls::framing::{ContentType, MlsMessageBodyIn, MlsMessageIn};
     use tls_codec::Deserialize;
 
-    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
 
     let SendResult::ApplicationMessage { msg: valid_msg, .. } = alice
         .send(SendIntent::AppMessage {
@@ -2531,7 +2465,6 @@ async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backen
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     else {
         unreachable!();
@@ -2564,7 +2497,6 @@ async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backen
 
     let outcome = bob
         .ingest(corrupted_msg.clone())
-        .await
         .expect("deterministic AEAD failure must terminalize per-group, not return Backend error");
     assert_eq!(
         outcome,
@@ -2576,7 +2508,6 @@ async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backen
     // Re-ingesting the same corrupted message must dedup cleanly as Duplicate.
     let reingest = bob
         .ingest(corrupted_msg)
-        .await
         .expect("re-ingesting terminalized bad message must not error");
     assert_eq!(
         reingest,
@@ -2593,7 +2524,6 @@ async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backen
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     else {
         unreachable!();
@@ -2605,7 +2535,7 @@ async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backen
         ..followup
     };
     assert_eq!(
-        bob.ingest(routed_followup).await.unwrap(),
+        bob.ingest(routed_followup).unwrap(),
         IngestOutcome::Processed
     );
     let delivered: Vec<Vec<u8>> = bob
@@ -2623,10 +2553,9 @@ async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backen
 /// distance (`SecretTreeError::TooDistantInTheFuture`) is recoverable once
 /// earlier generations advance the ratchet head, so direct ingest MUST keep it
 /// retryable instead of terminalizing it to `Failed` / `Ignored` (mdk#4011).
-#[tokio::test]
-async fn out_of_order_application_beyond_forward_distance_remains_retryable_and_eventually_delivers()
- {
-    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+#[test]
+fn out_of_order_application_beyond_forward_distance_remains_retryable_and_eventually_delivers() {
+    let (mut alice, mut bob, group_id) = alice_bob_in_group();
     // OpenMLS default `maximum_forward_distance` is 1000. Sending 1002
     // messages puts generation 1001 past the forward window from generation 0.
     let mut sent = Vec::with_capacity(1002);
@@ -2638,7 +2567,6 @@ async fn out_of_order_application_beyond_forward_distance_remains_retryable_and_
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap()
         else {
             unreachable!();
@@ -2654,7 +2582,6 @@ async fn out_of_order_application_beyond_forward_distance_remains_retryable_and_
     let far_future = sent[1001].clone();
     let err = bob
         .ingest(far_future.clone())
-        .await
         .expect_err("TooDistantInTheFuture must stay retryable, not terminalize");
     assert!(
         format!("{err:?}").contains("TooDistantInTheFuture"),
@@ -2665,10 +2592,10 @@ async fn out_of_order_application_beyond_forward_distance_remains_retryable_and_
     // forward window, then replay buffered/retryable messages via convergence:
     // the retained Retryable row must now decrypt and deliver cleanly.
     assert_eq!(
-        bob.ingest(sent[10].clone()).await.unwrap(),
+        bob.ingest(sent[10].clone()).unwrap(),
         IngestOutcome::Processed
     );
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
 
     let delivered: Vec<Vec<u8>> = bob
         .drain_events()
