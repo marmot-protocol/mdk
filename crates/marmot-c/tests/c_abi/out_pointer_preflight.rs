@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::time::Instant;
 
 use marmot_c::commands::{
-    marmot_begin_onboarding, marmot_begin_onboarding_with_options,
+    marmot_begin_onboarding, marmot_begin_onboarding_with_options, marmot_group_app_component,
     marmot_pending_welcome_deliveries, marmot_send_prepared_media_with_client_token,
     marmot_set_group_archived, marmot_update_app_component,
 };
@@ -443,9 +443,19 @@ fn null_out_is_rejected_before_the_command_runs() {
     };
     assert_eq!(status, MarmotStatus::NullPointer);
 
-    // The hand-written component wrapper must also reject the output before
-    // it reads an input string. Unlike the archive command, it is not generated.
+    // Neither the generated optional-record command nor the hand-written
+    // component wrapper may read an input string before rejecting the output.
     let invalid_utf8 = [0xffu8, 0];
+    let status = unsafe {
+        marmot_group_app_component(
+            client,
+            invalid_utf8.as_ptr().cast(),
+            group.as_ptr(),
+            0xf301,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, MarmotStatus::NullPointer);
     let status = unsafe {
         marmot_update_app_component(
             client,

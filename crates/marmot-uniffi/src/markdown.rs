@@ -1124,4 +1124,76 @@ mod tests {
         assert!(contains_text(&document, "KEEP_OPEN_SUMMARY_START"));
         assert!(contains_text(&document, "KEEP_OPEN_SUMMARY_END"));
     }
+
+    #[test]
+    fn bridges_parser_depth_and_clamps_deeper_trees() {
+        // The parser caps containers below the bridge cap, so the deepest
+        // parsed quote crosses the recursive conversion intact.
+        let parsed = parse_markdown_document(&">".repeat(2_000));
+        assert_eq!(
+            quote_chain(&parsed.blocks[0]).0,
+            marmot_markdown::MAX_CONTAINER_DEPTH
+        );
+
+        // A tree built past the bridge cap ends in an empty leaf at the cap.
+        let mut block = MdBlock::Paragraph {
+            inlines: vec![MdInline::Text("leaf".into())],
+        };
+        let mut inline = MdInline::Text("leaf".into());
+        for _ in 0..MAX_FFI_MARKDOWN_DEPTH + 8 {
+            block = MdBlock::BlockQuote {
+                blocks: vec![block],
+                blank_lines_before: vec![0],
+            };
+            inline = MdInline::Emph(vec![inline]);
+        }
+        let document = MarkdownDocumentFfi::from(MdDocument {
+            blocks: vec![
+                block,
+                MdBlock::Paragraph {
+                    inlines: vec![inline],
+                },
+            ],
+            blank_lines_before: vec![0, 0],
+        });
+        assert_eq!(
+            quote_chain(&document.blocks[0]),
+            (
+                MAX_FFI_MARKDOWN_DEPTH,
+                Some(&MarkdownBlockFfi::Paragraph {
+                    inlines: Vec::new()
+                })
+            )
+        );
+        let MarkdownBlockFfi::Paragraph { inlines } = &document.blocks[1] else {
+            panic!("expected paragraph");
+        };
+        let mut inline = &inlines[0];
+        for _ in 0..MAX_FFI_MARKDOWN_DEPTH {
+            let MarkdownInlineFfi::Emph { children } = inline else {
+                panic!("emphasis was cut before the cap");
+            };
+            inline = &children[0];
+        }
+        assert_eq!(
+            inline,
+            &MarkdownInlineFfi::Text {
+                content: String::new()
+            }
+        );
+    }
+
+    /// The number of quotes along the first-child chain, and the block inside
+    /// the innermost one.
+    fn quote_chain(mut block: &MarkdownBlockFfi) -> (usize, Option<&MarkdownBlockFfi>) {
+        let mut quotes = 0;
+        while let MarkdownBlockFfi::BlockQuote { blocks, .. } = block {
+            quotes += 1;
+            match blocks.first() {
+                Some(inner) => block = inner,
+                None => return (quotes, None),
+            }
+        }
+        (quotes, Some(block))
+    }
 }

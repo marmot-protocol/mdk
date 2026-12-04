@@ -346,11 +346,13 @@ pub(super) fn spawn_http_response(response: Vec<u8>) -> String {
 async fn spawn_keep_alive_http_server(
     body: &'static [u8],
     requests_expected: usize,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let server_accepted = accepted.clone();
     let server = tokio::spawn(async move {
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut requests = 0_usize;
@@ -358,6 +360,7 @@ async fn spawn_keep_alive_http_server(
             tokio::select! {
                 accepted = listener.accept() => {
                     let (mut stream, _) = accepted.unwrap();
+                    server_accepted.fetch_add(1, Ordering::SeqCst);
                     let request_tx = request_tx.clone();
                     tokio::spawn(async move {
                         loop {
@@ -394,7 +397,7 @@ async fn spawn_keep_alive_http_server(
             }
         }
     });
-    (url, server)
+    (url, accepted, server)
 }
 
 async fn spawn_stalled_http_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -2191,7 +2194,7 @@ fn blob_reference_for_servers(body: &[u8], servers: &[String]) -> MediaAttachmen
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renewed_lease_keeps_pool() {
-    let (server_url, server) = spawn_keep_alive_http_server(b"hello", 2).await;
+    let (server_url, _accepted, server) = spawn_keep_alive_http_server(b"hello", 2).await;
     let transport = BlossomHttpTransport::for_test(true, Duration::ZERO, Duration::from_secs(1));
     let url = format!("{server_url}/{}.bin", valid_hash());
     for _ in 0..2 {
@@ -2208,7 +2211,7 @@ async fn renewed_lease_keeps_pool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uploads_reuse_renewed_pool() {
-    let (url, server) = spawn_keep_alive_http_server(b"{}", 2).await;
+    let (url, _accepted, server) = spawn_keep_alive_http_server(b"{}", 2).await;
     let transport = BlossomHttpTransport::for_test(true, Duration::ZERO, Duration::from_secs(1));
     for _ in 0..2 {
         upload_blossom_blob(
@@ -2227,7 +2230,7 @@ async fn uploads_reuse_renewed_pool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
-    let (server_url, server) = spawn_keep_alive_http_server(b"hello", 3).await;
+    let (server_url, accepted, server) = spawn_keep_alive_http_server(b"hello", 3).await;
     let transport =
         BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
     let url = format!("{server_url}/{}.bin", valid_hash());
@@ -2251,6 +2254,9 @@ async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
         "compatible same-origin downloads should reuse the vetted pool"
     );
 
+    // The server counts a connection before it answers on it, so each count
+    // below is settled once the fetch returns.
+    let accepted_before_other = accepted.load(Ordering::SeqCst);
     let other =
         BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
     assert_eq!(
@@ -2260,6 +2266,11 @@ async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
         b"hello"
     );
     assert_eq!(other.pools_built(), 1, "each transport needs its own pool");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        accepted_before_other + 1,
+        "account-scoped transports must not share connections"
+    );
     server.await.unwrap();
 }
 

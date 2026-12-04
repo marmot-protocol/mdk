@@ -8037,13 +8037,22 @@ mod tests {
                 .pending_recovery_arm_writes
                 .is_empty()
         );
-        let buffered_hex = hex::encode(buffered.as_slice());
-        assert!(
-            storage
-                .pending_epoch_backfill_intents()
-                .unwrap()
+        let intents = storage.pending_epoch_backfill_intents().unwrap();
+        let stalled_epoch = |group: &[u8]| {
+            let group_id_hex = hex::encode(group);
+            intents
                 .iter()
-                .any(|intent| intent.group_id_hex == buffered_hex && intent.stalled_epoch == 8),
+                .find(|intent| intent.group_id_hex == group_id_hex)
+                .map(|intent| intent.stalled_epoch)
+        };
+        assert_eq!(
+            stalled_epoch(durable.as_slice()),
+            Some(5),
+            "flushing buffered demand must keep the durable intent"
+        );
+        assert_eq!(
+            stalled_epoch(buffered.as_slice()),
+            Some(8),
             "the buffered demand must reach storage on the next pass"
         );
     }

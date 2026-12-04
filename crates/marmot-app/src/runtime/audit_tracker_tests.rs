@@ -225,6 +225,57 @@ async fn batches_preserve_first_trigger_and_label_automatic_retries() {
     worker.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn schedule_keeps_one_live_worker_and_coalesces_into_its_single_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let uploader = AuditLogTrackerUploader::new(
+        app.clone(),
+        Arc::new(StdMutex::new(None)),
+        RuntimeLifecycle::new(),
+        AuditRetentionWorker::new(app),
+    );
+    let worker = || {
+        let worker = uploader.worker.lock().unwrap();
+        let worker = worker.as_ref().expect("schedule starts a worker");
+        (worker.handle.id(), worker.commands.capacity())
+    };
+
+    // The worker has not run yet, so the first trigger takes the only queue
+    // slot. Later triggers coalesce instead of queueing or starting a worker.
+    uploader.schedule("first");
+    let (first, free) = worker();
+    assert_eq!(free, 0, "one trigger fills the queue");
+    for _ in 0..50 {
+        uploader.schedule("coalesced");
+    }
+    assert_eq!(worker(), (first, 0));
+
+    // The worker takes the queued trigger; nothing else was queued behind it.
+    tokio::task::yield_now().await;
+    assert_eq!(worker(), (first, APP_RUNTIME_AUDIT_TRACKER_QUEUE));
+    uploader.schedule("joins window");
+    assert_eq!(worker().0, first, "a live worker is reused");
+
+    let handle_finished = || {
+        let worker = uploader.worker.lock().unwrap();
+        worker.as_ref().unwrap().handle.is_finished()
+    };
+    uploader
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .handle
+        .abort();
+    while !handle_finished() {
+        tokio::task::yield_now().await;
+    }
+    uploader.schedule("after exit");
+    assert_ne!(worker().0, first, "a finished worker is replaced");
+}
+
 const V5_DEST: &str = "audit-status-test";
 
 /// A runtime holding the root lease, with one real recorder row for "alice"

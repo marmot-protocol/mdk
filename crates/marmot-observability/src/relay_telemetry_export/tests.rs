@@ -1261,9 +1261,9 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
         for (name, _) in expected {
             assert!(
                 primed.points.iter().any(|point| {
-                    point.name == name && matches!(point.value, ExportMetricValue::Counter(_))
+                    point.name == name && point.value == ExportMetricValue::Counter(0)
                 }),
-                "primed {name} should be a counter"
+                "primed {name} should be a zero counter"
             );
         }
     }
