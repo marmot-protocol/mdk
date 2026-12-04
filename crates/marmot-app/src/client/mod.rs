@@ -3472,7 +3472,7 @@ impl AppClient {
         );
 
         let pre_send_sync_started_at = PerformanceTimer::start();
-        let pre_send_sync = self.sync_runtime_groups().await;
+        let pre_send_sync = self.sync_runtime_group_for_send(Some(group_id)).await;
         record_app_performance(
             telemetry,
             AppPerformanceOperation::GroupInvitePreSendSync,
@@ -3719,7 +3719,8 @@ impl AppClient {
                         .map(|member| hex::encode(member.as_slice()))
                         .collect::<Vec<_>>();
 
-                    self.sync_runtime_groups_for_send("remove_members").await?;
+                    self.sync_runtime_groups_for_send("remove_members", Some(group_id))
+                        .await?;
                     let wake_snapshot =
                         self.snapshot_group_push_tokens_for_members(group_id, &target_hexes);
                     let effects = self
@@ -3859,7 +3860,7 @@ impl AppClient {
             ],
             None,
         );
-        self.sync_runtime_groups_for_send("enable_group_disbanding")
+        self.sync_runtime_groups_for_send("enable_group_disbanding", Some(group_id))
             .await?;
         let effects = self
             .runtime
@@ -3944,7 +3945,7 @@ impl AppClient {
             ],
             None,
         );
-        self.sync_runtime_groups_for_send("enable_account_devices")
+        self.sync_runtime_groups_for_send("enable_account_devices", Some(group_id))
             .await?;
         let effects = self
             .runtime
@@ -3991,7 +3992,8 @@ impl AppClient {
                         ],
                         None,
                     );
-                    self.sync_runtime_groups_for_send("disband_group").await?;
+                    self.sync_runtime_groups_for_send("disband_group", Some(group_id))
+                        .await?;
                     let effects = self
                         .runtime
                         .send_host_change_with_audit_context(
@@ -4272,7 +4274,8 @@ impl AppClient {
                 .await?
         };
         let effects = match async {
-            self.sync_runtime_groups_for_send("leave_group").await?;
+            self.sync_runtime_groups_for_send("leave_group", Some(group_id))
+                .await?;
             if let Some(invitation) = invitation
                 && !self.invitation_decline_is_current(invitation)?
             {
@@ -4722,7 +4725,7 @@ impl AppClient {
         self.ensure_group_commit_admitted(group_id)?;
         let component = AppGroupAdminPolicyComponent::new(admins).to_app_component_data()?;
 
-        self.sync_runtime_groups_for_send("update_admin_policy")
+        self.sync_runtime_groups_for_send("update_admin_policy", Some(group_id))
             .await?;
         self.send_admin_policy_component(group_id, component, audit_context, wake_targets)
             .await
@@ -4782,7 +4785,7 @@ impl AppClient {
         validate_app_component(component_id, &data)?;
         self.ensure_group(group_id)?;
         self.ensure_group_commit_admitted(group_id)?;
-        self.sync_runtime_groups_for_send("update_app_component")
+        self.sync_runtime_groups_for_send("update_app_component", Some(group_id))
             .await?;
         // `required_capabilities` is read out of the MLS GroupContext, not
         // from local config, so any admin in the group can mark an
@@ -4851,7 +4854,7 @@ impl AppClient {
                         None,
                     );
 
-                    self.sync_runtime_groups_for_send("update_message_retention")
+                    self.sync_runtime_groups_for_send("update_message_retention", Some(group_id))
                         .await?;
                     let effects = self
                         .runtime
@@ -4928,7 +4931,7 @@ impl AppClient {
             Some(endpoint_count),
         );
 
-        self.sync_runtime_groups_for_send("replace_encrypted_media_blob_endpoints")
+        self.sync_runtime_groups_for_send("replace_encrypted_media_blob_endpoints", Some(group_id))
             .await?;
         let effects = self
             .runtime
@@ -4974,7 +4977,7 @@ impl AppClient {
             None,
         );
 
-        self.sync_runtime_groups_for_send("update_group_avatar_url")
+        self.sync_runtime_groups_for_send("update_group_avatar_url", Some(group_id))
             .await?;
         let effects = self
             .runtime
@@ -5117,7 +5120,7 @@ impl AppClient {
         let only_to_members = request.only_to_members()?;
         let (event, payload) = crate::local_submissions::retained_event(submission)?;
         if !request.attachments.is_empty() {
-            self.sync_runtime_groups_for_send("publish_local_submission")
+            self.sync_runtime_groups_for_send("publish_local_submission", Some(&group))
                 .await?;
             self.validate_draft_media_references(&group, &request.attachments)?;
         }
@@ -5325,7 +5328,7 @@ impl AppClient {
                     placement: None,
                 } if prepared.is_none() => {
                     if !attachments.is_empty() {
-                        self.sync_runtime_groups_for_send("send_thread_message")
+                        self.sync_runtime_groups_for_send("send_thread_message", Some(group_id))
                             .await?;
                         self.validate_draft_media_references(group_id, &attachments)?;
                     }
@@ -5494,7 +5497,10 @@ impl AppClient {
             }
 
             let send_result = match self
-                .sync_runtime_groups_for_send("send_app_event_with_local_projection")
+                .sync_runtime_groups_for_send(
+                    "send_app_event_with_local_projection",
+                    Some(group_id),
+                )
                 .await
             {
                 Ok(()) => {
@@ -5870,8 +5876,11 @@ impl AppClient {
         self.ensure_group_application_messages_allowed(group_id)?;
         crate::messages::validate_reaction_content(emoji)?;
         if !attachments.is_empty() {
-            self.sync_runtime_groups_for_send("react_to_message_with_local_projection")
-                .await?;
+            self.sync_runtime_groups_for_send(
+                "react_to_message_with_local_projection",
+                Some(group_id),
+            )
+            .await?;
             self.validate_draft_media_references(group_id, &attachments)?;
         }
         let sender = self
@@ -6116,8 +6125,11 @@ impl AppClient {
                 ),
             }
         } else {
-            self.sync_runtime_groups_for_send("send_message_draft_with_local_projection")
-                .await?;
+            self.sync_runtime_groups_for_send(
+                "send_message_draft_with_local_projection",
+                Some(group),
+            )
+            .await?;
             self.validate_draft_media_references(group, &attachments)?;
             (
                 AppMessageIntent::Media {
@@ -6224,7 +6236,7 @@ impl AppClient {
         message_tags: Vec<Vec<String>>,
     ) -> Result<SendSummary, AppError> {
         self.ensure_group_application_messages_allowed(group_id)?;
-        self.sync_runtime_groups_for_send("send_tagged_media")
+        self.sync_runtime_groups_for_send("send_tagged_media", Some(group_id))
             .await?;
         self.validate_draft_media_references(group_id, &attachments)?;
         let (_event, summary) = self
@@ -6251,7 +6263,7 @@ impl AppClient {
         reference: &MediaAttachmentReference,
     ) -> Result<Vec<String>, AppError> {
         self.ensure_group_application_messages_allowed(group_id)?;
-        self.sync_runtime_groups_for_send("build_media_imeta_tag")
+        self.sync_runtime_groups_for_send("build_media_imeta_tag", Some(group_id))
             .await?;
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         reference.build_imeta_tag(
@@ -6305,7 +6317,7 @@ impl AppClient {
         request: crate::media::file_transfer::MediaUploadPayload,
     ) -> Result<(EncryptedMediaUploadHttp, EncryptedMediaUploadFinish), AppError> {
         self.ensure_group_application_messages_allowed(group_id)?;
-        self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload")
+        self.sync_runtime_groups_for_send("prepare_encrypted_media_upload_payload", Some(group_id))
             .await?;
         let policy = self.encrypted_media_policy_for_group(group_id)?;
         // `upload_encrypted_media` always performs Blossom upload semantics and
@@ -6685,7 +6697,7 @@ impl AppClient {
                         vec![GROUP_BLOSSOM_IMAGE_COMPONENT_ID],
                         None,
                     );
-                    self.sync_runtime_groups_for_send("update_group_image")
+                    self.sync_runtime_groups_for_send("update_group_image", Some(group_id))
                         .await?;
                     let input = if plaintext.is_empty() {
                         AppGroupImageInput::default()
@@ -6737,7 +6749,7 @@ impl AppClient {
         group_id: &GroupId,
     ) -> Result<GroupImageDownloadHttp, AppError> {
         self.ensure_group(group_id)?;
-        self.sync_runtime_groups_for_send("prepare_group_image_download")
+        self.sync_runtime_groups_for_send("prepare_group_image_download", Some(group_id))
             .await?;
         let mut input = self.image_for_group(group_id);
         GroupImageDownloadHttp::try_from_input(
@@ -6869,7 +6881,7 @@ impl AppClient {
                         None,
                     );
 
-                    self.sync_runtime_groups_for_send("update_group_profile")
+                    self.sync_runtime_groups_for_send("update_group_profile", Some(group_id))
                         .await?;
                     let effects = self
                         .runtime

@@ -4511,6 +4511,35 @@ impl MarmotRelayPlaneAccountAdapter {
             .await;
     }
 
+    /// Ensure `group_id`'s routes are subscribed on this active account
+    /// without retrying unrelated groups' dirty repacks or pending
+    /// unsubscribes (mdk#4012). When `group_id` is `None`, only confirms that
+    /// this account is active on the adapter.
+    #[doc(hidden)]
+    pub async fn ensure_group_subscribed(
+        &self,
+        group_id: Option<&cgka_traits::GroupId>,
+        group_subscriptions: Vec<TransportGroupSubscription>,
+        since: Option<Timestamp>,
+    ) -> Result<(), TransportAdapterError> {
+        let sync = self
+            .relay_plane
+            .inner
+            .relay_safety
+            .sanitize_group_sync(TransportGroupSync {
+                account_id: self.account_id.clone(),
+                group_subscriptions,
+                since,
+            })
+            .map_err(TransportAdapterError::Subscription)?;
+        self.relay_plane
+            .inner
+            .transport
+            .adapter
+            .ensure_account_group_subscribed(sync, group_id)
+            .await
+    }
+
     /// The account this adapter is bound to — the `MemberId` every subscription
     /// issued through it carries (activation and group sync reject any other
     /// id), and the key its registrations bucket under on the shared relay

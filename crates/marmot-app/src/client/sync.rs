@@ -947,21 +947,53 @@ impl AppClient {
         result
     }
 
-    /// Refresh group subscriptions before a send, or another operation that
-    /// does not use them, without making the operation depend on them
-    /// (mdk#2562).
+    /// Refresh only `group_id`'s transport route before a send (or verify the
+    /// account is active when `group_id` is `None`), without synchronously
+    /// retrying unrelated groups' failed repacks or pending unsubscribes
+    /// (mdk#4012).
+    ///
+    /// Unlike [`Self::sync_runtime_groups`], success here never clears
+    /// `pending_runtime_group_subscription_refresh`, so background retry stays
+    /// armed for any other dirty group.
+    pub(crate) async fn sync_runtime_group_for_send(
+        &mut self,
+        group_id: Option<&GroupId>,
+    ) -> Result<(), AppError> {
+        self.prepare_runner_ownership().await?;
+        let rebuild_since = self.subscription_rebuild_since();
+        let group_routes = match group_id {
+            Some(group_id) => self.routing.group_subscriptions_for_group(group_id),
+            None => Vec::new(),
+        };
+        let step = self.lane_step(RuntimeOp::RouteRefresh);
+        let applied = self
+            .adapter
+            .ensure_group_subscribed(group_id, group_routes, rebuild_since)
+            .await
+            .map_err(AppError::from);
+        step.finish(&applied);
+        applied?;
+        self.synchronize_native_replay().await?;
+        self.warm_encrypted_media_epoch_secrets("post_subscription_sync");
+        Ok(())
+    }
+
+    /// Refresh only `group_id`'s group subscription before a send, or another
+    /// operation that does not depend on unrelated groups' subscriptions
+    /// (mdk#2562, mdk#4012).
     ///
     /// Publishing needs only an active account: each send carries its own
     /// relays, and subscriptions only receive. A refresh that fails here,
-    /// typically because a group's relays are unreachable right now, stays
-    /// armed for the worker's retry, and a send goes on to the engine, which
-    /// owns its delivery. An inactive account still fails, so a caller can
-    /// take the inactive-account queue.
+    /// typically because the target group's relays are unreachable right now,
+    /// stays armed for the worker's retry, and a send goes on to the engine,
+    /// which owns its delivery. An inactive account still fails, so a caller
+    /// can take the inactive-account queue.
     pub(crate) async fn sync_runtime_groups_for_send(
         &mut self,
         method: &'static str,
+        group_id: Option<&GroupId>,
     ) -> Result<(), AppError> {
-        let result = self.sync_runtime_groups().await;
+        let result = self.sync_runtime_group_for_send(group_id).await;
         self.tolerate_pre_send_sync_failure(method, result)
     }
 

@@ -2656,6 +2656,7 @@ async fn a_group_sync_repacks_only_the_families_it_changes() {
 #[derive(Default)]
 struct FamilyFailureRelayClient {
     failing: Mutex<Option<TransportEndpoint>>,
+    failing_unsubscribe: Mutex<Option<TransportEndpoint>>,
     subscriptions: Mutex<Vec<NostrSubscription>>,
     unsubscribed: Mutex<Vec<NostrSubscription>>,
 }
@@ -2685,7 +2686,13 @@ impl NostrRelayClient for FamilyFailureRelayClient {
         &self,
         subscription: NostrSubscription,
     ) -> Result<(), cgka_traits::TransportAdapterError> {
-        self.unsubscribed.lock().unwrap().push(subscription);
+        self.unsubscribed.lock().unwrap().push(subscription.clone());
+        let failing = self.failing_unsubscribe.lock().unwrap().clone();
+        if failing.is_some_and(|failing| subscription.endpoints().contains(&failing)) {
+            return Err(cgka_traits::TransportAdapterError::Subscription(
+                "injected unsubscribe refusal".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -2907,6 +2914,206 @@ async fn a_failed_widening_is_tried_again_by_the_next_sync() {
     assert!(
         floors().is_empty(),
         "once it committed, a repeat sends nothing"
+    );
+}
+
+/// Regression for mdk#4012: `ensure_account_group_subscribed` checks account
+/// activation and subscribes only the target group's route without retrying
+/// unrelated dirty repacks, unrelated reissue routes, or unrelated pending
+/// unsubscribes, leaving all of them armed for the next full
+/// `sync_account_groups`.
+#[tokio::test]
+async fn ensure_account_group_subscribed_skips_unrelated_dirty_families_and_unsubscribes() {
+    const A: &str = "wss://a.example";
+    const B: &str = "wss://b.example";
+    const C: &str = "wss://c.example";
+    const D: &str = "wss://d.example";
+    const STALE: &str = "wss://stale.example";
+
+    let relay = Arc::new(FamilyFailureRelayClient::default());
+    let adapter = NostrTransportAdapter::new(relay.clone());
+    let account_id = MemberId::new(vec![0xA1; 32]);
+    let since = Some(Timestamp(1_700_000_000));
+    let (a, b_live, b_new, c, d, stale) = (
+        relay_route(1, A),
+        relay_route(2, B),
+        relay_route(3, B),
+        relay_route(4, C),
+        relay_route(5, D),
+        relay_route(6, STALE),
+    );
+    let take = |log: &Mutex<Vec<NostrSubscription>>| std::mem::take(&mut *log.lock().unwrap());
+
+    // Inactive account fails with AccountNotActive for both ActiveOnly and TargetGroup.
+    let err = adapter
+        .ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_id.clone(),
+                group_subscriptions: vec![a.clone()],
+                since,
+            },
+            Some(&a.group_id),
+        )
+        .await
+        .expect_err("inactive account must fail");
+    assert!(
+        matches!(err, cgka_traits::TransportAdapterError::AccountNotActive(ref id) if id == &account_id),
+        "{err:?}"
+    );
+    let err = adapter
+        .ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_id.clone(),
+                group_subscriptions: Vec::new(),
+                since,
+            },
+            None,
+        )
+        .await
+        .expect_err("inactive account must fail for ActiveOnly");
+    assert!(
+        matches!(err, cgka_traits::TransportAdapterError::AccountNotActive(ref id) if id == &account_id),
+        "{err:?}"
+    );
+
+    // Activate with A, B_live, C, and STALE.
+    adapter
+        .activate_account(TransportAccountActivation {
+            account_id: account_id.clone(),
+            inbox_endpoints: vec![TransportEndpoint("wss://inbox.example".into())],
+            group_subscriptions: vec![a.clone(), b_live.clone(), c.clone(), stale.clone()],
+            since,
+        })
+        .await
+        .expect("activation succeeds");
+    let stale_batch = group_subscription_id(&adapter, &account_id, &stale).await;
+    let c_batch = group_subscription_id(&adapter, &account_id, &c).await;
+    take(&relay.subscriptions);
+    take(&relay.unsubscribed);
+
+    // Leave all three unrelated dirty states armed:
+    // 1. `pending_unsubscribes`: remove STALE while its unsubscribe fails.
+    *relay.failing_unsubscribe.lock().unwrap() = Some(TransportEndpoint(STALE.into()));
+    adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: account_id.clone(),
+            group_subscriptions: vec![a.clone(), b_live.clone(), c.clone()],
+            since,
+        })
+        .await
+        .expect("unsubscribe failure is absorbed and queued");
+    *relay.failing_unsubscribe.lock().unwrap() = None;
+
+    // 2. `retry_repacks` + unsubscribed B_new: add B_new while B fails.
+    *relay.failing.lock().unwrap() = Some(TransportEndpoint(B.into()));
+    adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: account_id.clone(),
+            group_subscriptions: vec![a.clone(), b_live.clone(), b_new.clone(), c.clone()],
+            since,
+        })
+        .await
+        .expect_err("B refusal fails full sync and arms retry_repacks");
+
+    // 3. `reissue_routes`: mark C for reissue.
+    let c_route_id: [u8; 32] = c.transport_group_id.as_slice().try_into().unwrap();
+    adapter
+        .mark_group_routes_for_reissue(&account_id, &[c_route_id])
+        .await;
+    take(&relay.subscriptions);
+    take(&relay.unsubscribed);
+
+    // Already-subscribed Group A (and ActiveOnly) perform zero network I/O.
+    adapter
+        .ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_id.clone(),
+                group_subscriptions: vec![a.clone()],
+                since,
+            },
+            Some(&a.group_id),
+        )
+        .await
+        .expect("already-subscribed Group A succeeds immediately");
+    adapter
+        .ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_id.clone(),
+                group_subscriptions: Vec::new(),
+                since,
+            },
+            None,
+        )
+        .await
+        .expect("ActiveOnly succeeds immediately");
+    assert!(take(&relay.subscriptions).is_empty());
+    assert!(take(&relay.unsubscribed).is_empty());
+
+    // Unsubscribed Group D subscribes ONLY D without touching B, C, or STALE.
+    adapter
+        .ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_id.clone(),
+                group_subscriptions: vec![d.clone()],
+                since,
+            },
+            Some(&d.group_id),
+        )
+        .await
+        .expect("unsubscribed Group D subscribes independently");
+    assert_eq!(
+        issued_batches(&take(&relay.subscriptions)),
+        vec![(D.to_owned(), vec![5])],
+        "only Group D's family is subscribed"
+    );
+    assert!(
+        take(&relay.unsubscribed).is_empty(),
+        "unrelated pending unsubscribes are untouched"
+    );
+    assert!(
+        adapter
+            .group_route_subscription_id(&account_id, &d.transport_group_id)
+            .await
+            .is_some(),
+        "Group D is live immediately"
+    );
+    assert_eq!(
+        group_subscription_id(&adapter, &account_id, &c).await,
+        c_batch,
+        "Group C was not reissued by Group D's targeted sync"
+    );
+
+    // Next full sync retries B's repack, C's reissue, and STALE's unsubscribe.
+    *relay.failing.lock().unwrap() = None;
+    adapter
+        .sync_account_groups(TransportGroupSync {
+            account_id: account_id.clone(),
+            group_subscriptions: vec![
+                a.clone(),
+                b_live.clone(),
+                b_new.clone(),
+                c.clone(),
+                d.clone(),
+            ],
+            since,
+        })
+        .await
+        .expect("full sync recovers every unrelated dirty family");
+    let mut retried = issued_batches(&take(&relay.subscriptions));
+    retried.sort();
+    assert_eq!(
+        retried,
+        vec![(B.to_owned(), vec![2, 3]), (C.to_owned(), vec![4])],
+        "full sync retries B's failed repack and C's pending reissue without re-subscribing A or D"
+    );
+    let closed = subscription_ids(&take(&relay.unsubscribed));
+    assert!(
+        closed.contains(&stale_batch),
+        "full sync drains STALE's pending unsubscribe: {closed:?}"
+    );
+    assert!(
+        closed.contains(&c_batch),
+        "full sync closes C's replaced batch: {closed:?}"
     );
 }
 
@@ -6353,6 +6560,10 @@ struct ReleasableSubscribeRelayClient {
     hold_unsubscribes: AtomicBool,
     unsubscribes_held: AtomicUsize,
     release_unsubscribes: Notify,
+    /// While set, `unsubscribe_account` waits for `release_unsubscribe_account`.
+    hold_unsubscribe_account: AtomicBool,
+    unsubscribe_account_held: AtomicUsize,
+    release_unsubscribe_account: Notify,
     /// When set, `unsubscribe_account` releases every held subscribe and
     /// waits until they have returned before it does.
     release_during_sweep: AtomicBool,
@@ -6401,6 +6612,13 @@ impl NostrRelayClient for ReleasableSubscribeRelayClient {
         _account_id: &MemberId,
         _replacements: &[NostrSubscription],
     ) -> Result<(), cgka_traits::TransportAdapterError> {
+        if self.hold_unsubscribe_account.load(Ordering::SeqCst) {
+            let released = self.release_unsubscribe_account.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.unsubscribe_account_held.fetch_add(1, Ordering::SeqCst);
+            released.await;
+        }
         if self.release_during_sweep.swap(false, Ordering::SeqCst) {
             let held = self.held.load(Ordering::SeqCst);
             self.release.notify_waiters();
@@ -7802,4 +8020,226 @@ async fn retired_straggler_close_cannot_interleave_with_a_retry() {
         !log.contains(&format!("-{live_id}")),
         "the live route keeps its REQ: {log:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_account_group_subscribed_fast_path_skips_subscription_lock_for_committed_routes() {
+    let relay = Arc::new(ReleasableSubscribeRelayClient::default());
+    let adapter = NostrTransportAdapter::new(relay.clone());
+    let account_a = MemberId::new(vec![0xA8; 32]);
+    let account_b = MemberId::new(vec![0xB8; 32]);
+    let account_c = MemberId::new(vec![0xC8; 32]);
+    let group_a = sync_fixture_group(0x11);
+    let group_b1 = sync_fixture_group(0x21);
+    let group_b2 = sync_fixture_group(0x22);
+    let group_c = sync_fixture_group(0x31);
+
+    adapter
+        .activate_account(TransportAccountActivation {
+            account_id: account_a.clone(),
+            inbox_endpoints: vec![TransportEndpoint("wss://inbox-a.example".into())],
+            group_subscriptions: vec![group_a.clone()],
+            since: None,
+        })
+        .await
+        .expect("account A activation succeeds");
+    adapter
+        .activate_account(TransportAccountActivation {
+            account_id: account_b.clone(),
+            inbox_endpoints: vec![TransportEndpoint("wss://inbox-b.example".into())],
+            group_subscriptions: vec![group_b1.clone()],
+            since: None,
+        })
+        .await
+        .expect("account B activation succeeds");
+
+    // Hold account B's full group sync inside `subscription_lock`.
+    let held_before = relay.held.load(Ordering::SeqCst);
+    relay.hold.store(true, Ordering::SeqCst);
+    let b_sync = tokio::spawn({
+        let adapter = adapter.clone();
+        let account_b = account_b.clone();
+        let group_b1 = group_b1.clone();
+        let group_b2 = group_b2.clone();
+        async move {
+            adapter
+                .sync_account_groups(TransportGroupSync {
+                    account_id: account_b,
+                    group_subscriptions: vec![group_b1, group_b2],
+                    since: None,
+                })
+                .await
+        }
+    });
+    wait_until("account B sync is holding subscription_lock", || {
+        relay.held.load(Ordering::SeqCst) > held_before
+    })
+    .await;
+
+    // Account A's committed matching target route and active-only check must
+    // complete immediately on first poll without waiting behind account B's
+    // lock holder.
+    {
+        let target_fast = adapter.ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_a.clone(),
+                group_subscriptions: vec![group_a.clone()],
+                since: None,
+            },
+            Some(&group_a.group_id),
+        );
+        tokio::pin!(target_fast);
+        assert!(
+            matches!(
+                poll_fn(|cx| Poll::Ready(target_fast.as_mut().poll(cx))).await,
+                Poll::Ready(Ok(()))
+            ),
+            "committed matching target route must complete immediately on the lock-free fast path"
+        );
+        let active_fast = adapter.ensure_account_group_subscribed(
+            TransportGroupSync {
+                account_id: account_a.clone(),
+                group_subscriptions: Vec::new(),
+                since: None,
+            },
+            None,
+        );
+        tokio::pin!(active_fast);
+        assert!(
+            matches!(
+                poll_fn(|cx| Poll::Ready(active_fast.as_mut().poll(cx))).await,
+                Poll::Ready(Ok(()))
+            ),
+            "committed active-only check must complete immediately on the lock-free fast path"
+        );
+    }
+
+    // Release account B's sync.
+    relay.hold.store(false, Ordering::SeqCst);
+    relay.release.notify_waiters();
+    b_sync.await.unwrap().expect("account B sync completes");
+
+    // Reactivating already-committed account A must disable fast-path
+    // eligibility before teardown starts, so neither `TargetGroup` nor
+    // `ActiveOnly` passes against stale routes while `unsubscribe_account` is
+    // in flight.
+    let teardown_before = relay.unsubscribe_account_held.load(Ordering::SeqCst);
+    relay.hold_unsubscribe_account.store(true, Ordering::SeqCst);
+    let a_reactivate = tokio::spawn({
+        let adapter = adapter.clone();
+        let account_a = account_a.clone();
+        let group_a = group_a.clone();
+        async move {
+            adapter
+                .activate_account(TransportAccountActivation {
+                    account_id: account_a,
+                    inbox_endpoints: vec![TransportEndpoint("wss://inbox-a.example".into())],
+                    group_subscriptions: vec![group_a],
+                    since: None,
+                })
+                .await
+        }
+    });
+    wait_until(
+        "account A reactivation is held in unsubscribe_account",
+        || relay.unsubscribe_account_held.load(Ordering::SeqCst) > teardown_before,
+    )
+    .await;
+
+    let a_target_during_teardown = adapter.ensure_account_group_subscribed(
+        TransportGroupSync {
+            account_id: account_a.clone(),
+            group_subscriptions: vec![group_a.clone()],
+            since: None,
+        },
+        Some(&group_a.group_id),
+    );
+    tokio::pin!(a_target_during_teardown);
+    assert!(
+        poll_fn(|cx| Poll::Ready(a_target_during_teardown.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "TargetGroup must wait on reactivation teardown instead of taking the fast path"
+    );
+    let a_active_during_teardown = adapter.ensure_account_group_subscribed(
+        TransportGroupSync {
+            account_id: account_a.clone(),
+            group_subscriptions: Vec::new(),
+            since: None,
+        },
+        None,
+    );
+    tokio::pin!(a_active_during_teardown);
+    assert!(
+        poll_fn(|cx| Poll::Ready(a_active_during_teardown.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "ActiveOnly must wait on reactivation teardown instead of taking the fast path"
+    );
+
+    relay
+        .hold_unsubscribe_account
+        .store(false, Ordering::SeqCst);
+    relay.release_unsubscribe_account.notify_waiters();
+    a_reactivate
+        .await
+        .unwrap()
+        .expect("account A reactivation completes");
+    a_target_during_teardown
+        .await
+        .expect("TargetGroup check succeeds after reactivation commits");
+    a_active_during_teardown
+        .await
+        .expect("ActiveOnly check succeeds after reactivation commits");
+
+    // An in-progress (uncommitted) activation on account C must NOT take the
+    // fast path: `ensure_account_group_subscribed` must wait for activation to
+    // commit or roll back.
+    let held_before = relay.held.load(Ordering::SeqCst);
+    relay.hold.store(true, Ordering::SeqCst);
+    let c_activate = tokio::spawn({
+        let adapter = adapter.clone();
+        let account_c = account_c.clone();
+        let group_c = group_c.clone();
+        async move {
+            adapter
+                .activate_account(TransportAccountActivation {
+                    account_id: account_c,
+                    inbox_endpoints: vec![TransportEndpoint("wss://inbox-c.example".into())],
+                    group_subscriptions: vec![group_c],
+                    since: None,
+                })
+                .await
+        }
+    });
+    wait_until("account C activation has staged routes and is held", || {
+        relay.held.load(Ordering::SeqCst) >= held_before + 2
+    })
+    .await;
+
+    let c_check = adapter.ensure_account_group_subscribed(
+        TransportGroupSync {
+            account_id: account_c.clone(),
+            group_subscriptions: vec![group_c.clone()],
+            since: None,
+        },
+        Some(&group_c.group_id),
+    );
+    tokio::pin!(c_check);
+    assert!(
+        poll_fn(|cx| Poll::Ready(c_check.as_mut().poll(cx)))
+            .await
+            .is_pending(),
+        "uncommitted activation must not satisfy the lock-free fast path"
+    );
+
+    relay.hold.store(false, Ordering::SeqCst);
+    relay.release.notify_waiters();
+    c_activate
+        .await
+        .unwrap()
+        .expect("account C activation completes");
+    c_check
+        .await
+        .expect("account C check succeeds once activation commits");
 }

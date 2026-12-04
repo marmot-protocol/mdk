@@ -1579,12 +1579,25 @@ impl NostrTransportAdapter {
     /// Drain relay unsubscribes queued in `pending_unsubscribes`. A local
     /// snapshot is iterated once; the authoritative queue is updated only on
     /// confirmed relay teardown so cancellation cannot lose unresolved
-    /// cleanups.
-    async fn drain_pending_unsubscribes(&self) -> (usize, usize) {
+    /// cleanups. When `only_ids` is `Some`, only matching entries in
+    /// `pending_unsubscribes` are drained and unrelated pending or scoped
+    /// unsubscribes remain queued for a later full sync.
+    async fn drain_pending_unsubscribes(
+        &self,
+        only_ids: Option<&HashSet<String>>,
+    ) -> (usize, usize) {
         let drain_snapshot = {
             let mut state = self.state.write().await;
             state.prune_live_pending_unsubscribes();
-            state.pending_unsubscribes.clone()
+            match only_ids {
+                Some(ids) => state
+                    .pending_unsubscribes
+                    .iter()
+                    .filter(|subscription| ids.contains(&subscription.subscription_id()))
+                    .cloned()
+                    .collect(),
+                None => state.pending_unsubscribes.clone(),
+            }
         };
 
         let mut confirmed = 0_usize;
@@ -1604,21 +1617,23 @@ impl NostrTransportAdapter {
                 }
             }
         }
-        let scoped = self.state.read().await.pending_scoped_unsubscribes.clone();
-        for (id, subscription) in scoped {
-            match self
-                .relay_client
-                .unsubscribe_scoped(subscription, id.clone())
-                .await
-            {
-                Ok(()) => {
-                    let mut state = self.state.write().await;
-                    if state.pending_scoped_unsubscribes.remove(&id).is_some() {
-                        state.record_confirmed_unsubscribes(1);
-                        confirmed += 1;
+        if only_ids.is_none() {
+            let scoped = self.state.read().await.pending_scoped_unsubscribes.clone();
+            for (id, subscription) in scoped {
+                match self
+                    .relay_client
+                    .unsubscribe_scoped(subscription, id.clone())
+                    .await
+                {
+                    Ok(()) => {
+                        let mut state = self.state.write().await;
+                        if state.pending_scoped_unsubscribes.remove(&id).is_some() {
+                            state.record_confirmed_unsubscribes(1);
+                            confirmed += 1;
+                        }
                     }
+                    Err(_) => failed_count += 1,
                 }
-                Err(_) => failed_count += 1,
             }
         }
         (confirmed, failed_count)
@@ -2017,6 +2032,442 @@ impl NostrTransportAdapter {
                 .reissue_routes
                 .extend(transport_group_ids.iter().copied());
         }
+    }
+
+    /// Ensure `target_group`'s routes are subscribed for an active account
+    /// without retrying unrelated groups' failed repacks, reissue requests, or
+    /// pending unsubscribes (mdk#4012).
+    ///
+    /// When `target_group` is `None`, only checks that `sync.account_id` is
+    /// active on the adapter. When `target_group` is `Some(group_id)`, routes
+    /// in `sync.group_subscriptions` for other groups are ignored; if
+    /// `group_id`'s live routes already match and need no widening or reissue,
+    /// this returns immediately without network I/O. Unrelated dirty state
+    /// (`retry_repacks`, other groups' `reissue_routes`, and unrelated pending
+    /// unsubscribes) stays armed for the next full [`TransportAdapter::sync_account_groups`].
+    pub async fn ensure_account_group_subscribed(
+        &self,
+        sync: TransportGroupSync,
+        target_group: Option<&GroupId>,
+    ) -> Result<(), TransportAdapterError> {
+        let scope = match target_group {
+            Some(group_id) => GroupSyncScope::TargetGroup(group_id),
+            None => GroupSyncScope::ActiveOnly,
+        };
+        self.sync_account_groups_scoped(sync, scope).await
+    }
+
+    async fn sync_account_groups_scoped(
+        &self,
+        sync: TransportGroupSync,
+        scope: GroupSyncScope<'_>,
+    ) -> Result<(), TransportAdapterError> {
+        let sync_method = match scope {
+            GroupSyncScope::All => "sync_account_groups",
+            GroupSyncScope::ActiveOnly | GroupSyncScope::TargetGroup(_) => {
+                "ensure_account_group_subscribed"
+            }
+        };
+        // Fast read-only check before taking the adapter-wide subscription
+        // lifecycle lock: if this account's activation has committed (and is
+        // not deactivating) and the target group's routes already match with no
+        // reissue needed, return without waiting behind another account's or a
+        // background refresh's stalled relay I/O. Uncommitted activations,
+        // deactivations, inactive accounts, and target-group mutations fall
+        // through to serialize under `lock_subscriptions()`.
+        match scope {
+            GroupSyncScope::ActiveOnly => {
+                let state = self.state.read().await;
+                if state
+                    .accounts
+                    .get(&sync.account_id)
+                    .is_some_and(|routes| routes.activation_committed)
+                {
+                    return Ok(());
+                }
+            }
+            GroupSyncScope::TargetGroup(target_group) => {
+                let state = self.state.read().await;
+                if let Some(routes) = state.accounts.get(&sync.account_id)
+                    && routes.activation_committed
+                {
+                    let current_target = routes
+                        .groups
+                        .iter()
+                        .filter(|group| &group.group_id == target_group)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let desired_target = sync
+                        .group_subscriptions
+                        .iter()
+                        .filter(|group| &group.group_id == target_group)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let (to_add, to_remove) = diff_group_subscriptions(
+                        &sync.account_id,
+                        &current_target,
+                        &routes.group_since,
+                        &desired_target,
+                        sync.since,
+                        routes.attempt,
+                    );
+                    let target_reissue = desired_target.iter().any(|group| {
+                        <[u8; 32]>::try_from(group.transport_group_id.as_slice())
+                            .ok()
+                            .is_some_and(|id| routes.reissue_routes.contains(&id))
+                    });
+                    if to_add.is_empty() && to_remove.is_empty() && !target_reissue {
+                        return Ok(());
+                    }
+                }
+            }
+            GroupSyncScope::All => {}
+        }
+        // Serialize against other subscription-lifecycle operations so the
+        // drain's live-route filter and its relay unsubscribes cannot race a
+        // concurrent re-add of the same deterministic subscription id.
+        let subscription_guard = self.lock_subscriptions().await;
+        tracing::debug!(
+            target: "transport_nostr_adapter::adapter",
+            method = sync_method,
+            desired_group_subscription_count = sync.group_subscriptions.len(),
+            "syncing transport group subscriptions"
+        );
+        {
+            let state = self.state.read().await;
+            if !state.accounts.contains_key(&sync.account_id) {
+                return Err(TransportAdapterError::AccountNotActive(
+                    sync.account_id.clone(),
+                ));
+            }
+        }
+        if matches!(scope, GroupSyncScope::ActiveOnly) {
+            return Ok(());
+        }
+
+        let (effective_sync, to_add, repacks) = {
+            let state = self.state.read().await;
+            // The `AccountNotActive` guard above ran under the subscription
+            // lock this call holds, and only activate/sync/deactivate can
+            // remove an account's routes — all three serialize on that lock.
+            let routes = state
+                .accounts
+                .get(&sync.account_id)
+                .expect("the AccountNotActive guard above proved the account is active");
+            match scope {
+                GroupSyncScope::All => {
+                    // Sends repeat this sync. Keep the committed routes and telemetry
+                    // intact when nothing changed; failed relay teardown and failed
+                    // family repacks still retry.
+                    if routes.groups == sync.group_subscriptions
+                        && !routes.retry_repacks
+                        && routes.reissue_routes.is_empty()
+                        && state.pending_unsubscribes.is_empty()
+                        && state.pending_scoped_unsubscribes.is_empty()
+                    {
+                        return Ok(());
+                    }
+                    // A sync amends the live activation's route set; it does not open a
+                    // new attempt, so both sides of the diff carry the activation's own
+                    // attempt and the ids stay stable across it.
+                    let attempt = routes.attempt;
+                    let (to_add, to_remove) = diff_group_subscriptions(
+                        &sync.account_id,
+                        &routes.groups,
+                        &routes.group_since,
+                        &sync.group_subscriptions,
+                        sync.since,
+                        attempt,
+                    );
+                    if to_add.is_empty() && to_remove.is_empty() && routes.reissue_routes.is_empty()
+                    {
+                        // Nothing to repack: only the teardown retries below run.
+                        (sync, Vec::new(), None)
+                    } else {
+                        // A change of routes repacks only the batch families it
+                        // touches (#2266): appending batches fragmented them past the
+                        // relay's REQ limit, kept a removed route's events arriving to
+                        // be dropped, and left sync-made batches outside replay
+                        // coverage, while repacking every family re-sent and coupled
+                        // relay sets the change never touched.
+                        let repacks = plan_family_repacks(
+                            &sync,
+                            routes,
+                            &to_add,
+                            &to_remove,
+                            state.account_subscription_eose(&sync.account_id).complete(),
+                            None,
+                        );
+                        let repacks =
+                            if repacks.is_empty() && to_add.is_empty() && to_remove.is_empty() {
+                                None
+                            } else {
+                                Some(repacks)
+                            };
+                        (sync, to_add, repacks)
+                    }
+                }
+                GroupSyncScope::TargetGroup(target_group) => {
+                    let current_target = routes
+                        .groups
+                        .iter()
+                        .filter(|group| &group.group_id == target_group)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let desired_target = sync
+                        .group_subscriptions
+                        .into_iter()
+                        .filter(|group| &group.group_id == target_group)
+                        .collect::<Vec<_>>();
+                    let (to_add, to_remove) = diff_group_subscriptions(
+                        &sync.account_id,
+                        &current_target,
+                        &routes.group_since,
+                        &desired_target,
+                        sync.since,
+                        routes.attempt,
+                    );
+                    let target_reissue = desired_target.iter().any(|group| {
+                        <[u8; 32]>::try_from(group.transport_group_id.as_slice())
+                            .ok()
+                            .is_some_and(|id| routes.reissue_routes.contains(&id))
+                    });
+                    if to_add.is_empty() && to_remove.is_empty() && !target_reissue {
+                        return Ok(());
+                    }
+                    let scoped_groups = routes
+                        .groups
+                        .iter()
+                        .filter(|group| &group.group_id != target_group)
+                        .cloned()
+                        .chain(desired_target)
+                        .collect();
+                    let scoped_sync = TransportGroupSync {
+                        account_id: sync.account_id,
+                        group_subscriptions: scoped_groups,
+                        since: sync.since,
+                    };
+                    let repacks = plan_family_repacks(
+                        &scoped_sync,
+                        routes,
+                        &to_add,
+                        &to_remove,
+                        state
+                            .account_subscription_eose(&scoped_sync.account_id)
+                            .complete(),
+                        Some(target_group),
+                    );
+                    let repacks = if repacks.is_empty() && to_add.is_empty() && to_remove.is_empty()
+                    {
+                        None
+                    } else {
+                        Some(repacks)
+                    };
+                    (scoped_sync, to_add, repacks)
+                }
+                GroupSyncScope::ActiveOnly => unreachable!("returned early above"),
+            }
+        };
+        let Some(repacks) = repacks else {
+            if matches!(scope, GroupSyncScope::All) {
+                // The same routes, perhaps reordered: keep the order the caller
+                // sent so its repeats return early above.
+                if let Some(routes) = self
+                    .state
+                    .write()
+                    .await
+                    .accounts
+                    .get_mut(&effective_sync.account_id)
+                {
+                    routes.groups = effective_sync.group_subscriptions;
+                    routes.retry_repacks = false;
+                    routes.reissue_routes.clear();
+                }
+                self.drain_pending_unsubscribes(None).await;
+            }
+            drop(subscription_guard);
+            return Ok(());
+        };
+        let batches = repacks
+            .iter()
+            .flat_map(|repack| repack.batches.iter().cloned())
+            .collect::<Vec<_>>();
+
+        // Stage new route coverage and a telemetry overlay BEFORE the relay REQs
+        // go out. Existing routes and committed telemetry remain live until the
+        // whole batch succeeds, while synchronous callbacks update the overlay.
+        let now_ms = self.now_ms();
+        {
+            let mut state = self.state.write().await;
+            state.stage_subscription_starts(&batches, now_ms);
+            state.stage_replay_batches(&effective_sync.account_id, &batches);
+            state.stage_group_routes(&to_add);
+            // Spend the batch numbers whether or not this sync commits: a
+            // failed sync's batch may still be closing under its id, which a
+            // later batch must never reuse.
+            if let Some(routes) = state.accounts.get_mut(&effective_sync.account_id) {
+                routes.next_batch = routes
+                    .next_batch
+                    .saturating_add(u32::try_from(batches.len()).unwrap_or(u32::MAX));
+            }
+        }
+        // Keep the lifecycle lock in a detached cleanup guard. If this future
+        // is cancelled at any later await, dropping the sender wakes the guard,
+        // which rolls back staged state before another lifecycle call can run.
+        // A cancelled batch's subscribe tasks keep running detached, so the
+        // guard also closes whatever REQs they installed once they settle.
+        let (staging_complete, staging_abandoned) = oneshot::channel();
+        let cleanup_state = Arc::clone(&self.state);
+        let cleanup_client = Arc::clone(&self.relay_client);
+        let cleanup_barriers = Arc::clone(&self.subscribe_tasks);
+        let cleanup_batch = batches.clone();
+        let cleanup_account = effective_sync.account_id.clone();
+
+        tokio::spawn(async move {
+            let _subscription_guard = subscription_guard;
+            if staging_abandoned.await.is_err() {
+                {
+                    let mut state = cleanup_state.write().await;
+                    state.rollback_staged_subscription_starts();
+                    state.retire_unlive_replay_batches(&cleanup_account, &cleanup_batch);
+                    state.rebuild_transport_group_index();
+                }
+                close_abandoned_sync_batch(
+                    &cleanup_client,
+                    &cleanup_state,
+                    &cleanup_barriers,
+                    cleanup_batch,
+                )
+                .await;
+            }
+        });
+
+        // The new batches go out before the ones they replace close, so no
+        // route is ever without a live REQ.
+        let mut outcomes = self.subscribe_each(sync_method, &batches).await.into_iter();
+        // A family commits once all of its batches went out; one whose batch
+        // failed keeps its live batches and retries on the next sync.
+        let mut report = NostrSubscribeReport::default();
+        let mut first_error = None;
+        let mut committed = Vec::with_capacity(repacks.len());
+        for repack in &repacks {
+            let mut family_report = NostrSubscribeReport::default();
+            let mut sent = true;
+            for outcome in outcomes.by_ref().take(repack.batches.len()) {
+                match outcome {
+                    Ok(issued) => family_report.add(issued),
+                    Err(error) => {
+                        sent = false;
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if sent {
+                report.add(family_report);
+            }
+            committed.push(sent);
+        }
+        let abandoned = repacks
+            .iter()
+            .zip(&committed)
+            .filter(|(_, committed)| !**committed)
+            .flat_map(|(repack, _)| repack.batches.iter().cloned())
+            .collect::<Vec<_>>();
+        let committed_ids = repacks
+            .iter()
+            .zip(&committed)
+            .filter(|(_, committed)| **committed)
+            .flat_map(|(repack, _)| {
+                repack
+                    .batches
+                    .iter()
+                    .map(NostrSubscription::subscription_id)
+            })
+            .collect::<HashSet<_>>();
+        let families_failed = committed.iter().filter(|committed| !**committed).count();
+
+        // Commit routing intent BEFORE relay teardown: a failed unsubscribe
+        // must never leave the routing index serving the old group set.
+        // Removals are queued and drained below (plus any left over from
+        // earlier syncs); failures there are absorbed and retried, never
+        // surfaced as an error. A failed family's own batches leave replay
+        // coverage, and the routing index rebuilt from the committed routes
+        // drops the routes it would have added.
+        let preserve_retry_repacks = !matches!(scope, GroupSyncScope::All);
+        let replaced_ids = {
+            let mut state = self.state.write().await;
+            state.settle_staged_subscription_starts(|id| committed_ids.contains(id));
+            let account_id = effective_sync.account_id.clone();
+            let replaced = state.commit_group_sync(
+                effective_sync,
+                &repacks,
+                &committed,
+                preserve_retry_repacks,
+            );
+            let replaced_ids = replaced
+                .iter()
+                .map(NostrSubscription::subscription_id)
+                .collect::<HashSet<_>>();
+            state.retire_replay_batches(&account_id, &replaced);
+            state.forget_subscription_starts(&replaced);
+            state.queue_pending_unsubscribes(replaced);
+            state.retire_replay_batches(&account_id, &abandoned);
+            if first_error.is_some() {
+                state.metrics.group_syncs_failed += 1;
+            } else if report.is_degraded() {
+                state.metrics.group_syncs_degraded += 1;
+            } else {
+                state.metrics.group_syncs_full += 1;
+            }
+            replaced_ids
+        };
+        if !abandoned.is_empty() {
+            // Close the REQs a failed family's successful siblings installed.
+            close_abandoned_sync_batch(
+                &self.relay_client,
+                &self.state,
+                &self.subscribe_tasks,
+                abandoned,
+            )
+            .await;
+        }
+        if let Some(error) = first_error.take_if(|_| families_failed == repacks.len()) {
+            // Nothing committed, so nothing was replaced.
+            let _ = staging_complete.send(());
+            return Err(error);
+        }
+
+        let (confirmed, failed_unsubscribe_count) = match scope {
+            GroupSyncScope::All => self.drain_pending_unsubscribes(None).await,
+            GroupSyncScope::TargetGroup(_) if !replaced_ids.is_empty() => {
+                self.drain_pending_unsubscribes(Some(&replaced_ids)).await
+            }
+            GroupSyncScope::TargetGroup(_) | GroupSyncScope::ActiveOnly => (0, 0),
+        };
+
+        tracing::debug!(
+            target: "transport_nostr_adapter::adapter",
+            method = sync_method,
+            subscriptions_created = committed_ids.len(),
+            families_committed = committed.len() - families_failed,
+            families_failed,
+            owed_relay_count = report.owed_relays,
+            refused_relay_count = report.refused_relays,
+            unsubscribes_confirmed = confirmed,
+            "applied transport group subscription diff"
+        );
+        if failed_unsubscribe_count > 0 {
+            let pending_retry_total = self.state.read().await.pending_unsubscribes.len();
+            tracing::warn!(
+                target: "transport_nostr_adapter::adapter",
+                method = sync_method,
+                failed_unsubscribe_count,
+                pending_retry_total,
+                "deferred relay unsubscribes; will retry on next group sync"
+            );
+        }
+        let _ = staging_complete.send(());
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Fence the account's groups' live frames from now on (mdk#2660): a live
@@ -2957,16 +3408,18 @@ impl TransportAdapter for NostrTransportAdapter {
         // activate/sync/deactivate. Stamping the attempt into the re-issued ids
         // is what keeps a superseded attempt's in-flight EOSE from landing on
         // the coverage this activation is about to reset.
-        let (replaced_count, attempt) = {
-            let state = self.state.read().await;
-            (
-                state
-                    .accounts
-                    .get(&account_id)
-                    .map(|routes| 1 + routes.batches.len())
-                    .unwrap_or_default(),
-                state.next_activation_attempt(&account_id),
-            )
+        let (replaced_count, attempt, was_committed) = {
+            let mut state = self.state.write().await;
+            let attempt = state.next_activation_attempt(&account_id);
+            let (replaced, committed) = if let Some(routes) = state.accounts.get_mut(&account_id) {
+                (
+                    1 + routes.batches.len(),
+                    std::mem::replace(&mut routes.activation_committed, false),
+                )
+            } else {
+                (0, false)
+            };
+            (replaced, attempt, committed)
         };
         let prior_route_keys = prior_group_route_keys(&account_id, &activation.group_subscriptions);
         let routes = activation
@@ -3000,7 +3453,11 @@ impl TransportAdapter for NostrTransportAdapter {
             .unsubscribe_account(&account_id, &issued)
             .await
         {
-            self.state.write().await.metrics.activations_failed += 1;
+            let mut state = self.state.write().await;
+            if was_committed && let Some(routes) = state.accounts.get_mut(&account_id) {
+                routes.activation_committed = true;
+            }
+            state.metrics.activations_failed += 1;
             return Err(error);
         }
 
@@ -3067,6 +3524,9 @@ impl TransportAdapter for NostrTransportAdapter {
         };
         {
             let mut state = self.state.write().await;
+            if let Some(routes) = state.accounts.get_mut(&account_id) {
+                routes.activation_committed = true;
+            }
             if report.is_degraded() {
                 state.metrics.activations_degraded += 1;
             } else {
@@ -3088,273 +3548,23 @@ impl TransportAdapter for NostrTransportAdapter {
         &self,
         sync: TransportGroupSync,
     ) -> Result<(), TransportAdapterError> {
-        // Serialize against other subscription-lifecycle operations so the
-        // drain's live-route filter and its relay unsubscribes cannot race a
-        // concurrent re-add of the same deterministic subscription id.
-        let subscription_guard = self.lock_subscriptions().await;
-        tracing::debug!(
-            target: "transport_nostr_adapter::adapter",
-            method = "sync_account_groups",
-            desired_group_subscription_count = sync.group_subscriptions.len(),
-            "syncing transport group subscriptions"
-        );
-        {
-            let state = self.state.read().await;
-            if !state.accounts.contains_key(&sync.account_id) {
-                return Err(TransportAdapterError::AccountNotActive(
-                    sync.account_id.clone(),
-                ));
-            }
-        }
-
-        let (to_add, repacks) = {
-            let state = self.state.read().await;
-            // The `AccountNotActive` guard above ran under the subscription
-            // lock this call holds, and only activate/sync/deactivate can
-            // remove an account's routes — all three serialize on that lock.
-            let routes = state
-                .accounts
-                .get(&sync.account_id)
-                .expect("the AccountNotActive guard above proved the account is active");
-            // Sends repeat this sync. Keep the committed routes and telemetry
-            // intact when nothing changed; failed relay teardown and failed
-            // family repacks still retry.
-            if routes.groups == sync.group_subscriptions
-                && !routes.retry_repacks
-                && routes.reissue_routes.is_empty()
-                && state.pending_unsubscribes.is_empty()
-                && state.pending_scoped_unsubscribes.is_empty()
-            {
-                return Ok(());
-            }
-            // A sync amends the live activation's route set; it does not open a
-            // new attempt, so both sides of the diff carry the activation's own
-            // attempt and the ids stay stable across it.
-            let attempt = routes.attempt;
-            let (to_add, to_remove) = diff_group_subscriptions(
-                &sync.account_id,
-                &routes.groups,
-                &routes.group_since,
-                &sync.group_subscriptions,
-                sync.since,
-                attempt,
-            );
-            if to_add.is_empty() && to_remove.is_empty() && routes.reissue_routes.is_empty() {
-                // Nothing to repack: only the teardown retries below run.
-                (Vec::new(), None)
-            } else {
-                // A change of routes repacks only the batch families it
-                // touches (#2266): appending batches fragmented them past the
-                // relay's REQ limit, kept a removed route's events arriving to
-                // be dropped, and left sync-made batches outside replay
-                // coverage, while repacking every family re-sent and coupled
-                // relay sets the change never touched.
-                let repacks = plan_family_repacks(
-                    &sync,
-                    routes,
-                    &to_add,
-                    &to_remove,
-                    state.account_subscription_eose(&sync.account_id).complete(),
-                );
-                let repacks = if repacks.is_empty() && to_add.is_empty() && to_remove.is_empty() {
-                    None
-                } else {
-                    Some(repacks)
-                };
-                (to_add, repacks)
-            }
-        };
-        let Some(repacks) = repacks else {
-            // The same routes, perhaps reordered: keep the order the caller
-            // sent so its repeats return early above.
-            if let Some(routes) = self.state.write().await.accounts.get_mut(&sync.account_id) {
-                routes.groups = sync.group_subscriptions;
-                routes.retry_repacks = false;
-                routes.reissue_routes.clear();
-            }
-            self.drain_pending_unsubscribes().await;
-            drop(subscription_guard);
-            return Ok(());
-        };
-        let batches = repacks
-            .iter()
-            .flat_map(|repack| repack.batches.iter().cloned())
-            .collect::<Vec<_>>();
-
-        // Stage new route coverage and a telemetry overlay BEFORE the relay REQs
-        // go out. Existing routes and committed telemetry remain live until the
-        // whole batch succeeds, while synchronous callbacks update the overlay.
-        let now_ms = self.now_ms();
-        {
-            let mut state = self.state.write().await;
-            state.stage_subscription_starts(&batches, now_ms);
-            state.stage_replay_batches(&sync.account_id, &batches);
-            state.stage_group_routes(&to_add);
-            // Spend the batch numbers whether or not this sync commits: a
-            // failed sync's batch may still be closing under its id, which a
-            // later batch must never reuse.
-            if let Some(routes) = state.accounts.get_mut(&sync.account_id) {
-                routes.next_batch = routes
-                    .next_batch
-                    .saturating_add(u32::try_from(batches.len()).unwrap_or(u32::MAX));
-            }
-        }
-        // Keep the lifecycle lock in a detached cleanup guard. If this future
-        // is cancelled at any later await, dropping the sender wakes the guard,
-        // which rolls back staged state before another lifecycle call can run.
-        // A cancelled batch's subscribe tasks keep running detached, so the
-        // guard also closes whatever REQs they installed once they settle.
-        let (staging_complete, staging_abandoned) = oneshot::channel();
-        let cleanup_state = Arc::clone(&self.state);
-        let cleanup_client = Arc::clone(&self.relay_client);
-        let cleanup_barriers = Arc::clone(&self.subscribe_tasks);
-        let cleanup_batch = batches.clone();
-        let cleanup_account = sync.account_id.clone();
-
-        tokio::spawn(async move {
-            let _subscription_guard = subscription_guard;
-            if staging_abandoned.await.is_err() {
-                {
-                    let mut state = cleanup_state.write().await;
-                    state.rollback_staged_subscription_starts();
-                    state.retire_unlive_replay_batches(&cleanup_account, &cleanup_batch);
-                    state.rebuild_transport_group_index();
-                }
-                close_abandoned_sync_batch(
-                    &cleanup_client,
-                    &cleanup_state,
-                    &cleanup_barriers,
-                    cleanup_batch,
-                )
-                .await;
-            }
-        });
-
-        // The new batches go out before the ones they replace close, so no
-        // route is ever without a live REQ.
-        let mut outcomes = self
-            .subscribe_each("sync_account_groups", &batches)
+        self.sync_account_groups_scoped(sync, GroupSyncScope::All)
             .await
-            .into_iter();
-        // A family commits once all of its batches went out; one whose batch
-        // failed keeps its live batches and retries on the next sync.
-        let mut report = NostrSubscribeReport::default();
-        let mut first_error = None;
-        let mut committed = Vec::with_capacity(repacks.len());
-        for repack in &repacks {
-            let mut family_report = NostrSubscribeReport::default();
-            let mut sent = true;
-            for outcome in outcomes.by_ref().take(repack.batches.len()) {
-                match outcome {
-                    Ok(issued) => family_report.add(issued),
-                    Err(error) => {
-                        sent = false;
-                        first_error.get_or_insert(error);
-                    }
-                }
-            }
-            if sent {
-                report.add(family_report);
-            }
-            committed.push(sent);
-        }
-        let abandoned = repacks
-            .iter()
-            .zip(&committed)
-            .filter(|(_, committed)| !**committed)
-            .flat_map(|(repack, _)| repack.batches.iter().cloned())
-            .collect::<Vec<_>>();
-        let committed_ids = repacks
-            .iter()
-            .zip(&committed)
-            .filter(|(_, committed)| **committed)
-            .flat_map(|(repack, _)| {
-                repack
-                    .batches
-                    .iter()
-                    .map(NostrSubscription::subscription_id)
-            })
-            .collect::<HashSet<_>>();
-        let families_failed = committed.iter().filter(|committed| !**committed).count();
-
-        // Commit routing intent BEFORE relay teardown: a failed unsubscribe
-        // must never leave the routing index serving the old group set.
-        // Removals are queued and drained below (plus any left over from
-        // earlier syncs); failures there are absorbed and retried, never
-        // surfaced as an error. A failed family's own batches leave replay
-        // coverage, and the routing index rebuilt from the committed routes
-        // drops the routes it would have added.
-        {
-            let mut state = self.state.write().await;
-            state.settle_staged_subscription_starts(|id| committed_ids.contains(id));
-            let account_id = sync.account_id.clone();
-            let replaced = state.commit_group_sync(sync, &repacks, &committed);
-            state.retire_replay_batches(&account_id, &replaced);
-            state.forget_subscription_starts(&replaced);
-            state.queue_pending_unsubscribes(replaced);
-            state.retire_replay_batches(&account_id, &abandoned);
-            if first_error.is_some() {
-                state.metrics.group_syncs_failed += 1;
-            } else if report.is_degraded() {
-                state.metrics.group_syncs_degraded += 1;
-            } else {
-                state.metrics.group_syncs_full += 1;
-            }
-        };
-        if !abandoned.is_empty() {
-            // Close the REQs a failed family's successful siblings installed.
-            close_abandoned_sync_batch(
-                &self.relay_client,
-                &self.state,
-                &self.subscribe_tasks,
-                abandoned,
-            )
-            .await;
-        }
-        if let Some(error) = first_error.take_if(|_| families_failed == repacks.len()) {
-            // Nothing committed, so nothing was replaced.
-            let _ = staging_complete.send(());
-            return Err(error);
-        }
-
-        let (confirmed, failed_unsubscribe_count) = self.drain_pending_unsubscribes().await;
-
-        tracing::debug!(
-            target: "transport_nostr_adapter::adapter",
-            method = "sync_account_groups",
-            subscriptions_created = committed_ids.len(),
-            families_committed = committed.len() - families_failed,
-            families_failed,
-            owed_relay_count = report.owed_relays,
-            refused_relay_count = report.refused_relays,
-            unsubscribes_confirmed = confirmed,
-            "applied transport group subscription diff"
-        );
-        if failed_unsubscribe_count > 0 {
-            let pending_retry_total = self.state.read().await.pending_unsubscribes.len();
-            tracing::warn!(
-                target: "transport_nostr_adapter::adapter",
-                method = "sync_account_groups",
-                failed_unsubscribe_count,
-                pending_retry_total,
-                "deferred relay unsubscribes; will retry on next group sync"
-            );
-        }
-        let _ = staging_complete.send(());
-        first_error.map_or(Ok(()), Err)
     }
 
     async fn deactivate_account(&self, account_id: &MemberId) -> Result<(), TransportAdapterError> {
         // Serialize with sync/activate so the blanket unsubscribe cannot
         // interleave a concurrent sync's unsubscribe drain (see the field doc).
         let _subscription_guard = self.lock_subscriptions().await;
-        let removed_count = {
-            let state = self.state.read().await;
-            state
-                .accounts
-                .get(account_id)
-                .map(|routes| 1 + routes.batches.len())
-                .unwrap_or_default()
+        let (removed_count, was_committed) = {
+            let mut state = self.state.write().await;
+            if let Some(routes) = state.accounts.get_mut(account_id) {
+                let count = 1 + routes.batches.len();
+                let committed = std::mem::replace(&mut routes.activation_committed, false);
+                (count, committed)
+            } else {
+                (0, false)
+            }
         };
         tracing::debug!(
             target: "transport_nostr_adapter::adapter",
@@ -3362,9 +3572,14 @@ impl TransportAdapter for NostrTransportAdapter {
             subscriptions_removed = removed_count,
             "deactivating transport account"
         );
-        self.relay_client
-            .unsubscribe_account(account_id, &[])
-            .await?;
+        if let Err(error) = self.relay_client.unsubscribe_account(account_id, &[]).await {
+            if was_committed
+                && let Some(routes) = self.state.write().await.accounts.get_mut(account_id)
+            {
+                routes.activation_committed = true;
+            }
+            return Err(error);
+        }
         let mut state = self.state.write().await;
         state.forget_account_subscription_starts(account_id);
         // The blanket `unsubscribe_account` above supersedes any queued
@@ -3518,6 +3733,13 @@ struct DeliveryTarget {
     plane: TransportDeliveryPlane,
 }
 
+#[derive(Clone, Copy)]
+enum GroupSyncScope<'a> {
+    All,
+    ActiveOnly,
+    TargetGroup(&'a GroupId),
+}
+
 #[derive(Clone)]
 struct AccountRoutes {
     /// Pre-canonicalized so the Welcome/inbox arm of `routes_for` never re-parses
@@ -3551,6 +3773,11 @@ struct AccountRoutes {
     /// replaced a copy on an already-subscribed route) without forcing an
     /// account-wide activation teardown.
     reissue_routes: HashSet<[u8; 32]>,
+    /// True only once `activate_account`'s `subscribe_all` has committed and
+    /// while neither a reactivation nor `deactivate_account` is tearing the
+    /// account down. Guards the lock-free read-only fast path in
+    /// `ensure_account_group_subscribed`.
+    activation_committed: bool,
 }
 
 /// Endpoint coverage for the account's live inbox and group batch REQs, as
@@ -5758,6 +5985,7 @@ impl AdapterState {
                 next_batch: u32::try_from(batches.len()).unwrap_or(u32::MAX),
                 retry_repacks: false,
                 reissue_routes: HashSet::new(),
+                activation_committed: false,
             },
         );
         self.rebuild_transport_group_index();
@@ -5776,6 +6004,7 @@ impl AdapterState {
         sync: TransportGroupSync,
         repacks: &[FamilyRepack],
         committed: &[bool],
+        preserve_retry_repacks: bool,
     ) -> Vec<NostrSubscription> {
         let Some(account) = self.accounts.get_mut(&sync.account_id) else {
             return Vec::new();
@@ -5840,7 +6069,11 @@ impl AdapterState {
             .reissue_routes
             .retain(|route_id| live_route_ids.contains(route_id));
         account.groups = groups;
-        account.retry_repacks = committed.contains(&false);
+        account.retry_repacks = if preserve_retry_repacks {
+            account.retry_repacks || committed.contains(&false)
+        } else {
+            committed.contains(&false)
+        };
         self.metrics.subscriptions_created += created;
         self.rebuild_transport_group_index();
         replaced
@@ -6613,6 +6846,7 @@ fn plan_family_repacks(
     added: &[NostrSubscription],
     removed: &[NostrSubscription],
     replay_complete: bool,
+    target_group: Option<&GroupId>,
 ) -> Vec<FamilyRepack> {
     let account_id = &sync.account_id;
     // The live families, and the one that carries each live route.
@@ -6684,8 +6918,11 @@ fn plan_family_repacks(
         .collect::<HashSet<_>>();
     for (key, carrier, _, _, _) in &wanted {
         if let NostrSubscriptionRouteKey::Group {
-            transport_group_id, ..
+            group_id,
+            transport_group_id,
+            ..
         } = key
+            && target_group.is_none_or(|target| target == group_id)
             && <[u8; 32]>::try_from(transport_group_id.as_slice())
                 .ok()
                 .is_some_and(|id| routes.reissue_routes.contains(&id))
@@ -7835,6 +8072,7 @@ mod batch_tests {
             next_batch: 1,
             retry_repacks: false,
             reissue_routes: HashSet::new(),
+            activation_committed: true,
         };
         // Leaving one route repacks its family; the route it keeps is issued
         // no later than the floor the sync asks for, replay complete or not.
@@ -7846,7 +8084,7 @@ mod batch_tests {
                     since: floor,
                 };
                 let repacks =
-                    plan_family_repacks(&sync, &routes, &[], &[live[1].clone()], complete);
+                    plan_family_repacks(&sync, &routes, &[], &[live[1].clone()], complete, None);
                 assert_eq!(repacks.len(), 1);
                 assert!(
                     matches!(&repacks[0].routes[..], [NostrSubscription::Group { since, .. }] if *since == floor)
@@ -7895,6 +8133,7 @@ mod batch_tests {
             batches,
             retry_repacks: false,
             reissue_routes: HashSet::new(),
+            activation_committed: true,
         }
     }
 
@@ -7918,7 +8157,7 @@ mod batch_tests {
             sync.since,
             routes.attempt,
         );
-        plan_family_repacks(&sync, routes, &added, &removed, replay_complete)
+        plan_family_repacks(&sync, routes, &added, &removed, replay_complete, None)
     }
 
     /// `(route id byte, since)` of each route a repack issues.
