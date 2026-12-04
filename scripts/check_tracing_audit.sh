@@ -16,7 +16,7 @@ if [[ ! "$edition" =~ ^[0-9]{4}$ ]]; then
     echo "error: expected one edition = \"<year>\" line in Cargo.toml, found: ${edition:-none}" >&2
     exit 1
 fi
-out=target/tracing-audit
+out="${CARGO_TARGET_DIR:-target}/tracing-audit"
 mkdir -p "$out"
 # The audit finds the workspace root from env!("CARGO_MANIFEST_DIR"), which
 # cargo would set for the simulator crate.

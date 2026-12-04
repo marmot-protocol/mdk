@@ -85,10 +85,11 @@ class InspectTests(unittest.TestCase):
     def test_an_ignored_file_inherited_from_the_source_folder_does_not_count(self):
         (self.repo / ".env").write_text("SECRET=1")
         (self.source / ".env").write_text("SECRET=1")
+        stamp = (self.source / ".env").stat()
+        os.utime(self.repo / ".env", ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         self.assertIsNone(self.verdict())
         # Same length and timestamps, different bytes: only the contents decide.
         (self.repo / ".env").write_text("SECRET=2")
-        stamp = (self.source / ".env").stat()
         os.utime(self.repo / ".env", ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         self.assertEqual(self.verdict(), "files only this checkout holds (.env, ...)")
 
