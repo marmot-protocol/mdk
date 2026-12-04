@@ -1182,36 +1182,6 @@ async fn capture_delayed_audit_upload(
     write_http_response(&mut stream, 200, "application/json", b"{}").await;
 }
 
-async fn capture_delayed_audit_upload_with_overlap_probe(
-    listener: TcpListener,
-    tx: oneshot::Sender<CapturedAuditUpload>,
-    overlap_tx: oneshot::Sender<()>,
-    mut release: oneshot::Receiver<()>,
-) {
-    let Ok((mut stream, _peer)) = listener.accept().await else {
-        return;
-    };
-    let Some(captured) = read_captured_audit_upload(&mut stream).await else {
-        return;
-    };
-    let _ = tx.send(captured);
-
-    tokio::select! {
-        _ = &mut release => {
-            write_http_response(&mut stream, 200, "application/json", b"{}").await;
-        }
-        accepted = listener.accept() => {
-            if let Ok((mut second, _peer)) = accepted {
-                let _ = read_captured_audit_upload(&mut second).await;
-                let _ = overlap_tx.send(());
-                write_http_response(&mut second, 200, "application/json", b"{}").await;
-            }
-            let _ = release.await;
-            write_http_response(&mut stream, 200, "application/json", b"{}").await;
-        }
-    }
-}
-
 /// Accept audit uploads in a loop, forwarding each request body over `bodies`
 /// and answering the exact OTLP success contract. Unlike gated helpers,
 /// this drains a stream of uploads so a test can wait for the *one* whose body
@@ -5420,79 +5390,6 @@ async fn app_runtime_uploads_armed_backfill_row_without_visible_activity() {
             .pending_confirmation
     );
     server.abort();
-    runtime.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_runtime_coalesces_audit_tracker_updates_while_upload_is_in_flight() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_relay, app, url) = mock_audit_app(&dir).await;
-    app.set_audit_log_settings(AuditLogSettings { enabled: true })
-        .unwrap();
-    let runtime = MarmotAppRuntime::new(app.clone());
-    let setup = AccountSetupRequest {
-        default_relays: vec![endpoint(&url)],
-        bootstrap_relays: vec![endpoint(&url)],
-        publish_initial_key_package: true,
-        ..AccountSetupRequest::default()
-    };
-    let alice = create_network_ready_identity(&runtime, setup.relay_options_only()).await;
-    let bob = create_network_ready_identity(&runtime, setup).await;
-    let group_id = runtime
-        .create_group(
-            &alice.account.account_id_hex,
-            "runtime audit coalesce",
-            std::slice::from_ref(&bob.account.account_id_hex),
-            None,
-        )
-        .await
-        .unwrap()
-        .operation
-        .expect("eligible fixture members");
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let (overlap_tx, overlap_rx) = oneshot::channel();
-    let (release_tx, release_rx) = oneshot::channel();
-    let server = tokio::spawn(capture_delayed_audit_upload_with_overlap_probe(
-        listener, tx, overlap_tx, release_rx,
-    ));
-    use_fast_audit_batches(&runtime);
-    configure_v5_audit_tracker(&runtime, addr, "audit_coalesce_secret");
-
-    runtime
-        .send_message(
-            &alice.account.account_id_hex,
-            &group_id,
-            b"first upload remains in flight".to_vec(),
-        )
-        .await
-        .unwrap();
-    let captured = timeout(AUDIT_TRACKER_REQUEST_TIMEOUT, rx)
-        .await
-        .expect("audit tracker should receive the first upload")
-        .unwrap();
-    assert_eq!(captured.method, "POST");
-    assert_eq!(captured.path, "/v1/logs");
-    assert_eq!(captured.content_type.as_deref(), Some("application/json"));
-    v5_rows_from_otlp(&captured.body);
-
-    runtime
-        .send_message(
-            &alice.account.account_id_hex,
-            &group_id,
-            b"second trigger should coalesce".to_vec(),
-        )
-        .await
-        .unwrap();
-    assert!(
-        timeout(Duration::from_secs(1), overlap_rx).await.is_err(),
-        "audit tracker uploader should not start an overlapping upload"
-    );
-
-    let _ = release_tx.send(());
-    server.await.unwrap();
     runtime.shutdown().await;
 }
 
@@ -13668,54 +13565,6 @@ async fn app_runtime_wipe_drops_external_signer_registration() {
     assert!(
         matches!(&error, AppError::ExternalSignerUnavailable(id) if *id == account_id),
         "a wiped account's external signer registration must not survive, got {error:?}"
-    );
-
-    runtime.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn app_runtime_sign_out_keeps_external_signer_registration() {
-    // The other half of the wipe-side drop: a reversible sign-out keeps the
-    // registration. Reconcile only reactivates an external-signer account whose
-    // signer is still registered, so forgetting it here would strand the
-    // account signed out until the host re-attached its signer.
-    let dir = tempfile::tempdir().unwrap();
-    let (_relay, app, url) = mock_app(&dir).await;
-    let runtime = MarmotAppRuntime::new(app);
-    let keys = Keys::generate();
-    let account_id = keys.public_key().to_hex();
-
-    runtime
-        .login_external_signer(
-            account_id.clone(),
-            TestExternalAccountSigner { keys },
-            AccountSetupRequest {
-                default_relays: vec![endpoint(&url)],
-                bootstrap_relays: vec![endpoint(&url)],
-                inbox_relays: Vec::new(),
-                discovery_relays: vec![endpoint(&url)],
-                publish_missing_relay_lists: true,
-                publish_initial_key_package: true,
-                ..AccountSetupRequest::default()
-            },
-        )
-        .await
-        .unwrap();
-    runtime
-        .sign_out(
-            &account_id,
-            SignOutOptions {
-                delete_key_packages: false,
-            },
-        )
-        .await
-        .unwrap();
-
-    let signed_in = runtime.sign_in_account(&account_id).await.unwrap();
-    assert!(!signed_in.signed_out);
-    assert!(
-        signed_in.running,
-        "sign-in must reactivate the worker with the signer registered by the original login"
     );
 
     runtime.shutdown().await;

@@ -3299,41 +3299,12 @@ fn convergence_ingest_outcome(
 
 #[cfg(test)]
 mod tests {
-    //! Batch draining is independent of candidate visibility. That the
-    //! producer keeps `contested` true through a real enumeration halt is
-    //! pinned separately, over a real forked graph, in
-    //! `openmls_projection::candidate_branch_peel_halt_tests`.
+    //! A sweep defers draining even when it has no candidate contexts.
+    //! `openmls_projection::candidate_branch_peel_halt_tests` independently
+    //! checks how enumeration reports a real fork when it halts.
 
     use super::{ConvergenceDrain, DeferredPeelSweep};
     use crate::openmls_projection::CandidateBranchPeel;
-
-    /// The whole point of carrying `contested` separately: branch enumeration
-    /// halts for reasons that say nothing about whether the graph is split, so
-    /// an empty context set must not read as "no fork". The two facts drive
-    /// different decisions and must not be collapsed back into one.
-    #[test]
-    fn a_halted_enumeration_leaves_the_sweep_contested_with_nothing_to_read() {
-        let halted = CandidateBranchPeel {
-            contested: true,
-            contexts: Vec::new(),
-            replay_probe_count: 0,
-        };
-
-        let sweep = DeferredPeelSweep::over_branches(&halted);
-
-        assert!(
-            halted.contested,
-            "a halt loses the contexts, never the fork"
-        );
-        assert!(
-            !sweep.has_branch_contexts(),
-            "the halt captured no rival state, so there is none to read with"
-        );
-        assert!(
-            matches!(sweep.drain_policy(), ConvergenceDrain::DeferredToCaller),
-            "a contested sweep drains once over its batch, not once per row"
-        );
-    }
 
     #[test]
     fn an_uncontested_sweep_defers_while_live_ingest_drains_immediately() {

@@ -16,8 +16,8 @@ that the `test-support` feature exposes, which this crate enables for its own te
 
 `support/nostr_stack.rs` is a no-network harness: the real `NostrTransportAdapter` and `NostrMlsPeeler` with relay
 sockets replaced by an in-memory `NostrRelayClient`. Use it for production-shaped session/adapter/peeler behavior:
-publish ack/fail lifecycle, inbox and group subscription routing, NIP-59 Welcome delivery, kind `445` group delivery,
-and duplicate, dropped, or reordered relay deliveries.
+below-quorum Welcome publish reports, inbox and group subscription routing, NIP-59 Welcome delivery, kind `445` group
+delivery, and duplicate, dropped, or reordered relay deliveries.
 
 `session/nostr_stack/chaos.rs` is the seeded chaos module under `nostr_stack` and imports the harness's `support`
 module. Keep reports reproducible by seed and write artifacts under `target/`, never into the repo. Lifecycle chaos

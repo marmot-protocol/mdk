@@ -249,8 +249,8 @@ cargo test -p marmot-session
 - `tests/session/nostr_stack.rs` — the production-shaped non-relay stack: SQLCipher storage, the real `NostrMlsPeeler`, and
   `NostrTransportAdapter` over an in-memory relay client. Covers inbox and group subscription routing, NIP-59 Welcome
   and kind `445` group delivery, routing-component-driven `h` tags and publish targets (the transport id is not the MLS
-  group id), publish ack/insufficient-ack/error resolution, duplicate and out-of-order delivery, and invite evolution
-  with commit and Welcome outputs. Its `tests/session/nostr_stack/chaos.rs` module adds seeded delivery scripts and invite
+  group id), below-quorum Welcome publish reports, duplicate and out-of-order delivery, and invite evolution with
+  commit and Welcome outputs. Its `tests/session/nostr_stack/chaos.rs` module adds seeded delivery scripts and invite
   lifecycle chaos (wrong-route drops, Welcome replay, shared commit fanout, Welcome/commit ordering). Reports go to
   `target/session-stack-chaos/`.
 

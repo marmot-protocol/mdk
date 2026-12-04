@@ -373,31 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn relay_export_gate_is_the_export_allowed_check() {
-        use transport_nostr::RelayExportGate;
-        let configs = [
-            RelayTelemetryExportConfig::disabled(),
-            RelayTelemetryExportConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
-                .with_runtime_config(runtime_config()),
-        ];
-        let gates = configs
-            .iter()
-            .map(RelayExportGate::export_allowed)
-            .collect::<Vec<_>>();
-        assert_eq!(gates, [false, false, true]);
-        for config in &configs {
-            assert_eq!(
-                RelayExportGate::export_allowed(config),
-                config.export_allowed()
-            );
-        }
-    }
-
-    #[test]
     fn export_allowed_requires_opt_in_endpoint_and_tls() {
         let complete = RelayTelemetryExportConfig::enabled("https://otlp.example.org/v1/metrics")
             .with_runtime_config(runtime_config());

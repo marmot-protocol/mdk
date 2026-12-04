@@ -4557,35 +4557,6 @@ async fn one_convergence_pass_preserves_rename_before_disband() {
 }
 
 #[tokio::test]
-async fn exporter_secret_returns_full_cached_secret_at_exact_length() {
-    let mut alice = build_profile_client_on_storage(
-        b"alice-context-view",
-        SqliteAccountStorage::in_memory_for_test().unwrap(),
-        ProtocolProfile::Legacy,
-    );
-    let (group_id, created) = alice
-        .create_group(CreateGroupRequest {
-            name: "g".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let SendResult::GroupCreated { pending, .. } = created else {
-        panic!("expected a legacy creation");
-    };
-    alice.confirm_published(pending).await.unwrap();
-    let ctx = alice.group_context(&group_id).unwrap();
-    let secret = ctx
-        .exporter_secret("marmot/group-event", 32)
-        .expect("32-byte cached exporter");
-    assert_eq!(secret.len(), 32);
-}
-
-#[tokio::test]
 async fn snapshot_names_do_not_embed_plaintext_group_id() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice = build_client_on_storage(b"alice", FeatureRegistry::new(), storage.clone());

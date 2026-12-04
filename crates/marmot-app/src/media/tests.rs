@@ -2230,7 +2230,7 @@ async fn uploads_reuse_renewed_pool() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
-    let (server_url, _accepted, server) = spawn_keep_alive_http_server(b"hello", 2).await;
+    let (server_url, accepted, server) = spawn_keep_alive_http_server(b"hello", 3).await;
     let transport =
         BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
     let url = format!("{server_url}/{}.bin", valid_hash());
@@ -2247,13 +2247,31 @@ async fn repeated_same_origin_downloads_reuse_one_vetted_pool() {
             .unwrap(),
         b"hello"
     );
-    server.await.unwrap();
 
     assert_eq!(
         transport.pools_built(),
         1,
         "compatible same-origin downloads should reuse the vetted pool"
     );
+
+    // The server counts a connection before it answers on it, so each count
+    // below is settled once the fetch returns.
+    let accepted_before_other = accepted.load(Ordering::SeqCst);
+    let other =
+        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
+    assert_eq!(
+        fetch_blossom_blob_with_transport(&url, &other)
+            .await
+            .unwrap(),
+        b"hello"
+    );
+    assert_eq!(other.pools_built(), 1, "each transport needs its own pool");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        accepted_before_other + 1,
+        "account-scoped transports must not share connections"
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2282,30 +2300,6 @@ async fn concurrent_same_origin_client_setup_resolves_and_vets_once() {
         resolutions.load(Ordering::SeqCst),
         1,
         "concurrent setup for one origin should share resolution and vetting"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn separate_download_transports_do_not_share_connections() {
-    let (server_url, accepted, server) = spawn_keep_alive_http_server(b"hello", 2).await;
-    let first =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
-    let second =
-        BlossomHttpTransport::for_test(true, Duration::from_secs(60), Duration::from_secs(1));
-    let url = format!("{server_url}/{}.bin", valid_hash());
-
-    fetch_blossom_blob_with_transport(&url, &first)
-        .await
-        .unwrap();
-    fetch_blossom_blob_with_transport(&url, &second)
-        .await
-        .unwrap();
-    server.await.unwrap();
-
-    assert_eq!(
-        accepted.load(Ordering::SeqCst),
-        2,
-        "account-scoped transports must not share connection pools"
     );
 }
 

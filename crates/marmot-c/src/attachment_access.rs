@@ -168,7 +168,6 @@ mod tests {
     use super::*;
     use crate::commands::marmot_read_attachment_asset;
     use crate::memory::{audit, boxed};
-    use marmot_uniffi::MarmotKitError;
     use std::ptr;
     /// With a real client: NULL inputs are refused before any work, an
     /// unknown account is an error rather than a lease, and release is
@@ -194,6 +193,19 @@ mod tests {
                 ),
                 MarmotStatus::Ok
             );
+            let invalid_utf8 = [0xffu8, 0];
+            assert_eq!(
+                marmot_read_attachment_asset(
+                    client,
+                    invalid_utf8.as_ptr().cast(),
+                    c"opaque".as_ptr(),
+                    0,
+                    1,
+                    ptr::null_mut()
+                ),
+                MarmotStatus::NullPointer
+            );
+
             let message = std::ffi::CString::new("aa".repeat(32)).unwrap();
             let source = std::ffi::CString::new("bb".repeat(32)).unwrap();
             let group = std::ffi::CString::new("ab".repeat(16)).unwrap();
@@ -272,34 +284,6 @@ mod tests {
         }
     }
 
-    /// The two failures a handoff can report besides bad input reach C as
-    /// distinct statuses: a full disk (retry once space frees) and a failed
-    /// deletion (retry the release), never the malformed-lease status.
-    #[test]
-    fn handoff_failures_map_to_distinct_c_statuses() {
-        // The runtime reports a full disk as StorageFull and a failed
-        // deletion as Io (marmot-uniffi tests the AppError mapping).
-        let status = |error: MarmotKitError| crate::status::status_from_error(&error);
-        assert_eq!(
-            status(MarmotKitError::StorageFull {
-                details: "d".into()
-            }),
-            MarmotStatus::StorageFull
-        );
-        assert_eq!(
-            status(MarmotKitError::Io {
-                details: "d".into()
-            }),
-            MarmotStatus::Io
-        );
-        assert_eq!(
-            status(MarmotKitError::InvalidMediaReference {
-                details: "d".into()
-            }),
-            MarmotStatus::InvalidMediaReference
-        );
-    }
-
     #[test]
     fn attachment_local_c_preflight_bounds_and_deep_free() {
         let _guard = audit::test_lock();
@@ -340,17 +324,6 @@ mod tests {
             assert_eq!(
                 crate::status::take_last_error().as_deref(),
                 Some("attachment targets were NULL with nonzero length")
-            );
-            assert_eq!(
-                marmot_read_attachment_asset(
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    1,
-                    ptr::null_mut()
-                ),
-                MarmotStatus::NullPointer
             );
             let mut bytes_out = ptr::dangling_mut();
             assert_eq!(

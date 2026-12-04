@@ -36,31 +36,6 @@ fn sample_group_with_id(id: GroupId) -> Group {
 }
 
 #[test]
-fn a_commit_from_another_connection_moves_the_generation() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("account.sqlite");
-    let key = SqlCipherKey::new("generation-test-key").unwrap();
-    let engine_side = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-    let other_side = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
-
-    let before = engine_side.mls_write_generation().unwrap();
-    assert_eq!(
-        engine_side.mls_write_generation().unwrap(),
-        before,
-        "an idle database reports a stable generation"
-    );
-
-    other_side
-        .put_group_keeping_roster(&sample_group())
-        .unwrap();
-    assert_ne!(
-        engine_side.mls_write_generation().unwrap(),
-        before,
-        "a commit on another connection must invalidate cached groups"
-    );
-}
-
-#[test]
 fn a_closed_store_reports_no_generation() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     assert!(store.mls_write_generation().is_some());
@@ -179,10 +154,21 @@ fn app_writes_on_sibling_connection_keep_mls_and_past_peel_generations_stable() 
     let key = SqlCipherKey::raw([0x49; 32]);
     let engine_side = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let app_side = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+    let before_first_write = engine_side.mls_write_generation().unwrap();
+    assert_eq!(
+        engine_side.mls_write_generation().unwrap(),
+        before_first_write,
+        "an idle database reports a stable generation"
+    );
     let group_id = GroupId::new(vec![9u8; 16]);
-    engine_side
+    app_side
         .put_group_keeping_roster(&sample_group_with_id(group_id.clone()))
         .unwrap();
+    assert_ne!(
+        engine_side.mls_write_generation().unwrap(),
+        before_first_write,
+        "the first protocol commit on a sibling connection must move the generation"
+    );
 
     let before_whole = engine_side.mls_write_generation().unwrap();
     let before_group = engine_side.mls_group_write_generation(&group_id).unwrap();

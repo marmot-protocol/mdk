@@ -130,7 +130,7 @@ async fn configured_client_name_publishes_one_bounded_tag_or_none() {
 async fn signed_retry_reads_its_client_tag_through_the_shared_reader() {
     let dir = tempfile::tempdir().unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    let app = MarmotApp::with_relay(dir.path(), RELAY).with_test_relay_client(relay.clone());
+    let mut app = MarmotApp::with_relay(dir.path(), RELAY).with_test_relay_client(relay.clone());
     let account = app.account_home().create_account("alice").unwrap();
     let keys = app
         .account_home()
@@ -140,20 +140,38 @@ async fn signed_retry_reads_its_client_tag_through_the_shared_reader() {
         &account,
         fresh_key_package_for_account(&app, &account, false).await,
     );
-    let publisher = publisher_for(&app, &account);
-    let prepared = publisher
+    let prepared = publisher_for(&app, &account)
         .prepare_key_package(publication.clone())
         .await
         .unwrap();
+    let prepared_event_without_name = prepared_event(&prepared);
+    assert!(client_tags(&prepared_event_without_name.tags).is_empty());
 
-    let written = artifact_with_client_tags(&keys, &prepared, vec![client_tag(&["whitenoise"])]);
-    publisher
-        .publish_prepared_key_package(&publication, &written)
+    app.inner_mut().config.key_package_client_name = Some("whitenoise".into());
+    publisher_for(&app, &account)
+        .publish_prepared_key_package(&publication, &prepared)
         .await
         .unwrap();
     assert_eq!(
-        relay.attempted_events().last(),
-        Some(&prepared_event(&written))
+        relay.published_events.lock().unwrap().last(),
+        Some(&prepared_event_without_name)
+    );
+
+    let tagged = publisher_for(&app, &account)
+        .prepare_key_package(publication.clone())
+        .await
+        .unwrap();
+    let tagged_event = prepared_event(&tagged);
+    assert_eq!(tagged_event.tag_value(CLIENT_TAG), Some("whitenoise"));
+    app.inner_mut().config.key_package_client_name = None;
+    let publisher = publisher_for(&app, &account);
+    publisher
+        .publish_prepared_key_package(&publication, &tagged)
+        .await
+        .unwrap();
+    assert_eq!(
+        relay.published_events.lock().unwrap().last(),
+        Some(&tagged_event)
     );
 
     // A retry resends only the tag shape the sender writes. Values after the

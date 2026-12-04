@@ -6567,31 +6567,6 @@ async fn concurrent_new_fingerprint_reuses_transient_leader_result() {
     ));
 }
 
-#[tokio::test]
-async fn send_idempotency_store_different_fingerprint_remains_a_cache_miss() {
-    use crate::send_idempotency::{SendIdempotencyAcquisition, SendIdempotencyStore};
-
-    let dir = tempfile::tempdir().unwrap();
-    let store = SendIdempotencyStore::new(dir.path());
-    record_ready(
-        &store,
-        "shared-key".to_owned(),
-        "first-fingerprint".to_owned(),
-        vec!["aa".repeat(32)],
-    );
-
-    match store
-        .acquire("shared-key", "different-fingerprint")
-        .await
-        .unwrap()
-    {
-        SendIdempotencyAcquisition::Leader(_) => {}
-        SendIdempotencyAcquisition::Completed(_) => {
-            panic!("different request bodies must not reuse unrelated message ids")
-        }
-    }
-}
-
 #[test]
 fn send_idempotency_persist_preserves_existing_socket_directory_mode() {
     use crate::send_idempotency::SendIdempotencyStore;
@@ -7081,36 +7056,16 @@ async fn create_media_download_dir_hardens_root_and_blob_dir_to_0700() {
         "per-blob dir must be owner-only (0700), not world-traversable"
     );
 
-    // Idempotent: a repeat download for the same blob re-hardens cleanly even
-    // when the root and subdir already exist.
+    // A repeat download must repair the modes left by an older client.
+    for path in [&root, &dir] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let dir_again = create_media_download_dir_in(&root, subdir).await.unwrap();
     assert_eq!(dir, dir_again);
-    let blob_mode_again = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(blob_mode_again, 0o700);
-}
-
-#[tokio::test]
-async fn create_media_download_dir_creates_root_atomically_at_0700() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use crate::media_temp::create_media_download_dir_in;
-
-    // A fresh (absent) root must be created already-private, never transiently
-    // at the umask-masked default mode while empty.
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("marmot-media");
-    assert!(!root.exists(), "precondition: root must not exist yet");
-
-    let dir = create_media_download_dir_in(&root, "cafebabe00ff")
-        .await
-        .unwrap();
-
-    let root_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        root_mode, 0o700,
-        "freshly created marmot-media root must be owner-only (0700)"
-    );
-    assert!(dir.is_dir());
+    for path in [&root, &dir] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{path:?} must be restored to mode 0700");
+    }
 }
 
 #[tokio::test]

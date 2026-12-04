@@ -1238,7 +1238,7 @@ fn runtime_metrics_keep_first_observation_and_export_live_gauges_without_labels(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn account_publish_counters_are_unlabeled_population_points() {
+async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     use transport_nostr::test_support::{AccountPublishFixture, PublishScript};
 
     let fixture = AccountPublishFixture::activate().await;
@@ -1249,6 +1249,25 @@ async fn account_publish_counters_are_unlabeled_population_points() {
         crate::product_analytics::test_permit(),
     )
     .expect("opted-in exporter");
+    let expected = [
+        (metric_names::PUBLISH_ATTEMPTS, 3),
+        (metric_names::PUBLISH_SUCCESSES, 1),
+        (metric_names::PUBLISH_FAILURES, 1),
+        (metric_names::PUBLISH_CANCELLATIONS, 1),
+    ];
+    #[cfg(feature = "otlp-export")]
+    {
+        let (primed, _) = exporter.since_baseline(exporter.build_batch(None).await);
+        for (name, _) in expected {
+            assert!(
+                primed.points.iter().any(|point| {
+                    point.name == name && point.value == ExportMetricValue::Counter(0)
+                }),
+                "primed {name} should be a zero counter"
+            );
+        }
+    }
+
     fixture
         .publish(PublishScript::Accept, 1)
         .await
@@ -1259,7 +1278,7 @@ async fn account_publish_counters_are_unlabeled_population_points() {
         .expect_err("failure");
     fixture.cancel_in_flight().await;
     let batch = exporter.build_batch(None).await;
-    let counter = |name: &str| {
+    for (name, count) in expected {
         let point = batch
             .points
             .iter()
@@ -1270,15 +1289,54 @@ async fn account_publish_counters_are_unlabeled_population_points() {
             point.failure.is_none(),
             "{name} must not carry a failure classification"
         );
-        match point.value {
-            ExportMetricValue::Counter(value) => value,
-            ref other => panic!("{name} should be a counter, got {other:?}"),
+        assert_eq!(point.value, ExportMetricValue::Counter(count), "{name}");
+    }
+
+    #[cfg(feature = "otlp-export")]
+    {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::metrics::v1::{
+            AggregationTemporality, metric, number_data_point,
+        };
+        use prost::Message;
+
+        let (delta, started) = exporter.since_baseline(batch);
+        let start_ns = started
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let resource = exporter.config.resource.as_ref().expect("OTLP resource");
+        let request = otlp::to_request(&delta, resource, start_ns, start_ns.saturating_add(1));
+        let decoded = ExportMetricsServiceRequest::decode(request.encode_to_vec().as_slice())
+            .expect("prost round trip");
+        for (name, count) in expected {
+            let metric = decoded.resource_metrics[0].scope_metrics[0]
+                .metrics
+                .iter()
+                .find(|metric| metric.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let Some(metric::Data::Sum(sum)) = &metric.data else {
+                panic!("{name} should be a sum, got {:?}", metric.data);
+            };
+            assert!(sum.is_monotonic, "{name} must be monotonic");
+            assert_eq!(
+                sum.aggregation_temporality,
+                AggregationTemporality::Cumulative as i32
+            );
+            let point = &sum.data_points[0];
+            assert!(
+                point.attributes.is_empty(),
+                "{name} data point must not carry relay, failure, or identity attributes"
+            );
+            assert_eq!(
+                point.value,
+                Some(number_data_point::Value::AsInt(
+                    i64::try_from(count).unwrap()
+                )),
+                "{name}"
+            );
         }
-    };
-    assert_eq!(counter(metric_names::PUBLISH_ATTEMPTS), 3);
-    assert_eq!(counter(metric_names::PUBLISH_SUCCESSES), 1);
-    assert_eq!(counter(metric_names::PUBLISH_FAILURES), 1);
-    assert_eq!(counter(metric_names::PUBLISH_CANCELLATIONS), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

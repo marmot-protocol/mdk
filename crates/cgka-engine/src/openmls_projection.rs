@@ -5840,9 +5840,7 @@ mod unresolved_commit_state_tests {
 /// These fixtures build a real forked graph out of real OpenMLS commits and
 /// drive the helper into each halt for real, because the property under test is
 /// exactly the one a hand-built [`CandidateBranchPeel`] cannot show: that the
-/// verdict survives losing the contexts. How the sweep reads the two fields
-/// apart is pinned separately, over constructed values, in
-/// `message_processor::ingest`.
+/// verdict survives losing the contexts.
 #[cfg(test)]
 // Tests read stored records directly (see clippy.toml).
 #[allow(clippy::disallowed_methods)]

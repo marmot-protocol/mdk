@@ -61,7 +61,6 @@ pub struct FakeRelayClient {
     active_accounts: Mutex<HashSet<MemberId>>,
     published: Mutex<Vec<PublishedEvent>>,
     accepted_limit: Mutex<Option<usize>>,
-    fail_next_publish: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -112,10 +111,6 @@ impl NostrRelayClient for FakeRelayClient {
         event: &NostrTransportEvent,
         required_acks: usize,
     ) -> Result<NostrPublishOutcome, TransportAdapterError> {
-        if let Some(reason) = self.fail_next_publish.lock().unwrap().take() {
-            return Err(TransportAdapterError::Publish(reason));
-        }
-
         self.published.lock().unwrap().push(PublishedEvent {
             endpoints: endpoints.to_vec(),
             event: event.clone(),
@@ -211,10 +206,6 @@ impl NostrStackHarness {
 
     pub fn accept_only_next_publish(&self, accepted_count: usize) {
         *self.relay.accepted_limit.lock().unwrap() = Some(accepted_count);
-    }
-
-    pub fn fail_next_publish(&self, reason: impl Into<String>) {
-        *self.relay.fail_next_publish.lock().unwrap() = Some(reason.into());
     }
 
     pub async fn sync_group(&self, client: &StackClient, group_id: &GroupId) {

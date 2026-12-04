@@ -207,10 +207,14 @@ fn compaction_rollbacks_are_spaced_1_min_then_10_min() {
             .unwrap()
             .duration_since(tokio::time::Instant::now())
     };
+    admission.record_compaction(CompactionAttempt::NotDue);
+    assert!(!admission.compaction_attempted);
     admission.record_compaction(CompactionAttempt::RolledBack);
+    assert!(!admission.compaction_attempted);
     assert!((Duration::from_secs(59)..=Duration::from_secs(60)).contains(&waits(&admission)));
     assert_eq!(admission.latches.recheck_due, admission.compaction_retry_at);
     admission.record_compaction(CompactionAttempt::RolledBack);
+    assert!(!admission.compaction_attempted);
     assert!((Duration::from_secs(599)..=Duration::from_secs(600)).contains(&waits(&admission)));
     let last = admission.compaction_retry_at;
     admission.record_compaction(CompactionAttempt::RolledBack);
@@ -219,20 +223,7 @@ fn compaction_rollbacks_are_spaced_1_min_then_10_min() {
         "the third ends the attempts"
     );
     assert_eq!(admission.compaction_retry_at, last);
-}
 
-/// Repeated rollbacks stop after the cap, so a failure that keeps happening
-/// cannot rebuild the in-memory copy on every tick.
-#[test]
-fn compaction_rollbacks_are_capped_per_worker() {
-    use crate::media::storage_compaction::CompactionAttempt;
-    let mut admission = Admission::default();
-    admission.record_compaction(CompactionAttempt::NotDue);
-    for _ in 0..MAX_COMPACTION_ROLLBACKS {
-        assert!(!admission.compaction_attempted);
-        admission.record_compaction(CompactionAttempt::RolledBack);
-    }
-    assert!(admission.compaction_attempted);
     let mut fresh = Admission::default();
     fresh.record_compaction(CompactionAttempt::Done);
     assert!(

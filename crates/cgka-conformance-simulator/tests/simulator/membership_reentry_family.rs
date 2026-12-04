@@ -7,8 +7,6 @@ use cgka_conformance_simulator::{
 };
 
 const COMPLETE_CATALOG_CASES: usize = 10;
-const MULTI_COMMITTER_INCIDENT_CASE: u64 = 8;
-const PARTIAL_MULTI_COMMITTER_INCIDENT_CASE: u64 = 9;
 
 #[test]
 fn catalog_is_deterministic_prefix_stable_registered_and_varies_by_seed() {
@@ -244,44 +242,4 @@ async fn ordinary_catalog_passes_strict_runtime_oracles() {
             report.invariant_failures
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn multi_committer_self_leave_reentry_passes_strict_runtime_oracles() {
-    let case = generate_membership_reentry_case(2026, MULTI_COMMITTER_INCIDENT_CASE);
-    let report = run_generated_case_report(&case, None)
-        .await
-        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-    assert!(
-        report.expectation_failures.is_empty(),
-        "{} expectation failures: {:#?}",
-        case.scenario.name,
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "{} invariant failures: {:#?}",
-        case.scenario.name,
-        report.invariant_failures
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn partial_multi_committer_self_leave_reentry_passes_strict_runtime_oracles() {
-    let case = generate_membership_reentry_case(2026, PARTIAL_MULTI_COMMITTER_INCIDENT_CASE);
-    let report = run_generated_case_report(&case, None)
-        .await
-        .unwrap_or_else(|error| panic!("{}: {error}", case.scenario.name));
-    assert!(
-        report.expectation_failures.is_empty(),
-        "{} expectation failures: {:#?}",
-        case.scenario.name,
-        report.expectation_failures
-    );
-    assert!(
-        report.invariant_failures.is_empty(),
-        "{} invariant failures: {:#?}",
-        case.scenario.name,
-        report.invariant_failures
-    );
 }

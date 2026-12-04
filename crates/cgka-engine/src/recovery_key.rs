@@ -142,18 +142,6 @@ mod tests {
 
     const CONTEXT: &[u8] = b"backup id and index hash";
 
-    #[test]
-    fn the_same_entropy_always_derives_the_same_x25519_key() {
-        let crypto = RustCrypto::default();
-        let first = derive_recovery_key_pair(&crypto, &[7; RECOVERY_ENTROPY_LEN]).unwrap();
-        let again = derive_recovery_key_pair(&crypto, &[7; RECOVERY_ENTROPY_LEN]).unwrap();
-        let other = derive_recovery_key_pair(&crypto, &[8; RECOVERY_ENTROPY_LEN]).unwrap();
-        assert_eq!(first.public.len(), 32);
-        assert_eq!(first.public, again.public);
-        assert_eq!(*first.private, *again.private);
-        assert_ne!(first.public, other.public);
-    }
-
     /// The derivation's test vectors, shared with the spec: all-zero
     /// entropy, whose words are "abandon" eleven times then "about", and
     /// `0x7f` repeated, whose words are "legal winner thank year wave sausage

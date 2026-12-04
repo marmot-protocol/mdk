@@ -30,12 +30,9 @@ const MAINTENANCE_PUBLICATION_BUDGET: Duration = Duration::from_secs(150);
 const FAST_MAINTENANCE_PUBLICATION_BUDGET: Duration = Duration::from_secs(45);
 /// How long the survivors of a voluntary leave may take to apply it. The
 /// engine schedules the SelfRemove auto-commit within 50 ms of the proposal,
-/// so the strict form allows a generous 30 s. The default form allows three
-/// minutes because today the app worker only reaches that auto-commit when
-/// some other commit or timer runs convergence for the group; see
-/// APP_PATH_COVERAGE.md.
+/// so allow 30 s for the public-runtime journey without relying on an
+/// unrelated commit or timer (see APP_PATH_COVERAGE.md).
 const STRICT_LEAVE_APPLICATION_BUDGET: Duration = Duration::from_secs(30);
-const EVENTUAL_LEAVE_APPLICATION_BUDGET: Duration = Duration::from_secs(180);
 
 type Timeline = BTreeMap<String, Vec<String>>;
 
@@ -46,8 +43,7 @@ enum Journey {
     OfflineRemovalReentry,
     ConcurrentProfileEdits { strict: bool },
     ConcurrentInviteAndRename { strict: bool },
-    RemovedWhileOffline,
-    LeaveWithSeveralRemaining { strict: bool },
+    LeaveWithSeveralRemaining,
     ManualSelfUpdate,
 }
 
@@ -57,17 +53,13 @@ impl Journey {
             Self::TwoGroups => "two_groups",
             Self::TwoGroupRecovery => "two_group_recovery",
             Self::OfflineRemovalReentry => "offline_removal_reentry",
-            Self::LeaveWithSeveralRemaining { strict: false } => "leave_with_several_remaining",
-            Self::LeaveWithSeveralRemaining { strict: true } => {
-                "leave_with_several_remaining_strict"
-            }
+            Self::LeaveWithSeveralRemaining => "leave_with_several_remaining_strict",
             Self::ConcurrentProfileEdits { strict: false } => "concurrent_profile_edits",
             Self::ConcurrentProfileEdits { strict: true } => "concurrent_profile_edits_strict",
             Self::ConcurrentInviteAndRename { strict: false } => "concurrent_invite_and_rename",
             Self::ConcurrentInviteAndRename { strict: true } => {
                 "concurrent_invite_and_rename_strict"
             }
-            Self::RemovedWhileOffline => "removed_while_offline",
             Self::ManualSelfUpdate => "manual_self_update",
         }
     }
@@ -876,11 +868,7 @@ async fn concurrent_invite_and_rename(
 /// must learn the removal from relay history alone: no post-removal plaintext
 /// may ever appear on it, its own sends must be refused, and the remaining
 /// members' timelines must stay exact.
-async fn removed_while_offline(
-    subject: &mut AppRuntimeHarness,
-    out: &Path,
-    rejoin: bool,
-) -> TestResult {
+async fn removed_while_offline(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let clients = labels(&["alice", "bob", "carol"]);
     create_group(
         subject,
@@ -980,42 +968,37 @@ async fn removed_while_offline(
     if multiset(&carol.application.visible_plaintexts) != multiset(&carol_history) {
         return Err("removed member's history changed after reopen".into());
     }
-    if rejoin {
-        // Reopen the inviter too: both sides must use durable state and a
-        // fresh KeyPackage, not the old consumed Welcome or cached staging.
-        subject.reopen("alice").await?;
-        subject
-            .invite_members(SubjectInviteMembers {
-                action_id: "reinvite-carol",
-                inviter: "alice",
-                invitees: &labels(&["carol"]),
-                pending: "reinvite-carol",
-            })
-            .await?;
-        subject.tick(&clients).await?;
-        expected.insert("carol".into(), carol_history);
-        expect_timeline(subject, "main", &expected, out, "rejoined.json").await?;
-        // The exact per-recipient histories continue to exclude every message
-        // sent during Carol's absence, before and after her next reopen.
-        fresh_traffic_and_reopen(subject, "main", &mut expected, "carol", out, "rejoin").await?;
-        send(subject, "main", "carol", "rejoined-after-reopen").await?;
-        push_all(&mut expected, "rejoined-after-reopen");
-        expect_timeline(subject, "main", &expected, out, "rejoin-terminal.json").await?;
-    }
+
+    // Reopen the inviter too: both sides must use durable state and a
+    // fresh KeyPackage, not the old consumed Welcome or cached staging.
+    subject.reopen("alice").await?;
+    subject
+        .invite_members(SubjectInviteMembers {
+            action_id: "reinvite-carol",
+            inviter: "alice",
+            invitees: &labels(&["carol"]),
+            pending: "reinvite-carol",
+        })
+        .await?;
+    subject.tick(&clients).await?;
+    expected.insert("carol".into(), carol_history);
+    expect_timeline(subject, "main", &expected, out, "rejoined.json").await?;
+    // The exact per-recipient histories continue to exclude every message
+    // sent during Carol's absence, before and after her next reopen.
+    fresh_traffic_and_reopen(subject, "main", &mut expected, "carol", out, "rejoin").await?;
+    send(subject, "main", "carol", "rejoined-after-reopen").await?;
+    push_all(&mut expected, "rejoined-after-reopen");
+    expect_timeline(subject, "main", &expected, out, "rejoin-terminal.json").await?;
     Ok(())
 }
 
 /// David leaves a four-member group. Every remaining device is entitled to
 /// auto-commit the same `Leave` proposal by reference, so rival commits can
 /// race for one epoch on a real-world departure. The survivors must settle on
-/// one state and keep exchanging decryptable traffic in both directions, and
-/// the leaver's device must keep exactly its pre-departure history. The strict
-/// form also requires the survivors to apply the leave promptly.
-async fn leave_with_several_remaining(
-    subject: &mut AppRuntimeHarness,
-    out: &Path,
-    strict: bool,
-) -> TestResult {
+/// one state promptly and keep exchanging decryptable traffic in both
+/// directions, and the leaver's device must keep exactly its pre-departure
+/// history.
+async fn leave_with_several_remaining(subject: &mut AppRuntimeHarness, out: &Path) -> TestResult {
     let clients = labels(&["alice", "bob", "carol", "david"]);
     create_group(
         subject,
@@ -1036,29 +1019,29 @@ async fn leave_with_several_remaining(
     subject.select_scenario_group("main", false)?;
     let admitted_before_leave = subject.relay_admitted_events().await?;
     subject.leave("leave-david", "david").await?;
+    let left_at = tokio::time::Instant::now();
+    let deadline = left_at + STRICT_LEAVE_APPLICATION_BUDGET;
     let admitted_after_leave = subject.relay_admitted_events().await?;
     let remaining = labels(&["alice", "bob", "carol"]);
     // The survivors' runtimes learn the proposal from their live subscriptions;
     // the engine schedules the auto-commit within 50 ms. Poll slowly so the
     // harness itself is not what keeps the worker busy.
-    let budget = if strict {
-        STRICT_LEAVE_APPLICATION_BUDGET
-    } else {
-        EVENTUAL_LEAVE_APPLICATION_BUDGET
-    };
-    let left_at = tokio::time::Instant::now();
-    let deadline = left_at + budget;
     let mut rounds = 0_u32;
-    let settled = loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        subject.tick(&remaining).await?;
-        let observations = subject.observations(&remaining).await?;
+    loop {
+        let observations = tokio::time::timeout_at(deadline, async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            subject.tick(&remaining).await?;
+            subject.observations(&remaining).await
+        })
+        .await
+        .map_err(|_| "survivors did not apply the leave before the 30-second deadline")??;
+        let observed_at = tokio::time::Instant::now();
         let leaver = subject.observations(&labels(&["david"])).await.ok();
         save(
             out,
             &format!("after-leave-round-{rounds:02}.json"),
             &json!({
-                "seconds_since_leave": left_at.elapsed().as_secs(),
+                "seconds_since_leave": (observed_at - left_at).as_secs(),
                 "admitted_before_leave": admitted_before_leave,
                 "admitted_after_leave": admitted_after_leave,
                 "admitted_now": subject.relay_admitted_events().await?,
@@ -1066,27 +1049,34 @@ async fn leave_with_several_remaining(
                 "leaver": leaver,
             }),
         )?;
+        // A poll that returns ready can win against an expired Tokio timeout.
+        if observed_at >= deadline {
+            return Err("survivors did not apply the leave before the 30-second deadline".into());
+        }
         if observations
             .iter()
             .all(|o| o.protocol.member_count == remaining.len())
         {
             eprintln!(
                 "survivors applied the leave after {}s",
-                left_at.elapsed().as_secs()
+                (observed_at - left_at).as_secs()
             );
-            break subject
-                .await_observable_settlement(&remaining, SETTLEMENT)
-                .await?;
+            break;
         }
         rounds += 1;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "survivors had not applied the leave {}s after it was published",
-                left_at.elapsed().as_secs()
-            )
-            .into());
-        }
-    };
+    }
+
+    // Applying the leave and observing a stable shared state have separate budgets.
+    let settlement_deadline = tokio::time::Instant::now() + SETTLEMENT;
+    let settled = tokio::time::timeout_at(
+        settlement_deadline,
+        subject.await_observable_settlement(&remaining, SETTLEMENT),
+    )
+    .await
+    .map_err(|_| "survivors did not settle after applying the leave")??;
+    if tokio::time::Instant::now() >= settlement_deadline {
+        return Err("survivors did not settle after applying the leave".into());
+    }
     save(out, "after-leave.json", &settled)?;
     let david_history = expected.remove("david").expect("david was a member");
 
@@ -1212,7 +1202,7 @@ async fn check(journey: Journey) {
     };
     fs_private::create_dir_all_private(artifacts.path()).unwrap();
     let clients = match journey {
-        Journey::ConcurrentInviteAndRename { .. } | Journey::LeaveWithSeveralRemaining { .. } => {
+        Journey::ConcurrentInviteAndRename { .. } | Journey::LeaveWithSeveralRemaining => {
             labels(&["alice", "bob", "carol", "david"])
         }
         Journey::ManualSelfUpdate => labels(&["alice", "bob"]),
@@ -1257,7 +1247,7 @@ async fn check(journey: Journey) {
             Journey::TwoGroups => two_groups(&mut subject, artifacts.path()).await,
             Journey::TwoGroupRecovery => two_group_recovery(&mut subject, artifacts.path()).await,
             Journey::OfflineRemovalReentry => {
-                removed_while_offline(&mut subject, artifacts.path(), true).await
+                removed_while_offline(&mut subject, artifacts.path()).await
             }
             Journey::ConcurrentProfileEdits { strict } => {
                 concurrent_profile_edits(&mut subject, artifacts.path(), strict).await
@@ -1265,17 +1255,14 @@ async fn check(journey: Journey) {
             Journey::ConcurrentInviteAndRename { strict } => {
                 concurrent_invite_and_rename(&mut subject, artifacts.path(), strict).await
             }
-            Journey::RemovedWhileOffline => {
-                removed_while_offline(&mut subject, artifacts.path(), false).await
-            }
-            Journey::LeaveWithSeveralRemaining { strict } => {
-                leave_with_several_remaining(&mut subject, artifacts.path(), strict).await
+            Journey::LeaveWithSeveralRemaining => {
+                leave_with_several_remaining(&mut subject, artifacts.path()).await
             }
             Journey::ManualSelfUpdate => manual_self_update(&mut subject, artifacts.path()).await,
         }
     };
-    // Same budget as the basic public journeys: the leave journey alone stacks
-    // several sixty-second settlement deadlines around its three-minute wait.
+    // Same budget as the basic public journeys: the leave journey stacks
+    // several sixty-second settlement deadlines around its application wait.
     let result = match tokio::time::timeout(Duration::from_secs(900), exercise).await {
         Ok(result) => result,
         Err(_) => Err("public interaction journey exceeded its 900-second watchdog".into()),
@@ -1338,14 +1325,6 @@ journey_test!(
     public_app_09_concurrent_invite_and_rename_converge,
     Journey::ConcurrentInviteAndRename { strict: false }
 );
-journey_test!(
-    public_app_10_member_removed_while_offline_learns_removal,
-    Journey::RemovedWhileOffline
-);
-journey_test!(
-    public_app_12_leave_with_several_remaining_members_converges,
-    Journey::LeaveWithSeveralRemaining { strict: false }
-);
 
 // The strict form additionally requires that an invite or rename the runtime
 // reported as saved reaches the settled public state and that an excluded
@@ -1364,7 +1343,7 @@ async fn public_app_09_strict_concurrent_invite_and_rename_are_never_lost() {
 // requires survivors to apply a leave without an unrelated commit or timer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_app_12_strict_leave_is_applied_by_survivors_promptly() {
-    check(Journey::LeaveWithSeveralRemaining { strict: true }).await;
+    check(Journey::LeaveWithSeveralRemaining).await;
 }
 
 // Built with `test-policy-overrides`, the harness zeroes the maintenance quiet

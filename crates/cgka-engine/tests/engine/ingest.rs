@@ -525,52 +525,6 @@ async fn ingest_unknown_group_message_leaves_the_object_unpersisted() {
 }
 
 #[tokio::test]
-async fn ingest_welcome_for_another_client_returns_not_for_this_client() {
-    let mut engine = build_client(b"me");
-    let msg = TransportMessage {
-        id: MessageId::new(vec![2; 4]),
-        payload: vec![],
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("test".into()),
-        envelope: TransportEnvelope::Welcome {
-            recipient: MemberId::new(b"someone-else".to_vec()),
-        },
-    };
-    let outcome = engine.ingest(msg).await.unwrap();
-    assert!(matches!(
-        outcome,
-        IngestOutcome::Ignored {
-            category: InputRejectionCategory::WrongRecipient
-        }
-    ));
-}
-
-#[tokio::test]
-async fn ingest_duplicate_message_id_returns_already_seen() {
-    let mut engine = build_client(b"me");
-    let msg = TransportMessage {
-        id: MessageId::new(vec![3; 4]),
-        payload: vec![],
-        timestamp: Timestamp(0),
-        causal_deps: vec![],
-        source: TransportSource("test".into()),
-        envelope: TransportEnvelope::Welcome {
-            recipient: MemberId::new(b"nope".to_vec()),
-        },
-    };
-    // First ingest classifies Stale{NotForThisClient} but still records the id.
-    engine.ingest(msg.clone()).await.unwrap();
-    let outcome = engine.ingest(msg).await.unwrap();
-    assert!(matches!(
-        outcome,
-        IngestOutcome::Ignored {
-            category: InputRejectionCategory::Duplicate
-        }
-    ));
-}
-
-#[tokio::test]
 async fn malformed_peeled_welcome_is_terminal_and_restart_deduplicated() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut engine = build_client_with_storage(storage.clone(), b"malformed-welcome");

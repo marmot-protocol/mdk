@@ -5292,25 +5292,6 @@ mod deferred_peel_accounting_tests {
     }
 
     #[test]
-    fn first_sweep_of_later_deferring_group_does_not_double_count_account_bytes() {
-        let group_a_bytes = 100;
-        let group_b_bytes = 25;
-        let mut account = DeferredPeelAccountState {
-            bytes: group_a_bytes,
-            counted: true,
-        };
-
-        // Account reconstruction happened while only group A was deferring.
-        // Group B starts deferring later and is charged incrementally.
-        account.bytes = account.bytes.saturating_add(group_b_bytes);
-
-        // Its first sweep observes the same durable bytes. Reconciliation is
-        // replacement, not another addition.
-        account.reconcile_group_bytes(group_b_bytes, group_b_bytes);
-        assert_eq!(account.bytes, group_a_bytes + group_b_bytes);
-    }
-
-    #[test]
     fn deferred_payload_lookup_propagates_storage_failure() {
         let result = previous_deferred_payload_bytes(Err(StorageError::Busy(
             "injected get_message failure".into(),

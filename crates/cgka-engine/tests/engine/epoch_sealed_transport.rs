@@ -866,89 +866,6 @@ async fn a_released_row_older_than_this_copys_welcome_raises_no_refusal() {
     );
 }
 
-/// A budget-expired deferred row that predates this copy's Welcome deletes its
-/// engine row without journaling a replay release or arming an epoch gap
-/// (mdk#3536, mdk#3535).
-#[tokio::test]
-async fn a_released_row_older_than_this_copys_welcome_arms_no_epoch_gap() {
-    let (mut alice, mut bob, bob_storage, group_id) = alice_and_a_removed_bob(b"journal").await;
-
-    let welcome = readd(&mut alice, &mut bob, &group_id, WELCOME_CREATED_AT).await;
-    join_raw(&mut bob, welcome).await.unwrap();
-    bob.drain_events();
-    // From here on an application owns this database's released messages.
-    bob_storage
-        .app_storage()
-        .ensure_account_projection("bob")
-        .unwrap();
-    assert!(
-        bob_storage
-            .consume_released_transport_receipts()
-            .unwrap()
-            .is_empty()
-    );
-
-    let _withheld = evolve(
-        &mut alice,
-        SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        },
-    )
-    .await;
-    let predating = TransportMessage {
-        // A transport event id, as the app's recovery inventory keys it.
-        id: MessageId::new(vec![0x5a; 32]),
-        ..route_at(
-            chat(&mut alice, &group_id, "from before this copy").await,
-            &group_id,
-            WELCOME_CREATED_AT,
-        )
-    };
-    bob.set_deferred_peel_residence_ms(0);
-    assert!(matches!(
-        bob.ingest(predating.clone()).await.unwrap(),
-        IngestOutcome::TransportDeferred { .. }
-    ));
-    // The app places a retained delivery in its recovery inventory. Budget
-    // expiry preserves that inventory row and arms no epoch gap.
-    bob_storage
-        .app_storage()
-        .record_reconciliation_items(std::iter::once((
-            &storage_sqlite::TransportReconciliationRoute::Group([7; 32]),
-            &storage_sqlite::TransportReconciliationItem {
-                event_id: predating.id.as_slice().try_into().unwrap(),
-                created_at: unix_seconds_now(),
-            },
-        )))
-        .unwrap();
-    for _ in 0..8 {
-        bob.retry_deferred_peels(&group_id).await.unwrap();
-        if deferred_rows(&bob_storage, &group_id) == 0 {
-            break;
-        }
-    }
-    assert_eq!(
-        deferred_rows(&bob_storage, &group_id),
-        0,
-        "the row is released"
-    );
-
-    assert!(
-        bob_storage
-            .consume_released_transport_receipts()
-            .unwrap()
-            .is_empty(),
-        "budget expiry does not journal a replay release"
-    );
-    assert!(
-        bob_storage
-            .app_storage()
-            .pending_epoch_backfill_intents()
-            .unwrap()
-            .is_empty(),
-        "and it arms no epoch gap"
-    );
-}
 fn unix_seconds_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1119,27 +1036,35 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
             PAST_THE_WELCOME_MARGIN + 120,
         )
     };
+    let predating = TransportMessage {
+        id: MessageId::new(vec![0x5a; 32]),
+        ..route_at(
+            chat(&mut alice, &group_id, "from before this copy").await,
+            &group_id,
+            WELCOME_CREATED_AT,
+        )
+    };
     bob.set_deferred_peel_residence_ms(0);
-    for msg in [&with_inventory, &without_inventory] {
+    for msg in [&with_inventory, &without_inventory, &predating] {
         assert!(matches!(
             bob.ingest(msg.clone()).await.unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
     let item_ts = unix_seconds_now();
+    let inventory_items =
+        [&with_inventory, &predating].map(|message| storage_sqlite::TransportReconciliationItem {
+            event_id: message.id.as_slice().try_into().unwrap(),
+            created_at: item_ts,
+        });
     bob_storage
         .app_storage()
-        .record_reconciliation_items(std::iter::once((
-            &route,
-            &storage_sqlite::TransportReconciliationItem {
-                event_id: with_inventory.id.as_slice().try_into().unwrap(),
-                created_at: item_ts,
-            },
-        )))
+        .record_reconciliation_items(inventory_items.iter().map(|item| (&route, item)))
         .unwrap();
     let seen_ids = [
         hex::encode(with_inventory.id.as_slice()),
         hex::encode(without_inventory.id.as_slice()),
+        hex::encode(predating.id.as_slice()),
     ];
     let mut projection = bob_storage
         .app_storage()
@@ -1191,13 +1116,16 @@ async fn expired_deferred_row_arms_no_epoch_gap_and_keeps_inventory() {
         .unwrap();
     assert_eq!(
         kept.items.len(),
-        1,
+        inventory_items.len(),
         "budget-expired deferred rows must keep their recovery inventory so the runner does not bounce them back"
     );
-    assert_eq!(
-        kept.items[0].event_id.as_slice(),
-        with_inventory.id.as_slice()
-    );
+    for expected in &inventory_items {
+        assert!(
+            kept.items
+                .iter()
+                .any(|item| item.event_id == expected.event_id)
+        );
+    }
 }
 
 /// A message recovered under a candidate branch's peel context must still be

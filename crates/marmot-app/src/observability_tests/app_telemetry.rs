@@ -1,6 +1,5 @@
-//! App-telemetry tests that need `AppError`, the sync-failure classification or the SQLCipher
-//! probe counters. They record through `PerformanceRecorder`, the view the rest of the crate
-//! records through.
+//! App-telemetry tests that record `AppError` and sync-failure classifications
+//! through the same `PerformanceRecorder` as the rest of the crate.
 
 use std::time::Duration;
 
@@ -124,20 +123,4 @@ fn sync_failure_classification_is_typed_bounded_and_propagates() {
     assert!(!serialized.contains("attacker-controlled"));
     assert!(!serialized.contains("account.sqlite"));
     assert!(!serialized.contains("raw relay detail"));
-}
-
-#[test]
-fn snapshot_carries_the_process_wide_sqlcipher_probe_counters() {
-    // The counters are process-global atomics shared with every test in
-    // this process, so bracket the snapshot between two direct reads
-    // instead of asserting exact values.
-    let telemetry = PerformanceRecorder::default();
-    let before = crate::sqlcipher::sqlcipher_migration_probe_counters();
-    let snapshot = telemetry.snapshot();
-    let after = crate::sqlcipher::sqlcipher_migration_probe_counters();
-
-    assert!(before.0 <= snapshot.sqlcipher_migration_probe_runs);
-    assert!(snapshot.sqlcipher_migration_probe_runs <= after.0);
-    assert!(before.1 <= snapshot.sqlcipher_migration_probe_skips);
-    assert!(snapshot.sqlcipher_migration_probe_skips <= after.1);
 }

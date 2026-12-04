@@ -605,17 +605,6 @@ mod tests {
                 marmot_remove_chat_attachments(ptr::null(), ptr::null(), ptr::null(), &mut removed),
                 MarmotStatus::NullPointer
             );
-            assert_eq!(
-                marmot_remove_attachments_older_than(
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                    ptr::null_mut()
-                ),
-                MarmotStatus::NullPointer
-            );
-
             let page: MarmotChatStoragePage = ChatStoragePageFfi {
                 chats: vec![ChatAttachmentUsageFfi {
                     group_id_hex: "ab".repeat(16),
@@ -663,6 +652,17 @@ mod tests {
                     &mut client,
                 ),
                 MarmotStatus::Ok
+            );
+            let invalid_utf8 = [0xffu8, 0];
+            assert_eq!(
+                marmot_remove_attachments_older_than(
+                    client,
+                    invalid_utf8.as_ptr().cast(),
+                    1,
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                MarmotStatus::NullPointer
             );
             assert_eq!(
                 marmot_attachment_storage_usage(client, c"absent".as_ptr(), &mut usage),

@@ -37,8 +37,8 @@ use cgka_engine::{
 use cgka_traits::EngineError;
 use cgka_traits::app_components::{
     ACCOUNT_DEVICES_COMPONENT_ID, ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
-    AppComponentData, AppComponentSet, GROUP_PROFILE_COMPONENT_ID, GroupProfileV1,
-    MAX_LEAVES_PER_ACCOUNT, SAFE_AAD_COMPONENT_ID, default_group_components,
+    AppComponentData, AppComponentSet, DEVICE_ROSTER_COMPONENT_ID, GROUP_PROFILE_COMPONENT_ID,
+    GroupProfileV1, MAX_LEAVES_PER_ACCOUNT, SAFE_AAD_COMPONENT_ID, default_group_components,
     encode_components_list, encode_group_profile_v1,
 };
 use cgka_traits::capabilities::{Capability, CapabilityRequirement, Feature, RequirementLevel};
@@ -1101,11 +1101,15 @@ fn builder_refuses_protocol_components_the_engine_does_not_implement() {
         error.to_string().contains("does not implement it"),
         "unexpected error: {error}"
     );
-    // The engine enforces every account-devices rule, so any build may
-    // advertise it (mdk#2628, item 2.2).
-    let mut supported = defaults.clone();
-    supported.push(ACCOUNT_DEVICES_COMPONENT_ID);
-    try_build(supported).expect("account-devices is advertisable");
+    // Both device components are implemented and advertisable in every build.
+    for (component, reason) in [
+        (ACCOUNT_DEVICES_COMPONENT_ID, "account-devices"),
+        (DEVICE_ROSTER_COMPONENT_ID, "device roster"),
+    ] {
+        let mut supported = defaults.clone();
+        supported.push(component);
+        assert!(try_build(supported).is_ok(), "{reason} is advertisable");
+    }
     // App-owned ids are the host's to advertise.
     let mut supported = defaults;
     supported.push(0xf001);
