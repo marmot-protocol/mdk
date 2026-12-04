@@ -6,15 +6,17 @@ each step's "done" before the next.
 
 1. **Baseline.** Pin an `origin/master` SHA. Run
    `.agents/skills/test-audit/scripts/baseline.sh <crate> <scratch> [<features>]`
-   with exactly the features the crate's CI job uses (apply a
-   harness-changing feature such as the simulator's `test-policy-overrides`
-   only to the tests CI selects with it; run feature-gated suites CI skips
-   separately). Also count test and production lines separately, unit and
-   integration apart, and time one store open, fixture or process start
-   alone: nextest gives each test its own process, so per-binary setup is paid
-   per test. When shared setup dominates, fix the harness first in its own
-   PR so the ledger judges tests by what they assert. Baseline failures are
-   product bugs until shown otherwise (step 9). One crate at a time.
+   with the features from the crate's job in `.github/workflows/ci.yml` or
+   the Justfile's `test-features`. If the job selects only certain tests,
+   append `--` and its nextest selectors (such as `-E` or `--test`). Use
+   separate scratch directories for different feature or test selections.
+   Run feature-gated suites CI skips separately. Count test and production
+   lines separately, unit and integration apart, and time one store open,
+   fixture or process start alone. Nextest gives each test its own process,
+   so every test pays for setup. When shared setup dominates, fix the
+   harness in its own PR before judging individual tests. Treat baseline
+   failures as product bugs until step 9 shows otherwise. Audit one crate
+   at a time.
    *Done:* every test has a result, coverage is saved.
 2. **Lanes.** A lane is one production owner (module or subsystem) plus the
    test files proving it, sized so its PR is a diff a reviewer reads whole.

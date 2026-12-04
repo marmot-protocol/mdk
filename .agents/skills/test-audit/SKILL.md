@@ -1,10 +1,10 @@
 ---
 name: test-audit
 description: >-
-  Audit an existing test suite for missing coverage, redundant tests and
-  test-only production code. Use when asked to audit, trim or consolidate
-  tests, or improve suite runtime. For a whole crate or subsystem, read
-  CAMPAIGN.md.
+  Review new, changed or existing MDK tests for missing coverage, redundant
+  tests and test-only production code. Use when writing, changing, reviewing,
+  trimming or consolidating tests, or improving suite runtime. For a whole
+  crate or subsystem, read CAMPAIGN.md.
 ---
 
 # Test audit
@@ -14,9 +14,18 @@ regression and add proof for contracts no test reaches. Deletion counts and
 coverage percentages are measurements, not goals. For a whole crate, read
 [CAMPAIGN.md](CAMPAIGN.md).
 
+## Authoring gate
+
+For each new or changed test, name the observable contract, the regression
+it catches, and why existing tests miss it. Put the test at the cheapest
+layer that runs the owning production code. Keep a higher-layer test only
+for a risk that layer adds. Avoid new test-only seams; see below. For a bug
+fix, show that the test fails for the intended reason before the fix and
+passes after it. If you could not run the failing case, say so in the PR.
+
 ## Junk patterns
 
-Treat these patterns as candidates, then apply the retention bar:
+Reject these patterns in new tests. In an audit, apply the retention bar first:
 
 - assertions that only check `is_ok()`/`is_some()`, or read back fields just
   set, or round-trip derived `Serialize`/`Clone`/`PartialEq` with no byte
@@ -43,8 +52,8 @@ migrations, persisted shapes, the SQLCipher file rail, rollback; binding
 shapes, parity and defaults; convergence, delivery and branch selection; an
 `AGENTS.md` invariant (root or nested); a named regression, until a keeper
 provably catches it; a name other files reference (Tamarin, vectors,
-`SCENARIOS.md`, `PROPERTY_TESTS.md`, `MUTATION_MATRIX.md`, CI or Justfile
-filters, land-change's `required-checks.py`). Slow or static is a reason to
+`SCENARIOS.md`, `PROPERTY_TESTS.md`, `MUTATION_MATRIX.md`, CI, Justfile or
+nextest filters, or the land-change smoke). Slow or static is a reason to
 move or speed a test up, never to delete it. A source-reading test is valid
 only as the cheapest guard of such an invariant, and must fail when its
 marker moves. Never delete a test because it fails: it may be reporting a
@@ -104,8 +113,9 @@ helpers). Update everything naming a removed or renamed test or binary
 (nextest config, workflows, Justfile, `scripts/`, simulator registries,
 crate `AGENTS.md` file maps). `just test-hygiene-gate` catches missing
 function names in exact filters in CI, Justfile and nextest config. It does
-not check module paths or regex filters. For each
-consolidated contract, break the production owner once, confirm the keeper
-fails, restore. Report what you removed by pattern, contracts and keepers,
-test and production lines and wall time and binary count before and after,
-and seams removed. Land through `.agents/skills/land-change`.
+not check module paths or regex filters. Run `just simulator-filter-contract`
+when changing simulator filters. For each consolidated contract, break the
+production owner once, confirm the keeper fails, then restore it. Report
+what you removed and why, contracts and their keepers, before and after counts
+of test lines, production lines and binaries, wall time, and seams removed.
+Land through `.agents/skills/land-change`.

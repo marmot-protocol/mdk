@@ -1,32 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "usage: $0 <crate> <scratch-dir> [<pkg/feature,...>]" >&2
+usage() {
+  echo "usage: $0 <crate> <scratch-dir> [<pkg/feature,...>] [-- <nextest selectors>]" >&2
   exit 2
-fi
+}
+
+[[ $# -ge 2 ]] || usage
 crate=$1
-scratch=$(mkdir -p "$2" && cd "$2" && pwd)
+scratch_dir=$2
+shift 2
 features=()
-if [[ $# -eq 3 && -n $3 ]]; then
-  features=(--features "$3")
+if [[ $# -gt 0 && $1 != -- ]]; then
+  if [[ -n $1 ]]; then
+    features=(--features "$1")
+  fi
+  shift
 fi
+if [[ $# -gt 0 ]]; then
+  [[ $1 == -- ]] || usage
+  shift
+fi
+scratch=$(mkdir -p "$scratch_dir" && cd "$scratch_dir" && pwd)
 
 status=0
-cargo nextest run -p "$crate" --locked --no-fail-fast ${features[@]+"${features[@]}"} \
+cargo nextest run -p "$crate" --locked --no-fail-fast ${features[@]+"${features[@]}"} "$@" \
   > "$scratch/$crate-baseline.log" 2>&1 || status=$?
 echo "tests: exit $status, $scratch/$crate-baseline.log"
-cargo nextest list -p "$crate" --locked ${features[@]+"${features[@]}"} --message-format json \
+cargo nextest list -p "$crate" --locked ${features[@]+"${features[@]}"} "$@" --message-format json \
   > "$scratch/$crate-tests.json"
 
-export CARGO_TARGET_DIR="$PWD/target/coverage"
+manifest=$(cargo locate-project --workspace --message-format plain)
+export CARGO_TARGET_DIR="${manifest%/*}/target/coverage"
 export RUSTFLAGS='-C instrument-coverage --cfg=coverage --cfg=trybuild_no_target'
 profiles=$(mktemp -d "$scratch/profiles.XXXXXXXX")
 trap 'rm -rf -- "$profiles"' EXIT
 export LLVM_PROFILE_FILE="$profiles/%p-%14m.profraw"
 
 # List before running so test discovery does not obscure missing run profiles.
-cargo nextest list -p "$crate" --locked ${features[@]+"${features[@]}"} --message-format json \
+cargo nextest list -p "$crate" --locked ${features[@]+"${features[@]}"} "$@" --message-format json \
   > "$profiles/coverage-tests.json"
 jq -er '."rust-suites"[]."binary-path"' "$profiles/coverage-tests.json" > "$profiles/binaries"
 binaries=()
@@ -37,7 +49,7 @@ done < "$profiles/binaries"
 mkdir "$profiles/run"
 export LLVM_PROFILE_FILE="$profiles/run/%p-%14m.profraw"
 coverage_status=0
-cargo nextest run -p "$crate" --locked --no-fail-fast ${features[@]+"${features[@]}"} \
+cargo nextest run -p "$crate" --locked --no-fail-fast ${features[@]+"${features[@]}"} "$@" \
   > "$scratch/$crate-coverage-run.log" 2>&1 || coverage_status=$?
 find "$profiles/run" -name '*.profraw' > "$profiles/profraw.list"
 if [[ ! -s "$profiles/profraw.list" ]]; then

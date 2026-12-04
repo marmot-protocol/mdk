@@ -33,6 +33,12 @@ fn expensive() {}
 #[ignore = "requires a local relay"]
 fn guarded() {}
 // #[ignore]
+/*
+#[should_panic]
+*/
+const EXAMPLE: &str = r#"
+#[ignore]
+"#;
 """)
         errors = check(self.root)
         self.assertEqual(len(errors), 2)
@@ -42,7 +48,7 @@ fn guarded() {}
     def test_renamed_function_leaves_an_exact_filter_stale(self):
         self.write("crates/example/tests/sample.rs", "#[test]\nfn old_name() {}\n")
         self.write(".github/workflows/ci.yml", 'run: cargo nextest run -E \'test(= "sample::old_name")\'\n')
-        self.write("Justfile", "run:\n    cargo nextest run -E 'test(=old_name)'\n")
+        self.write("Justfile", "run:\n    cargo nextest run -E 'test(=old_name)'\n# Example: test(=example_name)\n")
         self.write(".config/nextest.toml", "filter = 'test(=old_name)'\n")
         self.write("README.md", "An example: test(=example_name)\n")
         self.assertEqual(check(self.root), [])

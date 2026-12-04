@@ -5,6 +5,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from check_test_timing_ratchet import strip_comments_and_strings
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BARE_ATTRIBUTE = re.compile(r"(?m)^[^\S\n]*#\s*\[\s*(should_panic|ignore)\s*\]")
@@ -31,7 +33,7 @@ def check(root: Path) -> list[str]:
         full = root / path
         if not full.is_file():
             continue
-        text = full.read_text(encoding="utf-8")
+        text = strip_comments_and_strings(full.read_text(encoding="utf-8"))
         names.update(FUNCTION.findall(text))
         for match in BARE_ATTRIBUTE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
@@ -42,6 +44,8 @@ def check(root: Path) -> list[str]:
         if not full.is_file():
             continue
         for number, line in enumerate(full.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
             for name, leaf in EXACT_FILTER.findall(line):
                 if leaf not in names:
                     errors.append(f"{path}:{number}: no Rust function named {leaf} for exact filter {name}")
