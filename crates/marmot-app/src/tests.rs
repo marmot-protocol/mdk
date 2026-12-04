@@ -4797,6 +4797,8 @@ async fn locally_queued_send_restart_body() {
 }
 
 async fn disable_native_push_removal_body() {
+    use futures::FutureExt as _;
+
     let dir = tempfile::tempdir().unwrap();
     AccountHome::open(dir.path())
         .create_account("alice")
@@ -4827,14 +4829,23 @@ async fn disable_native_push_removal_body() {
         .await
         .unwrap();
 
-    relay.block_next_publish();
-    let settings = tokio::time::timeout(
-        std::time::Duration::from_millis(250),
-        runtime.set_native_push_enabled("alice", false),
-    )
-    .await
-    .expect("settings response must not wait for removal gossip")
-    .unwrap();
+    let (removal_started, release_removal) =
+        relay.hold_next_publish_of_kind(transport_nostr_peeler::KIND_MARMOT_GROUP_MESSAGE);
+    let settings = runtime.set_native_push_enabled("alice", false);
+    tokio::pin!(settings);
+    let (settings, removal_parked) = tokio::select! {
+        biased;
+        reply = &mut settings => (reply, false),
+        () = removal_started.notified() => {
+            // The worker can send the reply and reach the relay between the
+            // two polls in select!. Check again while the publish is held.
+            let reply = tokio::task::unconstrained(&mut settings)
+                .now_or_never()
+                .expect("settings response must not wait for removal gossip");
+            (reply, true)
+        }
+    };
+    let settings = settings.unwrap();
     assert!(!settings.native_push_enabled);
     assert!(app.push_registration("alice").unwrap().is_none());
     assert_eq!(
@@ -4844,13 +4855,15 @@ async fn disable_native_push_removal_body() {
         1,
         "removal intent must be durable before the settings response"
     );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        relay.wait_for_blocked_publish(),
-    )
-    .await
-    .expect("the serialized worker should start removal gossip after responding");
-    relay.release_publish();
+    if !removal_parked {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            removal_started.notified(),
+        )
+        .await
+        .expect("the serialized worker should start removal gossip after responding");
+    }
+    release_removal.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if app
