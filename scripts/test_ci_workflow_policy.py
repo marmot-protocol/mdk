@@ -2255,6 +2255,35 @@ class SanitizersNightlyPolicyTests(unittest.TestCase):
             with self.subTest(file=rel_path):
                 self.assertTrue((ROOT / rel_path).is_file(), f"missing mutant target {rel_path}")
 
+    def test_sanitizer_jobs_install_nightly_rust_src_and_llvm_tools_preview(self) -> None:
+        # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
+        # sanitizer job must install both `rust-src` (for `-Zbuild-std`) and
+        # `llvm-tools-preview` (for `marmot-markdown/build.rs` sysroot `llvm-nm`/`llvm-objcopy`).
+        workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
+        jobs_section = workflow.split("\njobs:\n", 1)[1]
+        blocks = {
+            block.split(":\n", 1)[0]: block
+            for block in re.split(r"(?m)^  (?=[a-z0-9-]+:$)", jobs_section)
+            if ":\n" in block
+        }
+        nightly_jobs = sorted(
+            name for name, body in blocks.items() if re.search(r"(?m)^\s*cargo\s+\+nightly\b", body)
+        )
+        self.assertEqual(nightly_jobs, ["asan", "tsan"])
+        for job_name in nightly_jobs:
+            with self.subTest(job=job_name):
+                install_lines = [
+                    line.strip()
+                    for line in blocks[job_name].splitlines()
+                    if re.match(r"^rustup\s+toolchain\s+install\s+nightly\b", line.strip())
+                ]
+                self.assertEqual(len(install_lines), 1, f"expected one nightly install in {job_name}")
+                components: set[str] = set()
+                for match in re.finditer(r"(?:^|\s)(?:-c|--component)(?:=|\s+)(\S+)", install_lines[0]):
+                    components.update(match.group(1).split(","))
+                self.assertIn("rust-src", components)
+                self.assertIn("llvm-tools-preview", components)
+
 
 def _parse_workflow_yaml(paths: list[Path]) -> None:
     try:

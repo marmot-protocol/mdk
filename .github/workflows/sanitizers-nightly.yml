@@ -36,10 +36,10 @@ jobs:
       - name: Install pinned Odin
         uses: ./.github/actions/setup-odin
 
-      - name: Install nightly Rust toolchain with rust-src
+      - name: Install nightly Rust toolchain with rust-src and llvm-tools-preview
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
           rustup +nightly --version
           cargo +nightly --version
 
@@ -92,10 +92,10 @@ jobs:
       - name: Install pinned Odin
         uses: ./.github/actions/setup-odin
 
-      - name: Install nightly Rust toolchain with rust-src
+      - name: Install nightly Rust toolchain with rust-src and llvm-tools-preview
         run: |
           set -euo pipefail
-          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
           rustup +nightly --version
           cargo +nightly --version
 
