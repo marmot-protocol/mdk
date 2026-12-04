@@ -22,6 +22,7 @@ members = [
     "crates/marmot-pairing",
     "crates/marmot-observability",
     "crates/marmot-app",
+    "crates/marmot-app/tests",
     "crates/marmot-uniffi",
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",

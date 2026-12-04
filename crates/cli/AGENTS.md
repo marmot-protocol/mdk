@@ -136,7 +136,7 @@ without it one-shot syncs never merge peer commits:
 
 ```sh
 cargo test -p wn-cli --features test-policy-overrides
-cargo test -p marmot-app
+cargo test -p marmot-app -p marmot-app-tests
 # Real local relays (needs `just relay-up`):
 just e2e-test
 ```

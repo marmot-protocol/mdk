@@ -16,7 +16,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  WORKSPACE_FILTER: not (package(marmot-app) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
+  WORKSPACE_FILTER: not (package(marmot-app-tests) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
 
 jobs:
   build:

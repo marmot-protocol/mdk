@@ -1932,7 +1932,7 @@ Focused checks for this surface:
 ```sh
 cargo test -p marmot-forensics
 cargo test -p cgka-engine --test engine audit_log::
-cargo test -p marmot-app --test app audit_logs::
+cargo test -p marmot-app-tests --test app audit_logs::
 ```
 
 The wider repo checks are still:

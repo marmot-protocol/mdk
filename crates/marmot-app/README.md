@@ -1201,12 +1201,14 @@ age out without rewriting their contents. The separate key-reveal security log i
 
 ## Run the tests
 
+Unit tests run with `-p marmot-app`; the integration tests in `tests/` are the separate `marmot-app-tests` package.
+
 ```sh
-cargo test -p marmot-app
+cargo test -p marmot-app -p marmot-app-tests
 # Accelerated recovery/retry scenarios (also enabled by workspace CI):
-cargo test -p marmot-app --features test-policy-overrides
+cargo test -p marmot-app -p marmot-app-tests --features test-policy-overrides
 # Opt-in OTLP exporter wire encoding and push:
-cargo test -p marmot-app --features otlp-export
+cargo test -p marmot-app -p marmot-app-tests --features otlp-export
 ```
 
 See [`AGENTS.md`](AGENTS.md) for the module map, invariants, and privacy-safe telemetry rules.
