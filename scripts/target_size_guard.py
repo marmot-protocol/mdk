@@ -29,13 +29,16 @@ DEFAULT_LIMIT_GB = 50
 GB = 1 << 30
 THROTTLE_SECONDS = 600
 STAMP = ".size-guard-checked"
-# Repository-location variables, set inside git hooks for one, would point git
-# at another repository than the one at a call's working dir.
+# Variables that point git at another repository than the one at a call's
+# working dir (git hooks set GIT_DIR, for one), or stop its search for one.
 GIT_LOCATION_VARS = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
 )
 GIT_ENV = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+# Finding the repository a dir lies in: across mount points, with git's English message for none.
+DISCOVERY_ENV = {**GIT_ENV, "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1", "LC_ALL": "C"}
 
 
 def target_dir(env: dict[str, str], cwd: Path) -> Path | None:
@@ -60,17 +63,22 @@ def target_dir(env: dict[str, str], cwd: Path) -> Path | None:
         return None
     if not (target / ".rustc_info.json").is_file() or (target / ".git").exists():
         return None
-    # Outside any repository it is a dedicated Cargo cache; inside one, its tracked files keep it.
-    owner = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=target, capture_output=True, text=True, env=GIT_ENV
-    )
-    if owner.returncode == 0:
-        tracked = subprocess.run(
-            ["git", "ls-files", "-z", "--", str(target)],
-            cwd=owner.stdout.strip(), capture_output=True, text=True, env=GIT_ENV,
+    # This repository's index decides for a dir inside it; elsewhere, the index of the repository
+    # holding the dir, and only a confirmed absence of one makes it a dedicated Cargo cache.
+    if top in target.parents:
+        repo = top
+    else:
+        found = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], cwd=target, capture_output=True, text=True, env=DISCOVERY_ENV
         )
-        if tracked.returncode != 0 or tracked.stdout:
-            return None
+        if found.returncode != 0:
+            return target if "not a git repository" in found.stderr else None
+        repo = Path(found.stdout.strip())
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", str(target)], cwd=repo, capture_output=True, text=True, env=GIT_ENV
+    )
+    if tracked.returncode != 0 or tracked.stdout:
+        return None
     return target
 
 

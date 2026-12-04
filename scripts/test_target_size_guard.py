@@ -167,6 +167,26 @@ class TargetSizeGuardTests(unittest.TestCase):
         self.guard("--limit-gb", "0", env={"CARGO_TARGET_DIR": str(cache)})
         self.assertFalse(cache.exists())
 
+    def test_tracked_files_stay_when_repository_discovery_fails(self):
+        crate = self.repo / "crates" / "x"
+        (crate / "src").mkdir(parents=True)
+        (crate / "src" / "lib.rs").write_text("")
+        (crate / ".rustc_info.json").write_text("{}")
+        subprocess.run(["git", "add", "crates"], cwd=self.repo, check=True)
+        ceiling = {"GIT_CEILING_DIRECTORIES": str(self.repo)}
+        # Discovery from inside the repository stops at its root, as an inherited ceiling would make it.
+        with mock.patch.dict(target_size_guard.GIT_ENV, ceiling), \
+                mock.patch.dict(target_size_guard.DISCOVERY_ENV, ceiling):
+            self.guard("--limit-gb", "0", env={"CARGO_TARGET_DIR": "crates/x"})
+        self.assertTrue((crate / "src" / "lib.rs").is_file())
+        # Outside it, a repository git cannot read is not proof that there is none.
+        broken = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(broken)])
+        (broken / ".git").write_text("not a gitfile")
+        sub = cargo_target(broken / "sub")
+        self.guard("--limit-gb", "0", env={"CARGO_TARGET_DIR": str(sub)})
+        self.assertTrue(sub.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
