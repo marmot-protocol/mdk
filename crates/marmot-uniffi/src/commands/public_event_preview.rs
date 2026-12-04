@@ -25,29 +25,35 @@ pub struct PublicEventPreviewFfi {
     pub event_json: Option<String>,
     /// When a relay last confirmed the event, in Unix seconds.
     pub fetched_at: Option<u64>,
+    /// A `nostr:` URI with public relay hints for the verified event, when available.
+    #[uniffi(default = None)]
+    pub share_reference: Option<String>,
 }
 
 impl From<marmot_app::PublicEventPreviewRead> for PublicEventPreviewFfi {
     fn from(value: marmot_app::PublicEventPreviewRead) -> Self {
         use marmot_app::PublicEventPreview as Preview;
-        let (state, event_json, fetched_at) = match value.preview {
+        let (state, event_json, fetched_at, share_reference) = match value.preview {
             Preview::Present {
                 event_json,
                 fetched_at,
+                share_reference,
             } => (
                 PublicEventPreviewStateFfi::Present,
                 Some(event_json),
                 Some(fetched_at),
+                share_reference,
             ),
-            Preview::Deleted => (PublicEventPreviewStateFfi::Deleted, None, None),
-            Preview::Missing => (PublicEventPreviewStateFfi::Missing, None, None),
-            Preview::Unsupported => (PublicEventPreviewStateFfi::Unsupported, None, None),
+            Preview::Deleted => (PublicEventPreviewStateFfi::Deleted, None, None, None),
+            Preview::Missing => (PublicEventPreviewStateFfi::Missing, None, None, None),
+            Preview::Unsupported => (PublicEventPreviewStateFfi::Unsupported, None, None, None),
         };
         Self {
             reference: value.reference,
             state,
             event_json,
             fetched_at,
+            share_reference,
         }
     }
 }
@@ -75,10 +81,10 @@ impl Marmot {
     }
 
     /// Fetch one referenced event from relays when it is missing or stale,
-    /// then return its local state. An event-ID preview never refetches once
-    /// every relay answered the fetch that cached it; otherwise, and for
-    /// `naddr` previews, it refetches after 30 minutes. Calls within 30
-    /// seconds of a finished fetch for the same reference return local state.
+    /// then return its local state. An event-ID preview refetches after 30
+    /// minutes if relay coverage was incomplete or the preview predates
+    /// relay hint retention. `naddr` previews also refetch after 30 minutes.
+    /// Calls within 30 seconds of a finished fetch for the same reference return local state.
     /// A failed or empty fetch keeps prior content.
     pub async fn resolve_public_event_preview(
         &self,
@@ -154,11 +160,16 @@ mod tests {
             preview: marmot_app::PublicEventPreview::Present {
                 event_json: event_json.clone(),
                 fetched_at: 7,
+                share_reference: Some("nostr:share-reference".into()),
             },
         });
         assert_eq!(present.state, PublicEventPreviewStateFfi::Present);
         assert_eq!(present.event_json.as_deref(), Some(event_json.as_str()));
         assert_eq!(present.fetched_at, Some(7));
+        assert_eq!(
+            present.share_reference.as_deref(),
+            Some("nostr:share-reference")
+        );
         let deleted = PublicEventPreviewFfi::from(marmot_app::PublicEventPreviewRead {
             reference,
             preview: marmot_app::PublicEventPreview::Deleted,
@@ -166,6 +177,7 @@ mod tests {
         assert_eq!(deleted.state, PublicEventPreviewStateFfi::Deleted);
         assert_eq!(deleted.event_json, None);
         assert_eq!(deleted.fetched_at, None);
+        assert_eq!(deleted.share_reference, None);
         marmot.runtime.shutdown_and_close().await.unwrap();
     }
 }
