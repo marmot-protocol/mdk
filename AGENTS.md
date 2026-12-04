@@ -90,8 +90,8 @@ no merge queue. The shipping flow is:
 2. **Fast team PR gate (`Required CI`):** Open a short PR (`.agents/skills/gh-create-pr`). Team PRs (same-repo branch
    by an author with `write`, `maintain`, or `admin` permission) run a ~1-minute static gate with zero Rust compile:
    verified commit signatures, `cargo fmt --all --check`, all static/contract gates, `cargo --locked audit`, and
-   commit-trailer checks (advisory, except that a Rust crate change must record `just dependents-nextest` in
-   `Local-Checks:`). External/fork PRs, read-only org members, and `ci:full` PRs fail closed into the full
+   commit-trailer checks (enforcing `Local-Checks:`, `Local-Review:`, `Release-Impact:`, and `changelog.d/` consistency
+   on every PR, plus `just dependents-nextest` in `Local-Checks:` on team fast PRs). External/fork PRs, read-only org members, and `ci:full` PRs fail closed into the full
    `ci.yml` matrix on GitHub-hosted runners; `ci:apple` adds both macOS jobs (`ios-account-clippy`,
    `marmotkit-native-host`) to a team PR regardless of changed paths. When Meltdown Mode sets the `tree-state` branch
    (`state.json` = `"red"`), `Required CI` fails at check time unless labelled `tree-fix` or `revert` (PRs whose
@@ -188,7 +188,8 @@ Local verification proves your change before merge, and post-merge `Canary` runs
 the full suite. Keep local runs scoped to your change: several agents usually build on the same machine, so
 workspace-wide builds and suites run locally only when a rule below calls for one. On team pull requests, `Required CI`
 runs static checks: verified commit signatures, `cargo fmt --check`, contract gates, `cargo audit`, and commit trailers
-(advisory except the `just dependents-nextest` record). Changes to bindings or their generators also generate the C
+(enforcing `Local-Checks:`, `Local-Review:`, `Release-Impact:`, and `changelog.d/` consistency on every PR, plus
+`just dependents-nextest` on team fast PRs). Changes to bindings or their generators also generate the C
 header and both API references for review. External/fork pull requests and PRs labelled `ci:full` run
 the full `ci.yml` matrix on GitHub-hosted runners; `ci:apple` adds both macOS jobs on a team PR regardless of changed
 paths. Master pushes only refresh CI's Rust caches, and only when a dependency or toolchain input changes.
