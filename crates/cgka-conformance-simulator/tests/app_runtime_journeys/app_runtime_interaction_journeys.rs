@@ -1019,24 +1019,29 @@ async fn leave_with_several_remaining(subject: &mut AppRuntimeHarness, out: &Pat
     subject.select_scenario_group("main", false)?;
     let admitted_before_leave = subject.relay_admitted_events().await?;
     subject.leave("leave-david", "david").await?;
+    let left_at = tokio::time::Instant::now();
+    let deadline = left_at + STRICT_LEAVE_APPLICATION_BUDGET;
     let admitted_after_leave = subject.relay_admitted_events().await?;
     let remaining = labels(&["alice", "bob", "carol"]);
     // The survivors' runtimes learn the proposal from their live subscriptions;
     // the engine schedules the auto-commit within 50 ms. Poll slowly so the
     // harness itself is not what keeps the worker busy.
-    let left_at = tokio::time::Instant::now();
-    let deadline = left_at + STRICT_LEAVE_APPLICATION_BUDGET;
     let mut rounds = 0_u32;
-    let settled = loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        subject.tick(&remaining).await?;
-        let observations = subject.observations(&remaining).await?;
+    loop {
+        let observations = tokio::time::timeout_at(deadline, async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            subject.tick(&remaining).await?;
+            subject.observations(&remaining).await
+        })
+        .await
+        .map_err(|_| "survivors did not apply the leave before the 30-second deadline")??;
+        let observed_at = tokio::time::Instant::now();
         let leaver = subject.observations(&labels(&["david"])).await.ok();
         save(
             out,
             &format!("after-leave-round-{rounds:02}.json"),
             &json!({
-                "seconds_since_leave": left_at.elapsed().as_secs(),
+                "seconds_since_leave": (observed_at - left_at).as_secs(),
                 "admitted_before_leave": admitted_before_leave,
                 "admitted_after_leave": admitted_after_leave,
                 "admitted_now": subject.relay_admitted_events().await?,
@@ -1044,27 +1049,34 @@ async fn leave_with_several_remaining(subject: &mut AppRuntimeHarness, out: &Pat
                 "leaver": leaver,
             }),
         )?;
+        // A poll that returns ready can win against an expired Tokio timeout.
+        if observed_at >= deadline {
+            return Err("survivors did not apply the leave before the 30-second deadline".into());
+        }
         if observations
             .iter()
             .all(|o| o.protocol.member_count == remaining.len())
         {
             eprintln!(
                 "survivors applied the leave after {}s",
-                left_at.elapsed().as_secs()
+                (observed_at - left_at).as_secs()
             );
-            break subject
-                .await_observable_settlement(&remaining, SETTLEMENT)
-                .await?;
+            break;
         }
         rounds += 1;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "survivors had not applied the leave {}s after it was published",
-                left_at.elapsed().as_secs()
-            )
-            .into());
-        }
-    };
+    }
+
+    // Applying the leave and observing a stable shared state have separate budgets.
+    let settlement_deadline = tokio::time::Instant::now() + SETTLEMENT;
+    let settled = tokio::time::timeout_at(
+        settlement_deadline,
+        subject.await_observable_settlement(&remaining, SETTLEMENT),
+    )
+    .await
+    .map_err(|_| "survivors did not settle after applying the leave")??;
+    if tokio::time::Instant::now() >= settlement_deadline {
+        return Err("survivors did not settle after applying the leave".into());
+    }
     save(out, "after-leave.json", &settled)?;
     let david_history = expected.remove("david").expect("david was a member");
 
