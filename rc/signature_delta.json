@@ -31,10 +31,12 @@
   "storage_migrations": [
     "crates/storage-sqlite/src/base/migrations.rs",
     "crates/storage-sqlite/src/base/migrations/0234_chat_list_unread_mentions.rs",
-    "crates/storage-sqlite/src/base/migrations/0235_openmls_write_epoch.rs"
+    "crates/storage-sqlite/src/base/migrations/0235_openmls_write_epoch.rs",
+    "crates/storage-sqlite/src/base/migrations/0236_recovery_route_pacing.rs",
+    "crates/storage-sqlite/src/base/migrations/0237_transport_fanout_schedule.rs"
   ],
   "target_base_version": "0.21.0",
-  "target_sha": "5025090dc31d84b002899045e3efc825701c80eb",
+  "target_sha": "4fca0df00654826734fdfb8bcce3fa8af8725f41",
   "uniffi": {
     "breaking": [
       "changed UniFFI type `CreateGroupOptionsFfi`"
