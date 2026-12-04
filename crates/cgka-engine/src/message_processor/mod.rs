@@ -621,16 +621,12 @@ impl ForegroundPeelBudget {
         }
     }
 
-    fn remaining(&self, now: Duration) -> Option<Duration> {
-        let elapsed = self
-            .phase_started
-            .map_or(Duration::ZERO, |started| now.saturating_sub(started));
-        let remaining = self.remaining_time.saturating_sub(elapsed);
-        (!remaining.is_zero()).then_some(remaining)
-    }
-
     fn exhausted(&self, now: Duration) -> bool {
-        self.rows_remaining == 0 || self.remaining(now).is_none()
+        self.rows_remaining == 0
+            || self
+                .phase_started
+                .map_or(Duration::ZERO, |started| now.saturating_sub(started))
+                >= self.remaining_time
     }
 
     fn consume_row(&mut self) {
@@ -691,13 +687,6 @@ impl DeferredPeelExecution<'_> {
         match self {
             Self::Background { deadline, .. } => *deadline,
             Self::Foreground(_) => None,
-        }
-    }
-
-    fn remaining(&self, now: Duration) -> Option<Duration> {
-        match self {
-            Self::Foreground(budget) => budget.remaining(now),
-            Self::Background { .. } => None,
         }
     }
 }
@@ -3210,20 +3199,10 @@ impl<S: StorageProvider> Engine<S> {
             let over_retry_budget = lifecycle.live_context_attempts >= retry_budget;
             execution.consume_row();
             attempted += 1;
-            let remaining = execution.remaining(self.monotonic.elapsed());
-            let reingest = self.reingest_deferred_peel_row(group_id, &record, sweep);
-            let result = if let Some(remaining) = remaining {
-                match crate::deadline::timeout(remaining, reingest).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            } else {
-                reingest.await
-            };
-            let result = match result {
+            let result = match self
+                .reingest_deferred_peel_row(group_id, &record, sweep)
+                .await
+            {
                 Ok(result) => result,
                 Err(error) => {
                     self.note_foreground_deferred_phase(
@@ -3265,8 +3244,6 @@ impl<S: StorageProvider> Engine<S> {
             }
 
             // A definitive no-progress result consumes this distinct context.
-            // Timeout/cancellation never reaches here, so it leaves the row
-            // unmarked and restart-safe.
             if let Ok(mut retained) = self.storage.get_message(&record.id)
                 && retained.state == MessageState::PeelDeferred
             {

@@ -50,7 +50,6 @@ pub mod conformance_snapshot;
 pub mod convergence;
 pub mod convergence_clock;
 pub(crate) mod convergence_input;
-mod deadline;
 mod device_roster_departures;
 pub mod device_tag;
 pub mod disband;

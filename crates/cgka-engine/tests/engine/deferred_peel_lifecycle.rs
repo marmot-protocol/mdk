@@ -1120,8 +1120,13 @@ async fn restart_discards_candidate_context_cache_and_recomputes_once() {
     assert_eq!(metrics.deferred_peel_candidate_cache_hits, 0);
 }
 
-#[tokio::test]
-async fn foreground_send_budget_queues_47_and_64_row_backlogs() {
+#[test]
+fn foreground_send_budget_queues_47_and_64_row_backlogs() {
+    // The engine must not need a timer runtime to finish an admitted row.
+    futures::executor::block_on(check_foreground_send_budget());
+}
+
+async fn check_foreground_send_budget() {
     assert_eq!(
         cgka_engine::message_processor::FOREGROUND_DEFERRED_PEEL_BUDGET_MS,
         250
@@ -1147,15 +1152,8 @@ async fn foreground_send_budget_queues_47_and_64_row_backlogs() {
                 IngestOutcome::TransportDeferred { .. }
             ));
         }
-        assert_eq!(
-            storage
-                .list_messages(&group_id, EpochId(0))
-                .unwrap()
-                .into_iter()
-                .filter(|record| record.state == MessageState::PeelDeferred)
-                .count(),
-            backlog
-        );
+        let before = storage.list_deferred_message_metadata(&group_id).unwrap();
+        assert_eq!(before.len(), backlog);
 
         carol.set_foreground_deferred_peel_budget(25, 4);
         peeler.exhaust_budget_on_attempt(1);
@@ -1174,6 +1172,21 @@ async fn foreground_send_budget_queues_47_and_64_row_backlogs() {
             other => panic!("expected queued application, got {other:?}"),
         };
         assert_eq!(peeler.gated_attempts(), 1);
+        let after = storage.list_deferred_message_metadata(&group_id).unwrap();
+        assert_eq!(
+            after[0]
+                .deferred_peel
+                .as_ref()
+                .unwrap()
+                .distinct_context_attempts,
+            1,
+            "the row that uses up the budget still completes its attempt"
+        );
+        assert_eq!(
+            after[1..],
+            before[1..],
+            "the budget must leave all later rows untouched"
+        );
         assert_eq!(
             storage
                 .list_queued_outbound_intents(&group_id)
@@ -1200,6 +1213,17 @@ async fn foreground_send_budget_queues_47_and_64_row_backlogs() {
             SendResult::Queued { intent_id, .. } => intent_id,
             other => panic!("expected queued proposal, got {other:?}"),
         };
+        let resumed = storage.list_deferred_message_metadata(&group_id).unwrap();
+        assert_eq!(resumed[0], after[0]);
+        assert_eq!(
+            resumed[1]
+                .deferred_peel
+                .as_ref()
+                .unwrap()
+                .distinct_context_attempts,
+            1,
+            "the next sweep attempts the row the budget left behind"
+        );
         storage
             .delete_queued_outbound_intent(&leave_intent_id)
             .unwrap();
