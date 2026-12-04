@@ -119,6 +119,7 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
         "cargo-audit-policy-gate",
         "ci-path-classifier-gate",
         "flake-report-contract",
+        "checkout-hygiene-contract",
     ),
     "Test timing ratchet": ("just", "test-timing-ratchet"),
     # Rust audit

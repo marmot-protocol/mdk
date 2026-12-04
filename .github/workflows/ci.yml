@@ -428,6 +428,8 @@ jobs:
           python3 scripts/test_ci_workflow_policy.py
           python3 scripts/test_dependents_nextest.py
           python3 scripts/test_flake_report.py
+          python3 scripts/test_target_size_guard.py
+          python3 scripts/test_prune_merged_checkouts.py
 
       - name: Test timing ratchet
         run: |

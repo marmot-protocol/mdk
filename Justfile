@@ -106,6 +106,21 @@ flake-report *args:
 flake-report-contract:
     python3 scripts/test_flake_report.py
 
+# Delete target/ (or CARGO_TARGET_DIR) once it passes 50 GB (MDK_TARGET_LIMIT_GB);
+# the dev shell runs this on every entry. A running build or test keeps it.
+target-size-guard *args:
+    python3 scripts/target_size_guard.py {{args}}
+
+# Remove this repository's ovnfs checkouts whose PR has merged and that hold no
+# other work; for such a git worktree, delete its target/ and print the command
+# that removes it. Needs an authenticated `gh`; `--dry-run` lists without deleting.
+prune-checkouts *args:
+    python3 scripts/prune_merged_checkouts.py {{args}}
+
+checkout-hygiene-contract:
+    python3 scripts/test_target_size_guard.py
+    python3 scripts/test_prune_merged_checkouts.py
+
 # Run a filter `count` times with no retries; the summary gives failed and
 # passed iterations. Iterations run one after another, so load the machine
 # by widening the filter and raising FLAKE_STRESS_THREADS (default num-cpus);
@@ -796,6 +811,6 @@ release-profile-gate:
 # passes, and the release pin proof. Run it once for shared build-input or
 # workflow changes; ordinary pushes use the scoped checks in AGENTS.md.
 # GitHub CI invokes the static gates directly and runs the full test matrix.
-fast-ci: fmt-check naming-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin
+fast-ci: fmt-check naming-gate tracing-audit c-parity-gate uniffi-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin
 
-ci: fmt-check naming-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test
+ci: fmt-check naming-gate tracing-audit c-parity-gate binding-docs-gate changelog-gate pr-trailers-contract bisect-agent-contract rc-release-contract binding-build-gate convergence-ledger-gate campaign-toolchain-gate app-stack-campaign-contract agent-install-docs-gate install-example-sha256-gate cargo-audit-policy-gate workspace-hack-gate ci-path-classifier-gate flake-report-contract checkout-hygiene-contract test-timing-ratchet apple-privacy-gate release-profile-gate clippy test-convergence-policy-pin test
