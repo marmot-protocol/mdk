@@ -5590,3 +5590,177 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
         }
     }
 }
+
+/// Every delivery from a multi-invitee Commit (both founding creates and Add
+/// Commits) carries only the target recipient's `EncryptedGroupSecrets` entry,
+/// removes the `153*k` secrets-list growth term before size checks run, and
+/// joins cleanly through unmodified receivers (#3516 PR 1, Rule R11).
+#[tokio::test]
+async fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+    use tls_codec::Size as _;
+
+    struct CapturingSizeCheck {
+        seen: Mutex<Vec<Vec<u8>>>,
+    }
+    impl WelcomeSizeCheck for CapturingSizeCheck {
+        fn oversized_welcome(&self, welcomes: &[OutboundWelcome]) -> Option<EventSizeClass> {
+            let mut seen = self.seen.lock().unwrap();
+            for welcome in welcomes {
+                seen.push(welcome.payload.ciphertext.clone());
+            }
+            None
+        }
+    }
+
+    let decode_welcome = |bytes: &[u8]| -> openmls::prelude::Welcome {
+        let msg = MlsMessageIn::tls_deserialize_exact(bytes).expect("valid MLSMessage Welcome");
+        let MlsMessageBodyIn::Welcome(welcome) = msg.extract() else {
+            panic!("expected MlsMessageBodyIn::Welcome");
+        };
+        welcome
+    };
+    let kp_ref = |kp: &cgka_traits::engine::KeyPackage| -> Vec<u8> {
+        hex::decode(key_package_metadata(kp).unwrap().key_package_ref_hex).unwrap()
+    };
+
+    // 1. Founding group create with k = 4 invitees.
+    let mut alice = build_current_client(b"alice-r11");
+    let mut founders = vec![
+        build_current_client(b"founder-1"),
+        build_current_client(b"founder-2"),
+        build_current_client(b"founder-3"),
+        build_current_client(b"founder-4"),
+    ];
+    let mut founder_kps = Vec::with_capacity(founders.len());
+    for peer in &mut founders {
+        founder_kps.push(peer.fresh_key_package().await.unwrap());
+    }
+
+    let size_check = CapturingSizeCheck {
+        seen: Mutex::new(Vec::new()),
+    };
+    let (group_id, created) = alice
+        .create_group_with_optional_app_components_and_audit_context(
+            CreateGroupRequest {
+                name: "r11 founding".into(),
+                description: String::new(),
+                members: founder_kps.clone(),
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            },
+            Vec::new(),
+            Some(&size_check),
+            None,
+        )
+        .await
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    assert_eq!(welcomes.len(), 4);
+
+    // The founding WelcomeSizeCheck saw the exact single-recipient payloads.
+    let checked_payloads = size_check.seen.lock().unwrap().clone();
+    assert_eq!(checked_payloads.len(), 4);
+    for (outbound, checked) in welcomes.iter().zip(checked_payloads.iter()) {
+        assert_eq!(&outbound.payload.ciphertext, checked);
+    }
+
+    let mut distinct_founding_payloads = BTreeSet::new();
+    for (idx, (outbound, kp)) in welcomes.iter().zip(founder_kps.iter()).enumerate() {
+        let parsed = decode_welcome(&outbound.payload.ciphertext);
+        assert_eq!(
+            parsed.secrets().len(),
+            1,
+            "founding delivery {idx} must carry exactly one EncryptedGroupSecrets entry"
+        );
+        assert_eq!(
+            parsed.secrets()[0].new_member().as_slice(),
+            kp_ref(kp).as_slice(),
+            "founding delivery {idx} must target its own KeyPackageRef"
+        );
+        assert!(
+            distinct_founding_payloads.insert(outbound.payload.ciphertext.clone()),
+            "founding deliveries must have pairwise distinct Welcome bytes"
+        );
+    }
+
+    let sealed_founding = seal_and_bind(&mut alice, &welcomes);
+    for (peer, sealed) in founders.iter_mut().zip(sealed_founding.into_iter()) {
+        assert_eq!(join_raw(peer, sealed).await.unwrap(), group_id);
+        assert_eq!(
+            peer.epoch(&group_id).unwrap(),
+            alice.epoch(&group_id).unwrap()
+        );
+    }
+
+    // 2. Existing-group Add Commit with k = 6 invitees.
+    let mut later_peers = vec![
+        build_current_client(b"invitee-1"),
+        build_current_client(b"invitee-2"),
+        build_current_client(b"invitee-3"),
+        build_current_client(b"invitee-4"),
+        build_current_client(b"invitee-5"),
+        build_current_client(b"invitee-6"),
+    ];
+    let mut later_kps = Vec::with_capacity(later_peers.len());
+    for peer in &mut later_peers {
+        later_kps.push(peer.fresh_key_package().await.unwrap());
+    }
+
+    let SendResult::GroupEvolution {
+        pending,
+        welcomes: invite_welcomes,
+        ..
+    } = alice
+        .send(SendIntent::Invite {
+            group_id: group_id.clone(),
+            key_packages: later_kps.clone(),
+            initial_admins: vec![],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected GroupEvolution");
+    };
+    assert_eq!(invite_welcomes.len(), 6);
+
+    let sealed_invites = seal_and_bind(&mut alice, &invite_welcomes);
+    alice.confirm_published(pending).await.unwrap();
+
+    let mut distinct_invite_payloads = BTreeSet::new();
+    for (idx, (outbound, kp)) in invite_welcomes.iter().zip(later_kps.iter()).enumerate() {
+        let parsed = decode_welcome(&outbound.payload.ciphertext);
+        assert_eq!(
+            outbound.payload.ciphertext.len(),
+            4 + parsed.tls_serialized_len(),
+            "invite delivery {idx} must carry exact MLSMessage(Welcome) bytes with no trailing data"
+        );
+        assert_eq!(
+            parsed.secrets().len(),
+            1,
+            "invite delivery {idx} must carry exactly one EncryptedGroupSecrets entry"
+        );
+        assert_eq!(
+            parsed.secrets()[0].new_member().as_slice(),
+            kp_ref(kp).as_slice(),
+            "invite delivery {idx} must target its own KeyPackageRef"
+        );
+        assert!(
+            distinct_invite_payloads.insert(outbound.payload.ciphertext.clone()),
+            "invite deliveries must have pairwise distinct Welcome bytes"
+        );
+    }
+
+    for (peer, sealed) in later_peers.iter_mut().zip(sealed_invites.into_iter()) {
+        assert_eq!(join_raw(peer, sealed).await.unwrap(), group_id);
+        assert_eq!(
+            peer.epoch(&group_id).unwrap(),
+            alice.epoch(&group_id).unwrap()
+        );
+        assert_eq!(peer.members(&group_id).unwrap().len(), 11);
+    }
+}

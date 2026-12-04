@@ -7767,11 +7767,12 @@ async fn forgotten_group_rejects_welcome_without_authenticated_creation_time() {
     );
 }
 
-/// Every invitee of one Commit receives the same Welcome bytes, so a
-/// co-invitee can rewrap them to a member who forgot the group (mdk#3514).
-/// Dated after the forget, the rewrap fails the check that its sender wrote
-/// the Welcome. That refusal is the rewrap's alone: the inviter's own
-/// delivery of the same Welcome still joins.
+/// A third party (here co-invitee Bob) rewrapping Carol's single-recipient
+/// Welcome to Carol with his own key, dated after Carol forgot the group,
+/// fails the check that its sender wrote the Welcome (mdk#3514). That refusal
+/// marks only the rewrapped delivery: Alice's honest delivery of the same
+/// Welcome still joins. Co-invitees no longer receive identical Welcome bytes
+/// (#3516 Rule R11).
 #[tokio::test]
 async fn a_co_invitees_rewrap_leaves_the_inviters_welcome_joinable() {
     let mut seals = WelcomeSeals::default();
@@ -7836,11 +7837,11 @@ async fn a_co_invitees_rewrap_leaves_the_inviters_welcome_joinable() {
     alice.confirm_published(pending).await.unwrap();
     let for_carol = take_welcome_for(&mut welcomes, &carol.self_id());
     let for_bob = take_welcome_for(&mut welcomes, &bob.self_id());
-    assert_eq!(for_bob.payload, for_carol.payload);
+    assert_ne!(for_bob.payload, for_carol.payload);
 
-    // Bob seals his copy to Carol with his own key, dated after the forget.
+    // Bob seals Carol's copy back to Carol with his own key, dated after the forget.
     let rewrap = seals.deliver(
-        &for_bob,
+        &for_carol,
         &carol.self_id(),
         bob.self_id(),
         Timestamp(cutoff.0 + 1),

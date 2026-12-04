@@ -301,13 +301,16 @@ async fn rewrapped(
 
 /// The inviter's side of adding devices of `account` in one Commit: one rumor
 /// per added KeyPackage, each gift-wrapped to the account and naming that
-/// KeyPackage, all carrying the same Welcome. Returns the rumors in the order
-/// of `key_packages`.
+/// KeyPackage, carrying only that KeyPackage's `EncryptedGroupSecrets` entry.
+/// Returns the rumors in the order of `key_packages`.
 async fn rumors_for(
     welcomes: &[TransportMessage],
     account: &[u8],
     key_packages: &[&cgka_traits::engine::KeyPackage],
 ) -> Vec<TransportMessage> {
+    use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn};
+    use tls_codec::Deserialize as _;
+
     assert_eq!(
         welcomes.len(),
         key_packages.len(),
@@ -323,23 +326,72 @@ async fn rumors_for(
         let (names, welcome_bytes) = rumor(welcome, account).await;
         named.push((names, welcome_bytes, welcome));
     }
-    assert!(
-        named.windows(2).all(|pair| pair[0].1 == pair[1].1),
-        "every rumor carries the one Welcome"
-    );
+    if key_packages.len() >= 2 {
+        let distinct: std::collections::BTreeSet<_> =
+            named.iter().map(|(_, bytes, _)| bytes.clone()).collect();
+        assert_eq!(
+            distinct.len(),
+            named.len(),
+            "each co-device delivery must have distinct Welcome bytes"
+        );
+    }
     key_packages
         .iter()
         .map(|key_package| {
-            let [(_, _, welcome)] = named
+            let [(_, welcome_bytes, welcome)] = named
                 .iter()
                 .filter(|(names, _, _)| names == &publication_id(key_package))
                 .collect::<Vec<_>>()[..]
             else {
                 panic!("exactly one rumor names each KeyPackage");
             };
+            let msg = MlsMessageIn::tls_deserialize_exact(welcome_bytes.as_slice()).unwrap();
+            let MlsMessageBodyIn::Welcome(parsed) = msg.extract() else {
+                panic!("expected Welcome");
+            };
+            assert_eq!(parsed.secrets().len(), 1);
+            assert_eq!(
+                parsed.secrets()[0].new_member().as_slice(),
+                key_package_ref(key_package).as_slice()
+            );
             (*welcome).clone()
         })
         .collect()
+}
+
+/// Merge two single-recipient Welcomes from the same Commit into one legacy
+/// multi-recipient Welcome carrying both `EncryptedGroupSecrets` entries.
+fn combine_legacy_multi_recipient_welcome(first: &[u8], second: &[u8]) -> Vec<u8> {
+    use openmls::prelude::{
+        Ciphersuite, EncryptedGroupSecrets, MlsMessageBodyIn, MlsMessageIn, ProtocolVersion,
+        WireFormat,
+    };
+    use tls_codec::{Deserialize as _, Serialize as _, VLByteSlice, VLBytes};
+
+    let mut reader = first;
+    let version = ProtocolVersion::tls_deserialize(&mut reader).unwrap();
+    let wire_format = WireFormat::tls_deserialize(&mut reader).unwrap();
+    assert_eq!(wire_format, WireFormat::Welcome);
+    let cipher_suite = Ciphersuite::tls_deserialize(&mut reader).unwrap();
+    let mut secrets = Vec::<EncryptedGroupSecrets>::tls_deserialize(&mut reader).unwrap();
+    let encrypted_group_info = VLBytes::tls_deserialize(&mut reader).unwrap();
+    assert!(reader.is_empty());
+
+    let msg = MlsMessageIn::tls_deserialize_exact(second).unwrap();
+    let MlsMessageBodyIn::Welcome(other) = msg.extract() else {
+        panic!("expected Welcome");
+    };
+    secrets.extend_from_slice(other.secrets());
+
+    let mut combined = Vec::new();
+    version.tls_serialize(&mut combined).unwrap();
+    wire_format.tls_serialize(&mut combined).unwrap();
+    cipher_suite.tls_serialize(&mut combined).unwrap();
+    secrets.as_slice().tls_serialize(&mut combined).unwrap();
+    VLByteSlice(encrypted_group_info.as_slice())
+        .tls_serialize(&mut combined)
+        .unwrap();
+    combined
 }
 
 async fn create_group(
@@ -536,25 +588,62 @@ async fn each_device_joins_only_through_its_own_rumor_in_either_order() {
         vec![(group_id.clone(), to_laptop.id.clone())]
     );
 
-    // Sent again in new gift wraps, the laptop's own rumor is a duplicate
-    // and the phone's is still not addressed to it.
-    let (_, welcome_bytes) = rumor(to_laptop, b"alice").await;
-    let own_again = rewrapped(
+    // Co-device deliveries carry distinct Welcome bytes. When `to_phone` is
+    // rejected as NotAddressedToThisDevice, classification comes from the
+    // KeyPackage claim rather than hitting or poisoning the content dedup
+    // marker: rewrapping `phone_bytes` under laptop's claim yields
+    // MissingWelcomeKeyPackage (not Duplicate), while rewrapping under phone's
+    // claim still yields NotAddressedToThisDevice. Rewrapping `laptop_bytes`
+    // continues to deduplicate own content and classify phone's claim on
+    // legacy multi-recipient Welcomes as NotAddressedToThisDevice.
+    let (_, phone_bytes) = rumor(to_phone, b"alice").await;
+    let (_, laptop_bytes) = rumor(to_laptop, b"alice").await;
+    assert_ne!(phone_bytes, laptop_bytes);
+    let phone_under_laptop_claim = rewrapped(
         b"bob",
         b"alice",
-        welcome_bytes.clone(),
+        phone_bytes.clone(),
         publication_id(&laptop.key_package),
     )
     .await;
-    let phones_again = rewrapped(
+    let phone_again = rewrapped(
         b"bob",
         b"alice",
-        welcome_bytes,
+        phone_bytes,
         publication_id(&phone.key_package),
     )
     .await;
-    let results = laptop.ingest_all(&[&own_again, &phones_again]).await;
-    assert_eq!(outcomes(&results), vec![duplicate(), not_addressed()]);
+    let own_again = rewrapped(
+        b"bob",
+        b"alice",
+        laptop_bytes.clone(),
+        publication_id(&laptop.key_package),
+    )
+    .await;
+    let laptop_under_phone_claim = rewrapped(
+        b"bob",
+        b"alice",
+        laptop_bytes,
+        publication_id(&phone.key_package),
+    )
+    .await;
+    let results = laptop
+        .ingest_all(&[
+            &phone_under_laptop_claim,
+            &phone_again,
+            &own_again,
+            &laptop_under_phone_claim,
+        ])
+        .await;
+    assert_eq!(
+        outcomes(&results),
+        vec![
+            ignored(cgka_traits::ingest::InputRejectionCategory::MissingWelcomeKeyPackage),
+            not_addressed(),
+            duplicate(),
+            not_addressed(),
+        ]
+    );
     assert!(joins(&results).is_empty());
 
     // Neither device holds an offer, and each consumed only its own
@@ -845,7 +934,26 @@ async fn rejoin_before_the_upgrade(
     .await[..] else {
         unreachable!()
     };
-    (phone, group_id, to_phone.clone(), to_laptop.clone())
+    // Simulate a pre-PR1 inviter that shipped one shared two-entry Welcome to
+    // both devices so the upgrade-rejoin migration path stays covered.
+    let (_, phone_bytes) = rumor(to_phone, b"alice").await;
+    let (_, laptop_bytes) = rumor(to_laptop, b"alice").await;
+    let legacy_shared = combine_legacy_multi_recipient_welcome(&phone_bytes, &laptop_bytes);
+    let legacy_to_phone = rewrapped(
+        b"bob",
+        b"alice",
+        legacy_shared.clone(),
+        publication_id(&phone.key_package),
+    )
+    .await;
+    let legacy_to_laptop = rewrapped(
+        b"bob",
+        b"alice",
+        legacy_shared,
+        publication_id(&laptop.key_package),
+    )
+    .await;
+    (phone, group_id, legacy_to_phone, legacy_to_laptop)
 }
 
 fn rejoin_required() -> cgka_traits::IngestOutcome {
@@ -1405,5 +1513,344 @@ mod same_account_welcome {
             Err(cgka_traits::EngineError::UnknownGroup(unknown)) if unknown == group_id
         ));
         assert_eq!(laptop.lifecycle(), laptop_before);
+    }
+}
+
+/// With #3953's cached relay limit placed strictly between a single-recipient
+/// sealed Welcome and a multi-recipient legacy Welcome (across NIP-44 padding
+/// buckets), both a multi-invitee founding create and an invite fit under the
+/// limit, and retained unsettled Welcomes and `#3965` fanouts carry the smaller
+/// single-recipient payloads (#3516 R11).
+#[tokio::test]
+async fn single_recipient_welcomes_fit_under_cached_relay_limits_where_multi_recipient_exceeded() {
+    use std::collections::HashMap;
+    // 12 invitees removes 11 EncryptedGroupSecrets entries (~1.68 KiB raw -> >2.2 KiB
+    // base64), guaranteeing the outer NIP-59/NIP-44 giftwrap size crosses padding buckets.
+    const INVITEE_COUNT: usize = 12;
+
+    struct FixedEndpointLimits(HashMap<TransportEndpoint, usize>);
+    impl cgka_traits::EventSizeLimits for FixedEndpointLimits {
+        fn max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+            self.0.get(endpoint).copied()
+        }
+    }
+
+    #[derive(Clone)]
+    struct ByteLimitAdapter {
+        inner: RecordingAdapter,
+        limits: HashMap<TransportEndpoint, usize>,
+    }
+
+    #[async_trait]
+    impl TransportAdapter for ByteLimitAdapter {
+        async fn activate_account(
+            &self,
+            activation: TransportAccountActivation,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.activate_account(activation).await
+        }
+
+        async fn sync_account_groups(
+            &self,
+            sync: TransportGroupSync,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.sync_account_groups(sync).await
+        }
+
+        async fn deactivate_account(
+            &self,
+            account_id: &MemberId,
+        ) -> Result<(), TransportAdapterError> {
+            self.inner.deactivate_account(account_id).await
+        }
+
+        async fn publish(
+            &self,
+            request: TransportPublishRequest,
+        ) -> Result<TransportPublishReport, TransportAdapterError> {
+            self.inner.publish(request).await
+        }
+
+        async fn receive(&self) -> Result<Option<TransportDelivery>, TransportAdapterError> {
+            self.inner.receive().await
+        }
+
+        fn event_len(&self, message: &TransportMessage) -> Option<usize> {
+            Some(message.payload.len())
+        }
+
+        async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
+            self.inner.warm_event_limits(endpoints).await;
+        }
+
+        fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
+            Arc::new(FixedEndpointLimits(self.limits.clone()))
+        }
+
+        async fn publish_commit(
+            &self,
+            request: TransportPublishRequest,
+        ) -> Result<TransportPublishReport, TransportAdapterError> {
+            self.inner.publish_commit(request).await
+        }
+    }
+
+    let dir = relaxed_storage_dir().unwrap();
+    let key = SqlCipherKey::new("r11 cached size limit").unwrap();
+    let create_inbox = TransportEndpoint("wss://sized-create-inbox.example".into());
+    let invite_inbox = TransportEndpoint("wss://sized-invite-inbox.example".into());
+    let group_relay = TransportEndpoint("wss://sized-group.example".into());
+
+    let mut create_invitees = Vec::new();
+    let mut invite_invitees = Vec::new();
+    let make_kp = async |label: Vec<u8>, path: std::path::PathBuf, marker: u8| {
+        let mut session = nostr_device_session(path, &key, &label);
+        let id = session.self_id();
+        let kp = cgka_traits::engine::KeyPackage {
+            source: Some(cgka_traits::engine::KeyPackageSource {
+                event_id: MessageId::new(vec![marker; 32]),
+            }),
+            ..session.fresh_key_package().await.unwrap()
+        };
+        (label, id, kp)
+    };
+    for i in 0..INVITEE_COUNT as u8 {
+        let label_a = format!("peer-a-{i}").into_bytes();
+        create_invitees.push(
+            make_kp(
+                label_a,
+                dir.path().join(format!("peer-a-{i}.sqlite")),
+                0x10 + i,
+            )
+            .await,
+        );
+
+        let label_b = format!("peer-b-{i}").into_bytes();
+        invite_invitees.push(
+            make_kp(
+                label_b,
+                dir.path().join(format!("peer-b-{i}.sqlite")),
+                0x20 + i,
+            )
+            .await,
+        );
+    }
+
+    // Helper: measure (max single-recipient sealed len, combined multi-recipient sealed len).
+    let measure_single_and_combined =
+        async |probe_sealer: &transport_nostr_peeler::NostrInboxSealer,
+               welcomes: &[TransportMessage],
+               recipients: &[(Vec<u8>, MemberId, cgka_traits::engine::KeyPackage)]| {
+            let mut single_lens = Vec::with_capacity(welcomes.len());
+            let mut combined_mls: Option<Vec<u8>> = None;
+            for w in welcomes {
+                let TransportEnvelope::Welcome { recipient } = &w.envelope else {
+                    panic!("expected Welcome envelope");
+                };
+                let (label, _, _) = recipients
+                    .iter()
+                    .find(|(_, id, _)| id == recipient)
+                    .expect("Welcome recipient must match an invitee");
+                let (peeled, _) = nostr_sealer(label)
+                    .unseal_with_provenance(w)
+                    .await
+                    .unwrap();
+                let PeeledContent::Welcome { bytes, .. } = peeled.content else {
+                    panic!("expected Welcome");
+                };
+                single_lens.push(w.payload.len());
+                combined_mls = Some(match combined_mls {
+                    None => bytes,
+                    Some(acc) => combine_legacy_multi_recipient_welcome(&acc, &bytes),
+                });
+            }
+            let max_single = *single_lens.iter().max().unwrap();
+            let (_, sample_recipient, sample_kp) = &recipients[0];
+            let combined = probe_sealer.sealed_welcome_len(&OutboundWelcome {
+                local_id: MessageId::new(Vec::new()),
+                recipient: sample_recipient.clone(),
+                payload: EncryptedPayload {
+                    ciphertext: combined_mls.unwrap(),
+                    aad: Vec::new(),
+                },
+                metadata: Some(cgka_traits::engine::WelcomeMetadata {
+                    key_package_event_id: publication_id(sample_kp),
+                    relays: vec![group_relay.clone()],
+                }),
+            });
+            assert!(
+                combined > max_single + 500,
+                "expected combined {INVITEE_COUNT}-recipient sealed Welcome ({combined}) >> single ({max_single})"
+            );
+            (max_single, combined)
+        };
+
+    // Measure single vs multi-recipient sealed Welcome sizes for both founding create and invite.
+    let mut probe_alice = nostr_device_session(
+        dir.path().join("probe-alice.sqlite"),
+        &key,
+        b"probe-alice",
+    );
+    let (probe_gid, probe_create_welcomes) = create_group(
+        &mut probe_alice,
+        &create_invitees
+            .iter()
+            .map(|(_, _, kp)| kp)
+            .collect::<Vec<_>>(),
+        "probe",
+    )
+    .await;
+    let probe_invite_welcomes = evolve(
+        &mut probe_alice,
+        SendIntent::Invite {
+            group_id: probe_gid,
+            key_packages: invite_invitees
+                .iter()
+                .map(|(_, _, kp)| kp.clone())
+                .collect(),
+            initial_admins: Vec::new(),
+        },
+    )
+    .await;
+    let probe_sealer = nostr_sealer(b"probe-alice");
+    let (create_single, create_combined) =
+        measure_single_and_combined(&probe_sealer, &probe_create_welcomes, &create_invitees).await;
+    let (invite_single, invite_combined) =
+        measure_single_and_combined(&probe_sealer, &probe_invite_welcomes, &invite_invitees).await;
+    let create_tight_limit = (create_single + create_combined) / 2;
+    let invite_tight_limit = (invite_single + invite_combined) / 2;
+    assert!(create_tight_limit < create_combined);
+    assert!(invite_tight_limit < invite_combined);
+
+    let mut routing = StaticTransportRouting::new(vec![create_inbox.clone()]);
+    for (_, id, _) in &create_invitees {
+        routing = routing.with_inbox_route(id.clone(), vec![create_inbox.clone()]);
+    }
+    for (_, id, _) in &invite_invitees {
+        routing = routing.with_inbox_route(id.clone(), vec![invite_inbox.clone()]);
+    }
+    let routing = SharedRouting(Arc::new(Mutex::new(routing)));
+    let adapter = ByteLimitAdapter {
+        inner: RecordingAdapter::default(),
+        limits: HashMap::from([
+            (create_inbox.clone(), create_tight_limit),
+            (invite_inbox.clone(), invite_tight_limit),
+        ]),
+    };
+    // Fail inbox publishes transiently so sealed single-recipient Welcomes remain
+    // retained in `stored_sent_welcome` and `DurableTransportFanout` (`#3965`).
+    adapter
+        .inner
+        .error_for_endpoints(vec![create_inbox.clone(), invite_inbox.clone()]);
+    let alice_session = nostr_device_session(
+        dir.path().join("alice.sqlite"),
+        &key,
+        b"alice-sized",
+    );
+    let mut runtime = AccountDeviceRuntime::new(
+        alice_session,
+        adapter.clone(),
+        routing.clone(),
+        RecordingKeyPackages::default(),
+    );
+
+    // 1. Founding create passes WelcomeSizeCheck and retains single-recipient Welcomes
+    // under `create_tight_limit`.
+    let (group_id, _) = runtime
+        .create_group_with_audit_context(
+            CreateGroupRequest {
+                name: "sized".into(),
+                description: String::new(),
+                members: create_invitees
+                    .iter()
+                    .map(|(_, _, kp)| kp.clone())
+                    .collect(),
+                required_features: Vec::new(),
+                app_components: vec![nostr_routing()],
+                initial_admins: Vec::new(),
+            },
+            Default::default(),
+        )
+        .await
+        .expect("single-recipient founding Welcomes must fit under create_tight_limit");
+
+    let founding_publishes = adapter.inner.publishes();
+    assert_eq!(founding_publishes.len(), INVITEE_COUNT);
+    for publish in &founding_publishes {
+        assert!(publish.message.payload.len() <= create_tight_limit);
+        let (_, retained) = runtime
+            .session()
+            .stored_sent_welcome(&publish.message.id)
+            .expect("retained founding Welcome must exist");
+        assert!(retained.payload.len() <= create_tight_limit);
+    }
+    let create_fanouts = runtime.session().transport_fanouts().unwrap();
+    assert_eq!(create_fanouts.len(), INVITEE_COUNT);
+    for fanout in &create_fanouts {
+        assert!(fanout.exact_message.payload.len() <= create_tight_limit);
+    }
+    assert_eq!(
+        runtime.session().transport_fanout_schedules().unwrap().len(),
+        INVITEE_COUNT
+    );
+
+    // 2. Existing-group Invite also fits under `invite_tight_limit`.
+    routing.update(|r| {
+        r.with_group_route(group_id.clone(), vec![0x5a; 32], vec![group_relay.clone()])
+    });
+    let prepared = runtime
+        .confirm_host_change_without_publish_with_audit_context(
+            SendIntent::Invite {
+                group_id: group_id.clone(),
+                key_packages: invite_invitees
+                    .iter()
+                    .map(|(_, _, kp)| kp.clone())
+                    .collect(),
+                initial_admins: Vec::new(),
+            },
+            Default::default(),
+        )
+        .await
+        .expect("single-recipient invite Welcomes must fit under invite_tight_limit");
+    let marmot_session::PreparedSessionSend::Commit(commit) = prepared else {
+        panic!("expected Commit");
+    };
+    assert_eq!(commit.welcomes().len(), INVITEE_COUNT);
+    for sealed in commit.welcomes() {
+        assert!(
+            sealed.payload.len() <= invite_tight_limit,
+            "sealed invite Welcome {} exceeded invite_tight_limit {invite_tight_limit}",
+            sealed.payload.len()
+        );
+    }
+    let welcome_ids: Vec<_> = commit.welcomes().iter().map(|w| w.id.clone()).collect();
+    let (effects, welcomes) = commit.into_effects_and_welcomes();
+    runtime
+        .publish_prepared_session_effects_with_audit_context(effects, Default::default())
+        .await
+        .unwrap();
+    runtime
+        .publish_welcome_messages_with_audit_context(
+            welcomes,
+            Some(group_id),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    for id in &welcome_ids {
+        let (_, retained) = runtime
+            .session()
+            .stored_sent_welcome(id)
+            .expect("retained invite Welcome must exist");
+        assert!(retained.payload.len() <= invite_tight_limit);
+    }
+    let all_fanouts = runtime.session().transport_fanouts().unwrap();
+    assert_eq!(all_fanouts.len(), 2 * INVITEE_COUNT);
+    assert_eq!(
+        runtime.session().transport_fanout_schedules().unwrap().len(),
+        2 * INVITEE_COUNT
+    );
+    for fanout in all_fanouts.iter().filter(|f| welcome_ids.contains(&f.id)) {
+        assert!(fanout.exact_message.payload.len() <= invite_tight_limit);
     }
 }

@@ -91,6 +91,7 @@ pub mod update_group_data;
 pub mod upgrade;
 mod welcome_content;
 mod welcome_deadline;
+mod welcome_split;
 pub mod wire_format;
 
 pub use convergence_clock::{
