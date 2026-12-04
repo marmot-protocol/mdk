@@ -24,6 +24,7 @@ from scripts.bisect_agent.classifier import (
     extract_bare_metal_signals,
     extract_hosted_signal,
     extract_hosted_signals,
+    is_infra_failure,
     match_known_flake_issue,
     nextest_command_for_test,
     parse_first_nextest_failure,
@@ -404,6 +405,70 @@ class ClassifierTests(unittest.TestCase):
             "    Compiling marmot-app v0.20.0\nerror: failed to write: No space left on device (os error 28)\n",
         )
         self.assertTrue(disk_full.infra_hint)
+
+    def test_infra_text_before_unittest_failure_summary_is_not_misclassified_as_infra(self):
+        # Passing tests earlier in the same unittest file can print simulated infra text
+        # within the last 80 lines; a subsequent unittest failure with a non-infra traceback
+        # must still be classified as a real failure, while a real infra error inside or
+        # after the failure block remains INFRA_ERROR.
+        non_infra_unittest_log = "\n".join(
+            [
+                "CI evidence write failed: No space left on device",
+                "......................E",
+                "=" * 70,
+                "ERROR: test_all_github_workflows_parse_as_valid_yaml_mappings (__main__.WorkflowYamlSyntaxTests)",
+                "-" * 70,
+                "Traceback (most recent call last):",
+                '  File "scripts/test_ci_workflow_policy.py", line 2243, in test_all_github_workflows_parse_as_valid_yaml_mappings',
+                "    _parse_workflow_yaml(workflows)",
+                "RuntimeError: workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH",
+                "",
+                "-" * 70,
+                "Ran 78 tests in 1.365s",
+                "",
+                "FAILED (errors=1)",
+                "error: recipe `ci-path-classifier-gate` failed on line 360 with exit code 1",
+            ]
+        )
+        signal = extract_bare_metal_signal(
+            {"state": "red", "sha": "a" * 40, "canary_sha": "b" * 40, "failed_step": "fast-ci"},
+            non_infra_unittest_log,
+        )
+        self.assertFalse(signal.infra_hint)
+        self.assertFalse(is_infra_failure(signal.log_excerpt))
+        self.assertEqual(
+            evaluate_command_result(1, non_infra_unittest_log, ("just", "fast-ci"))[0],
+            RunVerdict.FAIL,
+        )
+
+        # A real disk-full error inside the unittest traceback stays infra.
+        real_infra_unittest_log = "\n".join(
+            [
+                ".....E",
+                "=" * 70,
+                "ERROR: test_write_report (__main__.CiRunnerTests)",
+                "-" * 70,
+                "Traceback (most recent call last):",
+                '  File "scripts/test_ci_workflow_policy.py", line 100, in test_write_report',
+                "    path.write_text('x')",
+                "OSError: [Errno 28] No space left on device",
+                "",
+                "-" * 70,
+                "Ran 6 tests in 0.120s",
+                "",
+                "FAILED (errors=1)",
+            ]
+        )
+        real_infra_signal = extract_bare_metal_signal(
+            {"state": "red", "sha": "a" * 40, "canary_sha": "b" * 40, "failed_step": "fast-ci"},
+            real_infra_unittest_log,
+        )
+        self.assertTrue(real_infra_signal.infra_hint)
+        self.assertTrue(is_infra_failure(real_infra_signal.log_excerpt))
+        self.assertEqual(
+            evaluate_command_result(1, real_infra_unittest_log, ("just", "fast-ci"))[0],
+            RunVerdict.INCONCLUSIVE,
+        )
 
     def test_classification_buckets_missing_baseline_and_stress_rules(self):
         sig = FailureSignal(

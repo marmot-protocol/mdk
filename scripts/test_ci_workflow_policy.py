@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -1475,11 +1476,18 @@ class RunnerEvidenceTests(unittest.TestCase):
 
     def test_evidence_write_error_preserves_the_command_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
+            stdout_buf = io.BytesIO()
+            stdout = io.TextIOWrapper(stdout_buf, encoding="utf-8")
+            stderr = io.StringIO()
             with unittest.mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
                 with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("No space left on device")):
-                    code = ci_runner.run("full-disk", [sys.executable, "-c",
-                                                  "print('command failure evidence'); raise SystemExit(37)"])
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        code = ci_runner.run("full-disk", [sys.executable, "-c",
+                                                      "print('command failure evidence'); raise SystemExit(37)"])
+            stdout.flush()
             self.assertEqual(code, 37)
+            self.assertIn("command failure evidence", stdout_buf.getvalue().decode("utf-8"))
+            self.assertIn("CI evidence write failed: No space left on device", stderr.getvalue())
             outcome = json.loads(next((Path(tmp) / "mdk-ci-reports").glob("full-disk-*.json")).read_text())
             self.assertEqual(outcome["exit_code"], 37)
 
