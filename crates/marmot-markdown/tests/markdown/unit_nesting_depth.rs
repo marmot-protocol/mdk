@@ -291,21 +291,6 @@ fn excess_emphasis_delimiters_stay_literal_not_dropped() {
 // ----- Ordinary nesting is unaffected by the cap -------------------------
 
 #[test]
-fn shallow_nesting_still_parses_normally() {
-    // `***foo***` → Em(Strong(foo)); well under the cap, must be untouched.
-    let doc = parse("***foo***");
-    let Block::Paragraph { inlines } = &doc.blocks[0] else {
-        panic!("expected paragraph");
-    };
-    assert_eq!(
-        inlines,
-        &vec![Inline::Emph(vec![Inline::Strong(vec![Inline::Text(
-            "foo".to_string()
-        )])])]
-    );
-}
-
-#[test]
 fn nesting_just_under_cap_is_preserved() {
     // Build genuine alternating nesting a few levels deep and confirm the
     // structure is retained (cap only bites at MAX_INLINE_NESTING_DEPTH).

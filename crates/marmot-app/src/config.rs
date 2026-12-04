@@ -662,41 +662,26 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_settings_reject_zero_interval() {
-        let settings = RelayTelemetrySettings {
-            export_interval_seconds: 0,
-            ..Default::default()
-        };
-
-        assert!(settings.validate().is_err());
-    }
-
-    #[test]
     fn telemetry_settings_reject_out_of_range_intervals() {
-        assert!(
+        for seconds in [0, 9, 3_601] {
+            let settings = RelayTelemetrySettings {
+                export_interval_seconds: seconds,
+                ..Default::default()
+            };
+            assert_eq!(
+                settings.validate().unwrap_err(),
+                "relay telemetry export interval must be between 10 and 3600 seconds",
+                "interval: {seconds}"
+            );
+        }
+        for seconds in [10, 3_600] {
             RelayTelemetrySettings {
-                export_interval_seconds: 9,
+                export_interval_seconds: seconds,
                 ..Default::default()
             }
             .validate()
-            .is_err()
-        );
-        assert!(
-            RelayTelemetrySettings {
-                export_interval_seconds: 3_601,
-                ..Default::default()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            RelayTelemetrySettings {
-                export_interval_seconds: 10,
-                ..Default::default()
-            }
-            .validate()
-            .is_ok()
-        );
+            .unwrap_or_else(|error| panic!("interval {seconds}: {error}"));
+        }
     }
 
     #[test]

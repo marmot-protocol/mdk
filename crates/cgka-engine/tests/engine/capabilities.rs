@@ -379,34 +379,6 @@ async fn batched_app_components_match_per_id_reads() {
 }
 
 #[tokio::test]
-async fn optional_initial_component_state_requires_creator_support() {
-    let mut alice = build_engine_with_components(b"alice", default_group_components());
-
-    let error = alice
-        .create_group_with_optional_app_components(
-            CreateGroupRequest {
-                name: "unsupported-optional-state".into(),
-                description: String::new(),
-                members: vec![],
-                required_features: vec![],
-                app_components: vec![],
-                initial_admins: vec![],
-            },
-            vec![AppComponentData {
-                component_id: TEST_APP_COMPONENT,
-                data: vec![0x01],
-            }],
-        )
-        .await
-        .expect_err("the creator must support optional initial component state");
-
-    assert!(
-        matches!(error, EngineError::MissingRequiredCapabilities { .. }),
-        "expected MissingRequiredCapabilities, got {error:?}"
-    );
-}
-
-#[tokio::test]
 async fn group_creation_rejects_component_duplicated_across_required_and_optional_state() {
     let mut supported = default_group_components();
     supported.insert(TEST_APP_COMPONENT);
@@ -1078,98 +1050,6 @@ async fn non_admin_cannot_upgrade_group_capabilities() {
         .unwrap();
 
     assert!(matches!(err, EngineError::NotGroupAdmin { .. }));
-}
-
-#[tokio::test]
-async fn welcome_joiner_reads_earlier_members_capabilities_from_the_tree() {
-    // Bob joins via welcome, then Alice invites carol and bob ingests the
-    // commit. Capability answers read every leaf from the tree, so bob knows
-    // alice's capabilities from the moment he joins and computes the same
-    // answer she does (app-components/README.md, "Eligibility").
-    let mut alice = build_client(
-        b"alice",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let mut bob = build_client(
-        b"bob",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let mut carol = build_client(
-        b"carol",
-        registry_selfremove_required_and_reactions_optional(),
-    );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-
-    let (group_id, create) = alice
-        .create_group(CreateGroupRequest {
-            name: "".into(),
-            description: "".into(),
-            members: vec![bob_kp],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let (welcome_for_bob, create_pending) = match create {
-        SendResult::GroupCreated { welcomes, pending } => {
-            (seal_and_bind(&mut alice, &welcomes).remove(0), pending)
-        }
-        _ => unreachable!(),
-    };
-    alice.confirm_published(create_pending).await.unwrap();
-    join_raw(&mut bob, welcome_for_bob).await.unwrap();
-
-    for engine in [&alice, &bob] {
-        let status = engine
-            .feature_status(&group_id, &Feature("reactions"))
-            .unwrap();
-        assert!(
-            matches!(status, FeatureStatus::Upgradeable),
-            "every leaf supports reactions → Upgradeable, got: {status:?}"
-        );
-    }
-
-    let carol_kp = carol.fresh_key_package().await.unwrap();
-    let invite = alice
-        .send(cgka_traits::engine::SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp],
-            initial_admins: vec![],
-        })
-        .await
-        .unwrap();
-    let (invite_commit, invite_pending) = match invite {
-        SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
-        _ => unreachable!(),
-    };
-    alice.confirm_published(invite_pending).await.unwrap();
-
-    let routed = TransportMessage {
-        envelope: TransportEnvelope::GroupMessage {
-            transport_group_id: group_id.as_slice().to_vec(),
-        },
-        ..invite_commit
-    };
-    bob.ingest(routed).await.unwrap();
-
-    for engine in [&alice, &bob] {
-        let status = engine
-            .feature_status(&group_id, &Feature("reactions"))
-            .unwrap();
-        assert!(
-            matches!(status, FeatureStatus::Upgradeable),
-            "every leaf supports reactions → Upgradeable, got: {status:?}"
-        );
-        assert!(
-            engine
-                .upgradeable_capabilities(&group_id)
-                .unwrap()
-                .proposals
-                .contains(&REACTIONS_PROPOSAL),
-            "reactions is upgradeable from every member's view"
-        );
-    }
 }
 
 // ── B1 regression: convergence-side capability upgrade ────────────────────

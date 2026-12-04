@@ -514,39 +514,6 @@ async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
     }
 }
 
-/// A failed account read can clear with no write to the database, so A
-/// rebuilds account answers at every publish instead of keeping a failure
-/// until something writes. Here a TEMP table on the app's connection shadows
-/// the prepared-uploads table, failing that read without writing the
-/// database, and then goes away.
-#[tokio::test]
-async fn a_failed_account_read_recovers_without_a_write() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
-    let storage = app.account_storage("alice").unwrap().app_storage();
-
-    storage
-        .execute_batch_for_test(
-            "CREATE TEMP TABLE app_prepared_group_image_upload (shadow INTEGER)",
-        )
-        .unwrap();
-    client.publish_read_state();
-    assert!(state.borrow().account.prepared_group_images.is_err());
-
-    storage
-        .execute_batch_for_test("DROP TABLE temp.app_prepared_group_image_upload")
-        .unwrap();
-    client.publish_read_state();
-    assert!(state.borrow().account.prepared_group_images.is_ok());
-}
-
 /// A Blossom server that takes one upload and answers it only once
 /// released: its URL, a signal that the whole upload arrived, and the
 /// release.

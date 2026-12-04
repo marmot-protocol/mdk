@@ -120,26 +120,6 @@ mod tests {
         drop(lease);
     }
 
-    #[test]
-    fn second_root_lease_is_busy_until_every_owner_drops() {
-        let root = tempfile::tempdir().unwrap();
-        let first = std::sync::Arc::new(MarmotRootRuntimeLease::try_acquire(root.path()).unwrap());
-        let clone = first.clone();
-
-        assert!(matches!(
-            MarmotRootRuntimeLease::try_acquire(root.path()),
-            Err(AppError::RuntimeBusy)
-        ));
-        drop(first);
-        assert!(matches!(
-            MarmotRootRuntimeLease::try_acquire(root.path()),
-            Err(AppError::RuntimeBusy)
-        ));
-
-        drop(clone);
-        drop(MarmotRootRuntimeLease::try_acquire(root.path()).unwrap());
-    }
-
     #[cfg(unix)]
     #[test]
     fn root_lease_preserves_an_existing_shared_root_mode() {

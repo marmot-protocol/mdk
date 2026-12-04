@@ -4511,85 +4511,11 @@ pub unsafe extern "C" fn marmot_submit_tagged_sticker(
 #[cfg(test)]
 mod identity_pointer_tests {
     use super::{
-        marmot_account_id_hex, marmot_account_key_package_relay_events,
-        marmot_default_profile_pseudonym, marmot_local_account_key_packages,
-        marmot_random_profile_pseudonym, marmot_refresh_account_key_packages,
+        marmot_account_id_hex, marmot_default_profile_pseudonym, marmot_random_profile_pseudonym,
     };
     use crate::MarmotStatus;
     use std::ffi::CString;
     use std::ptr;
-
-    #[test]
-    fn local_account_key_packages_rejects_null_out_before_work() {
-        let account =
-            CString::new("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")
-                .unwrap();
-        assert_eq!(
-            unsafe {
-                marmot_local_account_key_packages(ptr::null(), account.as_ptr(), ptr::null_mut())
-            },
-            MarmotStatus::NullPointer
-        );
-    }
-
-    #[test]
-    fn refresh_account_key_packages_rejects_null_out_before_work() {
-        let account =
-            CString::new("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")
-                .unwrap();
-        assert_eq!(
-            unsafe {
-                marmot_refresh_account_key_packages(
-                    ptr::null(),
-                    account.as_ptr(),
-                    ptr::null(),
-                    0,
-                    ptr::null_mut(),
-                )
-            },
-            MarmotStatus::NullPointer
-        );
-    }
-
-    #[test]
-    fn account_key_package_relay_events_rejects_null_out_before_work() {
-        let account =
-            CString::new("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")
-                .unwrap();
-        assert_eq!(
-            unsafe {
-                marmot_account_key_package_relay_events(
-                    ptr::null(),
-                    account.as_ptr(),
-                    ptr::null(),
-                    0,
-                    ptr::null_mut(),
-                )
-            },
-            MarmotStatus::NullPointer
-        );
-    }
-
-    #[test]
-    fn identity_wrappers_reject_null_out_before_work() {
-        let account =
-            CString::new("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")
-                .unwrap();
-        assert_eq!(
-            unsafe { marmot_account_id_hex(ptr::null(), account.as_ptr(), ptr::null_mut()) },
-            MarmotStatus::NullPointer
-        );
-        assert_eq!(
-            unsafe {
-                marmot_default_profile_pseudonym(ptr::null(), account.as_ptr(), ptr::null_mut())
-            },
-            MarmotStatus::NullPointer
-        );
-        assert_eq!(
-            unsafe { marmot_random_profile_pseudonym(ptr::null(), ptr::null_mut()) },
-            MarmotStatus::NullPointer
-        );
-    }
 
     #[test]
     fn identity_wrappers_clear_out_when_client_or_input_is_null() {

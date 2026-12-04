@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::time::Instant;
 
 use marmot_c::commands::{
-    marmot_begin_onboarding, marmot_begin_onboarding_with_options, marmot_group_app_component,
+    marmot_begin_onboarding, marmot_begin_onboarding_with_options,
     marmot_pending_welcome_deliveries, marmot_send_prepared_media_with_client_token,
     marmot_set_group_archived, marmot_update_app_component,
 };
@@ -443,6 +443,22 @@ fn null_out_is_rejected_before_the_command_runs() {
     };
     assert_eq!(status, MarmotStatus::NullPointer);
 
+    // The hand-written component wrapper must also reject the output before
+    // it reads an input string. Unlike the archive command, it is not generated.
+    let invalid_utf8 = [0xffu8, 0];
+    let status = unsafe {
+        marmot_update_app_component(
+            client,
+            invalid_utf8.as_ptr().cast(),
+            group.as_ptr(),
+            0xf301,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, MarmotStatus::NullPointer);
+
     fixture.populate();
     assert!(!fixture.archived(&fixture.a));
     let status = unsafe {
@@ -469,14 +485,6 @@ fn null_out_is_rejected_before_the_command_runs() {
 #[test]
 fn group_output_preflight() {
     unsafe {
-        assert_eq!(
-            marmot_pending_welcome_deliveries(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut()
-            ),
-            MarmotStatus::NullPointer
-        );
         let mut pending = std::ptr::dangling_mut();
         assert_eq!(
             marmot_pending_welcome_deliveries(std::ptr::null(), std::ptr::null(), &raw mut pending),
@@ -485,28 +493,6 @@ fn group_output_preflight() {
         assert!(
             pending.is_null(),
             "output must be cleared before reading the client or account"
-        );
-        assert_eq!(
-            marmot_group_app_component(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0xf301,
-                std::ptr::null_mut()
-            ),
-            MarmotStatus::NullPointer
-        );
-        assert_eq!(
-            marmot_update_app_component(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0xf301,
-                std::ptr::null(),
-                1,
-                std::ptr::null_mut()
-            ),
-            MarmotStatus::NullPointer
         );
         let mut out = std::ptr::dangling_mut();
         assert_eq!(

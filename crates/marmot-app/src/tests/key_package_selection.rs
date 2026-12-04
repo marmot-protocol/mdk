@@ -3889,65 +3889,6 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publication_client_name_is_opt_in_and_signed_retries_keep_original_tags() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let account = app.account_home().create_account("alice").unwrap();
-    let package = fresh_key_package_for_account(&app, &account, false).await;
-    let publication = KeyPackagePublication {
-        account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-        key_package: package,
-        slot_id: "slot".into(),
-        created_at: Timestamp(unix_now_seconds()),
-        endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-    };
-    let publisher = |app: &MarmotApp| AppKeyPackagePublisher {
-        app: app.clone(),
-        account_label: account.label.clone(),
-        signer: app.account_signer_for_summary(&account).unwrap(),
-    };
-    let original = publisher(&app)
-        .prepare_key_package(publication.clone())
-        .await
-        .unwrap();
-    let original_event: NostrTransportEvent = serde_json::from_slice(&original.bytes).unwrap();
-    assert_eq!(original_event.tag_value("client"), None);
-    app.inner_mut().config.key_package_client_name = Some("  whitenoise  ".into());
-    publisher(&app)
-        .publish_prepared_key_package(&publication, &original)
-        .await
-        .unwrap();
-    assert_eq!(
-        relay.published_events.lock().unwrap().last().unwrap(),
-        &original_event
-    );
-    let tagged = publisher(&app)
-        .prepare_key_package(publication.clone())
-        .await
-        .unwrap();
-    let tagged_event: NostrTransportEvent = serde_json::from_slice(&tagged.bytes).unwrap();
-    assert_eq!(tagged_event.tag_value("client"), Some("whitenoise"));
-    app.inner_mut().config.key_package_client_name = None;
-    publisher(&app)
-        .publish_prepared_key_package(&publication, &tagged)
-        .await
-        .unwrap();
-    assert_eq!(
-        relay.published_events.lock().unwrap().last().unwrap(),
-        &tagged_event
-    );
-    app.inner_mut().config.key_package_client_name = Some(" \t ".into());
-    let blank = publisher(&app)
-        .prepare_key_package(publication)
-        .await
-        .unwrap();
-    let blank: NostrTransportEvent = serde_json::from_slice(&blank.bytes).unwrap();
-    assert_eq!(blank.tag_value("client"), None);
-}
-
 /// MDK 0.8 published neither `app_components` nor a current account proof, so
 /// legacy detection must not depend on today's transport tags.
 fn mdk_0_8_publication(

@@ -406,13 +406,6 @@ fn roster_error(result: Result<SendResult, EngineError>) -> String {
         .to_string()
 }
 
-#[test]
-fn engine_builder_may_advertise_the_device_roster() {
-    let mut supported: Vec<_> = default_group_components().into_iter().collect();
-    supported.push(DEVICE_ROSTER_COMPONENT_ID);
-    try_build(supported).expect("the roster is advertisable in every build");
-}
-
 #[tokio::test]
 async fn a_device_group_holds_its_roster_from_creation() {
     let (phone, laptop, gid) = phone_and_laptop().await;

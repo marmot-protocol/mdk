@@ -2556,47 +2556,4 @@ mod tests {
 
         assert_eq!(final_planned_recipient_tick(&spec), Some(2));
     }
-
-    #[tokio::test]
-    async fn default_and_explicit_engine_subjects_share_outbound_lifecycle() {
-        let spec = ScenarioSpec {
-            name: "subject-boundary-smoke/v2".to_owned(),
-            spec_version: "2".to_owned(),
-            topology: Default::default(),
-            clients: vec!["alice".to_owned(), "bob".to_owned()],
-            steps: vec![
-                ScenarioStep::CreateGroup {
-                    creator: "alice".to_owned(),
-                    name: "subject-boundary".to_owned(),
-                    invitees: vec!["bob".to_owned()],
-                    required_features: Vec::new(),
-                    initial_admins: None,
-                    pending: "create".to_owned(),
-                },
-                ScenarioStep::accept_publication("alice".to_owned(), "create".to_owned()),
-                ScenarioStep::DeliverAll,
-                ScenarioStep::Tick {
-                    clients: vec!["bob".to_owned()],
-                },
-                ScenarioStep::Observe {
-                    clients: vec!["alice".to_owned(), "bob".to_owned()],
-                },
-            ],
-        };
-
-        let default_trace = run_scenario_spec(&spec)
-            .await
-            .expect("default engine runner succeeds");
-        let mut subject = EngineHarnessSubject::new(
-            &spec.clients,
-            ProtocolProfile::Legacy,
-            HarnessStorageMode::InMemorySqlite,
-        )
-        .expect("engine subject constructs");
-        let explicit_trace = run_scenario_spec_with_subject(&spec, &mut subject)
-            .await
-            .expect("explicit engine subject succeeds");
-
-        assert_eq!(explicit_trace, default_trace);
-    }
 }

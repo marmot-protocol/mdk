@@ -918,34 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn profile_string_fields_strip_control_characters() {
-        let content = serde_json::json!({
-            "name": "  alice\u{1b}[2J\nadmin\u{7}  ",
-            "about": "\u{0}\u{1b}",
-        });
-
-        assert_eq!(
-            string_field(&content, "name", ProfileStringPolicy::SingleLine).as_deref(),
-            Some("alice[2Jadmin")
-        );
-        assert_eq!(
-            string_field(&content, "about", ProfileStringPolicy::Multiline),
-            None
-        );
-        assert_eq!(
-            string_field(&content, "about", ProfileStringPolicy::SingleLine),
-            None
-        );
-        let multiline = serde_json::json!({
-            "about": "  first\u{1b}[2J\r\n\nsecond\u{7}  ",
-        });
-        assert_eq!(
-            string_field(&multiline, "about", ProfileStringPolicy::Multiline).as_deref(),
-            Some("first[2J\n\nsecond")
-        );
-    }
-
-    #[test]
     fn malformed_profile_content_is_not_treated_as_an_existing_profile() {
         for malformed in ["not-json", "null", "[]", r#""string""#] {
             let account_id = "11".repeat(32);

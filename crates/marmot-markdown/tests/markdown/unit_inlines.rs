@@ -142,14 +142,6 @@ fn plain_text() {
 }
 
 #[test]
-fn soft_break_between_lines() {
-    assert_eq!(
-        parse_inlines("foo\nbar"),
-        vec![t("foo"), Inline::SoftBreak, t("bar")]
-    );
-}
-
-#[test]
 fn hard_break_two_trailing_spaces() {
     assert_eq!(
         parse_inlines("foo  \nbar"),
@@ -308,22 +300,18 @@ fn many_unclosed_inline_math_candidates_stay_literal() {
 
 #[test]
 fn many_emphasis_pairs_stay_bounded_and_preserve_structure() {
-    // Regression guard for the second mdk#590 DoS path. This keeps a
-    // frame-sized run of short emphasis pairs in the normal unit suite so a
-    // future `process_emphasis` change that reintroduces repeated Vec shifting
-    // or delimiter rescans is caught by the test timeout rather than the UI.
+    // Regression for the quadratic emphasis rewrites fixed in mdk#293
+    // and mdk#590. Keep a frame-sized input and check the whole result so a
+    // parser that avoids the cost by dropping pairs or spaces cannot pass.
     let pairs = 16_000;
     let input = "*a* ".repeat(pairs);
     let inlines = parse_inlines(&input);
 
-    assert_eq!(
-        inlines
-            .iter()
-            .filter(|inline| matches!(inline, Inline::Emph(_)))
-            .count(),
-        pairs
-    );
-    assert_eq!(inlines.first(), Some(&em(vec![t("a")])));
+    assert_eq!(inlines.len(), pairs * 2);
+    let expected = [em(vec![t("a")]), t(" ")];
+    for pair in inlines.chunks_exact(2) {
+        assert_eq!(pair, expected.as_slice());
+    }
 }
 
 // ----- Entities -------------------------------------------------------

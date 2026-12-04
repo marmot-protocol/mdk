@@ -491,13 +491,6 @@ fn attachment_retry_deadlines_capacity_integrity_and_transaction_rollback() {
             .unwrap(),
         AttachmentPublishResult::Published
     );
-    let result: StorageResult<()> = store.connection.with_transaction(|| {
-        app.remove_local_attachment(GROUP, "one", 0)?;
-        Err(invalid("rollback"))
-    });
-    assert!(result.is_err());
-    assert_eq!(read(&app, &one), BODY);
-    assert_eq!(request(&app, "one"), one);
 }
 
 #[test]

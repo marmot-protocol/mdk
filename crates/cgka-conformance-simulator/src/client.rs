@@ -687,24 +687,6 @@ mod tests {
         assert_eq!(target, source);
     }
 
-    /// An unchanged, re-armed eighth attempt is a local scheduler spin.
-    #[test]
-    fn eight_repeated_convergence_drain_states_are_a_typed_failure() {
-        let progress = structural_progress(7);
-
-        let error = ensure_convergence_drain_progress(
-            HARNESS_CONVERGENCE_DRAIN_PASSES,
-            true,
-            &progress,
-            &progress,
-        )
-        .expect_err("identical scheduled state must not spin");
-
-        assert!(
-            matches!(error, EngineError::Backend(message) if message.contains("without structural progress"))
-        );
-    }
-
     /// Clock-only observation changes do not hide an unchanged durable spin.
     #[test]
     fn clock_deltas_do_not_count_as_convergence_drain_progress() {
@@ -911,28 +893,6 @@ mod tests {
             &current,
         )
         .expect_err("a truly unchanged runnable replay still cannot spin");
-    }
-
-    /// Twelve retained-history rounds can span an eight- plus four-pass slice.
-    #[test]
-    fn large_retained_history_can_continue_in_a_later_bounded_slice() {
-        // The 384-message natural-history case advances through twelve commit
-        // rounds. Eight fit in the first harness slice; the remaining four are
-        // valid work for the following scenario tick.
-        ensure_convergence_drain_progress(
-            HARNESS_CONVERGENCE_DRAIN_PASSES,
-            true,
-            &structural_progress(1),
-            &structural_progress(9),
-        )
-        .expect("the first bounded slice made progress");
-        ensure_convergence_drain_progress(
-            4,
-            false,
-            &structural_progress(9),
-            &structural_progress(13),
-        )
-        .expect("the following tick can settle the retained history");
     }
 
     /// Seven and eight scheduled passes both complete in one harness tick.

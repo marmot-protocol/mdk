@@ -1177,15 +1177,14 @@ mod tests {
     #[test]
     fn a_counted_probe_reaches_every_performance_snapshot() {
         // The counters are process-global atomics shared with every test in this process, so
-        // compare a fresh recorder's snapshots around one count instead of exact values.
-        let skips = || {
-            crate::AppPerformanceTelemetry::default()
-                .snapshot()
-                .sqlcipher_migration_probe_skips
-        };
-        let before = skips();
+        // compare a fresh recorder's snapshots around the counts instead of exact values.
+        let snapshot = || crate::AppPerformanceTelemetry::default().snapshot();
+        let before = snapshot();
+        count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_RUNS);
         count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
-        assert!(skips() > before);
+        let after = snapshot();
+        assert!(after.sqlcipher_migration_probe_runs > before.sqlcipher_migration_probe_runs);
+        assert!(after.sqlcipher_migration_probe_skips > before.sqlcipher_migration_probe_skips);
     }
 
     #[test]

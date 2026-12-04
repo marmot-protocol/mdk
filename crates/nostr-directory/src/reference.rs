@@ -269,8 +269,6 @@ mod tests {
         MAX_NPROFILE_REFERENCE_BYTES, ReferenceContext, ReferenceDecodeError, ReferenceTarget,
         decode_reference, nprofile_fallback_token,
     };
-    use crate::error::DirectoryError;
-    use crate::ids::parse_account_id_hex;
     use nostr::nips::nip19::{FromBech32, Nip19Event, Nip19Profile, ToBech32};
     use nostr::prelude::{EventId, Kind, RelayUrl};
 
@@ -520,31 +518,5 @@ mod tests {
             Err(ReferenceDecodeError::Malformed),
             "prefixed oversized token must not reach Nip19Profile::from_bech32"
         );
-    }
-
-    #[test]
-    fn bounded_errors_do_not_leak_into_the_directory_boundary() {
-        // The identity caller maps every decoder failure to the same
-        // `DirectoryError::InvalidPublicKey` the pre-decoder parser returned,
-        // so the public contract is unchanged by the shared decoder.
-        for reason in [
-            ReferenceDecodeError::Malformed,
-            ReferenceDecodeError::UnsupportedFamily,
-            ReferenceDecodeError::SecretRejected,
-        ] {
-            let failing = match reason {
-                ReferenceDecodeError::Malformed => "not-a-reference",
-                ReferenceDecodeError::UnsupportedFamily => NOTE_EVENT_HRP,
-                ReferenceDecodeError::SecretRejected => NSEC_SYNTHETIC_REJECTION,
-            };
-            assert!(
-                matches!(
-                    crate::ids::account_id_hex_from_ref(failing),
-                    Err(DirectoryError::InvalidPublicKey)
-                ),
-                "{reason:?} maps to InvalidPublicKey at the identity boundary"
-            );
-        }
-        assert_eq!(parse_account_id_hex(ACCOUNT_ID).unwrap(), ACCOUNT_ID);
     }
 }

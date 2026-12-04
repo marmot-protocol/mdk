@@ -1225,15 +1225,16 @@ Commands, limits, and remaining coverage gaps are in
 two groups on one device (traffic, a removal, and a reopen must not leak across groups, and the second invitation of the
 same member exercises a fresh KeyPackage), two admins saving different profile fields at the same instant, an invite
 racing a rename, a member removed while its device is closed (it must learn the removal from relay history, keep
-its pre-removal history exactly, and have its own sends refused), and a voluntary leave from a four-member group.
+its pre-removal history exactly, have its own sends refused, and rejoin without gaining messages sent during its
+absence), and a voluntary leave from a four-member group.
 `AppRuntimeHarness::race_mutations` issues the concurrent commands.
 
 The default forms run in the ordinary crate test and gate only what the product delivers today: members settle on one
 public state, at least one racing edit is present in that settled state (measured on the projection, never on the
 command's return value), fresh traffic flows in every direction, history survives reopen, and survivors apply a leave
-within three minutes. Journey 08 is strict by default: a profile edit the runtime reported as saved reaches the settled
-state when the winner left its field untouched; a same-field race is reported to the host as a conflict (#1734). The
-strict 30-second leave regression also runs ordinarily after the SelfRemove deadline scheduling correction (#1736).
+within 30 seconds without an unrelated commit or timer, after the SelfRemove deadline scheduling correction (#1736).
+Journey 08 also requires a profile edit the runtime reported as saved to reach the settled state when the winner left
+its field untouched; a same-field race is reported to the host as a conflict (#1734).
 The opt-in strict form of journey 09 chooses the losing inviter identity and requires automatic fresh-material recovery,
 recipient-confirmed rejoin, and matching public membership/name plus fresh bidirectional messages. The rejoin offer
 survives reopen before consent, and its accepted projection survives reopen after consent (#1735). Real-socket scheduling

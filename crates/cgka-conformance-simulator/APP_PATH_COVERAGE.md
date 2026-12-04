@@ -321,10 +321,9 @@ may already have reached the relay, so only accepted publications are correlated
 | `08_concurrent_admin_profile_edits_are_never_lost` | Two admins save name and description at the same instant; members settle on one state in which both edits are present, because the losing commit's edit is re-issued when the winner left its field untouched (#1734; measured on the settled projection, not on the commands' return values); fresh traffic and reopen persistence hold; dropped accepted edits are recorded |
 | `09_concurrent_invite_and_rename_converge` | An invite races a rename; founders settle with at least one edit present; an invitee the founders admitted sends and receives; an excluded invitee's device state is recorded as `no_projection` or `stranded` |
 | `09_strict_concurrent_invite_and_rename_are_never_lost` (opt-in) | Choose the larger-identity inviter so the invitation loses; require automatic fresh invitation, explicit recipient rejoin, offer and acceptance persistence across reopen, canonical roster/name, and fresh bidirectional messaging |
-| `10_member_removed_while_offline_learns_removal` | A closed device is removed; on reconnect it learns the removal from relay history, never decrypts post-removal traffic, keeps its exact pre-removal history across reopen, and its sends are refused as `group_removed` |
 | `11_manual_self_update_advances_every_member` (ignored with production timing) | A manual SelfUpdate advances every member; ordinary test-policy builds zero maintenance windows, while production timing requires an explicit run |
-| `12_leave_with_several_remaining_members_converges` | David leaves a four-member group; within three minutes the survivors apply it, settle, exchange decryptable traffic in every direction, and persist across reopen; the leaver keeps exactly its pre-departure history and nothing it sends afterwards reaches them |
-| `12_strict_leave_is_applied_by_survivors_promptly` | Ordinary 30-second regression: the worker arms the pending SelfRemove deadline and survivors promptly apply a voluntary departure |
+| `12_strict_leave_is_applied_by_survivors_promptly` | David leaves a four-member group; within 30 seconds the survivors apply it without an unrelated commit or timer. They settle, exchange decryptable traffic in every direction, and persist across reopen; the leaver keeps exactly its pre-departure history and nothing it sends afterwards reaches them |
+| `13_offline_removal_then_rejoin_preserves_history` | A closed device is removed; on reconnect it learns the removal from relay history, never decrypts post-removal traffic, keeps its exact pre-removal history across reopen, and its sends are refused as `group_removed`. It later rejoins on a fresh invitation without gaining the messages sent during its absence |
 
 On 2026-09-06 the four default race, group, and removal journeys passed locally in debug mode in about 80 seconds
 total, the default leave journey passed in about two minutes, and the strict variants failed only on the documented
@@ -828,8 +827,8 @@ The real runtime may finish recovery before that reopen; this pins an operation 
 count. Every participant must retain the exact expected payload multiset, agree on the expected public roster,
 admin set and profile, exchange fresh traffic, and preserve Bob's complete timeline through another reopen.
 
-`public_app_13_offline_removal_then_rejoin_preserves_history` extends the removed-while-offline contract through
-fresh invitation and admission after both sides reopen. It checks that the removed device learns its eviction,
+`public_app_13_offline_removal_then_rejoin_preserves_history` exercises offline removal followed by a fresh
+invitation and admission after both sides reopen. It checks that the removed device learns its eviction,
 refuses sends for `group_removed`, retains its original history and never gains messages sent during exclusion,
 including after rejoin, bidirectional traffic and another reopen.
 

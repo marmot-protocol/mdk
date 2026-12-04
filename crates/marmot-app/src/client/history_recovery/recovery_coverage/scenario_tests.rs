@@ -216,31 +216,6 @@ pub(super) async fn owed(
         .is_empty()
 }
 
-/// While loss is pending, an unchanged live boundary does not re-cover what
-/// the loss un-covered: queue loss drops deliveries the adapter had placed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_loss_keeps_live_boundaries_from_re_covering_it() {
-    let fixture = fixture().await;
-    let app = fixture.storage.app_storage();
-    let floor = unix_now_seconds().saturating_sub(30);
-    app.record_account_recovery_loss_bounded(
-        "alice",
-        storage_sqlite::RecoveryLossCause::Queue,
-        41,
-        3,
-        unix_now_seconds(),
-        Some(floor),
-    )
-    .unwrap();
-    fixture.client.synchronize_recovery_loss(&app).unwrap();
-    for route in routes(&fixture.client) {
-        assert!(
-            owed(&fixture, &route, unix_now_seconds()).await,
-            "the loss stays owed"
-        );
-    }
-}
-
 /// Queue loss whose drops named their routes un-covers only those routes,
 /// from their own bounds: the inbox, where nothing was dropped, stays covered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

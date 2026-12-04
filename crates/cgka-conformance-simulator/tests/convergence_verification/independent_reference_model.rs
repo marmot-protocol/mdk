@@ -302,27 +302,36 @@ fn unselected_pass_application_disposition_matches_production_canonicalizer() {
     }]);
     input.candidate_branches.clear();
     let production = canonicalize(input);
-    let reference = evaluate(&ReferenceInput {
-        current_tip_epoch: 3,
-        retained_anchor_epoch: 1,
+    let mut reference_input = ReferenceInput {
+        current_tip_epoch: 0,
+        retained_anchor_epoch: 0,
         candidates: Vec::new(),
         commits: Vec::new(),
         proposals: Vec::new(),
-        app_messages: vec![ReferenceAppMessage {
-            message_id: "at-tip-app".into(),
-            sender: b"alice".to_vec(),
-            epoch: 3,
-            decrypts_on_branches: Vec::new(),
-            authenticated: true,
-            authorized: true,
-        }],
+        app_messages: Vec::new(),
         policy: ReferencePolicy::default(),
         witness_mode: WitnessMode::Enabled,
+    };
+    assert!(evaluate(&reference_input).dispositions.is_empty());
+
+    reference_input.current_tip_epoch = 3;
+    reference_input.retained_anchor_epoch = 1;
+    reference_input.app_messages.push(ReferenceAppMessage {
+        message_id: "at-tip-app".into(),
+        sender: b"alice".to_vec(),
+        epoch: 3,
+        decrypts_on_branches: Vec::new(),
+        authenticated: true,
+        authorized: true,
     });
+    let reference = evaluate(&reference_input);
     assert_eq!(reference.selected_branch_id, None);
     assert_eq!(
-        reference.dispositions["at-tip-app"],
-        ReferenceDisposition::DeferredNoCanonicalBranchSelected
+        reference.dispositions,
+        BTreeMap::from([(
+            "at-tip-app".into(),
+            ReferenceDisposition::DeferredNoCanonicalBranchSelected,
+        )])
     );
     assert!(production.deferred_messages.iter().any(|entry| {
         entry.message_id == "at-tip-app"
@@ -495,20 +504,4 @@ fn witness_mode_is_a_first_class_input_not_a_policy_rewrite() {
     });
     assert_eq!(enabled.selected_branch_id.as_deref(), Some("online"));
     assert_eq!(disabled.selected_branch_id.as_deref(), Some("withheld"));
-}
-
-#[test]
-fn result_dispositions_are_keyed_for_direct_ledger_comparison() {
-    let result = evaluate(&ReferenceInput {
-        current_tip_epoch: 0,
-        retained_anchor_epoch: 0,
-        candidates: Vec::new(),
-        commits: Vec::new(),
-        proposals: Vec::new(),
-        app_messages: Vec::new(),
-        policy: ReferencePolicy::default(),
-        witness_mode: WitnessMode::Enabled,
-    });
-    let expected = BTreeMap::<String, ReferenceDisposition>::new();
-    assert_eq!(result.dispositions, expected);
 }

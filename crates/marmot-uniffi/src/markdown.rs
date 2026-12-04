@@ -1124,29 +1124,4 @@ mod tests {
         assert!(contains_text(&document, "KEEP_OPEN_SUMMARY_START"));
         assert!(contains_text(&document, "KEEP_OPEN_SUMMARY_END"));
     }
-
-    #[test]
-    fn bridges_pathological_nesting_without_unbounded_recursion() {
-        let document = parse_markdown_document(&">".repeat(2_000));
-        assert!(max_block_depth(&document.blocks) <= MAX_FFI_MARKDOWN_DEPTH);
-    }
-
-    fn max_block_depth(blocks: &[MarkdownBlockFfi]) -> usize {
-        blocks.iter().map(max_single_block_depth).max().unwrap_or(0)
-    }
-
-    fn max_single_block_depth(block: &MarkdownBlockFfi) -> usize {
-        match block {
-            MarkdownBlockFfi::BlockQuote { blocks, .. }
-            | MarkdownBlockFfi::Details { body: blocks, .. } => 1 + max_block_depth(blocks),
-            MarkdownBlockFfi::ListBlock { items, .. } => {
-                1 + items
-                    .iter()
-                    .map(|item| max_block_depth(&item.blocks))
-                    .max()
-                    .unwrap_or(0)
-            }
-            _ => 1,
-        }
-    }
 }

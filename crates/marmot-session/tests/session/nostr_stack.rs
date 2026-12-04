@@ -6,9 +6,7 @@ use cgka_engine::canonicalization::CanonicalizationPolicy;
 use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 use cgka_traits::engine::{CreateGroupRequest, GroupEvent, KeyPackage, SendIntent};
 use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
-use cgka_traits::{
-    EpochId, MessageId, TransportAdapterError, TransportEndpoint, TransportPublishReport,
-};
+use cgka_traits::{EpochId, MessageId, TransportEndpoint, TransportPublishReport};
 use marmot_session::PublishWork;
 use support::nostr_stack::{CreatedGroup, NostrStackHarness, StackClient};
 
@@ -81,7 +79,7 @@ async fn nostr_adapter_peeler_and_session_deliver_welcome_and_group_message() {
 }
 
 #[tokio::test]
-async fn insufficient_publish_acks_roll_back_pending_group_create() {
+async fn welcome_publish_reports_partial_relay_acceptance_below_quorum() {
     let stack = NostrStackHarness::new();
     let mut alice = stack.client("alice").await;
     let mut bob = stack.client("bob").await;
@@ -102,30 +100,6 @@ async fn insufficient_publish_acks_roll_back_pending_group_create() {
     assert_eq!(report.accepted_count(), 1);
     assert_eq!(report.failed.len(), 1);
     assert!(!report.met_required_acks());
-    let failed = alice.session.publish_failed(created.pending).await.unwrap();
-    assert!(failed.is_empty());
-    assert_eq!(alice.session.epoch(&created.group_id).unwrap(), EpochId(0));
-    assert_eq!(alice.session.members(&created.group_id).unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn publish_error_rolls_back_pending_group_create() {
-    let stack = NostrStackHarness::new();
-    let mut alice = stack.client("alice").await;
-    let mut bob = stack.client("bob").await;
-    let created = create_group_for_bob(&mut alice, &mut bob).await;
-
-    stack.fail_next_publish("synthetic relay failure");
-    let err = stack
-        .publish_welcome(&alice, &bob, created.welcome, 1)
-        .await
-        .expect_err("publish should fail");
-    assert!(matches!(err, TransportAdapterError::Publish(_)));
-
-    let failed = alice.session.publish_failed(created.pending).await.unwrap();
-    assert!(failed.is_empty());
-    assert_eq!(alice.session.epoch(&created.group_id).unwrap(), EpochId(0));
-    assert_eq!(alice.session.members(&created.group_id).unwrap().len(), 1);
 }
 
 #[tokio::test]

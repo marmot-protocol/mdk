@@ -1,5 +1,6 @@
 use crate::common;
-use common::{em, parse_inlines, strike, strong, t};
+use common::{em, parse_blocks, parse_inlines, strike, strong, t};
+use marmot_markdown::Block;
 
 // ----- Emphasis: `*` ---------------------------------------------------
 
@@ -17,8 +18,10 @@ fn star_strong() {
 fn star_em_wrapping_strong() {
     // Per CommonMark spec example 444, `***foo***` → Em(Strong).
     assert_eq!(
-        parse_inlines("***foo***"),
-        vec![em(vec![strong(vec![t("foo")])])]
+        parse_blocks("***foo***"),
+        vec![Block::Paragraph {
+            inlines: vec![em(vec![strong(vec![t("foo")])])],
+        }]
     );
 }
 
@@ -76,22 +79,6 @@ fn emphasis_openers_bottom_updates_after_compaction() {
         parse_inlines("_*_*a*a"),
         vec![em(vec![t("*")]), em(vec![t("a")]), t("a")]
     );
-}
-
-#[test]
-fn many_adjacent_emphasis_pairs_do_not_force_quadratic_rewrites() {
-    // Regression for a delimiter-stack DoS: before emphasis wrapping used
-    // Vec::remove/drain/insert in the inner loop, this ordinary chat message
-    // shape took seconds because every `*a*` pair shifted the remaining tail.
-    // Keep this deterministic: output shape is asserted here; linear-time
-    // behavior is covered by the dedicated release repro outside CI.
-    let pairs = 16_000;
-    let parsed = parse_inlines(&"*a* ".repeat(pairs));
-
-    assert_eq!(parsed.len(), pairs * 2);
-    assert_eq!(parsed.first(), Some(&em(vec![t("a")])));
-    assert_eq!(parsed.get(1), Some(&t(" ")));
-    assert_eq!(parsed.last(), Some(&t(" ")));
 }
 
 // ----- Strikethrough: `~~` --------------------------------------------

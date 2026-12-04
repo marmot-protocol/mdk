@@ -905,7 +905,9 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for err in &variants {
             let status = status_from_error(err);
-            assert_ne!(status, MarmotStatus::Ok);
+            let error = format!("{err:?}");
+            let variant = error.split([' ', '{', '(']).next().unwrap();
+            assert_eq!(format!("{status:?}"), variant, "wrong status for {err:?}");
             assert!(
                 seen.insert(status as i32),
                 "duplicate status code for {err:?}"

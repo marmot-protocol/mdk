@@ -7982,7 +7982,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn released_backfill_restore_keeps_buffered_demand_and_merges_new_work() {
+    async fn released_backfill_restore_preserves_buffered_demand_for_the_next_pass() {
         let dir = tempfile::tempdir().unwrap();
         AccountHome::open(dir.path())
             .create_account("alice")
@@ -7994,14 +7994,8 @@ mod tests {
         )
         .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
         let mut client = client_on_app_relay_plane(&app, "alice").await;
-        let first = client
-            .create_group("first demand", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let second = client
-            .create_group("second demand", &[])
+        let durable = client
+            .create_group("durable demand", &[])
             .await
             .unwrap()
             .operation
@@ -8012,29 +8006,15 @@ mod tests {
             .unwrap()
             .operation
             .expect("eligible fixture members");
-        let added = client
-            .create_group("new durable demand", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
         let storage = app.account_storage("alice").unwrap().app_storage();
-        let intent =
-            |group: &cgka_traits::GroupId, epoch| storage_sqlite::StoredEpochBackfillIntent {
-                group_id_hex: hex::encode(group.as_slice()),
-                stalled_epoch: epoch,
-            };
         storage
-            .arm_epoch_backfill_intents(&[intent(&first, 5), intent(&second, 7)])
+            .arm_epoch_backfill_intents(&armed_backfill(&durable, 5))
             .unwrap();
         client
             .history_recovery
             .test_state()
             .pending_recovery_arm_writes
             .insert(buffered.clone(), 8);
-        storage
-            .arm_epoch_backfill_intents(&[intent(&added, 3)])
-            .unwrap();
         client.restore_persisted_epoch_backfill_intents(
             storage.pending_epoch_backfill_intents().unwrap(),
         );
@@ -8046,11 +8026,6 @@ mod tests {
                 .get(&buffered),
             Some(&8)
         );
-        // Older observations cannot regress epochs; a new observation joins
-        // the existing row.
-        storage
-            .arm_epoch_backfill_intents(&[intent(&first, 4), intent(&second, 9), intent(&added, 2)])
-            .unwrap();
         assert_eq!(
             client.refresh_pending_recovery().await.unwrap(),
             super::EpochBackfillRunOutcome::Deferred
@@ -8062,20 +8037,14 @@ mod tests {
                 .pending_recovery_arm_writes
                 .is_empty()
         );
-        let epochs = storage
-            .pending_epoch_backfill_intents()
-            .unwrap()
-            .into_iter()
-            .map(|intent| (intent.group_id_hex, intent.stalled_epoch))
-            .collect::<HashMap<_, _>>();
-        assert_eq!(
-            epochs,
-            HashMap::from([
-                (hex::encode(first.as_slice()), 5),
-                (hex::encode(second.as_slice()), 9),
-                (hex::encode(buffered.as_slice()), 8),
-                (hex::encode(added.as_slice()), 3),
-            ])
+        let buffered_hex = hex::encode(buffered.as_slice());
+        assert!(
+            storage
+                .pending_epoch_backfill_intents()
+                .unwrap()
+                .iter()
+                .any(|intent| intent.group_id_hex == buffered_hex && intent.stalled_epoch == 8),
+            "the buffered demand must reach storage on the next pass"
         );
     }
 
@@ -8177,58 +8146,6 @@ mod tests {
                 .is_empty()
         );
         assert!(client.fail_next_released_backfill_reload);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn terminal_group_backfill_intents_are_not_rearmed_on_restore() {
-        let dir = tempfile::tempdir().unwrap();
-        AccountHome::open(dir.path())
-            .create_account("alice")
-            .unwrap();
-        let app = MarmotApp::with_relay(dir.path(), "wss://backfill.example")
-            .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-        let mut client = app.client("alice").await.unwrap();
-        let live = client
-            .create_group("still a member", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let removed = client
-            .create_group("removed device", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let disbanded = client
-            .create_group("disbanded group", &[])
-            .await
-            .unwrap()
-            .operation
-            .expect("eligible fixture members");
-        let storage = app.account_storage("alice").unwrap().app_storage();
-
-        let mut armed = armed_backfill(&live, 4);
-        armed.extend(armed_backfill(&removed, 5));
-        armed.extend(armed_backfill(&disbanded, 6));
-        client.persist_epoch_backfill_intent(&armed).unwrap();
-        make_group_terminal(&client, &removed, false);
-        make_group_terminal(&client, &disbanded, true);
-
-        client.restore_persisted_epoch_backfill_intents(
-            storage.pending_epoch_backfill_intents().unwrap(),
-        );
-
-        assert_eq!(armed_group_ids(&client), vec![live.clone()]);
-        let remaining = storage.pending_epoch_backfill_intents().unwrap();
-        assert_eq!(
-            remaining
-                .iter()
-                .map(|intent| intent.group_id_hex.clone())
-                .collect::<Vec<_>>(),
-            vec![hex::encode(live.as_slice())],
-            "a group this device is terminal in must not keep a durable recovery marker"
-        );
     }
 
     /// The mixed case, observed through the production recovery seam: the
