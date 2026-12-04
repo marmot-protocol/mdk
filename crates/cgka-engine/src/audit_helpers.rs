@@ -406,6 +406,22 @@ pub(crate) fn ingest_entry_event(msg: &TransportMessage) -> AuditEventKind {
     }
 }
 
+/// Stable, privacy-safe tag for an [`InputRejectionCategory`].
+pub(crate) const fn input_rejection_category_tag(category: InputRejectionCategory) -> &'static str {
+    match category {
+        InputRejectionCategory::Duplicate => "duplicate",
+        InputRejectionCategory::OwnEcho => "own_echo",
+        InputRejectionCategory::WrongRecipient => "wrong_recipient",
+        InputRejectionCategory::UnknownGroup => "unknown_group",
+        InputRejectionCategory::InvalidEncoding => "invalid_encoding",
+        InputRejectionCategory::MissingWelcomeKeyPackage => "missing_welcome_key_package",
+        InputRejectionCategory::NotAddressedToThisDevice => "not_addressed_to_this_device",
+        InputRejectionCategory::InvalidSignature => "invalid_signature",
+        InputRejectionCategory::UnsupportedRequiredFeature => "unsupported_required_feature",
+        InputRejectionCategory::AuthorizationFailed => "authorization_failed",
+    }
+}
+
 /// Build an `IngestOutcome` event from a classified outcome.
 pub(crate) fn ingest_outcome_event(
     msg_id_hex: MessageRefHex,
@@ -416,27 +432,9 @@ pub(crate) fn ingest_outcome_event(
         outcome_kind: ingest_outcome_kind_str(outcome).to_string(),
         stale_reason: match outcome {
             IngestOutcome::Stale { reason } => Some(stale_reason_str(reason).to_string()),
-            IngestOutcome::Ignored { category } => Some(
-                match category {
-                    InputRejectionCategory::Duplicate => "duplicate",
-                    InputRejectionCategory::OwnEcho => "own_echo",
-                    InputRejectionCategory::WrongRecipient => "wrong_recipient",
-                    InputRejectionCategory::UnknownGroup => "unknown_group",
-                    InputRejectionCategory::InvalidEncoding => "invalid_encoding",
-                    InputRejectionCategory::MissingWelcomeKeyPackage => {
-                        "missing_welcome_key_package"
-                    }
-                    InputRejectionCategory::NotAddressedToThisDevice => {
-                        "not_addressed_to_this_device"
-                    }
-                    InputRejectionCategory::InvalidSignature => "invalid_signature",
-                    InputRejectionCategory::UnsupportedRequiredFeature => {
-                        "unsupported_required_feature"
-                    }
-                    InputRejectionCategory::AuthorizationFailed => "authorization_failed",
-                }
-                .to_string(),
-            ),
+            IngestOutcome::Ignored { category } => {
+                Some(input_rejection_category_tag(*category).to_string())
+            }
             IngestOutcome::LocalState { state } => Some(
                 match state {
                     LocalIngestState::RejoinConfirmationRequired => "rejoin_confirmation_required",

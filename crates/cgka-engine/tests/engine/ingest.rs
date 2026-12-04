@@ -2511,3 +2511,172 @@ async fn oversized_drain_preserves_order_and_continues_delivering() {
     assert_eq!(after, vec![format!("m{BACKLOG}").into_bytes()]);
     assert!(bob.drain_events().is_empty());
 }
+
+/// Deterministic OpenMLS `process_message` rejections on direct ingest (for
+/// example, a corrupted `PrivateMessage` application ciphertext hitting AEAD
+/// decryption failure) MUST be terminalized per-group (`MessageState::Failed`,
+/// `IngestOutcome::Ignored { category: InvalidEncoding }`) instead of returning
+/// `Err(EngineError::Backend("process_message: ..."))` (mdk#4011).
+#[tokio::test]
+async fn corrupted_openmls_application_ciphertext_is_terminalized_without_backend_error() {
+    use openmls::framing::{ContentType, MlsMessageBodyIn, MlsMessageIn};
+    use tls_codec::Deserialize;
+
+    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+
+    let SendResult::ApplicationMessage { msg: valid_msg, .. } = alice
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&alice, b"tamper-me"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap()
+    else {
+        unreachable!();
+    };
+
+    // Flip the last byte of the TLS-encoded MLS PrivateMessage so it stays a
+    // structurally valid `PrivateMessage` with `ContentType::Application` at
+    // epoch 1, but fails OpenMLS AEAD decryption (`UnableToDecrypt(AeadError)`).
+    let mut corrupted_bytes = valid_msg.payload.clone();
+    *corrupted_bytes
+        .last_mut()
+        .expect("MLS PrivateMessage has ciphertext bytes") ^= 0xFF;
+    let parsed = MlsMessageIn::tls_deserialize_exact(&corrupted_bytes)
+        .expect("tampered ciphertext stays valid TLS MlsMessageIn");
+    match parsed.extract() {
+        MlsMessageBodyIn::PrivateMessage(private) => {
+            assert_eq!(private.content_type(), ContentType::Application);
+        }
+        other => panic!("expected PrivateMessage, got {other:?}"),
+    }
+
+    let corrupted_msg = TransportMessage {
+        id: hash_id(&corrupted_bytes),
+        payload: corrupted_bytes,
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+        ..valid_msg.clone()
+    };
+
+    let outcome = bob
+        .ingest(corrupted_msg.clone())
+        .await
+        .expect("deterministic AEAD failure must terminalize per-group, not return Backend error");
+    assert_eq!(
+        outcome,
+        IngestOutcome::Ignored {
+            category: InputRejectionCategory::InvalidEncoding,
+        }
+    );
+
+    // Re-ingesting the same corrupted message must dedup cleanly as Duplicate.
+    let reingest = bob
+        .ingest(corrupted_msg)
+        .await
+        .expect("re-ingesting terminalized bad message must not error");
+    assert_eq!(
+        reingest,
+        IngestOutcome::Ignored {
+            category: InputRejectionCategory::Duplicate,
+        }
+    );
+
+    // Subsequent valid application traffic in the same group still succeeds.
+    let SendResult::ApplicationMessage { msg: followup, .. } = alice
+        .send(SendIntent::AppMessage {
+            group_id: group_id.clone(),
+            payload: app_payload_for(&alice, b"healthy-after-bad"),
+            expected_epoch: None,
+            only_to_members: None,
+        })
+        .await
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let routed_followup = TransportMessage {
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: group_id.as_slice().to_vec(),
+        },
+        ..followup
+    };
+    assert_eq!(
+        bob.ingest(routed_followup).await.unwrap(),
+        IngestOutcome::Processed
+    );
+    let delivered: Vec<Vec<u8>> = bob
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, vec![b"healthy-after-bad".to_vec()]);
+}
+
+/// An out-of-order application message beyond OpenMLS's sender-ratchet forward
+/// distance (`SecretTreeError::TooDistantInTheFuture`) is recoverable once
+/// earlier generations advance the ratchet head, so direct ingest MUST keep it
+/// retryable instead of terminalizing it to `Failed` / `Ignored` (mdk#4011).
+#[tokio::test]
+async fn out_of_order_application_beyond_forward_distance_remains_retryable_and_eventually_delivers()
+ {
+    let (mut alice, mut bob, group_id) = alice_bob_in_group().await;
+    // OpenMLS default `maximum_forward_distance` is 1000. Sending 1002
+    // messages puts generation 1001 past the forward window from generation 0.
+    let mut sent = Vec::with_capacity(1002);
+    for idx in 0..1002usize {
+        let SendResult::ApplicationMessage { msg, .. } = alice
+            .send(SendIntent::AppMessage {
+                group_id: group_id.clone(),
+                payload: app_payload_for(&alice, format!("gen-{idx}").as_bytes()),
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        sent.push(TransportMessage {
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: group_id.as_slice().to_vec(),
+            },
+            ..msg
+        });
+    }
+
+    let far_future = sent[1001].clone();
+    let err = bob
+        .ingest(far_future.clone())
+        .await
+        .expect_err("TooDistantInTheFuture must stay retryable, not terminalize");
+    assert!(
+        format!("{err:?}").contains("TooDistantInTheFuture"),
+        "expected TooDistantInTheFuture error, got {err:?}"
+    );
+
+    // Advance Bob's sender ratchet head so generation 1001 falls inside the
+    // forward window, then replay buffered/retryable messages via convergence:
+    // the retained Retryable row must now decrypt and deliver cleanly.
+    assert_eq!(
+        bob.ingest(sent[10].clone()).await.unwrap(),
+        IngestOutcome::Processed
+    );
+    bob.advance_convergence(&group_id).await.unwrap();
+
+    let delivered: Vec<Vec<u8>> = bob
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GroupEvent::MessageReceived { payload, .. } => Some(app_content(&payload)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivered, vec![b"gen-10".to_vec(), b"gen-1001".to_vec()]);
+}

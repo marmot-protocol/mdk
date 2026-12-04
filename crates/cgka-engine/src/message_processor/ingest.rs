@@ -386,15 +386,23 @@ enum BelowCopyHistory {
 }
 
 impl<S: StorageProvider> Engine<S> {
-    fn terminalize_rejected_proposal(
+    fn terminalize_rejected_message(
         &mut self,
         group_id: &GroupId,
         msg_id: &MessageId,
         raw_msg_id: Option<&MessageId>,
-        category: ProposalRejectionCategory,
+        reported_epoch: Option<EpochId>,
+        reason: &'static str,
+        outcome: IngestOutcome,
     ) -> Result<IngestOutcome, EngineError> {
-        let reason = crate::app_components::proposal_rejection_category_tag(category);
-        self.update_stored_message_state(msg_id, MessageState::Failed)?;
+        match reported_epoch {
+            Some(epoch) => {
+                self.update_stored_message_state_reported_at(msg_id, MessageState::Failed, epoch)?;
+            }
+            None => {
+                self.update_stored_message_state(msg_id, MessageState::Failed)?;
+            }
+        }
         if let Some(raw_msg_id) = raw_msg_id {
             self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, reason)?;
         }
@@ -405,7 +413,26 @@ impl<S: StorageProvider> Engine<S> {
                 reason: reason.to_string(),
             },
         );
-        Ok(IngestOutcome::Rejected { category })
+        Ok(outcome)
+    }
+
+    fn terminalize_rejected_proposal(
+        &mut self,
+        group_id: &GroupId,
+        msg_id: &MessageId,
+        raw_msg_id: Option<&MessageId>,
+        reported_epoch: Option<EpochId>,
+        category: ProposalRejectionCategory,
+    ) -> Result<IngestOutcome, EngineError> {
+        let reason = crate::app_components::proposal_rejection_category_tag(category);
+        self.terminalize_rejected_message(
+            group_id,
+            msg_id,
+            raw_msg_id,
+            reported_epoch,
+            reason,
+            IngestOutcome::Rejected { category },
+        )
     }
 
     /// Whether a delivery that hit the Welcome content dedup marker names a
@@ -1697,15 +1724,33 @@ impl<S: StorageProvider> Engine<S> {
                         current_epoch,
                     ));
                 }
-                if let Some(category) =
-                    crate::app_components::classify_process_message_rejection(&e, msg_content_type)
+                if let Some(rejection) =
+                    crate::app_components::classify_direct_process_message_rejection(
+                        &e,
+                        msg_content_type,
+                    )
                 {
-                    return reported(self.terminalize_rejected_proposal(
-                        &group_id,
-                        &msg.id,
-                        Some(&raw_msg_id),
-                        category,
-                    )?);
+                    return match rejection {
+                        crate::app_components::DirectProcessMessageRejection::ProposalOrCommit(
+                            category,
+                        ) => reported(self.terminalize_rejected_proposal(
+                            &group_id,
+                            &msg.id,
+                            Some(&raw_msg_id),
+                            Some(current_epoch),
+                            category,
+                        )?),
+                        crate::app_components::DirectProcessMessageRejection::Application(
+                            category,
+                        ) => reported(self.terminalize_rejected_message(
+                            &group_id,
+                            &msg.id,
+                            Some(&raw_msg_id),
+                            Some(current_epoch),
+                            crate::audit_helpers::input_rejection_category_tag(category),
+                            IngestOutcome::Ignored { category },
+                        )?),
+                    };
                 }
                 self.update_stored_message_state_reported_at(
                     &msg.id,
@@ -1773,6 +1818,7 @@ impl<S: StorageProvider> Engine<S> {
                         &group_id,
                         &msg.id,
                         Some(&raw_msg_id),
+                        None,
                         rejection.category,
                     )?);
                 }
@@ -1828,6 +1874,7 @@ impl<S: StorageProvider> Engine<S> {
                     &group_id,
                     &msg.id,
                     Some(&raw_msg_id),
+                    None,
                     category,
                 )?)
             }
@@ -1836,6 +1883,7 @@ impl<S: StorageProvider> Engine<S> {
                     &group_id,
                     &msg.id,
                     Some(&raw_msg_id),
+                    None,
                     ProposalRejectionCategory::UnsupportedProposal,
                 )?)
             }
