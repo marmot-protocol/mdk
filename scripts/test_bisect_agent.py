@@ -50,8 +50,8 @@ from scripts.bisect_agent.models import (
     save_state,
 )
 from scripts.bisect_agent.notify import ManualFreezeError, MarmotAlerter, Roster, TreeStateController
-from scripts.bisect_agent.reverter import attempt_clean_revert, bisect_culprit
-from scripts.check_pr_trailers import validate_range
+from scripts.bisect_agent.reverter import attempt_clean_revert, bisect_culprit, format_revert_message
+from scripts.check_pr_trailers import main as check_pr_trailers_main, validate_range
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1079,6 +1079,40 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(gh_infra.reruns, ["555:1"])
+
+    def test_bisect_revert_restoring_changelog_fragment_passes_strict_pr_trailers(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo, _ = _init_repo(tmp)
+            _commit_file(
+                repo,
+                "changelog.d/existing-change.md",
+                "### Fixed\n\n- Original fix.\n",
+                "c0: add user-facing fragment",
+            )
+            culprit = _commit_file(
+                repo,
+                "changelog.d/existing-change.md",
+                "### Breaking changes\n\n- Accidental edit.\n",
+                "c1: break fragment",
+            )
+            _git(repo, "checkout", "-b", f"revert/{culprit[:9]}")
+            _git(repo, "revert", "--no-commit", culprit)
+            msg = format_revert_message(
+                culprit,
+                "c1: break fragment",
+                checks_summary="just fast-ci",
+                run_url="https://github.com/marmot-protocol/mdk/actions/runs/200",
+            )
+            _git(repo, "commit", "-m", msg)
+            revert_head = _git(repo, "rev-parse", "HEAD")
+
+            for extra in ([], ["--advisory-dependents"]):
+                with self.subTest(extra=extra):
+                    code = check_pr_trailers_main(
+                        ["--root", str(repo), "--base", culprit, "--head", revert_head, *extra]
+                    )
+                    self.assertEqual(code, 0)
 
     def test_persist_before_notification_and_jobs_api_error_retry_recovery(self):
         with tempfile.TemporaryDirectory() as tmp_str:

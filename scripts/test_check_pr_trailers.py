@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -343,23 +345,100 @@ class PrTrailerTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertNotIn("release-impact", parsed)
 
-    def test_cli_strict_vs_advisory_mode(self) -> None:
+    def test_cli_enforces_required_trailers_and_fails_closed(self) -> None:
         tmp, repo, base = self.make_repo()
         try:
             head = self.commit_file(repo, "a.txt", "1", "Missing trailers")
-            stderr = io.StringIO()
-            with redirect_stderr(stderr):
-                code = trailers.main(["--root", str(repo), "--base", base, "--head", head])
-            self.assertEqual(code, 1)
-            self.assertIn("missing required trailer", stderr.getvalue())
+            for in_gha in (True, False):
+                env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+                if in_gha:
+                    env["GITHUB_ACTIONS"] = "true"
+                with mock.patch.dict(os.environ, env, clear=True):
+                    for extra in ([], ["--advisory-dependents"]):
+                        with self.subTest(case="missing-trailers", in_gha=in_gha, extra=extra):
+                            stdout, stderr = io.StringIO(), io.StringIO()
+                            with redirect_stdout(stdout), redirect_stderr(stderr):
+                                code = trailers.main(["--root", str(repo), "--base", base, "--head", head, *extra])
+                            self.assertEqual(code, 1)
+                            if in_gha:
+                                self.assertIn("::error title=PR trailers::", stdout.getvalue())
+                            else:
+                                self.assertEqual(stdout.getvalue(), "")
+                            self.assertIn("missing required trailer", stderr.getvalue())
 
-            stdout = io.StringIO()
-            with redirect_stdout(stdout):
-                code = trailers.main(
-                    ["--root", str(repo), "--base", base, "--head", head, "--advisory"]
-                )
-            self.assertEqual(code, 0)
-            self.assertIn("::warning title=PR trailers::", stdout.getvalue())
+                        with self.subTest(case="invalid-range", in_gha=in_gha, extra=extra):
+                            stdout, stderr = io.StringIO(), io.StringIO()
+                            with redirect_stdout(stdout), redirect_stderr(stderr):
+                                code = trailers.main(
+                                    ["--root", str(repo), "--base", base, "--head", "refs/heads/does-not-exist", *extra]
+                                )
+                            self.assertEqual(code, 1)
+                            if in_gha:
+                                self.assertIn("::error title=PR trailers::", stdout.getvalue())
+                            else:
+                                self.assertEqual(stdout.getvalue(), "")
+                            self.assertIn("failed to inspect", stderr.getvalue())
+        finally:
+            tmp.cleanup()
+
+    def test_bisect_revert_keeps_release_impact_none_across_changelog_fragments(self) -> None:
+        tmp, repo, base = self.make_repo()
+        try:
+            for slug, body in (
+                ("fix-bug.md", "### Fixed\n\n- Fixed a crash.\n"),
+                ("rename-api.md", "### Breaking changes\n\n- Renamed public API.\n"),
+            ):
+                with self.subTest(slug=slug, kind="bisect-revert"):
+                    git(repo, "checkout", "-q", "-B", f"bisect-{slug}", base)
+                    head = self.commit_file(
+                        repo,
+                        f"changelog.d/{slug}",
+                        body,
+                        'Revert "Add change"\n\n'
+                        "This reverts commit 0123456789abcdef.\n\n"
+                        "Local-Checks: just fast-ci\n"
+                        "Local-Review: exempt (automated bisect revert of 0123456789ab)\n"
+                        "Release-Impact: none\n",
+                    )
+                    impact, errors = trailers.validate_range(repo, base, head)
+                    self.assertEqual(errors, [])
+                    self.assertEqual(impact, "none")
+                    for extra in ([], ["--advisory-dependents"]):
+                        out, err = io.StringIO(), io.StringIO()
+                        with redirect_stdout(out), redirect_stderr(err):
+                            code = trailers.main(["--root", str(repo), "--base", base, "--head", head, *extra])
+                        self.assertEqual(code, 0, err.getvalue())
+                        self.assertIn("pr-trailers: OK (Release-Impact: none)", out.getvalue())
+
+            # Malformed fragments must still fail even on automated bisect reverts.
+            git(repo, "checkout", "-q", "-B", "bisect-bad-frag", base)
+            bad_frag = self.commit_file(
+                repo,
+                "changelog.d/bad.md",
+                "### NotASection\n\n- Bad.\n",
+                'Revert "Bad fragment"\n\n'
+                "Local-Checks: just fast-ci\n"
+                "Local-Review: exempt (automated bisect revert of 0123456789ab)\n"
+                "Release-Impact: none\n",
+            )
+            _, errors = trailers.validate_range(repo, base, bad_frag)
+            self.assertTrue(any("invalid changelog fragment" in e for e in errors), errors)
+
+            # Manual reverts or human reviews still cannot label user-facing fragments as none.
+            for review in ("exempt (revert)", "human"):
+                with self.subTest(review=review):
+                    git(repo, "checkout", "-q", "-B", "manual-revert", base)
+                    manual = self.commit_file(
+                        repo,
+                        "changelog.d/manual.md",
+                        "### Fixed\n\n- Fixed a crash.\n",
+                        'Revert "Add fix"\n\n'
+                        "Local-Checks: just fast-ci\n"
+                        f"Local-Review: {review}\n"
+                        "Release-Impact: none\n",
+                    )
+                    _, errors = trailers.validate_range(repo, base, manual)
+                    self.assertTrue(any("cannot be 'none'" in e for e in errors), errors)
         finally:
             tmp.cleanup()
 
@@ -386,26 +465,78 @@ class PrTrailerTests(unittest.TestCase):
                     True,
                 ),
             )
-            for path, checks, rest, recorded in cases:
-                with self.subTest(path=path, checks=checks):
-                    git(repo, "checkout", "-q", "-B", "case", base)
-                    if path == "Cargo.toml":
-                        content = '[workspace]\nmembers = ["crates/app"]\n# 1.2.3\n'
-                    else:
-                        content = "changed\n"
-                    head = self.commit_file(repo, path, content, f"Change\n\nLocal-Checks: {checks}\n{rest}")
-                    args = ["--root", str(repo), "--base", base, "--head", head]
-                    out, err = io.StringIO(), io.StringIO()
-                    with redirect_stdout(out), redirect_stderr(err):
-                        strict = trailers.main(args)
-                        advisory = trailers.main([*args, "--advisory"])
-                        enforced = trailers.main([*args, "--advisory", "--enforce-dependents"])
-                    if recorded:
-                        self.assertEqual((strict, advisory, enforced), (0, 0, 0), err.getvalue() + out.getvalue())
-                    else:
-                        self.assertEqual((strict, advisory, enforced), (1, 0, 1))
-                        self.assertIn("just dependents-nextest", err.getvalue())
-                        self.assertIn("::error title=PR trailers::", out.getvalue())
+            for in_gha in (True, False):
+                env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
+                if in_gha:
+                    env["GITHUB_ACTIONS"] = "true"
+                with mock.patch.dict(os.environ, env, clear=True):
+                    for path, checks, rest, recorded in cases:
+                        with self.subTest(in_gha=in_gha, path=path, checks=checks):
+                            git(repo, "checkout", "-q", "-B", "case", base)
+                            if path == "Cargo.toml":
+                                content = '[workspace]\nmembers = ["crates/app"]\n# 1.2.3\n'
+                            else:
+                                content = "changed\n"
+                            head = self.commit_file(repo, path, content, f"Change\n\nLocal-Checks: {checks}\n{rest}")
+                            args = ["--root", str(repo), "--base", base, "--head", head]
+                            strict_out, strict_err = io.StringIO(), io.StringIO()
+                            with redirect_stdout(strict_out), redirect_stderr(strict_err):
+                                strict = trailers.main(args)
+                            adv_out, adv_err = io.StringIO(), io.StringIO()
+                            with redirect_stdout(adv_out), redirect_stderr(adv_err):
+                                advisory_deps = trailers.main([*args, "--advisory-dependents"])
+                            if recorded:
+                                self.assertEqual((strict, advisory_deps), (0, 0), strict_err.getvalue() + adv_err.getvalue())
+                                self.assertIn("pr-trailers: OK", strict_out.getvalue())
+                                self.assertIn("pr-trailers: OK", adv_out.getvalue())
+                                self.assertNotIn("::warning", strict_out.getvalue())
+                                self.assertNotIn("::error", strict_out.getvalue())
+                                self.assertNotIn("::warning", adv_out.getvalue())
+                                self.assertNotIn("::error", adv_out.getvalue())
+                            else:
+                                self.assertEqual((strict, advisory_deps), (1, 0))
+                                self.assertIn("just dependents-nextest", strict_err.getvalue())
+                                self.assertIn("pr-trailers: warning:", adv_err.getvalue())
+                                self.assertIn("just dependents-nextest", adv_err.getvalue())
+                                self.assertIn("pr-trailers: OK", adv_out.getvalue())
+                                if in_gha:
+                                    self.assertIn("::error title=PR trailers::", strict_out.getvalue())
+                                    self.assertIn("::warning title=PR trailers::", adv_out.getvalue())
+                                    self.assertIn("just dependents-nextest", adv_out.getvalue())
+                                else:
+                                    self.assertEqual(strict_out.getvalue(), "")
+                                    self.assertNotIn("::warning", adv_out.getvalue())
+
+                    # A crate change missing Local-Review or Release-Impact still fails under
+                    # --advisory-dependents while warning about the missing dependents-nextest record.
+                    for missing_key, rest in (
+                        ("Local-Review:", "Release-Impact: none\n"),
+                        ("Release-Impact:", "Local-Review: human\n"),
+                    ):
+                        with self.subTest(in_gha=in_gha, missing_key=missing_key):
+                            git(repo, "checkout", "-q", "-B", "missing-trailer-crate", base)
+                            head = self.commit_file(
+                                repo,
+                                "crates/app/src/lib.rs",
+                                "missing trailer\n",
+                                f"Change\n\nLocal-Checks: cargo fmt\n{rest}",
+                            )
+                            out, err = io.StringIO(), io.StringIO()
+                            with redirect_stdout(out), redirect_stderr(err):
+                                code = trailers.main(
+                                    ["--root", str(repo), "--base", base, "--head", head, "--advisory-dependents"]
+                                )
+                            self.assertEqual(code, 1)
+                            self.assertIn("pr-trailers: warning:", err.getvalue())
+                            self.assertIn("just dependents-nextest", err.getvalue())
+                            self.assertIn(missing_key, err.getvalue())
+                            if in_gha:
+                                self.assertIn("::warning title=PR trailers::", out.getvalue())
+                                self.assertIn("just dependents-nextest", out.getvalue())
+                                self.assertIn("::error title=PR trailers::", out.getvalue())
+                                self.assertIn(missing_key, out.getvalue())
+                            else:
+                                self.assertEqual(out.getvalue(), "")
         finally:
             tmp.cleanup()
 
