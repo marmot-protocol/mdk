@@ -16,6 +16,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use cgka_engine::canonicalization::CanonicalizationPolicy;
+#[cfg(feature = "test-policy-overrides")]
 use cgka_engine::convergence::ConvergencePolicy;
 use cgka_engine::feature_registry::FeatureRegistry;
 use cgka_engine::message_processor::MAX_QUEUED_OUTBOUND_INTENTS_PER_GROUP;
@@ -1591,6 +1592,7 @@ async fn invite_wrap_failure_clears_staged_pending_commit_before_retry() {
 // The retained set must stay bounded by `max_rewind_commits`, or every
 // confirmed commit would grow storage by a full group-state copy forever.
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn confirmed_commits_prune_retained_anchor_snapshots_to_rewind_horizon() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();

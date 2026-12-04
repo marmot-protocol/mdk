@@ -289,6 +289,7 @@ fn build_client_with_storage_and_clock(
         .unwrap()
 }
 
+#[cfg(feature = "test-policy-overrides")]
 fn build_client_with_max_past_epochs(
     id: &[u8],
     storage: SqliteAccountStorage,
@@ -2052,15 +2053,6 @@ async fn superseded_self_removal_clears_removed_marker_and_restores_send() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
     carol.drain_events();
 
     // Same-epoch fork by the two admins: one removes Carol, the other renames
@@ -3422,6 +3414,7 @@ async fn engine_defers_child_commit_until_parent_arrives() {
     assert!(second_pass.members.len() >= 2);
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn deferred_commit_ages_out_when_it_falls_below_retained_anchor() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -4173,15 +4166,6 @@ async fn engine_replays_late_same_epoch_commit_from_retained_anchor() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     let david_kp = david.fresh_key_package().await.unwrap();
     let alice_invite = alice
@@ -4276,15 +4260,6 @@ async fn engine_ingest_buffers_late_same_epoch_commit_within_rewind_horizon() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     let david_kp = david.fresh_key_package().await.unwrap();
     let alice_invite = alice
@@ -4379,15 +4354,6 @@ async fn engine_metrics_count_post_settle_reorg_from_late_same_epoch_commit() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     // Carol settles on Alice's commit (epoch 1 -> 2) and retains the epoch-1
     // anchor. This is the first settle for the group: not a reorg.
@@ -4483,13 +4449,6 @@ async fn rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor() {
     let (mut carol, carol_storage) = build_client(b"carol");
     let (mut david, _david_storage) = build_client(b"david");
     let (mut eve, _eve_storage) = build_client(b"eve");
-    let policy = CanonicalizationPolicy {
-        convergence: ConvergencePolicy {
-            max_rewind_commits: 1,
-            ..ConvergencePolicy::default()
-        },
-        ..CanonicalizationPolicy::default()
-    };
 
     let bob_kp = bob.fresh_key_package().await.unwrap();
     let carol_kp = carol.fresh_key_package().await.unwrap();
@@ -4516,9 +4475,6 @@ async fn rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_group_convergence_policy(&group_id, policy.clone())
-        .expect("group convergence policy persisted");
 
     let david_kp = david.fresh_key_package().await.unwrap();
     let alice_invite = alice
@@ -4560,6 +4516,9 @@ async fn rebuilt_engine_replays_late_same_epoch_commit_from_retained_anchor() {
     );
 
     let mut carol = build_client_with_storage(b"carol", carol_storage.clone());
+    carol
+        .hydrate_all_stored_groups()
+        .expect("rebuilt engine hydrates stored groups");
     carol
         .buffer_openmls_convergence_message_at(&group_id, bob_commit.clone(), 2_000)
         .expect("late bob commit buffered after restart");
@@ -4623,15 +4582,6 @@ async fn rewind_and_no_rewind_routes_agree_on_losing_commit_disposition() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     // Bob is the deterministic tiebreak winner against Alice.
     assert!(committer_wins(&bob.self_id(), &alice.self_id()));
@@ -4732,15 +4682,6 @@ async fn engine_reports_missing_retained_anchor_without_mutating_late_commit() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     let david_kp = david.fresh_key_package().await.unwrap();
     let alice_invite = alice
@@ -4921,15 +4862,6 @@ async fn unrecoverable_halt_survives_engine_restart_until_verified_repair() {
     join_raw(&mut carol, welcome_for(&welcomes, b"carol"))
         .await
         .unwrap();
-    carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            convergence: ConvergencePolicy {
-                max_rewind_commits: 1,
-                ..ConvergencePolicy::default()
-            },
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
 
     let david_kp = david.fresh_key_package().await.unwrap();
     let alice_invite = alice
@@ -5893,6 +5825,7 @@ async fn a_completed_pass_rearms_the_drain_for_intents_queued_inside_the_window(
     );
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn engine_prunes_retained_anchor_snapshots_to_rewind_horizon() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -5981,6 +5914,7 @@ async fn engine_prunes_retained_anchor_snapshots_to_rewind_horizon() {
     assert!(snapshots.contains(&"openmls-retained-anchor-3".to_string()));
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn engine_does_not_reseed_commit_older_than_retained_anchor() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -6105,6 +6039,7 @@ async fn engine_does_not_reseed_commit_older_than_retained_anchor() {
     );
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn rebuilt_engine_does_not_reseed_commit_older_than_retained_anchor() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -8219,6 +8154,7 @@ async fn app_witness_beside_competing_commits_resets_convergence_quiescence() {
     );
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn far_future_app_is_not_admitted_to_an_active_pass() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -9134,6 +9070,7 @@ async fn engine_queues_app_send_until_convergence_is_settled() {
 /// terminal disposition, so `has_unresolved_convergence_inputs` reported the
 /// group unsettled forever and every send was queued and never drained — a
 /// durable, whole-group denial of service from one insider.
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn far_future_convergence_input_beyond_ceiling_does_not_gate_sends() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -9500,6 +9437,7 @@ async fn non_wire_and_unprojectable_convergence_rows_do_not_gate_sends() {
     );
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn send_preflight_retries_deferred_peels_after_convergence_apply() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -9689,12 +9627,6 @@ async fn deferred_row_terminally_rejected_after_peel_leaves_the_deferred_queue()
         .await
         .expect("commit buffered");
     carol
-        .set_convergence_policy(CanonicalizationPolicy {
-            settlement_quiescence_ms: 0,
-            ..CanonicalizationPolicy::default()
-        })
-        .expect("convergence policy accepted");
-    carol
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
         .await
         .unwrap();
@@ -9716,6 +9648,7 @@ async fn deferred_row_terminally_rejected_after_peel_leaves_the_deferred_queue()
     }
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn send_preflight_terminally_retires_deferred_app_message_outside_past_epoch_window() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -9918,6 +9851,7 @@ async fn engine_queues_group_evolution_until_convergence_is_settled() {
     );
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn trait_advance_convergence_drains_queued_outbound_intent() {
     let (mut alice, _alice_storage) = build_client(b"alice");
@@ -11420,6 +11354,7 @@ async fn race_profile_edits(
     )
 }
 
+#[cfg(feature = "test-policy-overrides")]
 #[tokio::test]
 async fn superseded_profile_edit_is_reissued_when_the_winner_left_the_field_alone() {
     let (mut alice, alice_storage, mut bob, bob_storage, group_id, alice_commit_id, bob_commit_id) =

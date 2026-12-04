@@ -5,6 +5,7 @@ mod account_devices;
 mod apply_history_cost;
 mod audit_log;
 mod capabilities;
+#[cfg(feature = "test-policy-overrides")]
 mod deferred_peel_lifecycle;
 mod distributed_convergence;
 mod epoch_sealed_transport;
