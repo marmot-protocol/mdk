@@ -2291,5 +2291,58 @@ class WorkflowYamlSyntaxTests(unittest.TestCase):
                     _parse_workflow_yaml([bad_path])
 
 
+class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
+    def test_fuzz_nightly_workflow_enforces_least_privilege_bounds_and_no_secrets(self):
+        workflow = (ROOT / ".github/workflows/fuzz-nightly.yml").read_text()
+        self.assertNotIn("pull_request:", workflow)
+        self.assertIn("  schedule:", workflow)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("write", workflow)
+        self.assertIn("timeout-minutes: 15", workflow)
+        self.assertIn("          save-if: false", workflow)
+        self.assertIn("          shared-key: rust-test", workflow)
+        self.assertIn("--jobs 2", workflow)
+        self.assertIn("retention-days: 7", workflow)
+        # Ensure dispatch inputs stay bound in env rather than interpolated in shell scripts,
+        # and reports/reproducers are staged and privacy-checked before entering $upload_root.
+        run_section = workflow.split("- name: Replay corpora and run bounded targets offline", 1)[1]
+        shell_body = run_section.split("run: |", 1)[1].split("\n      - name:", 1)[0]
+        run_net_isolated_block = shell_body.split("run_net_isolated() {", 1)[1].split("}\n", 1)[0]
+        self.assertIn("sudo -n unshare --net", run_net_isolated_block)
+        self.assertNotIn("${{", shell_body)
+        self.assertIn("target_max_seconds=60", shell_body)
+        self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
+        self.assertIn(
+            'run_net_isolated timeout "$((target_max_seconds + 10))" ./target/debug/marmot-fuzz fuzz',
+            shell_body,
+        )
+        self.assertIn("run_net_isolated timeout 45 ./target/debug/marmot-fuzz minimize", shell_body)
+        isolated_cmds = set()
+        for raw_line in shell_body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = re.search(r"\./target/debug/marmot-fuzz\s+(replay|fuzz|minimize)\b", stripped)
+            if match:
+                self.assertRegex(
+                    stripped,
+                    r'^(?:if\s+)?run_net_isolated\s+timeout\s+(?:"[^"]+"|\S+)\s+\./target/debug/marmot-fuzz\s+(replay|fuzz|minimize)\b',
+                    f"expected network isolation wrapper on fuzz command: {stripped}",
+                )
+                isolated_cmds.add(match.group(1))
+        self.assertEqual(isolated_cmds, {"replay", "fuzz", "minimize"})
+        self.assertIn("--probe-timeout-seconds 10", shell_body)
+        self.assertIn("--max-evals 64", shell_body)
+        self.assertIn("--max-seconds 35", shell_body)
+        self.assertIn('"$artifact_root/staged/reports"', shell_body)
+        self.assertIn('"$artifact_root/staged/reproducers"', shell_body)
+        self.assertNotIn('--report-out "$upload_root', shell_body)
+        self.assertNotIn('--report-out "${upload_root}', shell_body)
+        self.assertNotIn('--output "$upload_root', shell_body)
+        self.assertNotIn('--output "${upload_root}', shell_body)
+
+
 if __name__ == "__main__":
     unittest.main()

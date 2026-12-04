@@ -48,6 +48,7 @@ before adding behavior or bindings.
 | CLI / daemon surface | `crates/cli/AGENTS.md` |
 | Multi-client harness / vectors | `crates/cgka-conformance-simulator/AGENTS.md` (`src/`, `tests/`, `vectors/` have their own) |
 | Container/VM convergence campaigns | `crates/convergence-campaign-runner/AGENTS.md` |
+| Bounded parser fuzzing harnesses & corpora | `fuzz/AGENTS.md` |
 | Architecture docs | `docs/AGENTS.md` and `docs/marmot-architecture/AGENTS.md` |
 | Formal model | `formal/tamarin/AGENTS.md` |
 | Formal verification method, proof coverage, and model-to-code correspondence | `.agents/skills/formal-verification/SKILL.md` |

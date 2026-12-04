@@ -21,6 +21,7 @@ product-analytics-export = ["marmot-app/product-analytics-export"]
 default = []
 cli = ["uniffi/cli"]
 otlp-export = ["marmot-app/otlp-export"]
+test-support = ["marmot-app/test-support"]
 
 [dependencies]
 transport-nostr-peeler.workspace = true

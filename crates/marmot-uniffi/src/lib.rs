@@ -611,6 +611,17 @@ impl Marmot {
         let runtime = app.runtime();
         Ok(Arc::new(Self { app, runtime }))
     }
+
+    /// Wrap an already-constructed [`MarmotApp`] (e.g. one configured with an
+    /// offline no-op relay client) for Rust-side boundary tests and fuzzers.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn from_app_for_test(app: MarmotApp) -> Result<Arc<Self>, MarmotKitError> {
+        let tokio_handle = tokio_runtime::handle()?;
+        let _entered = tokio_handle.enter();
+        let runtime = app.runtime();
+        Ok(Arc::new(Self { app, runtime }))
+    }
 }
 
 pub use subscriptions::PresentedChatListSubscription;

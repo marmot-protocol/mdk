@@ -33,6 +33,7 @@ members = [
     "integrations/opencode/marmot",
     "integrations/pi/marmot",
     "integrations/goose/marmot",
+    "fuzz",
 ]
 
 [workspace.package]

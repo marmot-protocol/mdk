@@ -22,7 +22,7 @@ media-benchmarks = []
 # client; the lower-stack error table that host crates check their
 # classifiers against; and the diagnostics test fixtures and hooks. Hosts
 # reach accounts through `MarmotAppRuntime`. Enable only as a dev-dependency.
-test-support = ["marmot-observability/test-support"]
+test-support = ["marmot-observability/test-support", "transport-nostr/test-support"]
 
 [dependencies]
 async-trait.workspace = true

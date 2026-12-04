@@ -125,8 +125,8 @@ async fn fetch(
 
 fn cache_with(fetch: Nip11Fetch) -> RelayCapsCache {
     RelayCapsCache {
-        slots: Arc::default(),
         fetch,
+        ..RelayCapsCache::default()
     }
 }
 

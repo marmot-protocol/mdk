@@ -224,9 +224,20 @@ type Slot = Arc<tokio::sync::Mutex<Option<CachedCaps>>>;
 pub(crate) struct RelayCapsCache {
     slots: Arc<Mutex<HashMap<String, Slot>>>,
     fetch: Nip11Fetch,
+    #[cfg(feature = "test-support")]
+    offline_disabled: bool,
 }
 
 impl RelayCapsCache {
+    /// Offline test cache that always returns unknown (`None`) with zero DNS
+    /// lookups and zero HTTP/TCP sockets.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn disabled_for_test() -> Self {
+        Self {
+            offline_disabled: true,
+            ..Self::default()
+        }
+    }
     /// The relay's caps, from cache or a fresh fetch under `policy`.
     /// `None` (unknown) when the document is missing, malformed, unreachable or refused.
     pub(crate) async fn caps_with_policy(
@@ -275,6 +286,10 @@ impl RelayCapsCache {
     }
 
     async fn document(&self, endpoint: &str, policy: &RelaySafetyPolicy) -> Option<Nip11Document> {
+        #[cfg(feature = "test-support")]
+        if self.offline_disabled {
+            return None;
+        }
         // Refused relays cost no I/O, so they take no cache entry.
         let url = match document_url(endpoint, policy) {
             Ok(url) => url,
