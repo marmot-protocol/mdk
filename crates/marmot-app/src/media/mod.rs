@@ -24,6 +24,8 @@ use marmot_observability::PerformanceRecorder;
 mod blossom;
 pub(crate) mod crypto;
 #[cfg(test)]
+pub(crate) use blossom::MediaTransportForTest;
+#[cfg(test)]
 pub(crate) use blossom::fetch_blossom_file_with_transport;
 #[cfg(test)]
 pub(crate) use crypto::{derive_media_file_key, media_aad};

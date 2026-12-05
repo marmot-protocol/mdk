@@ -393,7 +393,9 @@ impl MarmotApp {
                 // No authenticator: relays see only the one-time wrap key, never an
                 // AUTH linking the account to the report.
                 Arc::new(NostrSdkRelayClient::from_builder(
-                    crate::network_proxy::nostr_builder(),
+                    crate::network_proxy::nostr_builder(
+                        crate::network_proxy::IsolationScope::anonymous("moderation-report"),
+                    ),
                 ))
             })
             .clone()

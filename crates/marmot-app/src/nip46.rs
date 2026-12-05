@@ -21,7 +21,6 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use transport_nostr::RelaySafetyPolicy;
-use transport_nostr_adapter::network_proxy;
 use transport_nostr_peeler::{MarmotNostrSigner, MarmotSignerError, SignerFuture};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -465,7 +464,11 @@ impl Nip46Session {
         let _admission = app
             .begin_storage_open("remote signer")
             .map_err(|_| Nip46Error::Unavailable)?;
-        let proxy = network_proxy::socks5_proxy().map_err(|_| Nip46Error::ProxyConfig)?;
+        // Refuse to start on an invalid policy rather than queue requests
+        // nothing can send. Routing itself is read on every dial.
+        transport_nostr_adapter::network_policy::current_policy()
+            .map_err(|_| Nip46Error::ProxyConfig)?;
+        let scope = transport_nostr_adapter::network_policy::IsolationScope::ephemeral();
         let shared = Arc::new(Shared {
             data: Mutex::new(data),
             owner: Arc::downgrade(&app.inner.nip46_owner),
@@ -500,7 +503,7 @@ impl Nip46Session {
                     .build()
                 {
                     Ok(runtime) => {
-                        runtime.block_on(transport::run(shared, receiver, changes, proxy))
+                        runtime.block_on(transport::run(shared, receiver, changes, scope))
                     }
                     Err(_) => {
                         let mut data = lock(&shared.data);

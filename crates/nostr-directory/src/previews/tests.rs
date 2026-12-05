@@ -833,7 +833,7 @@ async fn cached_author_relay_reads_do_not_park_the_runtime() {
         max_future_skew: Duration::from_secs(60),
         open_ranking: None,
         fallback_seeds: vec![],
-        http_builder: Ok,
+        http_builder: |builder, _| Ok((builder, false)),
         test_clock: None,
     };
     let directory = Directory::new(

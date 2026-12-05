@@ -4776,14 +4776,19 @@ impl AccountSetup<'_> {
     }
 }
 
-// A published declaration can retain Tor endpoints even without a Tor transport.
+// A published declaration can retain Tor endpoints. Without a proxy to reach
+// them, onboarding keeps them but never checks or recommends them; with one,
+// they are ordinary relays.
 fn is_onion_relay(endpoint: &str) -> bool {
-    url::Url::parse(endpoint).is_ok_and(|url| {
-        matches!(url.scheme(), "ws" | "wss")
-            && url
-                .domain()
-                .is_some_and(|host| host.trim_end_matches('.').ends_with(".onion"))
-    })
+    let routable = transport_nostr_adapter::network_policy::current_policy()
+        .is_ok_and(|policy| policy.active_proxy().is_some());
+    !routable
+        && url::Url::parse(endpoint).is_ok_and(|url| {
+            matches!(url.scheme(), "ws" | "wss")
+                && url
+                    .domain()
+                    .is_some_and(transport_nostr_adapter::network_policy::is_onion_host)
+        })
 }
 
 /// Imported identities usually publish their profile and relay lists on

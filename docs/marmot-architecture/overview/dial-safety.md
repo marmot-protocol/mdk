@@ -59,8 +59,9 @@ Collector and forensic-audit HTTP details — structural URL gates, per-attempt 
 redirects and system proxies, timeout budgets, retired-host rejection, and context-free errors — live in
 [Dial Safety Collector Inventory](../further-context/dial-safety-collector-inventory.md).
 
-The explicit [SOCKS5 policy](../../../crates/marmot-app/README.md#socks5-routing) sends validated HTTP IP pins through
-a trusted proxy without proxy-side DNS. Relay hostnames use proxy-side DNS and retain the Nostr residual below.
+Under the [network policy's](../../../crates/marmot-app/README.md#network-policy-and-socks5-routing) proxy, MDK resolves
+nothing locally: relay and HTTP hostnames go to the proxy as SOCKS5 domain targets, and IP literals are vetted before
+the proxy is asked to reach them. Direct traffic keeps local resolve, vet and pin. Both carry the residual below.
 Crate-local `clippy.toml` files reject direct client constructors so new clients cannot skip the policy: `marmot-app`
 and `nostr-directory` reject `nostr_sdk` and `reqwest` ones; `marmot-observability`, which has no `nostr_sdk` dependency, rejects `reqwest` ones; `marmot-c`,
 `transport-nostr`, and `transport-nostr-adapter`, which have no `reqwest` dependency, reject `nostr_sdk` ones. `Client::default()` and `ClientBuilder::default()` are trait impls clippy cannot target, so
@@ -78,5 +79,6 @@ routing through this discipline is a contract violation — the transport crates
 This table documents the listed chokepoints; it is not an assurance that every other reqwest client in the workspace
 has been audited or hardened.
 
-SOCKS5 relay dials keep DNS at the configured proxy. MDK validates the URL and any IP literal before handing it to the
-proxy, but cannot validate the addresses the proxy resolves. The proxy must enforce its own address policy.
+Proxied relay and HTTP dials keep DNS at the configured proxy. MDK validates the URL and any IP literal before handing
+it to the proxy, but cannot validate the addresses the proxy resolves. The proxy must enforce its own address policy;
+for Tor that is exit policy, which refuses private destinations by default.

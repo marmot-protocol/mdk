@@ -13,7 +13,7 @@ See [device linking](../cli/README.md#device-linking).
 
 - [Runtime overview](#runtime-overview)
 - [Remote signer accounts](#remote-signer-accounts)
-- [SOCKS5 routing](#socks5-routing)
+- [Network policy and SOCKS5 routing](#network-policy-and-socks5-routing)
 - [Local storage](#local-storage)
 - [Account bootstrap and KeyPackages](#account-bootstrap-and-keypackages)
 - [User directory and search](#user-directory-and-search)
@@ -142,31 +142,56 @@ already-published KeyPackages. Host callback/NIP-55 login behavior is unchanged.
 See [external signer accounts](../../docs/external-signer-accounts.md#nip-46-sessions)
 for pairing, permission versions, recovery, cancellation, and credential storage.
 
-## SOCKS5 routing
+## Network policy and SOCKS5 routing
 
-Set the process environment before the first network-policy use (including runtime or NIP-46 client construction):
+One process-wide policy decides how every relay socket and HTTP request leaves the device. Hosts set it through
+MarmotKit's `setNetworkPolicy` (C: `marmot_set_network_policy`) **before constructing the first runtime**, so no
+connection is ever made under another policy, and may change it at any time without a restart.
+
+| Mode | Behavior |
+| --- | --- |
+| Off | Direct connections. `.onion` destinations are refused. |
+| Preferred | Through the proxy while it answers. When the proxy itself does not answer, clearnet destinations fall back to direct connections for 30 seconds before the proxy is probed again, and the status route reads `Degraded`. `.onion` destinations never fall back. A proxy that answers but cannot reach a destination is not a fallback reason. |
+| Required | Through the proxy or not at all. |
+
+The proxy endpoint is a numeric `ip:port` (`127.0.0.1:9050`, `192.168.1.20:9050`, `[fd00::2]:9150`): a hostname would
+need a DNS query before the proxy is in place. Credentials are optional RFC 1929 username/password pairs (both set,
+1–255 UTF-8 bytes without NUL, or both empty). With **circuit isolation** on, each account, each anonymous kind of
+traffic (directory reads, search, moderation reports, collectors, profile images) and each one-off connection gets its
+own random SOCKS5 login instead, so Tor (`IsolateSOCKSAuth`, on by default) gives each its own circuit and relays cannot
+link accounts by their shared exit.
+
+Under a proxy, MDK makes no DNS query of its own: relay and HTTP hostnames go to the proxy as SOCKS5 domain targets
+(`socks5h`). IP-literal destinations are still checked against the public-address gate before the proxy is asked to
+reach them. Names the proxy resolves are the proxy's to vet; for Tor that is exit policy.
+
+A policy change applies to the next connection: open relay WebSockets end and the SDK reconnects through the new route,
+cached media HTTP clients built under the old policy are not reused, and NIP-46 sessions drop their socket.
+`networkStatus()` reports the policy and the route the last connection took (`Direct`, `Pending`, `Proxied`, `Degraded`,
+`Blocked`). `NetworkChecker.check(policy)` tests a policy before it is applied: it opens one tunnel through its proxy
+and asks `check.torproject.org`, through that tunnel only, whether the request arrived over Tor. With mode Off it makes
+no connection.
+
+While a proxy is in use, `.onion` relays (`ws://` or `wss://`) pass the endpoint policy, and `.onion` Blossom servers
+(`http://` or `https://`) are fetched through it; plaintext is safe there because Tor authenticates and encrypts onion
+services end to end. Without a proxy, onion relays are classified unsafe again (and kept, untouched, in published
+relay lists), and the transport refuses to dial any onion host, so one is never resolved. Plaintext `ws://` stays
+refused for every clearnet host.
+
+A runtime with no accounts makes no connection at all, so a host can show its network settings on its first screen
+and apply them before setting up or restoring an account.
+
+Until a host sets a policy, it comes once from the environment, as it always has:
 
 | Variable | Value |
 | --- | --- |
-| `WN_SOCKS5_PROXY` | Numeric IP address and nonzero port, such as `127.0.0.1:9050` or `[::1]:9050`. |
-| `WN_SOCKS5_USERNAME` | Optional SOCKS5 username. |
-| `WN_SOCKS5_PASSWORD` | Optional SOCKS5 password. |
+| `WN_SOCKS5_PROXY` | Numeric IP address and nonzero port. |
+| `WN_SOCKS5_USERNAME` / `WN_SOCKS5_PASSWORD` | Optional credentials, both or neither. |
+| `WN_NETWORK_MODE` | `required` (default with a proxy), `preferred` or `off`. |
+| `WN_SOCKS5_ISOLATE` | `1` for circuit isolation. |
 
-Unset or empty values select direct routing when all three variables are empty. With a proxy endpoint, leave both
-credential variables empty for anonymous SOCKS5, or supply both for RFC 1929 username/password authentication. Each
-credential must contain 1 to 255 UTF-8 bytes without NUL. Partial credentials, credentials without an endpoint,
-hostnames, URL-form endpoints, and zero ports are rejected. The first use snapshots the policy for the entire process,
-including invalid configuration. Later environment changes, including clearing these variables, do not change routing
-or unblock an invalid policy. Restart the process to apply a different configuration.
-
-The policy covers relay publishing, account receive/history pools, directory relay clients (including completion-aware
-reads), shared NIP-46 signer sessions, and the shared HTTP clients for media, Open Ranking, and collectors (including audit
-uploads). Completion-aware reads retain pre-admission wire-event counts under the proxy transport. Relay hostnames are
-resolved by the proxy. HTTP clients still resolve and validate destinations locally, then send the pinned IP through
-SOCKS5 while retaining the original HTTP Host header and TLS identity. The proxy is an explicitly trusted egress.
-
-`ALL_PROXY` cannot replace this policy and `NO_PROXY` cannot bypass it. Invalid configuration, connection failure,
-and authentication rejection do not fall back to direct connections.
+An invalid environment blocks every connection (and makes runtime construction fail) until a host sets a valid policy;
+it never silently becomes direct. `ALL_PROXY` cannot replace this policy and `NO_PROXY` cannot bypass it.
 
 ## Local storage
 

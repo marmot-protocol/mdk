@@ -6371,6 +6371,7 @@ dependencies = [
  "base64",
  "cgka-traits",
  "futures",
+ "getrandom 0.4.3",
  "hex",
  "libcrux-ml-kem",
  "marmot-pairing",

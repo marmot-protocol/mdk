@@ -164,6 +164,9 @@
     "crates/marmot-app/src/observability_tests/collector_host_safety.rs": {
       "short_timeout": 2
     },
+    "crates/marmot-app/src/observability_tests/network_policy.rs": {
+      "sleep": 1
+    },
     "crates/marmot-app/src/relay_caps/tests.rs": {
       "sleep": 1
     },

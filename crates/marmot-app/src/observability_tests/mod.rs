@@ -7,4 +7,5 @@
 
 mod app_telemetry;
 mod collector_host_safety;
+mod network_policy;
 mod product_analytics;

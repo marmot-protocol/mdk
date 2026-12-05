@@ -29,8 +29,7 @@ pub use app_telemetry::{
 };
 pub use audit_otlp_sender::{AuditOtlpSendResult, AuditOtlpSender, AuditOtlpSenderConfigError};
 pub use collector_host_safety::{
-    CollectorRequestError, HttpClientBuilder, PinnedCollector, hand_in_http_builder, pin_with,
-    system_resolve,
+    CollectorRequestError, HttpRoute, PinnedCollector, hand_in_http_route, pin_with, system_resolve,
 };
 pub use export_config::{
     DEFAULT_EXPORT_INTERVAL, RelayTelemetryExportConfig, RelayTelemetryResource,

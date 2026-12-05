@@ -590,7 +590,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_missing_from_the_pool_stays_unreachable() {
-        let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+        let sdk = NostrSdkRelayClient::from_builder(
+            crate::network_proxy::direct_nostr_builder_for_test(),
+        );
         let relay = SdkSweepRelay::new(
             &sdk,
             RelayUrl::parse("wss://missing.example.com").unwrap(),
@@ -654,7 +656,9 @@ mod tests {
     /// and never reads it as a second the relay cannot prove.
     #[tokio::test]
     async fn a_local_negentropy_fault_is_retried_not_unproven() {
-        let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+        let sdk = NostrSdkRelayClient::from_builder(
+            crate::network_proxy::direct_nostr_builder_for_test(),
+        );
         let endpoint = RelayUrl::parse("wss://local-fault.invalid").unwrap();
         // In the pool but never connected: nothing is dialed.
         sdk.client().add_relay(endpoint.clone()).await.unwrap();

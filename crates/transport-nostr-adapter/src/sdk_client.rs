@@ -1962,8 +1962,10 @@ impl NostrSdkRelayClient {
     /// a registered immutable client; the root's anonymous client never
     /// inherits credentials or handles account traffic.
     pub fn multi_account() -> Self {
-        let mut this =
-            Self::new(process_proxy::nostr_builder(process_proxy::socks5_proxy()).build());
+        let mut this = Self::new(
+            process_proxy::nostr_builder(process_proxy::IsolationScope::anonymous("relay-root"))
+                .build(),
+        );
         this.require_account_context = true;
         this
     }
@@ -2033,12 +2035,15 @@ impl NostrSdkRelayClient {
             ));
         }
         // Account receive/history pools are independent SDK clients, so they
-        // must carry the explicit process routing policy as well.
-        let proxy = process_proxy::socks5_proxy()
-            .map_err(|detail| TransportAdapterError::Subscription(detail.to_owned()))?;
-        let builder = process_proxy::nostr_builder(Ok(proxy)).authenticator(
-            nostr_sdk::authenticator::SignerAuthenticator::new(SdkSigner(signer.clone())),
-        );
+        // must carry the explicit process routing policy as well, each in the
+        // account's own isolation scope so relays cannot link accounts by
+        // their proxy exit.
+        let builder = process_proxy::nostr_builder(process_proxy::IsolationScope::account(
+            &hex::encode(account_id.as_slice()),
+        ))
+        .authenticator(nostr_sdk::authenticator::SignerAuthenticator::new(
+            SdkSigner(signer.clone()),
+        ));
         let context =
             Self::from_builder_with_liveness(builder, self.frontier.observations.changes.clone())
                 .signed_as(account_id.clone(), signer);
@@ -5408,7 +5413,9 @@ mod tests {
         let event = EventBuilder::new(Kind::TextNote, "shared")
             .finalize(&keys)
             .unwrap();
-        let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+        let sdk = NostrSdkRelayClient::from_builder(
+            crate::network_proxy::direct_nostr_builder_for_test(),
+        );
         let mut request = acquisition_request(
             MemberId::new(keys.public_key().to_bytes().to_vec()),
             RelayUrl::parse(wire.endpoint.as_str()).unwrap(),
@@ -5585,7 +5592,9 @@ mod tests {
         for event in &events {
             relay.add_event(event.clone()).await.unwrap();
         }
-        let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+        let sdk = NostrSdkRelayClient::from_builder(
+            crate::network_proxy::direct_nostr_builder_for_test(),
+        );
         let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         let ids = events.iter().map(|event| event.id.to_bytes()).collect();
         let report = sdk
@@ -5770,7 +5779,9 @@ mod tests {
             }
         });
 
-        let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+        let sdk = NostrSdkRelayClient::from_builder(
+            crate::network_proxy::direct_nostr_builder_for_test(),
+        );
         let client = sdk.client.clone();
         client.add_relay(url.clone()).await.unwrap();
         client
@@ -6995,7 +7006,9 @@ mod tests {
         let endpoint = TransportEndpoint(relay.url().await.to_string());
         let keys = Keys::generate();
         let account = MemberId::new(keys.public_key().to_bytes().to_vec());
-        let sdk = NostrSdkRelayClient::from_builder(crate::network_proxy::nostr_builder(Ok(None)));
+        let sdk = NostrSdkRelayClient::from_builder(
+            crate::network_proxy::direct_nostr_builder_for_test(),
+        );
         let mut notifications = sdk.notifications();
         let subscription = NostrSubscription::AccountInbox {
             account_id: account.clone(),
@@ -9228,7 +9241,7 @@ mod tests {
     fn signed_history_sdk(keys: Keys) -> NostrSdkRelayClient {
         let account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
         let signer: Arc<dyn MarmotNostrSigner> = Arc::new(keys);
-        let builder = crate::network_proxy::nostr_builder(Ok(None)).authenticator(
+        let builder = crate::network_proxy::direct_nostr_builder_for_test().authenticator(
             nostr_sdk::authenticator::SignerAuthenticator::new(SdkSigner(signer.clone())),
         );
         NostrSdkRelayClient::from_builder(builder).signed_as(account_id, signer)

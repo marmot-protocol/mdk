@@ -4,6 +4,7 @@ use nostr::nips::nip44;
 use nostr_sdk::prelude::{Client, ClientNotification};
 use protocol::{Response, matching_response, pairing_response, validated_payload};
 use std::pin::Pin;
+use transport_nostr_adapter::network_policy::IsolationScope;
 
 type Notifications = Pin<Box<dyn Stream<Item = ClientNotification> + Send>>;
 struct Transport {
@@ -13,8 +14,8 @@ struct Transport {
     pairing_reply: Option<(PublicKey, Value)>,
 }
 impl Transport {
-    fn new(proxy: Option<Arc<network_proxy::ProxyConfig>>) -> Self {
-        let client = network_proxy::nostr_builder(Ok(proxy)).build();
+    fn new(scope: IsolationScope) -> Self {
+        let client = transport_nostr_adapter::network_proxy::nostr_builder(scope).build();
         let notifications = Box::pin(client.notifications());
         Self {
             client,
@@ -352,12 +353,18 @@ pub(super) async fn run(
     shared: Arc<Shared>,
     mut commands: mpsc::Receiver<Command>,
     mut changes: watch::Receiver<u64>,
-    proxy: Option<Arc<network_proxy::ProxyConfig>>,
+    scope: IsolationScope,
 ) {
     let mut transport: Option<Transport> = None;
+    // A route change must not leave the signer's socket on the old route.
+    let mut route = transport_nostr_adapter::network_policy::subscribe();
     loop {
         let command = tokio::select! {
             biased;
+            Ok(()) = route.changed() => {
+                if let Some(old) = transport.take() { let _ = tokio::time::timeout(Duration::from_secs(2), old.client.shutdown()).await; }
+                continue;
+            }
             change = changes.changed() => {
                 if let Some(old) = transport.take() { let _ = tokio::time::timeout(Duration::from_secs(2), old.client.shutdown()).await; }
                 if change.is_err() || matches!(lock(&shared.data).status.state, Nip46State::Cancelled | Nip46State::LoggedOut) { break; }
@@ -383,7 +390,7 @@ pub(super) async fn run(
         let result = if let Err(error) = admission {
             Err(error)
         } else {
-            let current = transport.get_or_insert_with(|| Transport::new(proxy.clone()));
+            let current = transport.get_or_insert_with(|| Transport::new(scope.clone()));
             let mut context = Context {
                 id: &command.id,
                 generation: command.generation,

@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use url::Url;
 
 use marmot_observability::{
-    CONNECT_TIMEOUT, CollectorRequestError, PinnedCollector, REQUEST_TIMEOUT, hand_in_http_builder,
+    CONNECT_TIMEOUT, CollectorRequestError, PinnedCollector, REQUEST_TIMEOUT, hand_in_http_route,
     resolve_with_for_test,
 };
 
@@ -74,7 +74,7 @@ async fn socks5_pins_dns_fail_closed() {
         DirectoryEventQuery, DirectoryFetchRequest, DirectoryRelayFetcher,
         NostrSdkDirectoryRelayFetcher,
     };
-    hand_in_http_builder(crate::network_proxy::http_builder);
+    hand_in_http_route(crate::network_proxy::collector_route);
 
     const CHILD: &str = "WN_PROXY_ROUTING_TEST_CHILD";
     const MODE: &str = "WN_PROXY_ROUTING_TEST_MODE";
@@ -98,20 +98,39 @@ async fn socks5_pins_dns_fail_closed() {
     if let Ok(origin) = std::env::var(CHILD) {
         let mode = std::env::var(MODE).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        // Builder fixture only: production resolution rejects loopback answers
-        // for ordinary hostnames. An unresolvable name proves use of the pin.
-        let pin = PinnedCollector::new_for_test(
-            Url::parse(&format!("http://pin-only.invalid:{origin}/metrics")).unwrap(),
-            vec![format!("127.0.0.1:{origin}").parse().unwrap()],
-        );
+        // Under the proxy, a collector is pinned to the proxy, never to a
+        // locally resolved address: the resolver must not be asked, and the
+        // proxy receives the hostname. An unresolvable name proves both.
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let counted = resolved.clone();
+        let collector = Url::parse(&format!("http://pin-only.invalid:{origin}/metrics")).unwrap();
+        let pin = marmot_observability::pin_with(
+            collector.clone(),
+            false,
+            CONNECT_TIMEOUT,
+            move |_, _| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                async { Err(std::io::Error::other("local DNS under a proxy")) }
+            },
+        )
+        .await;
         if mode == "partial" || mode == "orphan" {
+            // An invalid policy pins nothing and builds nothing.
+            let pin = pin.unwrap_or_else(|_| {
+                PinnedCollector::new_for_test(
+                    collector.clone(),
+                    vec![format!("127.0.0.1:{origin}").parse().unwrap()],
+                )
+            });
             assert!(pin.build_client_for_test().is_err());
             clear_proxy_environment();
             assert!(
                 pin.build_client_for_test().is_err(),
                 "invalid snapshot must stay blocked"
             );
-            let relays = crate::network_proxy::nostr_builder().build();
+            let relays =
+                crate::network_proxy::nostr_builder(crate::network_proxy::IsolationScope::shared())
+                    .build();
             let relay = format!("ws://127.0.0.1:{origin}");
             relays.add_relay(&relay).await.unwrap();
             assert!(
@@ -125,6 +144,12 @@ async fn socks5_pins_dns_fail_closed() {
             assert!(!directory(relay).await.complete);
             return;
         }
+        let pin = pin.unwrap();
+        assert_eq!(
+            resolved.load(Ordering::SeqCst),
+            0,
+            "no local DNS under a proxy"
+        );
         let client = pin
             .build_client_from_for_test(
                 reqwest::Client::builder().dns_resolver(Arc::new(ForbiddenDns(calls.clone()))),
@@ -141,10 +166,12 @@ async fn socks5_pins_dns_fail_closed() {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             0,
-            "SOCKS must use the validated pin"
+            "a proxied client never resolves locally"
         );
 
-        let relays = crate::network_proxy::nostr_builder().build();
+        let relays =
+            crate::network_proxy::nostr_builder(crate::network_proxy::IsolationScope::shared())
+                .build();
         let relay = if mode == "rejected" {
             format!("ws://127.0.0.1:{origin}")
         } else {
@@ -167,7 +194,9 @@ async fn socks5_pins_dns_fail_closed() {
         let client = pin.build_client_for_test().unwrap();
         assert!(client.post(pin.url().clone()).send().await.is_err());
         let relay = format!("ws://127.0.0.1:{origin}");
-        let relays = crate::network_proxy::nostr_builder().build();
+        let relays =
+            crate::network_proxy::nostr_builder(crate::network_proxy::IsolationScope::shared())
+                .build();
         relays.add_relay(&relay).await.unwrap();
         assert!(
             relays
@@ -243,8 +272,9 @@ async fn socks5_pins_dns_fail_closed() {
                     let mut request = [0; 4];
                     stream.read_exact(&mut request).await.unwrap();
                     assert_eq!(&request[..3], &[5, 1, 0]);
+                    // Every route, HTTP included, hands the proxy a hostname.
+                    assert_eq!(request[3], 3, "DNS must be proxy-side");
                     if route != "http" {
-                        assert_eq!(request[3], 3, "relay DNS must be proxy-side");
                         let len = stream.read_u8().await.unwrap() as usize;
                         let mut domain = vec![0; len];
                         stream.read_exact(&mut domain).await.unwrap();
@@ -285,13 +315,10 @@ async fn socks5_pins_dns_fail_closed() {
                         }
                         relay_sockets.push(socket);
                     } else {
-                        assert_eq!(
-                            request[3], 1,
-                            "HTTP must send the vetted IP, not the hostname"
-                        );
-                        let mut ip = [0; 4];
-                        stream.read_exact(&mut ip).await.unwrap();
-                        assert_eq!(ip, [127, 0, 0, 1]);
+                        let len = stream.read_u8().await.unwrap() as usize;
+                        let mut domain = vec![0; len];
+                        stream.read_exact(&mut domain).await.unwrap();
+                        assert_eq!(domain, b"pin-only.invalid");
                         assert_eq!(stream.read_u16().await.unwrap(), origin_port);
                         stream
                             .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
@@ -411,7 +438,7 @@ async fn socks5_pins_dns_fail_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::disallowed_methods)]
 async fn reqwest_uses_only_pinned_addresses_and_ignores_proxies() {
-    hand_in_http_builder(crate::network_proxy::http_builder);
+    hand_in_http_route(crate::network_proxy::collector_route);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();

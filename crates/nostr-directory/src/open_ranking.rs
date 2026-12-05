@@ -83,7 +83,10 @@ async fn search_ranked_pubkeys_inner(
 ) -> Result<Vec<RankedPubkey>, String> {
     let url =
         Url::parse(endpoint).map_err(|_| "Open Ranking provider URL is invalid".to_owned())?;
-    let client = open_ranking_http_client(&url, http_builder).await?;
+    // Each client belongs to the policy generation it was built under,
+    // including its DNS lookup. A change during a Retry-After wait or during
+    // that lookup rebuilds it, so no POST takes a route the policy left.
+    let mut built: Option<(u64, reqwest::Client)> = None;
     let request = SearchRequest {
         query,
         limit: OPEN_RANKING_RESULT_LIMIT,
@@ -91,6 +94,19 @@ async fn search_ranked_pubkeys_inner(
 
     let mut accepted_retries = 0usize;
     loop {
+        let client = loop {
+            let generation = transport_nostr_adapter::network_policy::generation();
+            if let Some((built_under, client)) = &built
+                && *built_under == generation
+            {
+                break client.clone();
+            }
+            let client = open_ranking_http_client(&url, http_builder).await?;
+            // Only a client whose generation held through its own build.
+            if transport_nostr_adapter::network_policy::generation() == generation {
+                built = Some((generation, client));
+            }
+        };
         let mut response = client
             .post(url.clone())
             .json(&request)
@@ -182,8 +198,8 @@ async fn open_ranking_http_client(
     #[allow(clippy::disallowed_methods)]
     let builder = reqwest::Client::builder()
         .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config());
-    let mut builder = http_builder(builder)
-        .map_err(str::to_owned)?
+    let (builder, proxied) = http_builder(builder, url).map_err(str::to_owned)?;
+    let mut builder = builder
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(OPEN_RANKING_TIMEOUT)
         .read_timeout(OPEN_RANKING_TIMEOUT)
@@ -192,7 +208,9 @@ async fn open_ranking_http_client(
         .no_brotli()
         .no_zstd()
         .no_deflate();
-    if let Some((domain, addresses)) = resolve_open_ranking_host(url).await? {
+    // Under a proxy, the proxy resolves the name; resolving here too would
+    // send the query the proxy exists to hide.
+    if !proxied && let Some((domain, addresses)) = resolve_open_ranking_host(url).await? {
         builder = builder.resolve_to_addrs(&domain, &addresses);
     }
     builder
@@ -276,6 +294,90 @@ fn open_ranking_reqwest_error(error: reqwest::Error) -> String {
 mod tests {
     use super::*;
 
+    /// A policy change while the search client is being built (its DNS
+    /// lookup) rebuilds it before anything is sent: the POST goes out with a
+    /// client of the policy in force, never the one the build started under.
+    /// Runs in a child process: it changes the process-wide policy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_policy_change_while_building_the_client_rebuilds_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use transport_nostr_adapter::network_policy::{NetworkPolicy, set_network_policy};
+
+        const CHILD: &str = "MDK_OPEN_RANKING_REBUILD_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = tokio::task::spawn_blocking(|| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "open_ranking::tests::a_policy_change_while_building_the_client_rebuilds_it",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env_remove("WN_SOCKS5_PROXY")
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        static SENT_UNDER: AtomicUsize = AtomicUsize::new(usize::MAX);
+        static PROXY_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        // Stands in for the policy route: every build goes through a local
+        // HTTP proxy, which records the generation each request arrives under.
+        // The first build changes the policy mid-way, as a DNS wait would see.
+        fn builder(
+            builder: reqwest::ClientBuilder,
+            _: &Url,
+        ) -> Result<(reqwest::ClientBuilder, bool), &'static str> {
+            if BUILDS.fetch_add(1, Ordering::SeqCst) == 0 {
+                set_network_policy(NetworkPolicy::direct()).unwrap();
+            }
+            let port = PROXY_PORT.load(Ordering::SeqCst);
+            let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+                .map_err(|_| "invalid test proxy")?;
+            Ok((builder.no_proxy().proxy(proxy), true))
+        }
+
+        set_network_policy(NetworkPolicy::direct()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        PROXY_PORT.store(listener.local_addr().unwrap().port(), Ordering::SeqCst);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            SENT_UNDER.store(
+                transport_nostr_adapter::network_policy::generation() as usize,
+                Ordering::SeqCst,
+            );
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let _ = search_ranked_pubkeys_inner("https://1.1.1.1/search", "q", builder).await;
+        assert_eq!(
+            BUILDS.load(Ordering::SeqCst),
+            2,
+            "the client was not rebuilt"
+        );
+        assert_eq!(
+            SENT_UNDER.load(Ordering::SeqCst),
+            transport_nostr_adapter::network_policy::generation() as usize,
+            "the request was sent before the rebuild"
+        );
+    }
+
     #[test]
     fn ranked_pubkeys_are_normalized_deduplicated_and_sorted() {
         let first = "11".repeat(32);
@@ -355,11 +457,12 @@ mod tests {
 
         fn test_proxy_http_builder(
             builder: reqwest::ClientBuilder,
-        ) -> Result<reqwest::ClientBuilder, &'static str> {
+            _: &Url,
+        ) -> Result<(reqwest::ClientBuilder, bool), &'static str> {
             let port = PROXY_PORT.load(Ordering::SeqCst);
             let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
                 .map_err(|_| "invalid test proxy")?;
-            Ok(builder.no_proxy().proxy(proxy))
+            Ok((builder.no_proxy().proxy(proxy), true))
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

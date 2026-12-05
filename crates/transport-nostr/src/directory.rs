@@ -670,7 +670,9 @@ struct ScopedDirectoryClient {
 
 impl ScopedDirectoryClient {
     fn new() -> Self {
-        Self::from_builder(super::nostr_builder())
+        Self::from_builder(super::nostr_builder(
+            transport_nostr_adapter::network_policy::IsolationScope::anonymous("directory"),
+        ))
     }
 
     fn from_builder(builder: ClientBuilder) -> Self {
@@ -1392,7 +1394,10 @@ impl DirectoryRelayPlane {
 // challenge must not trigger a failed authentication attempt that
 // closes the SDK's active fetch before its events arrive.
 pub(super) fn anonymous_directory_client() -> NostrSdkClient {
-    super::nostr_builder().build()
+    super::nostr_builder(
+        transport_nostr_adapter::network_policy::IsolationScope::anonymous("directory"),
+    )
+    .build()
 }
 
 impl NostrSdkDirectoryRelayFetcher {
@@ -1820,13 +1825,18 @@ impl DirectoryRelayFetcher for NostrSdkDirectoryRelayFetcher {
             && !request.verify_inbox
             && matches!(request.queries.as_slice(), [query] if query.kind == 1059 && query.external_inbox_auth);
         let builder = match signer {
-            Some(signer) => super::nostr_builder().authenticator(InspectionAuthenticator {
+            Some(signer) => super::nostr_builder(
+                transport_nostr_adapter::network_policy::IsolationScope::ephemeral(),
+            )
+            .authenticator(InspectionAuthenticator {
                 signer: SignerAuthenticator::new(SdkSigner(signer)),
                 signing: signing.clone(),
                 single_signature: external_inbox_auth,
                 signed: auth_signed.clone(),
             }),
-            None => super::nostr_builder(),
+            None => super::nostr_builder(
+                transport_nostr_adapter::network_policy::IsolationScope::anonymous("directory"),
+            ),
         };
         let mut scoped = ScopedDirectoryClient::from_builder(builder);
         let client = scoped.client.clone();
@@ -2335,7 +2345,9 @@ impl StrictConnection {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Option<Self> {
-        let mut builder = super::nostr_builder();
+        let mut builder = super::nostr_builder(
+            transport_nostr_adapter::network_policy::IsolationScope::anonymous("lookup"),
+        );
         let socket = key.map(|_| Arc::new(StrictSocket::default()));
         if let Some(socket) = &socket {
             builder.websocket_transport = Arc::new(StrictTransport {

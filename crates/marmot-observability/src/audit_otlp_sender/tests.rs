@@ -389,7 +389,7 @@ async fn rejected_client_policy_keeps_the_prepared_range_replayable() {
     if std::env::var_os(CHILD).is_some() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static BUILDER_CALLS: AtomicUsize = AtomicUsize::new(0);
-        crate::collector_host_safety::hand_in_http_builder(|_| {
+        crate::collector_host_safety::hand_in_http_route(|_| {
             BUILDER_CALLS.fetch_add(1, Ordering::SeqCst);
             Err("private proxy policy")
         });

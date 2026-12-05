@@ -2016,7 +2016,7 @@ impl MarmotApp {
             APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
             config.relay_safety_policy(),
         );
-        marmot_observability::hand_in_http_builder(network_proxy::http_builder);
+        marmot_observability::hand_in_http_route(network_proxy::collector_route);
         let product_analytics = marmot_observability::ProductRecorder::default();
         marmot_observability::wiring::silence(
             &product_analytics,
@@ -2149,7 +2149,7 @@ impl MarmotApp {
             APP_RUNTIME_RELAY_REBUILD_LOOKBACK,
             config.relay_safety_policy(),
         );
-        marmot_observability::hand_in_http_builder(network_proxy::http_builder);
+        marmot_observability::hand_in_http_route(network_proxy::collector_route);
         let product_analytics = marmot_observability::ProductRecorder::default();
         marmot_observability::wiring::silence(
             &product_analytics,
@@ -2253,7 +2253,7 @@ impl MarmotApp {
         account_home: AccountHome,
         config: MarmotAppConfig,
     ) -> Result<Self, AppError> {
-        network_proxy::socks5_proxy().map_err(network_proxy::config_error)?;
+        network_proxy::validate_policy()?;
         let root = root.as_ref().to_path_buf();
         let lease = MarmotRootRuntimeLease::try_acquire(&root)?;
         audit_log::cleanup_legacy_audit_logs(&root);
