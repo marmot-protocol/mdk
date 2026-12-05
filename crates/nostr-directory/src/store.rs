@@ -391,16 +391,19 @@ impl<R: DirectoryResources> Directory<R> {
         &self,
         fetched: &FetchedKeyPackage,
     ) -> Result<(), DirectoryError> {
-        self.remember_directory_key_package_inner(fetched, true)
+        self.remember_directory_key_package_inner(fetched, true, true)
     }
 
     fn remember_directory_key_package_inner(
         &self,
         fetched: &FetchedKeyPackage,
         replace_cross_slot: bool,
+        record_evidence: bool,
     ) -> Result<(), DirectoryError> {
         let freshness = self.directory_freshness();
-        record_selected_package(&self.resources.shared_storage()?, fetched, freshness.now)?;
+        if record_evidence {
+            record_selected_package(&self.resources.shared_storage()?, fetched, freshness.now)?;
+        }
         self.project_key_package(
             &fetched.account_id_hex,
             &fetched.relay_lists,
@@ -840,6 +843,186 @@ impl<R: DirectoryResources> Directory<R> {
             return Ok(());
         }
         let account_id_hex = parse_account_id_hex(&record.event.pubkey)?;
+        self.ingest_verified_directory_relay_event(&account_id_hex, record)
+    }
+
+    fn ingest_verified_directory_relay_event(
+        &self,
+        account_id_hex: &str,
+        record: RelayEventRecord,
+    ) -> Result<(), DirectoryError> {
+        match record.event.kind {
+            KIND_MARMOT_KEY_PACKAGE => {
+                let shared = self.resources.shared_storage()?;
+                let observed_at = self.directory_freshness().now;
+                let replacement =
+                    Self::replacement_evidence_for_record(account_id_hex, &record, observed_at);
+                shared.put_public_key_package_replacement(&replacement)?;
+                self.project_key_package_after_evidence(account_id_hex, record)?;
+            }
+            5 => {
+                let mut barriers =
+                    deletion_barriers(&record, DeletionEvidenceScope::KeyPackageQuery);
+                if !barriers.is_empty() {
+                    let shared = self.resources.shared_storage()?;
+                    let observed_at = self.directory_freshness().now;
+                    Self::stamp_evidence_observed_at(&mut [], &mut barriers, observed_at);
+                    shared.put_key_package_evidence(&[(&[][..], &barriers[..])])?;
+                    self.reconcile_cached_key_package_against_evidence(account_id_hex)?;
+                }
+            }
+            _ => {
+                self.project_directory_metadata_event(account_id_hex, record)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ingest_directory_relay_events(&self, records: Vec<RelayEventRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let freshness = self.directory_freshness();
+        let mut prepared = Vec::with_capacity(records.len());
+        let mut evidence_groups: Vec<(
+            Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
+            Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
+        )> = Vec::new();
+        for record in records {
+            if !freshness.accepts(&record) || record.event.to_verified_nostr_event().is_err() {
+                continue;
+            }
+            let Ok(account_id_hex) = parse_account_id_hex(&record.event.pubkey) else {
+                continue;
+            };
+            let has_barriers = match record.event.kind {
+                KIND_MARMOT_KEY_PACKAGE => {
+                    evidence_groups.push((
+                        vec![Self::replacement_evidence_for_record(
+                            &account_id_hex,
+                            &record,
+                            0,
+                        )],
+                        Vec::new(),
+                    ));
+                    false
+                }
+                5 => {
+                    let barriers =
+                        deletion_barriers(&record, DeletionEvidenceScope::KeyPackageQuery);
+                    let non_empty = !barriers.is_empty();
+                    if non_empty {
+                        evidence_groups.push((Vec::new(), barriers));
+                    }
+                    non_empty
+                }
+                _ => false,
+            };
+            prepared.push((account_id_hex, record, has_barriers));
+        }
+
+        if !evidence_groups.is_empty() {
+            let commit_result: Result<(), DirectoryError> =
+                self.resources.shared_storage().and_then(|shared| {
+                    let observed_at = self.directory_freshness().now;
+                    for (replacements, barriers) in &mut evidence_groups {
+                        Self::stamp_evidence_observed_at(replacements, barriers, observed_at);
+                    }
+                    shared
+                        .put_key_package_evidence(&evidence_groups)
+                        .map_err(Into::into)
+                });
+            if let Err(error) = commit_result {
+                tracing::warn!(
+                    target: "nostr_directory::store",
+                    method = "ingest_directory_relay_events",
+                    error_kind = error.privacy_safe_kind(),
+                    group_count = evidence_groups.len(),
+                    "batched key-package evidence commit failed; falling back to per-event ingest"
+                );
+                for (account_id_hex, record, _) in prepared {
+                    let _ = self.ingest_verified_directory_relay_event(&account_id_hex, record);
+                }
+                return;
+            }
+        }
+
+        for (account_id_hex, record, has_barriers) in prepared {
+            match record.event.kind {
+                KIND_MARMOT_KEY_PACKAGE => {
+                    let _ = self.project_key_package_after_evidence(&account_id_hex, record);
+                }
+                5 => {
+                    if has_barriers {
+                        let _ = self.reconcile_cached_key_package_against_evidence(&account_id_hex);
+                    }
+                }
+                _ => {
+                    let _ = self.project_directory_metadata_event(&account_id_hex, record);
+                }
+            }
+        }
+    }
+
+    fn replacement_evidence_for_record(
+        account_id_hex: &str,
+        record: &RelayEventRecord,
+        observed_at: u64,
+    ) -> storage_sqlite::PublicKeyPackageReplacementRecord {
+        storage_sqlite::PublicKeyPackageReplacementRecord {
+            account_id_hex: account_id_hex.to_owned(),
+            key_package_id: record.event.tag_value("d").unwrap_or_default().to_owned(),
+            event_id_hex: record.event.id.clone(),
+            event_created_at: record.event.created_at,
+            observed_at,
+        }
+    }
+
+    fn stamp_evidence_observed_at(
+        replacements: &mut [storage_sqlite::PublicKeyPackageReplacementRecord],
+        barriers: &mut [storage_sqlite::PublicKeyPackageBarrierRecord],
+        observed_at: u64,
+    ) {
+        for replacement in replacements {
+            replacement.observed_at = observed_at;
+        }
+        for barrier in barriers {
+            barrier.observed_at = observed_at;
+        }
+    }
+
+    fn project_key_package_after_evidence(
+        &self,
+        account_id_hex: &str,
+        record: RelayEventRecord,
+    ) -> Result<(), DirectoryError> {
+        let mut fetched = match key_package_from_record(record) {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                if let Err(reconcile_error) =
+                    self.reconcile_cached_key_package_against_evidence(account_id_hex)
+                {
+                    tracing::warn!(
+                        target: "nostr_directory::store",
+                        method = "project_key_package_after_evidence",
+                        error_kind = reconcile_error.privacy_safe_kind(),
+                        "failed to reconcile cached key package after malformed replacement"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        fetched.relay_lists = self
+            .cached_relay_list_status(account_id_hex)
+            .unwrap_or_else(|_| AccountRelayListStatus::empty());
+        self.remember_directory_key_package_inner(&fetched, false, false)
+    }
+
+    fn project_directory_metadata_event(
+        &self,
+        account_id_hex: &str,
+        record: RelayEventRecord,
+    ) -> Result<(), DirectoryError> {
         match record.event.kind {
             KIND_NOSTR_METADATA => {
                 if let Some((profile_account_id, profile)) = profile_from_record(record) {
@@ -849,69 +1032,17 @@ impl<R: DirectoryResources> Directory<R> {
             KIND_NOSTR_CONTACT_LIST => {
                 let follow_list = follow_list_from_record(record);
                 self.remember_directory_follow_edges_for_search_inner(
-                    &account_id_hex,
+                    account_id_hex,
                     &follow_list,
                     true,
                 )?;
             }
             KIND_NIP65_RELAY_LIST | KIND_MARMOT_INBOX_RELAY_LIST => {
-                self.remember_directory_relay_list_event(&account_id_hex, &record)?;
-            }
-            KIND_MARMOT_KEY_PACKAGE => {
-                let key_package_id = record.event.tag_value("d").unwrap_or_default();
-                self.resources
-                    .shared_storage()?
-                    .put_public_key_package_replacement(
-                        &storage_sqlite::PublicKeyPackageReplacementRecord {
-                            account_id_hex: account_id_hex.clone(),
-                            key_package_id: key_package_id.to_owned(),
-                            event_id_hex: record.event.id.clone(),
-                            event_created_at: record.event.created_at,
-                            observed_at: self.directory_freshness().now,
-                        },
-                    )?;
-                let mut fetched = match key_package_from_record(record) {
-                    Ok(fetched) => fetched,
-                    Err(error) => {
-                        if let Err(reconcile_error) =
-                            self.reconcile_cached_key_package_against_evidence(&account_id_hex)
-                        {
-                            tracing::warn!(
-                                target: "nostr_directory::store",
-                                method = "ingest_directory_relay_event",
-                                error_kind = reconcile_error.privacy_safe_kind(),
-                                "failed to reconcile cached key package after malformed replacement"
-                            );
-                        }
-                        return Err(error);
-                    }
-                };
-                fetched.relay_lists = self
-                    .cached_relay_list_status(&account_id_hex)
-                    .unwrap_or_else(|_| AccountRelayListStatus::empty());
-                self.remember_directory_key_package_inner(&fetched, false)?;
-            }
-            5 => {
-                let observed_at = self.directory_freshness().now;
-                let barriers = deletion_barriers(&record, DeletionEvidenceScope::KeyPackageQuery);
-                if !barriers.is_empty() {
-                    let shared = self.resources.shared_storage()?;
-                    for mut barrier in barriers {
-                        barrier.observed_at = observed_at;
-                        shared.put_public_key_package_barrier(&barrier)?;
-                    }
-                    self.reconcile_cached_key_package_against_evidence(&account_id_hex)?;
-                }
+                self.remember_directory_relay_list_event(account_id_hex, &record)?;
             }
             _ => {}
         }
         Ok(())
-    }
-
-    pub(crate) fn ingest_directory_relay_events(&self, records: Vec<RelayEventRecord>) {
-        for record in records {
-            let _ = self.ingest_directory_relay_event(record);
-        }
     }
 
     #[cfg(any(test, feature = "test-support"))]

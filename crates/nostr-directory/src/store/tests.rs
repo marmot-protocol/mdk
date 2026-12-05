@@ -1683,3 +1683,525 @@ async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
     assert_eq!(cached.key_package_id, "slot-sha384");
     plane.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_transactions() {
+    use cgka_engine::account_identity_proof::{
+        AccountIdentityProofRequest, AccountIdentityProofSigner,
+    };
+    use cgka_traits::engine::{CgkaEngine as _, KeyPackage};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    struct TestProofSigner(Keys);
+    impl AccountIdentityProofSigner for TestProofSigner {
+        fn sign_account_identity_proof(
+            &self,
+            request: &AccountIdentityProofRequest,
+        ) -> Result<[u8; 64], String> {
+            let event = request
+                .proof_event()
+                .and_then(|event| event.finalize(&self.0).map_err(|err| err.to_string()))?;
+            request.signature_from_signed_event(event)
+        }
+    }
+
+    #[derive(Clone)]
+    struct CountingResources {
+        inner: Resources,
+        shared_storage_calls: Arc<AtomicUsize>,
+        fail_shared_storage_calls: Arc<AtomicUsize>,
+        advance_clock_on_fail: Option<(Arc<AtomicU64>, u64)>,
+    }
+
+    impl DirectoryResources for CountingResources {
+        fn local_accounts(&self) -> Result<Vec<DirectoryAccount>, DirectoryError> {
+            self.inner.local_accounts()
+        }
+
+        fn account_id_for_label(&self, label: &str) -> Result<String, DirectoryError> {
+            self.inner.account_id_for_label(label)
+        }
+
+        fn current_caches(&self) -> Result<Vec<DirectoryCache>, DirectoryError> {
+            self.inner.current_caches()
+        }
+
+        fn cache_for_account(
+            &self,
+            account: &DirectoryAccount,
+        ) -> Result<DirectoryCache, DirectoryError> {
+            self.inner.cache_for_account(account)
+        }
+
+        fn shared_storage(&self) -> Result<SqliteSharedStorage, DirectoryError> {
+            self.shared_storage_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .fail_shared_storage_calls
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                if let Some((clock, delta)) = &self.advance_clock_on_fail {
+                    clock.fetch_add(*delta, Ordering::SeqCst);
+                }
+                return Err(DirectoryError::Storage(
+                    cgka_traits::storage::StorageError::Backend(
+                        "transient shared storage error".into(),
+                    ),
+                ));
+            }
+            self.inner.shared_storage()
+        }
+
+        fn directory_entry_changed(&self, account_id_hex: &str) {
+            self.inner.directory_entry_changed(account_id_hex);
+        }
+
+        fn account_key_package_published(&self, account_id_hex: &str) {
+            self.inner.account_key_package_published(account_id_hex);
+        }
+    }
+
+    fn trace_evidence_transactions(
+        shared: &SqliteSharedStorage,
+        f: impl FnOnce(),
+    ) -> (usize, usize, usize) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+
+        thread_local! {
+            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        STMTS.with(|stmts| stmts.borrow_mut().clear());
+        shared
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        f();
+        shared
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        let executed = STMTS.with(|stmts| stmts.take());
+        let mut evidence_txs = 0;
+        let mut replacement_inserts = 0;
+        let mut barrier_inserts = 0;
+        let mut in_tx = false;
+        let mut tx_has_evidence = false;
+        for sql in &executed {
+            let trimmed = sql.trim();
+            if trimmed.eq_ignore_ascii_case("BEGIN IMMEDIATE")
+                || trimmed.eq_ignore_ascii_case("BEGIN DEFERRED")
+                || trimmed.eq_ignore_ascii_case("BEGIN")
+            {
+                assert!(
+                    !in_tx,
+                    "unexpected nested transaction while tracing shared storage: {executed:?}"
+                );
+                in_tx = true;
+                tx_has_evidence = false;
+            } else if trimmed.starts_with("INSERT INTO directory_key_package_replacements") {
+                assert!(
+                    in_tx,
+                    "replacement insert ran outside an explicit transaction: {executed:?}"
+                );
+                replacement_inserts += 1;
+                tx_has_evidence = true;
+            } else if trimmed.starts_with("INSERT INTO public_key_package_barriers") {
+                assert!(
+                    in_tx,
+                    "barrier insert ran outside an explicit transaction: {executed:?}"
+                );
+                barrier_inserts += 1;
+                tx_has_evidence = true;
+            } else if trimmed.eq_ignore_ascii_case("COMMIT") {
+                if tx_has_evidence {
+                    evidence_txs += 1;
+                }
+                in_tx = false;
+                tx_has_evidence = false;
+            } else if trimmed.eq_ignore_ascii_case("ROLLBACK") {
+                in_tx = false;
+                tx_has_evidence = false;
+            }
+        }
+        assert!(
+            !in_tx,
+            "unclosed shared-storage transaction after traced operation: {executed:?}"
+        );
+        (evidence_txs, replacement_inserts, barrier_inserts)
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let local_keys = Keys::generate();
+    let local_author = local_keys.public_key().to_hex();
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x39; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let now = crate::unix_now_seconds();
+    let test_clock = Arc::new(AtomicU64::new(now));
+    let shared_storage_calls = Arc::new(AtomicUsize::new(0));
+    let fail_shared_storage_calls = Arc::new(AtomicUsize::new(0));
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        CountingResources {
+            inner: Resources {
+                account: DirectoryAccount {
+                    account_id_hex: local_author.clone(),
+                    label: "fixture".into(),
+                    local_signing: true,
+                    active_signing: true,
+                },
+                cache: cache.clone(),
+                shared: shared.clone(),
+                changed: None,
+                opening_shared: None,
+            },
+            shared_storage_calls: shared_storage_calls.clone(),
+            fail_shared_storage_calls: fail_shared_storage_calls.clone(),
+            advance_clock_on_fail: Some((test_clock.clone(), 10)),
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: Some(test_clock),
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let make_signed_kp =
+        |keys: &Keys, author: &str, kp: KeyPackage, slot: &str, created_at: u64| {
+            let metadata = cgka_engine::key_package_metadata(&kp).unwrap();
+            let unsigned = transport_nostr_adapter::NostrKeyPackagePublication {
+                client_name: None,
+                account_id: cgka_traits::MemberId::new(hex::decode(author).unwrap()),
+                key_package: kp,
+                key_package_slot_id: slot.to_owned(),
+                key_package_ref: metadata.key_package_ref_hex,
+                mls_ciphersuite: format!("0x{:04x}", metadata.ciphersuite),
+                mls_extensions: metadata
+                    .mls_extensions
+                    .iter()
+                    .map(|id| format!("0x{id:04x}"))
+                    .collect(),
+                mls_proposals: metadata
+                    .mls_proposals
+                    .iter()
+                    .map(|id| format!("0x{id:04x}"))
+                    .collect(),
+                app_components: metadata
+                    .app_components
+                    .iter()
+                    .filter(|id| {
+                        **id >= cgka_traits::app_components::PRIVATE_USE_APP_COMPONENT_ID_START
+                    })
+                    .map(|id| format!("0x{id:04x}"))
+                    .collect(),
+                publish_endpoints: vec![cgka_traits::TransportEndpoint(
+                    "wss://relay.example".into(),
+                )],
+            }
+            .to_event_at(created_at)
+            .unwrap();
+            let tags = unsigned
+                .tags
+                .iter()
+                .map(|tag| Tag::parse(tag.iter().map(String::as_str)).unwrap())
+                .collect::<Vec<_>>();
+            let signed =
+                EventBuilder::new(Kind::from(KIND_MARMOT_KEY_PACKAGE as u16), unsigned.content)
+                    .tags(tags)
+                    .custom_created_at(Timestamp::from_secs(created_at))
+                    .finalize(keys)
+                    .unwrap();
+            (
+                signed.id.to_hex(),
+                RelayEventRecord {
+                    endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+                    event: NostrTransportEvent::from_nostr_event(&signed).unwrap(),
+                },
+            )
+        };
+
+    let mut authors = Vec::new();
+    let mut keys_list = Vec::new();
+    let mut kps = Vec::new();
+    for i in 0..5 {
+        let keys = Keys::generate();
+        let author = keys.public_key().to_hex();
+        let mut engine = cgka_engine::EngineBuilder::new(
+            storage_sqlite::SqliteAccountStorage::in_memory().unwrap(),
+        )
+        .identity(hex::decode(&author).unwrap())
+        .account_identity_proof_signer(Arc::new(TestProofSigner(keys.clone())))
+        .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+        .build()
+        .unwrap();
+        let kp = engine.fresh_key_package().await.unwrap();
+        let (event_id, record) =
+            make_signed_kp(&keys, &author, kp, &format!("slot-{i}"), now - 100 + i);
+        authors.push(author);
+        keys_list.push(keys);
+        kps.push((event_id, record));
+    }
+
+    // 1. Single live ingest must write replacement evidence once in one evidence transaction
+    //    (3 shared_storage calls total, not 4 from duplicate `record_selected_package`).
+    shared_storage_calls.store(0, Ordering::SeqCst);
+    let (evidence_txs, replacement_inserts, barrier_inserts) =
+        trace_evidence_transactions(&shared, || {
+            directory
+                .ingest_directory_relay_event(kps[0].1.clone())
+                .unwrap();
+        });
+    assert_eq!(
+        shared_storage_calls.load(Ordering::SeqCst),
+        3,
+        "single ingest_directory_relay_event must write replacement evidence once"
+    );
+    assert_eq!(
+        (evidence_txs, replacement_inserts, barrier_inserts),
+        (1, 1, 0),
+        "single ingest_directory_relay_event must write replacement evidence once in 1 transaction"
+    );
+    assert_eq!(
+        cache
+            .entry(&authors[0])
+            .unwrap()
+            .unwrap()
+            .key_package
+            .unwrap()
+            .key_package_event_id,
+        kps[0].0
+    );
+    assert_eq!(
+        shared
+            .public_key_package_replacements(&authors[0])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Batch live ingest commits all KeyPackage replacement evidence in one transaction
+    //    (5 shared_storage calls total, 1 evidence transaction with 2 replacement writes).
+    shared_storage_calls.store(0, Ordering::SeqCst);
+    let (evidence_txs, replacement_inserts, barrier_inserts) =
+        trace_evidence_transactions(&shared, || {
+            directory.ingest_directory_relay_events(vec![kps[1].1.clone(), kps[2].1.clone()]);
+        });
+    assert_eq!(
+        shared_storage_calls.load(Ordering::SeqCst),
+        5,
+        "batched ingest_directory_relay_events must batch evidence into one transaction"
+    );
+    assert_eq!(
+        (evidence_txs, replacement_inserts, barrier_inserts),
+        (1, 2, 0),
+        "batched ingest_directory_relay_events must commit both replacements in 1 transaction"
+    );
+    for idx in [1, 2] {
+        assert_eq!(
+            cache
+                .entry(&authors[idx])
+                .unwrap()
+                .unwrap()
+                .key_package
+                .unwrap()
+                .key_package_event_id,
+            kps[idx].0
+        );
+        assert_eq!(
+            shared
+                .public_key_package_replacements(&authors[idx])
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // 3. Batch containing a KeyPackage and a subsequent kind-5 deletion for that event commits both
+    //    in one evidence transaction and clears the projected key package.
+    let del3_event = EventBuilder::new(Kind::from(5), "")
+        .tags([
+            Tag::parse(["e", &kps[3].0]).unwrap(),
+            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from_secs(now - 90))
+        .finalize(&keys_list[3])
+        .unwrap();
+    let del3_record = RelayEventRecord {
+        endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+        event: NostrTransportEvent::from_nostr_event(&del3_event).unwrap(),
+    };
+    shared_storage_calls.store(0, Ordering::SeqCst);
+    let (evidence_txs, replacement_inserts, barrier_inserts) =
+        trace_evidence_transactions(&shared, || {
+            directory.ingest_directory_relay_events(vec![kps[3].1.clone(), del3_record]);
+        });
+    assert_eq!(
+        shared_storage_calls.load(Ordering::SeqCst),
+        4,
+        "batched KeyPackage + deletion ingest must share one evidence transaction"
+    );
+    assert_eq!(
+        (evidence_txs, replacement_inserts, barrier_inserts),
+        (1, 1, 1),
+        "batched KeyPackage + deletion ingest must commit both evidence writes in 1 transaction"
+    );
+    assert!(
+        cache
+            .entry(&authors[3])
+            .unwrap()
+            .and_then(|entry| entry.key_package)
+            .is_none(),
+        "deletion barrier committed in the same batch must fence the deleted KeyPackage"
+    );
+    assert_eq!(
+        shared
+            .public_key_package_replacements(&authors[3])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        shared
+            .public_key_package_barriers(&authors[3])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3b. A kind-5 deletion for a previously cached user (`authors[0]`) clears the cached
+    //     KeyPackage on batch ingest (1 evidence transaction with 1 barrier write).
+    let del0_event = EventBuilder::new(Kind::from(5), "")
+        .tags([
+            Tag::parse(["e", &kps[0].0]).unwrap(),
+            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from_secs(now - 90))
+        .finalize(&keys_list[0])
+        .unwrap();
+    let del0_record = RelayEventRecord {
+        endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+        event: NostrTransportEvent::from_nostr_event(&del0_event).unwrap(),
+    };
+    let (evidence_txs, replacement_inserts, barrier_inserts) =
+        trace_evidence_transactions(&shared, || {
+            directory.ingest_directory_relay_events(vec![del0_record]);
+        });
+    assert_eq!(
+        (evidence_txs, replacement_inserts, barrier_inserts),
+        (1, 0, 1),
+        "kind-5 batch ingest must commit barrier evidence in 1 transaction"
+    );
+    assert!(
+        cache
+            .entry(&authors[0])
+            .unwrap()
+            .unwrap()
+            .key_package
+            .is_none(),
+        "batch kind-5 deletion must clear previously cached KeyPackage"
+    );
+
+    // 4. Direct public `remember_directory_key_package` continues writing replacement evidence.
+    let direct_keys = Keys::generate();
+    let direct_author = direct_keys.public_key().to_hex();
+    let mut direct_engine =
+        cgka_engine::EngineBuilder::new(storage_sqlite::SqliteAccountStorage::in_memory().unwrap())
+            .identity(hex::decode(&direct_author).unwrap())
+            .account_identity_proof_signer(Arc::new(TestProofSigner(direct_keys.clone())))
+            .peeler(Box::new(transport_nostr_peeler::NostrMlsPeeler::default()))
+            .build()
+            .unwrap();
+    let direct_kp = direct_engine.fresh_key_package().await.unwrap();
+    let (direct_event_id, direct_record) = make_signed_kp(
+        &direct_keys,
+        &direct_author,
+        direct_kp,
+        "direct-slot",
+        now - 50,
+    );
+    let direct_fetched = key_package_from_record(direct_record).unwrap();
+    directory
+        .remember_directory_key_package(&direct_fetched)
+        .unwrap();
+    assert_eq!(
+        shared
+            .public_key_package_replacements(&direct_author)
+            .unwrap()[0]
+            .event_id_hex,
+        direct_event_id
+    );
+
+    // 5. Transient batch `shared_storage()` failure falls back to per-event ingestion and stamps
+    //    `observed_at` when each evidence write begins (here `now + 10` after clock advance).
+    let del1_event = EventBuilder::new(Kind::from(5), "")
+        .tags([
+            Tag::parse(["e", &kps[1].0]).unwrap(),
+            Tag::parse(["k", &KIND_MARMOT_KEY_PACKAGE.to_string()]).unwrap(),
+        ])
+        .custom_created_at(Timestamp::from_secs(now - 85))
+        .finalize(&keys_list[1])
+        .unwrap();
+    let del1_record = RelayEventRecord {
+        endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+        event: NostrTransportEvent::from_nostr_event(&del1_event).unwrap(),
+    };
+    fail_shared_storage_calls.store(1, Ordering::SeqCst);
+    directory.ingest_directory_relay_events(vec![kps[4].1.clone(), del1_record]);
+    let repl4 = shared.public_key_package_replacements(&authors[4]).unwrap();
+    assert_eq!(repl4.len(), 1);
+    assert_eq!(
+        repl4[0].observed_at,
+        now + 10,
+        "fallback evidence write must stamp commit-time observed_at"
+    );
+    assert_eq!(
+        cache
+            .entry(&authors[4])
+            .unwrap()
+            .unwrap()
+            .key_package
+            .unwrap()
+            .key_package_event_id,
+        kps[4].0
+    );
+    let barriers1 = shared.public_key_package_barriers(&authors[1]).unwrap();
+    assert_eq!(barriers1.len(), 1);
+    assert_eq!(
+        barriers1[0].observed_at,
+        now + 10,
+        "fallback deletion barrier write must stamp commit-time observed_at"
+    );
+    assert!(
+        cache
+            .entry(&authors[1])
+            .unwrap()
+            .unwrap()
+            .key_package
+            .is_none(),
+        "fallback kind-5 deletion must clear cached KeyPackage for other author"
+    );
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}
