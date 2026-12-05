@@ -5522,7 +5522,7 @@ fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
     }
 
     let sealed_founding = seal_and_bind(&mut alice, &welcomes);
-    for (peer, sealed) in founders.iter_mut().zip(sealed_founding.into_iter()) {
+    for (peer, sealed) in founders.iter_mut().zip(sealed_founding) {
         assert_eq!(join_raw(peer, sealed).unwrap(), group_id);
         assert_eq!(
             peer.epoch(&group_id).unwrap(),
@@ -5587,7 +5587,7 @@ fn multi_invitee_welcomes_carry_one_recipient_secret_and_join_cleanly() {
         );
     }
 
-    for (peer, sealed) in later_peers.iter_mut().zip(sealed_invites.into_iter()) {
+    for (peer, sealed) in later_peers.iter_mut().zip(sealed_invites) {
         assert_eq!(join_raw(peer, sealed).unwrap(), group_id);
         assert_eq!(
             peer.epoch(&group_id).unwrap(),

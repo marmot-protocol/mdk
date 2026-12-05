@@ -467,7 +467,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 
 - **File:** `engine/audit_log.rs`
   - **Owns:** Append-only forensic audit log wiring — recorder install, JSONL round-trip, and
-    the in-flight operation context: a send or group creation dropped mid-await leaves no context for later rows.
+    the in-flight operation context: later rows do not inherit an ended operation's context.
     `ignored_replays_record_only_their_outcome` owns the inbound row set: a duplicate or own-echo replay writes only
     its `ingest_outcome`, with the delivery's transport context, while a processed message keeps
     `transport_received` → `ingest_entry` → `ingest_outcome` (mdk#3300). The app path's single row per replay is
