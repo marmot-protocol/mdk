@@ -739,7 +739,9 @@ impl AccountDeviceSession {
             .unwrap_or_else(|error| error.into_inner());
         let Some(pass) = pass.as_mut() else {
             drop(pass);
-            return Ok(self.storage.key_package_lifecycle()?);
+            return Ok(self
+                .storage
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?);
         };
         let generation = self.storage.write_count();
         if let Some((loaded_at, lifecycle)) = &pass.lifecycle
@@ -747,13 +749,17 @@ impl AccountDeviceSession {
         {
             return Ok(lifecycle.clone());
         }
-        let lifecycle = self.storage.key_package_lifecycle()?;
+        let lifecycle = self
+            .storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
         pass.lifecycle = Some((generation, lifecycle.clone()));
         Ok(lifecycle)
     }
 
     pub fn put_key_package_lifecycle(&self, state: &KeyPackageLifecycleState) -> SessionResult<()> {
-        Ok(self.storage.put_key_package_lifecycle(state)?)
+        Ok(self
+            .storage
+            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, state)?)
     }
 
     pub fn stage_key_package_replacement(

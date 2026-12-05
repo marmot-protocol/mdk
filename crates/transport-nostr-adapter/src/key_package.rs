@@ -690,4 +690,54 @@ mod tests {
             .and_then(|candidate| candidate.get(1))
             .map(String::as_str)
     }
+
+    #[test]
+    fn key_package_publication_accepts_96_hex_sha384_i_tag_while_keeping_32_byte_account_id() {
+        let keys = Keys::generate();
+        let mut publication = sample_publication();
+        publication.account_id = MemberId::new(keys.public_key().to_bytes().to_vec());
+        let sha384_ref_hex = "cc".repeat(48);
+        publication.key_package_ref = sha384_ref_hex.clone();
+        publication.mls_ciphersuite = "0x0052".into();
+
+        let unsigned = publication.to_event_at(1_700_000_000).unwrap();
+        assert_eq!(tag(&unsigned, "i"), Some(sha384_ref_hex.as_str()));
+        assert_eq!(tag(&unsigned, "mls_ciphersuite"), Some("0x0052"));
+
+        let signed = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_KEY_PACKAGE as u16),
+            unsigned.content.clone(),
+        )
+        .tags(
+            unsigned
+                .tags
+                .iter()
+                .cloned()
+                .map(Tag::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        )
+        .custom_created_at(Timestamp::from_secs(1_700_000_000))
+        .finalize(&keys)
+        .unwrap();
+        let event = NostrTransportEvent::from_nostr_event(&signed).unwrap();
+        assert!(publication.matches_prepared_event(&event).unwrap());
+
+        let mut mismatch = event.clone();
+        for tag in &mut mismatch.tags {
+            if tag.first().is_some_and(|name| name == "i") {
+                tag[1] = "dd".repeat(32);
+            }
+        }
+        assert!(!publication.matches_prepared_event(&mismatch).unwrap());
+
+        let bad_account = NostrKeyPackagePublication {
+            account_id: MemberId::new(vec![0xA1; 48]),
+            ..publication
+        };
+        assert!(matches!(
+            bad_account.to_event_at(1_700_000_000),
+            Err(TransportAdapterError::Publish(msg)) if msg.contains("32-byte Nostr pubkey")
+        ));
+    }
 }

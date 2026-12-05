@@ -614,19 +614,21 @@ impl<S: StorageProvider> Engine<S> {
             .app_components
             .contains(DEVICE_ROSTER_COMPONENT_ID)
         {
-            let own_slot = own_device_slot(self.storage.as_ref()).ok().flatten();
+            let own_slot = own_device_slot(self.storage.as_ref(), self.ciphersuite)
+                .ok()
+                .flatten();
             req.app_components
                 .iter()
                 .find(|component| component.component_id == DEVICE_ROSTER_COMPONENT_ID)
                 .and_then(|component| decode_device_roster_v1(&component.data).ok())
                 .and_then(|roster| {
-                    OwnDeviceTag::find(roster, own_slot, self.identity.signer.public())
+                    OwnDeviceTag::find(roster, own_slot, self.identity.signer().public())
                 })
         } else {
             self.own_device_tag(&self.storage).ok().flatten()
         };
         let device_tag = own_tag
-            .map(|own| own.seal(&self.crypto, &self.identity.signer))
+            .map(|own| own.seal(&self.crypto, self.identity.signer()))
             .transpose()?;
         let leaf_extensions = self
             .identity
@@ -686,16 +688,16 @@ impl<S: StorageProvider> Engine<S> {
             let mls_group = match &chosen {
                 Some(ChosenGroup { group_id, .. }) => MlsGroup::new_with_group_id(
                     &provider,
-                    &self.identity.signer,
+                    self.identity.signer(),
                     &group_config,
                     openmls::group::GroupId::from_slice(group_id.as_slice()),
-                    self.identity.credential_with_key.clone(),
+                    self.identity.credential_with_key(),
                 ),
                 None => MlsGroup::new(
                     &provider,
-                    &self.identity.signer,
+                    self.identity.signer(),
                     &group_config,
-                    self.identity.credential_with_key.clone(),
+                    self.identity.credential_with_key(),
                 ),
             }
             .map_err(|e| EngineError::Backend(format!("group new: {e:?}")))?;
@@ -790,7 +792,7 @@ impl<S: StorageProvider> Engine<S> {
                     }
                     None => {
                         let (_commit_out, welcome_out, _group_info) = mls_group
-                            .add_members(&provider, &self.identity.signer, &parsed_kps)
+                            .add_members(&provider, self.identity.signer(), &parsed_kps)
                             .map_err(|e| EngineError::Backend(format!("add_members: {e:?}")))?;
                         welcome_out
                     }
@@ -1695,7 +1697,9 @@ impl<S: StorageProvider> Engine<S> {
             // Before anything is decrypted, so a delivery for another
             // device consumes nothing and never reaches the rejoin offers.
             let lifecycle = match (&key_package_claim, storage.maintenance_storage()) {
-                (Some(_), Some(maintenance)) => maintenance.key_package_lifecycle()?,
+                (Some(_), Some(maintenance)) => {
+                    maintenance.key_package_lifecycle(u16::from(self.ciphersuite))?
+                }
                 _ => None,
             };
             let consumed_key_package_ref = match welcome_key_package_of_this_device(
@@ -2045,7 +2049,7 @@ impl<S: StorageProvider> Engine<S> {
             // another slot, leaves a copy this device can never tag in, and
             // an entry with no key can never get one ("Key binding").
             if accepted_device_group.is_some() {
-                let own_slot = own_device_slot(storage)?;
+                let own_slot = own_device_slot(storage, self.ciphersuite)?;
                 let own_key = mls_group
                     .own_leaf_node()
                     .map(|leaf| leaf.signature_key().as_slice().to_vec());
@@ -2252,10 +2256,10 @@ impl<S: StorageProvider> Engine<S> {
             )?;
             if let Some(maintenance) = storage.maintenance_storage() {
                 let mut lifecycle = maintenance
-                    .key_package_lifecycle()?
+                    .key_package_lifecycle(u16::from(self.ciphersuite))?
                     .unwrap_or_else(|| KeyPackageLifecycleState::slot_only(String::new()));
                 lifecycle.record_consumed_key_package(&consumed_key_package_ref, joined_at);
-                maintenance.put_key_package_lifecycle(&lifecycle)?;
+                maintenance.put_key_package_lifecycle(u16::from(self.ciphersuite), &lifecycle)?;
             }
             // The issued record goes with the bundle the join consumed.
             if let Some(record) = &sibling_record {

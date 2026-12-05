@@ -725,7 +725,7 @@ impl<S: StorageProvider> Engine<S> {
             .own_device_tag(storage)
             .ok()
             .flatten()
-            .map(|own| own.seal(&self.crypto, &self.identity.signer))
+            .map(|own| own.seal(&self.crypto, self.identity.signer()))
             .transpose()?;
         let leaf_extensions = self
             .identity
@@ -743,8 +743,8 @@ impl<S: StorageProvider> Engine<S> {
             .build(
                 self.ciphersuite,
                 &provider,
-                &self.identity.signer,
-                self.identity.credential_with_key.clone(),
+                self.identity.signer(),
+                self.identity.credential_with_key(),
             )
             .map_err(|e| EngineError::Backend(format!("key_package build: {e:?}")))?;
 
@@ -1108,5 +1108,87 @@ mod tests {
         assert_eq!(lifetime_change(&out_of_range, &lifetime, 150), Ok(None));
         let signature = Err::<(), _>(EngineError::Backend("signature".to_owned()));
         assert_eq!(lifetime_change(&signature, &lifetime, 150), Ok(None));
+    }
+
+    #[test]
+    fn key_package_metadata_emits_48_byte_sha384_refs() {
+        use crate::account_identity_proof::{
+            AccountIdentityProofRequest, AccountIdentityProofSigner,
+        };
+        use crate::feature_registry::FeatureRegistry;
+        use crate::identity::Identity;
+        use nostr::prelude::{FinalizeEvent, Keys};
+        use openmls::prelude::Ciphersuite;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+
+        struct TestProofSigner(Keys);
+        impl AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                Ok(request
+                    .proof_event()?
+                    .finalize(&self.0)
+                    .map_err(|e| e.to_string())?
+                    .sig
+                    .to_bytes())
+            }
+        }
+
+        let store = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
+        let proof_signer = TestProofSigner(Keys::generate());
+        let account_bytes = proof_signer.0.public_key().to_bytes().to_vec();
+        let crypto = OpenMlsRustCrypto::default();
+        let suites = [
+            Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+            Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65,
+            Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87,
+        ];
+        let identity = Identity::load_or_generate_for_ciphersuites(
+            crate::DEFAULT_CIPHERSUITE,
+            &suites,
+            account_bytes,
+            &store,
+            crypto.crypto(),
+            ProtocolProfile::Current,
+            Timestamp(1_700_000_000),
+            &proof_signer,
+        )
+        .unwrap();
+        let registry = FeatureRegistry::default();
+        let components = cgka_traits::app_components::AppComponentSet::from(
+            cgka_traits::default_group_components(),
+        );
+
+        for suite in suites {
+            let caps = leaf_capabilities(&registry, suite, ProtocolProfile::Current);
+            let leaf_extensions = identity
+                .leaf_extensions_for(suite, &components, None)
+                .unwrap();
+            let signer_pair = identity.signer_for_ciphersuite(suite).unwrap();
+            let cred = identity.credential_with_key_for_ciphersuite(suite).unwrap();
+            let bundle = MlsKeyPackage::builder()
+                .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
+                .leaf_node_capabilities(caps)
+                .leaf_node_extensions(leaf_extensions)
+                .mark_as_last_resort()
+                .build(suite, &crypto, &signer_pair.signer(crypto.crypto()), cred)
+                .unwrap();
+            let bytes = MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .unwrap();
+            let wire_kp = KeyPackage::new(bytes).with_protocol_profile(ProtocolProfile::Current);
+            let meta = key_package_metadata(&wire_kp).unwrap();
+            assert_eq!(meta.ciphersuite, u16::from(suite));
+            assert_eq!(
+                meta.key_package_ref_hex.len(),
+                96,
+                "unexpected KeyPackageRef hex length for ciphersuite {:?}",
+                suite
+            );
+            assert_eq!(hex::decode(&meta.key_package_ref_hex).unwrap().len(), 48);
+            assert_eq!(meta.protocol_profile, ProtocolProfile::Current);
+        }
     }
 }

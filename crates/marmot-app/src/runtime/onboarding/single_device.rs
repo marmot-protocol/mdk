@@ -18,7 +18,9 @@ impl AccountSetup<'_> {
             .app()
             .local_key_package_records(&account.label, owned)?;
         let mut slots: HashSet<String> = local.iter().map(|p| p.key_package_id.clone()).collect();
-        if let Some(lifecycle) = storage.key_package_lifecycle()? {
+        if let Some(lifecycle) =
+            storage.key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+        {
             slots.insert(lifecycle.stable_slot_id);
         }
         slots.remove("");

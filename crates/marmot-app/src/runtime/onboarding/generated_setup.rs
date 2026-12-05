@@ -324,7 +324,7 @@ impl MarmotAppRuntime {
                             .accounts
                             .app
                             .account_storage(&account.label)?
-                            .key_package_lifecycle()?
+                            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
                             .ok_or(AppError::AccountSetupRetryRequired)?;
                         lifecycle
                             .pending_replacement
@@ -700,7 +700,7 @@ mod selection_tests {
             .account_storage(&original.account.label)
             .unwrap();
         let original_package = original_storage
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap()
             .pending_replacement
@@ -748,7 +748,7 @@ mod selection_tests {
         );
         assert_eq!(
             original_storage
-                .key_package_lifecycle()
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
                 .unwrap()
                 .unwrap()
                 .pending_replacement

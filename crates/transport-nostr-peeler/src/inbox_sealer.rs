@@ -1100,4 +1100,36 @@ mod tests {
     fn wrong_receiver_keys() -> Keys {
         Keys::parse("5b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e").unwrap()
     }
+
+    #[tokio::test]
+    async fn welcome_peel_rejects_48_byte_key_package_event_id_on_e_tag() {
+        let sender = sender_keys();
+        let receiver = receiver_keys();
+        let receiver_peeler = sealer(&receiver);
+
+        let valid_msg =
+            welcome_rumor_gift_wrap(&sender, &receiver, 1, &[&["wss://group-a.example"]]).await;
+        assert!(receiver_peeler.unseal(&valid_msg).await.is_ok());
+
+        let rumor = EventBuilder::new(
+            Kind::Custom(KIND_MARMOT_WELCOME_RUMOR),
+            BASE64_STANDARD.encode(b"mls welcome bytes"),
+        )
+        .tags([
+            Tag::custom(KEY_PACKAGE_EVENT_TAG, ["44".repeat(48)]),
+            Tag::custom(WELCOME_RELAYS_TAG, ["wss://group-a.example"]),
+        ])
+        .finalize_unsigned(sender.public_key());
+        let gift_wrap = GiftWrapBuilder::new(receiver.public_key(), rumor)
+            .finalize(&sender)
+            .unwrap();
+        let bad_msg = NostrTransportEvent::from_nostr_event(&gift_wrap)
+            .unwrap()
+            .to_transport_message()
+            .unwrap();
+        assert!(matches!(
+            receiver_peeler.unseal(&bad_msg).await,
+            Err(PeelerError::Malformed(_))
+        ));
+    }
 }

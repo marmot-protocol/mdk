@@ -381,9 +381,10 @@ async fn single_device_ignores_unusable_owned_slots_but_preserves_foreign_eviden
         .app
         .account_storage(&id)
         .unwrap()
-        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            "owned-slot".into(),
-        ))
+        .put_key_package_lifecycle(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &cgka_traits::KeyPackageLifecycleState::slot_only("owned-slot".into()),
+        )
         .unwrap();
     let mut c = manager
         .setup_records()
@@ -4325,9 +4326,10 @@ async fn interrupted_interactive_onboarding_defers_startup_and_worker_key_packag
         .app
         .account_storage(&account.label)
         .unwrap()
-        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            "onboarding-slot".into(),
-        ))
+        .put_key_package_lifecycle(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &cgka_traits::KeyPackageLifecycleState::slot_only("onboarding-slot".into()),
+        )
         .unwrap();
     assert!(
         publisher
@@ -9570,7 +9572,7 @@ fn assert_network_setup(
         .app
         .account_storage(&result.account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_eq!(lifecycle.current_key_package.unwrap().bytes(), bytes);

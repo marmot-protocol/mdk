@@ -450,7 +450,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(false);
         }
         let lifecycle = match self.storage.maintenance_storage() {
-            Some(maintenance) => maintenance.key_package_lifecycle()?,
+            Some(maintenance) => maintenance.key_package_lifecycle(u16::from(self.ciphersuite))?,
             None => None,
         };
         Ok(group_lifecycle::joined_welcome_names_another_key_package(
@@ -2375,7 +2375,7 @@ impl<S: StorageProvider> Engine<S> {
                     <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
                         &tx_provider,
                     ),
-                    &self.identity.signer,
+                    self.identity.signer(),
                     |_| true,
                 )
                 .map_err(|e| EngineError::Backend(format!("auto_commit build: {e:?}")))?

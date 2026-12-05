@@ -421,7 +421,10 @@ async fn a_group_context_device_tag_entry_is_unknown_data() {
 pub(super) fn hold_slot(device: &Device, slot: DeviceSlotId) {
     device
         .storage
-        .put_key_package_lifecycle(&KeyPackageLifecycleState::slot_only(hex::encode(slot)))
+        .put_key_package_lifecycle(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &KeyPackageLifecycleState::slot_only(hex::encode(slot)),
+        )
         .unwrap();
 }
 

@@ -173,7 +173,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(None);
         };
         let device_tag = due
-            .map(|own| own.seal(&self.crypto, &self.identity.signer))
+            .map(|own| own.seal(&self.crypto, self.identity.signer()))
             .transpose()?;
         own_leaf_refresh_extensions(leaf, &self.supported_app_components, device_tag)
     }
@@ -204,7 +204,7 @@ mod tests {
     fn refresh_unions_support_and_preserves_every_other_leaf_byte() {
         let engine = crate::distributed_convergence::tests::test_engine();
         let AccountIdentityProofMaterial::LegacyExtension(proof) =
-            &engine.identity.account_identity_proof
+            engine.identity.account_identity_proof()
         else {
             panic!("legacy fixture");
         };
@@ -242,8 +242,8 @@ mod tests {
                 .build(
                     DEFAULT_CIPHERSUITE,
                     &openmls_rust_crypto::OpenMlsRustCrypto::default(),
-                    &engine.identity.signer,
-                    engine.identity.credential_with_key.clone(),
+                    engine.identity.signer(),
+                    engine.identity.credential_with_key(),
                 )
                 .unwrap()
                 .key_package()

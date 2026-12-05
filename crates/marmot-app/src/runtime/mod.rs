@@ -7905,7 +7905,9 @@ impl AccountManager {
         account: &AccountSummary,
     ) -> Result<(), AppError> {
         let storage = self.app.account_storage(&account.label)?;
-        if storage.key_package_lifecycle()?.is_some()
+        if storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+            .is_some()
             || !storage.stored_key_package_bundles()?.is_empty()
         {
             return Err(AppError::AccountSetupKeyPackageRecoveryAvailable);
@@ -10236,7 +10238,7 @@ impl AccountManager {
         Ok(self
             .app
             .account_storage(label)?
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .and_then(|lifecycle| lifecycle.current_key_package)
             .map(|key_package| key_package.bytes().len()))
     }
@@ -10274,7 +10276,7 @@ impl AccountManager {
             && self
                 .app
                 .account_storage(&account.label)?
-                .key_package_lifecycle()?
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
                 .is_some_and(|lifecycle| lifecycle.pending_replacement.is_some())
         {
             // Pre-journal MDK could strand an account after persisting the exact

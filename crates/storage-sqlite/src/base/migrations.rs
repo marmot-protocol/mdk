@@ -465,6 +465,8 @@ mod migration_0236_recovery_route_pacing;
 mod migration_0237_transport_fanout_schedule;
 #[path = "migrations/0238_local_submission_media_receipt.rs"]
 mod migration_0238_local_submission_media_receipt;
+#[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
+mod migration_0239_multi_suite_lifecycle_and_history_keys;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1747,6 +1749,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0238_local_submission_media_receipt",
         suspend_foreign_keys: &[],
         apply: migration_0238_local_submission_media_receipt::apply,
+    },
+    Migration {
+        version: 239,
+        name: "0239_multi_suite_lifecycle_and_history_keys",
+        suspend_foreign_keys: &[],
+        apply: migration_0239_multi_suite_lifecycle_and_history_keys::apply,
     },
 ];
 

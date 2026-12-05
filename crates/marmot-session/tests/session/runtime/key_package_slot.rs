@@ -2071,3 +2071,53 @@ async fn record_removed_slot_rejects_not_me_reason() {
     );
     assert_eq!(adapter.publishes().len(), publishes_before);
 }
+
+#[tokio::test]
+async fn slot_lifecycle_and_roster_announcement_preserve_48_byte_key_package_ref() {
+    use cgka_traits::app_components::{DEVICE_ROSTER_COMPONENT_ID, decode_device_roster_v1};
+
+    let dir = relaxed_storage_dir().unwrap();
+    let now = unix_now();
+    let wall = Arc::new(TestWallClock::new(now));
+    let (_laptop_path, device_group, mut runtime, adapter, laptop_slot) =
+        unsettled_laptop_device_group(&dir, &wall, &[KEY_ENDPOINT]).await;
+    runtime.set_device_tag_key_holding(&[]).await.unwrap();
+    let publishes_before = adapter.publishes().len();
+
+    let sha384_ref = vec![0x48_u8; 48];
+    let mut lifecycle = runtime.session().key_package_lifecycle().unwrap().unwrap();
+    lifecycle.current_key_package_ref = Some(sha384_ref.clone());
+    lifecycle.authored_event_created_at = None;
+    runtime
+        .session()
+        .put_key_package_lifecycle(&lifecycle)
+        .unwrap();
+
+    assert_eq!(
+        runtime
+            .session()
+            .key_package_lifecycle()
+            .unwrap()
+            .unwrap()
+            .current_key_package_ref
+            .as_deref(),
+        Some(sha384_ref.as_slice())
+    );
+    assert!(runtime.key_package_refresh_overdue().unwrap());
+
+    let effects = runtime.announce_key_package_holding(&[]).await.unwrap();
+    assert!(!effects.reports.is_empty());
+    assert_eq!(adapter.publishes().len(), publishes_before + 1);
+    assert!(!runtime.key_package_refresh_overdue().unwrap());
+
+    let roster_bytes = runtime
+        .session()
+        .app_component(&device_group, DEVICE_ROSTER_COMPONENT_ID)
+        .unwrap()
+        .unwrap();
+    let roster = decode_device_roster_v1(&roster_bytes).unwrap();
+    assert_eq!(
+        roster.devices[&laptop_slot].announced_key_package.as_deref(),
+        Some(sha384_ref.as_slice())
+    );
+}

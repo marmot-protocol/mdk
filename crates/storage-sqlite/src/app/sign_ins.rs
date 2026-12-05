@@ -813,4 +813,20 @@ mod tests {
         assert!(!cc.before_this_device);
         assert_eq!((cc.answer, cc.answered_at), (Unanswered, None));
     }
+
+    #[test]
+    fn sign_ins_preserve_96_hex_sha384_key_package_ref() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let sha384_ref_hex = "cd".repeat(48);
+        let item = ObservedSignIn {
+            slot_id_hex: "aa".into(),
+            client: "client".into(),
+            published_at: 100,
+            key_package_event_id_hex: "11".repeat(32),
+            key_package_ref_hex: sha384_ref_hex.clone(),
+        };
+        assert!(check(&store, &[item], true, 100));
+        let stored = store.sign_in("aa").unwrap().unwrap();
+        assert_eq!(stored.key_package_ref_hex, sha384_ref_hex);
+    }
 }

@@ -128,7 +128,7 @@ impl AppClient {
         let Some(own_slot) = self
             .app
             .account_storage(&self.state.label)?
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .and_then(|lifecycle| device_slot(&lifecycle.stable_slot_id).ok())
         else {
             return Ok(None);

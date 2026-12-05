@@ -60,7 +60,7 @@ impl Device {
         self.app
             .account_storage("alice")
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap()
             .stable_slot_id
@@ -611,7 +611,7 @@ async fn a_completed_link_can_disappear_from_the_approvers_selected_roster() {
         .app
         .account_storage("alice")
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_ne!(

@@ -200,7 +200,7 @@ impl<S: StorageProvider> Engine<S> {
     fn stored_history_key(&self) -> Result<Option<AccountDeviceHistoryKey>, EngineError> {
         let Some(key) = self
             .storage
-            .account_device_history_key(self.identity.self_id())?
+            .account_device_history_key(self.identity.self_id(), u16::from(self.ciphersuite))?
         else {
             return Ok(None);
         };
@@ -463,5 +463,23 @@ mod tests {
             !rendered.contains("222, 173, 190, 239") && !rendered.contains("deadbeef"),
             "open_history Debug must not expose decrypted bytes: {rendered}"
         );
+    }
+
+    #[test]
+    fn a_mismatched_ciphersuite_row_is_refused() {
+        let engine = crate::distributed_convergence::tests::test_engine();
+        let bad_row = AccountDeviceHistoryKey {
+            marmot_identity: engine.identity.self_id().clone(),
+            ciphersuite: 3,
+            public_key: vec![1; 32],
+            private_key: vec![2; 32].into(),
+        };
+        assert!(matches!(
+            engine.check_history_key_ciphersuite(&bad_row),
+            Err(EngineError::UnsupportedCiphersuite {
+                got: 3,
+                required: 1
+            })
+        ));
     }
 }

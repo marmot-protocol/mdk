@@ -422,7 +422,7 @@ mod tests {
                     group
                         .self_update(
                             &provider,
-                            &engine.identity.signer,
+                            engine.identity.signer(),
                             LeafNodeParameters::default(),
                         )
                         .unwrap();

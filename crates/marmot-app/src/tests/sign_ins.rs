@@ -85,7 +85,7 @@ pub(super) fn own_slot(client: &AppClient) -> String {
         .app
         .account_storage("alice")
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap()
         .stable_slot_id
@@ -1556,7 +1556,10 @@ async fn a_restored_device_does_not_warn_of_its_own_newer_key_package() {
     published_key_package(&mut phone, &account.relay).await;
     let slot = own_slot(&phone);
     let storage = phone.app.account_storage("alice").unwrap();
-    let backup = storage.key_package_lifecycle().unwrap().unwrap();
+    let backup = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
     // A newer KeyPackage of its own, published after the backup.
     let first = published_at(&phone);
     publish_into_slot(&account, &slot, "not a key package", first + 2);
@@ -1567,7 +1570,9 @@ async fn a_restored_device_does_not_warn_of_its_own_newer_key_package() {
     assert!(newer.content != "not a key package");
     phone.take_compromise_warning_changed();
 
-    storage.put_key_package_lifecycle(&backup).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &backup)
+        .unwrap();
     let report = phone.check_sign_ins().await.unwrap();
     assert_eq!(report.slots[&slot], SlotOutcome::OwnSlotForeign);
     assert!(!phone.take_compromise_warning_changed());
@@ -1681,11 +1686,16 @@ pub(super) fn relay_serves_slot(relay: &ScriptedPushRelayClient, slot: &str) -> 
 /// emptied of one less than a day old waits. Returns its new time.
 pub(super) fn publish_two_days_ago(client: &AppClient) -> u64 {
     let storage = client.app.account_storage(&client.state.label).unwrap();
-    let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+    let mut lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
     let published = lifecycle.authored_event_created_at.as_mut().unwrap();
     published.0 -= 2 * 24 * 60 * 60;
     let aged = published.0;
-    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
     aged
 }
 
@@ -1722,11 +1732,16 @@ async fn a_relay_serving_the_previous_key_package_gets_the_current_event_again()
     // Simulate time passing since the ACK, so the existing fanout retry
     // policy allows the replay on the next maintenance pass.
     let storage = phone.app.account_storage("alice").unwrap();
-    let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+    let mut lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
     for target in &mut lifecycle.publication_targets {
         target.last_attempt_at = Some(cgka_traits::Timestamp(unix_now_seconds() - 3_601));
     }
-    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
 
     phone.key_package_lifecycle_changed = false;
     let report = phone.check_sign_ins().await.unwrap();
@@ -1949,9 +1964,10 @@ async fn a_device_with_no_slot_yet_still_checks_sign_ins() {
         .app
         .account_storage("alice")
         .unwrap()
-        .put_key_package_lifecycle(&cgka_traits::KeyPackageLifecycleState::slot_only(
-            String::new(),
-        ))
+        .put_key_package_lifecycle(
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
+            &cgka_traits::KeyPackageLifecycleState::slot_only(String::new()),
+        )
         .unwrap();
 
     let report = laptop.check_sign_ins().await.unwrap();
@@ -2239,14 +2255,19 @@ async fn an_empty_read_from_before_an_acceptance_makes_no_refill() {
     // serves nothing in the slot. Its retry is due.
     {
         let storage = phone.app.account_storage("alice").unwrap();
-        let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+        let mut lifecycle = storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap();
         assert!(!lifecycle.publication_targets.is_empty());
         for target in &mut lifecycle.publication_targets {
             target.state = cgka_traits::TransportFanoutAttemptState::AttemptedFailed;
             target.attempt_count = 1;
             target.last_attempt_at = Some(cgka_traits::Timestamp(published));
         }
-        storage.put_key_package_lifecycle(&lifecycle).unwrap();
+        storage
+            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+            .unwrap();
     }
     relay_empties_slot(&account.relay, &slot);
 

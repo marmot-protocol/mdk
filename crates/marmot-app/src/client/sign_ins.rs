@@ -1083,7 +1083,7 @@ impl AppClient {
         let Some(lifecycle) = self
             .app
             .account_storage(&self.state.label)?
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
         else {
             return Ok(OwnKeyPackages::default());
         };

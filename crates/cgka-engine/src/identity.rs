@@ -1,13 +1,15 @@
-//! Local client identity — signer + credential bundle carried by the engine.
+//! Local client identity — per-`SignatureScheme` signers and per-`Ciphersuite`
+//! credentials/proofs carried by the engine.
 //!
-//! Generated once per Marmot identity and persisted through the configured
-//! storage backend so reopened account-device sessions keep the same MLS
-//! signing key.
+//! Generated lazily per requested ciphersuite and persisted through the
+//! configured storage backend so reopened account-device sessions keep the same
+//! MLS signing keys and durable kind-450 proofs without generating unused
+//! schemes on open.
 
 use cgka_traits::error::EngineError;
 use cgka_traits::group::{Group, ProtocolProfile};
 use cgka_traits::storage::{
-    AccountDeviceSignerBinding, StorageProvider as CgkaStorageProvider, StorageResult,
+    AccountDeviceSignerBinding, StorageError, StorageProvider as CgkaStorageProvider,
 };
 use cgka_traits::transport::Timestamp;
 use cgka_traits::types::MemberId;
@@ -20,20 +22,29 @@ use openmls::prelude::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::Ciphersuite;
+use std::collections::BTreeMap;
 
-/// Bundle of everything needed to sign + identify the local client.
+/// Bundle of per-`SignatureScheme` signers and per-`Ciphersuite` durable
+/// account-identity proofs for the local account-device client.
+///
+/// Current proofs are durable and retain their signed timestamp across
+/// account-device opens. Keys and proofs are generated lazily only for
+/// ciphersuites explicitly requested via [`Self::load_or_generate`],
+/// [`Self::load_or_generate_for_ciphersuites`], or
+/// [`Self::ensure_ciphersuite`].
 pub struct Identity {
-    pub(crate) signer: SignatureKeyPair,
-    pub(crate) credential_with_key: CredentialWithKey,
+    default_ciphersuite: Ciphersuite,
+    protocol_profile: ProtocolProfile,
     pub(crate) self_id: MemberId,
-    /// Validated proof material for this MLS-key binding. Current proofs are
-    /// durable and retain their signed timestamp across account-device opens.
-    pub(crate) account_identity_proof: crate::account_identity_proof::AccountIdentityProofMaterial,
+    signers: BTreeMap<u16, SignatureKeyPair>,
+    account_identity_proofs:
+        BTreeMap<u16, crate::account_identity_proof::AccountIdentityProofMaterial>,
 }
 
 impl Identity {
     /// Load or create an identity with a basic credential whose `identity`
-    /// field carries `identity_bytes` (opaque — typically a stable pubkey).
+    /// field carries `identity_bytes` (opaque — typically a stable pubkey),
+    /// initializing only `ciphersuite`.
     /// A proof signed here is dated `created_at`; a stored proof that still
     /// validates keeps its own timestamp.
     pub fn load_or_generate<S>(
@@ -48,69 +59,101 @@ impl Identity {
     where
         S: CgkaStorageProvider,
     {
+        Self::load_or_generate_for_ciphersuites(
+            ciphersuite,
+            &[],
+            identity_bytes,
+            storage,
+            crypto,
+            protocol_profile,
+            created_at,
+            proof_signer,
+        )
+    }
+
+    /// Load or create an identity initializing `default_ciphersuite` plus each
+    /// suite in `extra_ciphersuites`. Strictly lazy: never generates keys or
+    /// requests proofs for unrequested ciphersuites.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_or_generate_for_ciphersuites<S>(
+        default_ciphersuite: Ciphersuite,
+        extra_ciphersuites: &[Ciphersuite],
+        identity_bytes: Vec<u8>,
+        storage: &S,
+        crypto: &impl OpenMlsCrypto,
+        protocol_profile: ProtocolProfile,
+        created_at: Timestamp,
+        proof_signer: &dyn crate::account_identity_proof::AccountIdentityProofSigner,
+    ) -> Result<Self, String>
+    where
+        S: CgkaStorageProvider,
+    {
         // foundation/identity.md: the local Marmot identity is a 32-byte x-only
         // secp256k1 public key. Reject anything else before it can become a
         // credential other clients would also reject.
         validate_credential_identity(&identity_bytes).map_err(|e| e.to_string())?;
-        let scheme: SignatureScheme = ciphersuite.signature_algorithm();
-        let self_id = MemberId::new(identity_bytes.clone());
-        let (signer, mut binding) =
-            if let Some(binding) = storage_err(storage.account_device_signer(&self_id))? {
-                let signer = SignatureKeyPair::read(
-                    storage.mls_storage(),
-                    &binding.mls_signature_public_key,
-                    scheme,
-                )
-                .ok_or_else(|| {
-                    "identity storage: local signer record exists, but OpenMLS keypair is missing"
-                        .to_string()
-                })?;
-                (signer, binding)
-            } else {
-                let (private, public) = crypto
-                    .signature_key_gen(scheme)
-                    .map_err(|e| format!("signer: {e}"))?;
-                let signer = SignatureKeyPair::from_raw(scheme, private, public);
-                signer
-                    .store(storage.mls_storage())
-                    .map_err(|e| format!("store signer: {e:?}"))?;
-                let binding = AccountDeviceSignerBinding {
-                    marmot_identity: self_id.clone(),
-                    mls_signature_public_key: signer.to_public_vec(),
-                    account_identity_proof: None,
-                };
-                // Retain the key binding even when signing is cancelled. A retry
-                // acquires a proof for this key rather than creating another key.
-                storage_err(storage.put_account_device_signer(&binding))?;
-                (signer, binding)
-            };
-
-        let credential = BasicCredential::new(identity_bytes.clone());
-        let credential_with_key = CredentialWithKey {
-            credential: credential.into(),
-            signature_key: signer.public().into(),
+        let self_id = MemberId::new(identity_bytes);
+        let mut identity = Self {
+            default_ciphersuite,
+            protocol_profile,
+            self_id,
+            signers: BTreeMap::new(),
+            account_identity_proofs: BTreeMap::new(),
         };
-        let retained = binding.account_identity_proof.as_ref().filter(|proof| {
-            protocol_profile == ProtocolProfile::Current
-                && crate::account_identity_proof::validate_current_proof_for_key(
-                    proof,
-                    &identity_bytes,
-                    &binding.mls_signature_public_key,
-                    ciphersuite,
-                )
-                .is_ok()
-        });
-        let account_identity_proof = if let Some(proof) = retained {
-            crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
-                proof.clone(),
-            )
+        identity.ensure_ciphersuite(
+            default_ciphersuite,
+            storage,
+            crypto,
+            created_at,
+            proof_signer,
+        )?;
+        for &suite in extra_ciphersuites {
+            identity.ensure_ciphersuite(suite, storage, crypto, created_at, proof_signer)?;
+        }
+        Ok(identity)
+    }
+
+    /// Lazily load or generate the MLS signing keypair (keyed by
+    /// `ciphersuite.signature_algorithm()`) and durable account-identity proof
+    /// (keyed by `ciphersuite`) needed for `ciphersuite`. Persists keys and
+    /// proofs through atomic read/merge/write transactions against the latest
+    /// stored `AccountDeviceSignerBinding`, while keeping external
+    /// `proof_signer` calls strictly outside storage transactions.
+    pub fn ensure_ciphersuite<S>(
+        &mut self,
+        ciphersuite: Ciphersuite,
+        storage: &S,
+        crypto: &impl OpenMlsCrypto,
+        created_at: Timestamp,
+        proof_signer: &dyn crate::account_identity_proof::AccountIdentityProofSigner,
+    ) -> Result<(), String>
+    where
+        S: CgkaStorageProvider,
+    {
+        let scheme: SignatureScheme = ciphersuite.signature_algorithm();
+        let scheme_id = scheme as u16;
+        let suite_id = u16::from(ciphersuite);
+        if self.signers.contains_key(&scheme_id)
+            && self.account_identity_proofs.contains_key(&suite_id)
+        {
+            return Ok(());
+        }
+
+        let LoadedSchemeSigner {
+            public_key,
+            new_signer,
+            existing_proof,
+        } = self.load_or_create_scheme_signer(ciphersuite, scheme, storage, crypto)?;
+
+        let account_identity_proof = if let Some(proof) = existing_proof {
+            proof
         } else {
             let proof = crate::account_identity_proof::account_identity_proof_material(
-                &identity_bytes,
-                &binding.mls_signature_public_key,
+                self.self_id.as_slice(),
+                &public_key,
                 ciphersuite,
                 scheme,
-                protocol_profile,
+                self.protocol_profile,
                 created_at.0,
                 proof_signer,
             )
@@ -121,40 +164,217 @@ impl Identity {
             {
                 crate::account_identity_proof::validate_current_proof_for_key(
                     raw,
-                    &identity_bytes,
-                    &binding.mls_signature_public_key,
+                    self.self_id.as_slice(),
+                    &public_key,
                     ciphersuite,
                 )
                 .map_err(|e| e.to_string())?;
-                binding.account_identity_proof = Some(raw.clone());
-                storage_err(storage.put_account_device_signer(&binding))?;
+                self.persist_current_proof(scheme_id, suite_id, &public_key, raw, storage)?;
             }
             proof
         };
-        Ok(Self {
-            signer,
-            credential_with_key,
-            self_id,
-            account_identity_proof,
-        })
+
+        if let Some(signer) = new_signer {
+            self.signers.insert(scheme_id, signer);
+        }
+        self.account_identity_proofs
+            .insert(suite_id, account_identity_proof);
+        Ok(())
+    }
+
+    fn load_or_create_scheme_signer<S: CgkaStorageProvider>(
+        &self,
+        ciphersuite: Ciphersuite,
+        scheme: SignatureScheme,
+        storage: &S,
+        crypto: &impl OpenMlsCrypto,
+    ) -> Result<LoadedSchemeSigner, String> {
+        let scheme_id = scheme as u16;
+        let suite_id = u16::from(ciphersuite);
+        storage
+            .with_transaction(|tx| -> Result<_, IdentityTxError> {
+                let mut binding = tx
+                    .account_device_signer(&self.self_id)?
+                    .unwrap_or_else(|| AccountDeviceSignerBinding::new(self.self_id.clone()));
+
+                let (public_key, new_signer) = if let Some(existing) = self.signers.get(&scheme_id)
+                {
+                    let public_key = existing.to_public_vec();
+                    match binding.signature_public_key(scheme_id) {
+                        Some(stored_key) if stored_key != public_key.as_slice() => {
+                            return Err(IdentityTxError(
+                                "identity storage: stored MLS signer key does not match in-memory signer"
+                                    .to_string(),
+                            ));
+                        }
+                        None => {
+                            binding.set_signature_public_key(scheme_id, public_key.clone());
+                            tx.put_account_device_signer(&binding)?;
+                        }
+                        Some(_) => {}
+                    }
+                    (public_key, None)
+                } else if let Some(stored_public_key) = binding.signature_public_key(scheme_id) {
+                    let signer = SignatureKeyPair::read(tx.mls_storage(), stored_public_key, scheme)
+                        .ok_or_else(|| {
+                            IdentityTxError(
+                                "identity storage: local signer record exists, but OpenMLS keypair is missing"
+                                    .to_string(),
+                            )
+                        })?;
+                    (stored_public_key.to_vec(), Some(signer))
+                } else {
+                    let (private, public) = crypto
+                        .signature_key_gen(scheme)
+                        .map_err(|e| IdentityTxError(format!("signer: {e}")))?;
+                    let signer = SignatureKeyPair::from_raw(scheme, private, public);
+                    signer
+                        .store(tx.mls_storage())
+                        .map_err(|e| IdentityTxError(format!("store signer: {e:?}")))?;
+                    let public_key = signer.to_public_vec();
+                    binding.set_signature_public_key(scheme_id, public_key.clone());
+                    // Retain the key binding even when signing is cancelled. A retry
+                    // acquires a proof for this key rather than creating another key.
+                    tx.put_account_device_signer(&binding)?;
+                    (public_key, Some(signer))
+                };
+
+                let retained = binding
+                    .account_identity_proof(suite_id)
+                    .filter(|proof| {
+                        self.protocol_profile == ProtocolProfile::Current
+                            && crate::account_identity_proof::validate_current_proof_for_key(
+                                proof,
+                                self.self_id.as_slice(),
+                                &public_key,
+                                ciphersuite,
+                            )
+                            .is_ok()
+                    })
+                    .map(|proof| {
+                        crate::account_identity_proof::AccountIdentityProofMaterial::CurrentComponent(
+                            proof.to_vec(),
+                        )
+                    });
+                Ok(LoadedSchemeSigner {
+                    public_key,
+                    new_signer,
+                    existing_proof: retained,
+                })
+            })
+            .map_err(|err| err.0)
+    }
+
+    fn persist_current_proof<S: CgkaStorageProvider>(
+        &self,
+        scheme_id: u16,
+        suite_id: u16,
+        public_key: &[u8],
+        raw_proof: &[u8],
+        storage: &S,
+    ) -> Result<(), String> {
+        storage
+            .with_transaction(|tx| -> Result<(), IdentityTxError> {
+                let mut binding = tx
+                    .account_device_signer(&self.self_id)?
+                    .unwrap_or_else(|| AccountDeviceSignerBinding::new(self.self_id.clone()));
+                match binding.signature_public_key(scheme_id) {
+                    Some(stored_key) if stored_key != public_key => {
+                        return Err(IdentityTxError(
+                            "identity storage: stored MLS signer key changed concurrently before proof could be saved"
+                                .to_string(),
+                        ));
+                    }
+                    None => binding.set_signature_public_key(scheme_id, public_key.to_vec()),
+                    Some(_) => {}
+                }
+                binding.set_account_identity_proof(suite_id, raw_proof.to_vec());
+                tx.put_account_device_signer(&binding)?;
+                Ok(())
+            })
+            .map_err(|err| err.0)
     }
 
     pub fn self_id(&self) -> &MemberId {
         &self.self_id
     }
 
-    pub(crate) fn protocol_profile(&self) -> ProtocolProfile {
-        self.account_identity_proof.protocol_profile()
+    pub fn default_ciphersuite(&self) -> Ciphersuite {
+        self.default_ciphersuite
     }
 
-    /// Extensions for a new own LeafNode, carrying `device_tag` when this
-    /// device can tag.
-    pub(crate) fn leaf_extensions(
+    pub(crate) fn protocol_profile(&self) -> ProtocolProfile {
+        self.protocol_profile
+    }
+
+    pub fn signer_for_scheme(&self, scheme: SignatureScheme) -> Option<&SignatureKeyPair> {
+        self.signers.get(&(scheme as u16))
+    }
+
+    pub fn signer_for_ciphersuite(&self, ciphersuite: Ciphersuite) -> Option<&SignatureKeyPair> {
+        self.signer_for_scheme(ciphersuite.signature_algorithm())
+    }
+
+    pub fn credential_with_key_for_scheme(
         &self,
+        scheme: SignatureScheme,
+    ) -> Option<CredentialWithKey> {
+        let signer = self.signer_for_scheme(scheme)?;
+        Some(CredentialWithKey {
+            credential: BasicCredential::new(self.self_id.as_slice().to_vec()).into(),
+            signature_key: signer.public().into(),
+        })
+    }
+
+    pub fn credential_with_key_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Option<CredentialWithKey> {
+        self.credential_with_key_for_scheme(ciphersuite.signature_algorithm())
+    }
+
+    pub(crate) fn account_identity_proof_for(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Option<&crate::account_identity_proof::AccountIdentityProofMaterial> {
+        self.account_identity_proofs.get(&u16::from(ciphersuite))
+    }
+
+    pub(crate) fn signer(&self) -> &SignatureKeyPair {
+        self.signer_for_ciphersuite(self.default_ciphersuite)
+            .expect("default ciphersuite signer is initialized during Identity construction")
+    }
+
+    pub(crate) fn credential_with_key(&self) -> CredentialWithKey {
+        self.credential_with_key_for_ciphersuite(self.default_ciphersuite)
+            .expect("default ciphersuite credential is initialized during Identity construction")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn account_identity_proof(
+        &self,
+    ) -> &crate::account_identity_proof::AccountIdentityProofMaterial {
+        self.account_identity_proof_for(self.default_ciphersuite)
+            .expect("default ciphersuite proof is initialized during Identity construction")
+    }
+
+    /// Extensions for a new own LeafNode for `ciphersuite`, carrying
+    /// `device_tag` when this device can tag.
+    pub(crate) fn leaf_extensions_for(
+        &self,
+        ciphersuite: Ciphersuite,
         supported_app_components: &cgka_traits::app_components::AppComponentSet,
         device_tag: Option<Vec<u8>>,
     ) -> Result<Extensions<LeafNode>, EngineError> {
-        let extensions = match &self.account_identity_proof {
+        let proof = self
+            .account_identity_proof_for(ciphersuite)
+            .ok_or_else(|| {
+                EngineError::Other(format!(
+                    "missing account identity proof for ciphersuite 0x{:04x}",
+                    u16::from(ciphersuite)
+                ))
+            })?;
+        let extensions = match proof {
             crate::account_identity_proof::AccountIdentityProofMaterial::LegacyExtension(
                 extension,
             ) => vec![
@@ -176,10 +396,34 @@ impl Identity {
         Extensions::from_vec(extensions)
             .map_err(|error| EngineError::Backend(format!("leaf extensions: {error:?}")))
     }
+
+    /// Extensions for a new own LeafNode under `self.default_ciphersuite`,
+    /// carrying `device_tag` when this device can tag.
+    pub(crate) fn leaf_extensions(
+        &self,
+        supported_app_components: &cgka_traits::app_components::AppComponentSet,
+        device_tag: Option<Vec<u8>>,
+    ) -> Result<Extensions<LeafNode>, EngineError> {
+        self.leaf_extensions_for(
+            self.default_ciphersuite,
+            supported_app_components,
+            device_tag,
+        )
+    }
 }
 
-fn storage_err<T>(result: StorageResult<T>) -> Result<T, String> {
-    result.map_err(|e| format!("identity storage: {e}"))
+struct LoadedSchemeSigner {
+    public_key: Vec<u8>,
+    new_signer: Option<SignatureKeyPair>,
+    existing_proof: Option<crate::account_identity_proof::AccountIdentityProofMaterial>,
+}
+
+struct IdentityTxError(String);
+
+impl From<StorageError> for IdentityTxError {
+    fn from(error: StorageError) -> Self {
+        Self(format!("identity storage: {error}"))
+    }
 }
 
 /// Validate that `identity` is a valid Marmot member-leaf credential identity.

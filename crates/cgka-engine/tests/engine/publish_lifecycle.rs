@@ -2386,8 +2386,10 @@ impl AccountDeviceHistoryKeyStorage for FaultStorage {
     fn account_device_history_key(
         &self,
         marmot_identity: &MemberId,
+        ciphersuite: u16,
     ) -> StorageResult<Option<AccountDeviceHistoryKey>> {
-        self.inner.account_device_history_key(marmot_identity)
+        self.inner
+            .account_device_history_key(marmot_identity, ciphersuite)
     }
 }
 
@@ -2425,17 +2427,24 @@ impl KeyPackageBundleStorage for FaultStorage {
 }
 
 impl MaintenanceStorage for FaultStorage {
-    fn key_package_lifecycle(&self) -> StorageResult<Option<KeyPackageLifecycleState>> {
-        self.inner.key_package_lifecycle()
+    fn key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+    ) -> StorageResult<Option<KeyPackageLifecycleState>> {
+        self.inner.key_package_lifecycle(ciphersuite)
     }
 
-    fn put_key_package_lifecycle(&self, state: &KeyPackageLifecycleState) -> StorageResult<()> {
+    fn put_key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+        state: &KeyPackageLifecycleState,
+    ) -> StorageResult<()> {
         if self.lifecycle_fault.should_fail() {
             return Err(StorageError::Busy(
                 "injected lifecycle-intent write failure".into(),
             ));
         }
-        self.inner.put_key_package_lifecycle(state)
+        self.inner.put_key_package_lifecycle(ciphersuite, state)
     }
 
     fn group_maintenance(
@@ -2819,7 +2828,12 @@ fn lifecycle_retirement_deletes_an_expired_wire_bundle() {
         .promote_key_package_lifecycle(&[retired], &state)
         .unwrap();
     assert_eq!(storage.stored_key_package_bundles().unwrap(), keep);
-    assert_eq!(storage.key_package_lifecycle().unwrap(), Some(state));
+    assert_eq!(
+        storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
+        Some(state)
+    );
 }
 
 #[test]
@@ -2877,7 +2891,12 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
         handle.stored_key_package_bundles().unwrap().is_empty(),
         "a failed lifecycle-intent write must not orphan private init-key material"
     );
-    assert!(handle.key_package_lifecycle().unwrap().is_none());
+    assert!(
+        handle
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .is_none()
+    );
     assert!(state.pending_replacement.is_none());
 
     engine
@@ -2888,7 +2907,9 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
         .as_mut()
         .unwrap()
         .generation_revision = 0;
-    handle.put_key_package_lifecycle(&state).unwrap();
+    handle
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &state)
+        .unwrap();
     let old_state = state.clone();
     let old_bundles = handle.stored_key_package_bundles().unwrap();
     lifecycle_fault.arm(1);
@@ -2901,7 +2922,9 @@ fn key_package_bundle_and_lifecycle_intent_roll_back_together() {
     );
     assert_eq!(state, old_state);
     assert_eq!(
-        handle.key_package_lifecycle().unwrap(),
+        handle
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap(),
         Some(old_state.clone())
     );
     assert_eq!(handle.stored_key_package_bundles().unwrap(), old_bundles);

@@ -209,15 +209,6 @@ pub(crate) enum AccountIdentityProofMaterial {
     CurrentComponent(Vec<u8>),
 }
 
-impl AccountIdentityProofMaterial {
-    pub(crate) fn protocol_profile(&self) -> ProtocolProfile {
-        match self {
-            Self::LegacyExtension(_) => ProtocolProfile::Legacy,
-            Self::CurrentComponent(_) => ProtocolProfile::Current,
-        }
-    }
-}
-
 pub fn account_identity_proof_extension(
     account_identity: &[u8],
     mls_signature_public_key: &[u8],

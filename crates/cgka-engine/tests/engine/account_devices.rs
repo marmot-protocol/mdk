@@ -274,7 +274,7 @@ fn route_to_group(msg: &TransportMessage, gid: &GroupId) -> TransportMessage {
 }
 
 #[test]
-fn a_stored_history_key_from_another_suite_is_refused_without_replacement() {
+fn a_stored_history_key_from_another_suite_coexists_without_replacement() {
     use cgka_traits::storage::{AccountDeviceHistoryKey, AccountDeviceHistoryKeyStorage as _};
     use openmls_traits::types::Ciphersuite;
     let device = device(b"alice", true);
@@ -311,32 +311,34 @@ fn a_stored_history_key_from_another_suite_is_refused_without_replacement() {
         Some(cgka_traits::SecretBytes::new(b"bundle key".to_vec())),
         "the stored pair and ciphertext are valid under their own suite"
     );
-    let wrong_suite = |error: EngineError| {
-        assert!(
-            matches!(error, EngineError::UnsupportedCiphersuite { got, required }
-            if got == 3 && required == 1)
-        );
-    };
-    wrong_suite(
-        device
-            .engine
-            .history_public_key()
-            .expect_err("wrong-suite public key is not advertised"),
-    );
-    wrong_suite(
+
+    // Suite-1 engine ignores suite-3 row: opening suite-3 ciphertext under
+    // suite-1 returns Ok(None), and generating suite-1's own key preserves the
+    // suite-3 key untouched beside it.
+    assert_eq!(
         device
             .engine
             .open_history(b"history offer", &sealed)
-            .expect_err("wrong-suite private key is not used"),
+            .unwrap(),
+        None
     );
-    let retained = device
+    let suite1_public = device.engine.history_public_key().unwrap();
+    let suite1_key = device
         .storage
-        .account_device_history_key(&device.engine.self_id())
+        .account_device_history_key(&device.engine.self_id(), u16::from(DEFAULT_CIPHERSUITE))
         .unwrap()
         .unwrap();
-    assert!(
-        retained == key,
-        "a refused read must preserve the complete stored key"
+    assert_eq!(suite1_key.public_key, suite1_public);
+    assert_eq!(suite1_key.ciphersuite, u16::from(DEFAULT_CIPHERSUITE));
+
+    let retained = device
+        .storage
+        .account_device_history_key(&device.engine.self_id(), u16::from(other_suite))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retained, key,
+        "reading/writing suite 1 must preserve suite 3"
     );
 }
 
