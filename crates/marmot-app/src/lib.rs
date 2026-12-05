@@ -299,9 +299,9 @@ pub use client::device_group::ConfirmedDeviceLink;
 pub use client::device_group::{LinkedDevice, LinkedDeviceStatus};
 pub use client::device_pairing::{
     ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
-    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkChoices, DeviceLinkEmoji,
-    DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot,
-    LinkChatProgress, NewDeviceLinkState,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkAttempt, DeviceLinkAttemptState,
+    DeviceLinkChoices, DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkOp, DeviceLinkPrompt,
+    DeviceLinkPromptState, DeviceLinkSnapshot, LinkChatProgress, NewDeviceLinkState,
 };
 pub use client::history_imports::{ChatHistoryImport, ChatHistoryImportState};
 pub use client::peer_pq_keys::{PeerPqKeyAlert, PeerPqKeyAlertSource};
@@ -2801,6 +2801,7 @@ impl MarmotApp {
             peer_pq_key_alerts_changed: false,
             compromise_warning_gather_due: true,
             device_link_changed: true,
+            device_link_activity_changed: true,
             link_chat_progress: Box::default(),
             account_pq_seed: Box::default(),
             chat_history_imports_changed: true,

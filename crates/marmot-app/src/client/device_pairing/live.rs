@@ -7,7 +7,7 @@
 //! memory. Nothing here persists or logs a code, key, session id, slot or
 //! label; a restart ends every session.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -155,6 +155,10 @@ pub(crate) struct DevicePairing {
     /// Linking as hosts were last told it changed; empty when the client
     /// opens, which announces it.
     last_view: DeviceLinkSnapshot,
+    /// Incoming link activity as hosts were last told it changed: what
+    /// `device_link_activity` answers. None while pairing is off or the view
+    /// could not be read.
+    activity: Option<Vec<crate::DeviceLinkAttempt>>,
     /// When each pending link was first seen missing from its quiet device
     /// group's roster, keyed by group and slot; the settlement window counts
     /// from then. In memory, so a restart starts the window again.
@@ -171,8 +175,11 @@ pub(crate) struct DevicePairing {
 
 impl DevicePairing {
     pub(crate) fn new(inbox: Option<PairingInbox>) -> Self {
+        // A fresh pairing inbox starts without any observed attempts.
+        let activity = inbox.as_ref().map(|_| Vec::new());
         Self {
             inbox,
+            activity,
             // A failed link this device approved may still be listed: the
             // first drive after open reads the roster (mdk#3265).
             roster_changed: true,
@@ -253,7 +260,10 @@ struct Prompt {
     session_id: SessionId,
     key_package_event_id: KeyPackageEventId,
     key_package_ref: KeyPackageRef,
+    /// The sender's timestamp, capped at `received_at`. Expiry counts from it.
     requested_at: u64,
+    /// When this device read the request, by its own clock.
+    received_at: u64,
     found: Option<FoundKeyPackage>,
     /// Published slot and ciphersuite from a signed event refused because of an
     /// unsupported ciphersuite, used to prune superseded prompts on fallback.
@@ -268,6 +278,18 @@ struct Prompt {
     /// The prompt stays linking until [`AppClient::decide_device_links`]
     /// decides the link.
     publication: Option<LinkPublication>,
+    /// A later request from the same device was seen. Kept after that
+    /// request's row expires, so an Add of the device is never credited to
+    /// this attempt afterwards.
+    superseded: bool,
+    /// Requests from the same device stamped in the same second as this one,
+    /// seen while this prompt was listed. Nothing here orders them, since
+    /// arrival order and the gift-wrap times are not the sender's.
+    tied_with: Vec<String>,
+    /// The device group's slots when this device read the request: an Add of
+    /// one of them was not made for this request. `None` when the roster
+    /// could not be read, which leaves every Add unattributed.
+    slots_at_request: Option<BTreeSet<DeviceSlotId>>,
 }
 
 struct Approval {
@@ -346,10 +368,102 @@ impl Stage {
     }
 }
 
+/// Whether an Add the roster shows can be credited to a prompt.
+enum LinkCredit {
+    /// It can be this attempt's link.
+    Possible,
+    /// Another attempt's, or this one was cancelled or superseded.
+    Elsewhere,
+    /// Nothing tells this attempt's Add from another's.
+    Unresolved,
+}
+
+impl Prompt {
+    /// Whether the cancel of this attempt ended it, so a later Add of its
+    /// device came from another attempt.
+    fn cancelled(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Rejected
+                | Stage::Ended(
+                    DeviceLinkEndReason::Cancelled
+                        | DeviceLinkEndReason::CancelledElsewhere
+                        | DeviceLinkEndReason::CodesDiffer
+                        | DeviceLinkEndReason::Rejected
+                )
+        )
+    }
+
+    /// Whether the roster's entry for `slot`, this sign-in's device, can be
+    /// this attempt's link, for the passive activity. A cancel from either
+    /// side ends the new device's session, so a later Add of the same device
+    /// came from another attempt. So did any Add once a later request from the
+    /// same device was seen: an attempt cancelled before it joined can leave
+    /// its KeyPackage for the next one, and its cancel can be lost, as one
+    /// read before its request is. Requests from one device are ordered by
+    /// the time it stamped on them, since a catch-up can bring them in any
+    /// order. Nothing here is evidence of which of two requests stamped in the
+    /// same second an Add answered, so while neither is known cancelled the Add
+    /// is attributed to neither. Nor is an Add of a slot the device group
+    /// listed when the request was read: a device that is already linked can
+    /// ask to move.
+    fn link_credit(&self, prompts: &[Prompt], slot: &DeviceSlotId) -> LinkCredit {
+        if self.cancelled() || self.superseded {
+            return LinkCredit::Elsewhere;
+        }
+        let already_listed = self
+            .slots_at_request
+            .as_ref()
+            .is_none_or(|slots| slots.contains(slot));
+        let tied = self.tied_with.iter().any(|id| {
+            !prompts
+                .iter()
+                .any(|other| other.id == *id && other.cancelled())
+        });
+        if already_listed || tied {
+            LinkCredit::Unresolved
+        } else {
+            LinkCredit::Possible
+        }
+    }
+
+    /// Whether `other` asks for the same device: the same KeyPackage, or
+    /// KeyPackages found in the same slot.
+    fn same_device(&self, other: &Prompt) -> bool {
+        self.key_package_ref == other.key_package_ref
+            || self
+                .found
+                .as_ref()
+                .zip(other.found.as_ref())
+                .is_some_and(|(this, other)| this.slot == other.slot)
+    }
+}
+
 impl AppClient {
-    pub(super) async fn device_link_live(
+    pub(crate) async fn device_link_live(
         &mut self,
         op: DeviceLinkOp,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) -> Result<DeviceLinkSnapshot, AppError> {
+        self.device_link_live_at(op, unix_now_seconds(), publish_before_outbox)
+            .await
+    }
+
+    /// [`Self::device_link_live`] with an explicit timestamp.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) async fn device_link_at(
+        &mut self,
+        op: DeviceLinkOp,
+        now: u64,
+    ) -> Result<DeviceLinkSnapshot, AppError> {
+        self.device_link_live_at(op, now, None).await
+    }
+
+    async fn device_link_live_at(
+        &mut self,
+        op: DeviceLinkOp,
+        now: u64,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
     ) -> Result<DeviceLinkSnapshot, AppError> {
         if !self.app.device_groups_enabled() {
             return Err(AppError::DeviceGroupRefused("pairing_unsupported"));
@@ -358,7 +472,6 @@ impl AppClient {
             self.reset_device_group_for_repair().await?;
             return self.device_link_snapshot();
         }
-        let now = unix_now_seconds();
         let result = match op {
             DeviceLinkOp::Start => self.start_new_device_link(now),
             DeviceLinkOp::ConfirmMatch => self.confirm_new_device_match(now),
@@ -375,7 +488,8 @@ impl AppClient {
             DeviceLinkOp::ResetForRepair => unreachable!("handled before the pairing drive"),
         };
         // Send what the op owes even when it was refused.
-        self.drive_device_pairing_live().await;
+        self.drive_device_pairing_live(now, publish_before_outbox)
+            .await;
         result?;
         self.device_link_snapshot()
     }
@@ -454,17 +568,24 @@ impl AppClient {
         *self.device_pairing = DevicePairing::new(inbox);
         self.note_device_roster_changed();
         self.device_link_changed = true;
+        self.device_link_activity_changed = true;
+        self.mark_read_state_dirty();
         self.chat_history_imports_changed = true;
         self.refresh_device_labels(true);
         Ok(())
     }
 
-    pub(super) async fn drive_device_pairing_live(&mut self) {
-        self.drive_device_pairing_at(unix_now_seconds()).await;
+    /// [`Self::drive_device_pairing_live`] as of `now`.
+    #[cfg(test)]
+    pub(crate) async fn drive_device_pairing_at(&mut self, now: u64) {
+        self.drive_device_pairing_live(now, None).await;
     }
 
-    /// [`Self::drive_device_pairing_live`] as of `now`.
-    pub(crate) async fn drive_device_pairing_at(&mut self, now: u64) {
+    pub(super) async fn drive_device_pairing_live(
+        &mut self,
+        now: u64,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) {
         if !self.app.device_groups_enabled() {
             return;
         }
@@ -520,24 +641,140 @@ impl AppClient {
             tracing::warn!(target: TARGET, method = "drive_device_pairing_at", error_kind = error.privacy_safe_kind(), "could not advance a device-group move; retrying");
         }
         self.decide_device_links(now).await;
+        self.note_request_rivals();
         self.device_pairing.prompts.retain(|prompt| {
             !prompt.stage.is_terminal() || now < prompt.updated_at.saturating_add(SESSION_TTL_SECS)
         });
+        // The incoming activity is settled here. Let the worker announce it
+        // before an external signer or relay can hold up the owed pairing
+        // messages. `DeviceLinkChanged` waits for the flush below: hosts
+        // re-read the interactive snapshot through this worker.
+        if !self.device_pairing.outbox.is_empty()
+            && let Some(publish) = publish_before_outbox
+        {
+            let view = self.device_link_snapshot();
+            self.note_device_link_activity(view.as_ref().ok());
+            publish(self);
+        }
         self.flush_pairing_outbox(now).await;
         self.note_device_link_view();
     }
 
+    /// Remember, on each prompt, the other requests from its device that are
+    /// later or stamped in the same second, before a row expires and takes
+    /// the evidence with it.
+    fn note_request_rivals(&mut self) {
+        note_rivals(&mut self.device_pairing.prompts);
+    }
+
     /// Raise `DeviceLinkChanged` when linking, as hosts would read it,
-    /// differs from what they were last told. A view that can't be read now
-    /// is compared at the next drive.
+    /// differs from what they were last told, and `DeviceLinkActivityChanged`
+    /// when the incoming activity does. A snapshot that can't be read now is
+    /// compared at the next drive, while the activity becomes unavailable.
     fn note_device_link_view(&mut self) {
-        let Ok(view) = self.device_link_snapshot() else {
+        let view = self.device_link_snapshot();
+        self.note_device_link_activity(view.as_ref().ok());
+        let Ok(view) = view else {
             return;
         };
         if view != self.device_pairing.last_view {
             self.device_pairing.last_view = view;
             self.device_link_changed = true;
         }
+    }
+
+    /// Record the incoming activity `view` shows, raising
+    /// `DeviceLinkActivityChanged` when it differs from what hosts were last
+    /// told.
+    fn note_device_link_activity(&mut self, view: Option<&DeviceLinkSnapshot>) {
+        let activity = view.map(|view| self.device_link_activity_of(view));
+        if activity != self.device_pairing.activity {
+            self.device_pairing.activity = activity;
+            self.device_link_activity_changed = true;
+            self.mark_read_state_dirty();
+        }
+    }
+
+    /// The incoming activity of `view`. A prompt another device added counts
+    /// as linked only once the device group shows the new device's first
+    /// commit, as [`Self::decide_device_links`] requires for a link this
+    /// device made; until then, or when that can't be read, it is linking.
+    fn device_link_activity_of(
+        &mut self,
+        view: &DeviceLinkSnapshot,
+    ) -> Vec<crate::DeviceLinkAttempt> {
+        let added_elsewhere = view
+            .prompts
+            .iter()
+            .any(|prompt| matches!(prompt.state, DeviceLinkPromptState::AddedElsewhere { .. }));
+        let made = if added_elsewhere {
+            self.trusted_device_roster()
+                .ok()
+                .flatten()
+                .and_then(|(group_id, roster)| {
+                    self.runtime.made_device_links(&group_id, &roster).ok()
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let prompts = &self.device_pairing.prompts;
+        let existing = self.device_pairing.existing.as_ref();
+        let now = unix_now_seconds();
+        let competing = existing.is_some_and(|existing| existing.competing_requests(now));
+        view.prompts
+            .iter()
+            .map(|shown| {
+                let prompt = prompts.iter().find(|prompt| prompt.id == shown.prompt_id);
+                let slot = shown
+                    .slot_id_hex
+                    .as_deref()
+                    .and_then(|slot| device_slot(slot).ok());
+                let added_elsewhere =
+                    matches!(shown.state, DeviceLinkPromptState::AddedElsewhere { .. });
+                let credit = match (prompt, &slot) {
+                    (Some(prompt), Some(slot)) if added_elsewhere => {
+                        prompt.link_credit(prompts, slot)
+                    }
+                    _ => LinkCredit::Possible,
+                };
+                let state = match (prompt, credit) {
+                    // The roster's entry is another attempt's link. Preserve
+                    // this attempt's terminal outcome; a superseded live
+                    // request can no longer be acted on, even if its cancel
+                    // never reached us.
+                    (Some(prompt), LinkCredit::Elsewhere) => {
+                        if prompt.stage.is_terminal() {
+                            crate::DeviceLinkAttemptState::of_prompt(
+                                &prompt_state(prompt, existing, competing, None, now),
+                                false,
+                            )
+                        } else {
+                            crate::DeviceLinkAttemptState::Ended {
+                                reason: DeviceLinkEndReason::CancelledElsewhere,
+                            }
+                        }
+                    }
+                    // The Add may be another attempt's: neither linked nor
+                    // linking can be claimed for this one.
+                    (Some(prompt), LinkCredit::Unresolved) => {
+                        crate::DeviceLinkAttemptState::of_prompt(
+                            &prompt_state(prompt, existing, competing, None, now),
+                            false,
+                        )
+                    }
+                    _ => {
+                        let link_made = slot.is_some_and(|slot| made.contains(&slot));
+                        crate::DeviceLinkAttemptState::of_prompt(&shown.state, link_made)
+                    }
+                };
+                crate::DeviceLinkAttempt {
+                    attempt_id: shown.prompt_id.clone(),
+                    received_at: prompt.map_or(shown.requested_at, |prompt| prompt.received_at),
+                    state,
+                }
+            })
+            .collect()
     }
 
     async fn receive_pairing_message(&mut self, inbound: InboundPairingMessage, now: u64) {
@@ -570,19 +807,29 @@ impl AppClient {
                     }
                     return;
                 }
+                let slots_at_request = self.trusted_device_roster().ok().map(|roster| {
+                    roster.map_or_else(BTreeSet::new, |(_, roster)| {
+                        roster.devices.keys().copied().collect()
+                    })
+                });
                 self.device_pairing.prompts.push(Prompt {
                     id: new_prompt_id(),
                     session_id,
                     key_package_event_id: request.key_package_event_id,
                     key_package_ref: request.key_package_ref.clone(),
                     requested_at: inbound.created_at.min(now),
+                    received_at: now,
                     found: None,
                     unsupported_ciphersuite_slot: None,
                     stage: Stage::Checking,
                     updated_at: now,
                     approval: None,
                     publication: None,
+                    superseded: false,
+                    tied_with: Vec::new(),
+                    slots_at_request,
                 });
+                self.note_request_rivals();
                 // Look for the KeyPackage now, whatever an earlier miss set.
                 self.device_pairing.fetch_after = 0;
             }
@@ -2573,6 +2820,11 @@ impl AppClient {
         Ok(())
     }
 
+    /// The incoming activity hosts were last told of. Reading it does no I/O.
+    pub(crate) fn device_link_activity(&self) -> Option<Vec<crate::DeviceLinkAttempt>> {
+        self.device_pairing.activity.clone()
+    }
+
     // The view.
 
     fn device_link_snapshot(&mut self) -> Result<DeviceLinkSnapshot, AppError> {
@@ -2620,6 +2872,35 @@ impl AppClient {
             device_group_stalled: self.device_group_stalled()?,
             chat_progress: self.link_chat_progress_views(now)?,
         })
+    }
+}
+
+fn note_rivals(prompts: &mut [Prompt]) {
+    let cancelled: HashSet<String> = prompts
+        .iter()
+        .filter(|prompt| prompt.cancelled())
+        .map(|prompt| prompt.id.clone())
+        .collect();
+    for index in 0..prompts.len() {
+        let (mut superseded, mut tied) = (false, Vec::new());
+        for other in prompts.iter().filter(|other| other.id != prompts[index].id) {
+            if !prompts[index].same_device(other) {
+                continue;
+            }
+            match other.requested_at.cmp(&prompts[index].requested_at) {
+                std::cmp::Ordering::Greater => superseded = true,
+                std::cmp::Ordering::Equal if !other.cancelled() => tied.push(other.id.clone()),
+                std::cmp::Ordering::Equal | std::cmp::Ordering::Less => {}
+            }
+        }
+        let prompt = &mut prompts[index];
+        prompt.superseded |= superseded;
+        prompt.tied_with.retain(|id| !cancelled.contains(id));
+        for id in tied {
+            if !prompt.tied_with.contains(&id) {
+                prompt.tied_with.push(id);
+            }
+        }
     }
 }
 
@@ -2978,6 +3259,106 @@ mod tests {
             99,
             100
         ));
+    }
+
+    /// The roster's entry for a device is the link of its latest request
+    /// not cancelled, by the time the device stamped on them, whatever
+    /// order they arrived in; requests stamped in the same second are not
+    /// told apart; and the evidence outlives a rival's row.
+    #[test]
+    fn a_roster_entry_is_the_link_of_the_devices_latest_live_request() {
+        let slot: DeviceSlotId = [5; 32];
+        let prompt = |id: &str, key_package: u8, requested_at: u64, stage: Stage| Prompt {
+            id: id.into(),
+            session_id: SessionId::new([requested_at as u8; 32]),
+            key_package_event_id: KeyPackageEventId::new([key_package; 32]),
+            key_package_ref: KeyPackageRef::new(vec![key_package]).unwrap(),
+            requested_at,
+            received_at: 2_000,
+            found: None,
+            stage,
+            updated_at: requested_at,
+            approval: None,
+            publication: None,
+            unsupported_ciphersuite_slot: None,
+            superseded: false,
+            tied_with: Vec::new(),
+            slots_at_request: Some(BTreeSet::new()),
+        };
+        let credit = |prompts: &[Prompt], id: &str| {
+            prompts
+                .iter()
+                .find(|prompt| prompt.id == id)
+                .unwrap()
+                .link_credit(prompts, &slot)
+        };
+        let earlier = || prompt("earlier", 1, 100, Stage::Answered);
+        let later = || prompt("later", 1, 200, Stage::Answered);
+        let other_device = || prompt("other", 2, 300, Stage::Answered);
+        for mut prompts in [
+            vec![earlier(), later(), other_device()],
+            vec![later(), other_device(), earlier()],
+        ] {
+            note_rivals(&mut prompts);
+            assert!(
+                matches!(credit(&prompts, "earlier"), LinkCredit::Elsewhere),
+                "a later request from its device supersedes it"
+            );
+            assert!(matches!(credit(&prompts, "later"), LinkCredit::Possible));
+            assert!(
+                matches!(credit(&prompts, "other"), LinkCredit::Possible),
+                "another device's request supersedes nothing"
+            );
+            // The later request's row expiring does not revive the earlier.
+            prompts.retain(|prompt| prompt.id != "later");
+            assert!(matches!(credit(&prompts, "earlier"), LinkCredit::Elsewhere));
+        }
+        // Two requests stamped in the same second go to neither, in either
+        // arrival order, until one is known cancelled.
+        for mut tied in [
+            vec![earlier(), prompt("tied", 1, 100, Stage::Answered)],
+            vec![prompt("tied", 1, 100, Stage::Answered), earlier()],
+        ] {
+            note_rivals(&mut tied);
+            assert!(matches!(credit(&tied, "earlier"), LinkCredit::Unresolved));
+            assert!(matches!(credit(&tied, "tied"), LinkCredit::Unresolved));
+            tied.iter_mut()
+                .find(|prompt| prompt.id == "earlier")
+                .unwrap()
+                .stage = Stage::Ended(DeviceLinkEndReason::CancelledElsewhere);
+            assert!(matches!(credit(&tied, "earlier"), LinkCredit::Elsewhere));
+            assert!(matches!(credit(&tied, "tied"), LinkCredit::Possible));
+            // The cancelled rival expiring keeps the surviving attempt linked.
+            note_rivals(&mut tied);
+            tied.retain(|prompt| prompt.id != "earlier");
+            assert!(matches!(credit(&tied, "tied"), LinkCredit::Possible));
+        }
+        // A slot the roster listed when the request was read, or a roster
+        // that could not be read then, is not this request's Add.
+        let mut listed = prompt("listed", 1, 100, Stage::Answered);
+        listed.slots_at_request = Some(BTreeSet::from([slot]));
+        assert!(matches!(
+            listed.link_credit(&[], &slot),
+            LinkCredit::Unresolved
+        ));
+        listed.slots_at_request = None;
+        assert!(matches!(
+            listed.link_credit(&[], &slot),
+            LinkCredit::Unresolved
+        ));
+        // A cancel ends the new device's session; a timeout leaves it open.
+        for (reason, elsewhere) in [
+            (DeviceLinkEndReason::CancelledElsewhere, true),
+            (DeviceLinkEndReason::Rejected, true),
+            (DeviceLinkEndReason::TimedOut, false),
+            (DeviceLinkEndReason::VerificationFailed, false),
+        ] {
+            let alone = [prompt("alone", 1, 100, Stage::Ended(reason))];
+            assert_eq!(
+                matches!(credit(&alone, "alone"), LinkCredit::Elsewhere),
+                elsewhere
+            );
+        }
     }
 
     #[test]

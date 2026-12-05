@@ -3312,7 +3312,9 @@ async fn run_app_runtime_account_worker(
                             if client.device_pairing_owed() {
                                 client.open_read_state_unit();
                             }
-                            crate::client::boxed(|| client.drive_device_pairing()).await;
+                            drive_pairing_with_notifications(
+                                &mut client, &events, &account_id_hex, &account_label,
+                            ).await;
                         }
                         ingested
                     }
@@ -3542,7 +3544,9 @@ async fn run_app_runtime_account_worker(
                         relay_check_state.send_replace(Default::default());
                         // A outlives the client: its successor continues
                         // the versions (mdk#3273).
-                        let mut read_state = client.take_read_state();
+                        let mut read_state = take_read_state_of_dropped_client(
+                            &mut client, &events, &account_id_hex, &account_label,
+                        );
                         // The replacement starts with empty notice queues.
                         publish_pending_welcome_delivery_events(&events, &account_id_hex, &account_label, &mut client);
                         drop(client);
@@ -3727,7 +3731,9 @@ async fn run_app_runtime_account_worker(
                                                 &transport_err,
                                             ),
                                         );
-                                        read_state = reopened.take_read_state();
+                                        read_state = take_read_state_of_dropped_client(
+                                            &mut reopened, &events, &account_id_hex, &account_label,
+                                        );
                                         drop(reopened);
                                         continue;
                                     }
@@ -4150,7 +4156,13 @@ async fn run_app_runtime_account_worker(
                 // A link made here owes device-group maintenance
                 // (mdk#3628).
                 maintenance_due_dirty = true;
-                crate::client::boxed(|| client.drive_device_pairing()).await;
+                drive_pairing_with_notifications(
+                    &mut client,
+                    &events,
+                    &account_id_hex,
+                    &account_label,
+                )
+                .await;
                 if client.device_unlinked() {
                     // Nothing more goes out; the next turn stops the worker.
                     continue 'worker;
@@ -9950,7 +9962,19 @@ fn account_worker_command_future<'a>(
         }),
         AccountWorkerCommand::DeviceLink { op, respond } => {
             crate::client::boxed(move || async move {
-                let result = client.device_link(op).await;
+                let result = client
+                    .device_link_live(
+                        op,
+                        Some(&mut |client| {
+                            publish_device_link_activity_change(
+                                client,
+                                events,
+                                account_id_hex,
+                                account_label,
+                            );
+                        }),
+                    )
+                    .await;
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -12060,8 +12084,9 @@ fn publish_account_level_changes(
 /// refresh, after giving storage the roster's device names again; one
 /// `KeyPackageRefreshOverdueChanged` for a
 /// maintenance pass that changed the overdue-refresh answer; one
-/// `DeviceLinkChanged` for a change in linking a new device; and one
-/// `ChatHistoryImportsChanged` for a change in chat history from another
+/// `DeviceLinkChanged` for a change in linking a new device; one
+/// `DeviceLinkActivityChanged` for a change in incoming link activity not
+/// already announced; and one `ChatHistoryImportsChanged` for a change in chat history from another
 /// device. Both the account-level seam and the applied-summary seam drain
 /// them, so startup, reconnect, maintenance and every command and delivery
 /// announce them.
@@ -12103,11 +12128,78 @@ pub(crate) fn publish_device_group_changes(
             },
         );
     }
+    publish_device_link_activity_change(client, events, account_id_hex, account_label);
     if client.take_chat_history_imports_changed() {
         let _ = emit(
             Emit::Quiescent(client),
             events,
             MarmotAppEvent::ChatHistoryImportsChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+}
+
+fn drive_pairing_with_notifications<'a>(
+    client: &'a mut AppClient,
+    events: &'a broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &'a str,
+    account_label: &'a str,
+) -> impl Future<Output = ()> + 'a {
+    crate::client::boxed(move || async move {
+        client
+            .drive_device_pairing_with_notifications(Some(&mut |client| {
+                publish_device_link_activity_change(client, events, account_id_hex, account_label);
+            }))
+            .await;
+    })
+}
+
+/// Take A off a client the worker is about to drop, as a reconnect does
+/// while A lives on for its successor. The incoming link activity lists the
+/// dropped client's pairing sessions, which go with it: A is published
+/// without it, every other answer kept, and hosts are told. A reopened
+/// client publishes its own once it resumes A.
+fn take_read_state_of_dropped_client(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) -> Option<Box<crate::client::read_state::ReadStateSlot>> {
+    let read_state = client.take_read_state();
+    let withdrawn = read_state.as_ref().is_some_and(|slot| {
+        slot.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .withdraw_device_link_activity()
+    });
+    if withdrawn {
+        let _ = emit(
+            Emit::Unpublished(Unpublished::LinkActivityWithdrawn),
+            events,
+            MarmotAppEvent::DeviceLinkActivityChanged {
+                account_id_hex: account_id_hex.to_owned(),
+                account_label: account_label.to_owned(),
+            },
+        );
+    }
+    read_state
+}
+
+/// Announce `DeviceLinkActivityChanged` when the incoming activity changed.
+/// Pairing drives call it before they wait on their outbox, and the
+/// device-group seams after.
+fn publish_device_link_activity_change(
+    client: &mut AppClient,
+    events: &broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &str,
+    account_label: &str,
+) {
+    if client.take_device_link_activity_changed() {
+        let _ = emit(
+            Emit::Quiescent(client),
+            events,
+            MarmotAppEvent::DeviceLinkActivityChanged {
                 account_id_hex: account_id_hex.to_owned(),
                 account_label: account_label.to_owned(),
             },
@@ -12412,6 +12504,9 @@ pub(crate) enum Unpublished {
     /// keeps the previous client's last version, and the reopened client
     /// never publishes.
     ReopenNotDrained,
+    /// A reconnect dropping its client: A was just published without that
+    /// client's incoming link activity, and with no other change.
+    LinkActivityWithdrawn,
 }
 
 /// Send one host event from the account worker, publishing A first at a
