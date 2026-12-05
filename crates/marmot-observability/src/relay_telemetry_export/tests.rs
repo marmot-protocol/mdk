@@ -1260,7 +1260,8 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
     ];
     #[cfg(feature = "otlp-export")]
     {
-        let (primed, _) = exporter.since_baseline(exporter.build_batch(None).await);
+        let (primed, _) =
+            exporter.since_baseline(exporter.build_batch(None).await, &Default::default());
         for (name, _) in expected {
             assert!(
                 primed.points.iter().any(|point| {
@@ -1303,13 +1304,14 @@ async fn account_publish_counters_round_trip_as_unlabeled_cumulative_sums() {
         };
         use prost::Message;
 
-        let (delta, started) = exporter.since_baseline(batch);
+        let (delta, started) = exporter.since_baseline(batch, &Default::default());
         let start_ns = started
+            .default
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
         let resource = exporter.config.resource.as_ref().expect("OTLP resource");
-        let request = otlp::to_request(&delta, resource, start_ns, start_ns.saturating_add(1));
+        let request = otlp::to_request(&delta, resource, &started, start_ns.saturating_add(1));
         let decoded = ExportMetricsServiceRequest::decode(request.encode_to_vec().as_slice())
             .expect("prost round trip");
         for (name, count) in expected {
@@ -1838,4 +1840,73 @@ async fn rounded_period_baseline_omits_the_exact_sum() {
     };
     assert_eq!(app.data_points[0].count, 1);
     assert_eq!(app.data_points[0].sum, None);
+}
+
+#[cfg(all(feature = "app-performance-telemetry", feature = "otlp-export"))]
+#[tokio::test]
+async fn empty_rounded_period_baseline_exports_the_precise_sum() {
+    use crate::{AppPerformanceOperation, AppPerformanceTelemetry};
+    use std::time::Duration;
+
+    let exporter = RelayTelemetryExporter::new(
+        &MarmotRelayPlane::full_history(),
+        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+            .with_runtime_config(runtime_config()),
+        crate::product_analytics::test_permit(),
+    )
+    .unwrap();
+    let telemetry = AppPerformanceTelemetry::default();
+    let baseline = exporter
+        .build_batch_with_app_performance(None, Some(telemetry.snapshot()))
+        .await;
+    let baseline_point = baseline
+        .points
+        .iter()
+        .find(|point| point.name == metric_names::APP_START_DURATION)
+        .unwrap();
+    let ExportMetricValue::Histogram(baseline_hist) = &baseline_point.value else {
+        panic!("expected histogram");
+    };
+    assert_eq!(
+        baseline_hist.bucket_counts.iter().sum::<u64>() + baseline_hist.overflow_count,
+        0
+    );
+    exporter.since_baseline(baseline, &Default::default());
+
+    telemetry.record(
+        AppPerformanceOperation::AppStart,
+        Duration::from_micros(500),
+        true,
+    );
+    let (snapshot, sums) = telemetry.snapshot_for_export();
+    let batch = exporter
+        .build_batch_with_app_performance(None, Some(snapshot))
+        .await;
+    let (delta, started) = exporter.since_baseline(batch, &sums);
+    assert!(
+        !started
+            .omitted_sums
+            .contains(metric_names::APP_START_DURATION)
+    );
+
+    let request = super::otlp::to_request(
+        &delta,
+        &runtime_config().resource.unwrap(),
+        &started,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64,
+    );
+    let app = request.resource_metrics[0].scope_metrics[0]
+        .metrics
+        .iter()
+        .find(|point| point.name == metric_names::APP_START_DURATION)
+        .unwrap();
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(app)) = &app.data
+    else {
+        panic!("expected wire histogram");
+    };
+    assert_eq!(app.data_points[0].count, 1);
+    assert_eq!(app.data_points[0].sum, Some(0.5));
 }

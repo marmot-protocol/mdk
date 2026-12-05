@@ -3659,6 +3659,16 @@ impl RelayTelemetryExporter {
                                 period.baseline_sums_us.insert(point.name, sum);
                                 started.precise_sums_us.insert(point.name, 0);
                             }
+                            None if base.bucket_counts.iter().all(|&count| count == 0)
+                                && base.overflow_count == 0 =>
+                            {
+                                // An existing but empty rounded baseline has an
+                                // exact zero sum. Preserve the precise period sum
+                                // instead of treating it as unrecoverable.
+                                value.sum_ms = sum / 1_000;
+                                period.baseline_sums_us.insert(point.name, 0);
+                                started.precise_sums_us.insert(point.name, sum);
+                            }
                             None => {
                                 // The period began with a rounded snapshot, so
                                 // the exact period sum is unrecoverable. Omit it
