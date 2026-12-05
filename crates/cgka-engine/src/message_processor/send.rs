@@ -560,9 +560,7 @@ impl<S: StorageProvider> Engine<S> {
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let welcome_bytes = welcome_out
-            .tls_serialize_detached()
-            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+        let split_welcome = crate::welcome_split::SplitWelcome::from_mls_message(&welcome_out)?;
 
         let commit_msg = self
             .peeler
@@ -578,7 +576,7 @@ impl<S: StorageProvider> Engine<S> {
         let welcomes = self.wrap_staged_welcomes(
             &commit_msg.id,
             &mls_group,
-            &welcome_bytes,
+            &split_welcome,
             &key_packages,
             &recovery_sources,
             &parsed_kps,
@@ -730,7 +728,7 @@ impl<S: StorageProvider> Engine<S> {
         &self,
         origin_commit_id: &MessageId,
         mls_group: &MlsGroup,
-        welcome_bytes: &[u8],
+        welcome: &crate::welcome_split::SplitWelcome,
         key_packages: &[cgka_traits::engine::KeyPackage],
         recovery_sources: &[cgka_traits::group_recovery::GroupMemberRecovery],
         parsed_kps: &[openmls::prelude::KeyPackage],
@@ -758,7 +756,7 @@ impl<S: StorageProvider> Engine<S> {
                 ),
                 recipient,
                 payload: EncryptedPayload {
-                    ciphertext: welcome_bytes.to_vec(),
+                    ciphertext: welcome.for_key_package_ref(&key_package_ref)?,
                     aad: vec![],
                 },
                 metadata: crate::group_lifecycle::welcome_metadata_for_key_package(

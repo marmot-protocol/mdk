@@ -363,11 +363,9 @@ impl<S: StorageProvider> Engine<S> {
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let welcome_bytes = match (welcome_out, &sibling_plan) {
+        let split_welcome = match (welcome_out, &sibling_plan) {
             (Some(welcome), Some(plan)) => Some((
-                welcome
-                    .tls_serialize_detached()
-                    .map_err(|e| EngineError::Serialize(format!("{e:?}")))?,
+                crate::welcome_split::SplitWelcome::from_mls_message(&welcome)?,
                 plan,
             )),
             (None, None) => None,
@@ -389,7 +387,7 @@ impl<S: StorageProvider> Engine<S> {
             .map_err(EngineError::Peeler)?;
         let commit_msg =
             crate::message_processor::route_wrapped_group_message(commit_msg, &pre_commit_ctx);
-        let sibling_welcomes = match welcome_bytes {
+        let sibling_welcomes = match split_welcome {
             Some((welcome, plan)) => {
                 build_sibling_welcomes(plan, &siblings, &parsed_kps, &welcome, &commit_msg.id)?
             }
@@ -1168,14 +1166,14 @@ pub(crate) fn sent_forwarded(
 }
 
 /// One sibling Welcome per added KeyPackage, each naming its own KeyPackage
-/// and carrying the staged Commit's Welcome (device-group.md, "Sending a
-/// sibling Welcome"). It is deliverable until the KeyPackage's lifetime ends,
-/// after which the sibling no longer holds its key.
+/// and carrying only that sibling's single-recipient Welcome (device-group.md,
+/// "Sending a sibling Welcome"). It is deliverable until the KeyPackage's
+/// lifetime ends, after which the sibling no longer holds its key.
 pub(crate) fn build_sibling_welcomes(
     plan: &SiblingWelcomePlan,
     siblings: &[SiblingKeyPackage],
     parsed_kps: &[openmls::prelude::KeyPackage],
-    welcome: &[u8],
+    welcome: &crate::welcome_split::SplitWelcome,
     commit_id: &MessageId,
 ) -> Result<Vec<BuiltSiblingWelcome>, EngineError> {
     siblings
@@ -1191,7 +1189,7 @@ pub(crate) fn build_sibling_welcomes(
                 invitation_generation: plan.invitation_generation,
                 forwarded: sent_forwarded(&plan.forwarded, plan.invitation_generation),
                 key_package_ref: key_package_ref.clone(),
-                welcome: welcome.to_vec(),
+                welcome: welcome.for_key_package_ref(&key_package_ref)?,
                 relays: plan.relays.clone(),
             }
             .encode()?;

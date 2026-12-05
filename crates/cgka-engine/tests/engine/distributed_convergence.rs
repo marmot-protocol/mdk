@@ -11810,14 +11810,41 @@ async fn superseded_invite_reissues_with_every_device_of_the_invited_account() {
     };
     let welcomes = seal_and_bind(inviter, &welcomes);
     inviter.confirm_published(pending).await.unwrap();
-    // One Commit, one Welcome delivery per device.
+    // One Commit, one single-recipient Welcome delivery per device (#3516 R11).
     assert!(drained.is_empty());
     assert_eq!(welcomes.len(), 2);
+    assert_ne!(welcomes[0].payload, welcomes[1].payload);
+    let expected_recipient = MemberId::new(pad32(b"carol"));
+    assert!(welcomes.iter().all(|welcome| {
+        matches!(
+            &welcome.envelope,
+            cgka_traits::transport::TransportEnvelope::Welcome { recipient }
+                if recipient == &expected_recipient
+        )
+    }));
+    let mut joined_ids = std::collections::BTreeSet::new();
     for device in [&mut carol, &mut carol_laptop] {
-        join_raw(device, welcome_for(&welcomes, b"carol"))
-            .await
-            .unwrap();
+        let mut device_joined_id = None;
+        for welcome in &welcomes {
+            match join_raw(device, welcome.clone()).await {
+                Ok(joined_group_id) => {
+                    assert_eq!(joined_group_id, group_id);
+                    assert!(
+                        device_joined_id.replace(welcome.id.clone()).is_none(),
+                        "a device must join through at most one delivery"
+                    );
+                }
+                Err(cgka_traits::EngineError::MissingWelcomeKeyPackage) => {}
+                Err(other) => panic!("unexpected join outcome: {other:?}"),
+            }
+        }
+        let id = device_joined_id.expect("each device must join through its own delivery");
+        assert!(
+            joined_ids.insert(id.as_slice().to_vec()),
+            "each device must join a distinct delivery"
+        );
     }
+    assert_eq!(joined_ids.len(), 2);
     assert_eq!(
         inviter
             .members(&group_id)

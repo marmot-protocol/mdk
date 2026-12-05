@@ -153,9 +153,7 @@ impl<S: StorageProvider> Engine<S> {
         let commit_bytes = commit_out
             .tls_serialize_detached()
             .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-        let welcome_bytes = welcome_out
-            .tls_serialize_detached()
-            .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
+        let split_welcome = crate::welcome_split::SplitWelcome::from_mls_message(&welcome_out)?;
         let commit_msg = self
             .peeler
             .wrap_group_message(
@@ -170,7 +168,7 @@ impl<S: StorageProvider> Engine<S> {
         let welcomes = self.wrap_staged_welcomes(
             &commit_msg.id,
             &mls_group,
-            &welcome_bytes,
+            &split_welcome,
             &[key_package],
             &[],
             &parsed_kps,

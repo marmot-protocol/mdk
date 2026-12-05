@@ -731,8 +731,9 @@ impl<S: StorageProvider> Engine<S> {
                 &group_id,
             )?;
 
-            // Stage the Add (unless solo) and serialize its Welcome before merging.
-            let welcome_bytes: Option<Vec<u8>> = if parsed_kps.is_empty() {
+            // Stage the Add (unless solo) and split its Welcome per added KeyPackage before merging.
+            let split_welcome: Option<crate::welcome_split::SplitWelcome> = if parsed_kps.is_empty()
+            {
                 None
             } else {
                 let welcome_out = match founding_roster_update {
@@ -788,14 +789,13 @@ impl<S: StorageProvider> Engine<S> {
                     self.identity.self_id(),
                     self.ciphersuite,
                 )?;
-                let bytes = welcome_out
-                    .tls_serialize_detached()
-                    .map_err(|e| EngineError::Serialize(format!("{e:?}")))?;
-                Some(bytes)
+                Some(crate::welcome_split::SplitWelcome::from_mls_message(
+                    &welcome_out,
+                )?)
             };
-            Ok::<_, EngineError>((mls_group, group_id, welcome_bytes, new_group_guard))
+            Ok::<_, EngineError>((mls_group, group_id, split_welcome, new_group_guard))
         };
-        let (mut mls_group, group_id, welcome_bytes, new_group_guard) = if chosen.is_some() {
+        let (mut mls_group, group_id, split_welcome, new_group_guard) = if chosen.is_some() {
             // Reserve a caller-chosen ID before arming cleanup by ID. If
             // staging fails, another creator cannot claim the rollback gap.
             let mls_group = self.storage.with_transaction(create_initial)?;
@@ -848,7 +848,7 @@ impl<S: StorageProvider> Engine<S> {
         let welcome_relays = welcome_relays_for_group(&mls_group)?;
 
         let mut welcomes = Vec::with_capacity(parsed_kps.len());
-        if let Some(welcome_bytes) = &welcome_bytes {
+        if let Some(split_welcome) = &split_welcome {
             for (source_kp, parsed_kp) in req.members.iter().zip(parsed_kps.iter()) {
                 let key_package_ref = crate::key_package::key_package_ref(parsed_kp)?;
                 welcomes.push(OutboundWelcome {
@@ -858,7 +858,8 @@ impl<S: StorageProvider> Engine<S> {
                     ),
                     recipient: member_id_of_key_package(parsed_kp)?,
                     payload: EncryptedPayload {
-                        ciphertext: welcome_bytes.clone(),
+                        ciphertext: split_welcome
+                            .for_key_package_ref(key_package_ref.as_slice())?,
                         aad: vec![],
                     },
                     metadata: welcome_metadata_for_key_package(
@@ -892,13 +893,13 @@ impl<S: StorageProvider> Engine<S> {
         if let Some(plan) = sibling_plan.as_mut() {
             plan.invitation_generation = Some(founding_generation);
         }
-        let sibling_welcomes = match (&sibling_plan, &welcome_bytes) {
-            (Some(plan), Some(bytes)) => crate::own_account_devices::build_sibling_welcomes(
+        let sibling_welcomes = match (&sibling_plan, &split_welcome) {
+            (Some(plan), Some(split)) => crate::own_account_devices::build_sibling_welcomes(
                 plan,
                 &siblings,
                 &parsed_kps[ordinary_member_count..],
-                bytes,
-                &crate::message_processor::content_dedup_id(bytes),
+                split,
+                &MessageId::new(group_id.as_slice().to_vec()),
             )?,
             _ => Vec::new(),
         };
@@ -1107,7 +1108,7 @@ impl<S: StorageProvider> Engine<S> {
             self.identity.self_id(),
             self.ciphersuite,
         )?;
-        let projected_epoch = if welcome_bytes.is_some() {
+        let projected_epoch = if split_welcome.is_some() {
             // Multi-member: the pending commit advances to epoch 1.
             EpochId(1)
         } else {

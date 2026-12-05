@@ -2759,3 +2759,128 @@ async fn sibling_welcome_expiry_is_terminal_before_timing_and_highwater_retire()
         "failed attach rolls back registration after retired high-water"
     );
 }
+
+/// Multi-sibling Welcomes from both a founding create and a same-account Add
+/// Commit carry only the target sibling's `EncryptedGroupSecrets` entry, give
+/// each sibling distinct Welcome bytes, and let every sibling join (#3516 R11).
+#[tokio::test]
+async fn multi_sibling_welcomes_carry_one_recipient_secret_and_join_cleanly() {
+    use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn};
+    use tls_codec::Deserialize as _;
+
+    let assert_single_recipient = |bytes: &[u8], expected_ref: &[u8]| {
+        let msg = MlsMessageIn::tls_deserialize_exact(bytes).expect("valid MLSMessage Welcome");
+        let MlsMessageBodyIn::Welcome(welcome) = msg.extract() else {
+            panic!("expected MlsMessageBodyIn::Welcome");
+        };
+        assert_eq!(welcome.secrets().len(), 1);
+        assert_eq!(welcome.secrets()[0].new_member().as_slice(), expected_ref);
+    };
+
+    let (mut creator, mut siblings, _) = tagged_devices(b"alice-multi-sib", 2).await;
+    let mut other = chat_device(b"bob-multi-sib");
+
+    // 1. Founding create with one ordinary member + two siblings.
+    let public = other.engine.fresh_key_package().await.unwrap();
+    let founding_sib1 = handed(&mut siblings[0], slot(2), slot(1));
+    let founding_sib2 = handed(&mut siblings[1], slot(3), slot(1));
+    let (gid1, created) = creator
+        .engine
+        .create_group_with_siblings_and_audit_context(
+            founding_request(vec![public.clone()]),
+            Vec::new(),
+            vec![founding_sib1.clone(), founding_sib2.clone()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let SendResult::FoundingGroupCreated { welcomes } = created else {
+        panic!("expected FoundingGroupCreated");
+    };
+    assert_eq!(welcomes.len(), 1);
+    assert_single_recipient(&welcomes[0].payload.ciphertext, &key_package_ref(&public));
+    let sealed = seal_and_bind(&mut creator.engine, &welcomes);
+    assert_eq!(
+        join_raw(&mut other.engine, sealed[0].clone())
+            .await
+            .unwrap(),
+        gid1
+    );
+
+    let founding_owed = owed(&creator);
+    assert_eq!(founding_owed.len(), 2);
+    let mut decoded_founding = Vec::new();
+    for entry in &founding_owed {
+        let sw = SiblingWelcome::decode(&entry.content).unwrap();
+        assert_single_recipient(&sw.welcome, &sw.key_package_ref);
+        decoded_founding.push(sw);
+    }
+    assert_ne!(decoded_founding[0].welcome, decoded_founding[1].welcome);
+    for entry in &founding_owed {
+        let sw = SiblingWelcome::decode(&entry.content).unwrap();
+        let target = if sw.key_package_ref == key_package_ref(&founding_sib1.key_package) {
+            &mut siblings[0]
+        } else {
+            assert_eq!(
+                sw.key_package_ref,
+                key_package_ref(&founding_sib2.key_package)
+            );
+            &mut siblings[1]
+        };
+        assert_joins_from(target, entry, &gid1, &creator).await;
+    }
+
+    // 2. Existing-group same-account Add Commit adding two siblings at once.
+    let gid2 = found_routed_group(&mut other, &mut [&mut creator]).await;
+    let add_sib1 = handed(&mut siblings[0], slot(2), slot(1));
+    let add_sib2 = handed(&mut siblings[1], slot(3), slot(1));
+    let ref1 = key_package_ref(&add_sib1.key_package);
+    let ref2 = key_package_ref(&add_sib2.key_package);
+
+    let (_, result) = (
+        &gid2,
+        creator
+            .engine
+            .send(SendIntent::AddOwnAccountDevices {
+                group_id: gid2.clone(),
+                siblings: vec![add_sib1, add_sib2],
+                forwarded: Default::default(),
+            })
+            .await
+            .unwrap(),
+    );
+    let SendResult::GroupEvolution {
+        welcomes, pending, ..
+    } = result
+    else {
+        panic!("expected GroupEvolution");
+    };
+    assert!(welcomes.is_empty());
+    creator.engine.confirm_published(pending).await.unwrap();
+
+    let add_owed: Vec<_> = owed(&creator)
+        .into_iter()
+        .filter(|entry| {
+            let sw = SiblingWelcome::decode(&entry.content).unwrap();
+            sw.key_package_ref == ref1 || sw.key_package_ref == ref2
+        })
+        .collect();
+    assert_eq!(add_owed.len(), 2);
+    let mut decoded_adds = Vec::new();
+    for entry in &add_owed {
+        let sw = SiblingWelcome::decode(&entry.content).unwrap();
+        assert_single_recipient(&sw.welcome, &sw.key_package_ref);
+        decoded_adds.push(sw);
+    }
+    assert_ne!(decoded_adds[0].welcome, decoded_adds[1].welcome);
+    for entry in &add_owed {
+        let sw = SiblingWelcome::decode(&entry.content).unwrap();
+        let target = if sw.key_package_ref == ref1 {
+            &mut siblings[0]
+        } else {
+            &mut siblings[1]
+        };
+        assert_joins_from(target, entry, &gid2, &creator).await;
+    }
+}
