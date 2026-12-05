@@ -2383,7 +2383,10 @@ async fn run_app_runtime_account_worker(
             }
             // Give due scheduled jobs a fair turn after a bounded burst of
             // higher-priority wakes, commands or deliveries so the biased
-            // `select!` cannot starve session maintenance or recovery.
+            // `select!` cannot starve session maintenance or recovery. Must
+            // complete synchronously (not `yield_now()`) so ready arms below
+            // cannot preempt it; the scheduled block yields to the executor
+            // after running.
             () = std::future::ready(()), if force_scheduled_turn => {
                 run_scheduled = true;
             }
@@ -3789,7 +3792,7 @@ async fn run_app_runtime_account_worker(
             () = sleep(read_state_deadline.unwrap_or_default()), if read_state_deadline.is_some() => {
                 continue 'worker;
             }
-            () = sleep_until_scheduled(scheduled_at, scheduled_due_now), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
+            () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
                 run_scheduled = true;
             }
             _ = maintenance_tick.tick() => {
@@ -3917,8 +3920,9 @@ async fn run_app_runtime_account_worker(
                         method = "report_backfill", "report backfill deferred");
                     retry()
                 } else {
-                    // The next batch on a later turn, until done: every ready
-                    // arm above `sleep_until_scheduled` still goes first.
+                    // The next batch on a later turn, until done. A
+                    // deadline at now waits for a timer turn, so every
+                    // ready arm above this one, and the tick, go first.
                     client
                         .content_report_backfill_owed()
                         .then(TokioInstant::now)
@@ -3936,8 +3940,9 @@ async fn run_app_runtime_account_worker(
                     {
                         retry()
                     }
-                    // The next batch on a later turn, behind ready arms above
-                    // `sleep_until_scheduled`.
+                    // The next batch on a later turn, behind every ready
+                    // arm above this one and the tick: a deadline at now
+                    // still waits for a timer turn.
                     LegacyMessagePromotionStatus::Pending => Some(TokioInstant::now()),
                     LegacyMessagePromotionStatus::Complete
                     | LegacyMessagePromotionStatus::Halted => None,
@@ -4083,6 +4088,10 @@ async fn run_app_runtime_account_worker(
                 schedule.arm(schedule::Job::SessionMaintenance, None);
                 maintenance_due_dirty = true;
             }
+            // Return control to the Tokio executor after a scheduled turn so
+            // multi-batch jobs (`ContentBackfill`, `LegacyPromotion`) and
+            // forced turns cannot monopolize a runtime thread.
+            tokio::task::yield_now().await;
         }
     }
     // No Welcome wave or secondary fanout tail outlives the worker.
@@ -4408,7 +4417,8 @@ const MAINTENANCE_DUE_READ_SPACING: Duration = Duration::from_secs(1);
 
 /// Maximum consecutive non-scheduled worker turns allowed while a scheduled
 /// job is already due before giving scheduled maintenance a fair turn right
-/// after shutdown.
+/// after shutdown. Batched jobs that re-arm immediately (`ContentBackfill`,
+/// `LegacyPromotion`) keep this bound engaged until their backlog drains.
 const SCHEDULED_FAIRNESS_TURN_LIMIT: usize = 8;
 
 /// When the last session maintenance run started: the wall second, which
@@ -4728,14 +4738,7 @@ fn watchdog_missed_wake_op(job: schedule::Job) -> RuntimeOp {
 }
 
 /// Sleeps until the schedule's next job, or forever when every job rests.
-/// When a job is already due, completes immediately instead of arming a fresh
-/// `sleep_until(now)` timer wheel entry so higher-priority arms still precede
-/// it via `biased;` without timer-tick starvation or letting the watchdog tick
-/// below jump ahead of due scheduled jobs.
-async fn sleep_until_scheduled(at: Option<TokioInstant>, due_now: bool) {
-    if due_now {
-        return;
-    }
+async fn sleep_until_scheduled(at: Option<TokioInstant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,

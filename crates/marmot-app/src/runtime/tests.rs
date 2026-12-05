@@ -4854,11 +4854,12 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     }
 }
 
-/// Continuous wakes on higher-priority arms of the account worker's biased
-/// `select!` (such as `device_group_wakes`) must not starve due scheduled
-/// maintenance jobs (`ContentBackfill`, `SessionMaintenance`).
+/// Continuous wakes on a higher-priority arm of the account worker's biased
+/// `select!` (here another account's `small_state_edited` wake on the shared
+/// `device_group_wakes` channel) must not starve due scheduled jobs
+/// (`ContentBackfill`, `SessionMaintenance`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn continuous_device_group_wakes_do_not_starve_scheduled_maintenance() {
+async fn sustained_higher_priority_wakes_do_not_starve_scheduled_jobs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let app = relayless_app_without_device_groups(dir.path());
     app.account_home()
@@ -4869,10 +4870,9 @@ async fn continuous_device_group_wakes_do_not_starve_scheduled_maintenance() {
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flood_stop = stop.clone();
     let flood_wakes = app.inner.device_group_wakes.clone();
-    let other_account = "ff".repeat(32);
     let flood = tokio::spawn(async move {
         while !flood_stop.load(std::sync::atomic::Ordering::Relaxed) {
-            flood_wakes.sign_in_nudged(&other_account);
+            flood_wakes.small_state_edited("other");
             tokio::task::yield_now().await;
         }
     });
@@ -4894,7 +4894,7 @@ async fn continuous_device_group_wakes_do_not_starve_scheduled_maintenance() {
 
     assert!(
         settled.is_ok(),
-        "scheduled maintenance was starved by continuous device_group_wakes \
+        "scheduled jobs were starved by sustained higher-priority wakes \
          (content_backfill={}, maintenance_due={})",
         count(RuntimeOp::WorkerMaintenanceContentBackfill),
         count(RuntimeOp::WorkerMaintenanceDue),
