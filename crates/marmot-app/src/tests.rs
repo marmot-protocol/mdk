@@ -1250,6 +1250,25 @@ impl ScriptedPushRelayClient {
         self.replies_handled().await;
     }
 
+    /// Deliver a scripted event through `ScriptedRelayMessages` so the relay
+    /// plane dispatches it through normal notification handling rather than
+    /// calling the adapter directly.
+    pub(crate) fn deliver_relay_event(
+        &self,
+        endpoint: &TransportEndpoint,
+        subscription_id: &str,
+        event: &NostrTransportEvent,
+    ) {
+        self.messages.connect(endpoint);
+        self.messages.event(
+            endpoint,
+            subscription_id,
+            event
+                .to_verified_nostr_event()
+                .expect("scripted event is a valid Nostr event"),
+        );
+    }
+
     /// Wait until every plane on this relay has handled every message the
     /// relay sent so far.
     pub(crate) async fn replies_handled(&self) {

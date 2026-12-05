@@ -109,6 +109,108 @@ pub(super) const TRANSPORT_RECONCILIATION_QUANTUM: Duration = Duration::from_sec
 /// (mdk#3273 decision 2).
 const DRAIN_READ_STATE_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Maximum elapsed duration of one bounded ordinary sync-drain slice once work
+/// has begun (mdk#2356). Matches the account worker's `BACKGROUND_UNIT_BUDGET`
+/// so continuous deliveries cannot monopolize the serialized worker.
+pub(crate) const ORDINARY_DRAIN_MAX_ELAPSED: Duration = Duration::from_millis(500);
+
+/// Maximum deliveries processed or skipped (novel deliveries, already-received
+/// skips, and native admission turns) in one bounded ordinary sync-drain slice
+/// (mdk#2356). Checked on every loop path, including skips.
+pub(crate) const ORDINARY_DRAIN_MAX_ITEMS: u64 = 16;
+
+/// Total work quantum bounding one slice of an ordinary relay drain (mdk#2356).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrdinaryDrainQuantum {
+    pub(crate) max_elapsed: Duration,
+    pub(crate) max_items: u64,
+    pub(crate) first_wait: bool,
+}
+
+impl OrdinaryDrainQuantum {
+    pub(crate) const fn for_slice(first_wait: bool) -> Self {
+        Self {
+            max_elapsed: ORDINARY_DRAIN_MAX_ELAPSED,
+            max_items: ORDINARY_DRAIN_MAX_ITEMS,
+            first_wait,
+        }
+    }
+}
+
+impl Default for OrdinaryDrainQuantum {
+    fn default() -> Self {
+        Self::for_slice(true)
+    }
+}
+
+/// How one bounded ordinary sync-drain slice ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DrainCompletion {
+    /// The transport went quiet (EOSE or quiet timeout) or the device was unlinked.
+    Quiet,
+    /// Delivery overflow was observed and persisted; recovery owns the lost range.
+    Overflow,
+    /// The slice reached its work quantum or an early foreground/shutdown yield
+    /// signal; callers must resume without settling the transport cursor yet.
+    Yielded,
+}
+
+/// Result of one bounded ordinary sync-drain slice.
+pub(crate) struct DrainSliceOutput {
+    pub(crate) summary: SyncSummary,
+    pub(crate) completion: DrainCompletion,
+    pub(crate) had_activity: bool,
+}
+
+/// Cooperative early-yield signal for a bounded ordinary sync-drain slice.
+///
+/// Ordinary work yields (`trigger`) require at least one processed/skipped item
+/// so a quiet relay finishes `Quiet` instead of spinning zero-work slices.
+/// Terminal worker shutdown (`trigger_immediate`) wakes even at zero items.
+#[derive(Default)]
+pub(crate) struct DrainYieldSignal {
+    cooperative: std::sync::atomic::AtomicBool,
+    immediate: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl DrainYieldSignal {
+    pub(crate) fn trigger(&self) {
+        if !self
+            .cooperative
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn trigger_immediate(&self) {
+        if !self
+            .immediate
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_triggered_for(&self, slice_items: u64) -> bool {
+        self.immediate.load(std::sync::atomic::Ordering::Acquire)
+            || (slice_items > 0 && self.cooperative.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub(crate) async fn wait_for(&self, slice_items: u64) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_triggered_for(slice_items) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 // ponytail: EOSE crosses a separate router task; retain a short quiet window
 // until delivery and EOSE can share an ordered receive lane.
 const EOSE_QUIET_WAIT: Duration = Duration::from_millis(100);
@@ -1052,7 +1154,8 @@ impl AppClient {
 
     /// Whether a live ingest may promote the transport cursor with its own
     /// save: the cursor advances, restarts rebuild from it, no loss is
-    /// pending, the account has a settled cursor floor, and the owner observed
+    /// pending, no yielded ordinary drain slice has left an unsettled cursor
+    /// candidate, the account has a settled cursor floor, and the owner observed
     /// current-generation native input admission for every issued source. Relays replay
     /// newest-first, so a promotion mid-replay would leave the rest of the
     /// replay below the restart floor, and all of it would go to the spill.
@@ -1070,6 +1173,7 @@ impl AppClient {
                 .subscription_rebuild_lookback_secs()
                 .is_some()
             && !self.delivery_loss_blocks_cursor()
+            && !self.ordinary_drain_yielded_cursor_fence
             && self.adapter.transport_cursor_settled()
             && self
                 .recovery_owner
@@ -1430,6 +1534,72 @@ impl AppClient {
             .map_err(SyncFailure::from)
     }
 
+    /// Run one bounded live-queue drain slice for a managed worker catch-up
+    /// (mdk#2356). Returns [`DrainCompletion::Yielded`] without settling the
+    /// transport cursor or running the session-event epilogue when the slice
+    /// reaches its work quantum or yields early for queued commands, a due
+    /// durable local submission, or shutdown. When a slice reaches quiescence
+    /// or overflow, drains in-memory session events without resuming retained
+    /// outbound fanouts (left to `ScheduledConvergence` / `SessionMaintenance`
+    /// / `FanoutTailRuns`).
+    pub(crate) async fn sync_drain_slice(
+        &mut self,
+        telemetry: Option<&PerformanceRecorder>,
+        activate_transport: bool,
+        first_wait: bool,
+        yield_signal: Option<&DrainYieldSignal>,
+    ) -> Result<DrainSliceOutput, ClassifiedSyncFailure> {
+        let result: Result<DrainSliceOutput, ClassifiedSyncFailure> = async {
+            let routing_changed = self.refresh_sync_routes().map_err(|error| {
+                ClassifiedSyncFailure::at_stage(
+                    SyncSummary::default(),
+                    error,
+                    SyncFailureStage::StatePersist,
+                )
+            })?;
+            if (activate_transport && self.app.cursor_persistence() == CursorPersistence::Frozen)
+                || self.adapter.account_subscription_attempt().await.is_none()
+            {
+                self.activate_live_transport(telemetry).await?;
+            } else if routing_changed || self.pending_runtime_group_subscription_refresh {
+                let refreshed = self
+                    .refresh_live_group_subscriptions(SyncSummary::default())
+                    .await?;
+                self.pending_applied_sync_summary.merge(refreshed);
+            }
+            let mut drained = self
+                .sync_sdk_relay_bounded(
+                    None,
+                    OrdinaryDrainQuantum::for_slice(first_wait),
+                    yield_signal,
+                )
+                .await?;
+            if drained.completion == DrainCompletion::Yielded {
+                self.drain_epoch_stall_escalations(&mut drained.summary);
+                return Ok(drained);
+            }
+            let summary = self
+                .finish_prepared_sync_summary_inner(drained.summary, false)
+                .await?;
+            Ok(DrainSliceOutput {
+                summary,
+                completion: drained.completion,
+                had_activity: drained.had_activity,
+            })
+        }
+        .await;
+        match result {
+            Ok(output) => Ok(output),
+            Err(mut failure) => {
+                failure
+                    .partial_summary
+                    .merge(self.take_pending_applied_sync_summary());
+                self.drain_epoch_stall_escalations(&mut failure.partial_summary);
+                Err(failure)
+            }
+        }
+    }
+
     /// One sync: live interest, the live queue, then (by mode) the recovery
     /// job.
     ///
@@ -1469,7 +1639,18 @@ impl AppClient {
         }
         // Network cooldown never withholds already queued input or engine
         // events. Receiving existing subscriptions is not a new acquisition.
-        let mut summary = self.sync_sdk_relay(None).await?;
+        if mode == SyncMode::Drain {
+            // One-shot drain callers (such as `run_key_package_catch_up`,
+            // capped by its own 15 s timeout) drain to completion without
+            // awaiting multi-group `resume_outbound_fanouts()` inline, while
+            // managed-worker steady-state catch-up uses `sync_drain_slice()`
+            // for bounded, resumable slices (mdk#2356).
+            let summary = self.sync_sdk_relay_to_completion(None).await?;
+            return self
+                .finish_prepared_sync_summary_inner(summary, false)
+                .await;
+        }
+        let mut summary = self.sync_sdk_relay_to_completion(None).await?;
         let state_persist = |summary: SyncSummary, error| {
             ClassifiedSyncFailure::at_stage(summary, error, SyncFailureStage::StatePersist)
         };
@@ -1506,7 +1687,7 @@ impl AppClient {
             // adapter then hands over the frames it was holding. A directly
             // owned client has no worker to read them, so this sync does: a
             // one-shot client would otherwise close with them unread.
-            let drained = self.sync_sdk_relay(None).await;
+            let drained = self.sync_sdk_relay_to_completion(None).await;
             self.prepend_pending_applied_summary(&mut summary);
             match drained {
                 Ok(drained) => summary.merge(drained),
@@ -1614,13 +1795,21 @@ impl AppClient {
         &mut self,
         on_progress: Option<&CommittedSyncProgress<'_>>,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
-        let summary = self.sync_sdk_relay(on_progress).await?;
+        let summary = self.sync_sdk_relay_to_completion(on_progress).await?;
         self.finish_prepared_sync_summary(summary).await
     }
 
     pub(crate) async fn finish_prepared_sync_summary(
         &mut self,
+        summary: SyncSummary,
+    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
+        self.finish_prepared_sync_summary_inner(summary, true).await
+    }
+
+    async fn finish_prepared_sync_summary_inner(
+        &mut self,
         mut summary: SyncSummary,
+        resume_fanouts: bool,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
         // Surface engine events queued without an inbound delivery — most
         // importantly `GroupHydrationQuarantined`, queued during session
@@ -1630,7 +1819,9 @@ impl AppClient {
         // unrelated send/ingest. Fold any pending events into this summary.
         self.pending_applied_sync_summary
             .merge(std::mem::take(&mut summary));
-        let drained = self.drain_pending_session_events().await;
+        let drained = self
+            .drain_pending_session_events_inner(resume_fanouts)
+            .await;
         self.prepend_pending_applied_summary(&mut summary);
         let drained = match drained {
             Ok(drained) => drained,
@@ -1674,6 +1865,13 @@ impl AppClient {
     /// reference a not-yet-live (quarantined) group must not abort the drain —
     /// projection lookups are best-effort.
     pub(crate) async fn drain_pending_session_events(&mut self) -> Result<SyncSummary, AppError> {
+        self.drain_pending_session_events_inner(true).await
+    }
+
+    async fn drain_pending_session_events_inner(
+        &mut self,
+        resume_fanouts: bool,
+    ) -> Result<SyncSummary, AppError> {
         if cfg!(feature = "test-policy-overrides")
             && self.app.inner.config.dev_fail_pending_session_event_drain
         {
@@ -1681,7 +1879,11 @@ impl AppClient {
                 "injected pending session event drain failure".to_owned(),
             ));
         }
-        let effects = self.runtime.drain().await?;
+        let effects = if resume_fanouts {
+            self.runtime.drain().await?
+        } else {
+            self.runtime.drain_without_fanout_resume().await?
+        };
         self.observe_drained_session_events(&effects).await
     }
 
@@ -3082,26 +3284,67 @@ impl AppClient {
     fn checkpoint_error_stage_and_cursor(
         &self,
         error: &SyncCheckpointError,
-        cursor_before_secs: Option<u64>,
     ) -> (SyncFailureStage, Option<u64>) {
-        match error {
-            SyncCheckpointError::BeforePersistence(_) => {
-                (SyncFailureStage::StatePersist, cursor_before_secs)
-            }
-            SyncCheckpointError::AfterPersistence(_) => (
-                SyncFailureStage::GroupSubscriptionSync,
-                self.state.last_transport_timestamp,
-            ),
-        }
+        // `checkpoint_sync_prefix_with_cursor` already abandons any tentative
+        // seal on `BeforePersistence` error, so `checkpointed_transport_timestamp`
+        // reflects the current durable cursor (including any earlier native
+        // promotion committed during an unbounded drain).
+        let stage = match error {
+            SyncCheckpointError::BeforePersistence(_) => SyncFailureStage::StatePersist,
+            SyncCheckpointError::AfterPersistence(_) => SyncFailureStage::GroupSubscriptionSync,
+        };
+        (stage, self.checkpointed_transport_timestamp)
     }
 
-    /// Drain the transport for an ordinary floored sync: ingest what is waiting
-    /// and return as soon as the relays go quiet. A loss control record ends
-    /// the drain once its loss is durable; recovery settles it by comparison.
+    /// Drain the transport for one bounded ordinary sync slice (mdk#2356).
+    #[cfg(test)]
     async fn sync_sdk_relay(
         &mut self,
         on_progress: Option<&CommittedSyncProgress<'_>>,
     ) -> Result<SyncSummary, ClassifiedSyncFailure> {
+        self.sync_sdk_relay_bounded(on_progress, OrdinaryDrainQuantum::default(), None)
+            .await
+            .map(|output| output.summary)
+    }
+
+    /// Drain the transport in one continuous pass until the relays go quiet or
+    /// report overflow, for one-shot explicit, startup, and key-package drains
+    /// that have no outer worker loop to resume yielded slices. Keeping this
+    /// one-shot pass un-sliced preserves the full in-progress summary on
+    /// `pending_applied_sync_summary` across awaits if a caller cancels it
+    /// (such as the 15 s key-package catch-up timeout).
+    async fn sync_sdk_relay_to_completion(
+        &mut self,
+        on_progress: Option<&CommittedSyncProgress<'_>>,
+    ) -> Result<SyncSummary, ClassifiedSyncFailure> {
+        let output = self.sync_sdk_relay_inner(on_progress, None, None).await?;
+        debug_assert_ne!(output.completion, DrainCompletion::Yielded);
+        Ok(output.summary)
+    }
+
+    /// Drain the transport for one bounded ordinary floored sync slice: ingest
+    /// what is waiting and return when the relays go quiet, an overflow marker
+    /// lands, the slice reaches its total work quantum (`max_elapsed` or
+    /// `max_items`, checked on every loop path including skips), or
+    /// `yield_signal` requests an early yield. A `Yielded` slice checkpoints
+    /// dirty projections and routes without sealing or settling the transport
+    /// cursor.
+    pub(crate) async fn sync_sdk_relay_bounded(
+        &mut self,
+        on_progress: Option<&CommittedSyncProgress<'_>>,
+        quantum: OrdinaryDrainQuantum,
+        yield_signal: Option<&DrainYieldSignal>,
+    ) -> Result<DrainSliceOutput, ClassifiedSyncFailure> {
+        self.sync_sdk_relay_inner(on_progress, Some(quantum), yield_signal)
+            .await
+    }
+
+    async fn sync_sdk_relay_inner(
+        &mut self,
+        on_progress: Option<&CommittedSyncProgress<'_>>,
+        quantum: Option<OrdinaryDrainQuantum>,
+        yield_signal: Option<&DrainYieldSignal>,
+    ) -> Result<DrainSliceOutput, ClassifiedSyncFailure> {
         let mut counts = DrainCounts::default();
         let mut summary = std::mem::take(&mut self.pending_failed_sync_summary);
         summary.merge(self.take_pending_applied_sync_summary());
@@ -3112,7 +3355,7 @@ impl AppClient {
                 SyncFailureStage::Unknown,
             ));
         }
-        let mut first_wait = true;
+        let mut first_wait = quantum.is_none_or(|q| q.first_wait);
         // Forensic drain accounting: wall-clock span, deliveries actually
         // ingested and receives skipped as echo or duplicate (counted apart, so
         // a long drain that was working is distinguishable from one held open
@@ -3121,15 +3364,41 @@ impl AppClient {
         // the ingested `created_at`s.
         let drain_started = std::time::Instant::now();
         let mut drain_published_at = drain_started;
-        let cursor_before_secs = self.state.last_transport_timestamp;
+        let slice_started = tokio::time::Instant::now();
+        let slice_deadline = quantum.map(|q| slice_started + q.max_elapsed);
+        let mut slice_items: u64 = 0;
+        let checkpointed_before_secs = self.checkpointed_transport_timestamp;
         let mut routes_dirty = false;
-        let overflowed = loop {
+        let mut completion = loop {
+            if quantum.is_some_and(|q| {
+                slice_items >= q.max_items
+                    || (slice_items > 0 && slice_started.elapsed() >= q.max_elapsed)
+            }) || yield_signal.is_some_and(|signal| signal.is_triggered_for(slice_items))
+            {
+                break DrainCompletion::Yielded;
+            }
             let mut native_changes = self.adapter.replay_changes().await;
+            let remaining_items = quantum
+                .map(|q| {
+                    usize::try_from(q.max_items.saturating_sub(slice_items)).unwrap_or(usize::MAX)
+                })
+                .unwrap_or(usize::MAX);
             self.native_sync_deliveries = counts.deliveries;
             // A drain's turns are part of the unit that runs the drain.
-            let native_result = self.admit_native_turn(None).await;
+            let native_result = self
+                .admit_native_turn_bounded(
+                    None,
+                    native_ingress::NativeAdmissionBounds {
+                        max_frames: remaining_items,
+                        slice_deadline,
+                        yield_signal,
+                        slice_items_before: slice_items,
+                        suppress_cursor_promotion: quantum.is_some(),
+                    },
+                )
+                .await;
             counts.deliveries = self.native_sync_deliveries;
-            let native_progress = match native_result {
+            let (native_progress, native_frames) = match native_result {
                 Ok(progress) => progress,
                 Err(error) => {
                     let committed = self.take_pending_applied_sync_summary();
@@ -3141,11 +3410,16 @@ impl AppClient {
                             counts,
                             StagedSyncError::new(error, SyncFailureStage::Unknown),
                             drain_started,
-                            cursor_before_secs,
+                            checkpointed_before_secs,
                         )
                         .await);
                 }
             };
+            if native_frames > 0 {
+                slice_items = slice_items.saturating_add(native_frames);
+            } else if native_progress {
+                slice_items = slice_items.saturating_add(1);
+            }
             // A drain turn: every delivery so far is ingested and projected
             // and the next wait has not begun. Publish A here, at most once
             // per bound, so reads follow a long catch-up without the
@@ -3165,7 +3439,17 @@ impl AppClient {
             // An unlinked account receives nothing more; the drain ends as a
             // quiet relay ends it (mdk#2628 D67).
             if self.device_unlinked {
-                break false;
+                break DrainCompletion::Quiet;
+            }
+            // Enforce the total work quantum (delivery/skip count and elapsed
+            // cap) and early foreground/shutdown yield on every loop path
+            // before awaiting another delivery.
+            if quantum.is_some_and(|q| {
+                slice_items >= q.max_items
+                    || (slice_items > 0 && slice_started.elapsed() >= q.max_elapsed)
+            }) || yield_signal.is_some_and(|signal| signal.is_triggered_for(slice_items))
+            {
+                break DrainCompletion::Yielded;
             }
             let wait = if first_wait {
                 SDK_FIRST_SYNC_WAIT
@@ -3191,27 +3475,62 @@ impl AppClient {
                     }
                 }
             };
-            let received = timeout(wait, async {
-                tokio::select! {
-                    biased;
-                    received = receive => Some(received),
-                    () = native_ingress::wait_native_change(&mut native_changes) => None,
-                    () = tokio::task::yield_now(), if native_progress => None,
+            enum WaitOutcome {
+                Received(
+                    Result<
+                        Option<transport_nostr::AccountDeliveryReceive>,
+                        cgka_traits::transport_adapter::TransportAdapterError,
+                    >,
+                ),
+                NativeWake,
+                Quiet,
+                Yielded,
+            }
+            let waited = tokio::select! {
+                biased;
+                () = async {
+                    if let Some(deadline) = slice_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if slice_deadline.is_some() && slice_items > 0 => {
+                    WaitOutcome::Yielded
                 }
-            })
-            .await;
+                () = async {
+                    if let Some(signal) = yield_signal {
+                        signal.wait_for(slice_items).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if yield_signal.is_some() => WaitOutcome::Yielded,
+                received = timeout(wait, async {
+                    tokio::select! {
+                        biased;
+                        received = receive => Some(received),
+                        () = native_ingress::wait_native_change(&mut native_changes) => None,
+                        () = tokio::task::yield_now(), if native_progress => None,
+                    }
+                }) => match received {
+                    Ok(Some(res)) => WaitOutcome::Received(res),
+                    Ok(None) => WaitOutcome::NativeWake,
+                    Err(_) => WaitOutcome::Quiet,
+                },
+            };
             self.prepend_pending_applied_summary(&mut summary);
-            let delivery = match received {
-                Ok(Some(Ok(Some(transport_nostr::AccountDeliveryReceive::Delivery(delivery))))) => {
-                    delivery
-                }
-                Ok(Some(Ok(Some(transport_nostr::AccountDeliveryReceive::Overflow(overflow))))) => {
+            let delivery = match waited {
+                WaitOutcome::Received(Ok(Some(
+                    transport_nostr::AccountDeliveryReceive::Delivery(delivery),
+                ))) => delivery,
+                WaitOutcome::Received(Ok(Some(
+                    transport_nostr::AccountDeliveryReceive::Overflow(overflow),
+                ))) => {
                     if let Err(error) = self.observe_delivery_overflow(overflow) {
                         // Never checkpoint a cursor learned from the incomplete
                         // prefix unless the durable recovery marker landed
                         // first. Engine/app projection work remains retryable;
                         // the older floor is the safe subscription authority.
-                        self.state.last_transport_timestamp = cursor_before_secs;
+                        self.state.last_transport_timestamp = checkpointed_before_secs;
                         return Err(self
                             .finish_failed_sync_drain(
                                 summary,
@@ -3219,16 +3538,19 @@ impl AppClient {
                                 counts,
                                 StagedSyncError::new(error, SyncFailureStage::StatePersist),
                                 drain_started,
-                                cursor_before_secs,
+                                checkpointed_before_secs,
                             )
                             .await);
                     }
-                    break true;
+                    break DrainCompletion::Overflow;
                 }
                 // A quiet relay is a finished drain.
-                Ok(None) => continue,
-                Ok(Some(Ok(None))) | Err(_) => break false,
-                Ok(Some(Err(error))) => {
+                WaitOutcome::NativeWake => continue,
+                WaitOutcome::Yielded => break DrainCompletion::Yielded,
+                WaitOutcome::Received(Ok(None)) | WaitOutcome::Quiet => {
+                    break DrainCompletion::Quiet;
+                }
+                WaitOutcome::Received(Err(error)) => {
                     return Err(self
                         .finish_failed_sync_drain(
                             summary,
@@ -3236,7 +3558,7 @@ impl AppClient {
                             counts,
                             StagedSyncError::new(error.into(), SyncFailureStage::RelayReceive),
                             drain_started,
-                            cursor_before_secs,
+                            checkpointed_before_secs,
                         )
                         .await);
                 }
@@ -3265,7 +3587,7 @@ impl AppClient {
                             counts,
                             StagedSyncError::new(error, SyncFailureStage::StatePersist),
                             drain_started,
-                            cursor_before_secs,
+                            checkpointed_before_secs,
                         )
                         .await);
                 }
@@ -3274,6 +3596,7 @@ impl AppClient {
                 self.record_durable_transport_reconciliation_delivery(&delivery);
                 self.adapter.release_account_delivery(&delivery.message.id);
                 counts.skipped = counts.skipped.saturating_add(1);
+                slice_items = slice_items.saturating_add(1);
                 // A skipped receive must not leave uncheckpointed ordinary
                 // output in the next native turn's committed-output buffer.
                 self.prepend_pending_applied_summary(&mut summary);
@@ -3291,7 +3614,7 @@ impl AppClient {
                             SyncFailureStage::Unknown,
                         ),
                         drain_started,
-                        cursor_before_secs,
+                        checkpointed_before_secs,
                     )
                     .await);
             }
@@ -3320,7 +3643,7 @@ impl AppClient {
                             counts,
                             StagedSyncError::new(error, SyncFailureStage::CgkaIngest),
                             drain_started,
-                            cursor_before_secs,
+                            checkpointed_before_secs,
                         )
                         .await);
                 }
@@ -3344,6 +3667,7 @@ impl AppClient {
                 self.remember_seen_event(hex::encode(message_id.as_slice()));
             }
             counts.deliveries = counts.deliveries.saturating_add(1);
+            slice_items = slice_items.saturating_add(1);
             if summary == SyncSummary::default() {
                 // Ingest prepended the parked prefix to this delivery. Keep
                 // that allocation instead of moving the full pass back out.
@@ -3368,14 +3692,14 @@ impl AppClient {
                             counts,
                             StagedSyncError::new(error, SyncFailureStage::StatePersist),
                             drain_started,
-                            cursor_before_secs,
+                            checkpointed_before_secs,
                         )
                         .await);
                 }
             }
         };
 
-        if !overflowed
+        if completion != DrainCompletion::Overflow
             && let Some(overflow) = self
                 .adapter
                 .unpersisted_notification_loss()
@@ -3384,7 +3708,7 @@ impl AppClient {
             // The queue signal intentionally trails marker persistence, so a
             // quiescence timeout can win while that signal is still pending.
             // Consult the immediate process-local fence before checkpointing.
-            self.state.last_transport_timestamp = cursor_before_secs;
+            self.state.last_transport_timestamp = checkpointed_before_secs;
             if let Err(error) = self.observe_delivery_overflow(overflow) {
                 return Err(self
                     .finish_failed_sync_drain(
@@ -3393,23 +3717,29 @@ impl AppClient {
                         counts,
                         StagedSyncError::new(error, SyncFailureStage::StatePersist),
                         drain_started,
-                        cursor_before_secs,
+                        checkpointed_before_secs,
                     )
                     .await);
             }
+            completion = DrainCompletion::Overflow;
         }
 
+        let settle_cursor = completion != DrainCompletion::Yielded;
         if let Err(error) = self
-            .checkpoint_sync_prefix(&mut summary, routes_dirty, counts.deliveries)
+            .checkpoint_sync_prefix_with_cursor(
+                &mut summary,
+                routes_dirty,
+                counts.deliveries,
+                settle_cursor,
+            )
             .await
         {
-            let (stage, cursor_after_secs) =
-                self.checkpoint_error_stage_and_cursor(&error, cursor_before_secs);
+            let (stage, cursor_after_secs) = self.checkpoint_error_stage_and_cursor(&error);
             let (summary, source) = self.checkpoint_failure_summary(summary, error);
             self.record_sync_drain(
                 drain_started.elapsed().as_millis() as u64,
                 counts,
-                cursor_before_secs,
+                checkpointed_before_secs,
                 cursor_after_secs,
             );
             return Err(ClassifiedSyncFailure::at_stage(
@@ -3418,13 +3748,18 @@ impl AppClient {
                 stage,
             ));
         }
+        let cursor_after_secs = self.checkpointed_transport_timestamp;
         self.record_sync_drain(
             drain_started.elapsed().as_millis() as u64,
             counts,
-            cursor_before_secs,
-            self.state.last_transport_timestamp,
+            checkpointed_before_secs,
+            cursor_after_secs,
         );
-        Ok(self.take_native_sync_prefix(summary))
+        Ok(DrainSliceOutput {
+            summary: self.take_native_sync_prefix(summary),
+            completion,
+            had_activity: slice_items > 0,
+        })
     }
 
     fn take_native_sync_prefix(&mut self, summary: SyncSummary) -> SyncSummary {
@@ -3440,7 +3775,7 @@ impl AppClient {
         counts: DrainCounts,
         original: StagedSyncError,
         drain_started: std::time::Instant,
-        cursor_before_secs: Option<u64>,
+        checkpointed_before_secs: Option<u64>,
     ) -> ClassifiedSyncFailure {
         let (source, stage, cursor_after_secs) = match self
             .checkpoint_sync_prefix(&mut summary, routes_dirty, counts.deliveries)
@@ -3449,11 +3784,10 @@ impl AppClient {
             Ok(()) => (
                 original.source,
                 original.stage,
-                self.state.last_transport_timestamp,
+                self.checkpointed_transport_timestamp,
             ),
             Err(error) => {
-                let (stage, cursor_after_secs) =
-                    self.checkpoint_error_stage_and_cursor(&error, cursor_before_secs);
+                let (stage, cursor_after_secs) = self.checkpoint_error_stage_and_cursor(&error);
                 let (retained_summary, checkpoint_error) =
                     self.checkpoint_failure_summary(summary, error);
                 summary = retained_summary;
@@ -3463,7 +3797,7 @@ impl AppClient {
         self.record_sync_drain(
             drain_started.elapsed().as_millis() as u64,
             counts,
-            cursor_before_secs,
+            checkpointed_before_secs,
             cursor_after_secs,
         );
         tracing::debug!(
@@ -3482,6 +3816,17 @@ impl AppClient {
         summary: &mut SyncSummary,
         routes_dirty: bool,
         deliveries: u64,
+    ) -> Result<(), SyncCheckpointError> {
+        self.checkpoint_sync_prefix_with_cursor(summary, routes_dirty, deliveries, true)
+            .await
+    }
+
+    async fn checkpoint_sync_prefix_with_cursor(
+        &mut self,
+        summary: &mut SyncSummary,
+        routes_dirty: bool,
+        deliveries: u64,
+        settle_cursor: bool,
     ) -> Result<(), SyncCheckpointError> {
         self.synchronize_native_replay()
             .await
@@ -3502,9 +3847,17 @@ impl AppClient {
         } else {
             false
         };
-        // Pending queue loss fences the cursor until recovery settles it.
-        let sealed =
-            (!self.delivery_overflow_recovery_pending).then(|| self.seal_transport_cursor());
+        if !settle_cursor {
+            // Fence native live-tail promotion before persistence so an
+            // unsettled ordinary cursor candidate from a yielded slice cannot
+            // be sealed by a subsequent native turn until a quiet/overflow
+            // ordinary checkpoint settles (mdk#2356).
+            self.ordinary_drain_yielded_cursor_fence = true;
+        }
+        // Pending queue loss or a yielded drain slice fences the cursor until
+        // quiescence or recovery settles it.
+        let sealed = (settle_cursor && !self.delivery_overflow_recovery_pending)
+            .then(|| self.seal_transport_cursor());
         let checkpoint = if cfg!(feature = "test-policy-overrides")
             && self
                 .app
@@ -3530,6 +3883,9 @@ impl AppClient {
                 sealed,
                 marmot_forensics::TransportCursorTrigger::DrainCheckpoint,
             );
+        }
+        if settle_cursor {
+            self.ordinary_drain_yielded_cursor_fence = false;
         }
 
         summary.merge(std::mem::take(&mut self.pending_failed_sync_summary));
@@ -8778,6 +9134,690 @@ mod tests {
         client.sync_sdk_relay(None).await.unwrap();
         assert!(started.elapsed() >= super::EOSE_QUIET_WAIT);
         assert!(started.elapsed() <= super::EOSE_QUIET_WAIT + Duration::from_millis(1));
+    }
+
+    async fn build_two_party_drain_fixture(
+        message_count: usize,
+    ) -> (
+        tempfile::TempDir,
+        MarmotApp,
+        crate::AppClient,
+        u64,
+        Vec<cgka_traits::TransportDelivery>,
+        Vec<String>,
+    ) {
+        build_two_party_drain_fixture_with_config(
+            message_count,
+            crate::MarmotAppConfig::default(),
+            false,
+        )
+        .await
+    }
+
+    async fn build_two_party_drain_fixture_with_config(
+        message_count: usize,
+        config: crate::MarmotAppConfig,
+        audited: bool,
+    ) -> (
+        tempfile::TempDir,
+        MarmotApp,
+        crate::AppClient,
+        u64,
+        Vec<cgka_traits::TransportDelivery>,
+        Vec<String>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        home.create_account("alice").unwrap();
+        let bob = home.create_account("bob").unwrap();
+        let (published_events, texts) = {
+            let setup_relay = Arc::new(ScriptedPushRelayClient::default());
+            let setup_app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
+                .with_test_relay_client(setup_relay.clone());
+            setup_relay.connect_relays(&["wss://relay.example"]).await;
+            crate::tests::remember_test_member_inbox(
+                &setup_app,
+                &bob.account_id_hex,
+                "wss://relay.example",
+            );
+            let mut bob_client = client_on_app_relay_plane(&setup_app, "bob").await;
+            bob_client.publish_key_package().await.unwrap();
+            let mut alice = client_on_app_relay_plane(&setup_app, "alice").await;
+            let group = alice
+                .create_group("bounded-drain", &[bob.account_id_hex.as_str()])
+                .await
+                .unwrap()
+                .operation
+                .expect("eligible fixture members");
+            bob_client.sync().await.unwrap();
+            drop(alice);
+            let published_before = setup_relay.published_events.lock().unwrap().len();
+            let mut texts = Vec::with_capacity(message_count);
+            for index in 0..message_count {
+                let text = format!("bounded-msg-{index}");
+                bob_client.send(&group, text.as_bytes()).await.unwrap();
+                texts.push(text);
+            }
+            let published_events: Vec<transport_nostr_peeler::NostrTransportEvent> = setup_relay
+                .published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(published_before)
+                .filter(|event| event.kind == 445)
+                .cloned()
+                .collect();
+            assert_eq!(published_events.len(), message_count);
+            drop(bob_client);
+            setup_app.close_storage().unwrap();
+            (published_events, texts)
+        };
+
+        // Open Alice on a fresh app and scripted relay with a realistic cursor
+        // rebuild lookback so subscriptions settle quietly with EOSE and live
+        // cursor promotion eligibility matches production.
+        let relay = Arc::new(ScriptedPushRelayClient::default());
+        let mut app = MarmotApp::with_relay_and_config(dir.path(), "wss://relay.example", config)
+            .with_test_relay_client(relay.clone());
+        app.inner_mut().relay_plane =
+            transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+                Some(Duration::from_secs(120)),
+                relay.clone(),
+                relay.clone(),
+                false,
+            );
+        if audited {
+            app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+                .unwrap();
+        }
+        relay.connect_relays(&["wss://relay.example"]).await;
+        let cursor_before = crate::unix_now_seconds().saturating_sub(10_000);
+        app.ensure_account_state("alice").unwrap();
+        let mut seeded = app.load_state("alice").unwrap();
+        seeded.last_transport_timestamp = Some(cursor_before);
+        app.save_state(&seeded).unwrap();
+
+        let mut alice = client_on_app_relay_plane(&app, "alice").await;
+        alice.sync_runtime_groups().await.unwrap();
+        relay.replies_handled().await;
+        assert!(
+            alice.adapter.account_subscription_eose().await.complete(),
+            "fresh alice subscriptions settle EOSE"
+        );
+        alice.synchronize_native_replay().await.unwrap();
+        assert_eq!(
+            app.inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth,
+            0,
+            "alice queue must start empty before controlled injection"
+        );
+        let mut deliveries = Vec::with_capacity(message_count);
+        for event in published_events {
+            let delivery = alice
+                .adapter
+                .recovered_deliveries(transport_nostr_adapter::NostrRelayEvent {
+                    endpoint: cgka_traits::TransportEndpoint("wss://relay.example".to_owned()),
+                    subscription_id: Some("bounded-drain-test".to_owned()),
+                    event,
+                })
+                .await
+                .unwrap()
+                .pop()
+                .expect("group route accepts bob message");
+            deliveries.push(delivery);
+        }
+        (dir, app, alice, cursor_before, deliveries, texts)
+    }
+
+    // Pauses the clock so CPU load cannot trip the elapsed cap before the
+    // item-count cap under test.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ordinary_drain_quantum_bounds_novel_skipped_and_mixed_input() {
+        let (_dir, app, mut alice, cursor_before, deliveries, texts) =
+            build_two_party_drain_fixture(32).await;
+        let novel_20 = &deliveries[..20];
+        let extra_12 = &deliveries[20..32];
+
+        // 1. Continuous novel input (20 queued > ORDINARY_DRAIN_MAX_ITEMS=16):
+        //    first slice must bound work without settling/advancing the
+        //    persisted cursor or dropping input.
+        for delivery in novel_20 {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                < 20
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("20 novel deliveries queued");
+        tokio::time::pause();
+
+        let first_slice = alice.sync_sdk_relay(None).await.unwrap();
+        assert_eq!(
+            first_slice.messages.len() as u64,
+            super::ORDINARY_DRAIN_MAX_ITEMS,
+            "first slice must stop at ORDINARY_DRAIN_MAX_ITEMS"
+        );
+        assert!(
+            app.inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                > 0,
+            "remaining novel deliveries must stay queued for the next slice"
+        );
+        assert_eq!(
+            app.load_state("alice").unwrap().last_transport_timestamp,
+            Some(cursor_before),
+            "a yielded slice must not settle or advance the durable cursor prematurely"
+        );
+
+        let mut applied_texts: std::collections::HashSet<String> = first_slice
+            .messages
+            .into_iter()
+            .map(|msg| msg.plaintext)
+            .collect();
+        let mut slices = 1usize;
+        while app
+            .inner
+            .relay_plane
+            .relay_health()
+            .await
+            .account_delivery_queue_depth
+            > 0
+            || app.load_state("alice").unwrap().last_transport_timestamp == Some(cursor_before)
+        {
+            slices += 1;
+            assert!(slices <= 10, "bounded slices must converge");
+            let next = alice.sync_sdk_relay(None).await.unwrap();
+            applied_texts.extend(next.messages.into_iter().map(|msg| msg.plaintext));
+        }
+        for expected in &texts[..20] {
+            assert!(
+                applied_texts.contains(expected),
+                "every novel delivery must be applied across slices: missing {expected}"
+            );
+        }
+        assert!(
+            app.load_state("alice")
+                .unwrap()
+                .last_transport_timestamp
+                .is_some_and(|ts| ts > cursor_before),
+            "final quiet slice must advance and settle the durable cursor"
+        );
+
+        // 2. Continuous already-received (skipped) input (20 queued): skip loop
+        //    path must also obey the work quantum.
+        tokio::time::resume();
+        for delivery in novel_20 {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                < 20
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("20 skipped deliveries queued");
+        tokio::time::pause();
+
+        let skipped_slice = alice.sync_sdk_relay(None).await.unwrap();
+        assert!(skipped_slice.messages.is_empty());
+        assert!(
+            app.inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                > 0,
+            "skip-only loop path must also be bounded by the work quantum"
+        );
+        while app
+            .inner
+            .relay_plane
+            .relay_health()
+            .await
+            .account_delivery_queue_depth
+            > 0
+        {
+            let _ = alice.sync_sdk_relay(None).await.unwrap();
+        }
+
+        // 3. Mixed novel (12) + already-received (12) input interleaved (24 total).
+        tokio::time::resume();
+        for index in 0..12 {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(novel_20[index].clone());
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(extra_12[index].clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                < 24
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("24 mixed deliveries queued");
+        tokio::time::pause();
+
+        let mixed_first = alice.sync_sdk_relay(None).await.unwrap();
+        assert!(
+            !mixed_first.messages.is_empty() && mixed_first.messages.len() < 12,
+            "mixed novel+skipped slice must bound total work, got {} novel",
+            mixed_first.messages.len()
+        );
+        assert!(
+            app.inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                > 0,
+            "mixed traffic must leave remaining deliveries queued"
+        );
+        let mut mixed_texts: std::collections::HashSet<String> = mixed_first
+            .messages
+            .into_iter()
+            .map(|msg| msg.plaintext)
+            .collect();
+        while app
+            .inner
+            .relay_plane
+            .relay_health()
+            .await
+            .account_delivery_queue_depth
+            > 0
+        {
+            let next = alice.sync_sdk_relay(None).await.unwrap();
+            mixed_texts.extend(next.messages.into_iter().map(|msg| msg.plaintext));
+        }
+        for expected in &texts[20..32] {
+            assert!(
+                mixed_texts.contains(expected),
+                "every novel delivery in mixed traffic must be applied: missing {expected}"
+            );
+        }
+    }
+
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ordinary_drain_elapsed_quantum_bounds_steady_stream_without_settling_cursor() {
+        let (_dir, app, mut alice, cursor_before, deliveries, texts) =
+            build_two_party_drain_fixture(12).await;
+        tokio::time::pause();
+        let plane = app.inner.relay_plane.clone();
+        let producer = tokio::spawn(async move {
+            for delivery in deliveries {
+                // Arrive faster than EOSE_QUIET_WAIT (100ms) and SDK_DRAIN_WAIT (250ms)
+                // so an unbounded drain would stay open for all 12 deliveries (900ms+).
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                plane.route_account_delivery_for_test(delivery);
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let first_slice = alice.sync_sdk_relay(None).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= Duration::from_millis(600),
+            "elapsed quantum must bound steady <SDK_DRAIN_WAIT stream, took {elapsed:?}"
+        );
+        assert!(
+            !first_slice.messages.is_empty() && first_slice.messages.len() < 12,
+            "steady stream must yield mid-stream, got {} messages",
+            first_slice.messages.len()
+        );
+        assert_eq!(
+            app.load_state("alice").unwrap().last_transport_timestamp,
+            Some(cursor_before),
+            "elapsed-bounded yielded slice must not settle/advance the durable cursor"
+        );
+
+        let mut applied_texts: std::collections::HashSet<String> = first_slice
+            .messages
+            .into_iter()
+            .map(|msg| msg.plaintext)
+            .collect();
+        while !producer.is_finished()
+            || app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                > 0
+            || app.load_state("alice").unwrap().last_transport_timestamp == Some(cursor_before)
+        {
+            let next = alice.sync_sdk_relay(None).await.unwrap();
+            applied_texts.extend(next.messages.into_iter().map(|msg| msg.plaintext));
+        }
+        producer.await.unwrap();
+        for expected in &texts {
+            assert!(
+                applied_texts.contains(expected),
+                "every steady-stream delivery must be applied: missing {expected}"
+            );
+        }
+        assert!(
+            app.load_state("alice")
+                .unwrap()
+                .last_transport_timestamp
+                .is_some_and(|ts| ts > cursor_before),
+            "final quiet slice must advance and settle the durable cursor"
+        );
+    }
+
+    // Pauses the clock, which needs the current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_mode_cancellation_preserves_ingested_summary_on_client() {
+        let (_dir, app, mut alice, _cursor_before, deliveries, texts) =
+            build_two_party_drain_fixture(20).await;
+        for delivery in &deliveries {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                < 20
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("20 deliveries queued");
+        tokio::time::pause();
+
+        // Cancel `SyncMode::Drain` (the path `run_key_package_catch_up` wraps in
+        // a 15 s timeout) during the post-delivery quiet wait after more than
+        // `ORDINARY_DRAIN_MAX_ITEMS` deliveries have been ingested. Every
+        // ingested delivery must remain parked on the client for publication.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            alice.sync_automatically_with_partial_progress(),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "drain should still be in its quiet wait when cancelled"
+        );
+
+        let retained = alice.take_pending_applied_sync_summary();
+        let retained_texts: std::collections::HashSet<String> = retained
+            .messages
+            .into_iter()
+            .map(|msg| msg.plaintext)
+            .collect();
+        for expected in &texts {
+            assert!(
+                retained_texts.contains(expected),
+                "cancelling SyncMode::Drain must not drop earlier ingested deliveries: missing {expected}"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-policy-overrides")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_checkpoint_after_yielded_slice_audits_durable_cursor_bounds() {
+        let config = crate::MarmotAppConfig::default().with_dev_fail_sync_before_boundary_save(2);
+        let (_dir, app, mut alice, cursor_before, deliveries, _texts) =
+            build_two_party_drain_fixture_with_config(6, config, true).await;
+
+        for delivery in &deliveries {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                < 6
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("6 deliveries queued");
+        tokio::time::pause();
+
+        // Slice 1 yields at 2 deliveries (`2 > 2` is false, so its non-settling
+        // checkpoint succeeds). In-memory `last_transport_timestamp` advances
+        // while durable `checkpointed_transport_timestamp` remains `cursor_before`.
+        let slice1 = alice
+            .sync_sdk_relay_bounded(
+                None,
+                super::OrdinaryDrainQuantum {
+                    max_elapsed: super::ORDINARY_DRAIN_MAX_ELAPSED,
+                    max_items: 2,
+                    first_wait: true,
+                },
+                None,
+            )
+            .await
+            .expect("slice 1 yields cleanly");
+        assert_eq!(slice1.completion, super::DrainCompletion::Yielded);
+        assert!(
+            alice
+                .state
+                .last_transport_timestamp
+                .is_some_and(|ts| ts > cursor_before),
+            "yielded slice should advance in-memory transport timestamp"
+        );
+        assert_eq!(alice.checkpointed_transport_timestamp, Some(cursor_before));
+
+        // Slice 2 processes the remaining 4 deliveries (`4 > 2`), tripping the
+        // `BeforePersistence` checkpoint failure. Its `sync_drain` audit row
+        // must report the durable cursor (`cursor_before`) for both bounds, not
+        // the unpersisted in-memory timestamp learned in Slice 1.
+        let err = alice
+            .sync_sdk_relay_bounded(
+                None,
+                super::OrdinaryDrainQuantum {
+                    max_elapsed: super::ORDINARY_DRAIN_MAX_ELAPSED,
+                    max_items: 16,
+                    first_wait: false,
+                },
+                None,
+            )
+            .await
+            .err()
+            .expect("slice 2 must fail checkpoint before persistence");
+        assert!(
+            err.source
+                .to_string()
+                .contains("injected catch-up boundary save failure"),
+            "unexpected checkpoint error: {}",
+            err.source
+        );
+
+        let rows = crate::client::recorded_v5_rows(&app, "sync_drain");
+        let last_two = &rows[rows.len().saturating_sub(2)..];
+        assert_eq!(last_two.len(), 2, "expected both slice audit rows");
+        for row in last_two {
+            assert_eq!(
+                row["event"]["cursor_before_secs"],
+                serde_json::json!(cursor_before),
+                "sync_drain cursor_before_secs must report durable cursor: {row}"
+            );
+            assert_eq!(
+                row["event"]["cursor_after_secs"],
+                serde_json::json!(cursor_before),
+                "sync_drain cursor_after_secs must stay at durable cursor on yield/failure: {row}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_turn_between_yielded_slices_cannot_promote_unsettled_ordinary_cursor() {
+        let (_dir, app, mut alice, cursor_before, deliveries, _texts) =
+            build_two_party_drain_fixture(2).await;
+
+        for delivery in &deliveries {
+            app.inner
+                .relay_plane
+                .route_account_delivery_for_test(delivery.clone());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app
+                .inner
+                .relay_plane
+                .relay_health()
+                .await
+                .account_delivery_queue_depth
+                < 2
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("2 deliveries queued");
+        tokio::time::pause();
+
+        // Slice 1 yields at 2 deliveries, emptying the ordinary queue while
+        // raising in-memory `state.last_transport_timestamp` above the durable
+        // cursor `cursor_before` without settling it.
+        let slice1 = alice
+            .sync_sdk_relay_bounded(
+                None,
+                super::OrdinaryDrainQuantum {
+                    max_elapsed: super::ORDINARY_DRAIN_MAX_ELAPSED,
+                    max_items: 2,
+                    first_wait: true,
+                },
+                None,
+            )
+            .await
+            .expect("slice 1 yields cleanly");
+        assert_eq!(slice1.completion, super::DrainCompletion::Yielded);
+        assert!(alice.ordinary_drain_yielded_cursor_fence);
+        assert!(
+            alice
+                .state
+                .last_transport_timestamp
+                .is_some_and(|ts| ts > cursor_before)
+        );
+        assert_eq!(alice.checkpointed_transport_timestamp, Some(cursor_before));
+
+        // Confirm every non-fence promotion prerequisite holds so both native
+        // and live cursor promotion would otherwise proceed without the fence.
+        assert_eq!(
+            alice.app.cursor_persistence(),
+            crate::CursorPersistence::Advance
+        );
+        assert!(
+            alice
+                .relay_plane
+                .subscription_rebuild_lookback_secs()
+                .is_some(),
+            "fixture must configure a rebuild lookback so live promotion eligibility is tested"
+        );
+        assert!(
+            alice.adapter.transport_cursor_settled(),
+            "fixture must have a settled cursor floor before the yielded slice"
+        );
+        assert!(!alice.delivery_loss_blocks_cursor());
+        let admission = alice.adapter.replay_admission().await;
+        let generation = admission.generation();
+        assert!(!admission.pending && !admission.spill_pending);
+        drop(admission);
+        alice.synchronize_native_replay().await.unwrap();
+        assert!(
+            alice.recovery_owner.native_replay_authorizes(generation),
+            "fixture must satisfy native replay authorization so the fence is the sole blocker"
+        );
+        assert!(
+            !alice.live_cursor_promotion_ready().await.unwrap(),
+            "yielded ordinary drain fence must also block live cursor promotion"
+        );
+        // Positive control: clearing only the yielded-drain fence makes live
+        // cursor promotion ready, proving the fence is the sole blocker.
+        alice.ordinary_drain_yielded_cursor_fence = false;
+        assert!(
+            alice.live_cursor_promotion_ready().await.unwrap(),
+            "clearing only the yielded-drain fence must make live cursor promotion ready"
+        );
+        alice.ordinary_drain_yielded_cursor_fence = true;
+        assert!(
+            !alice.live_cursor_promotion_ready().await.unwrap(),
+            "re-arming the yielded-drain fence must block live cursor promotion again"
+        );
+
+        // Even when the ordinary queue is empty and a native cursor target is
+        // armed, a native admission turn between yielded slices must NOT seal
+        // or persist the unsettled ordinary cursor candidate.
+        alice.recovery_owner.native_cursor_target = alice.state.last_transport_timestamp;
+        let _ = alice.admit_native_turn(None).await.unwrap();
+        assert_eq!(
+            alice.checkpointed_transport_timestamp,
+            Some(cursor_before),
+            "native turn must not promote cursor while an ordinary drain slice is yielded"
+        );
+        assert_eq!(
+            app.load_state("alice").unwrap().last_transport_timestamp,
+            Some(cursor_before),
+            "persisted cursor must stay at cursor_before until ordinary drain settles"
+        );
+
+        // Once the follow-up slice reaches Quiet, the fence clears and the
+        // ordinary checkpoint settles the cursor durably.
+        let slice2 = alice
+            .sync_sdk_relay_bounded(None, super::OrdinaryDrainQuantum::for_slice(false), None)
+            .await
+            .expect("slice 2 settles cleanly");
+        assert_eq!(slice2.completion, super::DrainCompletion::Quiet);
+        assert!(!alice.ordinary_drain_yielded_cursor_fence);
+        assert!(
+            alice.live_cursor_promotion_ready().await.unwrap(),
+            "live cursor promotion must resume once the quiet ordinary checkpoint clears the fence"
+        );
+        assert!(
+            app.load_state("alice")
+                .unwrap()
+                .last_transport_timestamp
+                .is_some_and(|ts| ts > cursor_before),
+            "quiet ordinary checkpoint must settle the cursor and clear the fence"
+        );
     }
 
     // Pauses the clock, which needs the current-thread runtime.

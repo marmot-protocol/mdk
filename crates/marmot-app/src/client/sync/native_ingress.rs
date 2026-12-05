@@ -15,6 +15,16 @@ use crate::performance_timer::PerformanceTimer;
 /// Native frames one worker turn admits before commands and live input run.
 pub(crate) const MAX_NATIVE_ADMISSION_PER_TURN: usize = 4;
 
+/// Bounds applied to a native admission turn when invoked from a bounded
+/// ordinary drain slice (mdk#2356).
+pub(super) struct NativeAdmissionBounds<'a> {
+    pub(super) max_frames: usize,
+    pub(super) slice_deadline: Option<tokio::time::Instant>,
+    pub(super) yield_signal: Option<&'a super::DrainYieldSignal>,
+    pub(super) slice_items_before: u64,
+    pub(super) suppress_cursor_promotion: bool,
+}
+
 pub(super) enum NativeFrontier {
     Ready,
     Pending,
@@ -89,13 +99,52 @@ impl AppClient {
         &mut self,
         unit: Option<&crate::runtime::account_worker::WorkerUnitGauge>,
     ) -> Result<bool, AppError> {
+        self.admit_native_turn_bounded(
+            unit,
+            NativeAdmissionBounds {
+                max_frames: MAX_NATIVE_ADMISSION_PER_TURN,
+                slice_deadline: None,
+                yield_signal: None,
+                slice_items_before: 0,
+                suppress_cursor_promotion: false,
+            },
+        )
+        .await
+        .map(|(progressed, _)| progressed)
+    }
+
+    /// Admit at most `bounds.max_frames.min(MAX_NATIVE_ADMISSION_PER_TURN)` ready
+    /// native frames while honoring slice deadline, yield signal, and yielded
+    /// ordinary-drain cursor fencing (mdk#2356). Returns
+    /// `(progressed, frames_processed)`.
+    pub(super) async fn admit_native_turn_bounded(
+        &mut self,
+        unit: Option<&crate::runtime::account_worker::WorkerUnitGauge>,
+        bounds: NativeAdmissionBounds<'_>,
+    ) -> Result<(bool, u64), AppError> {
         #[cfg(not(any(test, feature = "app-performance-telemetry")))]
         let _ = unit;
         let mut progressed = false;
+        let mut frames_processed: u64 = 0;
         #[cfg(any(test, feature = "app-performance-telemetry"))]
         let mut _delivery_unit = None;
         let mut inventory = super::InventoryBatch::default();
-        for _ in 0..MAX_NATIVE_ADMISSION_PER_TURN {
+        let suppress_cursor_promotion =
+            bounds.suppress_cursor_promotion || self.ordinary_drain_yielded_cursor_fence;
+        let frame_limit = bounds.max_frames.min(MAX_NATIVE_ADMISSION_PER_TURN);
+        for _ in 0..frame_limit {
+            if frames_processed > 0
+                && (bounds
+                    .slice_deadline
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                    || bounds.yield_signal.is_some_and(|signal| {
+                        signal.is_triggered_for(
+                            bounds.slice_items_before.saturating_add(frames_processed),
+                        )
+                    }))
+            {
+                break;
+            }
             // An unlinked account admits nothing more (mdk#2628 D67).
             if self.device_unlinked
                 || !matches!(self.take_native_batch(None).await, NativeFrontier::Ready)
@@ -128,11 +177,14 @@ impl AppClient {
                     ));
                 }
             }
-            let (ingested, record) = self.admit_native_frame().await?;
+            let (ingested, record) = self
+                .admit_native_frame_inner(suppress_cursor_promotion)
+                .await?;
             inventory.stage(self, record);
             self.native_sync_deliveries = self
                 .native_sync_deliveries
                 .saturating_add(u64::from(ingested));
+            frames_processed = frames_processed.saturating_add(1);
             progressed = true;
         }
         inventory.flush(self);
@@ -142,7 +194,9 @@ impl AppClient {
         if self.recovery_owner.native_cursor_target <= self.checkpointed_transport_timestamp {
             self.recovery_owner.native_cursor_target = None;
         }
-        if self.recovery_owner.native_cursor_target.is_some() && !self.delivery_loss_blocks_cursor()
+        if !suppress_cursor_promotion
+            && self.recovery_owner.native_cursor_target.is_some()
+            && !self.delivery_loss_blocks_cursor()
         {
             let observation = self.adapter.replay_admission().await;
             let drained = !observation.pending && !observation.spill_pending;
@@ -151,7 +205,7 @@ impl AppClient {
             if drained {
                 self.synchronize_native_replay().await?;
                 if !self.recovery_owner.native_replay_authorizes(generation) {
-                    return Ok(progressed);
+                    return Ok((progressed, frames_processed));
                 }
                 // Native-owned live tails do not pass through the ordinary
                 // queue. Promote the fully acknowledged prefix, retaining the
@@ -176,7 +230,7 @@ impl AppClient {
                 progressed |= self.checkpointed_transport_timestamp != previous;
             }
         }
-        Ok(progressed)
+        Ok((progressed, frames_processed))
     }
 
     /// Receipt skips and cursor saves can advance a turn without receiving input.
@@ -224,8 +278,17 @@ impl AppClient {
 
     /// Acknowledge one borrowed frame only after ordinary ingest and spill
     /// receipt settlement. The return value charges only actual ingests.
+    #[cfg(test)]
     pub(super) async fn admit_native_frame(
         &mut self,
+    ) -> Result<(bool, Option<super::InventoryRecord>), AppError> {
+        let suppress = self.ordinary_drain_yielded_cursor_fence;
+        self.admit_native_frame_inner(suppress).await
+    }
+
+    async fn admit_native_frame_inner(
+        &mut self,
+        suppress_cursor_promotion: bool,
     ) -> Result<(bool, Option<super::InventoryRecord>), AppError> {
         let Some(mut batch) = self.recovery_owner.native_batch.take() else {
             return Ok((false, None));
@@ -294,10 +357,12 @@ impl AppClient {
             if !ingested {
                 self.remember_transport_cursor(timestamp);
             }
-            self.recovery_owner.native_cursor_target = self
-                .recovery_owner
-                .native_cursor_target
-                .max(self.state.last_transport_timestamp);
+            if !suppress_cursor_promotion {
+                self.recovery_owner.native_cursor_target = self
+                    .recovery_owner
+                    .native_cursor_target
+                    .max(self.state.last_transport_timestamp);
+            }
         }
         if batch.delivery().is_some() {
             self.recovery_owner.native_batch = Some(batch);

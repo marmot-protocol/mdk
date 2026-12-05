@@ -2657,6 +2657,7 @@ impl MarmotApp {
             unannounced_summaries: Vec::new(),
             pending_native_sync_summary: SyncSummary::default(),
             native_sync_deliveries: 0,
+            ordinary_drain_yielded_cursor_fence: false,
             pending_convergence_groups: std::collections::HashSet::new(),
             stale_commit_acknowledgements: std::collections::HashMap::new(),
             undelivered_commit_acknowledgements: std::collections::HashMap::new(),
