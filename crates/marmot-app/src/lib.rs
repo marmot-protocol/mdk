@@ -375,6 +375,9 @@ pub use nostr_directory::{
     UserDirectorySearchResult, UserProfileMetadata, UserSearchParams, UserSearchSubscription,
     UserSearchUpdate, sort_user_search_results,
 };
+pub use nostr_directory::{
+    DecodedReference, ReferenceContext, ReferenceDecodeError, ReferenceTarget, decode_reference,
+};
 pub(crate) use nostr_directory::{KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
 pub use nostr_directory::{
     MAX_PUBLIC_EVENT_REFERENCES, PublicEventPreview, PublicEventPreviewRead,
