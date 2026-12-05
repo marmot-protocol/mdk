@@ -529,6 +529,11 @@ pub enum MarmotKitError {
     /// Recovery must restart its authenticated challenge, not retry the grant.
     #[error("group recovery requires a fresh challenge")]
     GroupRecoverySourceMismatch { group_id_hex: String },
+    // An invalid network policy (host-set or `WN_SOCKS5_*`); nothing was
+    // applied. `details` names the rule, never a value. A `//` comment: the
+    // enum's UniFFI metadata buffer has no room for another docstring.
+    #[error("invalid network policy: {details}")]
+    InvalidNetworkPolicy { details: String },
     #[error("marmot runtime error: {details}")]
     Runtime { details: String },
     /// The account worker is completing an exclusive catch-up and definitely

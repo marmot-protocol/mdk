@@ -250,6 +250,10 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
+    /// The network policy is invalid: a hostname or missing port for the
+    /// proxy, half a credential pair, or a proxy mode with no proxy. Nothing
+    /// was applied.
+    InvalidNetworkPolicy = 136,
 }
 
 thread_local! {
@@ -357,6 +361,7 @@ pub(crate) fn status_from_error(err: &MarmotKitError) -> MarmotStatus {
         MarmotKitError::EmojiSetChanged { .. } => MarmotStatus::EmojiSetChanged,
         MarmotKitError::EmojiSetInstallCancelled => MarmotStatus::EmojiSetInstallCancelled,
         MarmotKitError::AccountUnlinked { .. } => MarmotStatus::AccountUnlinked,
+        MarmotKitError::InvalidNetworkPolicy { .. } => MarmotStatus::InvalidNetworkPolicy,
         MarmotKitError::Runtime { .. } => MarmotStatus::Runtime,
         MarmotKitError::ExternalSignerUnavailable { .. } => MarmotStatus::ExternalSignerUnavailable,
         MarmotKitError::ExternalSignerMismatch => MarmotStatus::ExternalSignerMismatch,
@@ -737,6 +742,9 @@ mod tests {
             },
             MarmotKitError::GroupRecoverySourceMismatch {
                 group_id_hex: "aa".into(),
+            },
+            MarmotKitError::InvalidNetworkPolicy {
+                details: "d".into(),
             },
             MarmotKitError::Runtime {
                 details: "d".into(),

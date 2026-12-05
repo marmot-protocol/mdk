@@ -3938,3 +3938,32 @@ Refresh at most 100 direct follows with bounded relay work and persist each comp
 
 </details>
 
+
+<details>
+<summary>Process network policy</summary>
+
+### `marmot_set_network_policy`
+
+Replace the process-wide network policy (Off, Preferred or Required SOCKS5, credentials, circuit isolation) and write its generation. Call before the first `marmot_client_new*` so the first connection follows it; later calls apply to every client's next connection. An invalid policy returns an error and leaves the previous policy in force. No network work.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#set_network_policy)
+
+### `marmot_validate_network_policy`
+
+Check a policy for the errors `marmot_set_network_policy` would return, without applying it. No network work.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#validate_network_policy)
+
+### `marmot_network_status`
+
+Write the policy's generation, mode and current route. An in-memory read; no network work.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#network_status)
+
+### `marmot_check_network_policy`
+
+Check a policy through its proxy only, never directly, without applying it. Needs no client. Blocks up to 45 seconds; call it off any UI thread.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#networkcheckercheck)
+
+</details>

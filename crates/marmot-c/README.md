@@ -605,7 +605,7 @@ session used by Swift and Kotlin, without retained host signer callbacks. See th
 [shared session contract](../marmot-uniffi/README.md#nip-46-accounts) for identity,
 permission, status, and credential ownership.
 
-NIP-46 sessions use the shared [SOCKS5 routing policy](../marmot-app/README.md#socks5-routing).
+NIP-46 sessions use the shared [SOCKS5 routing policy](../marmot-app/README.md#network-policy-and-socks5-routing).
 Invalid `WN_SOCKS5_*` configuration makes `marmot_nip46_new` fail with
 `MARMOT_STATUS_INVALID_ARGUMENT`, without connecting directly. The process policy is frozen at first use;
 clearing or correcting the environment afterward does not unblock it.
