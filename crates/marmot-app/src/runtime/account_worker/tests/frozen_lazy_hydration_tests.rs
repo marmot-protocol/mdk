@@ -342,23 +342,24 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
 
 /// Hand bob's newest sends to Alice's relay plane and wait until Alice's
 /// worker has ingested `text` on its own and published its `MessageReceived`,
-/// so the next wake starts after the event it must report.
+/// so the next wake starts after the event it must report. Returns the next
+/// relay cursor and the message's id.
 async fn deliver_and_await_worker_ingest(
     relay: &ScriptedPushRelayClient,
     runtime: &MarmotAppRuntime,
     app: &MarmotApp,
     from: usize,
     text: &str,
-) -> usize {
+) -> (usize, String) {
     let mut observed = runtime.subscribe();
     let next = deliver_new_events_to_plane(relay, from, &app.inner.relay_plane).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let message_id_hex = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             match observed.recv().await {
                 Ok(MarmotAppEvent::MessageReceived(received))
                     if received.message.plaintext == text =>
                 {
-                    break;
+                    break received.message.message_id_hex;
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -369,7 +370,7 @@ async fn deliver_and_await_worker_ingest(
     })
     .await
     .expect("Alice's worker ingests the pushed message without a wake");
-    next
+    (next, message_id_hex)
 }
 
 fn wake_previews(wake: &crate::BackgroundNotificationCollection) -> Vec<(String, Option<String>)> {
@@ -398,7 +399,8 @@ async fn frozen_wake_reports_message_ingested_before_the_wake_exactly_once() {
         fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
         cursor =
             deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text)
-                .await;
+                .await
+                .0;
         let wake = frozen_runtime
             .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
             .await;
@@ -447,7 +449,7 @@ async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
         .send(&fx.group_a, b"reported by wake 1")
         .await
         .unwrap();
-    let cursor = deliver_and_await_worker_ingest(
+    let (cursor, _) = deliver_and_await_worker_ingest(
         &fx.relay,
         &frozen_runtime,
         &frozen_app,
@@ -534,6 +536,103 @@ async fn advance_wake_does_not_report_message_ingested_before_the_wake() {
     );
 
     live_runtime.shutdown().await;
+}
+
+/// A wake the host cancels after it took a message's event off a
+/// `CursorPersistence::Frozen` runtime's listener leaves that message to the
+/// next wake: a cancelled UniFFI call aborts the wake's task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_cancelled_wake_leaves_drained_messages_to_the_next_wake() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let text = "drained by a cancelled wake";
+    fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+    deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text).await;
+
+    let runtime_for_wake = frozen_runtime.clone();
+    let cancelled = tokio::spawn(async move {
+        runtime_for_wake
+            .collect_notifications_after_wake(30_000, NotificationWakeSource::ApnsNse)
+            .await
+    });
+    // The wake listener is now the channel's only receiver, so once nothing
+    // is queued the wake has taken the message's event.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !frozen_runtime.events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the wake drains the held event");
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+
+    let wake = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert_eq!(
+        wake_previews(&wake),
+        vec![(group_a_hex, Some(text.to_owned()))],
+        "the next wake must report what the cancelled wake drained"
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
+/// A `CursorPersistence::Frozen` wake never shows the text of a held message
+/// that was deleted before the wake reported it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_wake_withholds_a_held_message_deleted_before_the_wake() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let text = "deleted before the wake";
+    fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+    let (cursor, message_id_hex) =
+        deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text)
+            .await;
+    fx.bob
+        .delete_message(&fx.group_a, &message_id_hex)
+        .await
+        .unwrap();
+    deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !frozen_app
+            .reaction_target("alice", &group_a_hex, &message_id_hex)
+            .unwrap()
+            .is_some_and(|row| row.deleted)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Alice's worker applies the deletion without a wake");
+
+    let wake = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert!(
+        wake.notifications
+            .iter()
+            .all(|n| n.preview_text.as_deref() != Some(text)),
+        "a wake must not show a deleted message's text: {:?}",
+        wake.notifications
+    );
+
+    frozen_runtime.shutdown().await;
 }
 
 /// Direct `AppClient` open under `CursorPersistence::Frozen` also hydrates 0

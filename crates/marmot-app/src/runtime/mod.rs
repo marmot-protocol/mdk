@@ -529,6 +529,10 @@ type AccountCatchUpBarrier = (String, Arc<tokio::sync::Barrier>);
 
 const MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT: usize = MAX_SEEN_EVENT_IDS;
 
+/// Capacity of the runtime's event channel, and of the events a notification
+/// wake listener holds for a later wake.
+const RUNTIME_EVENT_CAPACITY: usize = 1024;
+
 #[derive(Debug)]
 struct MessageSubscriptionSeenIds {
     ids: HashSet<String>,
@@ -1893,7 +1897,7 @@ pub enum MarmotAppEvent {
 
 impl MarmotAppRuntime {
     pub fn new(app: MarmotApp) -> Self {
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = broadcast::channel(RUNTIME_EVENT_CAPACITY);
         let wake_listener = (app.cursor_persistence() == crate::CursorPersistence::Frozen)
             .then(|| Arc::new(Mutex::new(WakeNotificationListener::new(&events))));
         let shared = RuntimeSharedServices::for_app(&app);
@@ -10695,12 +10699,16 @@ where
 /// runtime makes one per wake, so a wake never reports again what the
 /// foreground already received live.
 ///
-/// The event channel is bounded (`MarmotAppRuntime::new`), so a listener
+/// The event channel is bounded (`RUNTIME_EVENT_CAPACITY`), so a listener
 /// that falls behind lags rather than grows. A lagged wake rebuilds from the
 /// stored messages received since the listener was made, as
 /// `subscribe_notifications` does, and reports only what it has not reported.
 struct WakeNotificationListener {
     events: broadcast::Receiver<MarmotAppEvent>,
+    /// Events taken off `events` that no wake has finished projecting. They
+    /// stay here, not in the wake, so a wake the host cancels leaves them to
+    /// the next one.
+    pending: WakeNotificationDrain,
     recovery_watermark: u64,
     reported: MessageSubscriptionSeenIds,
 }
@@ -10711,33 +10719,50 @@ impl WakeNotificationListener {
         let recovery_watermark = notifications::unix_now_seconds();
         Self {
             events: events.subscribe(),
+            pending: WakeNotificationDrain::default(),
             recovery_watermark,
             reported: MessageSubscriptionSeenIds::with_limit(MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT),
         }
     }
 
     async fn collect(&mut self, app: &MarmotApp, wait: Duration) -> Vec<NotificationUpdate> {
-        let drained = drain_wake_notification_events(&mut self.events, wait).await;
-        let mut notifications =
-            project_wake_notification_events(app.clone(), drained, Some(self.recovery_watermark))
-                .await
-                .unwrap_or_default();
+        drain_wake_notification_events(&mut self.events, &mut self.pending, wait).await;
+        let mut notifications = project_wake_notification_events(
+            app.clone(),
+            self.pending.clone(),
+            Some(self.recovery_watermark),
+        )
+        .await
+        .unwrap_or_default();
+        self.pending = WakeNotificationDrain::default();
         notifications.retain(|update| self.reported.should_emit(update.delivery_key.clone()));
         notifications
     }
 }
 
+#[derive(Clone, Default)]
 struct WakeNotificationDrain {
     events: Vec<MarmotAppEvent>,
     lagged: bool,
 }
 
+impl WakeNotificationDrain {
+    fn push(&mut self, event: MarmotAppEvent) {
+        // Held events stay within the channel's bound; past it, the wake
+        // rebuilds from storage as it does for a lag.
+        if self.events.len() >= RUNTIME_EVENT_CAPACITY {
+            self.events.clear();
+            self.lagged = true;
+        }
+        self.events.push(event);
+    }
+}
+
 async fn drain_wake_notification_events(
     events: &mut broadcast::Receiver<MarmotAppEvent>,
+    drained: &mut WakeNotificationDrain,
     remaining: Duration,
-) -> WakeNotificationDrain {
-    let mut drained = Vec::new();
-    let mut lagged = false;
+) {
     let drain_until = Instant::now() + remaining;
     loop {
         match events.try_recv() {
@@ -10754,22 +10779,18 @@ async fn drain_wake_notification_events(
                 {
                     Ok(Ok(event)) => drained.push(event),
                     Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        lagged = true;
+                        drained.lagged = true;
                         continue;
                     }
                     Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
                 }
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                lagged = true;
+                drained.lagged = true;
                 continue;
             }
             Err(broadcast::error::TryRecvError::Closed) => break,
         }
-    }
-    WakeNotificationDrain {
-        events: drained,
-        lagged,
     }
 }
 
@@ -10785,6 +10806,9 @@ async fn project_wake_notification_events(
         let mut resolver = notifications::NotificationResolver::default();
         let mut notifications = Vec::new();
         for event in &drain.events {
+            if wake_message_withdrawn(&app, event) {
+                continue;
+            }
             collect_notification_update_from_event(&app, &mut resolver, event, &mut notifications);
         }
         if drain.lagged {
@@ -10796,6 +10820,25 @@ async fn project_wake_notification_events(
         Ok(notifications::dedupe_notification_updates(notifications))
     })
     .await
+}
+
+/// Whether a received message was deleted or invalidated after its event
+/// was published. A wake can report an event long after its message arrived
+/// (`WakeNotificationListener`), so it checks the stored row first and never
+/// shows removed text. A storage error withholds the message too.
+fn wake_message_withdrawn(app: &MarmotApp, event: &MarmotAppEvent) -> bool {
+    let MarmotAppEvent::MessageReceived(received) = event else {
+        return false;
+    };
+    match app.reaction_target(
+        &received.account_label,
+        &hex::encode(received.message.group_id.as_slice()),
+        &received.message.message_id_hex,
+    ) {
+        Ok(Some(row)) => row.deleted || row.invalidated,
+        Ok(None) => false,
+        Err(_) => true,
+    }
 }
 
 fn collect_notification_update_from_event(
