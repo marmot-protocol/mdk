@@ -9587,6 +9587,18 @@ impl AppTransportRouting {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn group_subscriptions_for_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Vec<TransportGroupSubscription> {
+        self.read()
+            .group_routes
+            .iter()
+            .filter(|route| &route.group_id == group_id)
+            .cloned()
+            .collect()
+    }
+
     fn write(&self) -> RoutingWrite<'_> {
         RoutingWrite {
             state: self

@@ -242,7 +242,8 @@ impl AppClient {
         }
         let slot =
             device_slot(slot_id_hex).map_err(|_| AppError::DeviceGroupRefused("unknown_device"))?;
-        self.sync_runtime_groups_for_send("edit_linked_device")
+        let device_group = self.trusted_device_group().ok().flatten();
+        self.sync_runtime_groups_for_send("edit_linked_device", device_group.as_ref())
             .await?;
         let storage = self.app.account_storage(&self.state.label)?.app_storage();
         let slot_id_hex = hex::encode(slot);
