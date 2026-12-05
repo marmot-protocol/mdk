@@ -107,6 +107,7 @@ class AgentState:
     open_revert_commands: dict[str, list[list[str]]] = field(default_factory=dict)
     tree_state: str = "green"
     active_incidents: dict[str, IncidentRecord] = field(default_factory=dict)
+    last_canary_dispatch_at: float = 0.0
 
     def mark_seen(self, key: str, *, max_seen: int = 200) -> None:
         if key not in self.seen_runs:
@@ -180,6 +181,7 @@ class AgentState:
             },
             tree_state=str(data.get("tree_state", "green")),
             active_incidents=incidents,
+            last_canary_dispatch_at=float(data.get("last_canary_dispatch_at", 0.0)),
         )
 
 

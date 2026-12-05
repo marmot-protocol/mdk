@@ -105,6 +105,91 @@ class ParseReportTests(unittest.TestCase):
                 parse_report(data)
 
 
+# A bare-metal Canary log, as `mdk-canary.sh` writes nextest's output into it.
+BARE_METAL_LOG = textwrap.dedent("""\
+    === [09:17:36Z] STEP: fast-ci ===
+    === [09:21:39Z] PASS: fast-ci ===
+    === [09:22:07Z] STEP: workspace-nextest ===
+        Starting 9862 tests across 65 binaries (65 tests and 2 binaries skipped)
+            PASS [   0.012s] marmot-app runtime::steady
+      TRY 1 FAIL [   3.676s] marmot-app runtime::frozen
+      stdout ───
+        secret test output that must not be reported
+      stderr ───
+        thread 'runtime::frozen' (3293775) panicked at crates/marmot-app/src/frozen.rs:276:5:
+        assertion `left == right` failed
+        note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+       RETRY 2/2 [         ] marmot-app runtime::frozen
+      TRY 2 PASS [   2.773s] marmot-app runtime::frozen
+      TRY 1 FAIL [  10.000s] marmot-app runtime::writer_hold
+        thread 'runtime::writer_hold' (3294763) panicked at crates/marmot-app/src/writer_hold.rs:69:25:
+        held command never answered
+       RETRY 2/2 [         ] marmot-app runtime::writer_hold
+      TRY 2 FAIL [  10.000s] marmot-app runtime::writer_hold
+        thread 'runtime::writer_hold' (3295576) panicked at crates/marmot-app/src/writer_hold.rs:69:25:
+        held command never answered
+         TIMEOUT [  60.000s] marmot-app-tests::app slow::hangs
+        secret output that must not be reported
+      Cancelling due to test failure: 1 tests still running
+         SIGTERM [   1.000s] marmot-app runtime::interrupted
+         Summary [ 300.000s] 3779/9862 tests run: 3778 passed (1 flaky), 2 failed, 65 skipped
+       FLAKY 2/2 [   2.773s] marmot-app runtime::frozen
+      TRY 2 FAIL [  10.000s] marmot-app runtime::writer_hold
+         TIMEOUT [  60.000s] marmot-app-tests::app slow::hangs
+    === [09:26:49Z] FAIL: workspace-nextest ===
+    """)
+
+
+class BareMetalRunTests(unittest.TestCase):
+    def test_counts_each_failed_attempt_once_and_keeps_only_panic_lines(self):
+        run = flake_report.bare_metal_run("canary-20261204T091735Z-1576b859e", "2026-12-04T09:17:35Z",
+                                          BARE_METAL_LOG)
+        self.assertFalse(run["complete"])
+        outcomes = {test.split("\t")[1]: outcome for test, outcome in run["outcomes"].items()}
+        # The recap after `Summary` repeats lines already counted; a cancelled test did not fail.
+        self.assertEqual(sorted(outcomes), ["runtime::frozen", "runtime::writer_hold", "slow::hangs"])
+        self.assertEqual((outcomes["runtime::frozen"]["flaky"], outcomes["runtime::frozen"]["failed"]), (1, 0))
+        self.assertEqual(outcomes["runtime::frozen"]["samples"],
+                         [["crates/marmot-app/src/frozen.rs:276:5", "assertion `left == right` failed"]])
+        self.assertEqual((outcomes["runtime::writer_hold"]["flaky"], outcomes["runtime::writer_hold"]["failed"]),
+                         (0, 2))
+        self.assertEqual(outcomes["slow::hangs"]["classname"], "marmot-app-tests::app")
+        self.assertEqual(outcomes["slow::hangs"]["samples"], [["", "TIMEOUT"]])
+        self.assertNotIn("secret", json.dumps(run))
+
+    def test_reads_progress_counters_and_short_statuses(self):
+        log = textwrap.dedent("""\
+              TRY 1 FAIL [   0.500s] ( 988/1564) cgka-engine::a regression
+              TRY 2 FAIL [   0.500s] ( 989/1564) cgka-engine::a regression
+              TRY 1 TMT [ 240.004s] (─────────) wn-cli::cli hangs
+              TRY 2 PASS [   1.000s] (─────────) wn-cli::cli hangs
+            SIGSEGV [   0.012s] [1/10] (1/1) marmot-c::ffi segfault_case
+            """)
+        outcomes = flake_report.bare_metal_run("r", "t", log)["outcomes"]
+        self.assertEqual({test: (o["flaky"], o["failed"]) for test, o in outcomes.items()},
+                         {"cgka-engine::a\tregression": (0, 2), "wn-cli::cli\thangs": (1, 0),
+                          "marmot-c::ffi\tsegfault_case": (0, 1)})
+        self.assertEqual(outcomes["wn-cli::cli\thangs"]["samples"], [["", "TMT"]])
+
+    def test_a_run_is_complete_only_when_every_step_it_started_passed(self):
+        passed = "=== [01:00:00Z] STEP: fast-ci ===\n=== [01:04:00Z] PASS: fast-ci ===\n"
+        self.assertTrue(flake_report.bare_metal_run("r", "t", passed)["complete"])
+        # A run stopped mid-step (its unit timed out) leaves a step without a result.
+        stopped = passed + "=== [01:05:00Z] STEP: workspace-nextest ===\n"
+        self.assertFalse(flake_report.bare_metal_run("r", "t", stopped)["complete"])
+        self.assertFalse(flake_report.bare_metal_run("r", "t", "")["complete"])
+
+
+def feed_run(run_id, hours_ago, complete, **failed_attempts):
+    created = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago)
+    outcomes = {f"marmot-app\t{name}": {"classname": "marmot-app", "name": name, "flaky": 0, "failed": count,
+                                        "samples": [["crates/marmot-app/src/lib.rs:1:1", "boom"]]}
+                for name, count in failed_attempts.items()}
+    return {"run_id": run_id, "created_at": created.strftime("%Y-%m-%dT%H:%M:%SZ"), "complete": complete,
+            "outcomes": outcomes}
+
+
 def artifact_zip(*reports: bytes) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as bundle:
@@ -117,11 +202,13 @@ def artifact_zip(*reports: bytes) -> bytes:
 class FakeGitHub:
     """Serves runs and artifacts, spending the rate limit the way `gh api` calls do."""
 
-    def __init__(self, runs, artifacts, remaining=1000):
+    def __init__(self, runs, artifacts, remaining=1000, feed=None):
         self.runs_listed = runs
         self.artifacts_by_run = artifacts
         self.remaining = remaining
         self.downloads = []
+        self.feed = {"runs": []} if feed is None else feed
+        self.files = []
 
     def spend(self):
         if self.remaining <= 0:
@@ -152,6 +239,13 @@ class FakeGitHub:
                         raise data
                     return data
         raise AssertionError(artifact_id)
+
+    def file(self, path, ref):
+        self.spend()
+        self.files.append((path, ref))
+        if isinstance(self.feed, Exception):
+            raise self.feed
+        return json.dumps(self.feed).encode()
 
 
 def run(run_id, hours_ago, status="completed", attempt=1):
@@ -294,6 +388,44 @@ class LeaderboardTests(unittest.TestCase):
         self.assertIn("No test passed on retry after failing in this window.", stdout.getvalue())
         self.assertIn("## Hard failures (failed every attempt)", stdout.getvalue())
 
+    def test_bare_metal_runs_rank_in_their_own_labelled_rows(self):
+        # Bare metal: `writer_hold` fails every attempt in two red runs with a green run between them.
+        feed = {"runs": [feed_run("bm-1", 3, False, writer_hold=2), feed_run("bm-2", 2, True),
+                         feed_run("bm-3", 1, False, writer_hold=2),
+                         feed_run("bm-old", 24 * 8, False, writer_hold=2)]}
+        github = FakeGitHub([run(1, 2)], {1: [(11, "ci-runner-cli-e2e-0-1", artifact_zip(report(PASS, FLAKY)))]},
+                            feed=feed)
+        code, markdown, data = self.main(github)
+        self.assertEqual(code, 0)
+        self.assertEqual(github.files, [("bare-metal.json", "flake-feed")])
+        self.assertEqual([(row["test"], row["source"]) for row in data["tests"]],
+                         [("flaky", "hosted"), ("writer_hold", "bare metal")])
+        bare_metal = data["tests"][1]
+        self.assertEqual((bare_metal["failed_attempts"], bare_metal["runs_seen"], bare_metal["failing_runs"]),
+                         (4, 3, ["bm-1", "bm-3"]))
+        self.assertEqual(data["failed_tests"], [])
+        self.assertEqual(data["runs"]["bare_metal"], 3)
+        self.assertIn("| 2 | `writer_hold` | `marmot-app` | 0 | 4 | 3 |", markdown)
+        self.assertIn("| bare metal |", markdown)
+        self.assertIn("2. `writer_hold` (bare metal)", markdown)
+
+    def test_a_test_failing_every_attempt_in_one_unbroken_stretch_stays_a_hard_failure(self):
+        # Passing before and after a stretch of hard failures is a regression and its fix.
+        feed = {"runs": [feed_run("bm-1", 4, True), feed_run("bm-2", 3, False, broken=2),
+                         feed_run("bm-3", 2, False, broken=2), feed_run("bm-4", 1, True)]}
+        _, _, data = self.main(FakeGitHub([], {}, feed=feed))
+        self.assertEqual(data["tests"], [])
+        self.assertEqual([(row["test"], row["runs_seen"]) for row in data["failed_tests"]], [("broken", 4)])
+
+    def test_an_unreadable_bare_metal_feed_keeps_the_hosted_rows_with_a_note(self):
+        github = FakeGitHub([run(1, 1)], {1: [(11, "ci-runner-cli-e2e-0-1", artifact_zip(report(FLAKY)))]},
+                            feed=GhError("HTTP 404"))
+        code, markdown, data = self.main(github)
+        self.assertEqual(code, 0)
+        self.assertEqual([row["test"] for row in data["tests"]], ["flaky"])
+        self.assertTrue(data["partial"])
+        self.assertIn("could not be read", markdown)
+
     def test_fetching_stops_when_the_rate_limit_reaches_the_reserve(self):
         runs = [run(n, n) for n in range(1, 4)]
         artifacts = {n: [(n, f"ci-runner-rust-test-{n}-1", artifact_zip(report(FLAKY)))] for n in range(1, 4)}
@@ -397,9 +529,9 @@ class LeaderboardTests(unittest.TestCase):
         self.assertEqual([row["test"] for row in data["tests"]], ["flaky"])
         self.assertEqual([path.name for path in self.cache.rglob("run-*")], ["run-1.json.gz"])
 
-    def test_defaults_query_scheduled_canary_runs_while_keeping_overrides(self):
+    def test_defaults_query_scheduled_and_dispatched_canary_runs_while_keeping_overrides(self):
         defaults = flake_report.parse_args([])
-        self.assertEqual((defaults.workflow, defaults.event), ("canary.yml", "schedule"))
+        self.assertEqual((defaults.workflow, defaults.event), ("canary.yml", "schedule,workflow_dispatch"))
         override = flake_report.parse_args(["--workflow", "ci.yml", "--event", "merge_group"])
         self.assertEqual((override.workflow, override.event), ("ci.yml", "merge_group"))
 
