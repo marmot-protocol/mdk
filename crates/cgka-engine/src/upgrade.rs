@@ -155,6 +155,7 @@ impl<S: StorageProvider> Engine<S> {
         let roster_required = crate::app_components::group_requires_device_roster(&mls_group)?;
         let leaf_node_parameters =
             self.own_commit_leaf_parameters(&mls_group, &app_component_updates)?;
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
         let mut commit_builder = mls_group
             .commit_builder()
             .leaf_node_parameters(leaf_node_parameters);
@@ -186,7 +187,7 @@ impl<S: StorageProvider> Engine<S> {
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
                     &provider,
                 ),
-                self.identity.signer(),
+                &signer,
                 |_| true,
             )
             .map_err(|e| EngineError::Backend(format!("upgrade build: {e:?}")))?
@@ -216,7 +217,7 @@ impl<S: StorageProvider> Engine<S> {
                 staged_commit,
                 &mls_group,
                 self.identity.self_id(),
-                self.ciphersuite,
+                mls_group.ciphersuite(),
             )?;
             crate::app_components::validate_current_profile_invariants_for_staged_commit(
                 &mls_group,

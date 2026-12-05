@@ -1,0 +1,1955 @@
+//! Integration tests for `#3974` Phase A2: multi-suite `cgka-engine` and the
+//! non-default `pq-ciphersuites-experimental` Cargo feature.
+
+#![allow(clippy::disallowed_methods)]
+
+use std::sync::{Arc, Mutex};
+
+use cgka_engine::account_identity_proof::{
+    AccountIdentityProofRequest, AccountIdentityProofSigner,
+};
+use cgka_engine::{Ciphersuite, DEFAULT_CIPHERSUITE, EngineBuilder};
+use cgka_traits::error::{EngineError, PeelerError};
+use cgka_traits::group_context::GroupContextSnapshot;
+use cgka_traits::ingest::{PeeledContent, PeeledMessage};
+use cgka_traits::peeler::TransportPeeler;
+use cgka_traits::storage::AccountDeviceSignerStorage as _;
+use cgka_traits::transport::{
+    EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
+};
+use cgka_traits::types::MessageId;
+use openmls_traits::types::SignatureScheme;
+use sha2::{Digest, Sha256};
+use storage_sqlite::SqliteAccountStorage;
+
+use crate::support;
+
+const PQ_SUITE: Ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+const UNSUPPORTED_CLASSICAL_SUITE: Ciphersuite =
+    Ciphersuite::MLS_256_DHKEMX448_AES256GCM_SHA512_Ed448;
+
+fn valid_identity(seed: &[u8]) -> Vec<u8> {
+    use k256::schnorr::SigningKey;
+
+    let mut counter = 0u64;
+    loop {
+        let mut material = [0u8; 32];
+        let mut hasher = Sha256::new();
+        hasher.update(b"cgka-engine-test-identity-v1");
+        hasher.update(seed);
+        hasher.update(counter.to_be_bytes());
+        material.copy_from_slice(&hasher.finalize());
+        if let Ok(sk) = SigningKey::from_slice(&material) {
+            return sk.verifying_key().to_bytes().to_vec();
+        }
+        counter += 1;
+    }
+}
+
+fn sha256_id(bytes: &[u8]) -> MessageId {
+    MessageId::new(Sha256::digest(bytes).to_vec())
+}
+
+struct RecordingProofSigner {
+    inner: Arc<dyn AccountIdentityProofSigner>,
+    requested_suites: Arc<Mutex<Vec<u16>>>,
+}
+
+impl RecordingProofSigner {
+    fn new(seed: &[u8]) -> (Arc<Self>, Arc<Mutex<Vec<u16>>>) {
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let signer = Arc::new(Self {
+            inner: support::proof_signer(seed),
+            requested_suites: Arc::clone(&requested),
+        });
+        (signer, requested)
+    }
+}
+
+impl AccountIdentityProofSigner for RecordingProofSigner {
+    fn sign_account_identity_proof(
+        &self,
+        request: &AccountIdentityProofRequest,
+    ) -> Result<[u8; 64], String> {
+        self.requested_suites
+            .lock()
+            .expect("recording mutex")
+            .push(request.ciphersuite);
+        self.inner.sign_account_identity_proof(request)
+    }
+}
+
+struct MockPeeler;
+
+impl TransportPeeler for MockPeeler {
+    fn peel_group_message(
+        &self,
+        msg: &cgka_traits::peeler::PreparedGroupMessage<'_>,
+        _ctx: &GroupContextSnapshot,
+    ) -> Result<PeeledMessage, PeelerError> {
+        Ok(PeeledMessage {
+            id: msg.message.id.clone(),
+            group_id: None,
+            sender: None,
+            content: PeeledContent::MlsMessage {
+                bytes: msg.message.payload.clone(),
+            },
+            origin: msg.message.clone(),
+        })
+    }
+
+    fn wrap_group_message(
+        &self,
+        payload: &EncryptedPayload,
+        ctx: &GroupContextSnapshot,
+    ) -> Result<TransportMessage, PeelerError> {
+        Ok(TransportMessage {
+            id: sha256_id(&payload.ciphertext),
+            payload: payload.ciphertext.clone(),
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("multi-suite-mock".into()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: ctx.transport_group_id().unwrap_or_default().to_vec(),
+            },
+        })
+    }
+}
+
+#[test]
+fn default_engine_stays_strictly_lazy_on_0x0001() {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let (proof_signer, requested_suites) = RecordingProofSigner::new(b"lazy-default-suite");
+    let engine = EngineBuilder::new(storage.clone())
+        .identity(valid_identity(b"lazy-default-suite"))
+        .account_identity_proof_signer(proof_signer)
+        .peeler(Box::new(MockPeeler))
+        .build()
+        .unwrap();
+
+    assert_eq!(engine.ciphersuite(), DEFAULT_CIPHERSUITE);
+    assert_eq!(engine.supported_ciphersuites(), &[DEFAULT_CIPHERSUITE]);
+    assert_eq!(
+        *requested_suites.lock().unwrap(),
+        vec![u16::from(DEFAULT_CIPHERSUITE)],
+        "default Engine must request kind-450 proof ONLY for 0x0001"
+    );
+
+    let binding = storage
+        .account_device_signer(&cgka_traits::CgkaEngine::self_id(&engine))
+        .unwrap()
+        .expect("signer binding persisted");
+    assert!(binding.signature_public_keys.is_empty());
+    assert!(
+        binding
+            .signature_public_key(SignatureScheme::ED25519 as u16)
+            .is_some()
+    );
+    assert!(
+        binding
+            .signature_public_key(PQ_SUITE.signature_algorithm() as u16)
+            .is_none(),
+        "default Engine must not generate ML-DSA signing keys"
+    );
+    assert!(binding.account_identity_proofs.is_empty());
+    assert!(
+        binding
+            .account_identity_proof(u16::from(DEFAULT_CIPHERSUITE))
+            .is_some()
+    );
+    assert!(
+        binding
+            .account_identity_proof(u16::from(PQ_SUITE))
+            .is_none(),
+        "default Engine must not persist PQ kind-450 proofs"
+    );
+
+    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
+    {
+        let rejected = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(valid_identity(b"pq-feature-gated"))
+            .account_identity_proof_signer(support::proof_signer(b"pq-feature-gated"))
+            .peeler(Box::new(MockPeeler))
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE, PQ_SUITE])
+            .build();
+        assert!(matches!(
+            rejected,
+            Err(EngineError::UnsupportedCiphersuite { got, required })
+                if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
+        ));
+    }
+}
+
+#[test]
+fn builder_deduplicates_supported_ciphersuites_preserving_order() {
+    let engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(b"dedup-suites"))
+        .account_identity_proof_signer(support::proof_signer(b"dedup-suites"))
+        .peeler(Box::new(MockPeeler))
+        .ciphersuite(DEFAULT_CIPHERSUITE)
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE, DEFAULT_CIPHERSUITE])
+        .build()
+        .unwrap();
+
+    assert_eq!(engine.ciphersuite(), DEFAULT_CIPHERSUITE);
+    assert_eq!(engine.supported_ciphersuites(), &[DEFAULT_CIPHERSUITE]);
+
+    // Primary suite is inserted when omitted from `supported_ciphersuites`.
+    let primary_inserted = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(b"primary-inserted"))
+        .account_identity_proof_signer(support::proof_signer(b"primary-inserted"))
+        .peeler(Box::new(MockPeeler))
+        .ciphersuite(DEFAULT_CIPHERSUITE)
+        .supported_ciphersuites([])
+        .build()
+        .unwrap();
+    assert_eq!(
+        primary_inserted.supported_ciphersuites(),
+        &[DEFAULT_CIPHERSUITE]
+    );
+
+    // Off-spec classical suites (e.g. 0x0003, 0x0004) are rejected even alongside 0x0001.
+    let non_mandatory = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
+    let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(b"reject-0x0003"))
+        .account_identity_proof_signer(support::proof_signer(b"reject-0x0003"))
+        .peeler(Box::new(MockPeeler))
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE, non_mandatory])
+        .build();
+    assert!(matches!(
+        err,
+        Err(EngineError::UnsupportedCiphersuite { got, .. })
+            if got == u16::from(non_mandatory)
+    ));
+
+    let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(b"reject-ed448"))
+        .account_identity_proof_signer(support::proof_signer(b"reject-ed448"))
+        .peeler(Box::new(MockPeeler))
+        .supported_ciphersuites([DEFAULT_CIPHERSUITE, UNSUPPORTED_CLASSICAL_SUITE])
+        .build();
+    assert!(matches!(
+        err,
+        Err(EngineError::UnsupportedCiphersuite { got, .. })
+            if got == u16::from(UNSUPPORTED_CLASSICAL_SUITE)
+    ));
+}
+
+#[cfg(feature = "pq-ciphersuites-experimental")]
+mod pq {
+    use super::*;
+    use std::path::Path;
+
+    use cgka_engine::Engine;
+    use cgka_engine::canonicalization::ConvergenceStatus;
+    use cgka_engine::device_tag::{DeviceTagClaim, device_tag_claim};
+    use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
+    use cgka_traits::app_components::{
+        ACCOUNT_DEVICES_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID, AppComponentData,
+        DEVICE_ROSTER_COMPONENT_ID, DEVICE_TAG_COMPONENT_ID, DeviceEntryV1, DeviceRosterV1,
+        DeviceSlotId, decode_components_list, default_group_components, encode_device_roster_v1,
+    };
+    use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
+    use cgka_traits::engine::{
+        CgkaEngine as _, CreateGroupRequest, GroupEvent, GroupHydrationQuarantineReason,
+        KeyPackage, SendIntent, SendResult,
+    };
+    use cgka_traits::ingest::{IngestOutcome, InputRejectionCategory};
+    use cgka_traits::maintenance::{
+        KeyPackageLifecycleState, MaintenancePhase, SystemWallClock, WallClock,
+    };
+    use cgka_traits::storage::StorageProvider as _;
+    use cgka_traits::types::GroupId;
+    use openmls::group::MlsGroup;
+    use openmls::prelude::{
+        KeyPackage as MlsKeyPackage, KeyPackageBundle, MlsMessageBodyIn, MlsMessageIn,
+        ProtocolVersion, RatchetTreeIn, VerifiableCiphersuite, hash_ref::KeyPackageRef,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_traits::OpenMlsProvider as _;
+    use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
+    use storage_sqlite::SqlCipherKey;
+    use tls_codec::{Deserialize as _, Serialize as _};
+
+    use crate::support::raw_inbox::{
+        ingest_raw, join_raw, raw_unseal, raw_welcome_message, seal_and_bind,
+    };
+
+    fn db_key() -> SqlCipherKey {
+        SqlCipherKey::raw([0x5a; 32])
+    }
+
+    fn open_multi_suite_on_path_with_components(
+        path: &Path,
+        seed: &[u8],
+        suites: &[Ciphersuite],
+        extra_app_components: &[u16],
+    ) -> (
+        Engine<SqliteAccountStorage>,
+        SqliteAccountStorage,
+        Arc<Mutex<Vec<u16>>>,
+    ) {
+        let storage = SqliteAccountStorage::open_encrypted(path, &db_key()).unwrap();
+        let (proof_signer, requested) = RecordingProofSigner::new(seed);
+        let supported_app_components: Vec<u16> = default_group_components()
+            .into_iter()
+            .chain(extra_app_components.iter().copied())
+            .collect();
+        let engine = EngineBuilder::new(storage.clone())
+            .identity(valid_identity(seed))
+            .account_identity_proof_signer(proof_signer)
+            .supported_app_components(supported_app_components)
+            .peeler(Box::new(MockPeeler))
+            .supported_ciphersuites(suites.iter().copied())
+            .build()
+            .unwrap();
+        (engine, storage, requested)
+    }
+
+    fn open_multi_suite_on_path(
+        path: &Path,
+        seed: &[u8],
+        suites: &[Ciphersuite],
+    ) -> (
+        Engine<SqliteAccountStorage>,
+        SqliteAccountStorage,
+        Arc<Mutex<Vec<u16>>>,
+    ) {
+        open_multi_suite_on_path_with_components(path, seed, suites, &[])
+    }
+
+    async fn deliver_and_settle_commit(
+        peer: &mut Engine<SqliteAccountStorage>,
+        gid: &GroupId,
+        commit_msg: TransportMessage,
+    ) {
+        let outcome = peer.ingest(commit_msg).await.unwrap();
+        assert!(
+            matches!(outcome, IngestOutcome::Buffered { .. }),
+            "expected Buffered commit on ingest, got {outcome:?}"
+        );
+        let convergence = peer
+            .converge_stored_openmls_messages_at(gid, u64::MAX)
+            .expect("buffered commit converges");
+        assert_eq!(convergence.convergence_status, ConvergenceStatus::Settled);
+    }
+
+    fn chat_payload(sender_id: &cgka_traits::MemberId, body: &str, ts: u64) -> Vec<u8> {
+        MarmotAppEvent::new(
+            hex::encode(sender_id.as_slice()),
+            ts,
+            MARMOT_APP_EVENT_KIND_CHAT,
+            vec![],
+            body,
+        )
+        .encode()
+        .unwrap()
+    }
+
+    fn received_texts(engine: &mut Engine<SqliteAccountStorage>, gid: &GroupId) -> Vec<String> {
+        engine
+            .drain_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                GroupEvent::MessageReceived {
+                    group_id, payload, ..
+                } if group_id == *gid => {
+                    let app = MarmotAppEvent::decode(&payload).unwrap();
+                    Some(app.content)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn parse_mls_key_package(kp: &KeyPackage) -> MlsKeyPackage {
+        let msg = MlsMessageIn::tls_deserialize_exact(kp.bytes()).unwrap();
+        let MlsMessageBodyIn::KeyPackage(kp_in) = msg.extract() else {
+            panic!("expected MLS KeyPackage");
+        };
+        kp_in
+            .validate(&new_crypto(), ProtocolVersion::Mls10)
+            .unwrap()
+    }
+
+    fn key_package_ref_of(kp: &KeyPackage) -> KeyPackageRef {
+        let parsed = parse_mls_key_package(kp);
+        parsed.hash_ref(&new_crypto()).unwrap()
+    }
+
+    fn load_mls_group(storage: &SqliteAccountStorage, gid: &GroupId) -> MlsGroup {
+        let mls_gid = openmls::group::GroupId::from_slice(gid.as_slice());
+        MlsGroup::load(storage.mls_storage(), &mls_gid)
+            .unwrap()
+            .expect("OpenMLS group exists")
+    }
+
+    async fn exchange_message_and_self_update(
+        sender: &mut Engine<SqliteAccountStorage>,
+        receiver: &mut Engine<SqliteAccountStorage>,
+        other_peers: &mut [&mut Engine<SqliteAccountStorage>],
+        gid: &GroupId,
+        body: &str,
+        ts: u64,
+    ) {
+        let msg = match sender
+            .send(SendIntent::AppMessage {
+                group_id: gid.clone(),
+                payload: chat_payload(&sender.self_id(), body, ts),
+                expected_epoch: None,
+                only_to_members: None,
+            })
+            .await
+            .unwrap()
+        {
+            SendResult::ApplicationMessage { msg, .. } => msg,
+            other => panic!("expected ApplicationMessage, got {other:?}"),
+        };
+        assert_eq!(
+            receiver.ingest(msg.clone()).await.unwrap(),
+            IngestOutcome::Processed
+        );
+        assert_eq!(received_texts(receiver, gid), vec![body.to_string()]);
+        for peer in other_peers.iter_mut() {
+            assert_eq!(
+                peer.ingest(msg.clone()).await.unwrap(),
+                IngestOutcome::Processed
+            );
+            let _ = received_texts(peer, gid);
+        }
+
+        let (update_msg, pending) = match sender
+            .send(SendIntent::SelfUpdate {
+                group_id: gid.clone(),
+            })
+            .await
+            .unwrap()
+        {
+            SendResult::GroupEvolution { msg, pending, .. } => (msg, pending),
+            other => panic!("expected GroupEvolution on SelfUpdate, got {other:?}"),
+        };
+        sender.confirm_published(pending).await.unwrap();
+        deliver_and_settle_commit(receiver, gid, update_msg.clone()).await;
+        for peer in other_peers.iter_mut() {
+            deliver_and_settle_commit(peer, gid, update_msg.clone()).await;
+        }
+    }
+
+    /// Stage an Add Commit on `inviter`'s live OpenMLS group with
+    /// `use_ratchet_tree_extension(false)` and merge it locally, returning the
+    /// serialized Commit transport message, the tree-less Welcome bytes, and the
+    /// exported TLS-encoded `ratchet_tree`.
+    fn commit_treeless_add(
+        inviter: &Engine<SqliteAccountStorage>,
+        inviter_storage: &SqliteAccountStorage,
+        gid: &GroupId,
+        invitee_kp: &KeyPackage,
+    ) -> (TransportMessage, Vec<u8>, Vec<u8>) {
+        let crypto = new_crypto();
+        let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
+            &crypto,
+            inviter_storage.mls_storage(),
+        );
+        let mut mls_group = load_mls_group(inviter_storage, gid);
+        let group_suite = mls_group.ciphersuite();
+        let binding = inviter_storage
+            .account_device_signer(&inviter.self_id())
+            .unwrap()
+            .expect("inviter device signer binding");
+        let scheme = group_suite.signature_algorithm();
+        let pubkey = binding
+            .signature_public_key(scheme as u16)
+            .expect("scheme public key present");
+        let signer_kp = SignatureKeyPair::read(inviter_storage.mls_storage(), pubkey, scheme)
+            .expect("signer key pair");
+        let signer = signer_kp.signer(provider.crypto());
+        let parsed_kp = parse_mls_key_package(invitee_kp);
+
+        let bundle = mls_group
+            .commit_builder()
+            .propose_adds(vec![parsed_kp])
+            .force_self_update(true)
+            .load_psks(provider.storage())
+            .unwrap()
+            .use_ratchet_tree_extension(false)
+            .build(provider.rand(), provider.crypto(), &signer, |_| true)
+            .unwrap()
+            .stage_commit(&provider)
+            .unwrap();
+        if let Some(gi) = bundle.group_info() {
+            assert!(
+                gi.extensions().ratchet_tree().is_none(),
+                "fixture Welcome must omit inline ratchet_tree"
+            );
+        }
+        let welcome_bytes = bundle
+            .to_welcome_msg()
+            .expect("Add must produce Welcome")
+            .tls_serialize_detached()
+            .unwrap();
+        let commit_bytes = bundle.into_commit().tls_serialize_detached().unwrap();
+        mls_group.merge_pending_commit(&provider).unwrap();
+        let ratchet_tree_bytes = mls_group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .unwrap();
+        assert!(RatchetTreeIn::tls_deserialize_exact(&ratchet_tree_bytes).is_ok());
+
+        let route = inviter
+            .group_context(gid)
+            .unwrap()
+            .transport_group_id()
+            .unwrap()
+            .to_vec();
+        let commit_msg = TransportMessage {
+            id: sha256_id(&commit_bytes),
+            payload: commit_bytes,
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("treeless-add".into()),
+            envelope: TransportEnvelope::GroupMessage {
+                transport_group_id: route,
+            },
+        };
+        (commit_msg, welcome_bytes, ratchet_tree_bytes)
+    }
+
+    #[tokio::test]
+    async fn multi_suite_account_operates_classical_and_pq_groups_concurrently_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice.sqlite");
+        let bob_db = dir.path().join("bob.sqlite");
+        let carol_db = dir.path().join("carol.sqlite");
+        let suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+
+        let (mut alice, alice_storage, alice_proofs) =
+            open_multi_suite_on_path(&alice_db, b"ms-alice", &suites);
+        let (mut bob, bob_storage, bob_proofs) =
+            open_multi_suite_on_path(&bob_db, b"ms-bob", &suites);
+        let (mut carol, carol_storage, _carol_proofs) =
+            open_multi_suite_on_path(&carol_db, b"ms-carol", &suites);
+
+        assert_eq!(alice.supported_ciphersuites(), &suites);
+        assert_eq!(
+            *alice_proofs.lock().unwrap(),
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
+        );
+        assert_eq!(
+            *bob_proofs.lock().unwrap(),
+            vec![u16::from(DEFAULT_CIPHERSUITE), u16::from(PQ_SUITE)]
+        );
+
+        // Distinct history keys per (marmot_identity, ciphersuite), round-tripping under each suite.
+        let now = SystemWallClock.now();
+        let alice_hist_classical = alice
+            .history_public_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .unwrap();
+        let alice_hist_pq = alice.history_public_key_for_ciphersuite(PQ_SUITE).unwrap();
+        assert_ne!(alice_hist_classical, alice_hist_pq);
+        let sealed_c = bob
+            .seal_history_for_ciphersuite(
+                &alice_hist_classical,
+                b"ctx-c",
+                b"hist-c",
+                DEFAULT_CIPHERSUITE,
+            )
+            .unwrap()
+            .unwrap();
+        let sealed_pq = bob
+            .seal_history_for_ciphersuite(&alice_hist_pq, b"ctx-pq", b"hist-pq", PQ_SUITE)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            alice
+                .open_history_for_ciphersuite(b"ctx-c", &sealed_c, DEFAULT_CIPHERSUITE)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"hist-c"
+        );
+        assert_eq!(
+            alice
+                .open_history_for_ciphersuite(b"ctx-pq", &sealed_pq, PQ_SUITE)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"hist-pq"
+        );
+
+        // Stage and promote per-suite KeyPackage lifecycles simultaneously in SQLite.
+        let mut bob_lifecycle_c = KeyPackageLifecycleState::slot_only("01".repeat(32));
+        let bob_kp_c = bob
+            .stage_key_package_replacement_for_ciphersuite(
+                &mut bob_lifecycle_c,
+                now,
+                3600,
+                Vec::new(),
+                DEFAULT_CIPHERSUITE,
+            )
+            .unwrap();
+        bob_lifecycle_c.phase = MaintenancePhase::Complete;
+        bob.promote_key_package_lifecycle_for_ciphersuite(
+            &[],
+            &bob_lifecycle_c,
+            DEFAULT_CIPHERSUITE,
+        )
+        .unwrap();
+
+        let mut bob_lifecycle_pq = KeyPackageLifecycleState::slot_only("01".repeat(32));
+        let bob_kp_pq = bob
+            .stage_key_package_replacement_for_ciphersuite(
+                &mut bob_lifecycle_pq,
+                now,
+                3600,
+                Vec::new(),
+                PQ_SUITE,
+            )
+            .unwrap();
+        bob_lifecycle_pq.phase = MaintenancePhase::Complete;
+        bob.promote_key_package_lifecycle_for_ciphersuite(&[], &bob_lifecycle_pq, PQ_SUITE)
+            .unwrap();
+
+        let bob_maint = bob_storage.maintenance_storage().unwrap();
+        assert!(
+            bob_maint
+                .key_package_lifecycle(u16::from(DEFAULT_CIPHERSUITE))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            bob_maint
+                .key_package_lifecycle(u16::from(PQ_SUITE))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            bob.key_package_advertises_current_capabilities_for_ciphersuite(
+                &bob_kp_c,
+                DEFAULT_CIPHERSUITE
+            )
+            .unwrap()
+        );
+        assert!(
+            !bob.key_package_advertises_current_capabilities_for_ciphersuite(&bob_kp_c, PQ_SUITE)
+                .unwrap()
+        );
+        assert!(
+            bob.key_package_advertises_current_capabilities_for_ciphersuite(&bob_kp_pq, PQ_SUITE)
+                .unwrap()
+        );
+        assert!(
+            !bob.key_package_advertises_current_capabilities_for_ciphersuite(
+                &bob_kp_pq,
+                DEFAULT_CIPHERSUITE
+            )
+            .unwrap()
+        );
+
+        // Phase B remains out of scope: each LeafNode advertises ONLY its own ciphersuite.
+        assert_eq!(
+            parse_mls_key_package(&bob_kp_c)
+                .leaf_node()
+                .capabilities()
+                .ciphersuites(),
+            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+        );
+        assert_eq!(
+            parse_mls_key_package(&bob_kp_pq)
+                .leaf_node()
+                .capabilities()
+                .ciphersuites(),
+            &[VerifiableCiphersuite::from(PQ_SUITE)]
+        );
+
+        // Create both 0x0001 and PQ groups from the SAME Alice engine, adding Bob inline.
+        let (classical_gid, classical_welcomes) = match alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Classical Group".into(),
+                    description: String::new(),
+                    members: vec![bob_kp_c.clone()],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .await
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        let (pq_gid, pq_welcomes) = match alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "PQ Group".into(),
+                    description: String::new(),
+                    members: vec![bob_kp_pq.clone()],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .await
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+
+        assert_eq!(
+            alice.group_ciphersuite(&classical_gid).unwrap(),
+            DEFAULT_CIPHERSUITE
+        );
+        assert_eq!(alice.group_ciphersuite(&pq_gid).unwrap(), PQ_SUITE);
+
+        // LeafNode capabilities in each group advertise strictly that group's single ciphersuite.
+        assert_eq!(
+            load_mls_group(&alice_storage, &classical_gid)
+                .own_leaf_node()
+                .unwrap()
+                .capabilities()
+                .ciphersuites(),
+            &[VerifiableCiphersuite::from(DEFAULT_CIPHERSUITE)]
+        );
+        assert_eq!(
+            load_mls_group(&alice_storage, &pq_gid)
+                .own_leaf_node()
+                .unwrap()
+                .capabilities()
+                .ciphersuites(),
+            &[VerifiableCiphersuite::from(PQ_SUITE)]
+        );
+
+        // Bob joins both inline.
+        assert_eq!(
+            join_raw(&mut bob, classical_welcomes[0].clone())
+                .await
+                .unwrap(),
+            classical_gid
+        );
+        assert_eq!(
+            join_raw(&mut bob, pq_welcomes[0].clone()).await.unwrap(),
+            pq_gid
+        );
+        assert_eq!(
+            bob.group_ciphersuite(&classical_gid).unwrap(),
+            DEFAULT_CIPHERSUITE
+        );
+        assert_eq!(bob.group_ciphersuite(&pq_gid).unwrap(), PQ_SUITE);
+
+        // `invite_key_package_requirements` returns each group's own ciphersuite.
+        assert_eq!(
+            alice
+                .invite_key_package_requirements(&classical_gid)
+                .unwrap()
+                .ciphersuite(),
+            DEFAULT_CIPHERSUITE
+        );
+        assert_eq!(
+            alice
+                .invite_key_package_requirements(&pq_gid)
+                .unwrap()
+                .ciphersuite(),
+            PQ_SUITE
+        );
+        let create_pq_req = alice
+            .create_key_package_requirements_for_ciphersuite(
+                &CreateGroupRequest {
+                    name: "req".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .unwrap();
+        assert_eq!(create_pq_req.ciphersuite(), PQ_SUITE);
+
+        // Carol prepares KeyPackages for both suites, gets invited by Alice, and joins both.
+        let carol_kp_c = carol
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .await
+            .unwrap();
+        let carol_kp_pq = carol
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+
+        let (inv_c_msg, inv_c_welcomes, inv_c_pending) = match alice
+            .send(SendIntent::Invite {
+                group_id: classical_gid.clone(),
+                key_packages: vec![carol_kp_c],
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap()
+        {
+            SendResult::GroupEvolution {
+                msg,
+                welcomes,
+                pending,
+            } => (msg, seal_and_bind(&mut alice, &welcomes), pending),
+            other => panic!("expected GroupEvolution, got {other:?}"),
+        };
+        alice.confirm_published(inv_c_pending).await.unwrap();
+        deliver_and_settle_commit(&mut bob, &classical_gid, inv_c_msg).await;
+        assert_eq!(
+            join_raw(&mut carol, inv_c_welcomes[0].clone())
+                .await
+                .unwrap(),
+            classical_gid
+        );
+
+        let (inv_pq_msg, inv_pq_welcomes, inv_pq_pending) = match alice
+            .send(SendIntent::Invite {
+                group_id: pq_gid.clone(),
+                key_packages: vec![carol_kp_pq],
+                initial_admins: Vec::new(),
+            })
+            .await
+            .unwrap()
+        {
+            SendResult::GroupEvolution {
+                msg,
+                welcomes,
+                pending,
+            } => (msg, seal_and_bind(&mut alice, &welcomes), pending),
+            other => panic!("expected GroupEvolution, got {other:?}"),
+        };
+        alice.confirm_published(inv_pq_pending).await.unwrap();
+        deliver_and_settle_commit(&mut bob, &pq_gid, inv_pq_msg).await;
+        assert_eq!(
+            join_raw(&mut carol, inv_pq_welcomes[0].clone())
+                .await
+                .unwrap(),
+            pq_gid
+        );
+
+        // Supplied-ratchet-tree PQ join: Carol creates a PQ group adding Alice inline,
+        // then stages a tree-less Add for Bob; Bob joins via `join_welcome_with_ratchet_tree`.
+        let alice_pq_kp_2 = alice
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let (pq_treeless_gid, tl_alice_welcomes) = match carol
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "PQ Treeless".into(),
+                    description: String::new(),
+                    members: vec![alice_pq_kp_2],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .await
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut carol, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        assert_eq!(
+            join_raw(&mut alice, tl_alice_welcomes[0].clone())
+                .await
+                .unwrap(),
+            pq_treeless_gid
+        );
+        let bob_pq_kp_2 = bob
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let (tl_commit, tl_welcome_bytes, tl_ratchet_tree) =
+            commit_treeless_add(&carol, &carol_storage, &pq_treeless_gid, &bob_pq_kp_2);
+        deliver_and_settle_commit(&mut alice, &pq_treeless_gid, tl_commit).await;
+        let tl_welcome_msg = raw_welcome_message(
+            sha256_id(&tl_welcome_bytes),
+            tl_welcome_bytes,
+            bob.self_id(),
+        );
+        assert_eq!(
+            bob.join_welcome_with_ratchet_tree(
+                tl_welcome_msg.clone(),
+                raw_unseal(&tl_welcome_msg),
+                Some(&tl_ratchet_tree),
+            )
+            .await
+            .unwrap(),
+            pq_treeless_gid
+        );
+
+        // Exchange app messages + SelfUpdates concurrently across both suites (including treeless PQ).
+        exchange_message_and_self_update(
+            &mut alice,
+            &mut bob,
+            &mut [&mut carol],
+            &classical_gid,
+            "hello-classical-1",
+            1_700_000_001,
+        )
+        .await;
+        exchange_message_and_self_update(
+            &mut bob,
+            &mut alice,
+            &mut [&mut carol],
+            &pq_gid,
+            "hello-pq-1",
+            1_700_000_002,
+        )
+        .await;
+        exchange_message_and_self_update(
+            &mut alice,
+            &mut bob,
+            &mut [],
+            &pq_treeless_gid,
+            "hello-pq-treeless-1",
+            1_700_000_003,
+        )
+        .await;
+
+        // Restart Alice & Bob from encrypted SQLite files; no extra proof-signer calls on reopen.
+        drop(alice);
+        drop(alice_storage);
+        drop(bob);
+        drop(bob_storage);
+
+        let (mut alice, _alice_storage, alice_proofs_reopened) =
+            open_multi_suite_on_path(&alice_db, b"ms-alice", &suites);
+        let (mut bob, _bob_storage, bob_proofs_reopened) =
+            open_multi_suite_on_path(&bob_db, b"ms-bob", &suites);
+        alice.hydrate_all_stored_groups().unwrap();
+        bob.hydrate_all_stored_groups().unwrap();
+        let _ = alice.drain_events();
+        let _ = bob.drain_events();
+        assert!(
+            alice_proofs_reopened.lock().unwrap().is_empty(),
+            "reopened multi-suite Engine must reuse stored 0x0001 and PQ proofs"
+        );
+        assert!(
+            bob_proofs_reopened.lock().unwrap().is_empty(),
+            "reopened multi-suite Engine must reuse stored 0x0001 and PQ proofs"
+        );
+        assert_eq!(
+            alice.group_ciphersuite(&classical_gid).unwrap(),
+            DEFAULT_CIPHERSUITE
+        );
+        assert_eq!(alice.group_ciphersuite(&pq_gid).unwrap(), PQ_SUITE);
+        assert_eq!(bob.group_ciphersuite(&pq_treeless_gid).unwrap(), PQ_SUITE);
+
+        // Post-restart bidirectional app messages + SelfUpdate on both 0x0001 and PQ groups.
+        exchange_message_and_self_update(
+            &mut alice,
+            &mut bob,
+            &mut [&mut carol],
+            &classical_gid,
+            "hello-classical-post-restart",
+            1_700_000_010,
+        )
+        .await;
+        exchange_message_and_self_update(
+            &mut bob,
+            &mut alice,
+            &mut [&mut carol],
+            &pq_gid,
+            "hello-pq-post-restart",
+            1_700_000_011,
+        )
+        .await;
+        exchange_message_and_self_update(
+            &mut bob,
+            &mut alice,
+            &mut [],
+            &pq_treeless_gid,
+            "hello-pq-treeless-post-restart",
+            1_700_000_012,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unconfigured_suite_refusals_preserve_key_packages_and_welcome_content_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice.sqlite");
+        let bob_db = dir.path().join("bob.sqlite");
+        let default_suites = [DEFAULT_CIPHERSUITE];
+        let all_suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+
+        let (mut alice, _alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"refuse-alice", &all_suites);
+        let (mut bob_pq, _bob_storage, _) =
+            open_multi_suite_on_path(&bob_db, b"refuse-bob", &all_suites);
+
+        let bob_pq_kp = bob_pq
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let bob_pq_kp_ref = key_package_ref_of(&bob_pq_kp);
+        drop(bob_pq);
+
+        let (pq_gid, pq_welcomes) = match alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "PQ Only".into(),
+                    description: String::new(),
+                    members: vec![bob_pq_kp],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .await
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        let welcome_delivery_1 = pq_welcomes[0].clone();
+        let content_dedup_marker = sha256_id(&welcome_delivery_1.payload);
+
+        // Reopen Bob configured ONLY with [0x0001] (default).
+        let (mut bob_classical_only, bob_storage_default, _) =
+            open_multi_suite_on_path(&bob_db, b"refuse-bob", &default_suites);
+
+        // Outbound explicit-suite calls must fail cleanly with UnsupportedCiphersuite.
+        assert!(matches!(
+            bob_classical_only.fresh_key_package_for_ciphersuite(PQ_SUITE).await,
+            Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
+        ));
+        assert!(matches!(
+            bob_classical_only
+                .create_group_with_ciphersuite(
+                    CreateGroupRequest {
+                        name: "Disallowed PQ".into(),
+                        description: String::new(),
+                        members: vec![],
+                        required_features: vec![],
+                        app_components: vec![],
+                        initial_admins: vec![],
+                    },
+                    PQ_SUITE,
+                )
+                .await,
+            Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
+        ));
+        assert!(matches!(
+            bob_classical_only.create_key_package_requirements_for_ciphersuite(
+                &CreateGroupRequest {
+                    name: "Disallowed Req".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            ),
+            Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
+        ));
+        assert!(matches!(
+            bob_classical_only.history_public_key_for_ciphersuite(PQ_SUITE),
+            Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(PQ_SUITE)
+        ));
+
+        // Direct join_welcome fails with UnsupportedCiphersuite.
+        assert!(matches!(
+            join_raw(&mut bob_classical_only, welcome_delivery_1.clone()).await,
+            Err(EngineError::UnsupportedCiphersuite { got, required })
+                if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
+        ));
+
+        // Second delivery wrapper through `ingest_unsealed` rejects cleanly as UnsupportedRequiredFeature.
+        let welcome_delivery_2 = raw_welcome_message(
+            MessageId::new(b"bob-pq-welcome-wrapper-2".to_vec()),
+            welcome_delivery_1.payload.clone(),
+            bob_classical_only.self_id(),
+        );
+        assert_eq!(
+            ingest_raw(&mut bob_classical_only, welcome_delivery_2.clone())
+                .await
+                .unwrap(),
+            IngestOutcome::Ignored {
+                category: InputRejectionCategory::UnsupportedRequiredFeature
+            }
+        );
+
+        // Neither refusal consumed Bob's stored PQ KeyPackage or poisoned WelcomeContentId.
+        let preserved_bundle: Option<KeyPackageBundle> =
+            OpenMlsStorageProvider::key_package(bob_storage_default.mls_storage(), &bob_pq_kp_ref)
+                .unwrap();
+        assert!(
+            preserved_bundle.is_some(),
+            "refused PQ Welcome must NOT consume stored PQ KeyPackage"
+        );
+        assert!(
+            !cgka_traits::storage::MessageStorage::has_ingress_dedup_marker(
+                &bob_storage_default,
+                &content_dedup_marker,
+            )
+            .unwrap(),
+            "refused PQ Welcome must NOT mark WelcomeContentId as settled"
+        );
+
+        // Reopen Bob with PQ_SUITE enabled and join via a fresh delivery wrapper of the SAME Welcome.
+        drop(bob_classical_only);
+        drop(bob_storage_default);
+        let (mut bob_reconfigured, _bob_storage_pq, _) =
+            open_multi_suite_on_path(&bob_db, b"refuse-bob", &all_suites);
+        let welcome_delivery_3 = raw_welcome_message(
+            MessageId::new(b"bob-pq-welcome-wrapper-3".to_vec()),
+            welcome_delivery_1.payload.clone(),
+            bob_reconfigured.self_id(),
+        );
+        assert_eq!(
+            join_raw(&mut bob_reconfigured, welcome_delivery_3)
+                .await
+                .unwrap(),
+            pq_gid
+        );
+        exchange_message_and_self_update(
+            &mut alice,
+            &mut bob_reconfigured,
+            &mut [],
+            &pq_gid,
+            "pq-after-reconfigure",
+            1_700_000_020,
+        )
+        .await;
+
+        // Mismatched KeyPackage ciphersuites fail closed pre-mutation on both create and invite.
+        let dave_db = dir.path().join("dave.sqlite");
+        let (mut dave, _dave_storage, _) =
+            open_multi_suite_on_path(&dave_db, b"refuse-dave", &all_suites);
+        let dave_kp_c = dave
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .await
+            .unwrap();
+        let dave_kp_pq = dave
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let (alice_classical_gid, _) = alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Classical Match Check".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .await
+            .unwrap();
+        let pq_epoch_before = alice.epoch_state(&pq_gid);
+        let pq_members_before = alice.members(&pq_gid).unwrap().len();
+        let classical_epoch_before = alice.epoch_state(&alice_classical_gid);
+        let classical_members_before = alice.members(&alice_classical_gid).unwrap().len();
+
+        assert!(matches!(
+            alice
+                .create_group_with_ciphersuite(
+                    CreateGroupRequest {
+                        name: "Mismatched PQ Create".into(),
+                        description: String::new(),
+                        members: vec![dave_kp_c.clone()],
+                        required_features: vec![],
+                        app_components: vec![],
+                        initial_admins: vec![],
+                    },
+                    PQ_SUITE,
+                )
+                .await,
+            Err(EngineError::UnsupportedCiphersuite { got, required })
+                if got == u16::from(DEFAULT_CIPHERSUITE) && required == u16::from(PQ_SUITE)
+        ));
+        assert!(matches!(
+            alice
+                .create_group_with_ciphersuite(
+                    CreateGroupRequest {
+                        name: "Mismatched Classical Create".into(),
+                        description: String::new(),
+                        members: vec![dave_kp_pq.clone()],
+                        required_features: vec![],
+                        app_components: vec![],
+                        initial_admins: vec![],
+                    },
+                    DEFAULT_CIPHERSUITE,
+                )
+                .await,
+            Err(EngineError::UnsupportedCiphersuite { got, required })
+                if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
+        ));
+        assert!(matches!(
+            alice
+                .send(SendIntent::Invite {
+                    group_id: pq_gid.clone(),
+                    key_packages: vec![dave_kp_c],
+                    initial_admins: Vec::new(),
+                })
+                .await,
+            Err(EngineError::UnsupportedCiphersuite { got, required })
+                if got == u16::from(DEFAULT_CIPHERSUITE) && required == u16::from(PQ_SUITE)
+        ));
+        assert!(matches!(
+            alice
+                .send(SendIntent::Invite {
+                    group_id: alice_classical_gid.clone(),
+                    key_packages: vec![dave_kp_pq],
+                    initial_admins: Vec::new(),
+                })
+                .await,
+            Err(EngineError::UnsupportedCiphersuite { got, required })
+                if got == u16::from(PQ_SUITE) && required == u16::from(DEFAULT_CIPHERSUITE)
+        ));
+        assert_eq!(alice.epoch_state(&pq_gid), pq_epoch_before);
+        assert_eq!(alice.members(&pq_gid).unwrap().len(), pq_members_before);
+        assert_eq!(
+            alice.epoch_state(&alice_classical_gid),
+            classical_epoch_before
+        );
+        assert_eq!(
+            alice.members(&alice_classical_gid).unwrap().len(),
+            classical_members_before
+        );
+
+        // Reopening a default [0x0001] engine when a PQ group already exists in storage
+        // quarantines that group cleanly instead of panicking or mixing suites.
+        drop(bob_reconfigured);
+        let (mut bob_quarantined, _, _) =
+            open_multi_suite_on_path(&bob_db, b"refuse-bob", &default_suites);
+        bob_quarantined.hydrate_all_stored_groups().unwrap();
+        assert!(
+            bob_quarantined.quarantined_groups().contains(&(
+                pq_gid.clone(),
+                GroupHydrationQuarantineReason::OpenMlsLoadFailed
+            )),
+            "default [0x0001] engine must quarantine existing PQ group on reopen"
+        );
+        assert!(matches!(
+            bob_quarantined.group_ciphersuite(&pq_gid),
+            Err(EngineError::UnknownGroup(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn device_tag_coexists_with_classical_device_group_and_pq_chat_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("alice-tags.sqlite");
+        let suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+        let (mut alice, _alice_storage, _) = open_multi_suite_on_path_with_components(
+            &alice_db,
+            b"tag-alice",
+            &suites,
+            &[ACCOUNT_DEVICES_COMPONENT_ID, DEVICE_ROSTER_COMPONENT_ID],
+        );
+
+        let slot: DeviceSlotId = [0x11; 32];
+        let mut lifecycle_c = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+        let kp_c = alice
+            .stage_key_package_replacement_for_ciphersuite(
+                &mut lifecycle_c,
+                SystemWallClock.now(),
+                3600,
+                Vec::new(),
+                DEFAULT_CIPHERSUITE,
+            )
+            .unwrap();
+        lifecycle_c.phase = MaintenancePhase::Complete;
+        alice
+            .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle_c, DEFAULT_CIPHERSUITE)
+            .unwrap();
+        drop(kp_c);
+
+        let mut devices = std::collections::BTreeMap::new();
+        devices.insert(
+            slot,
+            DeviceEntryV1 {
+                label: "Alice Primary".into(),
+                tag_signature_key: Some(
+                    alice
+                        .own_signature_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                        .unwrap(),
+                ),
+                ..DeviceEntryV1::default()
+            },
+        );
+        let roster = DeviceRosterV1 {
+            leaf_tag_key: [0x77; 32].into(),
+            devices,
+            ..DeviceRosterV1::default()
+        };
+        let (device_gid, _) = alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Device Group".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: DEVICE_ROSTER_COMPONENT_ID,
+                        data: encode_device_roster_v1(&roster).unwrap(),
+                    }],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .await
+            .unwrap();
+        alice.set_device_tag_group(Some(device_gid)).unwrap();
+
+        // A PQ KeyPackage minted under a 0x0001 device group carries a valid device-tag-v1 entry.
+        let tagged_pq_kp = alice
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let parsed_pq_kp = parse_mls_key_package(&tagged_pq_kp);
+        let kp_dict = parsed_pq_kp
+            .leaf_node()
+            .extensions()
+            .app_data_dictionary()
+            .unwrap()
+            .dictionary();
+        let kp_advertised =
+            decode_components_list(kp_dict.get(&APP_COMPONENTS_COMPONENT_ID).unwrap()).unwrap();
+        assert!(kp_advertised.contains(&DEVICE_TAG_COMPONENT_ID));
+        assert_eq!(
+            device_tag_claim(parsed_pq_kp.leaf_node(), &roster),
+            DeviceTagClaim::Device(slot)
+        );
+        assert!(
+            alice
+                .key_package_advertises_current_capabilities_for_ciphersuite(
+                    &tagged_pq_kp,
+                    PQ_SUITE
+                )
+                .unwrap()
+        );
+
+        // Creating and self-updating a PQ chat group tags the PQ leaf cleanly.
+        let (pq_chat_gid, _) = alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "PQ Tagged Chat".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            alice
+                .member_device_tag_claim(
+                    &pq_chat_gid,
+                    alice.epoch(&pq_chat_gid).unwrap(),
+                    alice.own_leaf_index(&pq_chat_gid).unwrap(),
+                    &roster
+                )
+                .unwrap(),
+            Some(DeviceTagClaim::Device(slot))
+        );
+        let SendResult::GroupEvolution { pending, .. } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: pq_chat_gid.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected GroupEvolution");
+        };
+        alice.confirm_published(pending).await.unwrap();
+        assert_eq!(
+            alice
+                .member_device_tag_claim(
+                    &pq_chat_gid,
+                    alice.epoch(&pq_chat_gid).unwrap(),
+                    alice.own_leaf_index(&pq_chat_gid).unwrap(),
+                    &roster
+                )
+                .unwrap(),
+            Some(DeviceTagClaim::Device(slot))
+        );
+
+        // A PQ device group (`device-roster-v1` requires 1..=255B keys, before `#3975`
+        // lands `device-tag-v2`) stays cleanly untagged rather than failing Ed25519
+        // signing.
+        let mut lifecycle_pq = KeyPackageLifecycleState::slot_only(hex::encode(slot));
+        let _ = alice
+            .stage_key_package_replacement_for_ciphersuite(
+                &mut lifecycle_pq,
+                SystemWallClock.now(),
+                3600,
+                Vec::new(),
+                PQ_SUITE,
+            )
+            .unwrap();
+        lifecycle_pq.phase = MaintenancePhase::Complete;
+        alice
+            .promote_key_package_lifecycle_for_ciphersuite(&[], &lifecycle_pq, PQ_SUITE)
+            .unwrap();
+        let mut pq_devices = std::collections::BTreeMap::new();
+        pq_devices.insert(
+            slot,
+            DeviceEntryV1 {
+                label: "Alice PQ Device".into(),
+                tag_signature_key: None,
+                ..DeviceEntryV1::default()
+            },
+        );
+        let pq_roster = DeviceRosterV1 {
+            leaf_tag_key: [0x88; 32].into(),
+            devices: pq_devices,
+            ..DeviceRosterV1::default()
+        };
+        let (pq_device_gid, _) = alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "PQ Device Group".into(),
+                    description: String::new(),
+                    members: vec![],
+                    required_features: vec![],
+                    app_components: vec![AppComponentData {
+                        component_id: DEVICE_ROSTER_COMPONENT_ID,
+                        data: encode_device_roster_v1(&pq_roster).unwrap(),
+                    }],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .await
+            .unwrap();
+        alice.set_device_tag_group(Some(pq_device_gid)).unwrap();
+        let untagged_kp = alice
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        assert_eq!(
+            device_tag_claim(parse_mls_key_package(&untagged_kp).leaf_node(), &pq_roster),
+            DeviceTagClaim::Unclaimed
+        );
+    }
+
+    #[test]
+    fn pq_builder_deduplicates_supported_ciphersuites_preserving_order() {
+        let engine = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(valid_identity(b"pq-dedup-suites"))
+            .account_identity_proof_signer(support::proof_signer(b"pq-dedup-suites"))
+            .peeler(Box::new(MockPeeler))
+            .ciphersuite(DEFAULT_CIPHERSUITE)
+            .supported_ciphersuites([PQ_SUITE, DEFAULT_CIPHERSUITE, PQ_SUITE])
+            .build()
+            .unwrap();
+        assert_eq!(engine.ciphersuite(), DEFAULT_CIPHERSUITE);
+        assert_eq!(
+            engine.supported_ciphersuites(),
+            &[PQ_SUITE, DEFAULT_CIPHERSUITE]
+        );
+
+        let primary_inserted =
+            EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+                .identity(valid_identity(b"pq-primary-inserted"))
+                .account_identity_proof_signer(support::proof_signer(b"pq-primary-inserted"))
+                .peeler(Box::new(MockPeeler))
+                .ciphersuite(DEFAULT_CIPHERSUITE)
+                .supported_ciphersuites([PQ_SUITE])
+                .build()
+                .unwrap();
+        assert_eq!(
+            primary_inserted.supported_ciphersuites(),
+            &[DEFAULT_CIPHERSUITE, PQ_SUITE]
+        );
+
+        // Even with pq-ciphersuites-experimental compiled in, off-spec non-0x0001 classical
+        // suites like 0x0003 remain rejected.
+        let off_spec_classical = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
+        let err = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+            .identity(valid_identity(b"pq-reject-0x0003"))
+            .account_identity_proof_signer(support::proof_signer(b"pq-reject-0x0003"))
+            .peeler(Box::new(MockPeeler))
+            .supported_ciphersuites([DEFAULT_CIPHERSUITE, off_spec_classical, PQ_SUITE])
+            .build();
+        assert!(matches!(
+            err,
+            Err(EngineError::UnsupportedCiphersuite { got, .. })
+                if got == u16::from(off_spec_classical)
+        ));
+    }
+
+    #[tokio::test]
+    async fn private_key_package_request_for_second_suite_at_cap_does_not_reissue_wrong_suite() {
+        use cgka_engine::private_key_packages::{
+            MAX_PRIVATE_KEY_PACKAGE_WANT, MAX_RETAINED_PRIVATE_KEY_PACKAGES,
+            private_key_package_stock,
+        };
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let all_suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+        let want = MAX_PRIVATE_KEY_PACKAGE_WANT as usize;
+        let slot: DeviceSlotId = [0x42; 32];
+        let now = SystemWallClock.now().0;
+
+        // Case 1: Sibling already holds MAX_RETAINED_PRIVATE_KEY_PACKAGES (300) classical packages.
+        // A PQ request must return 0 without uncounting or requeuing classical packages.
+        let db1 = dir.path().join("cap-classical-only.sqlite");
+        let (mut issuer1, _, _) = open_multi_suite_on_path(&db1, b"cap-issuer-1", &all_suites);
+        for batch in 0..(MAX_RETAINED_PRIVATE_KEY_PACKAGES / want) {
+            let req = MessageId::new(vec![0x10 + u8::try_from(batch).unwrap(); 32]);
+            let issued = issuer1
+                .issue_private_key_packages_for_ciphersuite(
+                    &slot,
+                    want,
+                    Some(&req),
+                    now + batch as u64,
+                    DEFAULT_CIPHERSUITE,
+                )
+                .unwrap();
+            assert_eq!(issued, want);
+        }
+        let all_classical = issuer1.issued_private_key_packages().unwrap();
+        assert_eq!(all_classical.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES);
+        let classical_refs: Vec<_> = all_classical
+            .iter()
+            .map(|r| r.key_package_ref.clone())
+            .collect();
+        issuer1
+            .set_private_key_package_hand_offs_queued(&classical_refs, true)
+            .unwrap();
+        let stock_before =
+            private_key_package_stock(&issuer1.issued_private_key_packages().unwrap(), &slot, now);
+        assert_eq!(stock_before, want);
+
+        let pq_req_at_cap = MessageId::new(vec![0xaa; 32]);
+        let pq_answered = issuer1
+            .issue_private_key_packages_for_ciphersuite(
+                &slot,
+                want,
+                Some(&pq_req_at_cap),
+                now + 10,
+                PQ_SUITE,
+            )
+            .unwrap();
+        assert_eq!(
+            pq_answered, 0,
+            "PQ request at 300-package classical cap must return 0 rather than classical packages"
+        );
+        let after_case1 = issuer1.issued_private_key_packages().unwrap();
+        assert_eq!(after_case1.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES);
+        assert_eq!(
+            private_key_package_stock(&after_case1, &slot, now),
+            want,
+            "PQ request must not uncount existing classical stock"
+        );
+        for record in &after_case1 {
+            assert!(
+                record.hand_off_queued,
+                "PQ request must not requeue classical hand-offs"
+            );
+            assert_ne!(
+                record.request_id.as_ref(),
+                Some(&pq_req_at_cap),
+                "no classical package may carry the PQ request_id"
+            );
+        }
+
+        // Case 2: Sibling holds 295 classical + 5 PQ = 300 at cap.
+        // A PQ request asking for 10 returns only the 5 matching PQ packages and leaves the
+        // 295 classical packages untouched.
+        let db2 = dir.path().join("cap-mixed.sqlite");
+        let (mut issuer2, _, _) = open_multi_suite_on_path(&db2, b"cap-issuer-2", &all_suites);
+        assert_eq!(
+            issuer2
+                .issue_private_key_packages_for_ciphersuite(
+                    &slot,
+                    want,
+                    None,
+                    now,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap(),
+            want
+        );
+        assert_eq!(
+            issuer2
+                .issue_private_key_packages_for_ciphersuite(
+                    &slot,
+                    want,
+                    None,
+                    now + 1,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap(),
+            want
+        );
+        assert_eq!(
+            issuer2
+                .issue_private_key_packages_for_ciphersuite(
+                    &slot,
+                    want - 5,
+                    None,
+                    now + 2,
+                    DEFAULT_CIPHERSUITE
+                )
+                .unwrap(),
+            want - 5
+        );
+        let classical_set: HashSet<Vec<u8>> = issuer2
+            .issued_private_key_packages()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key_package_ref)
+            .collect();
+        assert_eq!(classical_set.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES - 5);
+
+        assert_eq!(
+            issuer2
+                .issue_private_key_packages_for_ciphersuite(&slot, 5, None, now + 3, PQ_SUITE)
+                .unwrap(),
+            5
+        );
+        let every: Vec<Vec<u8>> = issuer2
+            .issued_private_key_packages()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.key_package_ref)
+            .collect();
+        assert_eq!(every.len(), MAX_RETAINED_PRIVATE_KEY_PACKAGES);
+        issuer2
+            .set_private_key_package_hand_offs_queued(&every, true)
+            .unwrap();
+
+        let pq_req_mixed = MessageId::new(vec![0xbb; 32]);
+        let mixed_answered = issuer2
+            .issue_private_key_packages_for_ciphersuite(
+                &slot,
+                10,
+                Some(&pq_req_mixed),
+                now + 10,
+                PQ_SUITE,
+            )
+            .unwrap();
+        assert_eq!(mixed_answered, 5);
+        for record in issuer2.issued_private_key_packages().unwrap() {
+            if classical_set.contains(&record.key_package_ref) {
+                assert!(record.counted);
+                assert!(record.hand_off_queued);
+                assert_eq!(record.request_id, None);
+            } else {
+                assert!(record.counted);
+                assert!(!record.hand_off_queued);
+                assert_eq!(record.request_id.as_ref(), Some(&pq_req_mixed));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pq_group_recovery_grant_round_trips_codec_and_recovers_member() {
+        use cgka_traits::group_recovery::{
+            GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,
+        };
+        use cgka_traits::storage::{GroupStorage as _, MessageStorage as _};
+        use cgka_traits::types::EpochId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let alice_db = dir.path().join("recovery-alice.sqlite");
+        let bob_db = dir.path().join("recovery-bob.sqlite");
+        let suites = [DEFAULT_CIPHERSUITE, PQ_SUITE];
+
+        let (mut alice, _alice_storage, _) =
+            open_multi_suite_on_path(&alice_db, b"rec-alice", &suites);
+        let (mut bob, _bob_storage, _) = open_multi_suite_on_path(&bob_db, b"rec-bob", &suites);
+
+        let bob_kp_c = bob
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .await
+            .unwrap();
+        let (classical_gid, classical_welcomes) = match alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "Classical Recovery Signature Check".into(),
+                    description: String::new(),
+                    members: vec![bob_kp_c],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                DEFAULT_CIPHERSUITE,
+            )
+            .await
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        join_raw(&mut bob, classical_welcomes[0].clone())
+            .await
+            .unwrap();
+
+        let bob_kp_pq = bob
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let (pq_gid, pq_welcomes) = match alice
+            .create_group_with_ciphersuite(
+                CreateGroupRequest {
+                    name: "PQ Recovery Group".into(),
+                    description: String::new(),
+                    members: vec![bob_kp_pq],
+                    required_features: vec![],
+                    app_components: vec![],
+                    initial_admins: vec![],
+                },
+                PQ_SUITE,
+            )
+            .await
+            .unwrap()
+        {
+            (gid, SendResult::FoundingGroupCreated { welcomes }) => {
+                (gid, seal_and_bind(&mut alice, &welcomes))
+            }
+            other => panic!("expected FoundingGroupCreated, got {other:?}"),
+        };
+        join_raw(&mut bob, pq_welcomes[0].clone()).await.unwrap();
+
+        // Advance both to EpochId(1) so epoch 1 has an anchor before creating an epoch-1 fork.
+        let SendResult::GroupEvolution {
+            msg: setup_commit,
+            pending: setup_pending,
+            ..
+        } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: pq_gid.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected SelfUpdate");
+        };
+        alice.confirm_published(setup_pending).await.unwrap();
+        deliver_and_settle_commit(&mut bob, &pq_gid, setup_commit).await;
+        assert_eq!(bob.epoch(&pq_gid).unwrap(), EpochId(2));
+
+        // Both sides fork at EpochId(2): Alice commits `competing_commit`; Bob commits locally.
+        let SendResult::GroupEvolution {
+            msg: competing_commit,
+            pending: alice_fork_pending,
+            ..
+        } = alice
+            .send(SendIntent::SelfUpdate {
+                group_id: pq_gid.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Alice SelfUpdate");
+        };
+        alice.confirm_published(alice_fork_pending).await.unwrap();
+
+        let SendResult::GroupEvolution {
+            pending: bob_fork_pending,
+            ..
+        } = bob
+            .send(SendIntent::SelfUpdate {
+                group_id: pq_gid.clone(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Bob SelfUpdate");
+        };
+        bob.confirm_published(bob_fork_pending).await.unwrap();
+
+        // Drop Bob's retained epoch-2 anchor, reopen, and feed Alice's competing epoch-2 commit
+        // through convergence so Bob enters `Unrecoverable` natively.
+        drop(bob);
+        let bob_storage_reopen = SqliteAccountStorage::open_encrypted(&bob_db, &db_key()).unwrap();
+        bob_storage_reopen
+            .release_group_snapshot(&pq_gid, "openmls-retained-anchor-2")
+            .expect("release source-epoch anchor");
+        drop(bob_storage_reopen);
+
+        let (mut bob, bob_storage, _) = open_multi_suite_on_path(&bob_db, b"rec-bob", &suites);
+        bob.hydrate_all_stored_groups().unwrap();
+        let outcome = ingest_raw(&mut bob, competing_commit).await.unwrap();
+        assert!(matches!(outcome, IngestOutcome::Buffered { .. }));
+        let _ = bob.converge_stored_openmls_messages_at(&pq_gid, 0);
+        let _ = bob.converge_stored_openmls_messages_at(&pq_gid, 60_000);
+        assert!(
+            bob_storage.get_group(&pq_gid).unwrap().unrecoverable,
+            "Bob must enter Unrecoverable on missing retained fork anchor"
+        );
+
+        // Bob builds a fresh PQ KeyPackage and signs the recovery Grant message using ML-DSA-44.
+        let bob_recovery_kp_c = bob
+            .fresh_key_package_for_ciphersuite(DEFAULT_CIPHERSUITE)
+            .await
+            .unwrap();
+        let classical_source = alice
+            .group_recovery_source(
+                &classical_gid,
+                &bob.self_id(),
+                &bob.own_recovery_key_hash(&classical_gid).unwrap(),
+            )
+            .unwrap();
+        let future_expires_at = SystemWallClock.now().0 + 300;
+        for bad_len in [63usize, 65] {
+            let err = alice
+                .send(SendIntent::RecoverMembers {
+                    group_id: classical_gid.clone(),
+                    members: vec![GroupMemberRecovery {
+                        member: bob.self_id(),
+                        source: classical_source.clone(),
+                        key_package: bob_recovery_kp_c.clone(),
+                        request_id: [0x33; 32],
+                        expires_at: future_expires_at,
+                        device_signature: vec![0x11; bad_len],
+                    }],
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    EngineError::GroupRecoverySourceMismatch { ref group_id } if *group_id == classical_gid
+                ),
+                "0x0001 recovery must reject {bad_len}-byte signature with GroupRecoverySourceMismatch, got {err:?}"
+            );
+        }
+
+        let bob_recovery_kp_pq = bob
+            .fresh_key_package_for_ciphersuite(PQ_SUITE)
+            .await
+            .unwrap();
+        let pq_source = alice
+            .group_recovery_source(
+                &pq_gid,
+                &bob.self_id(),
+                &bob.own_recovery_key_hash(&pq_gid).unwrap(),
+            )
+            .unwrap();
+        let request_id = [0x77; 32];
+        let unsigned_grant = GroupRecoveryMessage {
+            group_id: pq_gid.clone(),
+            request_id,
+            expires_at: future_expires_at,
+            body: GroupRecoveryBody::Grant {
+                source: pq_source.clone(),
+                key_package: bob_recovery_kp_pq.clone(),
+                device_signature: Vec::new(),
+            },
+        };
+        let pq_sig = bob
+            .sign_group_recovery(&pq_gid, &alice.self_id(), &unsigned_grant)
+            .unwrap();
+        assert_eq!(pq_sig.len(), 2420, "ML-DSA-44 recovery signature is 2420 B");
+
+        let mut signed_grant = unsigned_grant;
+        if let GroupRecoveryBody::Grant {
+            device_signature, ..
+        } = &mut signed_grant.body
+        {
+            *device_signature = pq_sig.clone();
+        }
+        let encoded = signed_grant.encode().unwrap();
+        let decoded = GroupRecoveryMessage::decode(&encoded).unwrap();
+        assert_eq!(decoded, signed_grant);
+
+        let GroupRecoveryBody::Grant {
+            source: decoded_source,
+            key_package: decoded_kp,
+            device_signature: decoded_sig,
+        } = decoded.body
+        else {
+            panic!("expected Grant");
+        };
+
+        // Tampered ML-DSA recovery signature fails validation before mutating group state.
+        let mut tampered_sig = decoded_sig.clone();
+        tampered_sig[0] ^= 0xff;
+        let err = alice
+            .send(SendIntent::RecoverMembers {
+                group_id: pq_gid.clone(),
+                members: vec![GroupMemberRecovery {
+                    member: bob.self_id(),
+                    source: decoded_source.clone(),
+                    key_package: decoded_kp.clone(),
+                    request_id: decoded.request_id,
+                    expires_at: decoded.expires_at,
+                    device_signature: tampered_sig,
+                }],
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::GroupRecoverySourceMismatch { ref group_id } if *group_id == pq_gid
+            ),
+            "tampered PQ recovery signature must fail with GroupRecoverySourceMismatch, got {err:?}"
+        );
+
+        // Valid decoded PQ recovery grant recovers Bob into the PQ group cleanly.
+        let SendResult::GroupEvolution {
+            pending: rec_pending,
+            welcomes: rec_welcomes,
+            ..
+        } = alice
+            .send(SendIntent::RecoverMembers {
+                group_id: pq_gid.clone(),
+                members: vec![GroupMemberRecovery {
+                    member: bob.self_id(),
+                    source: decoded_source,
+                    key_package: decoded_kp,
+                    request_id: decoded.request_id,
+                    expires_at: decoded.expires_at,
+                    device_signature: decoded_sig,
+                }],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected RecoverMembers GroupEvolution");
+        };
+        let rec_welcomes = seal_and_bind(&mut alice, &rec_welcomes);
+        alice.confirm_published(rec_pending).await.unwrap();
+        assert_eq!(rec_welcomes.len(), 1);
+        assert_eq!(
+            join_raw(&mut bob, rec_welcomes[0].clone()).await.unwrap(),
+            pq_gid
+        );
+        assert!(
+            !bob_storage.get_group(&pq_gid).unwrap().unrecoverable,
+            "rejoined PQ group must clear unrecoverable flag"
+        );
+
+        exchange_message_and_self_update(
+            &mut alice,
+            &mut bob,
+            &mut [],
+            &pq_gid,
+            "hello-after-pq-recovery",
+            1_700_000_100,
+        )
+        .await;
+    }
+}

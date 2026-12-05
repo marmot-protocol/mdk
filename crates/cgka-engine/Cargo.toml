@@ -18,6 +18,14 @@ test-crash-hooks = []
 # public protocol state, never raw exporter material, and must not be enabled by
 # production/app consumers.
 test-conformance-snapshot = []
+# Opt-in experimental post-quantum MLS ciphersuites (marmot-protocol/mdk#3974, #3973 Option A).
+# Off by default so production, WASM, and Android builds do not compile provisional 0x0052
+# primitives until #3973 lands final IANA 0x0020 codepoints.
+pq-ciphersuites-experimental = [
+  "openmls/draft-ietf-mls-pq-ciphersuites",
+  "openmls_rust_crypto/draft-ietf-mls-pq-ciphersuites",
+  "openmls_traits/draft-ietf-mls-pq-ciphersuites",
+]
 
 [dependencies]
 cgka-traits.workspace = true

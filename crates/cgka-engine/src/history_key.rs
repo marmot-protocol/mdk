@@ -1,13 +1,13 @@
 //! History keys (mdk#2628 4.1, D34 item 2): this device's HPKE key pair for
 //! account sync, and sealing to and opening with it.
 //!
-//! A device's history key is an HPKE key pair under its device group's
-//! ciphersuite. MDK builds every group under `DEFAULT_CIPHERSUITE`
-//! (`0x0001`), so the key is X25519. The private half stays in this device's
+//! A device's history key is an HPKE key pair under its ciphersuite (for
+//! example, X25519 under `0x0001`). The private half stays in this device's
 //! account-device storage next to its MLS signer
-//! ([`cgka_traits::storage::AccountDeviceHistoryKeyStorage`]); the public half
-//! goes in this device's own roster entry (`history_key`), so siblings can seal
-//! chat history to it. A device has one key and never rotates it.
+//! ([`cgka_traits::storage::AccountDeviceHistoryKeyStorage`]), keyed per
+//! `(marmot_identity, ciphersuite)`; the public half goes in this device's own
+//! roster entry (`history_key`), so siblings can seal chat history to it. A
+//! device has one key per ciphersuite and never rotates it.
 //!
 //! Sealing is MLS's `EncryptWithLabel` (RFC 9420, section 5.1.3) with the label
 //! "Marmot History": HPKE base mode, with the label and the caller's context
@@ -141,28 +141,38 @@ fn encrypt_context(label: &[u8], context: &[u8]) -> Vec<u8> {
 }
 
 impl<S: StorageProvider> Engine<S> {
-    /// The public half of this device's history key. The first call
-    /// generates the key pair and stores it before returning, so the key a
-    /// roster entry is given is always one this device can open with.
+    /// The public half of this device's history key under `self.ciphersuite`.
     pub fn history_public_key(&self) -> Result<Vec<u8>, EngineError> {
-        if let Some(key) = self.stored_history_key()? {
+        self.history_public_key_for_ciphersuite(self.ciphersuite)
+    }
+
+    /// The public half of this device's history key under `ciphersuite`. The
+    /// first call generates the key pair and stores it before returning, so
+    /// the key a roster entry is given is always one this device can open with.
+    pub fn history_public_key_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        if let Some(key) = self.stored_history_key(ciphersuite)? {
             return Ok(key.public_key);
         }
-        let pair = generate_history_key_pair(&self.crypto, self.ciphersuite)?;
+        let pair = generate_history_key_pair(&self.crypto, ciphersuite)?;
         let stored =
             self.storage
                 .put_account_device_history_key_if_absent(&AccountDeviceHistoryKey {
                     marmot_identity: self.identity.self_id().clone(),
-                    ciphersuite: u16::from(self.ciphersuite),
+                    ciphersuite: u16::from(ciphersuite),
                     public_key: pair.public,
                     private_key: pair.private.to_vec().into(),
                 })?;
-        self.check_history_key_ciphersuite(&stored)?;
+        self.check_history_key_ciphersuite(&stored, ciphersuite)?;
         Ok(stored.public_key)
     }
 
-    /// `plaintext` sealed to a sibling's history key for `context`, or
-    /// `None` when that key is not one this device can seal to.
+    /// `plaintext` sealed to a sibling's history key under `self.ciphersuite`
+    /// for `context`, or `None` when that key is not one this device can seal
+    /// to.
     pub fn seal_history(
         &self,
         recipient_public_key: &[u8],
@@ -178,46 +188,84 @@ impl<S: StorageProvider> Engine<S> {
         )
     }
 
-    /// `sealed` opened with this device's history key for `context`, or
-    /// `None` when it does not open or this device has no history key yet.
+    /// `plaintext` sealed to a sibling's history key under `ciphersuite` for
+    /// `context`, or `Ok(None)` when that key is not one HPKE under
+    /// `ciphersuite` can seal to.
+    pub fn seal_history_for_ciphersuite(
+        &self,
+        recipient_public_key: &[u8],
+        context: &[u8],
+        plaintext: &[u8],
+        ciphersuite: Ciphersuite,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        Ok(seal_history(
+            &self.crypto,
+            ciphersuite,
+            recipient_public_key,
+            context,
+            plaintext,
+        ))
+    }
+
+    /// `sealed` opened with this device's history key under `self.ciphersuite`
+    /// for `context`, or `None` when it does not open or this device has no
+    /// history key yet.
     pub fn open_history(
         &self,
         context: &[u8],
         sealed: &[u8],
     ) -> Result<Option<SecretBytes>, EngineError> {
-        let Some(key) = self.stored_history_key()? else {
+        self.open_history_for_ciphersuite(context, sealed, self.ciphersuite)
+    }
+
+    /// `sealed` opened with this device's history key under `ciphersuite` for
+    /// `context`, or `Ok(None)` when it does not open or this device has no
+    /// history key for `ciphersuite` yet.
+    pub fn open_history_for_ciphersuite(
+        &self,
+        context: &[u8],
+        sealed: &[u8],
+        ciphersuite: Ciphersuite,
+    ) -> Result<Option<SecretBytes>, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let Some(key) = self.stored_history_key(ciphersuite)? else {
             return Ok(None);
         };
         Ok(open_history(
             &self.crypto,
-            self.ciphersuite,
+            ciphersuite,
             &key.private_key,
             context,
             sealed,
         ))
     }
 
-    fn stored_history_key(&self) -> Result<Option<AccountDeviceHistoryKey>, EngineError> {
+    fn stored_history_key(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<Option<AccountDeviceHistoryKey>, EngineError> {
         let Some(key) = self
             .storage
-            .account_device_history_key(self.identity.self_id(), u16::from(self.ciphersuite))?
+            .account_device_history_key(self.identity.self_id(), u16::from(ciphersuite))?
         else {
             return Ok(None);
         };
-        self.check_history_key_ciphersuite(&key)?;
+        self.check_history_key_ciphersuite(&key, ciphersuite)?;
         Ok(Some(key))
     }
 
     fn check_history_key_ciphersuite(
         &self,
         key: &AccountDeviceHistoryKey,
+        ciphersuite: Ciphersuite,
     ) -> Result<(), EngineError> {
-        if key.ciphersuite == u16::from(self.ciphersuite) {
+        if key.ciphersuite == u16::from(ciphersuite) {
             Ok(())
         } else {
             Err(EngineError::UnsupportedCiphersuite {
                 got: key.ciphersuite,
-                required: u16::from(self.ciphersuite),
+                required: u16::from(ciphersuite),
             })
         }
     }
@@ -475,7 +523,7 @@ mod tests {
             private_key: vec![2; 32].into(),
         };
         assert!(matches!(
-            engine.check_history_key_ciphersuite(&bad_row),
+            engine.check_history_key_ciphersuite(&bad_row, DEFAULT_CIPHERSUITE),
             Err(EngineError::UnsupportedCiphersuite {
                 got: 3,
                 required: 1

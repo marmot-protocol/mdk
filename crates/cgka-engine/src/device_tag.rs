@@ -3,10 +3,10 @@
 //! belongs to.
 //!
 //! The wire structures live in `cgka_traits::app_components`. A tag is signed
-//! under the device group's ciphersuite. MDK builds every group under
-//! `DEFAULT_CIPHERSUITE` (`0x0001`), so tags are Ed25519; another ciphersuite
-//! would need its signature scheme passed in here. A tag never makes anything
-//! invalid: reading one that does not decode, open or verify gives
+//! under the device group's ciphersuite (`device-tag-v1` supports Ed25519
+//! device groups; non-Ed25519 device groups remain untagged until a successor
+//! device-tag version lands). A tag never makes anything invalid: reading one
+//! that does not decode, open or verify gives
 //! [`DeviceTagClaim::Unclaimed`], never an error.
 //!
 //! This device signs its tags with its MLS signature key, so the roster's
@@ -35,11 +35,12 @@ use cgka_traits::types::GroupId;
 use openmls::group::{MlsGroup, StagedCommit};
 use openmls::messages::proposals::Proposal;
 use openmls::prelude::LeafNode;
+#[cfg(test)]
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::random::OpenMlsRand;
 use openmls_traits::signatures::Signer;
-use openmls_traits::types::{AeadType, SignatureScheme};
+use openmls_traits::types::{AeadType, Ciphersuite, SignatureScheme};
 use std::sync::LazyLock;
 
 /// `SignWithLabel`'s label for "Marmot DeviceTag" (RFC 9420, section 5.1.2).
@@ -114,20 +115,34 @@ fn seal_with_nonce(
 pub(crate) struct OwnDeviceTag {
     roster: DeviceRosterV1,
     slot: DeviceSlotId,
+    tag_ciphersuite: Ciphersuite,
 }
 
 impl OwnDeviceTag {
     /// The entry at `own_slot` in `roster`, once it carries
-    /// `own_signature_key`; `None` while it does not, even if another entry
-    /// does.
+    /// `own_signature_key` under an Ed25519 device-group suite; `None` while
+    /// it does not, even if another entry does.
     pub(crate) fn find(
         roster: DeviceRosterV1,
         own_slot: Option<DeviceSlotId>,
+        tag_ciphersuite: Ciphersuite,
         own_signature_key: &[u8],
     ) -> Option<Self> {
+        if tag_ciphersuite.signature_algorithm() != SignatureScheme::ED25519 {
+            return None;
+        }
         let slot = own_slot?;
         let entry_key = roster.devices.get(&slot)?.tag_signature_key.as_deref();
-        (entry_key == Some(own_signature_key)).then_some(Self { roster, slot })
+        (entry_key == Some(own_signature_key)).then_some(Self {
+            roster,
+            slot,
+            tag_ciphersuite,
+        })
+    }
+
+    /// The device group's ciphersuite whose MLS key signs tags.
+    pub(crate) fn tag_ciphersuite(&self) -> Ciphersuite {
+        self.tag_ciphersuite
     }
 
     /// The device group's current roster this entry was read from.
@@ -155,23 +170,38 @@ impl OwnDeviceTag {
         committed_or_founded(leaf, &self.roster, &self.slot)
     }
 
-    /// A fresh tag for a leaf signed by `signer`, this device's MLS signer.
-    pub(crate) fn seal<C: OpenMlsCrypto + OpenMlsRand>(
+    /// A fresh tag for a leaf carrying `leaf_signature_key`, signed by
+    /// `tag_signer` from this device's device group.
+    pub(crate) fn seal_for_leaf<C: OpenMlsCrypto + OpenMlsRand>(
         &self,
         crypto: &C,
-        signer: &SignatureKeyPair,
+        tag_signer: &impl Signer,
+        leaf_signature_key: &[u8],
     ) -> Result<Vec<u8>, EngineError> {
         seal_device_tag(
             crypto,
             &self.roster.leaf_tag_key,
             &self.slot,
-            signer,
-            signer.public(),
+            tag_signer,
+            leaf_signature_key,
         )
     }
 }
 
 impl<S: StorageProvider> Engine<S> {
+    /// Seal a device tag from `own` (authenticated by the device group's key)
+    /// for a leaf or KeyPackage whose MLS signature key is `leaf_ciphersuite`'s.
+    pub(crate) fn seal_own_device_tag_for_ciphersuite(
+        &self,
+        own: &OwnDeviceTag,
+        leaf_ciphersuite: Ciphersuite,
+    ) -> Result<Vec<u8>, EngineError> {
+        let tag_signer = self.signer_for_ciphersuite(own.tag_ciphersuite())?;
+        let leaf_signature_key = self
+            .signer_key_pair_for_ciphersuite(leaf_ciphersuite)?
+            .public();
+        own.seal_for_leaf(&self.crypto, &tag_signer, leaf_signature_key)
+    }
     /// Tag this device's KeyPackages and own leaves from the roster of
     /// `group_id`, its device group, or stop tagging with `None`. The host
     /// names a device group only once it trusts it: holding the account key
@@ -228,7 +258,7 @@ impl<S: StorageProvider> Engine<S> {
                     "the device group did not load; building untagged"
                 );
             })?;
-        let own_slot = own_device_slot(storage, self.ciphersuite)?;
+        let own_slot = own_device_slot(storage, device_group.ciphersuite())?;
         Ok(self
             .own_device_tag_after(&device_group, &[], own_slot)
             .filter(|own| {
@@ -269,7 +299,9 @@ impl<S: StorageProvider> Engine<S> {
                 .ok()??;
         }
         let roster = decode_device_roster_v1(&roster).ok()?;
-        OwnDeviceTag::find(roster, own_slot, self.identity.signer().public())
+        let suite = device_group.ciphersuite();
+        let own_key = self.identity.signer_for_ciphersuite(suite)?.public();
+        OwnDeviceTag::find(roster, own_slot, suite, own_key)
     }
 
     /// This device's first own Commit in a device group other than the named
@@ -294,7 +326,7 @@ impl<S: StorageProvider> Engine<S> {
         if !matches!(crate::engine::add_leaf_lifetime(leaf), Ok(Some(_))) {
             return None;
         }
-        let own_slot = own_device_slot(self.storage.as_ref(), self.ciphersuite)
+        let own_slot = own_device_slot(self.storage.as_ref(), group.ciphersuite())
             .ok()
             .flatten();
         self.own_device_tag_after(group, proposals, own_slot)
@@ -316,7 +348,7 @@ impl<S: StorageProvider> Engine<S> {
             .as_ref()
             .is_some_and(|group_id| group_id.as_slice() == mls_group.group_id().as_slice());
         let own = if in_device_group {
-            let own_slot = own_device_slot(self.storage.as_ref(), self.ciphersuite)
+            let own_slot = own_device_slot(self.storage.as_ref(), mls_group.ciphersuite())
                 .ok()
                 .flatten();
             self.own_device_tag_after(mls_group, proposals, own_slot)
@@ -882,21 +914,45 @@ mod tests {
         let signer = tag_signer();
         let mut roster = roster_with_device(Some(tag_public_key()));
         roster.devices.insert([0x12; 32], DeviceEntryV1::default());
-        let own = OwnDeviceTag::find(roster.clone(), Some(SLOT), signer.public()).unwrap();
+        let own = OwnDeviceTag::find(
+            roster.clone(),
+            Some(SLOT),
+            crate::DEFAULT_CIPHERSUITE,
+            signer.public(),
+        )
+        .unwrap();
         assert_eq!(own.slot, SLOT);
         // Its MLS key signs the tag and is also the leaf's signature key.
-        let tag = own.seal(&new_crypto(), &signer).unwrap();
+        let tag = own
+            .seal_for_leaf(&new_crypto(), &signer, signer.public())
+            .unwrap();
         assert_eq!(
             read_entry(&tag, signer.public(), &roster),
             DeviceTagClaim::Device(SLOT)
         );
         assert!(
-            OwnDeviceTag::find(roster_with_device(None), Some(SLOT), signer.public()).is_none()
+            OwnDeviceTag::find(
+                roster_with_device(None),
+                Some(SLOT),
+                crate::DEFAULT_CIPHERSUITE,
+                signer.public()
+            )
+            .is_none()
         );
         // Another entry carrying its key is not its own, and neither is any
         // entry while it has no slot.
-        assert!(OwnDeviceTag::find(roster.clone(), Some([0x12; 32]), signer.public()).is_none());
-        assert!(OwnDeviceTag::find(roster, None, signer.public()).is_none());
+        assert!(
+            OwnDeviceTag::find(
+                roster.clone(),
+                Some([0x12; 32]),
+                crate::DEFAULT_CIPHERSUITE,
+                signer.public()
+            )
+            .is_none()
+        );
+        assert!(
+            OwnDeviceTag::find(roster, None, crate::DEFAULT_CIPHERSUITE, signer.public()).is_none()
+        );
     }
 
     #[test]

@@ -249,20 +249,26 @@ impl<S: StorageProvider> Engine<S> {
         slot: DeviceSlotId,
         expected: DeviceEntryV1,
     ) -> Result<SendResult, EngineError> {
-        let valid = crate::device_tag::own_device_slot(self.storage.as_ref(), self.ciphersuite)?
-            == Some(slot)
-            && self.with_mls_group(&group_id, |group| {
-                let Some(roster) = crate::app_components::device_roster_of_group(group) else {
-                    return Ok(false);
-                };
-                Ok(crate::app_components::group_requires_device_roster(group)?
-                    && roster.devices.get(&slot) == Some(&expected)
-                    && expected.tag_signature_key.as_deref()
-                        == Some(self.identity.signer().public())
-                    && group.own_leaf_node().is_some_and(|leaf| {
-                        leaf.signature_key().as_slice() == self.identity.signer().public()
-                    }))
-            })?;
+        let valid = self.with_mls_group(&group_id, |group| {
+            let group_ciphersuite = group.ciphersuite();
+            if crate::device_tag::own_device_slot(self.storage.as_ref(), group_ciphersuite)?
+                != Some(slot)
+            {
+                return Ok(false);
+            }
+            let own_key = self
+                .signer_key_pair_for_ciphersuite(group_ciphersuite)?
+                .public();
+            let Some(roster) = crate::app_components::device_roster_of_group(group) else {
+                return Ok(false);
+            };
+            Ok(crate::app_components::group_requires_device_roster(group)?
+                && roster.devices.get(&slot) == Some(&expected)
+                && expected.tag_signature_key.as_deref() == Some(own_key)
+                && group
+                    .own_leaf_node()
+                    .is_some_and(|leaf| leaf.signature_key().as_slice() == own_key))
+        })?;
         if !valid {
             return Err(EngineError::DeviceEntryChanged { group_id });
         }
@@ -537,10 +543,15 @@ impl<S: StorageProvider> Engine<S> {
                             group_id: group_id.clone(),
                         }
                     })?;
+                let group_ciphersuite = mls_group.ciphersuite();
+                let own_key = self
+                    .signer_key_pair_for_ciphersuite(group_ciphersuite)?
+                    .public();
                 let own = crate::device_tag::OwnDeviceTag::find(
                     roster,
                     Some(slot),
-                    self.identity.signer().public(),
+                    group_ciphersuite,
+                    own_key,
                 )
                 .ok_or_else(|| EngineError::DeviceEntryChanged {
                     group_id: group_id.clone(),
@@ -554,7 +565,7 @@ impl<S: StorageProvider> Engine<S> {
                 let parameters = if own.reads_as_own(leaf) {
                     openmls::prelude::LeafNodeParameters::default()
                 } else {
-                    let tag = own.seal(&self.crypto, self.identity.signer())?;
+                    let tag = self.seal_own_device_tag_for_ciphersuite(&own, group_ciphersuite)?;
                     // Keep the current support list and every unrelated leaf
                     // field; this is not an ordinary capability refresh.
                     let advertised = crate::app_components::app_components_of_leaf(leaf)?;
@@ -596,7 +607,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         crate::app_components::validate_current_profile_invariants_for_staged_commit(
             &mls_group,
@@ -763,6 +774,7 @@ impl<S: StorageProvider> Engine<S> {
             Some(parameters) => parameters,
             None => self.own_commit_leaf_parameters(mls_group, &proposals)?,
         };
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
         let mut builder = mls_group
             .commit_builder()
             .consume_proposal_store(consume_pending)
@@ -787,7 +799,7 @@ impl<S: StorageProvider> Engine<S> {
             .build(
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::rand(provider),
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(provider),
-                self.identity.signer(),
+                &signer,
                 |_| true,
             )
             .map_err(|e| EngineError::Backend(format!("{context} build: {e:?}")))?

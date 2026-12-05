@@ -12,8 +12,9 @@ impl<S: cgka_traits::StorageProvider> crate::engine::Engine<S> {
         &self,
         group: &openmls::group::MlsGroup,
     ) -> Result<[u8; 32], EngineError> {
+        let signer = self.signer_for_ciphersuite(group.ciphersuite())?;
         let info = group
-            .export_group_info(&self.crypto, self.identity.signer(), false)
+            .export_group_info(&self.crypto, &signer, false)
             .map_err(|_| EngineError::Serialize("invitation context export".into()))?;
         let openmls::prelude::MlsMessageBodyOut::GroupInfo(info) = info.body() else {
             return Err(EngineError::Serialize("invitation context export".into()));

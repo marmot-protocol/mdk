@@ -317,12 +317,8 @@ impl<S: StorageProvider> Engine<S> {
             .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))
     }
 
-    /// Atomically generate a private KeyPackage bundle and persist the
-    /// replacement lifecycle intent that owns it.
-    ///
-    /// The replacement is due for its own refresh `refresh_after_secs` after
-    /// `authored_created_at`, its publication time, or at its `not_after` if
-    /// that is earlier.
+    /// Atomically generate a private KeyPackage bundle under `self.ciphersuite`
+    /// and persist the replacement lifecycle intent that owns it.
     pub fn stage_key_package_replacement(
         &mut self,
         state: &mut KeyPackageLifecycleState,
@@ -330,8 +326,32 @@ impl<S: StorageProvider> Engine<S> {
         refresh_after_secs: u64,
         targets: Vec<TransportFanoutTarget>,
     ) -> Result<KeyPackage, EngineError> {
+        self.stage_key_package_replacement_for_ciphersuite(
+            state,
+            authored_created_at,
+            refresh_after_secs,
+            targets,
+            self.ciphersuite,
+        )
+    }
+
+    /// Atomically generate a private KeyPackage bundle under `ciphersuite` and
+    /// persist the replacement lifecycle intent that owns it.
+    ///
+    /// The replacement is due for its own refresh `refresh_after_secs` after
+    /// `authored_created_at`, its publication time, or at its `not_after` if
+    /// that is earlier.
+    pub fn stage_key_package_replacement_for_ciphersuite(
+        &mut self,
+        state: &mut KeyPackageLifecycleState,
+        authored_created_at: Timestamp,
+        refresh_after_secs: u64,
+        targets: Vec<TransportFanoutTarget>,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<KeyPackage, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
         let (staged, key_package) = self.storage.with_transaction(|storage| {
-            let key_package = self.build_fresh_key_package(storage)?;
+            let key_package = self.build_fresh_key_package_for_ciphersuite(storage, ciphersuite)?;
             let metadata = crate::key_package::key_package_metadata(&key_package)?;
             let mut staged = state.clone();
             // An older pending artifact may have reached a relay even without
@@ -376,21 +396,33 @@ impl<S: StorageProvider> Engine<S> {
             storage
                 .maintenance_storage()
                 .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?
-                .put_key_package_lifecycle(u16::from(self.ciphersuite), &staged)?;
+                .put_key_package_lifecycle(u16::from(ciphersuite), &staged)?;
             Ok::<_, EngineError>((staged, key_package))
         })?;
         *state = staged;
         Ok(key_package)
     }
 
-    /// Atomically update lifecycle authority and retire a prior private init
-    /// key. The network acknowledgement must happen before callers invoke this
-    /// method.
+    /// Atomically update lifecycle authority under `self.ciphersuite` and
+    /// retire a prior private init key.
     pub fn promote_key_package_lifecycle(
         &mut self,
         retired: &[KeyPackage],
         state: &KeyPackageLifecycleState,
     ) -> Result<(), EngineError> {
+        self.promote_key_package_lifecycle_for_ciphersuite(retired, state, self.ciphersuite)
+    }
+
+    /// Atomically update lifecycle authority under `ciphersuite` and retire a
+    /// prior private init key. The network acknowledgement must happen before
+    /// callers invoke this method.
+    pub fn promote_key_package_lifecycle_for_ciphersuite(
+        &mut self,
+        retired: &[KeyPackage],
+        state: &KeyPackageLifecycleState,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<(), EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
         self.storage.with_transaction(|storage| {
             for previous in retired {
                 let msg =
@@ -422,7 +454,7 @@ impl<S: StorageProvider> Engine<S> {
             storage
                 .maintenance_storage()
                 .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?
-                .put_key_package_lifecycle(u16::from(self.ciphersuite), state)?;
+                .put_key_package_lifecycle(u16::from(ciphersuite), state)?;
             Ok::<_, EngineError>(())
         })
     }
@@ -546,6 +578,16 @@ impl<S: StorageProvider> Engine<S> {
         recovery: &cgka_traits::group_recovery::GroupMemberRecovery,
     ) -> Result<openmls::prelude::KeyPackage, EngineError> {
         use openmls_traits::crypto::OpenMlsCrypto as _;
+        use openmls_traits::types::SignatureScheme;
+        let group_ciphersuite = group.ciphersuite();
+        let signature_scheme = group_ciphersuite.signature_algorithm();
+        let sig_len_ok = if signature_scheme == SignatureScheme::ED25519 {
+            recovery.device_signature.len() == 64
+        } else {
+            !recovery.device_signature.is_empty()
+                && recovery.device_signature.len()
+                    <= cgka_traits::group_recovery::MAX_GROUP_RECOVERY_SIGNATURE_BYTES
+        };
         let source = &recovery.source;
         let mismatch = || EngineError::GroupRecoverySourceMismatch {
             group_id: group_id.clone(),
@@ -557,13 +599,16 @@ impl<S: StorageProvider> Engine<S> {
             &source.device_key_hash,
         )? != *source
             || recovery.expires_at <= self.wall_clock.now().0
-            || recovery.device_signature.len() != 64
+            || !sig_len_ok
         {
             return Err(mismatch());
         }
         let parsed = self
             .parse_group_key_package(&recovery.key_package, profile, required)
             .map_err(|_| mismatch())?;
+        if parsed.ciphersuite() != group_ciphersuite {
+            return Err(mismatch());
+        }
         let package_hash: [u8; 32] =
             Sha256::digest(parsed.leaf_node().signature_key().as_slice()).into();
         if crate::identity::validated_member_id_of_leaf(parsed.leaf_node())? != recovery.member
@@ -585,7 +630,7 @@ impl<S: StorageProvider> Engine<S> {
             .ok_or_else(mismatch)?;
         self.crypto
             .verify_signature(
-                self.ciphersuite.signature_algorithm(),
+                signature_scheme,
                 &payload,
                 &target.signature_key,
                 &recovery.device_signature,
@@ -667,10 +712,19 @@ impl<S: StorageProvider> Engine<S> {
             });
         };
         let parsed = self.parse_key_package(key_package)?;
-        let device_hash = self.own_recovery_key_hash(group_id)?;
+        let (device_hash, group_ciphersuite) = self.with_live_mls_group(group_id, |group| {
+            let leaf = group
+                .own_leaf_node()
+                .ok_or_else(|| EngineError::NotAMember {
+                    group_id: group_id.clone(),
+                })?;
+            let hash: [u8; 32] = Sha256::digest(leaf.signature_key().as_slice()).into();
+            Ok((hash, group.ciphersuite()))
+        })?;
         let package_hash: [u8; 32] =
             Sha256::digest(parsed.leaf_node().signature_key().as_slice()).into();
-        if source.device_key_hash != device_hash
+        if parsed.ciphersuite() != group_ciphersuite
+            || source.device_key_hash != device_hash
             || package_hash != device_hash
             || key_package.protocol_profile != record.protocol_profile
             || crate::identity::validated_member_id_of_leaf(parsed.leaf_node())?
@@ -689,8 +743,7 @@ impl<S: StorageProvider> Engine<S> {
             key_package,
         )
         .map_err(EngineError::Peeler)?;
-        self.identity
-            .signer()
+        self.signer_for_ciphersuite(group_ciphersuite)?
             .sign(&signed)
             .map_err(|error| EngineError::Backend(format!("recovery signature: {error:?}")))
     }

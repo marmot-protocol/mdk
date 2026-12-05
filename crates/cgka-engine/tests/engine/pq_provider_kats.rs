@@ -495,6 +495,8 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .unwrap()
         .unwrap();
     assert_eq!(mls_group.ciphersuite(), DEFAULT_CIPHERSUITE);
+    assert_eq!(engine.supported_ciphersuites(), &[DEFAULT_CIPHERSUITE]);
+    #[cfg(not(feature = "pq-ciphersuites-experimental"))]
     for pq_suite in PQ_CIPHERSUITES {
         let rejected = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
             .identity(valid_identity(b"pq-gate-reject"))
@@ -507,7 +509,21 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
                 rejected,
                 Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(pq_suite)
             ),
-            "EngineBuilder must reject PQ ciphersuite {pq_suite:?} in production"
+            "EngineBuilder must reject PQ ciphersuite {pq_suite:?} when pq-ciphersuites-experimental is off"
+        );
+        let rejected_multi =
+            EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+                .identity(valid_identity(b"pq-gate-reject"))
+                .account_identity_proof_signer(support::proof_signer(b"pq-gate-reject"))
+                .peeler(Box::new(support::epoch_sealed_peeler::EpochSealedPeeler))
+                .supported_ciphersuites([DEFAULT_CIPHERSUITE, pq_suite])
+                .build();
+        assert!(
+            matches!(
+                rejected_multi,
+                Err(EngineError::UnsupportedCiphersuite { got, .. }) if got == u16::from(pq_suite)
+            ),
+            "EngineBuilder::supported_ciphersuites must reject {pq_suite:?} when pq-ciphersuites-experimental is off"
         );
     }
 
@@ -646,8 +662,12 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         .await
         .expect_err("production create_group must reject an otherwise admissible PQ KeyPackage");
     assert!(
-        matches!(create_err, EngineError::Backend(ref msg) if msg.starts_with("add_members:") && msg.contains("InvalidAddProposalCiphersuiteOrVersion")),
-        "expected add_members InvalidAddProposalCiphersuiteOrVersion on PQ invitee, got {create_err:?}"
+        matches!(
+            create_err,
+            EngineError::UnsupportedCiphersuite { got, required }
+                if got == u16::from(pq_suite) && required == u16::from(DEFAULT_CIPHERSUITE)
+        ),
+        "expected UnsupportedCiphersuite on PQ invitee, got {create_err:?}"
     );
     assert_eq!(storage.list_groups().unwrap(), vec![group_id.clone()]);
 
@@ -690,10 +710,14 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     );
     let welcome_err = support::raw_inbox::join_raw(&mut engine, pq_welcome_msg)
         .await
-        .expect_err("production engine must reject an inbound PQ Welcome");
+        .expect_err("default [0x0001] engine must reject an inbound PQ Welcome");
     assert!(
-        matches!(welcome_err, EngineError::MissingWelcomeKeyPackage),
-        "expected MissingWelcomeKeyPackage because engine only stores 0x0001 KeyPackages, got {welcome_err:?}"
+        matches!(
+            welcome_err,
+            EngineError::UnsupportedCiphersuite { got, required }
+                if got == u16::from(pq_suite) && required == u16::from(DEFAULT_CIPHERSUITE)
+        ),
+        "expected UnsupportedCiphersuite on default [0x0001] engine receiving {pq_suite:?}, got {welcome_err:?}"
     );
     assert_eq!(storage.list_groups().unwrap(), vec![group_id]);
 }

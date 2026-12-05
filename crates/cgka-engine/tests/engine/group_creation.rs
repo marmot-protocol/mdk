@@ -845,15 +845,16 @@ async fn invite_path_validates_proof_against_key_package_ciphersuite() {
             initial_admins: vec![],
         })
         .await
-        .expect_err("the fixture does not advertise all required capabilities");
+        .expect_err("the alternate-suite KeyPackage must be rejected at ciphersuite admission");
 
     assert!(
         matches!(
             &error,
-            EngineError::MissingRequiredCapabilities { required, had }
-                if required.proposals.contains(&10) && !had.proposals.contains(&10)
+            EngineError::UnsupportedCiphersuite { got, required }
+                if *got == u16::from(alternate_suite)
+                    && *required == u16::from(cgka_engine::DEFAULT_CIPHERSUITE)
         ),
-        "the valid alternate-suite proof reaches capability admission: {error:?}"
+        "the valid alternate-suite proof passes parse_key_package and reaches ciphersuite admission: {error:?}"
     );
 }
 

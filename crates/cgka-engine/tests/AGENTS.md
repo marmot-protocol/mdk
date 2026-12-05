@@ -23,7 +23,7 @@ cargo insta review
 
 ## Tier 2 — Engine integration tests (3 binaries)
 
-Consolidated into 3 integration harnesses: `engine/main.rs` (21 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
+Consolidated into 3 integration harnesses: `engine/main.rs` (22 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
 
 **What they prove:** real OpenMLS-backed engine behavior across one or more engine instances using a pass-through
 `MockPeeler`. Most files use in-memory `Engine<SqliteAccountStorage>` opened with `in_memory_for_test()`, which skips
@@ -301,9 +301,16 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   - **Owns:** Cross-provider PQ known-answer tests (`openmls_libcrux_crypto` vs `openmls_rust_crypto` across HPKE
     `X-Wing`/`ML-KEM-768`/`ML-KEM-1024`, `ML-DSA-44/65/87`, and MLS Welcome/Commit/Application round-trips on
     `0x0052`/`0x0051`/`0x0907`), the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
-    strict production `0x0001` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
+    strict default `[0x0001]` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
     `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds while normal production builds
     of `cgka-engine` and `marmot-uniffi` exclude it)
+
+- **File:** `engine/multi_suite.rs`
+  - **Owns:** Multi-suite `EngineBuilder::supported_ciphersuites` opt-in, strict laziness on default `[0x0001]` builds,
+    `pq-ciphersuites-experimental` gating, concurrent `0x0001` + PQ group/KeyPackage/history-key lifecycle persistence
+    across encrypted SQLite restart (including both inline and `join_welcome_with_ratchet_tree` PQ joins and
+    `device-tag-v1` coexistence), and unconfigured-suite refusals without consuming KeyPackages or poisoning
+    `WelcomeContentId` (`#3974` Phase A2)
 
 - **File:** `crash_recovery_sqlite.rs`
   - **Owns:** Debug-feature-gated subprocess-kill coverage at retained-anchor rewind and historical-apply transaction
