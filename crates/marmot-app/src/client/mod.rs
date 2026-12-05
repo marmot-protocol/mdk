@@ -1058,6 +1058,11 @@ pub struct AppClient {
     /// client just opened, ending any link in progress. The same seams drain
     /// it into one `DeviceLinkChanged`.
     pub(crate) device_link_changed: bool,
+    /// The incoming link activity hosts read with `device_link_activity`
+    /// changed, or the client just opened. Drained into one
+    /// `DeviceLinkActivityChanged`, before a pairing drive waits on its
+    /// outbox when that drive can publish early.
+    pub(crate) device_link_activity_changed: bool,
     pub(crate) link_chat_progress: Box<link_chat_progress::LinkChatProgressState>,
     /// The client just opened, so the device-group seams announce
     /// `ChatHistoryImportsChanged` once whatever the answer (mdk#2628 4.2d).

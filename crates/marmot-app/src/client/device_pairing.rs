@@ -21,7 +21,6 @@
 //! ([`crate::MarmotAppConfig::device_groups`]).
 
 use super::AppClient;
-use crate::AppError;
 
 mod live;
 pub(crate) use live::{DevicePairing, PairingInbox};
@@ -137,6 +136,59 @@ pub enum DeviceLinkPromptState {
     Ended {
         reason: DeviceLinkEndReason,
     },
+}
+
+/// One observed incoming link request, without a comparison code or roster identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceLinkAttempt {
+    /// Opaque, local to the account worker's lifetime. Use to deduplicate notices.
+    pub attempt_id: String,
+    /// When this device read the request, in Unix seconds by its own clock.
+    /// The sender's timestamp is not used, so a delayed request still shows
+    /// when it arrived here.
+    pub received_at: u64,
+    pub state: DeviceLinkAttemptState,
+}
+
+/// Activity a host can display without participating in the pairing exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceLinkAttemptState {
+    /// Waiting for the code comparison or the user's choice.
+    Pending,
+    /// A device chose to link it, or added it to the device group, but the
+    /// new device has not yet joined and made its first change there. The
+    /// link can still fail.
+    Linking,
+    /// The new device joined the device group and made its first change there.
+    Linked,
+    /// The new device can't join, or the account has no free device slot.
+    CannotLink,
+    Ended {
+        reason: DeviceLinkEndReason,
+    },
+}
+
+impl DeviceLinkAttemptState {
+    /// The passive state of a prompt showing `state`. `link_made` says the
+    /// device group shows the prompt's device joined and committed since its
+    /// Add, the criterion that settles a link this device made.
+    pub(crate) fn of_prompt(state: &DeviceLinkPromptState, link_made: bool) -> Self {
+        match state {
+            DeviceLinkPromptState::Preparing
+            | DeviceLinkPromptState::Comparing { .. }
+            | DeviceLinkPromptState::CompetingRequests
+            | DeviceLinkPromptState::RateLimited { .. } => Self::Pending,
+            DeviceLinkPromptState::Linking => Self::Linking,
+            DeviceLinkPromptState::Linked => Self::Linked,
+            // Another device's Add alone is not a completed link.
+            DeviceLinkPromptState::AddedElsewhere { .. } if link_made => Self::Linked,
+            DeviceLinkPromptState::AddedElsewhere { .. } => Self::Linking,
+            DeviceLinkPromptState::CannotLink { .. } | DeviceLinkPromptState::TooManyDevices => {
+                Self::CannotLink
+            }
+            DeviceLinkPromptState::Ended { reason } => Self::Ended { reason: *reason },
+        }
+    }
 }
 
 /// What Link device sets for the new device.
@@ -293,11 +345,17 @@ pub enum DeviceLinkOp {
 
 impl AppClient {
     /// Apply `op` and return linking as this device now shows it.
+    #[cfg(all(test, feature = "test-policy-overrides"))]
     pub(crate) async fn device_link(
         &mut self,
         op: DeviceLinkOp,
-    ) -> Result<DeviceLinkSnapshot, AppError> {
-        self.device_link_live(op).await
+    ) -> Result<DeviceLinkSnapshot, crate::AppError> {
+        self.device_link_live(op, None).await
+    }
+
+    #[cfg(all(test, feature = "test-policy-overrides"))]
+    pub(crate) async fn drive_device_pairing(&mut self) {
+        self.drive_device_pairing_with_notifications(None).await;
     }
 
     /// Move linking on: read the pairing messages the Welcome peeler split
@@ -305,11 +363,15 @@ impl AppClient {
     /// decide the links this device made, and nudge this device's first
     /// commit in a device group it joined. The worker calls it after each delivery and
     /// on its maintenance tick.
-    pub(crate) async fn drive_device_pairing(&mut self) {
+    pub(crate) async fn drive_device_pairing_with_notifications(
+        &mut self,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) {
         // A device signing out sends only what its sign-out has left
         // (mdk#2628 D67).
         if !self.signing_out() {
-            self.drive_device_pairing_live().await;
+            self.drive_device_pairing_live(crate::unix_now_seconds(), publish_before_outbox)
+                .await;
         }
     }
 
@@ -380,5 +442,11 @@ impl AppClient {
     /// while device groups are off.
     pub(crate) fn take_device_link_changed(&mut self) -> bool {
         std::mem::take(&mut self.device_link_changed) && self.app.device_groups_enabled()
+    }
+
+    /// Whether to announce `DeviceLinkActivityChanged`, clearing the flag.
+    /// Never while device groups are off.
+    pub(crate) fn take_device_link_activity_changed(&mut self) -> bool {
+        std::mem::take(&mut self.device_link_activity_changed) && self.app.device_groups_enabled()
     }
 }

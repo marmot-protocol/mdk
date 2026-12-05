@@ -188,6 +188,15 @@ pub enum MarmotEventFfi {
         account_id_hex: String,
         account_label: String,
     },
+    /// Incoming link activity changed: re-read `device_link_activity`. Fires
+    /// as soon as the worker has the new activity, before it waits on an
+    /// external signer or relay to send its pairing reply, and once each
+    /// time the account's worker opens or reconnects. Carries no device,
+    /// session or group identities.
+    DeviceLinkActivityChanged {
+        account_id_hex: String,
+        account_label: String,
+    },
     /// `chat_history_imports` answers differently; re-read it. Fires when a
     /// held chat's delivery from another of this account's devices arrives,
     /// is imported, first fails to fetch, or goes; when imported rows go, as
@@ -649,6 +658,13 @@ impl From<MarmotAppEvent> for MarmotEventFfi {
                 account_id_hex,
                 account_label,
             } => Self::DeviceLinkChanged {
+                account_id_hex,
+                account_label,
+            },
+            MarmotAppEvent::DeviceLinkActivityChanged {
+                account_id_hex,
+                account_label,
+            } => Self::DeviceLinkActivityChanged {
                 account_id_hex,
                 account_label,
             },
@@ -1223,6 +1239,7 @@ mod tests {
         notice!(UnrecognizedSignInsChanged);
         notice!(CompromiseWarningChanged);
         notice!(DeviceLinkChanged);
+        notice!(DeviceLinkActivityChanged);
         notice!(ChatHistoryImportsChanged);
         notice!(DeviceUnlinked);
         assert!(
