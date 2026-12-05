@@ -84,7 +84,7 @@ cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }
 transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
-criterion = { workspace = true, features = ["async_tokio"] }
+criterion.workspace = true
 fs4.workspace = true
 media-store = { workspace = true, features = ["catalog-conformance", "test-support"] }
 nostr-directory = { workspace = true, features = ["test-support"] }
