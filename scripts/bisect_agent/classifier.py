@@ -650,14 +650,17 @@ def _contains_exact_test_token(text: str, token: str) -> bool:
     return pattern.search(text) is not None
 
 
-def _legacy_flaky_title_subject(title: str) -> str:
-    """Return the stripped test subject from a `Flaky: <subject>` title, or empty string."""
+def _legacy_flaky_title_name(title: str) -> str:
+    """Return the test name a `Flaky: <name> [description]` title opens with, or empty string.
+
+    The name may be in backticks. A subject opening with a path (`a::b`) or a
+    hyphenated word names no short test name.
+    """
     if not title.lower().startswith("flaky:"):
         return ""
     subject = title.split(":", 1)[1].strip()
-    if len(subject) >= 2 and subject[0] == "`" and subject[-1] == "`":
-        subject = subject[1:-1].strip()
-    return subject
+    name = re.match(r"`?([A-Za-z0-9_]+)(?![A-Za-z0-9_:/-])", subject)
+    return name.group(1) if name else ""
 
 
 def match_known_flake_issue(
@@ -668,9 +671,10 @@ def match_known_flake_issue(
     without substring false positives.
 
     Pass 1 matches a complete test identifier (boundary-delimited) in `title` or `body`
-    (supporting both `pkg::bin::test` and nextest/JUnit `pkg::bin test` forms).
-    Pass 2 falls back to legacy `Flaky: <short_name>` titles ONLY when the stripped title
-    subject equals the exact short name unambiguously (a single matching legacy issue).
+    (supporting `pkg::bin::test`, nextest/JUnit `pkg::bin test`, and the path without
+    its package, `bin::test`, which human-filed issues use).
+    Pass 2 falls back to human `Flaky: <short_name> [description]` titles ONLY when the
+    title opens with the exact short name unambiguously (a single matching issue).
     """
     if not failed_test:
         return None
@@ -681,6 +685,9 @@ def match_known_flake_issue(
     if "::" in failed_test:
         prefix, leaf = failed_test.rsplit("::", 1)
         full_tokens.append(f"{prefix} {leaf}")
+        _package, path = failed_test.split("::", 1)
+        if "::" in path:
+            full_tokens.append(path)
     else:
         leaf = failed_test
 
@@ -696,8 +703,7 @@ def match_known_flake_issue(
             continue
         if any(_contains_exact_test_token(title, tok) or _contains_exact_test_token(body, tok) for tok in full_tokens):
             return number
-        subject = _legacy_flaky_title_subject(title)
-        if subject and "::" not in subject and " " not in subject and subject == leaf:
+        if leaf and _legacy_flaky_title_name(title) == leaf:
             legacy_matches.append(number)
 
     if len(legacy_matches) == 1:
