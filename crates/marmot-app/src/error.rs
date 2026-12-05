@@ -204,11 +204,14 @@ pub enum AppError {
     GroupRemoved(String),
     /// The group may have moved past this device's local epoch and automatic
     /// epoch-gap recovery is still actively trying to catch it up. A commit
-    /// authored now could fork the group (mdk#2258). Retryable once recovery
-    /// clears the gap, gives up (parks or is dismissed), reaches its 24-hour
-    /// cap, or the local epoch moves past it. Or, after the user accepts that
-    /// risk during the active catch-up window, call
-    /// `acknowledge_group_catching_up` and retry.
+    /// authored now could fork the group (mdk#2258). The runtime's group
+    /// change waits up to 5 s for the group to catch up before it refuses
+    /// (mdk#2283), so this means the group is still behind after that wait.
+    /// An admin's leave or invite decline refuses at once, since it records
+    /// the departure before its gate. Retryable once recovery clears the gap,
+    /// gives up (parks or is dismissed), reaches its 24-hour cap, or the local
+    /// epoch moves past it. Or, after the user accepts that risk during the
+    /// active catch-up window, call `acknowledge_group_catching_up` and retry.
     #[error("group is still catching up on missed changes; try again once it has synced")]
     GroupCatchingUp(String),
     /// The group's last change has been owed to a group relay for over two
