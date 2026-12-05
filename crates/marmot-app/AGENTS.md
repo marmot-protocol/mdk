@@ -1568,7 +1568,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `history_recovery/epoch_stall.rs` (epoch-gap backfill detection), `history_recovery/epoch_backfill.rs` (the client's
   epoch-gap evidence: feeding the detector, arming and escalating backfill, retiring a terminal group's recovery)
   and `history_recovery/history_notices.rs`),
-  `invite_recovery.rs` (durable invitation recovery), `welcome_waves.rs` (Welcome waves: prepare on the writer, run
+  `invite_plans.rs` (durable size-driven batched invite planning, sequential single-batch progression, pre-batch rechecks, and worker/restart recovery, mdk#3516 PR 4; public view DTOs in root `invite_plans.rs`), `invite_recovery.rs` (durable invitation recovery), `welcome_waves.rs` (Welcome waves: prepare on the writer, run
   beside it, settle back on it, mdk#3466), `welcome_route_lookups.rs` (a route-less invitee's inbox lookup, begun and
   finished on the writer and run beside it, mdk#2261), `delivery_spill.rs` (worker side of the durable delivery spill),
   `audit_v5_app_update.rs` (bounded app-boundary audit rows), `sync/native_ingress.rs` (ordered native replay

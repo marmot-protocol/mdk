@@ -2744,6 +2744,12 @@ impl MarmotAppRuntime {
             .export_encrypted_secret_key(account_ref, passphrase, caller_context)
     }
 
+    /// Invite eligible accounts from `members` atomically in a single `Add` Commit.
+    ///
+    /// Preserves single-Commit atomic refusal semantics for callers that do not
+    /// consume durable [`AppInvitePlan`] outcomes (refusing oversized or
+    /// conflicted invites rather than partially completing). Use
+    /// [`Self::invite_members_with_plan`] for durable multi-batch execution.
     pub async fn invite_members(
         &self,
         account_ref: &str,
@@ -2760,6 +2766,9 @@ impl MarmotAppRuntime {
         .await
     }
 
+    /// Invite `members` and promote `initial_admins` atomically in a single
+    /// `Add` Commit. Use [`Self::invite_members_with_plan`] for durable
+    /// multi-batch execution and per-invitee execution failures.
     pub async fn invite_members_with_initial_admins(
         &self,
         account_ref: &str,
@@ -2770,6 +2779,32 @@ impl MarmotAppRuntime {
     ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
         self.accounts
             .invite_members_with_initial_admins(
+                account_ref,
+                group_id,
+                members,
+                initial_admins,
+                member_resolution,
+            )
+            .await
+    }
+
+    /// Invites members and returns any durable batched [`AppInvitePlan`]
+    /// created by the call alongside the ordinary [`GroupMemberResult`].
+    ///
+    /// On the single-Commit fast path, `plan` is `None`. When batching or
+    /// queueing behind an active plan produces a durable plan, `plan` carries
+    /// `plan_id` and per-invitee statuses so callers can correlate
+    /// `SendSummary::message_ids` and poll [`Self::invite_plan`].
+    pub async fn invite_members_with_plan(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        members: &[String],
+        initial_admins: &[String],
+        member_resolution: crate::MemberResolutionPolicy,
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        self.accounts
+            .invite_members_with_plan(
                 account_ref,
                 group_id,
                 members,
@@ -4869,6 +4904,25 @@ impl MarmotAppRuntime {
         group_id: Option<&GroupId>,
     ) -> Result<Vec<crate::InviteDelivery>, AppError> {
         self.accounts.invite_deliveries(account_ref, group_id).await
+    }
+
+    /// Durable batched invite plans for `group_id`, or all active durable
+    /// invite plans for `account_ref` when `group_id` is `None`.
+    pub async fn invite_plans(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppInvitePlan>, AppError> {
+        self.accounts.invite_plans(account_ref, group_id).await
+    }
+
+    /// Read one durable invite plan by `plan_id`.
+    pub async fn invite_plan(
+        &self,
+        account_ref: &str,
+        plan_id: &str,
+    ) -> Result<Option<crate::AppInvitePlan>, AppError> {
+        self.accounts.invite_plan(account_ref, plan_id).await
     }
 
     /// Re-publish a previously undelivered welcome (identified by its stored MLS

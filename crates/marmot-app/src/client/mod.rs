@@ -23,8 +23,8 @@ use cgka_traits::{
 use futures::StreamExt;
 use marmot_forensics::{AuditEventContext, ForensicRecorder as _};
 use marmot_session::{
-    AccountError, CompletedWelcomePublishTask, PreparedSessionSend, PreparedWelcomePublishTask,
-    PublishWork, SessionEffects, TransportRoutingPolicy,
+    AccountError, CompletedWelcomePublishTask, PreparedWelcomePublishTask, PublishWork,
+    SessionEffects, TransportRoutingPolicy,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -35,9 +35,8 @@ use transport_nostr_peeler::MarmotNostrSigner;
 use zeroize::Zeroizing;
 
 use crate::groups::{
-    GroupConfirmationProjection, accept_disposition_from_effects, add_group,
-    fail_if_publish_failed, publish_failure_error, send_summary_from_effects,
-    validate_group_profile,
+    GroupConfirmationProjection, add_group, fail_if_publish_failed, publish_failure_error,
+    send_summary_from_effects, validate_group_profile,
 };
 use crate::ids::{admin_pubkey_from_account_id_hex, admin_pubkey_from_member_id};
 use crate::media::{
@@ -97,6 +96,7 @@ pub(crate) use history_delivery::{HistoryFetchOutcome, HistoryUploadOutcome};
 pub(crate) mod history_recovery;
 mod invitation_decisions;
 use invitation_decisions::AccountLeaveReason;
+pub(crate) mod invite_plans;
 mod invite_recovery;
 mod link_chat_progress;
 pub(crate) mod linked_device_chats;
@@ -1272,6 +1272,8 @@ pub struct AppClient {
     /// Canonical create/invite work whose Welcome fanout has not run yet.
     /// The managed account worker replies first, then drives this delivery.
     pub(crate) unpublished_welcome_delivery: Option<Box<UnpublishedWelcomeDelivery>>,
+    pub(crate) detached_welcome_waves: bool,
+    pub(crate) invite_plan_wake_due: bool,
     /// Welcome waves started beside the writer that the account worker has
     /// not taken yet (`welcome_waves`).
     pub(crate) started_welcome_waves: Vec<welcome_waves::StartedWelcomeWave>,
@@ -1290,6 +1292,14 @@ pub struct AppClient {
     /// retry re-armed the pass and before any attempt could park it again.
     #[cfg(test)]
     pub(crate) fail_next_convergence_retry_advance: bool,
+    /// One-shot pre-batch failure hook for testing post-batch-1 error handling
+    /// inside durable batched invite plans.
+    #[cfg(test)]
+    pub(crate) test_fail_invite_plan_pre_batch_once: bool,
+    /// Repeating non-typed stage failure hook keyed by lowercase account hex
+    /// for testing bounded transient retries in durable invite plans.
+    #[cfg(test)]
+    pub(crate) test_fail_invite_plan_stage_for_account_hex: Option<String>,
     /// The full recovery seam ran, from any path, since the account worker
     /// last looked, and whether it left work; the worker's schedule re-arms
     /// from it (mdk#2923). The seam answers from the reads it already made.
@@ -3309,32 +3319,65 @@ impl AppClient {
         Ok(self.runtime.exporter_secret(group_id, label, length)?)
     }
 
+    /// Invite `member_refs` into `group_id`.
+    ///
+    /// Invite eligible accounts from `member_refs` atomically in a single
+    /// `Add` Commit without creating a durable batched plan.
+    ///
+    /// Because `GroupMemberResult<SendSummary>` cannot report per-batch
+    /// execution failures (such as per-invitee `EventTooLarge`) or return a
+    /// plan handle, invites whose `Add` Commit or inline Welcomes exceed relay
+    /// limits—or that arrive while a durable invite plan is already active for
+    /// `group_id`—refuse atomically rather than partially completing. Call
+    /// [`Self::invite_members_with_plan`] for durable multi-batch execution,
+    /// per-invitee failure reporting, and plan queueing.
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     pub async fn invite_members(
         &mut self,
         group_id: &GroupId,
         member_refs: &[&str],
     ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
-        let summary = self
-            .invite_members_with_optional_telemetry(
+        Ok(self
+            .invite_members_with_plan_optional_telemetry(
                 group_id,
                 member_refs,
                 &[],
                 crate::MemberResolutionPolicy::Partial,
+                false,
                 None,
             )
-            .await?;
-        // As the account worker does: only a published commit has Welcomes
-        // to send now (mdk#2726). The invite stands either way: an
-        // undelivered Welcome stays owed.
-        if summary.operation.as_ref().is_some_and(|operation| {
-            operation.accept_disposition == cgka_traits::SendAcceptDisposition::Published
-        }) {
-            let _ = self.drive_unpublished_welcome_delivery(None).await;
-        }
-        Ok(summary)
+            .await?
+            .result)
     }
 
+    /// Invite `member_refs` into `group_id`, returning both the
+    /// `GroupMemberResult<SendSummary>` and any created durable [`crate::AppInvitePlan`].
+    ///
+    /// Small invites whose single `Add` Commit and inline Welcomes fit relay
+    /// limits execute on the direct single-Commit path without creating an
+    /// invite plan row (`plan: None`). Larger, size-constrained, mixed-limit,
+    /// or queued invites persist a durable multi-batch plan (`plan: Some(...)`)
+    /// queryable via [`Self::invite_plans`] and [`Self::invite_plan`].
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+    pub async fn invite_members_with_plan(
+        &mut self,
+        group_id: &GroupId,
+        member_refs: &[&str],
+        initial_admin_refs: &[&str],
+        member_resolution: crate::MemberResolutionPolicy,
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        self.invite_members_with_plan_optional_telemetry(
+            group_id,
+            member_refs,
+            initial_admin_refs,
+            member_resolution,
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn invite_members_with_telemetry(
         &mut self,
         group_id: &GroupId,
@@ -3343,26 +3386,90 @@ impl AppClient {
         member_resolution: crate::MemberResolutionPolicy,
         telemetry: &PerformanceRecorder,
     ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
-        self.invite_members_with_optional_telemetry(
-            group_id,
-            member_refs,
-            initial_admin_refs,
-            member_resolution,
-            Some(telemetry),
-        )
-        .await
+        Ok(self
+            .invite_members_with_plan_optional_telemetry(
+                group_id,
+                member_refs,
+                initial_admin_refs,
+                member_resolution,
+                false,
+                Some(telemetry),
+            )
+            .await?
+            .result)
     }
 
-    async fn invite_members_with_optional_telemetry(
+    pub(crate) async fn invite_members_with_plan_with_telemetry(
         &mut self,
         group_id: &GroupId,
         member_refs: &[&str],
         initial_admin_refs: &[&str],
         member_resolution: crate::MemberResolutionPolicy,
+        telemetry: &PerformanceRecorder,
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        self.invite_members_with_plan_optional_telemetry(
+            group_id,
+            member_refs,
+            initial_admin_refs,
+            member_resolution,
+            true,
+            Some(telemetry),
+        )
+        .await
+    }
+
+    pub(crate) async fn invite_members_atomic_with_telemetry(
+        &mut self,
+        group_id: &GroupId,
+        member_refs: &[&str],
+        initial_admin_refs: &[&str],
+        member_resolution: crate::MemberResolutionPolicy,
+        telemetry: &PerformanceRecorder,
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        self.invite_members_with_plan_optional_telemetry(
+            group_id,
+            member_refs,
+            initial_admin_refs,
+            member_resolution,
+            false,
+            Some(telemetry),
+        )
+        .await
+    }
+
+    pub(crate) async fn invite_members_with_plan_optional_telemetry(
+        &mut self,
+        group_id: &GroupId,
+        member_refs: &[&str],
+        initial_admin_refs: &[&str],
+        member_resolution: crate::MemberResolutionPolicy,
+        allow_durable_plan: bool,
         telemetry: Option<&PerformanceRecorder>,
-    ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
         self.ensure_group(group_id)?;
-        self.ensure_group_commit_admitted(group_id)?;
+        let has_active_plan = self.has_active_invite_plan_for_group(group_id)?;
+        if allow_durable_plan && has_active_plan {
+            if let Ok(group) = self.runtime.group_record(group_id)
+                && group.is_terminal()
+            {
+                let group_id_hex = hex::encode(group_id.as_slice());
+                return Err(if group.removed {
+                    AppError::GroupRemoved(group_id_hex)
+                } else {
+                    AppError::GroupDisbanding(group_id_hex)
+                });
+            }
+            if self.runtime.disbanding_in_progress(group_id)? {
+                return Err(AppError::GroupDisbanding(hex::encode(group_id.as_slice())));
+            }
+        } else {
+            self.ensure_group_commit_admitted(group_id)?;
+            if !allow_durable_plan && has_active_plan {
+                return Err(AppError::GroupCommitPending(hex::encode(
+                    group_id.as_slice(),
+                )));
+            }
+        }
 
         let requested_members = member_refs
             .iter()
@@ -3434,9 +3541,12 @@ impl AppClient {
         } = key_packages?;
         self.record_key_package_read_coverage(stats.key_package_reads);
         if !member_refs.is_empty() && key_packages.is_empty() {
-            return Ok(crate::GroupMemberResult {
-                operation: None,
-                member_outcomes,
+            return Ok(crate::AppInviteMembersOutcome {
+                result: crate::GroupMemberResult {
+                    operation: None,
+                    member_outcomes,
+                },
+                plan: None,
             });
         }
         if !initial_admins.is_empty() {
@@ -3488,212 +3598,119 @@ impl AppClient {
         );
         self.tolerate_pre_send_sync_failure("invite_members", pre_send_sync)?;
 
-        // Record the push snapshot the added leaves are owed before the engine
-        // stages or queues their Commit, from an epoch no later than the one
-        // it starts from. A queued invite merges only when convergence drains
-        // it, possibly after a restart; a staged one is undone below if it
-        // never merges. The engine hydrates the group for the Commit anyway,
-        // and reports any hydration failure there.
-        let _ = self.runtime.ensure_group_hydrated(group_id);
-        let mut push_snapshot = match self.runtime.epoch_state(group_id) {
-            Some(state) => {
-                // A staged commit's state carries the epoch it will reach.
-                let after_epoch = if state.is_resolving_local_publish() {
-                    state.epoch().0.saturating_sub(1)
-                } else {
-                    state.epoch().0
-                };
-                Some(self.record_push_snapshot_owed(group_id, after_epoch)?)
-            }
-            None => None,
-        };
+        let result = if allow_durable_plan
+            && let Some((batches, initial_kps)) = self
+                .maybe_plan_durable_inline_invite(
+                    group_id,
+                    &initial_admins,
+                    &key_packages,
+                    &member_outcomes,
+                    has_active_plan,
+                )
+                .await?
+        {
+            self.start_and_run_durable_invite_plan(
+                group_id,
+                initial_admins,
+                member_outcomes,
+                batches,
+                initial_kps,
+                has_active_plan,
+                telemetry,
+            )
+            .await
+        } else {
+            // Preserve key packages across the fast path only when durable
+            // planning is enabled and multiple accounts are selected so an
+            // unexpected runtime EventTooLarge can bisect cleanly.
+            let selected_count = member_outcomes
+                .iter()
+                .filter(|outcome| outcome.status == crate::MemberResolutionStatus::Selected)
+                .count();
+            let fallback_inputs = (allow_durable_plan && selected_count > 1)
+                .then(|| (key_packages.clone(), initial_admins.clone()));
 
-        let engine_publish_started_at = PerformanceTimer::start();
-        let commit = self
-            .runtime
-            .confirm_host_change_without_publish_with_audit_context(
-                SendIntent::Invite {
-                    group_id: group_id.clone(),
+            match self
+                .stage_and_publish_invite_commit(
+                    group_id,
                     key_packages,
                     initial_admins,
-                },
-                audit_context.clone(),
-            )
-            .await
-            .map_err(AppError::from);
-        let adds_leaves = match &commit {
-            Ok(PreparedSessionSend::Commit(prepared)) => !prepared.welcomes().is_empty(),
-            Ok(PreparedSessionSend::Queued(_)) => true,
-            Ok(PreparedSessionSend::Refused(_)) | Err(_) => false,
-        };
-        if !adds_leaves && let Some(snapshot) = push_snapshot.take() {
-            self.restore_push_snapshot_owed(snapshot);
-        }
-        let prepared = match commit {
-            Ok(PreparedSessionSend::Commit(prepared)) => prepared,
-            // The owed snapshot waits for the queued Commit to merge.
-            Ok(PreparedSessionSend::Queued(session_effects)) => {
-                let queued = self
-                    .runtime
-                    .publish_prepared_session_effects_with_audit_context(
-                        session_effects,
-                        audit_context,
+                    &audit_context,
+                    telemetry,
+                    |_| Ok(()),
+                )
+                .await?
+            {
+                invite_plans::StagedInviteCommitOutcome::Queued(summary) => {
+                    Ok(crate::AppInviteMembersOutcome {
+                        result: crate::GroupMemberResult {
+                            operation: Some(summary),
+                            member_outcomes,
+                        },
+                        plan: None,
+                    })
+                }
+                invite_plans::StagedInviteCommitOutcome::Refused(error) => {
+                    self.finish_or_bisect_fast_path_refusal(
+                        group_id,
+                        error,
+                        fallback_inputs,
+                        member_outcomes,
+                        has_active_plan,
+                        telemetry,
                     )
                     .await
-                    .map_err(AppError::from);
-                record_app_performance(
-                    telemetry,
-                    AppPerformanceOperation::GroupInviteEnginePublish,
-                    engine_publish_started_at.elapsed(),
-                    queued.is_ok(),
-                );
-                return queued.map(|effects| crate::GroupMemberResult {
-                    operation: Some(send_summary_from_effects(&effects)),
-                    member_outcomes,
-                });
-            }
-            // The commit or a Welcome fit none of its relays' known limits,
-            // so the runtime rolled it back with nothing sent (mdk#2334).
-            Ok(PreparedSessionSend::Refused(effects)) => {
-                record_app_performance(
-                    telemetry,
-                    AppPerformanceOperation::GroupInviteEnginePublish,
-                    engine_publish_started_at.elapsed(),
-                    false,
-                );
-                let refused = self
-                    .observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                    .await;
-                return Err(refused
-                    .err()
-                    .unwrap_or_else(|| publish_failure_error(&effects.failures)));
-            }
-            Err(error) => {
-                record_app_performance(
-                    telemetry,
-                    AppPerformanceOperation::GroupInviteEnginePublish,
-                    engine_publish_started_at.elapsed(),
-                    false,
-                );
-                return Err(error);
-            }
-        };
-        // A staged commit's state carries the epoch it will reach.
-        let source_epoch = match self.runtime.epoch_state(group_id) {
-            Some(cgka_traits::EpochState::PendingPublish(pending)) => {
-                pending.epoch().0.checked_sub(1)
-            }
-            _ => None,
-        };
-        // The engine staged each Welcome with the commit, so its destination
-        // is durable before the commit is exposed; the app keeps only ids.
-        let (session_effects, welcomes) = prepared.into_effects_and_welcomes();
-        self.unpublished_welcome_delivery = Some(Box::new(UnpublishedWelcomeDelivery {
-            group_id: group_id.clone(),
-            audit_context: audit_context.clone(),
-            kind: UnpublishedWelcomeKind::Invite {
-                welcome_ids: welcomes.into_iter().map(|welcome| welcome.id).collect(),
-            },
-        }));
-
-        let published = match self
-            .runtime
-            .publish_prepared_session_effects_with_audit_context(
-                session_effects,
-                audit_context.clone(),
-            )
-            .await
-            .map_err(AppError::from)
-        {
-            // Matched rather than chained so the gate can arm first: it
-            // previously sat in a combinator closure that could not reach
-            // `&mut self`.
-            Ok(effects) => self
-                .observe_recovery_evidence_then_fail_if_publish_failed(&effects)
-                .await
-                .map(|()| effects),
-            Err(error) => Err(error),
-        };
-        record_app_performance(
-            telemetry,
-            AppPerformanceOperation::GroupInviteEnginePublish,
-            engine_publish_started_at.elapsed(),
-            published.is_ok(),
-        );
-        let effects = match published {
-            Ok(effects) => effects,
-            Err(error) => {
-                // The account runtime has either rolled the unexposed commit
-                // back or retained its durable fanout for exact retry. Do not
-                // let this in-memory slot independently publish Welcomes after
-                // a failed caller-visible commit attempt.
-                self.unpublished_welcome_delivery = None;
-                // A commit rolled back leaves the group at its source epoch
-                // with nothing pending, and never owes the snapshot.
-                if let Some(push_snapshot) = push_snapshot
-                    && self.runtime.epoch_state(group_id).is_some_and(|state| {
-                        !state.is_resolving_local_publish() && Some(state.epoch().0) == source_epoch
-                    })
-                {
-                    self.restore_push_snapshot_owed(push_snapshot);
                 }
-                return Err(error);
+                invite_plans::StagedInviteCommitOutcome::PublishFailed {
+                    commit_id_hex,
+                    error,
+                } => {
+                    if self.invite_plan_commit_is_still_pending(group_id, &commit_id_hex)? {
+                        return Err(error);
+                    }
+                    self.finish_or_bisect_fast_path_refusal(
+                        group_id,
+                        error,
+                        fallback_inputs,
+                        member_outcomes,
+                        has_active_plan,
+                        telemetry,
+                    )
+                    .await
+                }
+                invite_plans::StagedInviteCommitOutcome::HeldUnresolved { effects, summary }
+                | invite_plans::StagedInviteCommitOutcome::Published {
+                    effects, summary, ..
+                } => {
+                    self.finish_confirmed_invite_local_side_effects(
+                        group_id,
+                        &audit_context,
+                        &effects,
+                        telemetry,
+                    );
+                    self.emit_group_invite_notification_with_telemetry(group_id, telemetry)
+                        .await;
+                    Ok(crate::AppInviteMembersOutcome {
+                        result: crate::GroupMemberResult {
+                            operation: Some(summary),
+                            member_outcomes,
+                        },
+                        plan: None,
+                    })
+                }
             }
-        };
-        // A commit the relays left unresolved is retained for exact retry,
-        // and its staged Welcomes wait for it to confirm. Drop the slot so
-        // whatever drives it next cannot send them early (mdk#2726).
-        if accept_disposition_from_effects(&effects)
-            != cgka_traits::SendAcceptDisposition::Published
+        }?;
+        // For direct `AppClient` callers without an account worker (`telemetry.is_none()`),
+        // flush owed Welcomes now just as the original `invite_members` did (mdk#2726).
+        if telemetry.is_none()
+            && result.result.operation.as_ref().is_some_and(|operation| {
+                operation.accept_disposition == cgka_traits::SendAcceptDisposition::Published
+                    || operation.published > 0
+            })
         {
-            self.unpublished_welcome_delivery = None;
+            let _ = self.drive_unpublished_welcome_delivery(None).await;
         }
-        // The account worker sends the owed snapshot.
-        self.push_registration_share_queued |= push_snapshot.is_some();
-
-        let local_refresh_started_at = PerformanceTimer::start();
-        let local_refresh = (|| {
-            if cfg!(feature = "test-policy-overrides")
-                && self.app.inner.config.dev_fail_invite_local_refresh
-            {
-                return Err(AppError::Publish(
-                    "injected invite local refresh failure".into(),
-                ));
-            }
-            self.record_human_action_succeeded(group_id, &audit_context, &effects);
-            self.remember_published_reports(&effects);
-            self.refresh_group(group_id);
-            self.prune_plaintext_retention_for_group(group_id)?;
-            self.save_state_with_pending_local_group_deletion_frontier_clears()?;
-            Ok::<_, AppError>(())
-        })();
-        record_app_performance(
-            telemetry,
-            AppPerformanceOperation::GroupInviteLocalRefresh,
-            local_refresh_started_at.elapsed(),
-            local_refresh.is_ok(),
-        );
-        recover_post_canonical_result("invite_members_local_refresh", local_refresh);
-
-        let summary = send_summary_from_effects(&effects);
-
-        let notification_started_at = PerformanceTimer::start();
-        self.publish_notification_trigger_best_effort(
-            group_id,
-            notifications::NotificationTrigger::GroupInvite,
-        )
-        .await;
-        record_app_performance(
-            telemetry,
-            AppPerformanceOperation::GroupInviteNotificationTrigger,
-            notification_started_at.elapsed(),
-            true,
-        );
-
-        Ok(crate::GroupMemberResult {
-            operation: Some(summary),
-            member_outcomes,
-        })
+        Ok(result)
     }
 
     pub async fn remove_members(
@@ -6947,6 +6964,7 @@ impl AppClient {
         }
         self.stale_commit_acknowledgements
             .insert(group_id.clone(), epoch);
+        let _ = self.wake_active_invite_plans_on_connectivity_restored();
         Ok(true)
     }
 
@@ -7137,6 +7155,7 @@ impl AppClient {
                 .map(|commit| commit.message_id)
                 .collect(),
         );
+        let _ = self.wake_active_invite_plans_on_connectivity_restored();
         Ok(true)
     }
 

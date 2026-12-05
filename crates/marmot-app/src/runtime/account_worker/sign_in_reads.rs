@@ -244,6 +244,8 @@ impl AccountWorkerCommand {
             // A read of one group's invites names that group; an account-wide
             // one names none.
             Self::InviteDeliveries { group_id, .. } => group_id.is_none(),
+            Self::InvitePlans { group_id, .. } => group_id.is_none(),
+            Self::InvitePlan { .. } => false,
             // Commands that name an existing group.
             Self::Members { .. }
             | Self::MemberIdsPage { .. }
@@ -260,6 +262,7 @@ impl AccountWorkerCommand {
             | Self::SafeExportSecret { .. }
             | Self::ExporterSecret { .. }
             | Self::InviteMembers { .. }
+            | Self::InviteMembersWithPlan { .. }
             | Self::RemoveMembers { .. }
             | Self::LeaveGroup { .. }
             | Self::CancelLeave { .. }

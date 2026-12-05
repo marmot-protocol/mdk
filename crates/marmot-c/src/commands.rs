@@ -63,13 +63,14 @@ use crate::types::follow_availability::{
 use crate::types::group::{
     MarmotAccountDevicesReadiness, MarmotAppBlobEndpoint, MarmotAppGroupMemberIdsList,
     MarmotAppGroupMemberRecordList, MarmotAppGroupMlsState, MarmotAppGroupRecord,
-    MarmotAppQuarantinedGroupList, MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult,
-    MarmotDirectConversationOptions, MarmotDisbandRequest, MarmotGroupAppComponent,
-    MarmotGroupChangeNotDeliveredList, MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot,
-    MarmotGroupCreationResult, MarmotGroupDetails, MarmotGroupInviteDeclineResult,
-    MarmotGroupInviteResult, MarmotGroupManagementState, MarmotGroupMutationResult,
-    MarmotGroupPendingCommit, MarmotGroupRecoveryStatus, MarmotGroupRoster,
-    MarmotInitialGroupImage, MarmotInviteDeliveryList, MarmotInviteMembersResult,
+    MarmotAppInvitePlan, MarmotAppInvitePlanList, MarmotAppQuarantinedGroupList,
+    MarmotCreateGroupOptions, MarmotDetailedGroupCreationResult, MarmotDirectConversationOptions,
+    MarmotDisbandRequest, MarmotGroupAppComponent, MarmotGroupChangeNotDeliveredList,
+    MarmotGroupCommitDelivery, MarmotGroupConversationSnapshot, MarmotGroupCreationResult,
+    MarmotGroupDetails, MarmotGroupInviteDeclineResult, MarmotGroupInviteResult,
+    MarmotGroupManagementState, MarmotGroupMutationResult, MarmotGroupPendingCommit,
+    MarmotGroupRecoveryStatus, MarmotGroupRoster, MarmotInitialGroupImage,
+    MarmotInviteDeliveryList, MarmotInviteMembersResult, MarmotInviteMembersWithPlanResult,
     MarmotMemberKeyPackagePrewarmSummary, MarmotMemberRef, MarmotPendingWelcomeDeliveryList,
     MarmotPreparedGroupImageUpload, MarmotPreparedGroupImageUploadList,
 };
@@ -731,8 +732,11 @@ c_cmd! {
     /// Free with `marmot_group_management_state_free`.
     async fn marmot_group_management_state(account_ref: str, group_id_hex: str) -> rec(MarmotGroupManagementState) = group_management_state;
 
-    /// Invite members (by `npub` or hex account id) into the group.
-    /// Requires admin. Free with `marmot_invite_members_free`.
+    /// Invite members (by `npub` or hex account id) atomically in one group
+    /// Commit. Requires admin. Refuses atomically when an invite exceeds relay
+    /// limits or another durable invite plan is already active; use
+    /// `marmot_invite_members_with_plan` for durable multi-batch execution and
+    /// per-invitee execution failures. Free with `marmot_invite_members_free`.
     async fn marmot_invite_members(account_ref: str, group_id_hex: str, member_refs/member_refs_len: str_arr) -> rec(MarmotInviteMembersResult) = invite_members;
 
     /// Remove members from the group. Requires admin; preflight rejects
@@ -1442,9 +1446,25 @@ c_cmd! {
     /// it. Writes whether a request was actually cleared.
     async fn marmot_acknowledge_disband_failure(account_ref: str, group_id_hex: str) -> scalar(bool) = acknowledge_disband_failure;
 
-    /// `marmot_invite_members` where some invitees join as admins. Free
-    /// with `marmot_invite_members_free`.
+    /// `marmot_invite_members` where some invitees join as admins atomically
+    /// in one Commit. Use `marmot_invite_members_with_plan` for durable
+    /// multi-batch execution. Free with `marmot_invite_members_free`.
     async fn marmot_invite_members_with_initial_admins(account_ref: str, group_id_hex: str, member_refs/member_refs_len: str_arr, initial_admin_refs/initial_admin_refs_len: str_arr) -> rec(MarmotInviteMembersResult) = invite_members_with_initial_admins;
+
+    /// Invite `member_refs` (and promote `initial_admin_refs`), automatically
+    /// splitting into a durable multi-batch invite plan when relay limits,
+    /// mixed target limits, or an active plan require it. `plan` is NULL on
+    /// the single-Commit fast path. Free with `marmot_invite_members_with_plan_free`.
+    async fn marmot_invite_members_with_plan(account_ref: str, group_id_hex: str, member_refs/member_refs_len: str_arr, initial_admin_refs/initial_admin_refs_len: str_arr) -> rec(MarmotInviteMembersWithPlanResult) = invite_members_with_plan;
+
+    /// List durable batched invite plans for `group_id_hex`, or all active
+    /// durable invite plans for the account when `group_id_hex` is NULL.
+    /// Free with `marmot_app_invite_plan_list_free`.
+    async fn marmot_invite_plans(account_ref: str, group_id_hex: opt_str) -> rec(MarmotAppInvitePlanList) = invite_plans;
+
+    /// Read one durable batched invite plan by `plan_id`. Writes NULL with
+    /// `MARMOT_STATUS_OK` when absent. Free with `marmot_app_invite_plan_free`.
+    async fn marmot_invite_plan(account_ref: str, plan_id: str) -> opt_rec(MarmotAppInvitePlan) = invite_plan;
 
     /// `marmot_invite_members_with_initial_admins` plus refreshed details
     /// and management state in one round trip. Free with

@@ -255,7 +255,44 @@ impl AppClient {
         let rejoin_retry_owed = !self.runtime.maintenance_is_paused()
             && self.maintenance_passes()? == super::MaintenancePasses::Run
             && self.runtime.has_retryable_rejoin_offers()?;
-        if group_unread || reinvite_owed || device_groups.owed || rejoin_retry_owed {
+        let invite_plan_owed = if !self.runtime.maintenance_is_paused()
+            && self.maintenance_passes()? == super::MaintenancePasses::Run
+        {
+            let now_ms = super::recovery::wall_now_ms()?;
+            let mut owed = false;
+            for schedule in self.due_invite_plan_schedules()? {
+                let Ok(group_bytes) = hex::decode(&schedule.group_id_hex) else {
+                    continue;
+                };
+                let group_id = cgka_traits::GroupId::new(group_bytes);
+                if !self.host_may_see_group(&group_id)
+                    || super::group_is_terminal(&self.runtime, &group_id)
+                {
+                    continue;
+                }
+                if let Some(commit_id_hex) = schedule.in_flight_commit_id_hex.as_deref() {
+                    if !self
+                        .invite_plan_commit_is_still_pending(&group_id, commit_id_hex)
+                        .unwrap_or(false)
+                    {
+                        owed = true;
+                    }
+                } else if schedule.next_attempt_at_ms <= now_ms {
+                    owed = true;
+                } else {
+                    at(schedule.next_attempt_at_ms.div_ceil(1_000));
+                }
+            }
+            owed
+        } else {
+            false
+        };
+        if group_unread
+            || reinvite_owed
+            || device_groups.owed
+            || rejoin_retry_owed
+            || invite_plan_owed
+        {
             due.retry_while_owed = true;
         }
         Ok(due)

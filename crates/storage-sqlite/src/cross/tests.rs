@@ -1400,3 +1400,82 @@ fn terminal_local_delete_and_route_deletes_purge_route_recovery_state() {
         1
     );
 }
+
+#[test]
+fn forget_and_terminal_delete_wipe_durable_invite_plans() {
+    use crate::{
+        StoredInvitePlan, StoredInvitePlanMember, StoredInvitePlanMemberStatus,
+        StoredInvitePlanSource, StoredInvitePlanStatus, StoredInviteTreeMode,
+    };
+
+    let store = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let app = store.app_storage();
+
+    let make_plan = |plan_id: &str, group_hex: &str| StoredInvitePlan {
+        plan_id: plan_id.to_owned(),
+        group_id_hex: group_hex.to_owned(),
+        source: StoredInvitePlanSource::Invite,
+        status: StoredInvitePlanStatus::Active,
+        held_reason: None,
+        created_at_ms: 100,
+        updated_at_ms: 100,
+        next_attempt_at_ms: 0,
+        retry_attempts: 0,
+        directory_incomplete_attempts: 0,
+        next_batch_seq: 1,
+        in_flight: None,
+        pending_batches: Vec::new(),
+        terminal_failure_kind: None,
+        members: vec![StoredInvitePlanMember {
+            position: 0,
+            account_id_hex: "11".repeat(32),
+            initial_admin: false,
+            tree_mode: StoredInviteTreeMode::Inline,
+            status: StoredInvitePlanMemberStatus::Pending,
+            updated_at_ms: 100,
+        }],
+    };
+
+    // 1. Terminal delete_local_group_data wipes plans and cascades member rows.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO cgka_groups(id, epoch, record) VALUES(x'aabb', 1, x'00');
+             INSERT INTO cgka_disband_tombstones(group_id, record) VALUES(x'aabb', x'00');",
+        )
+        .unwrap();
+    app.create_invite_plan(&make_plan("plan-terminal", "AABB"))
+        .unwrap();
+    store.delete_local_group_data("AABB").unwrap();
+    assert!(app.get_invite_plan("plan-terminal").unwrap().is_none());
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM app_invite_plan_members WHERE plan_id = 'plan-terminal'"
+        ),
+        0
+    );
+
+    // 2. forget_group_local_data wipes plans and cascades member rows.
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("INSERT INTO cgka_groups(id, epoch, record) VALUES(x'ccdd', 1, x'00');")
+        .unwrap();
+    app.create_invite_plan(&make_plan("plan-forget", "ccdd"))
+        .unwrap();
+    assert!(
+        store
+            .forget_group_local_data("CCDD", cgka_traits::Timestamp(10))
+            .unwrap()
+    );
+    assert!(app.get_invite_plan("plan-forget").unwrap().is_none());
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM app_invite_plan_members WHERE plan_id = 'plan-forget'"
+        ),
+        0
+    );
+}

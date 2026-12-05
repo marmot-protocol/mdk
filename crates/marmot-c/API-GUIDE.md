@@ -318,6 +318,14 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a list returned by this library. NULL is a no-op.
 
+### `marmot_app_invite_plan_free`
+
+Free a `MarmotAppInvitePlan` returned by `marmot_invite_plan`, including its strings, batches, and member statuses. NULL is a no-op; never free nested fields separately.
+
+### `marmot_app_invite_plan_list_free`
+
+Free a `MarmotAppInvitePlanList` returned by `marmot_invite_plans`, including every plan's owned strings, batches, and member statuses. NULL is a no-op; never free individual elements or fields separately.
+
 ### `marmot_app_message_record_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
@@ -1373,7 +1381,7 @@ After a complete installed-list read, signs the proposed list before saving inst
 
 ### `marmot_invite_members`
 
-Invite available members (`npub` or hex account id) into one group Commit. Requires admin. Ordered outcomes report selection, not Welcome delivery. `summary` is NULL and no Commit is created for nonempty all-unavailable input. Empty input and native membership-edit refusals remain errors. Free the whole result with `marmot_invite_members_free`.
+Invite available members (`npub` or hex account id) atomically into one group Commit. Requires admin. Ordered outcomes report selection, not Welcome delivery. `summary` is NULL and no Commit is created for nonempty all-unavailable input. Empty input, oversized or mixed-limit invites, active durable invite plans on the group (`GroupCommitPending`), and native membership-edit refusals remain errors; use `marmot_invite_members_with_plan` for durable multi-batch execution. Free the whole result with `marmot_invite_members_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_members)
 
@@ -1403,9 +1411,27 @@ Whether `user_ref` (`npub` or hex account id) is followed.
 
 ### `marmot_invite_members_with_initial_admins`
 
-`marmot_invite_members` where selected invitees named in `initial_admin_refs` join as admins in the same Commit. Admin intent must name requested invitees; unavailable invitees receive no role. Free with `marmot_invite_members_free`.
+`marmot_invite_members` where selected invitees named in `initial_admin_refs` join as admins atomically in the same Commit. Admin intent must name requested invitees; unavailable invitees receive no role. Use `marmot_invite_members_with_plan` for durable multi-batch invites. Free with `marmot_invite_members_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_members_with_initial_admins)
+
+### `marmot_invite_members_with_plan`
+
+Invite `member_refs` (and promote `initial_admin_refs` in the batch that adds them) using durable size-driven batching when needed. On the single-Commit fast path, `out->plan` is NULL; otherwise `out->plan` carries the persisted `MarmotAppInvitePlan` (`plan_id`, `status`, `has_held_reason`/`held_reason`, `in_flight`, `pending_batches`, and `members` with typed per-invitee failures). Read `held_reason` only when `has_held_reason` is true, and read `failure` on a member only when `status.kind == MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_FAILED`. Free the entire result with `marmot_invite_members_with_plan_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_members_with_plan)
+
+### `marmot_invite_plans`
+
+List durable batched invite plans into required `out` (`MarmotAppInvitePlanList`) for `group_id_hex`, or all active durable plans for the account when `group_id_hex` is NULL. Local SQLite read; sends nothing. Free the entire list with `marmot_app_invite_plan_list_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_plans)
+
+### `marmot_invite_plan`
+
+Read one durable batched invite plan by `plan_id` into required `out` (`MarmotAppInvitePlan *`). Writes NULL to `*out` with `MARMOT_STATUS_OK` when no matching plan exists. Free a non-NULL plan with `marmot_app_invite_plan_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotinvite_plan)
 
 ### `marmot_invite_members_detailed_with_initial_admins`
 
@@ -3870,6 +3896,10 @@ Free a detailed invitation result, including its nested invitation, details, and
 ### `marmot_invite_members_free`
 
 Free an invitation result, its optional send summary, and all member outcomes. Call this even when `summary` is NULL. NULL is a no-op; nested fields must not be freed separately.
+
+### `marmot_invite_members_with_plan_free`
+
+Free a `MarmotInviteMembersWithPlanResult` returned by `marmot_invite_members_with_plan`, including its nested `invite` outcome and optional `plan`. Call this even when `invite.summary` or `plan` is NULL. NULL is a no-op; nested fields must not be freed separately.
 
 <details>
 <summary>Direct-follow availability</summary>

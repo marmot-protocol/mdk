@@ -112,6 +112,7 @@ pub use history_notices::{AccountRecoveryStatus, HistoryNotice, HistoryNoticeCau
 mod ids;
 mod image_inspect;
 mod invite_deliveries;
+mod invite_plans;
 mod key_package_records;
 #[cfg(test)]
 mod local_open_test_gate;
@@ -322,6 +323,12 @@ pub use ids::{
 pub use invite_deliveries::{
     InviteDelivery, InviteDeviceDelivery, WelcomeCancelReason, WelcomeDeliveryProblem,
     WelcomeDeliveryState, WelcomeRelayCounts,
+};
+pub use invite_plans::{
+    AppInviteMembersOutcome, AppInvitePlan, AppInvitePlanBatch, AppInvitePlanHoldReason,
+    AppInvitePlanInFlight, AppInvitePlanInFlightState, AppInvitePlanMember,
+    AppInvitePlanMemberFailure, AppInvitePlanMemberStatus, AppInvitePlanSource,
+    AppInvitePlanStatus, AppInviteTreeMode,
 };
 pub use marmot_observability::{
     AppPerformanceOperationSnapshot, AppPerformanceSnapshot, AppPerformanceTelemetry,
@@ -2714,6 +2721,8 @@ impl MarmotApp {
             pending_superseded_change_events: Vec::new(),
             maintenance_failed_backlog: 0,
             unpublished_welcome_delivery: None,
+            detached_welcome_waves: false,
+            invite_plan_wake_due: false,
             started_welcome_waves: Vec::new(),
             pending_fanout_tail_hold: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -2722,6 +2731,10 @@ impl MarmotApp {
             fail_next_terminal_recovery_retire: false,
             #[cfg(test)]
             fail_next_convergence_retry_advance: false,
+            #[cfg(test)]
+            test_fail_invite_plan_pre_batch_once: false,
+            #[cfg(test)]
+            test_fail_invite_plan_stage_for_account_hex: None,
             recovery_seam_owed: None,
             post_join_advanced: false,
             key_package_lifecycle_changed: false,

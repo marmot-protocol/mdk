@@ -1318,6 +1318,8 @@ host_reads!(
     QuarantinedGroups,
     PendingWelcomeDeliveries,
     InviteDeliveries,
+    InvitePlans,
+    InvitePlan,
     GroupMlsState,
     AccountDevicesActivation,
     GroupAppComponent,

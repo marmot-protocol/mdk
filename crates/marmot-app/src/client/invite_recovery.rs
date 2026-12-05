@@ -271,6 +271,7 @@ impl AppClient {
                 "automatic group recovery deferred; durable work remains pending"
             );
         }
+        self.advance_durable_invite_plans_best_effort().await;
     }
 
     /// Run one durable recovery turn under the ordinary account-worker owner.

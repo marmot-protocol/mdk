@@ -23,8 +23,12 @@ use marmot_uniffi::{
 
 use super::account::MarmotSendSummary;
 use marmot_uniffi::conversions::{
-    DetailedGroupCreationResultFfi, GroupCreationResultFfi, GroupInviteResultFfi,
-    InviteMembersResultFfi, MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
+    AppInvitePlanBatchFfi, AppInvitePlanFfi, AppInvitePlanHoldReasonFfi, AppInvitePlanInFlightFfi,
+    AppInvitePlanInFlightStateFfi, AppInvitePlanMemberFailureFfi, AppInvitePlanMemberFfi,
+    AppInvitePlanMemberStatusFfi, AppInvitePlanSourceFfi, AppInvitePlanStatusFfi,
+    AppInviteTreeModeFfi, DetailedGroupCreationResultFfi, GroupCreationResultFfi,
+    GroupInviteResultFfi, InviteMembersResultFfi, InviteMembersWithPlanResultFfi,
+    MemberResolutionOutcomeFfi, MemberResolutionStatusFfi,
 };
 
 c_enum! {
@@ -68,6 +72,307 @@ c_mirror! {
         rec invite: MarmotInviteMembersResult,
         rec details: MarmotGroupDetails,
         rec management_state: MarmotGroupManagementState,
+    }
+}
+
+c_enum! {
+    /// What MDK was publishing when a relay refused the event as too large.
+    MarmotOversizedArtifact from marmot_uniffi::OversizedArtifactFfi {
+        Commit,
+        Welcome,
+        ApplicationMessage,
+        Other,
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for MarmotOversizedArtifact {
+    fn default() -> Self {
+        Self::Other
+    }
+}
+
+c_enum! {
+    /// Where a durable invite plan originated.
+    MarmotAppInvitePlanSource from AppInvitePlanSourceFfi {
+        Invite,
+    }
+}
+
+c_enum! {
+    /// How an invite batch or member delivers its ratchet tree.
+    MarmotAppInviteTreeMode from AppInviteTreeModeFfi {
+        Inline,
+    }
+}
+
+c_enum! {
+    /// Lifecycle state of one durable invite plan.
+    MarmotAppInvitePlanStatus from AppInvitePlanStatusFfi {
+        Active,
+        Completed,
+        CompletedWithFailures,
+        Failed,
+    }
+}
+
+c_enum! {
+    /// Admission-gate reason pausing an active invite plan while waiting for acknowledgement.
+    MarmotAppInvitePlanHoldReason from AppInvitePlanHoldReasonFfi {
+        GroupCommitUndelivered,
+        GroupCatchingUp,
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for MarmotAppInvitePlanHoldReason {
+    fn default() -> Self {
+        Self::GroupCommitUndelivered
+    }
+}
+
+c_enum! {
+    /// Phase of a currently staged or publishing batch within a durable invite plan.
+    MarmotAppInvitePlanInFlightState from AppInvitePlanInFlightStateFfi {
+        Staging,
+        Publishing,
+    }
+}
+
+c_enum! {
+    /// Typed per-invitee failure kind recorded on a durable invite plan member.
+    MarmotAppInvitePlanMemberFailureKind {
+        MissingKeyPackage,
+        ObsoleteKeyPackage,
+        InvalidKeyPackage,
+        IncompatibleKeyPackage,
+        MissingInboxRoute,
+        DirectoryLookupIncomplete,
+        EventTooLarge,
+        NotGroupAdmin,
+        GroupTerminal,
+        GroupUnavailable,
+        NoUsableRelay,
+        StageFailed,
+    }
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for MarmotAppInvitePlanMemberFailureKind {
+    fn default() -> Self {
+        Self::StageFailed
+    }
+}
+
+/// Typed per-invitee failure recorded on an invite plan member.
+/// `artifact` and `size_class` are meaningful only when `has_event_too_large` is true
+/// (`kind == MARMOT_APP_INVITE_PLAN_MEMBER_FAILURE_KIND_EVENT_TOO_LARGE`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MarmotAppInvitePlanMemberFailure {
+    pub kind: MarmotAppInvitePlanMemberFailureKind,
+    pub has_event_too_large: bool,
+    pub artifact: MarmotOversizedArtifact,
+    pub size_class: MarmotEventSizeClass,
+}
+
+impl From<AppInvitePlanMemberFailureFfi> for MarmotAppInvitePlanMemberFailure {
+    fn from(value: AppInvitePlanMemberFailureFfi) -> Self {
+        use AppInvitePlanMemberFailureFfi as Failure;
+        match value {
+            Failure::MissingKeyPackage => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::MissingKeyPackage,
+                ..Default::default()
+            },
+            Failure::ObsoleteKeyPackage => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::ObsoleteKeyPackage,
+                ..Default::default()
+            },
+            Failure::InvalidKeyPackage => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::InvalidKeyPackage,
+                ..Default::default()
+            },
+            Failure::IncompatibleKeyPackage => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::IncompatibleKeyPackage,
+                ..Default::default()
+            },
+            Failure::MissingInboxRoute => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::MissingInboxRoute,
+                ..Default::default()
+            },
+            Failure::DirectoryLookupIncomplete => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::DirectoryLookupIncomplete,
+                ..Default::default()
+            },
+            Failure::EventTooLarge {
+                artifact,
+                size_class,
+            } => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::EventTooLarge,
+                has_event_too_large: true,
+                artifact: artifact.into(),
+                size_class: size_class.into(),
+            },
+            Failure::NotGroupAdmin => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::NotGroupAdmin,
+                ..Default::default()
+            },
+            Failure::GroupTerminal => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::GroupTerminal,
+                ..Default::default()
+            },
+            Failure::GroupUnavailable => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::GroupUnavailable,
+                ..Default::default()
+            },
+            Failure::NoUsableRelay => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::NoUsableRelay,
+                ..Default::default()
+            },
+            Failure::StageFailed => Self {
+                kind: MarmotAppInvitePlanMemberFailureKind::StageFailed,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl CFree for MarmotAppInvitePlanMemberFailure {
+    unsafe fn free_in_place(&mut self) {}
+}
+
+c_enum! {
+    /// Durable outcome/status kind for one invitee in a plan.
+    MarmotAppInvitePlanMemberStatusKind {
+        Pending,
+        InFlight,
+        Confirmed,
+        AlreadyMember,
+        Failed,
+    }
+}
+
+/// Durable outcome/status of one requested invitee within a plan.
+/// `commit_id_hex` is non-NULL only when `kind == MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_CONFIRMED`.
+/// `failure` is meaningful only when `has_failure` is true (`kind == MARMOT_APP_INVITE_PLAN_MEMBER_STATUS_KIND_FAILED`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MarmotAppInvitePlanMemberStatus {
+    pub kind: MarmotAppInvitePlanMemberStatusKind,
+    pub commit_id_hex: *mut ::std::ffi::c_char,
+    pub has_failure: bool,
+    pub failure: MarmotAppInvitePlanMemberFailure,
+}
+
+impl From<AppInvitePlanMemberStatusFfi> for MarmotAppInvitePlanMemberStatus {
+    fn from(value: AppInvitePlanMemberStatusFfi) -> Self {
+        use AppInvitePlanMemberStatusFfi as Status;
+        match value {
+            Status::Pending => Self {
+                kind: MarmotAppInvitePlanMemberStatusKind::Pending,
+                commit_id_hex: std::ptr::null_mut(),
+                has_failure: false,
+                failure: MarmotAppInvitePlanMemberFailure::default(),
+            },
+            Status::InFlight => Self {
+                kind: MarmotAppInvitePlanMemberStatusKind::InFlight,
+                commit_id_hex: std::ptr::null_mut(),
+                has_failure: false,
+                failure: MarmotAppInvitePlanMemberFailure::default(),
+            },
+            Status::Confirmed { commit_id_hex } => Self {
+                kind: MarmotAppInvitePlanMemberStatusKind::Confirmed,
+                commit_id_hex: crate::memory::owned_c_string(commit_id_hex),
+                has_failure: false,
+                failure: MarmotAppInvitePlanMemberFailure::default(),
+            },
+            Status::AlreadyMember => Self {
+                kind: MarmotAppInvitePlanMemberStatusKind::AlreadyMember,
+                commit_id_hex: std::ptr::null_mut(),
+                has_failure: false,
+                failure: MarmotAppInvitePlanMemberFailure::default(),
+            },
+            Status::Failed { failure } => Self {
+                kind: MarmotAppInvitePlanMemberStatusKind::Failed,
+                commit_id_hex: std::ptr::null_mut(),
+                has_failure: true,
+                failure: failure.into(),
+            },
+        }
+    }
+}
+
+impl CFree for MarmotAppInvitePlanMemberStatus {
+    unsafe fn free_in_place(&mut self) {
+        unsafe { crate::memory::free_c_string(self.commit_id_hex) };
+    }
+}
+
+c_mirror! {
+    /// One queued batch of invitees in a durable invite plan.
+    MarmotAppInvitePlanBatch from AppInvitePlanBatchFfi {
+        str_vec members/members_len,
+        copy tree_mode: MarmotAppInviteTreeMode,
+    }
+}
+
+c_mirror! {
+    /// An in-flight batch between staging and confirmation/rollback.
+    MarmotAppInvitePlanInFlight from AppInvitePlanInFlightFfi {
+        copy batch_seq: u64,
+        copy state: MarmotAppInvitePlanInFlightState,
+        copy tree_mode: MarmotAppInviteTreeMode,
+        opt_str commit_id_hex,
+        str_vec members/members_len,
+        str_vec initial_admins/initial_admins_len,
+    }
+}
+
+c_mirror! {
+    /// One invitee's entry within `MarmotAppInvitePlan`.
+    MarmotAppInvitePlanMember from AppInvitePlanMemberFfi {
+        copy position: u32,
+        str account_id_hex,
+        copy initial_admin: bool,
+        copy tree_mode: MarmotAppInviteTreeMode,
+        rec status: MarmotAppInvitePlanMemberStatus,
+        copy updated_at_ms: u64,
+    }
+}
+
+c_mirror! {
+    /// Durable multi-batch invite plan read from SQLite.
+    /// Free with `marmot_app_invite_plan_free` (or `marmot_app_invite_plan_list_free`
+    /// when returned as a list).
+    MarmotAppInvitePlan from AppInvitePlanFfi,
+    free marmot_app_invite_plan_free,
+    list(MarmotAppInvitePlanList, marmot_app_invite_plan_list_free) {
+        str plan_id,
+        str group_id_hex,
+        copy source: MarmotAppInvitePlanSource,
+        copy status: MarmotAppInvitePlanStatus,
+        opt_copy has_held_reason/held_reason: MarmotAppInvitePlanHoldReason,
+        copy created_at_ms: u64,
+        copy updated_at_ms: u64,
+        copy next_attempt_at_ms: u64,
+        copy retry_attempts: u32,
+        copy directory_incomplete_attempts: u32,
+        copy next_batch_seq: u64,
+        opt_rec in_flight: MarmotAppInvitePlanInFlight,
+        vec pending_batches/pending_batches_len: MarmotAppInvitePlanBatch,
+        opt_str terminal_failure_kind,
+        vec members/members_len: MarmotAppInvitePlanMember,
+    }
+}
+
+c_mirror! {
+    /// Additive outcome returned by `marmot_invite_members_with_plan`.
+    /// `plan` is NULL on the single-Commit fast path. Free the whole result
+    /// with `marmot_invite_members_with_plan_free`.
+    MarmotInviteMembersWithPlanResult from InviteMembersWithPlanResultFfi,
+    free marmot_invite_members_with_plan_free {
+        rec invite: MarmotInviteMembersResult,
+        opt_rec plan: MarmotAppInvitePlan,
     }
 }
 use crate::MarmotStatus;
@@ -1332,6 +1637,189 @@ mod tests {
         assert_eq!(mirror.summary.message_ids_len, 1);
         let root = boxed(mirror);
         unsafe { marmot_group_invite_decline_result_free(root) };
+    }
+
+    #[test]
+    fn durable_invite_plan_preserves_variants_and_frees_deeply() {
+        let _guard = crate::memory::audit::test_lock();
+        #[cfg(feature = "alloc-audit")]
+        let start = crate::memory::audit::live_allocations();
+
+        let text = |ptr: *const std::ffi::c_char| unsafe {
+            std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned()
+        };
+
+        let sample_plan = AppInvitePlanFfi {
+            plan_id: "plan-1".into(),
+            group_id_hex: "01".repeat(16),
+            source: AppInvitePlanSourceFfi::Invite,
+            status: AppInvitePlanStatusFfi::Active,
+            held_reason: Some(AppInvitePlanHoldReasonFfi::GroupCommitUndelivered),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            next_attempt_at_ms: 15_200,
+            retry_attempts: 2,
+            directory_incomplete_attempts: 1,
+            next_batch_seq: 3,
+            in_flight: Some(AppInvitePlanInFlightFfi {
+                batch_seq: 2,
+                state: AppInvitePlanInFlightStateFfi::Publishing,
+                tree_mode: AppInviteTreeModeFfi::Inline,
+                commit_id_hex: Some("aa".repeat(32)),
+                members: vec!["bb".repeat(32)],
+                initial_admins: vec!["bb".repeat(32)],
+            }),
+            pending_batches: vec![AppInvitePlanBatchFfi {
+                members: vec!["cc".repeat(32)],
+                tree_mode: AppInviteTreeModeFfi::Inline,
+            }],
+            terminal_failure_kind: None,
+            members: vec![
+                AppInvitePlanMemberFfi {
+                    position: 0,
+                    account_id_hex: "11".repeat(32),
+                    initial_admin: false,
+                    tree_mode: AppInviteTreeModeFfi::Inline,
+                    status: AppInvitePlanMemberStatusFfi::Confirmed {
+                        commit_id_hex: "dd".repeat(32),
+                    },
+                    updated_at_ms: 150,
+                },
+                AppInvitePlanMemberFfi {
+                    position: 1,
+                    account_id_hex: "22".repeat(32),
+                    initial_admin: true,
+                    tree_mode: AppInviteTreeModeFfi::Inline,
+                    status: AppInvitePlanMemberStatusFfi::Failed {
+                        failure: AppInvitePlanMemberFailureFfi::EventTooLarge {
+                            artifact: marmot_uniffi::OversizedArtifactFfi::Welcome,
+                            size_class: marmot_uniffi::EventSizeClassFfi::Under64Kib,
+                        },
+                    },
+                    updated_at_ms: 160,
+                },
+                AppInvitePlanMemberFfi {
+                    position: 2,
+                    account_id_hex: "33".repeat(32),
+                    initial_admin: false,
+                    tree_mode: AppInviteTreeModeFfi::Inline,
+                    status: AppInvitePlanMemberStatusFfi::Failed {
+                        failure: AppInvitePlanMemberFailureFfi::StageFailed,
+                    },
+                    updated_at_ms: 170,
+                },
+                AppInvitePlanMemberFfi {
+                    position: 3,
+                    account_id_hex: "44".repeat(32),
+                    initial_admin: false,
+                    tree_mode: AppInviteTreeModeFfi::Inline,
+                    status: AppInvitePlanMemberStatusFfi::AlreadyMember,
+                    updated_at_ms: 180,
+                },
+                AppInvitePlanMemberFfi {
+                    position: 4,
+                    account_id_hex: "55".repeat(32),
+                    initial_admin: false,
+                    tree_mode: AppInviteTreeModeFfi::Inline,
+                    status: AppInvitePlanMemberStatusFfi::InFlight,
+                    updated_at_ms: 190,
+                },
+                AppInvitePlanMemberFfi {
+                    position: 5,
+                    account_id_hex: "66".repeat(32),
+                    initial_admin: false,
+                    tree_mode: AppInviteTreeModeFfi::Inline,
+                    status: AppInvitePlanMemberStatusFfi::Pending,
+                    updated_at_ms: 195,
+                },
+            ],
+        };
+
+        let standalone: MarmotAppInvitePlan = sample_plan.clone().into();
+        unsafe {
+            assert_eq!(text(standalone.plan_id), "plan-1");
+            assert_eq!(standalone.status, MarmotAppInvitePlanStatus::Active);
+            assert!(standalone.has_held_reason);
+            assert_eq!(
+                standalone.held_reason,
+                MarmotAppInvitePlanHoldReason::GroupCommitUndelivered
+            );
+            assert!(!standalone.in_flight.is_null());
+            assert_eq!(
+                (*standalone.in_flight).state,
+                MarmotAppInvitePlanInFlightState::Publishing
+            );
+            assert_eq!(standalone.members_len, 6);
+            let members = std::slice::from_raw_parts(standalone.members, standalone.members_len);
+            assert_eq!(
+                members[0].status.kind,
+                MarmotAppInvitePlanMemberStatusKind::Confirmed
+            );
+            assert_eq!(text(members[0].status.commit_id_hex), "dd".repeat(32));
+            assert_eq!(
+                members[1].status.kind,
+                MarmotAppInvitePlanMemberStatusKind::Failed
+            );
+            assert!(members[1].status.has_failure);
+            assert_eq!(
+                members[1].status.failure.kind,
+                MarmotAppInvitePlanMemberFailureKind::EventTooLarge
+            );
+            assert!(members[1].status.failure.has_event_too_large);
+            assert_eq!(
+                members[1].status.failure.artifact,
+                MarmotOversizedArtifact::Welcome
+            );
+            assert_eq!(
+                members[1].status.failure.size_class,
+                MarmotEventSizeClass::Under64Kib
+            );
+            assert_eq!(
+                members[2].status.failure.kind,
+                MarmotAppInvitePlanMemberFailureKind::StageFailed
+            );
+            marmot_app_invite_plan_free(boxed(standalone));
+            marmot_app_invite_plan_free(std::ptr::null_mut());
+        }
+
+        let mut terminal_plan = sample_plan.clone();
+        terminal_plan.status = AppInvitePlanStatusFfi::CompletedWithFailures;
+        terminal_plan.held_reason = None;
+        terminal_plan.in_flight = None;
+        terminal_plan.pending_batches.clear();
+        terminal_plan.terminal_failure_kind = Some("publish".into());
+        let list: MarmotAppInvitePlanList = vec![sample_plan, terminal_plan.clone()].into();
+        unsafe {
+            assert_eq!(list.len, 2);
+            let items = std::slice::from_raw_parts(list.items, list.len);
+            assert!(!items[1].has_held_reason);
+            assert!(items[1].in_flight.is_null());
+            assert_eq!(text(items[1].terminal_failure_kind), "publish");
+            marmot_app_invite_plan_list_free(boxed(list));
+            marmot_app_invite_plan_list_free(std::ptr::null_mut());
+        }
+
+        let outcome: MarmotInviteMembersWithPlanResult = InviteMembersWithPlanResultFfi {
+            invite: InviteMembersResultFfi {
+                summary: None,
+                member_outcomes: vec![MemberResolutionOutcomeFfi {
+                    account_id_hex: "11".repeat(32),
+                    status: MemberResolutionStatusFfi::Selected,
+                    selected_device_count: 1,
+                }],
+            },
+            plan: Some(terminal_plan),
+        }
+        .into();
+        unsafe {
+            assert!(!outcome.plan.is_null());
+            assert_eq!(outcome.invite.member_outcomes_len, 1);
+            marmot_invite_members_with_plan_free(boxed(outcome));
+            marmot_invite_members_with_plan_free(std::ptr::null_mut());
+        }
+
+        #[cfg(feature = "alloc-audit")]
+        assert_eq!(crate::memory::audit::live_allocations(), start);
     }
 }
 

@@ -109,6 +109,8 @@ pub(crate) const TABLE_OWNERS: &[(&str, Side)] = &[
     ("app_installed_emoji", Side::App),
     ("app_installed_emoji_sets", Side::App),
     ("app_installed_sticker_packs", Side::App),
+    ("app_invite_plan_members", Side::App),
+    ("app_invite_plans", Side::App),
     ("app_pending_welcome_delivery", Side::App),
     ("app_prepared_group_image_upload", Side::App),
     ("app_sticker_assets", Side::App),

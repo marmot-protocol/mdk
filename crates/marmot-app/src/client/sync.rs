@@ -642,6 +642,7 @@ impl AppClient {
     /// an immediate worker pass.
     pub(crate) fn note_connectivity_restored(&mut self) -> Result<usize, AppError> {
         let woken = self.wake_retained_sends(RetainedSendWake::All);
+        let _woken_plans = self.wake_active_invite_plans_on_connectivity_restored();
         // Always wake the recovery runner on a connectivity-restored edge and
         // refresh its per-spell reconnect-probe allowance so overdue probes,
         // rechecks, or retries run promptly after mobile suspend/resume or an

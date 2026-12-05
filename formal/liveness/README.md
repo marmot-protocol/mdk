@@ -79,6 +79,15 @@ unconfigured intentionally quarantines that group at hydration (`GroupHydrationQ
 `crates/cgka-engine/src/engine.rs::hydrate_one_stored_group`, after indexing its `transport_group_id` route per
 `mdk#364`) until reopened with that suite enabled.
 
+App-layer durable batched invite plans ([`crates/marmot-app/src/client/invite_plans.rs`](../../crates/marmot-app/src/client/invite_plans.rs))
+sit strictly above the engine/session layer modeled in `ConvergenceLifecycle.tla`: each batch submits at most one
+ordinary `SendIntent::Invite` Commit only after the prior batch confirms canonical and passes
+`ensure_group_change_admitted`, reusing existing session/engine fanout, bounded supersession reissue, and restart
+rehydration without introducing new engine states or epoch transitions. Maintenance ticks advance at most one active
+plan per group with bounded batch work (`MAX_BATCHES_PER_MAINTENANCE_PASS` /
+`MAX_BATCH_ATTEMPTS_PER_MAINTENANCE_PASS`) under `MaintenancePasses::Run`, preserving
+`ConvergenceLifecycle.tla` and `InboundRecovery.tla` fairness.
+
 ## Rust mirror
 
 The Rust/Stateright mirror is

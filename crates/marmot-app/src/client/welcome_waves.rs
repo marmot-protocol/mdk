@@ -219,6 +219,7 @@ impl AppClient {
     /// turns this on: it takes each started wave
     /// ([`Self::take_started_welcome_waves`]) and settles it.
     pub(crate) fn detach_welcome_waves(&mut self) {
+        self.detached_welcome_waves = true;
         self.runtime.set_detached_welcome_waves(true);
         self.runtime.set_detached_outbound_fanout_tails(true);
     }

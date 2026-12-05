@@ -1164,13 +1164,31 @@ Acknowledge the recorded group-disband failure.
 
 **Current.**
 
-Invite the available accounts in `member_refs` into one Commit, returning ordered per-account outcomes. `summary` is absent for nonempty all-unavailable input; no Commit is created. Selection is not Welcome delivery. Empty input, native membership-edit refusals, authorization, and global runtime failures remain errors.
+Invite the available accounts in `member_refs` atomically into one Commit, returning ordered per-account outcomes. `summary` is absent for nonempty all-unavailable input; no Commit is created. Selection is not Welcome delivery. Empty input, oversized or mixed-limit invites, active durable invite plans on the group (`GroupCommitPending`), native membership-edit refusals, authorization, and global runtime failures remain errors; use `invite_members_with_plan` for durable size-driven multi-batch execution and typed per-invitee execution failures.
 
 ### `Marmot::invite_members_with_initial_admins`
 
 **Current.**
 
-Invite available accounts in `member_refs` and grant admin to selected accounts named in `initial_admin_refs` in the same Commit. Every initial admin must be a requested invitee; unavailable invitees receive no role. Returns the same optional summary and ordered member outcomes as `invite_members`.
+Invite available accounts in `member_refs` and grant admin to selected accounts named in `initial_admin_refs` atomically in the same Commit. Every initial admin must be a requested invitee; unavailable invitees receive no role. Returns the same optional summary and ordered member outcomes as `invite_members`; use `invite_members_with_plan` for durable multi-batch invites.
+
+### `Marmot::invite_members_with_plan`
+
+**Current.**
+
+Invite available accounts in `member_refs` (and promote `initial_admin_refs` in the same batch that adds them), returning `InviteMembersWithPlanResultFfi` (`invite` + optional `plan: Option<AppInvitePlanFfi>`). When all selected invitees fit within relay event limits and no durable invite plan is active on the group, executes on the single-Commit fast path with `plan = None`. Otherwise persists a SQLite-backed durable invite plan before staging batch 1, splits across sequential inline `Add` Commits when needed, keeps `initial_admins` aligned with the batch that adds them, surfaces `held_reason: Option<AppInvitePlanHoldReasonFfi>` (`GroupCommitUndelivered` / `GroupCatchingUp`) when waiting on delivery or catch-up, records typed per-invitee refusals (`EventTooLarge`, `MissingKeyPackage`, `StageFailed`, etc.) without blocking valid invitees, and resumes queued batches across worker maintenance and restarts.
+
+### `Marmot::invite_plans`
+
+**Current.**
+
+List durable batched invite plans (`Vec<AppInvitePlanFfi>`) for `group_id_hex`, or all active durable invite plans across the account when `group_id_hex` is `None`. Local SQLite read; sends nothing. Inspect `status`, `held_reason`, `pending_batches`, `in_flight`, and `members` to track background progress or typed per-invitee failures.
+
+### `Marmot::invite_plan`
+
+**Current.**
+
+Read one durable batched invite plan (`Option<AppInvitePlanFfi>`) by `plan_id`. Local SQLite read; returns `None` when absent.
 
 ### `Marmot::remove_members`
 

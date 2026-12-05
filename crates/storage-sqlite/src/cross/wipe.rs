@@ -273,6 +273,13 @@ impl SqliteAccountStorage {
                         &cgka_traits::GroupId::new(group_id.clone()),
                     )?;
                     super::routes::delete_group_recovery_state(&tx, &group_id)?;
+                    deleted = deleted.saturating_add(
+                        tx.execute_cached(
+                            "DELETE FROM app_invite_plans WHERE group_id_hex = ?1",
+                            params![group_id_hex],
+                        )
+                        .storage()?,
+                    );
                     tx.execute_cached(
                         "DELETE FROM local_group_deletion_frontiers WHERE group_id_hex = ?1",
                         params![group_id_hex],
@@ -316,6 +323,7 @@ impl SqliteAccountStorage {
                         "history_deliveries_owed",
                         "history_deliveries_parked",
                         "history_delivery_sends",
+                        "app_invite_plans",
                         "app_pending_welcome_delivery",
                         "pending_push_registration_removals",
                         "message_drafts",

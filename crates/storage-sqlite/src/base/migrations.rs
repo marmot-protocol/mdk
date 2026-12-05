@@ -467,6 +467,8 @@ mod migration_0237_transport_fanout_schedule;
 mod migration_0238_local_submission_media_receipt;
 #[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
 mod migration_0239_multi_suite_lifecycle_and_history_keys;
+#[path = "migrations/0240_durable_invite_plans.rs"]
+mod migration_0240_durable_invite_plans;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1755,6 +1757,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0239_multi_suite_lifecycle_and_history_keys",
         suspend_foreign_keys: &[],
         apply: migration_0239_multi_suite_lifecycle_and_history_keys::apply,
+    },
+    Migration {
+        version: 240,
+        name: "0240_durable_invite_plans",
+        suspend_foreign_keys: &[],
+        apply: migration_0240_durable_invite_plans::apply,
     },
 ];
 
