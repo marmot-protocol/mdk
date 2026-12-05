@@ -136,11 +136,17 @@ test features. A change to a lower crate breaks the crates above it, and a
 targeted run of your own crate never sees that. A runtime-crate change almost
 always reaches `marmot-app`, about 8 minutes on a warm build: run it once, on
 the commit you push, and use targeted `cargo nextest run -p <crate> -E
-'test(<area>)'` while you iterate. Run one at a time per machine; concurrent
-full suites saturate the CPU and timing-sensitive tests fail. When `wn-cli` is
-affected it then runs `wn-cli`'s CLI end-to-end suite on its own, as CI does.
-It leaves the simulator to the smoke below and the table rows. Record it in
-`Local-Checks:`; `Required CI` rejects a team PR that changes a crate without it.
+'test(<area>)'` while you iterate. Both `just dependents-nextest` and
+`just simulator-smoke` serialize automatically across worktrees on the same
+machine via `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock`
+(`MDK_VERIFY_LOCK=0` to opt out), because concurrent full suites saturate the
+CPU and timing-sensitive tests fail. Run every other check unlocked (see the
+Verification section of `AGENTS.md`) — never wrap lighter checks in a manual
+`flock` or chain extra commands inside the lock. When `wn-cli` is affected
+`just dependents-nextest` then runs `wn-cli`'s CLI end-to-end suite on its own,
+as CI does. It leaves the simulator to the smoke below and the table rows.
+Record it in `Local-Checks:`; `Required CI` rejects a team PR that changes a
+crate without it.
 
 Clippy runs twice because CI does: code used only by feature-gated tests is
 dead in the default build (#3826 broke `master` that way).
@@ -190,14 +196,20 @@ team PR skips; a row you skip is a failure you push to `master`.
 
 **A row you cannot run here.** Linux compiles neither Apple- nor Windows-only
 code, and an unlabelled team PR compiles nothing at all, so a row you skip
-locally is checked nowhere before merge. When a row needs an OS or tool your
-machine lacks (a Mac, Windows, the Android NDK, `clang` for WASM), the
-matching hosted job stands in for it, but only where that job builds the
-Cargo target (library, test, example) and features you changed: label the PR `ci:apple` for the Apple row and `ci:full` for
-any other, keep it a draft, and mark it ready only once that job passed on the
-current head (steps 4 and 5). When no hosted job builds the code, stop and ask
-the user for a machine that can run the row. Name each stand-in row and its
-job in the PR's Verification section and in the report. Saying you skipped a
+locally is checked nowhere before merge. Before falling back to a hosted job
+because a tool looks unset in your shell env, check whether the tool is
+already installed on the machine (for example `ANDROID_NDK_HOME`,
+`ANDROID_NDK_ROOT`, or `ANDROID_HOME/ndk` for `just android-check`, and `ODIN`
+or `~/.local/share/mdk-odin/odin` for `marmot-markdown` builds). When a row
+truly needs an OS or tool your machine lacks (a Mac, Windows, or an
+uninstalled Android NDK / WASM `clang`), the matching hosted job stands in for
+it, but only where that job builds the Cargo target (library, test, example)
+and features you changed: label the PR `ci:apple` for the Apple row and
+`ci:full` for any other, keep it a draft, and mark it ready only once that job
+passed on the current head (steps 4 and 5). Do not attach `ci:full` when every
+applicable step 2 row ran locally. When no hosted job builds the code, stop and
+ask the user for a machine that can run the row. Name each stand-in row and
+its job in the PR's Verification section and in the report. Saying you skipped a
 row does not cover it.
 
 An initial cohort-release PR follows the release exception in the root
@@ -330,7 +342,9 @@ later applies only to the next push or to "Re-run all jobs".
 The same list holds for every head a ready PR gets, including a fix or a
 rebase from step 5. When its readiness rests on a stand-in job, mark it draft
 again (`gh pr ready <pr> --undo`) before pushing the new head, and ready once
-the job passed on it.
+the job passed on it; if the PR previously carried `ci:full` only as a stand-in
+and every applicable step 2 row now runs locally on the current head, remove
+`ci:full` before pushing so the fast team `Required CI` gate runs instead.
 
 ## 5. Make it ready
 

@@ -205,9 +205,14 @@ just dependents-nextest                                                        #
 
 - `just dependents-nextest` runs the full suites of every crate you changed and of every crate that depends on one,
   with the Canary's test features, so a change to a lower crate cannot break `marmot-session` or `marmot-app` unseen.
-  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, one at a time per machine,
-  and record it in `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Also run any
-  feature-gated suite the nearest `AGENTS.md` Verification section names.
+  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, and record it in
+  `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Both `just dependents-nextest` and
+  `just simulator-smoke` serialize automatically across worktrees on the same machine via
+  `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock` (`MDK_VERIFY_LOCK=0` disables it).
+  Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,
+  `just android-check`, `just flake-stress`, targeted nextest filters, and `review-local`) unlocked — never wrap them in
+  a manual `flock` or chain extra commands under the verify lock, or concurrent sessions on shared machines will stall.
+  Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
 - Run the `just` gates the nearest `AGENTS.md` names for the files you touched. Outside crates:
   `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; installers and install docs →
