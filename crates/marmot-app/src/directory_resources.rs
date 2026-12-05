@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use marmot_account::AccountSummary;
 
@@ -273,6 +274,7 @@ impl MarmotApp {
         self.inner.root.join(APP_CACHE_DB_FILE)
     }
 
+    #[cfg(test)]
     pub(crate) fn directory_cache_for_account(
         &self,
         account: &AccountSummary,
@@ -294,6 +296,16 @@ impl MarmotApp {
     ) -> Result<DirectoryCache, AppError> {
         self.ensure_storage_open("directory cache")?;
         self.clean_future_dated_directory_caches_for_all_accounts_once()?;
+        self.open_directory_cache_after_cleanup(label, account_id_hex, local_signing)
+    }
+
+    fn open_directory_cache_after_cleanup(
+        &self,
+        label: &str,
+        account_id_hex: &str,
+        local_signing: bool,
+    ) -> Result<DirectoryCache, AppError> {
+        self.ensure_storage_open("directory cache")?;
         if let Some(cache) = self
             .inner
             .directory_caches
@@ -374,7 +386,11 @@ impl MarmotApp {
 
         let mut caches = Vec::with_capacity(accounts.len());
         for account in accounts {
-            caches.push(self.directory_cache_for_account(&account)?);
+            caches.push(self.open_directory_cache_after_cleanup(
+                &account.label,
+                &account.account_id_hex,
+                account.local_signing,
+            )?);
         }
 
         self.migrate_legacy_directory_cache_once(&caches)?;
@@ -385,12 +401,23 @@ impl MarmotApp {
         &self,
         caches: &[DirectoryCache],
     ) -> Result<(), AppError> {
-        let mut checked = self
+        if self
             .inner
             .legacy_directory_cache_checked
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let _guard = self
+            .inner
+            .legacy_directory_cache_migration_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *checked {
+        if self
+            .inner
+            .legacy_directory_cache_checked
+            .load(Ordering::Acquire)
+        {
             return Ok(());
         }
         let legacy_path = self.legacy_directory_cache_path();
@@ -399,7 +426,9 @@ impl MarmotApp {
             .transpose()?;
 
         let Some(entries) = legacy_entries else {
-            *checked = true;
+            self.inner
+                .legacy_directory_cache_checked
+                .store(true, Ordering::Release);
             return Ok(());
         };
 
@@ -442,7 +471,9 @@ impl MarmotApp {
             }
         }
         remove_sqlite_file_set(&legacy_path)?;
-        *checked = true;
+        self.inner
+            .legacy_directory_cache_checked
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -450,6 +481,13 @@ impl MarmotApp {
         &self,
         accounts: &[AccountSummary],
     ) -> Result<(), AppError> {
+        if self
+            .inner
+            .future_dated_directory_cache_cleaned
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         // Every cache open runs this first, so holding one lock from the
         // marker check to the marker write means no cache opens before the
         // cleanup finishes. Without it, a caller that saw no marker could
@@ -460,11 +498,21 @@ impl MarmotApp {
         let _cleanup = CLEANUP
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .inner
+            .future_dated_directory_cache_cleaned
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         let marker_path = self
             .inner
             .root
             .join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
         if marker_path.exists() {
+            self.inner
+                .future_dated_directory_cache_cleaned
+                .store(true, Ordering::Release);
             return Ok(());
         }
         fs::create_dir_all(&self.inner.root)?;
@@ -473,10 +521,20 @@ impl MarmotApp {
             remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;
         }
         fs_private::write_private(&marker_path, b"done\n")?;
+        self.inner
+            .future_dated_directory_cache_cleaned
+            .store(true, Ordering::Release);
         Ok(())
     }
 
     fn clean_future_dated_directory_caches_for_all_accounts_once(&self) -> Result<(), AppError> {
+        if self
+            .inner
+            .future_dated_directory_cache_cleaned
+            .load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
         let accounts = self
             .account_home()
             .accounts()?

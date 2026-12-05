@@ -996,7 +996,7 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         record: RelayEventRecord,
     ) -> Result<(), DirectoryError> {
-        let mut fetched = match key_package_from_record(record) {
+        let fetched = match key_package_from_record(record) {
             Ok(fetched) => fetched,
             Err(error) => {
                 if let Err(reconcile_error) =
@@ -1012,9 +1012,9 @@ impl<R: DirectoryResources> Directory<R> {
                 return Err(error);
             }
         };
-        fetched.relay_lists = self
-            .cached_relay_list_status(account_id_hex)
-            .unwrap_or_else(|_| AccountRelayListStatus::empty());
+        // `key_package_from_record` initializes `fetched.relay_lists` empty, and
+        // `project_key_package` merges it with the entry's cached relay lists
+        // inside `update_directory_entry_with_options`, avoiding a redundant pre-read.
         self.remember_directory_key_package_inner(&fetched, false, false)
     }
 
