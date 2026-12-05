@@ -1308,6 +1308,11 @@ impl AppClient {
             || !self.pending_group_projection_updates.is_empty()
             || !self.pending_local_group_deletion_frontier_clears.is_empty()
             || !self.pending_projection_updates.is_empty()
+            || !self
+                .agent_session_row_updates
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
             || !self.pending_application_event_acks.is_empty()
             || self
                 .pending_resumed_message_notifications

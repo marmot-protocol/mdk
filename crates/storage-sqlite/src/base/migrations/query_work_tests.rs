@@ -672,6 +672,7 @@ fn retention_indexes_upgrade() {
                             | "recipient_confirmed"
                             | "agent_stream_json"
                             | "timeline_order_seq"
+                            | "agent_session_version_at"
                     )
                 })
                 .collect::<Vec<_>>();

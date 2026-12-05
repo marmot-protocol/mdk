@@ -7,5 +7,6 @@
   editing an older session brings its title back; deleted and invalidated items are skipped, and ties break by message
   ID. The field is empty when that item has no title or its agent is blocked. A title is the agent's plaintext,
   trimmed, one line and at most 200 characters. New items, edits, deletions, invalidations and history pruning refresh
-  only that chat's row, and the title never changes the row's activity order, unread counts or last-message preview.
-  Rows created before the update fill in on the first chat-list or conversation read.
+  only that chat's row, and an open chat list or conversation shows the change, pruning included. The title never
+  changes the row's activity order, unread counts or last-message preview. Rows created before the update fill in
+  shortly after the account opens, in bounded background steps, and an open chat list updates when they do.

@@ -1055,11 +1055,59 @@ impl AppClient {
         group_id: &GroupId,
         now_seconds: u64,
     ) -> Result<SecureDeleteExpiredResult, AppError> {
-        self.app.secure_prune_expired_account_app_events(
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let pruned = self.app.secure_prune_expired_account_app_events(
             &self.state.label,
-            &hex::encode(group_id.as_slice()),
+            &group_id_hex,
             now_seconds,
+        )?;
+        if pruned.agent_session_changed {
+            self.queue_agent_session_row_update(group_id_hex);
+        }
+        Ok(pruned.into())
+    }
+
+    /// A committed prune or upgrade backfill moved the group's agent session
+    /// title. A shown chat-list row and conversation header have no other
+    /// reason to re-read, so the row goes out like any other chat-list change.
+    pub(crate) fn queue_agent_session_row_update(&self, group_id_hex: String) {
+        let chat_list_row = match self.app.chat_list_row(&self.state.label, &group_id_hex) {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(
+                    target: "marmot_app::retention",
+                    method = "queue_agent_session_row_update",
+                    error_kind = error.privacy_safe_kind(),
+                    "the chat-list row was not read after its session title changed"
+                );
+                return;
+            }
+        };
+        self.agent_session_row_updates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(crate::AppProjectionUpdate {
+                group_id_hex,
+                timeline_messages: Vec::new(),
+                timeline_changes: Vec::new(),
+                chat_list_row,
+                chat_list_trigger: crate::ChatListUpdateTrigger::SnapshotRefresh,
+            });
+    }
+
+    /// The chat-list updates session title changes queued, in order.
+    pub(crate) fn take_agent_session_row_updates(&mut self) -> Vec<crate::AppProjectionUpdate> {
+        std::mem::take(
+            self.agent_session_row_updates
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// Move queued session title updates into the pending drain.
+    pub(crate) fn absorb_agent_session_row_updates(&mut self) {
+        let queued = self.take_agent_session_row_updates();
+        self.pending_projection_updates.extend(queued);
     }
 
     pub(crate) fn encrypted_media_component_id(profile: ProtocolProfile) -> u16 {
@@ -1159,6 +1207,7 @@ impl AppClient {
     }
 
     pub(crate) fn take_pending_projection_updates(&mut self) -> Vec<crate::AppProjectionUpdate> {
+        self.absorb_agent_session_row_updates();
         std::mem::take(&mut self.pending_projection_updates)
     }
 

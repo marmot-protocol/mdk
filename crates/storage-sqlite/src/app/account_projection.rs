@@ -70,6 +70,7 @@ impl MergeCheckpointResult for crate::app::timeline::SecurePruneAppEventsResult 
             .collect::<std::collections::BTreeSet<_>>();
         hashes.extend(other.media_ciphertext_sha256);
         self.media_ciphertext_sha256 = hashes.into_iter().collect();
+        self.agent_session_changed |= other.agent_session_changed;
     }
 }
 

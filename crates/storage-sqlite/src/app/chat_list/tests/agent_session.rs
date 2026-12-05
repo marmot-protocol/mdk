@@ -300,7 +300,7 @@ fn a_session_in_one_group_leaves_other_rows_alone() {
 }
 
 #[test]
-fn rows_from_before_the_columns_fill_on_the_first_ensure() {
+fn a_full_rebuild_recomputes_an_empty_title() {
     let store = store_with_row();
     apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
     // An upgraded database can have session items, empty title columns, and
@@ -382,11 +382,17 @@ fn pruning_the_session_item_clears_the_title() {
     apply(&store, &session(&id('1'), AGENT_A, 10, 1, "Pruned"));
     let row = apply(&store, &chat("m1", REMOTE, 30, "kept"));
     assert_eq!(titled(&row), Some(("Pruned", 10, AGENT_A)));
-    store
+    let pruned = store
         .secure_prune_app_events_before(GROUP, 20, LOCAL, &no_mentions)
         .unwrap();
+    assert!(pruned.agent_session_changed, "{pruned:?}");
     let row = store.chat_list_row(GROUP).unwrap().unwrap();
     assert_eq!(row.agent_session, None);
+    // Pruning what never held the title reports no change.
+    let pruned = store
+        .secure_prune_app_events_before(GROUP, 31, LOCAL, &no_mentions)
+        .unwrap();
+    assert!(!pruned.agent_session_changed, "{pruned:?}");
     assert_eq!(
         row.last_message.as_ref().map(|m| m.message_id_hex.as_str()),
         Some("m1")
@@ -486,45 +492,73 @@ fn a_title_leaves_the_avatar_and_title_fields_alone() {
     assert_eq!(after.group_name, before.group_name);
 }
 
-#[test]
-fn agent_session_backfill_fills_rows_once_without_a_rebuild() {
-    let store = store_with_row();
-    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
-    let version = |store: &SqliteAppStorage| -> i64 {
-        store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT mention_counts_version FROM chat_list_projection_meta WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
-    // Version 5 is the projection just before the session columns.
+/// An upgraded database: session items projected before the rank existed,
+/// empty title columns, and the projection version before the title.
+fn forget_ranks_and_titles(store: &SqliteAppStorage, projection_version: i64) {
+    store
+        .restart_agent_session_backfill_for_test(projection_version)
+        .unwrap();
+}
+
+fn backfill_until_done(store: &SqliteAppStorage) -> (usize, Vec<String>) {
+    let (mut steps, mut changed) = (0, Vec::new());
+    loop {
+        let step = store.backfill_chat_list_agent_sessions().unwrap();
+        steps += 1;
+        changed.extend(step.changed_groups);
+        if !step.more {
+            return (steps, changed);
+        }
+        assert!(steps < 100, "the backfill must finish");
+    }
+}
+
+fn projection_meta(store: &SqliteAppStorage) -> (i64, i64) {
     store
         .lock()
         .unwrap()
-        .execute_batch(
-            "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
-                agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
-             UPDATE chat_list_projection_meta SET mention_counts_version = 5, agent_sessions_ready = 0;",
+        .query_row(
+            "SELECT mention_counts_version, agent_sessions_ready
+             FROM chat_list_projection_meta WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .unwrap();
-    store.ensure_chat_list_agent_sessions().unwrap();
-    assert_eq!(version(&store), 6);
+        .unwrap()
+}
+
+#[test]
+fn agent_session_backfill_fills_rows_once_without_a_rebuild() {
+    let store = store_with_row();
+    apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Older"));
+    apply(&store, &session(&id('2'), AGENT_A, 200, 1, "Renamed later"));
+    // The edit moves the older session in front, so the rank must come from
+    // the edit's time, not the item's own.
+    apply(
+        &store,
+        &session_edit(&id('3'), &id('1'), AGENT_A, 300, 2, "Kept"),
+    );
+    forget_ranks_and_titles(&store, 5);
+    assert_eq!(
+        store.chat_list_row(GROUP).unwrap().unwrap().agent_session,
+        None
+    );
+    assert_eq!(backfill_until_done(&store), (1, vec![GROUP.to_owned()]));
+    assert_eq!(projection_meta(&store), (6, 1));
     assert_eq!(
         titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
         Some(("Kept", 100, AGENT_A))
     );
 
-    // A current projection is left alone.
+    // A filled database is left alone.
     store
         .lock()
         .unwrap()
         .execute_batch("UPDATE chat_list_rows SET agent_session_title = 'untouched'")
         .unwrap();
-    store.ensure_chat_list_agent_sessions().unwrap();
+    assert_eq!(
+        store.backfill_chat_list_agent_sessions().unwrap(),
+        crate::AgentSessionBackfillStep::default()
+    );
     assert_eq!(
         titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
         Some(("untouched", 100, AGENT_A))
@@ -535,34 +569,116 @@ fn agent_session_backfill_fills_rows_once_without_a_rebuild() {
 fn agent_session_backfill_fills_rows_behind_an_older_projection() {
     let store = store_with_row();
     apply(&store, &session(&id('1'), AGENT_A, 100, 1, "Kept"));
-    // An upgrade from a projection older than version 5: the window and
-    // conversation reads still show the title on first read, and the full
-    // rebuild that projection needs is left to `ensure_chat_list_rows`.
-    store
-        .lock()
-        .unwrap()
-        .execute_batch(
-            "UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
-                agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
-             UPDATE chat_list_projection_meta SET mention_counts_version = 3, agent_sessions_ready = 0;",
-        )
-        .unwrap();
-    store.ensure_chat_list_agent_sessions().unwrap();
+    // An upgrade from a projection older than version 5 is filled too, and
+    // the full rebuild that projection needs is left to `ensure_chat_list_rows`.
+    forget_ranks_and_titles(&store, 3);
+    assert_eq!(backfill_until_done(&store), (1, vec![GROUP.to_owned()]));
     assert_eq!(
         titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
         Some(("Kept", 100, AGENT_A))
     );
-    let (version, ready): (i64, i64) = store
+    assert_eq!(projection_meta(&store), (3, 1));
+}
+
+/// Each step reads a bounded slice of the timeline and resumes where the
+/// last one stopped. A backfilled rank is display-only, so it marks no row
+/// for an unread recount.
+#[test]
+fn agent_session_backfill_resumes_across_bounded_steps() {
+    let store = store_with_row();
+    // Six hundred rows sort before the session item, more than one step reads.
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 600)
+             INSERT INTO message_timeline(group_id_hex, message_id_hex, direction, sender,
+                 plaintext, kind, tags_json, timeline_at, received_at, reactions_json)
+             SELECT ?1, printf('0%063d', x), 'received', 'cc', 'text', 9, '[]', x, x, '{}'
+             FROM n",
+            [GROUP],
+        )
+        .unwrap();
+    apply(&store, &session(&id('1'), AGENT_A, 700, 1, "Last"));
+    forget_ranks_and_titles(&store, 6);
+    store
+        .lock()
+        .unwrap()
+        .execute_batch("DELETE FROM chat_list_unread_dirty_messages")
+        .unwrap();
+
+    let first = store.backfill_chat_list_agent_sessions().unwrap();
+    assert_eq!(
+        first,
+        crate::AgentSessionBackfillStep {
+            changed_groups: Vec::new(),
+            more: true
+        }
+    );
+    assert_eq!(
+        store.chat_list_row(GROUP).unwrap().unwrap().agent_session,
+        None
+    );
+    assert_eq!(projection_meta(&store), (6, 0));
+    // The next step resumes from the stored cursor.
+    assert_eq!(backfill_until_done(&store), (1, vec![GROUP.to_owned()]));
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Last", 700, AGENT_A))
+    );
+    let dirty: i64 = store
         .lock()
         .unwrap()
         .query_row(
-            "SELECT mention_counts_version, agent_sessions_ready
-             FROM chat_list_projection_meta WHERE id = 1",
+            "SELECT count(*) FROM chat_list_unread_dirty_messages",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .unwrap();
-    assert_eq!((version, ready), (3, 1));
+    assert_eq!(dirty, 0);
+}
+
+/// The item type is matched on the decoded `fields` value, so a `session`
+/// type spelled with a JSON escape ranks and titles exactly like the plain
+/// spelling, through both the projection and the upgrade backfill.
+#[test]
+fn an_escaped_session_type_counts_like_the_plain_one() {
+    let store = store_with_row();
+    let plain = session(&id('1'), AGENT_A, 100, 1, "Plain");
+    let escaped = app_event(
+        &id('2'),
+        AGENT_B,
+        200,
+        cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+        item_tags(1, r#"{"type":"sess\u0069on","body":{"title":"Escaped"}}"#),
+    );
+    assert_eq!(
+        titled(&apply(&store, &plain)),
+        Some(("Plain", 100, AGENT_A))
+    );
+    let row = apply(&store, &escaped);
+    assert_eq!(titled(&row), Some(("Escaped", 200, AGENT_B)));
+    let ranks = store
+        .lock()
+        .unwrap()
+        .prepare(
+            "SELECT agent_session_version_at FROM message_timeline
+             WHERE group_id_hex = ?1 AND kind = 1201 ORDER BY message_id_hex",
+        )
+        .unwrap()
+        .query_map([GROUP], |row| row.get::<_, Option<i64>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(ranks, [Some(100), Some(200)]);
+    assert_rebuild_agrees(&store, &row);
+
+    forget_ranks_and_titles(&store, 6);
+    backfill_until_done(&store);
+    assert_eq!(
+        titled(&store.chat_list_row(GROUP).unwrap().unwrap()),
+        Some(("Escaped", 200, AGENT_B))
+    );
 }
 
 #[test]
@@ -585,13 +701,13 @@ fn only_a_title_change_is_reported_as_such() {
 }
 
 #[test]
-fn session_lookup_uses_the_partial_index() {
+fn session_lookup_is_one_ordered_index_probe() {
     let store = store_with_row();
     let conn = store.lock().unwrap();
     let plan = conn
         .prepare(&format!(
             "EXPLAIN QUERY PLAN {}",
-            super::super::agent_session::latest_session_sql()
+            super::super::agent_session::LATEST_SESSION_SQL
         ))
         .unwrap()
         .query_map([GROUP], |row| row.get::<_, String>(3))
@@ -603,4 +719,55 @@ fn session_lookup_uses_the_partial_index() {
         plan.contains("idx_message_timeline_agent_session"),
         "{plan}"
     );
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+/// Recomputing a group's title reads its top-ranked session item and nothing
+/// else: the work is the same with 64 or 1024 sessions, each with an edit.
+#[test]
+fn the_title_refresh_work_stays_flat_as_sessions_grow() {
+    use crate::base::query_work_test_support::{QUERY_MEASUREMENT, measure};
+    let _measurement = QUERY_MEASUREMENT.lock().unwrap();
+    let mut previous = None;
+    for count in [64_u64, 1024] {
+        let account = setup_store();
+        let store = account.app_storage();
+        store
+            .refresh_chat_list_row(LOCAL, GROUP, &no_mentions)
+            .unwrap();
+        for n in 0..count {
+            let item = format!("{:064x}", 2 * n + 1);
+            store
+                .record_app_event(&session(&item, AGENT_A, 10 + n, 1, &format!("S{n}")))
+                .unwrap();
+            store
+                .record_app_event(&session_edit(
+                    &format!("{:064x}", 2 * n + 2),
+                    &item,
+                    AGENT_A,
+                    10 + n,
+                    2,
+                    &format!("S{n} renamed"),
+                ))
+                .unwrap();
+        }
+        let (changed, work) = measure(&account, || {
+            let conn = store.lock().unwrap();
+            super::super::agent_session::refresh_agent_session_tx(&conn, GROUP).unwrap()
+        });
+        assert!(changed);
+        assert_eq!(
+            store
+                .chat_list_row(GROUP)
+                .unwrap()
+                .unwrap()
+                .agent_session
+                .map(|session| session.title),
+            Some(format!("S{} renamed", count - 1))
+        );
+        assert!(work < 200, "{count} sessions: {work} steps");
+        if let Some(previous) = previous.replace(work) {
+            assert_eq!(work, previous, "title work must not grow with sessions");
+        }
+    }
 }

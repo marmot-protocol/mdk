@@ -2165,3 +2165,150 @@ async fn mute_expiry_changes_windows_at_expiry_even_off_screen() {
     assert!(!row.rows[0].row.muted);
     f.runtime.shutdown_and_close().await.unwrap();
 }
+
+/// A titled session item in group `0000`, recorded with `retention` and
+/// projected onto its chat-list row.
+fn record_titled_session(f: &Fixture, retention: Option<cgka_traits::AppMessageRetentionDecision>) {
+    let storage = f.store.app_storage();
+    let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    let session = storage_sqlite::StoredAppEvent {
+        group_id_hex: "0000".into(),
+        message_id_hex: "01".repeat(32),
+        source_message_id_hex: Some("02".repeat(32)),
+        source_epoch: Some(0),
+        direction: "received".into(),
+        sender: "ee".repeat(32),
+        plaintext: String::new(),
+        kind: cgka_traits::MARMOT_APP_EVENT_KIND_AGENT_ITEM,
+        tags: vec![
+            tag(&["v", "1"]),
+            tag(&["state", "running"]),
+            tag(&["title", "Session"]),
+            tag(&["harness", "codex"]),
+            tag(&["item_id", "item-1"]),
+            tag(&["seq", "1"]),
+            tag(&[
+                "fields",
+                r#"{"type":"session","body":{"title":"Fix the build"}}"#,
+            ]),
+        ],
+        recorded_at: 1,
+        received_at: 1,
+        origin_commit_id: None,
+        moderation_grant: false,
+    };
+    storage
+        .record_app_event_with_retention(&session, retention)
+        .unwrap();
+    storage
+        .refresh_chat_list_rows(&f.account_id, &|_, _| false)
+        .unwrap();
+    while storage.backfill_chat_list_agent_sessions().unwrap().more {}
+}
+
+fn session_title(rows: &[storage_sqlite::ChatListRow]) -> Option<String> {
+    rows.iter()
+        .find(|row| row.group_id_hex == "0000")
+        .and_then(|row| row.agent_session.as_ref())
+        .map(|session| session.title.clone())
+}
+
+/// Start the account worker with a command on another group, so its first
+/// passes are not what refreshes a view opened afterwards.
+async fn start_account_worker(f: &Fixture) {
+    f.runtime
+        .secure_delete_expired_plaintext("alice", &GroupId::new(vec![0, 1]))
+        .await
+        .unwrap();
+}
+
+/// mdk#3892: a prune that removes the item a row's agent session title came
+/// from is the only change, so the open window must hear of it from the
+/// prune itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pruning_a_session_title_updates_an_open_chat_list_window() {
+    let f = Fixture::new(3);
+    // Long expired: the prune below removes it.
+    record_titled_session(
+        &f,
+        Some(cgka_traits::AppMessageRetentionDecision::new(1, 1)),
+    );
+    let title = |window: &ChatListWindowSnapshot| {
+        session_title(
+            &window
+                .rows
+                .iter()
+                .map(|r| r.row.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    start_account_worker(&f).await;
+    let mut sub = f
+        .runtime
+        .open_chat_list_window("alice", ChatListView::Chats, Some(20))
+        .await
+        .unwrap();
+    assert_eq!(title(&sub.snapshot).as_deref(), Some("Fix the build"));
+
+    let mut events = f.runtime.subscribe();
+    f.runtime
+        .secure_delete_expired_plaintext("alice", &GroupId::new(vec![0, 0]))
+        .await
+        .unwrap();
+    // The row goes out after the prune commits and before its reply.
+    let mut published = None;
+    while let Ok(event) = events.try_recv() {
+        if let MarmotAppEvent::ProjectionUpdated(update) = event
+            && update.account_id_hex == f.account_id
+            && update.update.group_id_hex == "0000"
+        {
+            published = Some(update.update);
+        }
+    }
+    let published = published.expect("the prune publishes the group's row");
+    assert_eq!(
+        published.chat_list_trigger,
+        ChatListUpdateTrigger::SnapshotRefresh
+    );
+    assert_eq!(
+        published.chat_list_row.expect("chat row").agent_session,
+        None
+    );
+    let pruned = next_where(&mut sub, |window| title(window).is_none()).await;
+    assert!(ids(&pruned).contains(&"0000"));
+    f.runtime.shutdown_and_close().await.unwrap();
+}
+
+/// mdk#3892: titles the upgrade backfill fills reach a chat list that is
+/// already open, the legacy one included, which hears only row updates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfilled_session_titles_reach_an_open_legacy_chat_list() {
+    let f = Fixture::new(3);
+    record_titled_session(&f, None);
+    start_account_worker(&f).await;
+    // The upgraded state: nothing ranked or titled until the backfill runs.
+    f.store
+        .app_storage()
+        .restart_agent_session_backfill_for_test(6)
+        .unwrap();
+    let mut legacy = f.runtime.subscribe_chat_list("alice", false).await.unwrap();
+    assert_eq!(session_title(&legacy.snapshot), None);
+    f.app.inner.presentation_signals.wake();
+    loop {
+        let update = tokio::time::timeout(Duration::from_secs(10), legacy.recv())
+            .await
+            .expect("the backfill publishes the row")
+            .expect("subscription open");
+        if let RuntimeChatListUpdate::Row { trigger, row } = update
+            && row.group_id_hex == "0000"
+        {
+            assert_eq!(trigger, ChatListUpdateTrigger::SnapshotRefresh);
+            assert_eq!(
+                row.agent_session.map(|session| session.title).as_deref(),
+                Some("Fix the build")
+            );
+            break;
+        }
+    }
+    f.runtime.shutdown_and_close().await.unwrap();
+}
