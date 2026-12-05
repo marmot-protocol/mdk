@@ -1502,3 +1502,126 @@ async fn projection_ignores_eviction() {
     assert!(selected.is_empty());
     plane.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
+    use tokio::sync::mpsc;
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x39; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let keys = Keys::generate();
+    let author = keys.public_key().to_hex();
+    let plane = MarmotRelayPlane::full_history();
+    let state = DirectoryState::default();
+    let (commands, mut command_rx) = mpsc::channel(32);
+    let dummy_task = tokio::spawn(std::future::pending::<()>());
+    let handle = crate::sync::DirectorySyncHandle::from_parts_for_unit_test(
+        commands,
+        dummy_task.abort_handle(),
+    );
+    *state.sync_handle.write().unwrap() = Some(handle.clone());
+
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: author.clone(),
+                label: "fixture".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared: shared.clone(),
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        },
+        plane.clone(),
+        state,
+    );
+
+    let now = crate::unix_now_seconds();
+    // Creating a new watched directory user must enqueue a sync rebuild.
+    directory
+        .remember_directory_profile_if_newer(
+            &author,
+            &UserProfileMetadata {
+                name: Some("first".into()),
+                created_at: now - 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        handle.rebuild_queued(),
+        "adding a new directory user must enqueue a sync rebuild"
+    );
+    assert!(matches!(
+        command_rx.try_recv(),
+        Ok(crate::sync::DirectorySyncCommand::Rebuild { respond: None })
+    ));
+    handle.clear_rebuild_queued_for_unit_test();
+
+    // Updating an already-watched user (profile, relay list, KeyPackage) must not
+    // enqueue a sync rebuild because the watched author set did not change.
+    directory
+        .remember_directory_profile_if_newer(
+            &author,
+            &UserProfileMetadata {
+                name: Some("second".into()),
+                created_at: now - 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let relay_list_event = EventBuilder::new(Kind::from(10002), "")
+        .tags([Tag::parse(["r", "wss://relay.example"]).unwrap()])
+        .custom_created_at(Timestamp::from_secs(now - 9))
+        .finalize(&keys)
+        .unwrap();
+    directory
+        .ingest_directory_relay_event(RelayEventRecord {
+            endpoints: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            event: NostrTransportEvent::from_nostr_event(&relay_list_event).unwrap(),
+        })
+        .unwrap();
+    let kp = FetchedKeyPackage {
+        account_id_hex: author.clone(),
+        key_package: cgka_traits::engine::KeyPackage::new(vec![0xab; 32]),
+        key_package_id: "slot-1".into(),
+        key_package_ref_hex: "cc".repeat(32),
+        key_package_event_id: "dd".repeat(32),
+        created_at: now - 8,
+        source_relays: vec!["wss://relay.example".into()],
+        relay_lists: AccountRelayListStatus::empty(),
+    };
+    directory.remember_directory_key_package(&kp).unwrap();
+
+    assert!(
+        !handle.rebuild_queued(),
+        "updating an existing directory user must not enqueue a sync rebuild"
+    );
+    assert!(
+        matches!(command_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "no rebuild command should be sent when only an existing user changes"
+    );
+
+    dummy_task.abort();
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}

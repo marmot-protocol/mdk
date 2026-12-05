@@ -526,3 +526,522 @@ async fn live_directory_forgery_cannot_change_persisted_metadata() {
     );
     reopened.close_storage().unwrap();
 }
+
+async fn wait_for_profile_name(
+    app: &MarmotApp,
+    profile_updates: &mut tokio::sync::broadcast::Receiver<String>,
+    account_id: &str,
+    expected: &str,
+    wait: std::time::Duration,
+) {
+    tokio::time::timeout(wait, async {
+        loop {
+            if app
+                .directory()
+                .directory_entry_for_account_id(account_id)
+                .unwrap()
+                .and_then(|entry| entry.profile)
+                .and_then(|profile| profile.name)
+                .as_deref()
+                == Some(expected)
+            {
+                break;
+            }
+            match profile_updates.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("profile update channel closed before reaching {expected}")
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for profile name {expected}"));
+}
+
+struct MockDirectoryRelay {
+    url: String,
+    live_directory_reqs: Arc<std::sync::atomic::AtomicUsize>,
+    finite_kind0_reqs: Arc<std::sync::atomic::AtomicUsize>,
+    initial_subscribed_rx: oneshot::Receiver<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_mock_directory_relay(
+    finite_kind0_authors: Vec<String>,
+    finite_kind0_events: Vec<serde_json::Value>,
+    fail_first_finite_attempts: usize,
+) -> MockDirectoryRelay {
+    use futures::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let live_directory_reqs = Arc::new(AtomicUsize::new(0));
+    let finite_kind0_reqs = Arc::new(AtomicUsize::new(0));
+    let server_live_reqs = live_directory_reqs.clone();
+    let server_finite_reqs = finite_kind0_reqs.clone();
+    let (initial_subscribed_tx, initial_subscribed_rx) = oneshot::channel();
+    let initial_tx = Arc::new(std::sync::Mutex::new(Some(initial_subscribed_tx)));
+
+    let server = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_live_reqs = server_live_reqs.clone();
+            let server_finite_reqs = server_finite_reqs.clone();
+            let finite_kind0_authors = finite_kind0_authors.clone();
+            let finite_kind0_events = finite_kind0_events.clone();
+            let initial_tx = initial_tx.clone();
+            connections.spawn(async move {
+                let Ok(mut socket) = accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(message)) = socket.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if request[0] == "REQ" {
+                        let subscription = request[1].as_str().unwrap().to_owned();
+                        let is_finite_kind0 = !subscription.starts_with("directory_")
+                            && request
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .skip(2)
+                                .any(|filter| {
+                                    let has_kind_0 =
+                                        filter["kinds"].as_array().is_some_and(|kinds| {
+                                            kinds.iter().any(|k| k.as_u64() == Some(0))
+                                        });
+                                    let has_target_author =
+                                        filter["authors"].as_array().is_some_and(|authors| {
+                                            authors.iter().any(|a| {
+                                                a.as_str().is_some_and(|hex| {
+                                                    finite_kind0_authors.iter().any(|t| t == hex)
+                                                })
+                                            })
+                                        });
+                                    has_kind_0 && has_target_author
+                                });
+                        if is_finite_kind0 {
+                            let attempt = server_finite_reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                            if attempt <= fail_first_finite_attempts {
+                                return;
+                            }
+                            for event_json in &finite_kind0_events {
+                                if socket
+                                    .send(Message::Text(
+                                        serde_json::json!(["EVENT", subscription, event_json])
+                                            .to_string()
+                                            .into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        if socket
+                            .send(Message::Text(
+                                serde_json::json!(["EOSE", subscription]).to_string().into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if subscription.starts_with("directory_") {
+                            let count = server_live_reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                            if count >= 4
+                                && let Some(tx) = initial_tx.lock().unwrap().take()
+                            {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    MockDirectoryRelay {
+        url,
+        live_directory_reqs,
+        finite_kind0_reqs,
+        initial_subscribed_rx,
+        server,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_directory_lag_burst_converges_without_force_rebuild_storm() {
+    use crate::MarmotAppConfig;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::time::timeout;
+    use transport_nostr::{DirectoryRelayEventRecord, DirectoryRelayPlaneEvent};
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let burst_keys = Keys::generate();
+    let burst_author = burst_keys.public_key().to_hex();
+    let missed_keys = Keys::generate();
+    let missed_author = missed_keys.public_key().to_hex();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+    let missed_profile =
+        EventBuilder::new(Kind::Metadata, r#"{"name":"recovered-via-finite-fetch"}"#)
+            .custom_created_at(Timestamp::from_secs(stamp))
+            .finalize(&missed_keys)
+            .unwrap();
+    let relay = spawn_mock_directory_relay(
+        vec![missed_author.clone()],
+        vec![serde_json::to_value(&missed_profile).unwrap()],
+        0,
+    )
+    .await;
+
+    let app = MarmotApp::with_relay_and_config(
+        temp.path(),
+        relay.url.clone(),
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    app.account_home().create_account("alice").unwrap();
+    for author in [&burst_author, &missed_author] {
+        app.directory()
+            .remember_directory_user_with_reason_for_test(author, "message")
+            .unwrap();
+    }
+    let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
+
+    let (commands, command_rx) = mpsc::channel(32);
+    // Deliberately narrow broadcast capacity so a burst overflows into Lagged.
+    let (events, event_rx) = tokio::sync::broadcast::channel(16);
+    let worker = tokio::spawn(run_directory_sync_worker(
+        app.directory(),
+        app.inner.relay_plane.clone(),
+        command_rx,
+        event_rx,
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    // Initial rebuild establishes 4 live subscriptions: local, users, local-deletions, users-deletions.
+    let (respond, response) = oneshot::channel();
+    commands
+        .send(DirectorySyncCommand::Rebuild {
+            respond: Some(respond),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), relay.initial_subscribed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(relay.live_directory_reqs.load(Ordering::SeqCst), 4);
+    assert_eq!(relay.finite_kind0_reqs.load(Ordering::SeqCst), 0);
+
+    // Burst far more events than the 16-slot channel capacity plus repeated
+    // RecoveryRequired notices, ending with a final fence profile.
+    // `missed_author`'s profile stays solely on the relay to prove finite
+    // backed-off recovery retrieves missed records without tearing down live subs.
+    for index in 0..80_u64 {
+        if index % 16 == 0 {
+            let _ = events.send(DirectoryRelayPlaneEvent::RecoveryRequired);
+        }
+        let name = if index == 79 {
+            "converged".to_owned()
+        } else {
+            format!("burst-{index}")
+        };
+        let profile = EventBuilder::new(Kind::Metadata, format!(r#"{{"name":"{name}"}}"#))
+            .custom_created_at(Timestamp::from_secs(stamp + index))
+            .finalize(&burst_keys)
+            .unwrap();
+        let _ = events.send(DirectoryRelayPlaneEvent::Record(
+            DirectoryRelayEventRecord {
+                endpoints: vec![],
+                event: NostrTransportEvent::from_nostr_event(&profile).unwrap(),
+            },
+        ));
+    }
+
+    wait_for_profile_name(
+        &app,
+        &mut profile_updates,
+        &burst_author,
+        "converged",
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_profile_name(
+        &app,
+        &mut profile_updates,
+        &missed_author,
+        "recovered-via-finite-fetch",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    assert_eq!(
+        relay.live_directory_reqs.load(Ordering::SeqCst),
+        4,
+        "lag recovery must not issue force_rebuild live directory REQ frames"
+    );
+    assert_eq!(
+        relay.finite_kind0_reqs.load(Ordering::SeqCst),
+        1,
+        "lag/recovery burst must coalesce into one bounded finite fetch pass"
+    );
+
+    commands.send(DirectorySyncCommand::Shutdown).await.unwrap();
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    app.inner.relay_plane.shutdown().await;
+    app.close_storage().unwrap();
+    relay.server.abort();
+    let _ = relay.server.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_directory_lag_recovery_preserves_multi_relay_author_coverage() {
+    use crate::MarmotAppConfig;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::time::timeout;
+    use transport_nostr::DirectoryRelayPlaneEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let author_a_keys = Keys::generate();
+    let author_a = author_a_keys.public_key().to_hex();
+    let author_b_keys = Keys::generate();
+    let author_b = author_b_keys.public_key().to_hex();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+
+    let a_newest = EventBuilder::new(Kind::Metadata, r#"{"name":"a-newest"}"#)
+        .custom_created_at(Timestamp::from_secs(stamp + 20))
+        .finalize(&author_a_keys)
+        .unwrap();
+    let a_middle = EventBuilder::new(Kind::Metadata, r#"{"name":"a-middle"}"#)
+        .custom_created_at(Timestamp::from_secs(stamp + 10))
+        .finalize(&author_a_keys)
+        .unwrap();
+    let b_older = EventBuilder::new(Kind::Metadata, r#"{"name":"b-older"}"#)
+        .custom_created_at(Timestamp::from_secs(stamp))
+        .finalize(&author_b_keys)
+        .unwrap();
+
+    // Relay 1 serves author_a (newest) + author_b (older); relay 2 serves only a
+    // distinct middle version for author_a. Cross-relay limit truncation at 2
+    // would select [a-newest, a-middle] and drop b-older completely.
+    let relay_1 = spawn_mock_directory_relay(
+        vec![author_a.clone(), author_b.clone()],
+        vec![
+            serde_json::to_value(&a_newest).unwrap(),
+            serde_json::to_value(&b_older).unwrap(),
+        ],
+        0,
+    )
+    .await;
+    let relay_2 = spawn_mock_directory_relay(
+        vec![author_a.clone(), author_b.clone()],
+        vec![serde_json::to_value(&a_middle).unwrap()],
+        0,
+    )
+    .await;
+
+    let app = MarmotApp::with_relays_and_config(
+        temp.path(),
+        vec![relay_1.url.clone(), relay_2.url.clone()],
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    app.account_home().create_account("alice").unwrap();
+    for author in [&author_a, &author_b] {
+        app.directory()
+            .remember_directory_user_with_reason_for_test(author, "message")
+            .unwrap();
+    }
+    let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
+
+    let (commands, command_rx) = mpsc::channel(32);
+    let (events, event_rx) = tokio::sync::broadcast::channel(16);
+    let worker = tokio::spawn(run_directory_sync_worker(
+        app.directory(),
+        app.inner.relay_plane.clone(),
+        command_rx,
+        event_rx,
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    let (respond, response) = oneshot::channel();
+    commands
+        .send(DirectorySyncCommand::Rebuild {
+            respond: Some(respond),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), relay_1.initial_subscribed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), relay_2.initial_subscribed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    events
+        .send(DirectoryRelayPlaneEvent::RecoveryRequired)
+        .unwrap();
+
+    wait_for_profile_name(
+        &app,
+        &mut profile_updates,
+        &author_a,
+        "a-newest",
+        Duration::from_secs(10),
+    )
+    .await;
+    wait_for_profile_name(
+        &app,
+        &mut profile_updates,
+        &author_b,
+        "b-older",
+        Duration::from_secs(10),
+    )
+    .await;
+
+    commands.send(DirectorySyncCommand::Shutdown).await.unwrap();
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    app.inner.relay_plane.shutdown().await;
+    app.close_storage().unwrap();
+    relay_1.server.abort();
+    relay_2.server.abort();
+    let _ = relay_1.server.await;
+    let _ = relay_2.server.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_directory_lag_recovery_retries_without_second_lag_notice() {
+    use crate::MarmotAppConfig;
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::time::timeout;
+    use transport_nostr::DirectoryRelayPlaneEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let missed_keys = Keys::generate();
+    let missed_author = missed_keys.public_key().to_hex();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+    let missed_profile = EventBuilder::new(Kind::Metadata, r#"{"name":"recovered-after-retry"}"#)
+        .custom_created_at(Timestamp::from_secs(stamp))
+        .finalize(&missed_keys)
+        .unwrap();
+
+    // Fail attempt 1 by dropping the socket before EOSE, then succeed on attempt 2.
+    let relay = spawn_mock_directory_relay(
+        vec![missed_author.clone()],
+        vec![serde_json::to_value(&missed_profile).unwrap()],
+        1,
+    )
+    .await;
+
+    let app = MarmotApp::with_relay_and_config(
+        temp.path(),
+        relay.url.clone(),
+        MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    app.account_home().create_account("alice").unwrap();
+    app.directory()
+        .remember_directory_user_with_reason_for_test(&missed_author, "message")
+        .unwrap();
+    let mut profile_updates = app.inner.presentation_signals.profile_updates.subscribe();
+
+    let (commands, command_rx) = mpsc::channel(32);
+    let (events, event_rx) = tokio::sync::broadcast::channel(16);
+    let worker = tokio::spawn(run_directory_sync_worker(
+        app.directory(),
+        app.inner.relay_plane.clone(),
+        command_rx,
+        event_rx,
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    let (respond, response) = oneshot::channel();
+    commands
+        .send(DirectorySyncCommand::Rebuild {
+            respond: Some(respond),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), relay.initial_subscribed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Send exactly ONE RecoveryRequired notice: backoff fires attempt 1 (2s),
+    // fails, and automatically retries attempt 2 (+4s = ~6s total).
+    events
+        .send(DirectoryRelayPlaneEvent::RecoveryRequired)
+        .unwrap();
+
+    wait_for_profile_name(
+        &app,
+        &mut profile_updates,
+        &missed_author,
+        "recovered-after-retry",
+        Duration::from_secs(15),
+    )
+    .await;
+
+    assert_eq!(relay.finite_kind0_reqs.load(Ordering::SeqCst), 2);
+    assert_eq!(relay.live_directory_reqs.load(Ordering::SeqCst), 4);
+
+    commands.send(DirectorySyncCommand::Shutdown).await.unwrap();
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    app.inner.relay_plane.shutdown().await;
+    app.close_storage().unwrap();
+    relay.server.abort();
+    let _ = relay.server.await;
+}
