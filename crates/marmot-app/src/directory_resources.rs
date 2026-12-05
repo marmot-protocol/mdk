@@ -123,8 +123,9 @@ impl DirectoryResources for MarmotApp {
     }
 
     fn account_key_package_published(&self, account_id_hex: &str) {
-        self.inner.sign_in_nudges.nudge(account_id_hex);
-        self.inner.device_group_wakes.sign_in_nudged(account_id_hex);
+        if self.inner.sign_in_nudges.nudge(account_id_hex) {
+            self.inner.device_group_wakes.sign_in_nudged(account_id_hex);
+        }
     }
 }
 

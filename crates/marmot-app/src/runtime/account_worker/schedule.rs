@@ -239,6 +239,11 @@ impl Schedule {
             || state.wall.is_some_and(|wall| wall <= now_wall)
     }
 
+    /// Whether at least one job should run now.
+    pub(super) fn has_due(&self, now: Instant, now_wall: u64) -> bool {
+        Job::ALL.into_iter().any(|job| self.due(job, now, now_wall))
+    }
+
     /// Move `job`'s deadline to `at`, by the worker's clock, and its wall
     /// time to `wall`, keeping a pending wake. Session maintenance re-reads
     /// its due time after other work, which must not cancel a wake already
