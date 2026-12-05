@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Serialize heavy local verification runs across worktrees using an exclusive flock.
+"""Cap concurrent heavy local test runs across worktrees with a pool of flock slots.
 
-Only `just dependents-nextest` and `just simulator-smoke` should hold this lock so
-lightweight checks, targeted tests, clippy, and reviews stay concurrent.
+Only the test-execution phase of `just dependents-nextest` and `just simulator-smoke`
+should hold a slot; build the test binaries before taking one, and keep lightweight
+checks, targeted tests, clippy, and reviews outside the pool entirely.
+
+Slot 0 is the lock file itself; slot `i` > 0 is `<lock file>.<i>`.
 
 Controls:
   MDK_VERIFY_LOCK=0        Bypass locking locally.
-  MDK_VERIFY_LOCK_PATH     Override the lock file path.
+  MDK_VERIFY_LOCK_PATH     Override the lock file path (slot 0).
+  MDK_VERIFY_SLOTS         Number of runs allowed at once (default: CPUs // 5, at least 1).
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ except ImportError:  # pragma: no cover - Windows has no fcntl
 
 
 CONTENTION_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)})
+CPUS_PER_SLOT = 5
+POLL_SECS = 0.5
 
 
 def _resolve_lock_path() -> Path | None:
@@ -44,9 +50,46 @@ def _resolve_lock_path() -> Path | None:
     return None
 
 
+def _cpu_count() -> int:
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
+
+
+def slot_count(label: str = "verify") -> int:
+    """Concurrent runs allowed: `MDK_VERIFY_SLOTS`, else one per `CPUS_PER_SLOT` CPUs (at least 1)."""
+    raw = os.environ.get("MDK_VERIFY_SLOTS", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value >= 1:
+            return value
+        print(f"verify-lock ({label}): ignoring invalid MDK_VERIFY_SLOTS={raw!r}", file=sys.stderr, flush=True)
+    return max(1, _cpu_count() // CPUS_PER_SLOT)
+
+
+def _slot_path(lock_path: Path, slot: int) -> Path:
+    return lock_path if slot == 0 else lock_path.with_name(f"{lock_path.name}.{slot}")
+
+
+def _try_lock(fd: int) -> bool:
+    """Take `fd`'s exclusive flock without blocking; False when another process holds it."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in CONTENTION_ERRNOS:
+            return False
+        raise
+
+
 @contextmanager
 def acquire_verify_lock(label: str = "verify") -> Iterator[None]:
-    """Hold the shared machine verification lock for the wrapped block when enabled."""
+    """Hold one slot of the machine's verification pool for the wrapped block when enabled."""
     if fcntl is None or os.environ.get("MDK_VERIFY_LOCK") == "0":
         yield
         return
@@ -57,52 +100,47 @@ def acquire_verify_lock(label: str = "verify") -> Iterator[None]:
         yield
         return
 
-    fd = -1
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
-        os.set_inheritable(fd, False)
-    except OSError as exc:
-        if fd >= 0:
-            os.close(fd)
-        print(f"verify-lock ({label}): cannot open {lock_path}: {exc}; running unlocked", file=sys.stderr, flush=True)
-        yield
-        return
-
-    locked = False
+    slots = slot_count(label)
+    fds: list[int] = []
+    held = -1
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except OSError as exc:
-            if exc.errno not in CONTENTION_ERRNOS:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            for slot in range(slots):
+                fd = os.open(_slot_path(lock_path, slot), os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0), 0o600)
+                fds.append(fd)
+                os.set_inheritable(fd, False)
+            held = next((i for i, fd in enumerate(fds) if _try_lock(fd)), -1)
+            if held < 0:
                 print(
-                    f"verify-lock ({label}): cannot lock {lock_path}: {exc}; running unlocked",
+                    f"verify-lock ({label}): all {slots} slot(s) at {lock_path} busy; waiting...",
                     file=sys.stderr,
                     flush=True,
                 )
-            else:
-                print(f"verify-lock ({label}): waiting for {lock_path}...", file=sys.stderr, flush=True)
                 wait_start = time.monotonic()
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                waited = time.monotonic() - wait_start
-                locked = True
+                while held < 0:
+                    time.sleep(POLL_SECS)
+                    held = next((i for i, fd in enumerate(fds) if _try_lock(fd)), -1)
                 print(
-                    f"verify-lock ({label}): acquired {lock_path} after {waited:.1f}s",
+                    f"verify-lock ({label}): acquired slot {held + 1}/{slots} after {time.monotonic() - wait_start:.1f}s",
                     file=sys.stderr,
                     flush=True,
                 )
+        except OSError as exc:
+            print(f"verify-lock ({label}): cannot lock {lock_path}: {exc}; running unlocked", file=sys.stderr, flush=True)
+            held = -1
         yield
     finally:
-        if locked:
+        if held >= 0:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                fcntl.flock(fds[held], fcntl.LOCK_UN)
             except OSError:
                 pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class _Cancelled(BaseException):

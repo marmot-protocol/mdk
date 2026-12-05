@@ -98,6 +98,18 @@ def nextest_commands(files: list[str], metadata: dict, features: list[str]) -> l
     return commands
 
 
+def build_command(command: list[str]) -> list[str]:
+    """The `--no-run` build of a nextest run command at low CPU priority, so it can compile outside the verify lock."""
+    build = ["nice", "-n", "10", *command[:3], "--no-run"]
+    args = iter(command[3:])
+    for arg in args:
+        if arg == "-E":
+            next(args, None)
+        elif arg != "--no-fail-fast":
+            build.append(arg)
+    return build
+
+
 def git_changed_files(base: str) -> list[str]:
     """Files changed since the merge-base with `base`, committed or not, plus untracked files."""
 
@@ -139,9 +151,22 @@ def main(argv: list[str] | None = None) -> int:
     # Lazy import keeps isolated check_pr_trailers tests independent of with_verify_lock.py.
     from with_verify_lock import acquire_verify_lock, run_command
 
-    failed = False
+    # Compile every test binary before taking a slot: the slot caps concurrent test
+    # execution, and holding it through a cold build would idle the machine.
+    runnable = []
+    for command in commands:
+        build = build_command(command)
+        print("dependents-nextest: " + " ".join(build), flush=True)
+        rc, cancelled = run_command(build, cwd=ROOT)
+        if cancelled is not None:
+            return rc
+        if rc == 0:
+            runnable.append(command)
+    failed = len(runnable) != len(commands)
+    if not runnable:
+        return 1
     with acquire_verify_lock("dependents-nextest"):
-        for command in commands:
+        for command in runnable:
             print("dependents-nextest: " + " ".join(command), flush=True)
             rc, cancelled = run_command(command, cwd=ROOT)
             if cancelled is not None:

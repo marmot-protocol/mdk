@@ -454,6 +454,7 @@ conformance-slow:
 # process canaries and both cross-route regressions in PR CI; the complete
 # serialized process suite runs in the nightly lane below.
 simulator-smoke:
+    nice -n 10 cargo nextest run -p cgka-conformance-simulator --locked --no-run
     python3 scripts/with_verify_lock.py --label simulator-smoke -- bash -euo pipefail -c 'cargo nextest run -p cgka-conformance-simulator --locked --profile ci -E "$1" && cargo nextest run -p cgka-conformance-simulator --test process_orchestrator --locked --profile ci -E "$2"' _ {{quote(simulator-smoke-filter)}} {{quote(simulator-process-filter)}}
 
 # Complete generic simulator coverage for the nightly lane. Only the property
