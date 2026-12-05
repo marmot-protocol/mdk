@@ -36,6 +36,10 @@ fn removes_global_keys_and_keeps_everything_else_byte_for_byte() {
     );
     assert_eq!(
         url("https://example.com/?&&utm_source=x").as_deref(),
+        Some("https://example.com/?&")
+    );
+    assert_eq!(
+        url("https://example.com/?utm_source=x&").as_deref(),
         Some("https://example.com/")
     );
     assert_eq!(
@@ -389,6 +393,10 @@ fn keeps_links_whose_label_shows_the_tracking() {
         "[このリンクは?si付き](https://youtu.be/v?si=1)",
         "[这条链接有`?si`参数](https://youtu.be/v?si)",
         "[With `?q=1&si`](https://youtu.be/v?si)",
+        "[youtu.be/v?t=30&si](https://youtu.be/v?t=30&si=1)",
+        "[youtu.be/v?t=30&si&x=1](https://youtu.be/v?t=30&si=1)",
+        "[youtu.be/v?t=30&SI#frag](https://youtu.be/v?t=30&si=1)",
+        "[youtube.com/results?q=lofi%20beats&si](https://www.youtube.com/results?q=lofi%20beats&si=1)",
     ] {
         assert_eq!(cleaned(input), input, "{input:?}");
     }
