@@ -1,5 +1,5 @@
 mod agent_session;
-pub(crate) use agent_session::refresh_agent_session_tx;
+pub(crate) use agent_session::{agent_session_rank, refresh_agent_session_tx};
 mod attention;
 mod pages;
 mod query;
@@ -334,6 +334,16 @@ pub struct AgentSessionTitle {
     pub started_at: u64,
     /// The agent that sent the session item, as lowercase hex.
     pub agent_pubkey_hex: String,
+}
+
+/// What one [`SqliteAppStorage::backfill_chat_list_agent_sessions`] step did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentSessionBackfillStep {
+    /// The groups whose stored session title changed, in group order. Their
+    /// rows have no other change for open views to hear of.
+    pub changed_groups: Vec<String>,
+    /// Rows remain; call again after yielding.
+    pub more: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -846,43 +856,94 @@ impl SqliteAppStorage {
         })
     }
 
-    /// Fill the agent session title on rows built before the title migration, so
-    /// an upgrade shows titles without rebuilding every row. The chat-list
-    /// window, the presentation worker and conversation reads call this: none
-    /// of them runs [`Self::ensure_chat_list_rows`]. Readiness is tracked apart
-    /// from the projection version, so a database whose projection is older
-    /// than the version before [`AGENT_SESSION_PROJECTION_VERSION`] is filled
-    /// too and still gets its full rebuild later. A projection exactly one
-    /// version behind moves to the current one, since this was its only gap.
-    /// Once the rows are filled, checks readiness on the read-only connection.
-    pub fn ensure_chat_list_agent_sessions(&self) -> StorageResult<()> {
+    /// One bounded step of filling the agent session rank and title on rows
+    /// projected before they existed, so an upgrade shows titles without
+    /// rebuilding the timeline. The account's presentation worker calls this
+    /// until it reports no more work; no read path waits for it. Each step is
+    /// its own transaction over at most a fixed number of timeline rows and
+    /// resumes from a stored cursor, so the writer lock is held briefly and a
+    /// restart continues where it stopped. Readiness is tracked apart from the
+    /// projection version, so a database whose projection is older than the
+    /// version before [`AGENT_SESSION_PROJECTION_VERSION`] is filled too and
+    /// still gets its full rebuild later. A projection exactly one version
+    /// behind moves to the current one, since this was its only gap. Once
+    /// done, checks readiness on the read-only connection.
+    pub fn backfill_chat_list_agent_sessions(&self) -> StorageResult<AgentSessionBackfillStep> {
         if self.connection.with_read_only(agent_sessions_ready_tx)? {
-            return Ok(());
+            return Ok(AgentSessionBackfillStep::default());
         }
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
             if agent_sessions_ready_tx(&conn)? {
-                return Ok(());
+                return Ok(AgentSessionBackfillStep::default());
             }
-            let groups = {
-                let mut statement = conn
-                    .prepare_cached("SELECT group_id_hex FROM chat_list_rows")
-                    .storage()?;
-                statement
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .storage()?
-                    .collect::<Result<Vec<_>, _>>()
-                    .storage()?
-            };
-            for group_id_hex in &groups {
-                agent_session::refresh_agent_session_tx(&conn, group_id_hex)?;
-            }
-            set_agent_sessions_ready_tx(&conn)?;
-            if chat_list_projection_version_tx(&conn)? == AGENT_SESSION_PROJECTION_VERSION - 1 {
+            let (group, message) = conn
+                .query_row_cached(
+                    "SELECT agent_sessions_backfill_group, agent_sessions_backfill_message
+                     FROM chat_list_projection_meta WHERE id = 1",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )
+                .optional()
+                .storage()?
+                .unwrap_or_default();
+            let (next, changed_groups) = agent_session::backfill_agent_session_ranks_tx(
+                &conn,
+                (
+                    group.as_deref().unwrap_or_default(),
+                    message.as_deref().unwrap_or_default(),
+                ),
+            )?;
+            conn.execute_cached(
+                "UPDATE chat_list_projection_meta
+                 SET agent_sessions_backfill_group = ?1, agent_sessions_backfill_message = ?2,
+                     agent_sessions_ready = ?3
+                 WHERE id = 1",
+                params![
+                    next.as_ref().map(|(group, _)| group.as_str()),
+                    next.as_ref().map(|(_, message)| message.as_str()),
+                    next.is_none(),
+                ],
+            )
+            .storage()?;
+            if next.is_none()
+                && chat_list_projection_version_tx(&conn)? == AGENT_SESSION_PROJECTION_VERSION - 1
+            {
                 set_chat_list_projection_version_tx(&conn, AGENT_SESSION_PROJECTION_VERSION)?;
             }
-            Ok(())
+            Ok(AgentSessionBackfillStep {
+                changed_groups,
+                more: next.is_some(),
+            })
         })
+    }
+
+    /// Put the agent session columns back as migration 0241 leaves an upgraded
+    /// database: no ranks, no titles, the backfill not started, and the
+    /// projection at `projection_version`. Clears the unread recount marks,
+    /// which the reset's own timeline update would add. Test support only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn restart_agent_session_backfill_for_test(
+        &self,
+        projection_version: i64,
+    ) -> StorageResult<()> {
+        self.lock()?
+            .execute_batch(&format!(
+                "UPDATE message_timeline SET agent_session_version_at = NULL
+                    WHERE agent_session_version_at IS NOT NULL;
+                 UPDATE chat_list_rows SET agent_session_title = NULL, agent_session_at = NULL,
+                    agent_session_agent_hex = NULL, agent_session_message_id_hex = NULL;
+                 UPDATE chat_list_projection_meta SET mention_counts_version = {projection_version},
+                    agent_sessions_ready = 0, agent_sessions_backfill_group = NULL,
+                    agent_sessions_backfill_message = NULL;
+                 DELETE FROM chat_list_unread_dirty_messages;"
+            ))
+            .storage()
     }
 
     pub fn refresh_chat_list_rows(
@@ -1257,7 +1318,6 @@ pub(crate) fn rebuild_all_chat_list_rows_tx(
     // A full rebuild reconciles every derived field covered by the current
     // projection contract, including mentions and kind-1210 activity.
     set_chat_list_projection_version_tx(tx, CHAT_LIST_PROJECTION_VERSION)?;
-    set_agent_sessions_ready_tx(tx)?;
     Ok(())
 }
 
@@ -1325,11 +1385,7 @@ fn refresh_chat_list_row_for_messages_tx(
             mention_classifier,
         )?;
         write_chat_list_row_for_group_tx(tx, &group, unread, read_state.as_ref())?;
-        agent_session::refresh_agent_session_for_messages_tx(
-            tx,
-            &group.group_id_hex,
-            message_ids_hex,
-        )?;
+        agent_session::refresh_agent_session_tx(tx, &group.group_id_hex)?;
     }
     chat_list_row_tx(tx, group_id_hex)
 }
@@ -1372,7 +1428,7 @@ fn dirty_unread_messages_are_covered_tx(
 const CHAT_LIST_PROJECTION_VERSION: i64 = 6;
 
 /// The projection version that added the agent session title and nothing
-/// else; see [`SqliteAppStorage::ensure_chat_list_agent_sessions`].
+/// else; see [`SqliteAppStorage::backfill_chat_list_agent_sessions`].
 const AGENT_SESSION_PROJECTION_VERSION: i64 = 6;
 
 const CHAT_LIST_GROUP_ACTIVITY_TYPES: [&str; 5] = [
@@ -1604,15 +1660,6 @@ fn agent_sessions_ready_tx(tx: &Connection) -> StorageResult<bool> {
         .optional()
         .storage()?
         .is_some_and(|ready| ready != 0))
-}
-
-fn set_agent_sessions_ready_tx(tx: &Connection) -> StorageResult<()> {
-    tx.execute_cached(
-        "UPDATE chat_list_projection_meta SET agent_sessions_ready = 1 WHERE id = 1",
-        [],
-    )
-    .storage()?;
-    Ok(())
 }
 
 fn set_chat_list_projection_version_tx(tx: &Connection, version: i64) -> StorageResult<()> {

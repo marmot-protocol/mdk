@@ -496,6 +496,10 @@ pub struct SecurePruneAppEventsResult {
     /// it finds no additional rows to delete.
     #[serde(default)]
     pub erasure_pending: bool,
+    /// The prune changed the group's stored agent session title, so a shown
+    /// chat-list row is out of date.
+    #[serde(default)]
+    pub agent_session_changed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -609,6 +613,9 @@ struct TimelineRow {
     /// An agent item's `seq`, from its first event, which orders a turn's
     /// rows within one second; 0 for every other row.
     order_seq: u64,
+    /// When an agent item's shown version took effect: the time of the edit
+    /// that supplied it, or `None` while no edit applies.
+    agent_version_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2280,13 +2287,14 @@ fn secure_prune_selected_app_events_tx(
     )?;
     // The pruned events may have held the session title, or the edit that
     // gave it its current version.
-    crate::app::chat_list::refresh_agent_session_tx(tx, group_id_hex)?;
+    let agent_session_changed = crate::app::chat_list::refresh_agent_session_tx(tx, group_id_hex)?;
 
     Ok(SecurePruneAppEventsResult {
         pruned_messages: pruned.saturating_add(pruned_controls),
         pruned_media_epoch_secrets,
         media_ciphertext_sha256: media_ciphertext_sha256.into_iter().collect(),
         erasure_pending: false,
+        agent_session_changed,
     })
 }
 
@@ -3067,9 +3075,9 @@ fn write_message_timeline_row_tx(tx: &Connection, row: &TimelineRow) -> StorageR
             plaintext, kind, tags_json, timeline_at, received_at,
             reply_to_message_id_hex, media_json, reactions_json,
             deleted, deleted_by_message_id_hex, invalidation_status, edit_json, deletion_source,
-            recipient_confirmed, timeline_order_seq
+            recipient_confirmed, timeline_order_seq, agent_session_version_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(group_id_hex, message_id_hex) DO UPDATE SET
             source_message_id_hex = excluded.source_message_id_hex,
             source_epoch = excluded.source_epoch,
@@ -3089,7 +3097,8 @@ fn write_message_timeline_row_tx(tx: &Connection, row: &TimelineRow) -> StorageR
             edit_json = excluded.edit_json,
             deletion_source = excluded.deletion_source,
             recipient_confirmed = excluded.recipient_confirmed,
-            timeline_order_seq = excluded.timeline_order_seq",
+            timeline_order_seq = excluded.timeline_order_seq,
+            agent_session_version_at = excluded.agent_session_version_at",
         params![
             &row.group_id_hex,
             &row.message_id_hex,
@@ -3112,6 +3121,13 @@ fn write_message_timeline_row_tx(tx: &Connection, row: &TimelineRow) -> StorageR
             row.deletion_source.as_str(),
             row.recipient_confirmed,
             u64_to_i64(row.order_seq)?,
+            optional_u64_to_i64(crate::app::chat_list::agent_session_rank(
+                row.kind,
+                &row.tags,
+                !row.deleted && row.invalidation_status.is_none(),
+                row.timeline_at,
+                row.agent_version_at,
+            ))?,
         ],
     )
     .storage()?;
@@ -5001,6 +5017,7 @@ fn timeline_row_from_chat(event: &RawAppEvent) -> TimelineRow {
         recipient_confirmed: false,
         deleted_peer_reaction: false,
         order_seq: 0,
+        agent_version_at: None,
     }
 }
 
@@ -5034,6 +5051,7 @@ fn timeline_row_from_app_event(event: &RawAppEvent) -> TimelineRow {
         recipient_confirmed: false,
         deleted_peer_reaction: false,
         order_seq: cgka_traits::agent_events::agent_item_order_seq(event.kind, &event.tags),
+        agent_version_at: None,
     }
 }
 

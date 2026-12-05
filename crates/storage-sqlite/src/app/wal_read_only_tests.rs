@@ -145,11 +145,11 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
         license: None,
     })
     .unwrap();
-    app.ensure_chat_list_agent_sessions().unwrap();
+    app.backfill_chat_list_agent_sessions().unwrap();
 }
 
 fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
-    app.ensure_chat_list_agent_sessions().unwrap();
+    app.backfill_chat_list_agent_sessions().unwrap();
     let message_id = format!("{:064x}", 1);
     let window = app
         .read_chat_list_window(ChatListWindowQuery {

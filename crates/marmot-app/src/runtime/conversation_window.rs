@@ -928,8 +928,6 @@ impl MarmotAppRuntime {
                 let label = account.label.clone();
                 let epoch = blocking_app_task(move || {
                     let storage = app.account_storage(&label)?.app_storage();
-                    // The header reads the row's agent session title.
-                    storage.ensure_chat_list_agent_sessions()?;
                     Ok(storage.chat_presentation_version()?.store_epoch)
                 })
                 .await?;

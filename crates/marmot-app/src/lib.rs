@@ -2655,6 +2655,7 @@ impl MarmotApp {
             device_unlinked: false,
             cursor_audit_placements,
             pending_projection_updates: Vec::new(),
+            agent_session_row_updates: Default::default(),
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
             retained_projection_failures: 0,
@@ -8438,7 +8439,7 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
         now: u64,
-    ) -> Result<SecureDeleteExpiredResult, AppError> {
+    ) -> Result<SecurePruneAppEventsResult, AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         Ok(self
@@ -8449,8 +8450,7 @@ impl MarmotApp {
                 now,
                 &account.account_id_hex,
                 &classifier,
-            )?
-            .into())
+            )?)
     }
 
     /// Drop one failed own send from storage; see
