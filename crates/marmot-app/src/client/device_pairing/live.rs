@@ -375,7 +375,7 @@ impl AppClient {
         }
         let account = self.app.account_storage(&self.state.label)?;
         if account
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .is_some_and(|state| state.slot_withdrawn_at.is_some())
         {
             return Err(AppError::DeviceGroupRefused("device_group_busy"));
@@ -621,7 +621,7 @@ impl AppClient {
         let lifecycle = self
             .app
             .account_storage(&self.state.label)?
-            .key_package_lifecycle()?;
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
         // Never a KeyPackage this device already joined by: the link binds
         // its Welcome by KeyPackage alone, so a used one would also admit the
         // Welcome that installed a discarded copy of the same device group.

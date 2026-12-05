@@ -1199,8 +1199,10 @@ impl AccountDeviceHistoryKeyStorage for FlakyGroupRecordStorage {
     fn account_device_history_key(
         &self,
         marmot_identity: &MemberId,
+        ciphersuite: u16,
     ) -> StorageResult<Option<AccountDeviceHistoryKey>> {
-        self.inner.account_device_history_key(marmot_identity)
+        self.inner
+            .account_device_history_key(marmot_identity, ciphersuite)
     }
 }
 

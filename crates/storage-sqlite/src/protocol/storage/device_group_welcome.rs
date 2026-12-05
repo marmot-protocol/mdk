@@ -165,4 +165,23 @@ mod tests {
             vec![read]
         );
     }
+
+    #[test]
+    fn device_group_welcome_expectation_round_trips_48_byte_key_package_ref() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let group_id = GroupId::new(vec![0x19; 16]);
+        let expectation = DeviceGroupWelcomeExpectation {
+            group_id: group_id.clone(),
+            sender_signature_key: vec![0x29; 32],
+            key_package_ref: vec![0x48; 48],
+            expires_at: 1_800_000_600,
+        };
+        store
+            .put_device_group_welcome_expectation(&expectation)
+            .unwrap();
+        assert_eq!(
+            store.device_group_welcome_expectation(&group_id).unwrap(),
+            Some(expectation)
+        );
+    }
 }

@@ -2019,7 +2019,12 @@ async fn publication_without_durable_slot_authority_fails_before_bundle_generati
 
     let storage = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
     assert!(storage.stored_key_package_bundles().unwrap().is_empty());
-    assert!(storage.key_package_lifecycle().unwrap().is_none());
+    assert!(
+        storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

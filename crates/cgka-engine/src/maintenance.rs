@@ -376,7 +376,7 @@ impl<S: StorageProvider> Engine<S> {
             storage
                 .maintenance_storage()
                 .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?
-                .put_key_package_lifecycle(&staged)?;
+                .put_key_package_lifecycle(u16::from(self.ciphersuite), &staged)?;
             Ok::<_, EngineError>((staged, key_package))
         })?;
         *state = staged;
@@ -422,7 +422,7 @@ impl<S: StorageProvider> Engine<S> {
             storage
                 .maintenance_storage()
                 .ok_or_else(|| EngineError::Backend("maintenance storage is unavailable".into()))?
-                .put_key_package_lifecycle(state)?;
+                .put_key_package_lifecycle(u16::from(self.ciphersuite), state)?;
             Ok::<_, EngineError>(())
         })
     }
@@ -690,7 +690,7 @@ impl<S: StorageProvider> Engine<S> {
         )
         .map_err(EngineError::Peeler)?;
         self.identity
-            .signer
+            .signer()
             .sign(&signed)
             .map_err(|error| EngineError::Backend(format!("recovery signature: {error:?}")))
     }

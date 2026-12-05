@@ -886,4 +886,83 @@ mod tests {
             "invalid private KeyPackage hand-off",
         );
     }
+
+    #[test]
+    fn sibling_welcome_round_trips_48_byte_sha384_key_package_ref_and_rejects_oversize() {
+        use openmls::prelude::{
+            BasicCredential, Capabilities, CredentialType, CredentialWithKey,
+            KeyPackage as MlsKeyPackage, MlsGroup, MlsGroupCreateConfig,
+        };
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+
+        let provider = OpenMlsRustCrypto::default();
+        let suite = crate::engine::DEFAULT_CIPHERSUITE;
+        let creator_signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        let caps = Capabilities::new(
+            None,
+            Some(&[suite]),
+            None,
+            None,
+            Some(&[CredentialType::Basic]),
+        );
+        let group_cfg = MlsGroupCreateConfig::builder()
+            .ciphersuite(suite)
+            .capabilities(caps.clone())
+            .wire_format_policy(crate::wire_format::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        let mut group = MlsGroup::new(
+            &provider,
+            &creator_signer,
+            &group_cfg,
+            CredentialWithKey {
+                credential: BasicCredential::new(vec![0x01; 32]).into(),
+                signature_key: creator_signer.public().into(),
+            },
+        )
+        .unwrap();
+        let member_signer = SignatureKeyPair::new(suite.signature_algorithm()).unwrap();
+        let member_kp = MlsKeyPackage::builder()
+            .leaf_node_capabilities(caps)
+            .build(
+                suite,
+                &provider,
+                &member_signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(vec![0x02; 32]).into(),
+                    signature_key: member_signer.public().into(),
+                },
+            )
+            .unwrap();
+        let (_, welcome_out, _) = group
+            .add_members(
+                &provider,
+                &creator_signer,
+                &[member_kp.key_package().clone()],
+            )
+            .unwrap();
+        let welcome_bytes = welcome_out.tls_serialize_detached().unwrap();
+
+        let msg = SiblingWelcome {
+            from: [0x11; 32],
+            to: [0x22; 32],
+            invitation_generation: None,
+            forwarded: ForwardedInvitation::default(),
+            key_package_ref: vec![0x48; 48],
+            welcome: welcome_bytes.clone(),
+            relays: vec!["wss://relay.example".into()],
+        };
+        let encoded = msg.encode().unwrap();
+        assert_eq!(SiblingWelcome::decode(&encoded).unwrap(), msg);
+
+        let too_long = SiblingWelcome {
+            key_package_ref: vec![0x65; MAX_KEY_PACKAGE_REF_LEN + 1],
+            welcome: welcome_bytes,
+            ..msg
+        };
+        assert_serialize_error(
+            too_long.encode(),
+            "sibling Welcome: a KeyPackageRef is 1 to 64 bytes",
+        );
+    }
 }

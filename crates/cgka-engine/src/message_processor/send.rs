@@ -493,7 +493,7 @@ impl<S: StorageProvider> Engine<S> {
                 .build(
                     provider.rand(),
                     provider.crypto(),
-                    &self.identity.signer,
+                    self.identity.signer(),
                     |_| true,
                 )
                 .map_err(|e| EngineError::Backend(format!("add_members build: {e:?}")))?
@@ -936,7 +936,7 @@ impl<S: StorageProvider> Engine<S> {
                 .build(
                     provider.rand(),
                     provider.crypto(),
-                    &self.identity.signer,
+                    self.identity.signer(),
                     |_| true,
                 )
                 .map_err(|e| EngineError::Backend(format!("remove_members build: {e:?}")))?
@@ -1250,7 +1250,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let proposal = mls_group
-            .leave_group_via_self_remove(&provider, &self.identity.signer)
+            .leave_group_via_self_remove(&provider, self.identity.signer())
             .map_err(|e| EngineError::Backend(format!("self_remove: {e:?}")))?;
 
         let bytes = proposal
@@ -1549,7 +1549,7 @@ impl<S: StorageProvider> Engine<S> {
         // (one fsync under `synchronous = FULL`).
         let out_bytes = self.storage.with_transaction(|_storage| {
             let out: MlsMessageOut = mls_group
-                .create_message(&provider, &self.identity.signer, &payload)
+                .create_message(&provider, self.identity.signer(), &payload)
                 .map_err(|e| EngineError::Backend(format!("create_message: {e:?}")))?;
             out.tls_serialize_detached()
                 .map_err(|e| EngineError::Serialize(format!("{e:?}")))

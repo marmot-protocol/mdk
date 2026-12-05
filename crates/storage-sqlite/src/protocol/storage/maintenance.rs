@@ -10,12 +10,39 @@ use cgka_traits::types::{GroupId, MessageId};
 use rusqlite::{OptionalExtension, params};
 
 impl MaintenanceStorage for SqliteAccountStorage {
-    fn key_package_lifecycle(&self) -> StorageResult<Option<KeyPackageLifecycleState>> {
-        read_singleton(self, "cgka_key_package_lifecycle")
+    fn key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+    ) -> StorageResult<Option<KeyPackageLifecycleState>> {
+        self.lock()?
+            .query_row_cached(
+                "SELECT record FROM cgka_key_package_lifecycle WHERE ciphersuite = ?1",
+                params![ciphersuite],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .storage()?
+            .map(|bytes| deserialize(&bytes))
+            .transpose()
     }
 
-    fn put_key_package_lifecycle(&self, state: &KeyPackageLifecycleState) -> StorageResult<()> {
-        write_singleton(self, "cgka_key_package_lifecycle", state)
+    fn put_key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+        state: &KeyPackageLifecycleState,
+    ) -> StorageResult<()> {
+        let serialized = serialize(state)?;
+        write(self, || {
+            self.lock()?
+                .execute_cached(
+                    "INSERT INTO cgka_key_package_lifecycle (ciphersuite, record)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(ciphersuite) DO UPDATE SET record = excluded.record",
+                    params![ciphersuite, serialized],
+                )
+                .storage()?;
+            Ok(())
+        })
     }
 
     fn group_maintenance(
@@ -241,39 +268,6 @@ fn write<T>(store: &SqliteAccountStorage, op: impl Fn() -> StorageResult<T>) -> 
     } else {
         retry_on_busy(op)
     }
-}
-
-fn read_singleton<T: serde::de::DeserializeOwned>(
-    store: &SqliteAccountStorage,
-    table: &str,
-) -> StorageResult<Option<T>> {
-    let sql = format!("SELECT record FROM {table} WHERE singleton = 1");
-    store
-        .lock()?
-        .query_row_cached(&sql, [], |row| row.get::<_, Vec<u8>>(0))
-        .optional()
-        .storage()?
-        .map(|bytes| deserialize(&bytes))
-        .transpose()
-}
-
-fn write_singleton<T: serde::Serialize>(
-    store: &SqliteAccountStorage,
-    table: &str,
-    record: &T,
-) -> StorageResult<()> {
-    let serialized = serialize(record)?;
-    let sql = format!(
-        "INSERT INTO {table} (singleton, record) VALUES (1, ?1)
-         ON CONFLICT(singleton) DO UPDATE SET record = excluded.record"
-    );
-    write(store, || {
-        store
-            .lock()?
-            .execute_cached(&sql, params![serialized])
-            .storage()?;
-        Ok(())
-    })
 }
 
 impl SqliteAccountStorage {
@@ -533,12 +527,42 @@ mod tests {
         store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
         store.put_group(&sample_group(gid(2), 0, 0)).unwrap();
 
-        assert_eq!(store.key_package_lifecycle().unwrap(), None);
+        assert_eq!(
+            store
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap(),
+            None
+        );
         let mut lifecycle = KeyPackageLifecycleState::slot_only("slot".into());
-        store.put_key_package_lifecycle(&lifecycle).unwrap();
+        store
+            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+            .unwrap();
         lifecycle.upgrade_rotation_recorded = true;
-        store.put_key_package_lifecycle(&lifecycle).unwrap();
-        assert_eq!(store.key_package_lifecycle().unwrap(), Some(lifecycle));
+        store
+            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+            .unwrap();
+        assert_eq!(
+            store
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap(),
+            Some(lifecycle.clone())
+        );
+
+        let mut pq_lifecycle = KeyPackageLifecycleState::slot_only("pq-slot".into());
+        pq_lifecycle.current_key_package_ref = Some(vec![0x48_u8; 48]);
+        store
+            .put_key_package_lifecycle(0x0052, &pq_lifecycle)
+            .unwrap();
+        assert_eq!(
+            store.key_package_lifecycle(0x0052).unwrap(),
+            Some(pq_lifecycle)
+        );
+        assert_eq!(
+            store
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap(),
+            Some(lifecycle)
+        );
 
         let mut first = obligation(mid(1));
         store.put_maintenance_obligation(&first).unwrap();

@@ -379,4 +379,15 @@ mod tests {
         assert!(!store.delete_device_group_join("aa").unwrap());
         assert_eq!(store.device_group_joins().unwrap(), vec![("bb".into(), 6)]);
     }
+
+    #[test]
+    fn a_device_link_preserves_96_hex_sha384_key_package_ref() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let kp_ref_hex = "ab".repeat(48);
+        store
+            .record_device_link("aa", "01", &kp_ref_hex, "11", 5)
+            .unwrap();
+        let link = store.device_link("aa", "01").unwrap().unwrap();
+        assert_eq!(link.key_package_ref_hex, kp_ref_hex);
+    }
 }

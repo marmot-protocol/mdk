@@ -249,16 +249,18 @@ impl<S: StorageProvider> Engine<S> {
         slot: DeviceSlotId,
         expected: DeviceEntryV1,
     ) -> Result<SendResult, EngineError> {
-        let valid = crate::device_tag::own_device_slot(self.storage.as_ref())? == Some(slot)
+        let valid = crate::device_tag::own_device_slot(self.storage.as_ref(), self.ciphersuite)?
+            == Some(slot)
             && self.with_mls_group(&group_id, |group| {
                 let Some(roster) = crate::app_components::device_roster_of_group(group) else {
                     return Ok(false);
                 };
                 Ok(crate::app_components::group_requires_device_roster(group)?
                     && roster.devices.get(&slot) == Some(&expected)
-                    && expected.tag_signature_key.as_deref() == Some(self.identity.signer.public())
+                    && expected.tag_signature_key.as_deref()
+                        == Some(self.identity.signer().public())
                     && group.own_leaf_node().is_some_and(|leaf| {
-                        leaf.signature_key().as_slice() == self.identity.signer.public()
+                        leaf.signature_key().as_slice() == self.identity.signer().public()
                     }))
             })?;
         if !valid {
@@ -538,7 +540,7 @@ impl<S: StorageProvider> Engine<S> {
                 let own = crate::device_tag::OwnDeviceTag::find(
                     roster,
                     Some(slot),
-                    self.identity.signer.public(),
+                    self.identity.signer().public(),
                 )
                 .ok_or_else(|| EngineError::DeviceEntryChanged {
                     group_id: group_id.clone(),
@@ -552,7 +554,7 @@ impl<S: StorageProvider> Engine<S> {
                 let parameters = if own.reads_as_own(leaf) {
                     openmls::prelude::LeafNodeParameters::default()
                 } else {
-                    let tag = own.seal(&self.crypto, &self.identity.signer)?;
+                    let tag = own.seal(&self.crypto, self.identity.signer())?;
                     // Keep the current support list and every unrelated leaf
                     // field; this is not an ordinary capability refresh.
                     let advertised = crate::app_components::app_components_of_leaf(leaf)?;
@@ -785,7 +787,7 @@ impl<S: StorageProvider> Engine<S> {
             .build(
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::rand(provider),
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(provider),
-                &self.identity.signer,
+                self.identity.signer(),
                 |_| true,
             )
             .map_err(|e| EngineError::Backend(format!("{context} build: {e:?}")))?

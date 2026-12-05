@@ -1067,4 +1067,225 @@ mod tests {
         assert!(!merged[0].record.relay);
         assert!(merged[0].record.key_package_event_id.is_empty());
     }
+
+    #[test]
+    fn sha384_96_hex_key_package_ref_passes_all_record_and_directory_paths() {
+        use cgka_engine::account_identity_proof::{
+            AccountIdentityProofRequest, AccountIdentityProofSigner,
+            account_identity_proof_component,
+        };
+        use cgka_traits::app_components::{
+            ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, APP_COMPONENTS_COMPONENT_ID,
+            PRIVATE_USE_APP_COMPONENT_ID_START, SAFE_AAD_COMPONENT_ID, default_group_components,
+            encode_components_list,
+        };
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::types::MemberId;
+        use nostr::prelude::{FinalizeEvent, Keys};
+        use nostr_directory::{DirectoryFreshness, DirectoryKeyPackage};
+        use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension, Extension};
+        use openmls::prelude::{
+            BasicCredential, Capabilities, Ciphersuite, CredentialType, CredentialWithKey,
+            ExtensionType, Extensions, KeyPackage as MlsKeyPackage, Lifetime, MlsMessageOut,
+            OpenMlsProvider as _, ProposalType,
+        };
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+        use tls_codec::Serialize as _;
+        use transport_nostr_adapter::NostrKeyPackagePublication;
+
+        struct TestProofSigner(Keys);
+        impl AccountIdentityProofSigner for TestProofSigner {
+            fn sign_account_identity_proof(
+                &self,
+                request: &AccountIdentityProofRequest,
+            ) -> Result<[u8; 64], String> {
+                Ok(request
+                    .proof_event()?
+                    .finalize(&self.0)
+                    .map_err(|e| e.to_string())?
+                    .sig
+                    .to_bytes())
+            }
+        }
+
+        let keys = Keys::generate();
+        let proof_signer = TestProofSigner(keys.clone());
+        let account_bytes = keys.public_key().to_bytes().to_vec();
+        let account_hex = hex::encode(&account_bytes);
+
+        let suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let crypto = OpenMlsRustCrypto::default();
+        let kp_signer =
+            SignatureKeyPair::generate(crypto.crypto(), suite.signature_algorithm()).unwrap();
+        let now = crate::unix_now_seconds();
+
+        let proof = account_identity_proof_component(
+            &account_bytes,
+            kp_signer.public(),
+            suite,
+            suite.signature_algorithm(),
+            now,
+            &proof_signer,
+        )
+        .unwrap();
+
+        let mut advertised: BTreeSet<u16> = default_group_components().into_iter().collect();
+        advertised.insert(APP_COMPONENTS_COMPONENT_ID);
+        advertised.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID);
+        let mut dict = AppDataDictionary::new();
+        dict.insert(
+            APP_COMPONENTS_COMPONENT_ID,
+            encode_components_list(&advertised),
+        );
+        dict.insert(
+            SAFE_AAD_COMPONENT_ID,
+            encode_components_list(&BTreeSet::new()),
+        );
+        dict.insert(ACCOUNT_IDENTITY_PROOF_COMPONENT_ID, proof);
+        let leaf_extensions = Extensions::from_vec(vec![Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dict),
+        )])
+        .unwrap();
+
+        let caps = Capabilities::new(
+            None,
+            Some(&[suite]),
+            Some(&[ExtensionType::AppDataDictionary, ExtensionType::LastResort]),
+            Some(&[ProposalType::AppDataUpdate]),
+            Some(&[CredentialType::Basic]),
+        );
+        let bundle = MlsKeyPackage::builder()
+            .key_package_lifetime(Lifetime::new(30 * 24 * 60 * 60))
+            .leaf_node_capabilities(caps)
+            .leaf_node_extensions(leaf_extensions)
+            .mark_as_last_resort()
+            .build(
+                suite,
+                &crypto,
+                &kp_signer.signer(crypto.crypto()),
+                CredentialWithKey {
+                    credential: BasicCredential::new(account_bytes.clone()).into(),
+                    signature_key: kp_signer.public().into(),
+                },
+            )
+            .unwrap();
+        let kp_bytes = MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .unwrap();
+        let kp = KeyPackage::new(kp_bytes).with_protocol_profile(ProtocolProfile::Current);
+        let meta = cgka_engine::key_package::key_package_metadata(&kp).unwrap();
+        assert_eq!(meta.ciphersuite, u16::from(suite));
+        assert_eq!(meta.key_package_ref_hex.len(), 96);
+
+        let publication = NostrKeyPackagePublication {
+            client_name: None,
+            account_id: MemberId::new(account_bytes),
+            key_package: kp.clone(),
+            key_package_slot_id: "slot-p384-sha384".into(),
+            key_package_ref: meta.key_package_ref_hex.clone(),
+            mls_ciphersuite: format!("0x{:04x}", meta.ciphersuite),
+            mls_extensions: meta
+                .mls_extensions
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            mls_proposals: meta
+                .mls_proposals
+                .iter()
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            app_components: meta
+                .app_components
+                .iter()
+                .copied()
+                .filter(|id| *id >= PRIVATE_USE_APP_COMPONENT_ID_START)
+                .map(|id| format!("0x{id:04x}"))
+                .collect(),
+            publish_endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+        };
+        let mut event = publication.to_event_at(now).unwrap();
+        event.id = event.computed_id();
+
+        let record = RelayEventRecord {
+            endpoints: vec![TransportEndpoint("wss://relay.example".into())],
+            event: event.clone(),
+        };
+        let fetched = key_package_from_record(record.clone()).unwrap();
+        assert_eq!(fetched.key_package_ref_hex, meta.key_package_ref_hex);
+        assert_eq!(fetched.key_package_event_id, event.id);
+
+        let selection = select_key_packages_from_records(
+            &account_hex,
+            std::slice::from_ref(&record),
+            DirectoryFreshness::at_for_test(now, std::time::Duration::from_secs(60)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(selection.value.len(), 1);
+        assert_eq!(
+            selection.value[0].key_package_ref_hex,
+            meta.key_package_ref_hex
+        );
+
+        let cached = DirectoryKeyPackage {
+            key_package_id: "slot-p384-sha384".into(),
+            key_package_ref_hex: meta.key_package_ref_hex.clone(),
+            key_package_event_id: event.id.clone(),
+            key_package_hex: hex::encode(kp.bytes()),
+            created_at: now,
+            source_relays: vec!["wss://relay.example".into()],
+        };
+        let validated = validated_cached_key_package(&account_hex, &cached).unwrap();
+        assert_eq!(validated.bytes(), kp.bytes());
+
+        let app_record = account_key_package_record_from_fetched(fetched.clone());
+        assert_eq!(app_record.key_package_ref_hex, meta.key_package_ref_hex);
+        let history = account_key_package_relay_events_from_records(vec![app_record.clone()]);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].key_package_ref_hex, meta.key_package_ref_hex);
+
+        let overlaid = overlay_local_key_package_records(
+            vec![app_record],
+            vec![AccountKeyPackageRecord {
+                account_label: Some("device".to_owned()),
+                account_id_hex: account_hex.clone(),
+                key_package_id: "local-only".to_owned(),
+                key_package_ref_hex: meta.key_package_ref_hex.clone(),
+                key_package_event_id: String::new(),
+                published_at: now,
+                key_package_bytes: kp.bytes().len(),
+                source_relays: Vec::new(),
+                local: true,
+                relay: false,
+            }],
+        );
+        assert_eq!(overlaid.len(), 1);
+        assert!(overlaid[0].local && overlaid[0].relay);
+        assert_eq!(overlaid[0].key_package_ref_hex, meta.key_package_ref_hex);
+
+        // Truncating the 96-hex i tag to 64 hex must be rejected as a mismatch.
+        let mut truncated_i_event = event.clone();
+        for tag in &mut truncated_i_event.tags {
+            if tag.first().is_some_and(|name| name == "i") {
+                tag[1] = meta.key_package_ref_hex[..64].to_owned();
+            }
+        }
+        truncated_i_event.id = truncated_i_event.computed_id();
+        assert!(
+            key_package_from_record(RelayEventRecord {
+                endpoints: record.endpoints,
+                event: truncated_i_event,
+            })
+            .is_err()
+        );
+
+        // Nostr event IDs remain strict 32-byte (64-hex) identifiers, never 48 bytes.
+        let bad_event_id_hex = "ee".repeat(48);
+        assert!(parse_key_package_event_id_hex(&bad_event_id_hex).is_err());
+        assert!(
+            key_package_from_hex_with_optional_source(&cached.key_package_hex, &bad_event_id_hex)
+                .is_err()
+        );
+    }
 }

@@ -6552,7 +6552,7 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
     }
 
     fn own_signature_key(&self) -> Vec<u8> {
-        self.identity.signer.to_public_vec()
+        self.identity.signer().to_public_vec()
     }
 
     fn expect_device_group_welcome(

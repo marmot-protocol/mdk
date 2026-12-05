@@ -250,9 +250,9 @@ mod tests {
             );
         let mut group = MlsGroup::new(
             &provider,
-            &engine.identity.signer,
+            engine.identity.signer(),
             &config,
-            engine.identity.credential_with_key.clone(),
+            engine.identity.credential_with_key(),
         )
         .unwrap();
         let before = GroupActivitySnapshot::capture(&group);
@@ -261,7 +261,7 @@ mod tests {
         group
             .self_update(
                 &provider,
-                &engine.identity.signer,
+                engine.identity.signer(),
                 LeafNodeParameters::default(),
             )
             .unwrap();

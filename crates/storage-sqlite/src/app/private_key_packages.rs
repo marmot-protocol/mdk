@@ -608,4 +608,34 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].issuer_slot_hex, "bb");
     }
+
+    #[test]
+    fn received_private_key_packages_preserve_96_hex_sha384_key_package_ref() {
+        let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+        let sha384_ref_hex = "ab".repeat(48);
+        let candidate = received(&sha384_ref_hex, "aa", 10);
+        assert_eq!(
+            store
+                .insert_received_private_key_packages(std::slice::from_ref(&candidate))
+                .unwrap(),
+            1
+        );
+        let listed = store.received_private_key_packages().unwrap();
+        assert_eq!(listed, vec![candidate.clone()]);
+        assert!(
+            store
+                .take_received_private_key_package_exact(&candidate, 20)
+                .unwrap()
+        );
+        assert!(store.received_private_key_packages().unwrap().is_empty());
+        assert!(
+            store
+                .return_received_private_key_package(&candidate, 21)
+                .unwrap()
+        );
+        assert_eq!(
+            store.received_private_key_packages().unwrap(),
+            vec![candidate]
+        );
+    }
 }

@@ -228,7 +228,7 @@ impl<S: StorageProvider> Engine<S> {
                     "the device group did not load; building untagged"
                 );
             })?;
-        let own_slot = own_device_slot(storage)?;
+        let own_slot = own_device_slot(storage, self.ciphersuite)?;
         Ok(self
             .own_device_tag_after(&device_group, &[], own_slot)
             .filter(|own| {
@@ -269,7 +269,7 @@ impl<S: StorageProvider> Engine<S> {
                 .ok()??;
         }
         let roster = decode_device_roster_v1(&roster).ok()?;
-        OwnDeviceTag::find(roster, own_slot, self.identity.signer.public())
+        OwnDeviceTag::find(roster, own_slot, self.identity.signer().public())
     }
 
     /// This device's first own Commit in a device group other than the named
@@ -294,7 +294,9 @@ impl<S: StorageProvider> Engine<S> {
         if !matches!(crate::engine::add_leaf_lifetime(leaf), Ok(Some(_))) {
             return None;
         }
-        let own_slot = own_device_slot(self.storage.as_ref()).ok().flatten();
+        let own_slot = own_device_slot(self.storage.as_ref(), self.ciphersuite)
+            .ok()
+            .flatten();
         self.own_device_tag_after(group, proposals, own_slot)
     }
 
@@ -314,7 +316,9 @@ impl<S: StorageProvider> Engine<S> {
             .as_ref()
             .is_some_and(|group_id| group_id.as_slice() == mls_group.group_id().as_slice());
         let own = if in_device_group {
-            let own_slot = own_device_slot(self.storage.as_ref()).ok().flatten();
+            let own_slot = own_device_slot(self.storage.as_ref(), self.ciphersuite)
+                .ok()
+                .flatten();
             self.own_device_tag_after(mls_group, proposals, own_slot)
         } else {
             self.first_own_roster_tag(mls_group, proposals)
@@ -514,12 +518,13 @@ pub(crate) fn committed_or_founded(
 /// its slot is not a roster slot id.
 pub(crate) fn own_device_slot(
     storage: &impl StorageProvider,
+    ciphersuite: openmls_traits::types::Ciphersuite,
 ) -> Result<Option<DeviceSlotId>, EngineError> {
     let Some(maintenance) = storage.maintenance_storage() else {
         return Ok(None);
     };
     Ok(maintenance
-        .key_package_lifecycle()?
+        .key_package_lifecycle(u16::from(ciphersuite))?
         .and_then(|lifecycle| hex::decode(lifecycle.stable_slot_id).ok())
         .and_then(|bytes| DeviceSlotId::try_from(bytes).ok()))
 }

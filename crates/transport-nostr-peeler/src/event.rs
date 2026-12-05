@@ -692,4 +692,73 @@ mod tests {
         assert_eq!(dto.id, dto.computed_id());
         assert!(dto.to_transport_message().is_ok());
     }
+
+    #[test]
+    fn kind_30443_accepts_96_hex_sha384_i_tag_while_ids_pubkeys_and_h_stay_32_bytes() {
+        let sha384_ref_hex = "ab".repeat(48);
+        let signed = EventBuilder::new(Kind::Custom(30443), "AQID")
+            .tags([
+                Tag::custom("mls_protocol_version", ["1.0"]),
+                Tag::custom("d", ["slot-pq"]),
+                Tag::custom("i", [sha384_ref_hex.clone()]),
+                Tag::custom("mls_ciphersuite", ["0x0052"]),
+            ])
+            .finalize(&Keys::generate())
+            .expect("sign kind-30443");
+        let kp_dto = NostrTransportEvent::from_nostr_event(&signed).unwrap();
+        assert_eq!(kp_dto.single_tag_value("i").unwrap(), sha384_ref_hex);
+        assert!(kp_dto.to_verified_nostr_event().is_ok());
+
+        // Event IDs, pubkeys, NIP-59 `p` tags, and kind-445 `h` tags remain exact 32-byte values.
+        let mut group = NostrTransportEvent {
+            id: String::new(),
+            pubkey: "22".repeat(32),
+            created_at: 1_700_000_002,
+            kind: KIND_MARMOT_GROUP_MESSAGE,
+            tags: vec![vec!["h".into(), "aa".repeat(32)]],
+            content: "encrypted body".into(),
+            sig: None,
+        };
+        group.id = group.computed_id();
+        assert!(group.to_transport_message().is_ok());
+
+        let bad_id_event = NostrTransportEvent {
+            id: "11".repeat(48),
+            ..group
+        };
+        assert!(matches!(
+            bad_id_event.to_transport_message(),
+            Err(NostrPeelerError::InvalidSignature)
+        ));
+
+        let mut bad_p = NostrTransportEvent {
+            id: String::new(),
+            pubkey: "44".repeat(32),
+            created_at: 1_700_000_001,
+            kind: KIND_NIP59_GIFT_WRAP,
+            tags: vec![vec!["p".into(), "55".repeat(48)]],
+            content: "gift wrap".into(),
+            sig: None,
+        };
+        bad_p.id = bad_p.computed_id();
+        assert!(matches!(
+            bad_p.to_transport_message(),
+            Err(NostrPeelerError::Malformed(_))
+        ));
+
+        let mut bad_h = NostrTransportEvent {
+            id: String::new(),
+            pubkey: "22".repeat(32),
+            created_at: 1_700_000_002,
+            kind: KIND_MARMOT_GROUP_MESSAGE,
+            tags: vec![vec!["h".into(), "aa".repeat(48)]],
+            content: "encrypted body".into(),
+            sig: None,
+        };
+        bad_h.id = bad_h.computed_id();
+        assert!(matches!(
+            bad_h.to_transport_message(),
+            Err(NostrPeelerError::Malformed(_))
+        ));
+    }
 }

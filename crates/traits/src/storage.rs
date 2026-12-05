@@ -24,6 +24,7 @@ use crate::types::{Backend, EpochId, GroupId, MemberId, MessageId};
 use crate::welcome::PendingWelcome;
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider as OpenMlsStorageProvider};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use zeroize::Zeroizing;
 
@@ -1083,23 +1084,140 @@ pub trait MemberValidationCacheStorage {
 
 // ── AccountDeviceSignerStorage ─────────────────────────────────────────────
 
-/// Account-device-local binding from Marmot identity to MLS signer lookup key.
+/// Wire value of `SignatureScheme::ED25519` (`0x0807`, RFC 9420).
+/// Stored canonically in [`AccountDeviceSignerBinding::mls_signature_public_key`]
+/// for backward compatibility with existing persisted bindings.
+pub const ED25519_SIGNATURE_SCHEME_ID: u16 = 0x0807;
+
+/// Wire value of `Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`
+/// (`0x0001`, RFC 9420). Stored canonically in
+/// [`AccountDeviceSignerBinding::account_identity_proof`] for backward
+/// compatibility with existing persisted bindings.
+pub const DEFAULT_CIPHERSUITE_ID: u16 = 0x0001;
+
+/// Account-device-local binding from Marmot identity to MLS signer lookup keys
+/// and durable kind-450 (`0x8009`) account identity proofs.
 ///
 /// OpenMLS stores signature keypairs keyed by their MLS signing public key.
 /// Marmot sessions are opened from stable identity bytes instead. For the
 /// Nostr-backed profile, those identity bytes are the Nostr public key. This
-/// binding lets a session recover which MLS signing keypair belongs to that
-/// Marmot account-device identity. Key material itself remains in OpenMLS
-/// storage.
+/// binding lets a session recover which MLS signing keypair belongs to each
+/// configured `SignatureScheme` of that Marmot account-device identity. Key
+/// material itself remains in OpenMLS storage.
+///
+/// Backward compatibility: legacy serialized bindings carry only
+/// `mls_signature_public_key` (which corresponds to `ED25519`, `0x0807`) and
+/// optionally `account_identity_proof` (which corresponds to `0x0001`). Both
+/// fields remain the canonical storage for those wire IDs while additional
+/// schemes and ciphersuites live in `signature_public_keys` and
+/// `account_identity_proofs` keyed by `u16` wire value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountDeviceSignerBinding {
     pub marmot_identity: MemberId,
+    #[serde(default)]
     pub mls_signature_public_key: Vec<u8>,
-    /// Current-profile account identity proof component, validated by the engine
-    /// against this binding and the selected ciphersuite before every reuse.
+    /// Current-profile account identity proof component for `0x0001`, validated
+    /// by the engine against this binding and `0x0001` before every reuse.
     /// Older records have no proof and acquire one on their next current open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_identity_proof: Option<Vec<u8>>,
+    /// Additional MLS signature public keys keyed by `SignatureScheme` wire
+    /// value (`u16`, e.g., ML-DSA-44/65/87). `ED25519` (`0x0807`) is stored
+    /// canonically in `mls_signature_public_key` for backward compatibility.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signature_public_keys: BTreeMap<u16, Vec<u8>>,
+    /// Additional durable current-profile kind-450 (`0x8009`) account identity
+    /// proofs keyed by MLS `Ciphersuite` wire value (`u16`). `0x0001` is stored
+    /// canonically in `account_identity_proof` for backward compatibility.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub account_identity_proofs: BTreeMap<u16, Vec<u8>>,
+}
+
+impl AccountDeviceSignerBinding {
+    /// Construct an empty binding for `marmot_identity`.
+    #[must_use]
+    pub fn new(marmot_identity: MemberId) -> Self {
+        Self {
+            marmot_identity,
+            mls_signature_public_key: Vec::new(),
+            account_identity_proof: None,
+            signature_public_keys: BTreeMap::new(),
+            account_identity_proofs: BTreeMap::new(),
+        }
+    }
+
+    /// Return the persisted MLS signature public key for `scheme` (`SignatureScheme`
+    /// wire value), if any non-empty key is stored.
+    #[must_use]
+    pub fn signature_public_key(&self, scheme: u16) -> Option<&[u8]> {
+        if scheme == ED25519_SIGNATURE_SCHEME_ID {
+            (!self.mls_signature_public_key.is_empty())
+                .then_some(self.mls_signature_public_key.as_slice())
+                .or_else(|| {
+                    self.signature_public_keys
+                        .get(&scheme)
+                        .filter(|key| !key.is_empty())
+                        .map(Vec::as_slice)
+                })
+        } else {
+            self.signature_public_keys
+                .get(&scheme)
+                .filter(|key| !key.is_empty())
+                .map(Vec::as_slice)
+        }
+    }
+
+    /// Record `public_key` for `scheme`, keeping `ED25519` (`0x0807`) in
+    /// `mls_signature_public_key` without duplicating it into the map.
+    pub fn set_signature_public_key(&mut self, scheme: u16, public_key: Vec<u8>) {
+        if scheme == ED25519_SIGNATURE_SCHEME_ID {
+            self.mls_signature_public_key = public_key;
+            self.signature_public_keys.remove(&scheme);
+        } else if public_key.is_empty() {
+            self.signature_public_keys.remove(&scheme);
+        } else {
+            self.signature_public_keys.insert(scheme, public_key);
+        }
+    }
+
+    /// Return the persisted current-profile kind-450 (`0x8009`) proof component
+    /// for `ciphersuite` (`Ciphersuite` wire value), if present.
+    #[must_use]
+    pub fn account_identity_proof(&self, ciphersuite: u16) -> Option<&[u8]> {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            self.account_identity_proof.as_deref().or_else(|| {
+                self.account_identity_proofs
+                    .get(&ciphersuite)
+                    .map(Vec::as_slice)
+            })
+        } else {
+            self.account_identity_proofs
+                .get(&ciphersuite)
+                .map(Vec::as_slice)
+        }
+    }
+
+    /// Record a validated current-profile kind-450 (`0x8009`) proof component
+    /// for `ciphersuite`, keeping `0x0001` in `account_identity_proof` without
+    /// duplicating it into the map.
+    pub fn set_account_identity_proof(&mut self, ciphersuite: u16, proof: Vec<u8>) {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            self.account_identity_proof = Some(proof);
+            self.account_identity_proofs.remove(&ciphersuite);
+        } else {
+            self.account_identity_proofs.insert(ciphersuite, proof);
+        }
+    }
+
+    /// Remove any stored kind-450 proof component for `ciphersuite`.
+    pub fn remove_account_identity_proof(&mut self, ciphersuite: u16) {
+        if ciphersuite == DEFAULT_CIPHERSUITE_ID {
+            self.account_identity_proof = None;
+            self.account_identity_proofs.remove(&ciphersuite);
+        } else {
+            self.account_identity_proofs.remove(&ciphersuite);
+        }
+    }
 }
 
 pub trait AccountDeviceSignerStorage {
@@ -1115,7 +1233,8 @@ pub trait AccountDeviceSignerStorage {
 /// This device's history key (mdk#2628 4.1): an HPKE key pair under
 /// `ciphersuite`, whose public half the device writes into its own entry in
 /// its device group's roster so siblings can seal chat history to it. A
-/// device has one, kept for as long as its account-device storage lives.
+/// device keeps one key per `(marmot_identity, ciphersuite)` for as long as its
+/// account-device storage lives.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccountDeviceHistoryKey {
     pub marmot_identity: MemberId,
@@ -1138,8 +1257,9 @@ impl fmt::Debug for AccountDeviceHistoryKey {
 }
 
 pub trait AccountDeviceHistoryKeyStorage {
-    /// Store `key` unless a history key is already stored for its identity,
-    /// and return the one stored afterwards: `key`, or the earlier one.
+    /// Store `key` unless a history key is already stored for `(key.marmot_identity,
+    /// key.ciphersuite)`, and return the one stored afterwards: `key`, or the
+    /// earlier one.
     fn put_account_device_history_key_if_absent(
         &self,
         key: &AccountDeviceHistoryKey,
@@ -1147,6 +1267,7 @@ pub trait AccountDeviceHistoryKeyStorage {
     fn account_device_history_key(
         &self,
         marmot_identity: &MemberId,
+        ciphersuite: u16,
     ) -> StorageResult<Option<AccountDeviceHistoryKey>>;
 }
 
@@ -1427,8 +1548,15 @@ pub trait SiblingAddStorage {
 /// Implementations must keep these records in the same encrypted database as
 /// the MLS state.  Multi-record transitions use `StorageProvider::with_transaction`.
 pub trait MaintenanceStorage {
-    fn key_package_lifecycle(&self) -> StorageResult<Option<KeyPackageLifecycleState>>;
-    fn put_key_package_lifecycle(&self, state: &KeyPackageLifecycleState) -> StorageResult<()>;
+    fn key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+    ) -> StorageResult<Option<KeyPackageLifecycleState>>;
+    fn put_key_package_lifecycle(
+        &self,
+        ciphersuite: u16,
+        state: &KeyPackageLifecycleState,
+    ) -> StorageResult<()>;
 
     fn group_maintenance(&self, group_id: &GroupId)
     -> StorageResult<Option<GroupMaintenanceState>>;
@@ -2037,5 +2165,131 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("222, 173, 190, 239"));
+    }
+
+    #[test]
+    fn signer_binding_wire_constants_match_openmls_types() {
+        assert_eq!(
+            openmls_traits::types::SignatureScheme::ED25519 as u16,
+            ED25519_SIGNATURE_SCHEME_ID
+        );
+        assert_eq!(
+            u16::from(
+                openmls_traits::types::Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
+            ),
+            DEFAULT_CIPHERSUITE_ID
+        );
+    }
+
+    #[test]
+    fn signer_binding_deserializes_legacy_json_and_omits_empty_maps() {
+        let legacy_no_proof: AccountDeviceSignerBinding = serde_json::from_slice(
+            br#"{"marmot_identity":[1,2,3,4],"mls_signature_public_key":[5,6,7]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_no_proof.signature_public_key(ED25519_SIGNATURE_SCHEME_ID),
+            Some(&[5, 6, 7][..])
+        );
+        assert_eq!(
+            legacy_no_proof.account_identity_proof(DEFAULT_CIPHERSUITE_ID),
+            None
+        );
+
+        let legacy_with_proof: AccountDeviceSignerBinding = serde_json::from_slice(
+            br#"{"marmot_identity":[1,2,3,4],"mls_signature_public_key":[5,6,7],"account_identity_proof":[9,10]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_with_proof.account_identity_proof(DEFAULT_CIPHERSUITE_ID),
+            Some(&[9, 10][..])
+        );
+
+        let json = serde_json::to_string(&legacy_with_proof).unwrap();
+        assert!(!json.contains("signature_public_keys"));
+        assert!(!json.contains("account_identity_proofs"));
+    }
+
+    #[test]
+    fn signer_binding_supports_map_only_default_entries_and_multi_scheme_round_trip() {
+        let map_only: AccountDeviceSignerBinding = serde_json::from_str(
+            r#"{"marmot_identity":[1,2],"signature_public_keys":{"2055":[11,12]},"account_identity_proofs":{"1":[21,22]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            map_only.signature_public_key(ED25519_SIGNATURE_SCHEME_ID),
+            Some(&[11, 12][..])
+        );
+        assert_eq!(
+            map_only.account_identity_proof(DEFAULT_CIPHERSUITE_ID),
+            Some(&[21, 22][..])
+        );
+
+        let mut binding = AccountDeviceSignerBinding::new(MemberId::new(vec![1; 32]));
+        binding.set_signature_public_key(ED25519_SIGNATURE_SCHEME_ID, vec![0x01; 32]);
+        binding.set_signature_public_key(0x0904, vec![0x04; 1312]);
+        binding.set_signature_public_key(0x0905, vec![0x05; 1952]);
+        binding.set_signature_public_key(0x0906, vec![0x06; 2592]);
+        binding.set_account_identity_proof(DEFAULT_CIPHERSUITE_ID, vec![0x11; 64]);
+        binding.set_account_identity_proof(0x0052, vec![0x52; 64]);
+        binding.set_account_identity_proof(0x0051, vec![0x51; 64]);
+        binding.set_account_identity_proof(0x0907, vec![0x97; 64]);
+
+        let encoded = serde_json::to_vec(&binding).unwrap();
+        let decoded: AccountDeviceSignerBinding = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, binding);
+        assert_eq!(decoded.mls_signature_public_key, vec![0x01; 32]);
+        assert!(
+            !decoded
+                .signature_public_keys
+                .contains_key(&ED25519_SIGNATURE_SCHEME_ID)
+        );
+        assert_eq!(
+            decoded.account_identity_proof.as_deref(),
+            Some(&[0x11; 64][..])
+        );
+        assert!(
+            !decoded
+                .account_identity_proofs
+                .contains_key(&DEFAULT_CIPHERSUITE_ID)
+        );
+        assert_eq!(
+            decoded.signature_public_key(0x0904),
+            Some(&[0x04; 1312][..])
+        );
+        assert_eq!(
+            decoded.signature_public_key(0x0905),
+            Some(&[0x05; 1952][..])
+        );
+        assert_eq!(
+            decoded.signature_public_key(0x0906),
+            Some(&[0x06; 2592][..])
+        );
+        assert_eq!(
+            decoded.account_identity_proof(0x0052),
+            Some(&[0x52; 64][..])
+        );
+        assert_eq!(
+            decoded.account_identity_proof(0x0051),
+            Some(&[0x51; 64][..])
+        );
+        assert_eq!(
+            decoded.account_identity_proof(0x0907),
+            Some(&[0x97; 64][..])
+        );
+
+        let mut cleared = decoded;
+        cleared.remove_account_identity_proof(DEFAULT_CIPHERSUITE_ID);
+        assert_eq!(cleared.account_identity_proof(DEFAULT_CIPHERSUITE_ID), None);
+        assert_eq!(
+            cleared.account_identity_proof(0x0052),
+            Some(&[0x52; 64][..])
+        );
+        cleared.remove_account_identity_proof(0x0052);
+        assert_eq!(cleared.account_identity_proof(0x0052), None);
+        assert_eq!(
+            cleared.account_identity_proof(0x0907),
+            Some(&[0x97; 64][..])
+        );
     }
 }

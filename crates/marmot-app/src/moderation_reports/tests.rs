@@ -1752,6 +1752,7 @@ mod runtime {
         let storage = fixture.app.account_storage(&fixture.label).unwrap();
         cgka_traits::MaintenanceStorage::put_key_package_lifecycle(
             &storage,
+            cgka_traits::DEFAULT_CIPHERSUITE_ID,
             &cgka_traits::KeyPackageLifecycleState::slot_only("stored-slot".into()),
         )
         .unwrap();

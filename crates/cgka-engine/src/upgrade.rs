@@ -186,7 +186,7 @@ impl<S: StorageProvider> Engine<S> {
                 <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
                     &provider,
                 ),
-                &self.identity.signer,
+                self.identity.signer(),
                 |_| true,
             )
             .map_err(|e| EngineError::Backend(format!("upgrade build: {e:?}")))?

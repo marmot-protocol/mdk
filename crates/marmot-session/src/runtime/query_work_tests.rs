@@ -307,7 +307,9 @@ fn maintenance_lifecycle_snapshot_sees_writes_and_ends_with_the_pass() {
     let mut lifecycle = KeyPackageLifecycleState::slot_only("query-slot".into());
     // Use the independent handle as an engine/host write would: bypassing
     // session setters must still invalidate the pass's snapshot.
-    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
     assert_eq!(
         runtime.session.key_package_lifecycle().unwrap(),
         Some(lifecycle.clone())
@@ -315,7 +317,9 @@ fn maintenance_lifecycle_snapshot_sees_writes_and_ends_with_the_pass() {
     assert_eq!(trace.count("from cgka_key_package_lifecycle"), 2);
     drop(pass);
     lifecycle.upgrade_rotation_recorded = true;
-    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
     assert_eq!(
         runtime.session.key_package_lifecycle().unwrap(),
         Some(lifecycle)

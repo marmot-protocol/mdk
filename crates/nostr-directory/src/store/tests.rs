@@ -1625,3 +1625,61 @@ async fn updating_existing_directory_user_does_not_queue_sync_rebuild() {
     shared.close().unwrap();
     plane.shutdown().await;
 }
+
+#[tokio::test]
+async fn remember_directory_key_package_round_trips_96_hex_sha384_ref() {
+    use cgka_traits::engine::KeyPackage;
+
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x39; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let account = "aa".repeat(32);
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: account.clone(),
+                label: "fixture".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared,
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let now = crate::unix_now_seconds();
+    let sha384_ref_hex = "de".repeat(48);
+    let fetched = FetchedKeyPackage {
+        account_id_hex: account.clone(),
+        key_package: KeyPackage::new(vec![0xde; 32]),
+        key_package_id: "slot-sha384".into(),
+        key_package_ref_hex: sha384_ref_hex.clone(),
+        key_package_event_id: "ef".repeat(32),
+        created_at: now - 10,
+        source_relays: vec!["wss://relay.example".into()],
+        relay_lists: AccountRelayListStatus::empty(),
+    };
+    directory.remember_directory_key_package(&fetched).unwrap();
+    let cached = cache.entry(&account).unwrap().unwrap().key_package.unwrap();
+    assert_eq!(cached.key_package_ref_hex, sha384_ref_hex);
+    assert_eq!(cached.key_package_id, "slot-sha384");
+    plane.shutdown().await;
+}

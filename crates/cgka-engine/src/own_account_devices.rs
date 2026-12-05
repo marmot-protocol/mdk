@@ -1058,7 +1058,7 @@ impl<S: StorageProvider> Engine<S> {
             .build(
                 provider.rand(),
                 provider.crypto(),
-                &self.identity.signer,
+                self.identity.signer(),
                 |_| true,
             )
             .map_err(|e| EngineError::Backend(format!("member edits build: {e:?}")))?

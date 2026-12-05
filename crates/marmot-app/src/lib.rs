@@ -6246,7 +6246,9 @@ impl MarmotApp {
         label: &str,
         owned_key_packages: Vec<KeyPackage>,
     ) -> Result<Vec<AccountKeyPackageRecord>, AppError> {
-        let lifecycle = self.account_storage(label)?.key_package_lifecycle()?;
+        let lifecycle = self
+            .account_storage(label)?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
         Ok(self
             .project_local_account_key_package_inventory(label, owned_key_packages, lifecycle)?
             .into_iter()
@@ -6286,7 +6288,7 @@ impl MarmotApp {
             .map_err(marmot_session::SessionError::from)?;
             #[cfg(test)]
             self.run_inventory_snapshot_between_reads_for_test();
-            let lifecycle = storage.key_package_lifecycle()?;
+            let lifecycle = storage.key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
             Ok((owned, lifecycle))
         })
     }
@@ -6715,7 +6717,8 @@ impl MarmotApp {
     ) -> Result<(), AppError> {
         let setup_in_progress = self.account_home().account_setup_state(label)?.is_some();
         let storage = self.account_storage(label)?;
-        let existing_lifecycle = storage.key_package_lifecycle()?;
+        let existing_lifecycle =
+            storage.key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?;
         if existing_lifecycle
             .as_ref()
             .is_some_and(|lifecycle| !lifecycle.stable_slot_id.is_empty())
@@ -6739,7 +6742,8 @@ impl MarmotApp {
                     .clone()
                     .unwrap_or_else(|| empty_key_package_lifecycle(String::new()));
                 lifecycle.stable_slot_id = stable_slot_id;
-                storage.put_key_package_lifecycle(&lifecycle)?;
+                storage
+                    .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)?;
                 if current_cache || self.mark_key_package_cutover_replacement_pending(label) {
                     return Ok(());
                 }
@@ -6754,8 +6758,10 @@ impl MarmotApp {
                 // they may have published under an unrecoverable `d`.
                 let mut slot = [0u8; 32];
                 OsRng.fill_bytes(&mut slot);
-                storage
-                    .put_key_package_lifecycle(&empty_key_package_lifecycle(hex::encode(slot)))?;
+                storage.put_key_package_lifecycle(
+                    cgka_traits::DEFAULT_CIPHERSUITE_ID,
+                    &empty_key_package_lifecycle(hex::encode(slot)),
+                )?;
                 if self.mark_key_package_cutover_replacement_pending(label) {
                     return Ok(());
                 }
@@ -6800,7 +6806,9 @@ impl MarmotApp {
         // legacy setup's, even when a read opened it before the first session
         // (mdk#3486).
         Ok(!storage.was_created_empty()?
-            && storage.key_package_lifecycle()?.is_none()
+            && storage
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
+                .is_none()
             && storage.stored_key_package_bundles()?.is_empty())
     }
 
@@ -8569,7 +8577,9 @@ impl MarmotApp {
         &self,
         label: &str,
     ) -> Result<Option<cgka_traits::KeyPackageLifecycleState>, AppError> {
-        Ok(self.account_storage(label)?.key_package_lifecycle()?)
+        Ok(self
+            .account_storage(label)?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?)
     }
 
     #[cfg(test)]

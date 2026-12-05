@@ -1246,7 +1246,7 @@ async fn the_host_never_learns_of_the_device_group() {
 pub(super) fn stable_slot(app: &MarmotApp) -> String {
     app.account_storage("alice")
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap()
         .stable_slot_id
@@ -2259,10 +2259,15 @@ async fn an_unreadable_device_group_refuses_publication() {
 /// Make this device's newest slot publication `days` days old.
 fn age_publication(app: &MarmotApp, days: u64) {
     let storage = app.account_storage("alice").unwrap();
-    let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+    let mut lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
     let now = unix_now_seconds();
     lifecycle.authored_event_created_at = Some(Timestamp(now - days * 24 * 60 * 60));
-    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
 }
 
 /// A refresh is overdue once the device group has held its announcement back
@@ -2311,7 +2316,10 @@ async fn a_refresh_held_back_a_week_is_overdue_until_it_publishes() {
     // Retry backoff at the relays doesn't hide it: here every target was
     // just tried, so maintenance owes nothing until the backoff ends.
     let storage = laptop_app.account_storage("alice").unwrap();
-    let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+    let mut lifecycle = storage
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+        .unwrap()
+        .unwrap();
     let pending = lifecycle.pending_replacement.as_mut().unwrap();
     assert!(pending.signed_event.is_some());
     for target in &mut pending.targets {
@@ -2319,7 +2327,9 @@ async fn a_refresh_held_back_a_week_is_overdue_until_it_publishes() {
         target.attempt_count = 1;
         target.last_attempt_at = Some(Timestamp(unix_now_seconds()));
     }
-    storage.put_key_package_lifecycle(&lifecycle).unwrap();
+    storage
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+        .unwrap();
     assert!(
         !laptop
             .runtime

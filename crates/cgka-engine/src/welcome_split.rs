@@ -274,4 +274,96 @@ mod tests {
             "{err:?}"
         );
     }
+
+    #[test]
+    fn multi_recipient_pq_sha384_welcome_splits_by_48_byte_key_package_ref() {
+        let suite = Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44;
+        let creator_provider = OpenMlsRustCrypto::default();
+        let creator_signer =
+            SignatureKeyPair::generate(creator_provider.crypto(), suite.signature_algorithm())
+                .unwrap();
+        let creator_cred = CredentialWithKey {
+            credential: BasicCredential::new(vec![0x01; 32]).into(),
+            signature_key: creator_signer.public().into(),
+        };
+        let caps = Capabilities::new(
+            None,
+            Some(&[suite]),
+            None,
+            None,
+            Some(&[CredentialType::Basic]),
+        );
+        let group_config = MlsGroupCreateConfig::builder()
+            .ciphersuite(suite)
+            .capabilities(caps.clone())
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut group = MlsGroup::new(
+            &creator_provider,
+            &creator_signer.signer(creator_provider.crypto()),
+            &group_config,
+            creator_cred,
+        )
+        .unwrap();
+
+        let mut recipients = Vec::new();
+        let mut key_packages = Vec::new();
+        for idx in 0..2 {
+            let provider = OpenMlsRustCrypto::default();
+            let signer =
+                SignatureKeyPair::generate(provider.crypto(), suite.signature_algorithm()).unwrap();
+            let cred = CredentialWithKey {
+                credential: BasicCredential::new(vec![0x30 + idx as u8; 32]).into(),
+                signature_key: signer.public().into(),
+            };
+            let bundle = KeyPackage::builder()
+                .leaf_node_capabilities(caps.clone())
+                .build(suite, &provider, &signer.signer(provider.crypto()), cred)
+                .unwrap();
+            let kp_ref = bundle
+                .key_package()
+                .hash_ref(provider.crypto())
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            assert_eq!(
+                kp_ref.len(),
+                48,
+                "SHA-384 ciphersuite must yield 48-byte KeyPackageRef"
+            );
+            key_packages.push(bundle.key_package().clone());
+            recipients.push((provider, kp_ref));
+        }
+
+        let (_commit, welcome_out, _group_info) = group
+            .add_members(
+                &creator_provider,
+                &creator_signer.signer(creator_provider.crypto()),
+                &key_packages,
+            )
+            .unwrap();
+        let split = SplitWelcome::from_mls_message(&welcome_out).unwrap();
+        let join_cfg = MlsGroupJoinConfig::builder()
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        for (provider, kp_ref) in &recipients {
+            let single = split.for_key_package_ref(kp_ref).unwrap();
+            let msg_in = MlsMessageIn::tls_deserialize_exact(&single).unwrap();
+            let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
+                panic!("expected Welcome");
+            };
+            assert_eq!(welcome.secrets().len(), 1);
+            assert_eq!(
+                welcome.secrets()[0].new_member().as_slice(),
+                kp_ref.as_slice()
+            );
+            ProcessedWelcome::new_from_welcome(provider, &join_cfg, welcome)
+                .unwrap()
+                .into_staged_welcome(provider, None)
+                .unwrap()
+                .into_group(provider)
+                .unwrap();
+        }
+    }
 }

@@ -314,7 +314,7 @@ impl AppClient {
         let own_lifecycle = self
             .app
             .account_storage(&self.state.label)?
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         let own_slot = device_slot(&own_lifecycle.stable_slot_id)?;
         let sibling_slot = device_slot(&sibling.key_package_id)?;
@@ -1053,7 +1053,7 @@ impl AppClient {
         let lifecycle = self
             .app
             .account_storage(&self.state.label)?
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .ok_or(AppError::DeviceGroupRefused("slot_unavailable"))?;
         device_slot(&lifecycle.stable_slot_id)
     }
@@ -1140,7 +1140,7 @@ impl AppClient {
         let storage = self.app.account_storage(&self.state.label)?;
         // A slot that is not 32 bytes names no roster entry.
         let own_slot = storage
-            .key_package_lifecycle()?
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)?
             .and_then(|lifecycle| device_slot(&lifecycle.stable_slot_id).ok());
         let activity: BTreeMap<String, DeviceActivityRecord> = storage
             .app_storage()

@@ -7041,7 +7041,7 @@ async fn generated_identity_returns_before_bootstrap_publication_unblocks() {
     let lifecycle = app
         .account_storage(&result.account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     let pending = lifecycle.pending_replacement.unwrap();
@@ -7064,7 +7064,7 @@ async fn generated_identity_returns_before_bootstrap_publication_unblocks() {
     assert_eq!(
         app.account_storage(&repeated.account.label)
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap()
             .pending_replacement
@@ -7124,7 +7124,7 @@ async fn local_ready_result_does_not_report_an_unrequested_key_package_publicati
     let lifecycle = app
         .account_storage(&local.account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert!(
@@ -7262,7 +7262,7 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
         let signed_bytes = app
             .account_storage(&result.account.label)
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap()
             .pending_replacement
@@ -7276,7 +7276,10 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
             // advancing only the setup journal would manufacture a torn state
             // the production path never writes.
             let storage = app.account_storage(&result.account.label).unwrap();
-            let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+            let mut lifecycle = storage
+                .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+                .unwrap()
+                .unwrap();
             let mut replacement = lifecycle.pending_replacement.take().unwrap();
             let artifact = replacement.signed_event.take().unwrap();
             for target in &mut replacement.targets {
@@ -7293,7 +7296,9 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
             lifecycle.refresh_at = Some(replacement.refresh_at);
             lifecycle.upgrade_rotation_recorded = true;
             lifecycle.generation_revision = replacement.generation_revision;
-            storage.put_key_package_lifecycle(&lifecycle).unwrap();
+            storage
+                .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+                .unwrap();
         }
         runtime.shutdown().await;
         drop(runtime);
@@ -7323,7 +7328,7 @@ async fn generated_identity_restart_resumes_every_durable_setup_phase() {
         let lifecycle = restarted_app
             .account_storage(&result.account.label)
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap();
         let resumed_signed_bytes = lifecycle.authored_signed_event.unwrap().bytes;
@@ -7554,7 +7559,7 @@ async fn generated_setup_key_packages_stay_on_the_requested_relays() {
         while app
             .account_storage(&label)
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .is_none_or(|lifecycle| lifecycle.current_key_package.is_none())
         {
@@ -7750,14 +7755,19 @@ async fn live_worker_refreshes_key_package_routing_when_nip65_roles_change() {
     runtime.run_due_maintenance(&account.label).await.unwrap();
     {
         let storage = app.account_storage(&account.label).unwrap();
-        let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+        let mut lifecycle = storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap();
         let target_b = lifecycle
             .publication_targets
             .iter_mut()
             .find(|target| target.endpoint.0 == relay_b)
             .expect("relay B target");
         target_b.last_attempt_at = Some(Timestamp(1));
-        storage.put_key_package_lifecycle(&lifecycle).unwrap();
+        storage
+            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+            .unwrap();
     }
     runtime.run_due_maintenance(&account.label).await.unwrap();
     assert_eq!(
@@ -7788,7 +7798,7 @@ async fn live_worker_refreshes_key_package_routing_when_nip65_roles_change() {
     let restored = app
         .account_storage(&account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .expect("key package lifecycle");
     assert!(restored.publication_targets.iter().any(|target| {
@@ -7831,18 +7841,23 @@ async fn key_package_generation_upgrade_runs_once_per_account_on_activation() {
         let mut client = app.client(label).await.unwrap();
         client.runtime.publish_fresh_key_package().await.unwrap();
         let storage = app.account_storage(label).unwrap();
-        let mut lifecycle = storage.key_package_lifecycle().unwrap().unwrap();
+        let mut lifecycle = storage
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             lifecycle.generation_revision,
             KEY_PACKAGE_GENERATION_REVISION
         );
         lifecycle.generation_revision = 0;
-        storage.put_key_package_lifecycle(&lifecycle).unwrap();
+        storage
+            .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
+            .unwrap();
     }
     let before = app
         .account_storage("alice")
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     // A frozen notification/read pass leaves this network migration pending.
@@ -7859,7 +7874,7 @@ async fn key_package_generation_upgrade_runs_once_per_account_on_activation() {
     assert_eq!(
         app.account_storage("alice")
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap(),
         Some(before.clone())
     );
@@ -7869,7 +7884,7 @@ async fn key_package_generation_upgrade_runs_once_per_account_on_activation() {
     let upgraded = app
         .account_storage("alice")
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -7890,7 +7905,7 @@ async fn key_package_generation_upgrade_runs_once_per_account_on_activation() {
     assert_eq!(
         app.account_storage("bob")
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap()
             .generation_revision,
@@ -7901,7 +7916,7 @@ async fn key_package_generation_upgrade_runs_once_per_account_on_activation() {
     assert_eq!(
         app.account_storage("alice")
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap(),
         Some(upgraded)
     );
@@ -7909,7 +7924,7 @@ async fn key_package_generation_upgrade_runs_once_per_account_on_activation() {
     assert_eq!(
         app.account_storage("bob")
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .unwrap()
             .generation_revision,
@@ -8268,7 +8283,7 @@ async fn key_package_cutover_imports_stable_slot_before_cache_retirement() {
     let lifecycle = app
         .account_storage(&account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_eq!(lifecycle.stable_slot_id, "stable-legacy-slot");
@@ -8292,7 +8307,7 @@ async fn key_package_cutover_repairs_empty_welcome_slot_without_losing_consumed_
     lifecycle.last_consumed_at = Some(Timestamp(42));
     app.account_storage(&account.label)
         .unwrap()
-        .put_key_package_lifecycle(&lifecycle)
+        .put_key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID, &lifecycle)
         .unwrap();
     write_json(
         app.key_package_record_path(&account.label),
@@ -8314,7 +8329,7 @@ async fn key_package_cutover_repairs_empty_welcome_slot_without_losing_consumed_
     let repaired = app
         .account_storage(&account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_eq!(repaired.stable_slot_id, "recovered-stable-slot");
@@ -8339,7 +8354,7 @@ fn fresh_account_persists_its_slot_before_session_open() {
     let lifecycle = app
         .account_storage(&account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_eq!(lifecycle.stable_slot_id.len(), 64);
@@ -8395,7 +8410,7 @@ fn existing_account_database_without_slot_evidence_fails_closed() {
     assert!(
         app.account_storage(&account.label)
             .unwrap()
-            .key_package_lifecycle()
+            .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
             .unwrap()
             .is_none(),
         "an existing database must not mint a second stable slot without migration evidence"
@@ -8420,7 +8435,7 @@ fn durable_incomplete_setup_can_provision_slot_after_database_creation() {
     let lifecycle = app
         .account_storage(&account.label)
         .unwrap()
-        .key_package_lifecycle()
+        .key_package_lifecycle(cgka_traits::DEFAULT_CIPHERSUITE_ID)
         .unwrap()
         .unwrap();
     assert_eq!(lifecycle.stable_slot_id.len(), 64);
