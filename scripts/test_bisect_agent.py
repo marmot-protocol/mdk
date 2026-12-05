@@ -2992,5 +2992,189 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertEqual(len(gh5.prs), 1)
 
 
+
+# ---------------------------------------------------------------------------
+# Alert-log outcomes, hosted Canary dispatch, and the bare-metal flake feed.
+# Kept apart from the classifier and matcher tests above.
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timezone  # noqa: E402
+
+from scripts.bisect_agent.flake_feed import publish_bare_metal_runs  # noqa: E402
+
+
+class AlertLogOutcomeTests(unittest.TestCase):
+    def _alerter(self, tmp: Path, *, wn_exit: int, log: Path) -> MarmotAlerter:
+        wn = tmp / f"wn-{wn_exit}"
+        wn.write_text(f"#!/bin/sh\nexit {wn_exit}\n", encoding="utf-8")
+        wn.chmod(0o755)
+        roster = Roster(engineering_group_id="eng-group", wn_bin=str(wn), alert_log_path=str(log))
+        return MarmotAlerter(roster, dry_run=False)
+
+    def test_the_alert_log_records_whether_delivery_was_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            log = tmp / "alerts.jsonl"
+            self.assertTrue(self._alerter(tmp, wn_exit=0, log=log).notify_engineering_group("delivered"))
+            self.assertFalse(self._alerter(tmp, wn_exit=1, log=log).notify_engineering_group("refused"))
+            records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(r["message"], r["accepted"]) for r in records], [("delivered", True), ("refused", False)])
+
+    def test_an_unwritable_alert_log_does_not_block_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            blocker = tmp / "not-a-dir"
+            blocker.write_text("", encoding="utf-8")
+            alerter = self._alerter(tmp, wn_exit=0, log=blocker / "alerts.jsonl")
+            self.assertTrue(alerter.notify_engineering_group("delivered"))
+
+
+
+class DispatchStub:
+    """The two GitHub calls the hosted Canary dispatch makes."""
+
+    def __init__(self, runs: list[dict] | None) -> None:
+        self.runs = runs
+        self.dispatches: list[bool] = []
+
+    def workflow_runs(self, workflow: str, *, limit: int = 20):
+        return self.runs
+
+    def dispatch_canary(self, *, force: bool = True) -> bool:
+        self.dispatches.append(force)
+        return True
+
+
+class HostedCanaryDispatchTests(unittest.TestCase):
+    NOW = 1_800_000_000.0
+
+    def _controller(self, tmp: Path, runs: list[dict] | None, state: AgentState | None = None):
+        repo, _ = _init_repo(tmp)
+        master = _commit_file(repo, "a.txt", "a", "a")
+        _git(repo, "update-ref", "refs/remotes/origin/master", master)
+        github = DispatchStub(runs)
+        ctrl = BisectController(
+            repo=repo,
+            state=state or AgentState(),
+            github=github,
+            alerter=MarmotAlerter(Roster(), dry_run=True),
+            tree_state=TreeStateController(repo, dry_run=True),
+            dry_run=False,
+            now_fn=lambda: self.NOW,
+        )
+        return ctrl, github, master
+
+    def _run(self, sha: str, minutes_ago: float) -> dict:
+        created = datetime.fromtimestamp(self.NOW - minutes_ago * 60, timezone.utc)
+        return {"head_sha": sha, "created_at": created.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "completed"}
+
+    def test_dispatches_once_master_moves_past_a_run_over_an_hour_old(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctrl, github, master = self._controller(Path(tmp_dir), [self._run("0" * 40, 61), self._run("1" * 40, 300)])
+            actions = ctrl.dispatch_hosted_canary_for_master()
+            self.assertEqual(actions, [{"source": "canary.yml", "sha": master[:9], "result": "dispatched"}])
+            # Not forced, so Canary still skips a commit it already verified.
+            self.assertEqual(github.dispatches, [False])
+            self.assertEqual(ctrl.state.last_canary_dispatch_at, self.NOW)
+            # Within the hour of its own dispatch it waits, whatever the run list says.
+            self.assertEqual(ctrl.dispatch_hosted_canary_for_master(), [])
+            self.assertEqual(github.dispatches, [False])
+
+    def test_waits_while_the_newest_run_covers_master_or_is_under_an_hour_old(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for name, runs in (("covered", lambda sha: [self._run(sha, 600)]),
+                               ("recent", lambda sha: [self._run("0" * 40, 59)])):
+                ctrl, github, master = self._controller(tmp / name, None)
+                github.runs = runs(master)
+                self.assertEqual(ctrl.dispatch_hosted_canary_for_master(), [], name)
+                self.assertEqual(github.dispatches, [], name)
+
+    def test_leaves_a_frozen_hosted_canary_to_the_superseding_logic(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            incident = IncidentRecord(started_at=0.0, reason="red", run_url="", tip_sha="0" * 40, source="hosted_canary")
+            state = AgentState(tree_state="red", active_incidents={"hosted_canary": incident})
+            ctrl, github, _ = self._controller(Path(tmp_dir), [self._run("0" * 40, 600)], state)
+            self.assertEqual(ctrl.dispatch_hosted_canary_for_master(), [])
+            self.assertEqual(github.dispatches, [])
+
+    def test_the_last_dispatch_time_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "state.json"
+            save_state(path, AgentState(last_canary_dispatch_at=123.0))
+            self.assertEqual(load_state(path).last_canary_dispatch_at, 123.0)
+
+
+BARE_METAL_LOG = """\
+=== [09:22:07Z] STEP: workspace-nextest ===
+  TRY 1 FAIL [   3.676s] marmot-app runtime::writer_hold
+    thread 'runtime::writer_hold' (1) panicked at crates/marmot-app/src/writer_hold.rs:69:25:
+    held command never answered
+  TRY 2 FAIL [   3.676s] marmot-app runtime::writer_hold
+=== [09:26:49Z] FAIL: workspace-nextest ===
+"""
+
+
+class FlakeFeedTests(unittest.TestCase):
+    # 2026-12-05T12:00:00Z
+    NOW = 1_796_472_000.0
+
+    def _setup(self, tmp: Path) -> tuple[Path, Path, Path]:
+        repo, origin = _init_repo(tmp, with_bare_origin=True)
+        _commit_file(repo, "a.txt", "a", "a")
+        logs = tmp / "logs"
+        logs.mkdir()
+        for name in (
+            "canary-20261120T000000Z-aaaaaaaaa.log",  # older than the feed keeps
+            "canary-20261205T090000Z-bbbbbbbbb.log",
+            "canary-20261205T100000Z-ccccccccc.log",
+            "canary-20261205T110000Z-ddddddddd.log",  # still running
+        ):
+            (logs / name).write_text(BARE_METAL_LOG, encoding="utf-8")
+        status = tmp / "canary-status.json"
+        status.write_text(json.dumps({"state": "red", "log": str(logs / "canary-20261205T100000Z-ccccccccc.log")}))
+        assert origin is not None
+        return repo, origin, status
+
+    def _feed(self, origin: Path) -> dict:
+        return json.loads(_git(origin, "show", "flake-feed:bare-metal.json"))
+
+    def test_publishes_finished_runs_once_and_appends_later_ones(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            repo, origin, status = self._setup(tmp)
+            first = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            self.assertEqual(first, {"source": "flake_feed", "result": "published", "runs": 2})
+            runs = self._feed(origin)["runs"]
+            self.assertEqual([run["run_id"] for run in runs],
+                             ["canary-20261205T090000Z-bbbbbbbbb", "canary-20261205T100000Z-ccccccccc"])
+            self.assertEqual(runs[0]["created_at"], "2026-12-05T09:00:00Z")
+            self.assertEqual(runs[0]["outcomes"]["marmot-app\truntime::writer_hold"]["failed"], 2)
+            self.assertIsNone(publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False))
+            # A stale local copy fetches the branch and still finds nothing new to push.
+            _git(repo, "update-ref", "-d", "refs/remotes/origin/flake-feed")
+            self.assertIsNone(publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False))
+            self.assertEqual(_git(origin, "rev-list", "--count", "flake-feed"), "1")
+
+            status.write_text(json.dumps({"state": "green", "log": str(tmp / "logs" / "canary-20261205T110000Z-ddddddddd.log")}))
+            second = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            self.assertEqual(second, {"source": "flake_feed", "result": "published", "runs": 1})
+            self.assertEqual(len(self._feed(origin)["runs"]), 3)
+            self.assertEqual(_git(origin, "rev-list", "--count", "flake-feed"), "2")
+
+    def test_drops_runs_older_than_the_window_and_pushes_nothing_in_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            repo, origin, status = self._setup(tmp)
+            dry = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=True, sign_commits=False)
+            self.assertEqual(dry, {"source": "flake_feed", "result": "dry_run", "runs": 2})
+            self.assertEqual(_git(origin, "branch", "--list", "flake-feed"), "")
+            publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            # Nine days on, every run is past the window: nothing new to publish.
+            self.assertIsNone(
+                publish_bare_metal_runs(repo, status, now=self.NOW + 9 * 86400, dry_run=False, sign_commits=False)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

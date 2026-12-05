@@ -88,7 +88,9 @@ class MarmotAlerter:
             "accepted": False,
         }
         self.sent.append(record)
-        # Alert log writes are best-effort and must never block delivery or escape to callers.
+        record["accepted"] = self._deliver(group_id, message)
+        # Logged after delivery so the record holds its outcome. Alert log writes are
+        # best-effort and must never block delivery or escape to callers.
         if self.roster.alert_log_path:
             try:
                 log_path = Path(self.roster.alert_log_path)
@@ -97,8 +99,10 @@ class MarmotAlerter:
                     handle.write(json.dumps(record) + "\n")
             except OSError:
                 pass
+        return record["accepted"]
+
+    def _deliver(self, group_id: str, message: str) -> bool:
         if self.dry_run:
-            record["accepted"] = True
             return True
         if not group_id:
             return False
@@ -117,9 +121,7 @@ class MarmotAlerter:
             )
         except (subprocess.TimeoutExpired, OSError):
             return False
-        accepted = proc.returncode == 0
-        record["accepted"] = accepted
-        return accepted
+        return proc.returncode == 0
 
 
 class ManualFreezeError(RuntimeError):

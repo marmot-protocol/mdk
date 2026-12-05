@@ -27,6 +27,7 @@ from .classifier import (
     match_issue_by_title,
     normalize_log_text,
 )
+from .flake_feed import publish_bare_metal_runs
 from .models import (
     AgentState,
     BisectOutcome,
@@ -58,6 +59,8 @@ from .reverter import (
 ESCALATION_WINDOW_SECS = 30 * 60
 DEFAULT_COMMAND_TIMEOUT_SECS = 1800
 DEFAULT_BISECT_BUDGET_SECS = 3600
+# GitHub delays and drops scheduled runs, so the agent dispatches hosted Canary itself, at most hourly.
+HOSTED_CANARY_DISPATCH_INTERVAL_SECS = 60 * 60
 
 # Wrapper/planner jobs in hosted Canary (may appear directly or nested as `.../ Required CI`).
 HOSTED_WRAPPER_JOBS = ("Plan Canary batch", "Record Canary summary", "Required CI")
@@ -294,7 +297,7 @@ class GitHubOps:
         res = self._run_gh_safe("run", "rerun", base_id, "--failed", "--repo", self.repo)
         return res is not None and res.returncode == 0
 
-    def dispatch_canary(self) -> bool:
+    def dispatch_canary(self, *, force: bool = True) -> bool:
         """Start a hosted Canary run on `master`; return True only when accepted (or dry-run)."""
         if self.dry_run:
             return True
@@ -307,7 +310,7 @@ class GitHubOps:
             "--ref",
             "master",
             "-f",
-            "force=true",
+            f"force={'true' if force else 'false'}",
         )
         return res is not None and res.returncode == 0
 
@@ -912,6 +915,41 @@ class BisectController:
             dispatched = self.github.dispatch_canary()
             actions.append({"source": "canary.yml", "sha": master_sha[:9], "result": "dispatched" if dispatched else "dispatch_failed"})
         return actions
+
+    def dispatch_hosted_canary_for_master(self, master_ref: str = "origin/master") -> list[dict[str, Any]]:
+        """Dispatch hosted Canary once `master` moved past its newest run, at most once an hour.
+
+        GitHub delays and drops the hourly scheduled runs, sometimes for most of a day; the cron
+        stays as the fallback. While hosted Canary is frozen, `supersede_doomed_hosted_runs`
+        decides what runs. The dispatch is not forced, so Canary still skips a commit it already
+        verified.
+        """
+        now = self.now_fn()
+        if "hosted_canary" in self.state.active_incidents:
+            return []
+        if now - self.state.last_canary_dispatch_at < HOSTED_CANARY_DISPATCH_INTERVAL_SECS:
+            return []
+        master_sha = resolve_commit(self.repo, master_ref)
+        if not master_sha:
+            return []
+        runs = self.github.workflow_runs("canary.yml", limit=5)
+        if runs is None:
+            return [{"source": "canary.yml", "result": "runs_api_error"}]
+        newest = max(runs, key=lambda run: str(run.get("created_at") or ""), default=None)
+        if newest is not None:
+            if str(newest.get("head_sha") or "") == master_sha:
+                return []
+            try:
+                created = datetime.fromisoformat(str(newest.get("created_at")).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return [{"source": "canary.yml", "result": "runs_api_error"}]
+            if now - created < HOSTED_CANARY_DISPATCH_INTERVAL_SECS:
+                return []
+        dispatched = self.github.dispatch_canary(force=False)
+        if dispatched:
+            self.state.last_canary_dispatch_at = now
+            self._persist()
+        return [{"source": "canary.yml", "sha": master_sha[:9], "result": "dispatched" if dispatched else "dispatch_failed"}]
 
     def _record_open_revert_command(self, culprit_sha: str, command: tuple[str, ...]) -> None:
         if not command:
@@ -2127,6 +2165,26 @@ class BisectController:
                 actions.extend(self.supersede_doomed_hosted_runs(master_ref))
             except Exception as exc:
                 actions.append({"source": "canary.yml", "error": sanitize_single_line(f"{type(exc).__name__}: {exc}")})
+
+        # 4. Both need current `origin/master` and the remote, so `--no-fetch` skips them.
+        if fetch_remote and "canary.yml" in hosted_workflows:
+            try:
+                actions.extend(self.dispatch_hosted_canary_for_master(master_ref))
+            except Exception as exc:
+                actions.append({"source": "canary.yml", "error": sanitize_single_line(f"{type(exc).__name__}: {exc}")})
+        if fetch_remote and bare_metal_status_path is not None:
+            try:
+                published = publish_bare_metal_runs(
+                    self.repo,
+                    bare_metal_status_path,
+                    now=self.now_fn(),
+                    dry_run=self.dry_run,
+                    sign_commits=self.sign_commits,
+                )
+                if published is not None:
+                    actions.append(published)
+            except Exception as exc:
+                actions.append({"source": "flake_feed", "error": sanitize_single_line(f"{type(exc).__name__}: {exc}")})
 
         escalated = escalated_early or self.check_escalation()
         result: dict[str, Any] = {

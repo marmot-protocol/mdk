@@ -1,9 +1,12 @@
 name: Canary
 
 # Continuous post-merge cross-platform verification of `master` (hourly cron +
-# manual dispatch). Skips in seconds when `master` matches the last successful
-# Canary run. Runs the full cross-platform `ci.yml` matrix (de-sharded to 6
-# workspace test shards for async runs, including Linux Android, WASM, C
+# manual dispatch). GitHub delays and drops scheduled runs, so the bare-metal
+# Bisect Agent also dispatches it, at most hourly, once `master` moves past the
+# newest run (`dispatch_hosted_canary_for_master`). Skips in seconds when
+# `master` matches the last successful Canary run. Runs the full
+# cross-platform `ci.yml` matrix (de-sharded to 6 workspace test shards for
+# async runs, including Linux Android, WASM, C
 # bindings, macOS, Windows, and Tamarin) and conditionally runs
 # `bindings-profile.yml` under a serialized `macos-packaging` concurrency group
 # when binding/packaging inputs changed. Emits a `canary-summary.json` artifact
