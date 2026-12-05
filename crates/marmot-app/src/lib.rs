@@ -154,6 +154,7 @@ mod stickers;
 #[cfg(feature = "test-policy-overrides")]
 mod test_support;
 mod thread_placement;
+mod tracking_links;
 /// Named account-worker fences for tests: the host crates' tests and this
 /// crate's own (mdk#3273).
 #[cfg(any(test, feature = "test-support"))]
@@ -409,6 +410,10 @@ pub use storage_sqlite::{
     TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery, TimelineMessageRecord,
     TimelinePage, TimelinePagination, TimelineReactionSummary, TimelineReplyPreview,
     TimelineThreadRef, TimelineUserReaction, select_reusable_direct_conversation,
+};
+pub use tracking_links::{
+    CleanedTrackingLink, MAX_TRACKING_LINK_CLEANUP_INPUT_BYTES, TrackingLinkCleanup,
+    clean_tracking_links,
 };
 #[cfg(test)]
 use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;

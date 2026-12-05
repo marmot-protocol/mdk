@@ -150,7 +150,7 @@ InlineMeta :: struct #raw_union {
 	style:          TimestampStyle,
 }
 InlineAux :: struct #raw_union {
-	has_title:     bool,
+	link_annotation: u32,
 	autolink_kind: AutolinkKind,
 }
 InlineData :: struct #raw_union {
@@ -166,7 +166,8 @@ Inline :: struct {
 	using data: InlineData,
 }
 LinkRef :: struct {
-	dest:      string,
-	title:     string,
-	has_title: bool,
+	dest:             string,
+	title:            string,
+	has_title:        bool,
+	source_reference: u32,
 }

@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use marmot_markdown::{Block, Inline, classify_link_destination, parse};
+use marmot_markdown::{
+    Block, Inline, classify_link_destination, parse, parse_with_reference_indices,
+};
 
 use crate::common;
 use common::{parse_blocks, parse_inlines, t};
@@ -92,6 +94,25 @@ fn parse_blocks_within(input: &str, max_elapsed: Duration) -> Vec<Block> {
 /// `MAX_INLINE_NESTING_DEPTH` constants. They are intentionally not public API,
 /// but the boundary behavior is security-relevant for mdk#654.
 const BRACKET_DELIM_CAP: usize = 96;
+
+#[test]
+fn reference_indices_follow_the_rendered_links_and_images() {
+    let text = "[inline](/inline \"title\") [one][first] ![image][second]\n\n\
+                [first]: /first \"reference title\"\n[first]: /shadowed\n[second]: /image";
+    let (document, indices) = parse_with_reference_indices(text);
+    assert_eq!(document, parse(text));
+    assert_eq!(indices, [0, 1, 3]);
+}
+
+#[test]
+fn reference_indices_survive_replayed_details() {
+    let text = "[first]: /first\n\n<details>\n<summary>\n\n[second]: /second\n\n\
+                [one][first] [two][second]\n\n</details>\n\n\
+                [third]: /third\n\n[three][third]";
+    let (document, indices) = parse_with_reference_indices(text);
+    assert_eq!(document, parse(text));
+    assert_eq!(indices, [1, 2, 3]);
+}
 
 // ----- Inline links ---------------------------------------------------
 

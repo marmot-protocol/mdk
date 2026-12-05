@@ -1617,6 +1617,10 @@ Free a value of this type returned by this library. NULL is a no-op.
 
 Free a value of this type returned by this library. NULL is a no-op.
 
+### `marmot_tracking_link_cleanup_free`
+
+Free a value of this type returned by this library. NULL is a no-op.
+
 ### `marmot_media_upload_result_free`
 
 Free a value of this type returned by this library. NULL is a no-op.
@@ -1969,6 +1973,12 @@ Whether new groups enroll in periodic maintenance.
 Parse Markdown text into the display token tree. Infallible: malformed input degrades inside the parser. Free with `marmot_markdown_document_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotparse_markdown)
+
+### `marmot_clean_tracking_links`
+
+Remove known tracking parameters from the links in a Markdown draft. Text it cannot edit safely comes back unchanged with no links. Free with `marmot_tracking_link_cleanup_free`.
+
+[Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotclean_tracking_links)
 
 ### `marmot_publish_user_profile`
 

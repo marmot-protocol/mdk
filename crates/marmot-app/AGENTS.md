@@ -1533,7 +1533,9 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   it. The worker publishes the check state for the query on a `watch` its `ManagedAccountWorker` holds, and announces
   `RelayHealthChanged` at its relay-configuration seam and when a check ends, comparing `AccountRelayHealth::announced`,
   so neither liveness nor a confirming check moves it; it starts one check per client, local key only), `profile_pseudonyms.rs` (cosmetic display names; not a
-  security primitive), `root_runtime_lease.rs` (cross-process exclusive root lease), `usage_diagnostics.rs`
+  security primitive), `tracking_links/` (composer-side tracking-parameter
+  removal: `url.rs` holds the URL rules; `mod.rs` finds links with `marmot_markdown::parse` and keeps an edit only when a
+  re-parse shows that just those links changed; never applied implicitly to sends or received messages), `root_runtime_lease.rs` (cross-process exclusive root lease), `usage_diagnostics.rs`
   (`MarmotApp`'s usage-diagnostics consent persistence and the headless-host analytics configuration; it reaches the
   product collector only through `marmot_observability::wiring`, consent lock before state lock), `projection.rs` (legacy account
   projection import), `messages/` (`AppMessageIntent` and custom-event intents), `local_open_test_gate.rs` and
