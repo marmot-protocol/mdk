@@ -1490,6 +1490,41 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                 ],
             )
         )
+        # A human-filed issue names the test path without its package (#3939, whose
+        # duplicate #4028 the agent opened), and its title opens with the short name.
+        self.assertEqual(
+            match_known_flake_issue(
+                "marmot-app::runtime::tests::wakes",
+                [{"number": 15, "title": "Flaky: second wake gets NoData", "body": "`runtime::tests::wakes` failed"}],
+            ),
+            15,
+        )
+        self.assertIsNone(
+            match_known_flake_issue(
+                "marmot-app::runtime::tests::wakes",
+                [{"number": 16, "title": "Flaky: retries", "body": "`other::runtime::tests::wakes` failed"}],
+            )
+        )
+        for title in ("Flaky: wakes gets NoData on the second wake", "Flaky: `wakes` gets NoData"):
+            self.assertEqual(
+                match_known_flake_issue("marmot-app::runtime::tests::wakes", [{"number": 17, "title": title, "body": ""}]),
+                17,
+                title,
+            )
+        for title in ("Flaky: wakes_twice gets NoData", "Flaky: rewakes gets NoData", "Flaky: other::wakes stalls"):
+            self.assertIsNone(
+                match_known_flake_issue("marmot-app::runtime::tests::wakes", [{"number": 18, "title": title, "body": ""}]),
+                title,
+            )
+        self.assertIsNone(
+            match_known_flake_issue(
+                "marmot-app::runtime::tests::wakes",
+                [
+                    {"number": 19, "title": "Flaky: wakes gets NoData", "body": ""},
+                    {"number": 20, "title": "Flaky: `wakes` times out", "body": ""},
+                ],
+            )
+        )
 
         # 5. Stress classification reports exact observed outcomes (skipped baseline, baseline-only failure, TEST_ABSENT).
         base_sig = FailureSignal(
