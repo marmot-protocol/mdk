@@ -140,23 +140,26 @@ pub(crate) fn union(mut ranges: Vec<RecoveryCoverageRange>) -> Vec<RecoveryCover
 
 /// The parts of two merged, sorted range lists that both cover.
 fn intersect(
-    left: &[RecoveryCoverageRange],
-    right: &[RecoveryCoverageRange],
+    mut left: &[RecoveryCoverageRange],
+    mut right: &[RecoveryCoverageRange],
 ) -> Vec<RecoveryCoverageRange> {
-    let (mut i, mut j, mut out) = (0, 0, Vec::new());
-    while i < left.len() && j < right.len() {
-        let since = left[i].since_seconds.max(right[j].since_seconds);
-        let until = left[i].until_seconds.min(right[j].until_seconds);
+    let mut out = Vec::new();
+    while let ([head_l, rest_l @ ..], [head_r, rest_r @ ..]) = (left, right) {
+        let since = head_l.since_seconds.max(head_r.since_seconds);
+        let until = head_l.until_seconds.min(head_r.until_seconds);
         if since <= until {
             out.push(RecoveryCoverageRange {
                 since_seconds: since,
                 until_seconds: until,
             });
         }
-        if left[i].until_seconds < right[j].until_seconds {
-            i += 1;
+        // When `until_seconds` match on merged disjoint ranges, advancing either
+        // slice reaches the same result; `<=` avoids an equivalent `< -> <=`
+        // mutant while non-equivalent `<= -> >` is caught by equal-end tests.
+        if head_l.until_seconds <= head_r.until_seconds {
+            left = rest_l;
         } else {
-            j += 1;
+            right = rest_r;
         }
     }
     out
@@ -1425,12 +1428,39 @@ mod tests {
             intersect(&[range(0, 10), range(20, 30)], &[range(5, 25)]),
             vec![range(5, 10), range(20, 25)]
         );
+        // Symmetric exhaustion where `left` finishes before `right`.
+        assert_eq!(
+            intersect(&[range(5, 25)], &[range(0, 10), range(20, 30)]),
+            vec![range(5, 10), range(20, 25)]
+        );
+        // Equal `until_seconds` with trailing ranges on both sides catches `<= -> >`.
+        assert_eq!(
+            intersect(
+                &[range(0, 10), range(12, 20)],
+                &[range(5, 10), range(12, 15)],
+            ),
+            vec![range(5, 10), range(12, 15)]
+        );
+        assert_eq!(intersect(&[], &[range(0, 10)]), vec![]);
+        assert_eq!(intersect(&[range(0, 10)], &[]), vec![]);
         assert_eq!(
             subtract(range(0, 100), &[range(10, 20), range(50, 200)]),
             vec![range(0, 9), range(21, 49)]
         );
         assert_eq!(subtract(range(10, 20), &[range(0, 30)]), vec![]);
         assert_eq!(subtract(range(10, 20), &[]), vec![range(10, 20)]);
+        assert_eq!(
+            subtract(range(10, 20), &[range(0, 10), range(15, 18)]),
+            vec![range(11, 14), range(19, 20)]
+        );
+        assert_eq!(
+            subtract(range(10, 20), &[range(20, 25)]),
+            vec![range(10, 19)]
+        );
+        assert_eq!(
+            subtract(range(10, 20), &[range(25, 30)]),
+            vec![range(10, 20)]
+        );
     }
 
     #[test]
@@ -1446,7 +1476,7 @@ mod tests {
         assert_eq!(ranges(&app, &route, RELAY_A), vec![(100, 399, proof)]);
         let merged = app.recovery_coverage_ranges(&route, RELAY_A).unwrap();
         assert_eq!(merged[0].recorded_at_seconds, 1_000, "oldest proof time");
-        // Another proof is kept apart but counts toward coverage.
+        // Every proof variant round-trips cleanly and merges independently.
         record(
             &app,
             &route,
@@ -1456,16 +1486,46 @@ mod tests {
             RecoveryCoverageProof::Comparison,
             1_003,
         );
-        assert_eq!(ranges(&app, &route, RELAY_A).len(), 2);
+        record(
+            &app,
+            &route,
+            RELAY_A,
+            501,
+            550,
+            RecoveryCoverageProof::LiveBoundary,
+            1_004,
+        );
+        record(
+            &app,
+            &route,
+            RELAY_A,
+            551,
+            600,
+            RecoveryCoverageProof::Recheck,
+            1_005,
+        );
+        assert_eq!(
+            ranges(&app, &route, RELAY_A),
+            vec![
+                (100, 399, RecoveryCoverageProof::SweepSlice),
+                (400, 500, RecoveryCoverageProof::Comparison),
+                (501, 550, RecoveryCoverageProof::LiveBoundary),
+                (551, 600, RecoveryCoverageProof::Recheck),
+            ]
+        );
         let relays = vec![RELAY_A.to_owned()];
         assert!(
-            app.recovery_coverage_covers(&route, &relays, 100, 500)
+            app.recovery_coverage_covers(&route, &relays, 100, 600)
                 .unwrap()
         );
         assert!(
-            !app.recovery_coverage_covers(&route, &relays, 99, 500)
+            !app.recovery_coverage_covers(&route, &relays, 99, 600)
                 .unwrap()
         );
+        assert!(matches!(
+            RecoveryCoverageProof::from_i64(5),
+            Err(StorageError::Serialization(message)) if message == "invalid recovery coverage"
+        ));
         // A slice strictly inside an existing range changes nothing.
         record(&app, &route, RELAY_A, 150, 160, proof, 2_000);
         assert_eq!(
@@ -1502,6 +1562,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(app.recovery_coverage_goal(&route).unwrap(), Some(100));
+        assert!(
+            app.recovery_coverage_debt(&route, &both, 99)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            app.recovery_coverage_debt(&route, &both, 100).unwrap(),
+            vec![range(100, 100)]
+        );
         record(
             &app,
             &route,
@@ -2790,5 +2859,111 @@ mod tests {
             sqls.iter().all(|sql| !sql.contains("+ 1")),
             "record_range must not compute `?5 + 1` in SQL where i64::MAX promotes to REAL: {sqls:?}"
         );
+    }
+
+    #[test]
+    fn bounded_uncover_and_evidence_opens_respect_rejoin_floor() {
+        let storage = SqliteAccountStorage::in_memory().unwrap();
+        let app = storage.app_storage();
+        let route = group(1);
+        app.settle_recovery_rejoin(&crate::RecoveryRejoin {
+            group_id: b"g1",
+            install_epoch: 1,
+            routes: &[(route.clone(), vec![RELAY_A.to_owned()])],
+            floor_seconds: 500,
+            now_seconds: 1_000,
+        })
+        .unwrap();
+
+        storage
+            .connection
+            .with_transaction(|| {
+                let conn = storage.lock()?;
+                assert_eq!(
+                    evidence_opens_tx(&conn, &route, 498)?,
+                    Some(range(499, 499))
+                );
+                assert_eq!(evidence_opens_tx(&conn, &route, 499)?, None);
+                assert_eq!(evidence_opens_tx(&conn, &route, 500)?, None);
+                StorageResult::Ok(())
+            })
+            .unwrap();
+
+        record(
+            &app,
+            &route,
+            RELAY_A,
+            450,
+            700,
+            RecoveryCoverageProof::Comparison,
+            1_000,
+        );
+        let mark_before = app.recovery_coverage_mark().unwrap();
+        storage
+            .connection
+            .with_transaction(|| {
+                uncover_on_route_tx(
+                    &*storage.lock()?,
+                    &route,
+                    None,
+                    100,
+                    Some(400),
+                    Reach::Reason(CopyFloorReason::Clamp),
+                    false,
+                    1_000,
+                )
+            })
+            .unwrap();
+        assert_eq!(app.recovery_coverage_goal(&route).unwrap(), None);
+        assert_eq!(app.recovery_coverage_mark().unwrap(), mark_before);
+        assert_eq!(
+            ranges(&app, &route, RELAY_A),
+            vec![(450, 700, RecoveryCoverageProof::Comparison)]
+        );
+
+        storage
+            .connection
+            .with_transaction(|| {
+                uncover_on_route_tx(
+                    &*storage.lock()?,
+                    &route,
+                    None,
+                    400,
+                    Some(600),
+                    Reach::Reason(CopyFloorReason::Clamp),
+                    false,
+                    1_000,
+                )
+            })
+            .unwrap();
+        assert_eq!(app.recovery_coverage_goal(&route).unwrap(), Some(500));
+        assert_eq!(
+            ranges(&app, &route, RELAY_A),
+            vec![
+                (450, 499, RecoveryCoverageProof::Comparison),
+                (601, 700, RecoveryCoverageProof::Comparison),
+            ]
+        );
+    }
+
+    #[test]
+    fn uncover_second_includes_exact_retention_boundary() {
+        let route = group(1);
+        for _ in 0..3 {
+            let storage = SqliteAccountStorage::in_memory().unwrap();
+            let app = storage.app_storage();
+            let before = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
+            let boundary = before.saturating_sub(crate::TRANSPORT_RECONCILIATION_RETENTION_SECS);
+            storage
+                .connection
+                .with_transaction(|| uncover_second_tx(&*storage.lock()?, &route, boundary))
+                .unwrap();
+            let after = i64_to_u64(crate::base::codec::unix_now_seconds_i64()).unwrap();
+            if before == after {
+                assert_eq!(app.recovery_coverage_goal(&route).unwrap(), Some(boundary));
+                return;
+            }
+        }
+        panic!("wall clock kept ticking across second boundary during uncover_second_tx check");
     }
 }
