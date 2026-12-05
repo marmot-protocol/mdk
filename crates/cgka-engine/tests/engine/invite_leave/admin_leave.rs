@@ -5,7 +5,7 @@
 use super::*;
 
 /// alice creates the group with bob as a second admin.
-async fn two_admins(
+fn two_admins(
     alice_id: &[u8],
     bob_id: &[u8],
 ) -> (
@@ -16,7 +16,7 @@ async fn two_admins(
 ) {
     let (mut alice, alice_storage) = build_with_storage(alice_id);
     let mut bob = build_client(bob_id);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, created) = alice
         .create_group(CreateGroupRequest {
             name: "admin leave".into(),
@@ -26,14 +26,13 @@ async fn two_admins(
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy create")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     (alice, alice_storage, bob, gid)
 }
 
@@ -46,7 +45,7 @@ fn is_admin(engine: &Engine<SqliteAccountStorage>, gid: &GroupId) -> bool {
         .any(|admin| admin.as_slice() == own.as_slice())
 }
 
-async fn step_down_and_leave(
+fn step_down_and_leave(
     engine: &mut Engine<SqliteAccountStorage>,
     gid: &GroupId,
 ) -> cgka_traits::storage::LeaveRequest {
@@ -54,7 +53,6 @@ async fn step_down_and_leave(
         .send(SendIntent::StepDownAndLeave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("an admin's leave is a recorded request")
@@ -66,13 +64,13 @@ async fn step_down_and_leave(
 /// the same request. The next drain stages the step-down, and once that
 /// Commit is applied the next one proposes the SelfRemove that bob, still an
 /// admin, can commit.
-#[tokio::test]
-async fn an_admins_leave_is_recorded_before_anything_is_published() {
+#[test]
+fn an_admins_leave_is_recorded_before_anything_is_published() {
     let (mut alice, alice_storage, mut bob, gid) =
-        two_admins(b"admin-leave-alice", b"admin-leave-bob").await;
+        two_admins(b"admin-leave-alice", b"admin-leave-bob");
     let epoch = alice.epoch(&gid).unwrap();
 
-    let request = step_down_and_leave(&mut alice, &gid).await;
+    let request = step_down_and_leave(&mut alice, &gid);
     assert_eq!(request.last_proposed_epoch, None);
     assert_eq!(
         alice_storage.leave_request(&gid).unwrap(),
@@ -88,17 +86,17 @@ async fn an_admins_leave_is_recorded_before_anything_is_published() {
         alice.drain_pending_convergence_groups().contains(&gid),
         "the request wakes its group"
     );
-    assert_eq!(step_down_and_leave(&mut alice, &gid).await, request);
+    assert_eq!(step_down_and_leave(&mut alice, &gid), request);
 
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     let mut staged = alice.drain_auto_publish();
     assert_eq!(staged.len(), 1, "the step-down");
     assert!(alice.drain_auto_proposals().is_empty(), "no SelfRemove yet");
     let step_down = staged.remove(0);
-    alice.confirm_published(step_down.pending).await.unwrap();
+    alice.confirm_published(step_down.pending).unwrap();
     assert!(!is_admin(&alice, &gid));
 
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     let proposals = alice.drain_auto_proposals();
     assert_eq!(proposals.len(), 1, "the SelfRemove");
     assert_eq!(
@@ -109,7 +107,7 @@ async fn an_admins_leave_is_recorded_before_anything_is_published() {
         Some(alice.epoch(&gid).unwrap())
     );
 
-    bob.ingest(step_down.msg).await.unwrap();
+    bob.ingest(step_down.msg).unwrap();
     converge_buffered_commit(&mut bob, &gid);
     assert_eq!(bob.epoch(&gid).unwrap(), alice.epoch(&gid).unwrap());
     let alice_id = alice.self_id();
@@ -120,7 +118,7 @@ async fn an_admins_leave_is_recorded_before_anything_is_published() {
             .any(|admin| admin.as_slice() == alice_id.as_slice())
     );
     assert!(
-        bob.ingest(proposals[0].clone()).await.is_ok(),
+        bob.ingest(proposals[0].clone()).is_ok(),
         "the SelfRemove is valid once the step-down is applied"
     );
 }
@@ -128,34 +126,31 @@ async fn an_admins_leave_is_recorded_before_anything_is_published() {
 /// A step-down whose publication is refused is rolled back, and the leave
 /// request still owes it: the next drain stages it again rather than leaving
 /// the account an admin with a leave nothing retries.
-#[tokio::test]
-async fn an_admins_refused_step_down_is_staged_again() {
+#[test]
+fn an_admins_refused_step_down_is_staged_again() {
     let (mut alice, alice_storage, _bob, gid) =
-        two_admins(b"refused-step-down-alice", b"refused-step-down-bob").await;
-    let request = step_down_and_leave(&mut alice, &gid).await;
+        two_admins(b"refused-step-down-alice", b"refused-step-down-bob");
+    let request = step_down_and_leave(&mut alice, &gid);
 
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     let mut staged = alice.drain_auto_publish();
     assert_eq!(staged.len(), 1, "the step-down");
-    alice
-        .publish_failed(staged.remove(0).pending)
-        .await
-        .unwrap();
+    alice.publish_failed(staged.remove(0).pending).unwrap();
     assert!(is_admin(&alice, &gid));
     assert_eq!(alice_storage.leave_request(&gid).unwrap(), Some(request));
     assert!(alice.leave_redrive_owed(&gid).unwrap());
 
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     assert_eq!(alice.drain_auto_publish().len(), 1, "staged again");
 }
 
 /// The last active admin cannot step down, so its leave is refused before
 /// anything is recorded. A member's call is an ordinary Leave.
-#[tokio::test]
-async fn step_down_and_leave_refuses_the_last_admin_and_is_a_leave_for_a_member() {
+#[test]
+fn step_down_and_leave_refuses_the_last_admin_and_is_a_leave_for_a_member() {
     let (mut alice, alice_storage) = build_with_storage(b"last-admin-leave-alice");
     let (mut bob, bob_storage) = build_with_storage(b"last-admin-leave-bob");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (gid, created) = alice
         .create_group(CreateGroupRequest {
             name: "last admin".into(),
@@ -165,20 +160,17 @@ async fn step_down_and_leave_refuses_the_last_admin_and_is_a_leave_for_a_member(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy create")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
 
-    let refused = alice
-        .send(SendIntent::StepDownAndLeave {
-            group_id: gid.clone(),
-        })
-        .await;
+    let refused = alice.send(SendIntent::StepDownAndLeave {
+        group_id: gid.clone(),
+    });
     assert!(
         matches!(refused, Err(EngineError::AdminDepletion { .. })),
         "{refused:?}"
@@ -192,7 +184,6 @@ async fn step_down_and_leave_refuses_the_last_admin_and_is_a_leave_for_a_member(
         .send(SendIntent::StepDownAndLeave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap();
     assert!(matches!(left, SendResult::Proposal { .. }), "a SelfRemove");
     assert_eq!(
@@ -210,15 +201,15 @@ async fn step_down_and_leave_refuses_the_last_admin_and_is_a_leave_for_a_member(
 /// it schedules the group, so the next advance re-drives her leave and
 /// records it as blocked; nothing else would wake the group without
 /// unrelated traffic.
-#[tokio::test]
-async fn a_branch_that_blocks_a_leave_schedules_its_redrive() {
+#[test]
+fn a_branch_that_blocks_a_leave_schedules_its_redrive() {
     let (mut alice, alice_storage, mut bob, gid) =
-        two_admins(b"rival-redrive-alice", b"rival-redrive-bob").await;
-    step_down_and_leave(&mut alice, &gid).await;
-    alice.advance_convergence(&gid).await.unwrap();
+        two_admins(b"rival-redrive-alice", b"rival-redrive-bob");
+    step_down_and_leave(&mut alice, &gid);
+    alice.advance_convergence(&gid).unwrap();
     let step_down = alice.drain_auto_publish().remove(0);
-    alice.confirm_published(step_down.pending).await.unwrap();
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.confirm_published(step_down.pending).unwrap();
+    alice.advance_convergence(&gid).unwrap();
     assert_eq!(alice.drain_auto_proposals().len(), 1, "the SelfRemove");
     assert!(!is_admin(&alice, &gid));
 
@@ -236,15 +227,14 @@ async fn a_branch_that_blocks_a_leave_schedules_its_redrive() {
             }],
         },
     ] {
-        let SendResult::GroupEvolution { msg, pending, .. } = bob.send(intent).await.unwrap()
-        else {
+        let SendResult::GroupEvolution { msg, pending, .. } = bob.send(intent).unwrap() else {
             panic!("bob's commit")
         };
-        bob.confirm_published(pending).await.unwrap();
+        bob.confirm_published(pending).unwrap();
         rival.push(msg);
     }
     for msg in rival {
-        alice.ingest(msg).await.unwrap();
+        alice.ingest(msg).unwrap();
     }
     // Only the pass below may schedule the group.
     alice.drain_pending_convergence_groups();
@@ -257,7 +247,7 @@ async fn a_branch_that_blocks_a_leave_schedules_its_redrive() {
         "the selected branch wakes the leave"
     );
 
-    alice.advance_convergence(&gid).await.unwrap();
+    alice.advance_convergence(&gid).unwrap();
     assert!(alice.drain_auto_publish().is_empty(), "no step-down");
     assert_eq!(
         alice_storage

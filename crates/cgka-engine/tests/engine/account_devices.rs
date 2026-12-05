@@ -355,22 +355,19 @@ fn requires_account_devices(engine: &Engine<SqliteAccountStorage>, gid: &GroupId
 /// `creator` founds a group with `members` through the engine alone: no
 /// required feature or component from the host decides whether it requires
 /// 0x800d. Returns the founding Welcomes, one per KeyPackage in order.
-async fn create(
+fn create(
     creator: &mut Device,
     members: Vec<KeyPackage>,
     initial_admins: Vec<MemberId>,
 ) -> Result<(GroupId, Vec<TransportMessage>), EngineError> {
-    let (gid, created) = creator
-        .engine
-        .create_group(CreateGroupRequest {
-            name: "account-devices".into(),
-            description: String::new(),
-            members,
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins,
-        })
-        .await?;
+    let (gid, created) = creator.engine.create_group(CreateGroupRequest {
+        name: "account-devices".into(),
+        description: String::new(),
+        members,
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins,
+    })?;
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group")
     };
@@ -380,13 +377,13 @@ async fn create(
 /// `alice` founds a group with `members` and each of `joiners` joins from the
 /// Welcome at the same index. The group requires 0x800d when `require` is set;
 /// see [`found_group_with_admins`].
-async fn found_group(
+fn found_group(
     alice: &mut Device,
     members: Vec<KeyPackage>,
     require: bool,
     joiners: &mut [&mut Device],
 ) -> GroupId {
-    found_group_with_admins(alice, members, require, vec![], joiners).await
+    found_group_with_admins(alice, members, require, vec![], joiners)
 }
 
 /// [`found_group`] with `initial_admins` besides `alice`.
@@ -396,7 +393,7 @@ async fn found_group(
 /// `require`, a device that does not advertise it is founded with the others
 /// and removed right after, which is how a group whose members all advertise
 /// 0x800d comes not to require it.
-async fn found_group_with_admins(
+fn found_group_with_admins(
     alice: &mut Device,
     mut members: Vec<KeyPackage>,
     require: bool,
@@ -406,12 +403,12 @@ async fn found_group_with_admins(
     let mut outsider = None;
     if !require {
         let mut device = device(b"outsider", false);
-        members.push(device.engine.fresh_key_package().await.unwrap());
+        members.push(device.engine.fresh_key_package().unwrap());
         outsider = Some(device.engine.self_id());
     }
-    let (gid, welcomes) = create(alice, members, initial_admins).await.unwrap();
+    let (gid, welcomes) = create(alice, members, initial_admins).unwrap();
     for (joiner, welcome) in joiners.iter_mut().zip(welcomes) {
-        join_raw(&mut joiner.engine, welcome).await.unwrap();
+        join_raw(&mut joiner.engine, welcome).unwrap();
     }
     if let Some(outsider) = outsider {
         let remove = send_commit(
@@ -421,10 +418,9 @@ async fn found_group_with_admins(
                 members: vec![outsider],
             },
             &gid,
-        )
-        .await;
+        );
         for joiner in joiners.iter_mut() {
-            assert_accepted(joiner, &remove, &gid).await;
+            assert_accepted(joiner, &remove, &gid);
         }
     }
     assert_eq!(requires_account_devices(&alice.engine, &gid), require);
@@ -432,12 +428,12 @@ async fn found_group_with_admins(
 }
 
 /// Publish one of `sender`'s commits and return it routed to the group.
-async fn send_commit(sender: &mut Device, intent: SendIntent, gid: &GroupId) -> TransportMessage {
-    let SendResult::GroupEvolution { msg, pending, .. } = sender.engine.send(intent).await.unwrap()
+fn send_commit(sender: &mut Device, intent: SendIntent, gid: &GroupId) -> TransportMessage {
+    let SendResult::GroupEvolution { msg, pending, .. } = sender.engine.send(intent).unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    sender.engine.confirm_published(pending).await.unwrap();
+    sender.engine.confirm_published(pending).unwrap();
     route_to_group(&msg, gid)
 }
 
@@ -463,31 +459,31 @@ fn without_account_devices(mut ids: AppComponentSet) -> AppComponentSet {
 
 /// Activate 0x800d in an existing group through the admin's ordinary
 /// required-list update, delivering the commit to `members`.
-async fn activate(alice: &mut Device, gid: &GroupId, members: &mut [&mut Device]) {
+fn activate(alice: &mut Device, gid: &GroupId, members: &mut [&mut Device]) {
     let ids = with_account_devices(required(&alice.engine, gid));
-    let commit = send_commit(alice, update_required(gid, &ids), gid).await;
+    let commit = send_commit(alice, update_required(gid, &ids), gid);
     for member in members.iter_mut() {
-        assert_accepted(member, &commit, gid).await;
+        assert_accepted(member, &commit, gid);
     }
     assert!(requires_account_devices(&alice.engine, gid));
 }
 
-async fn assert_accepted(
+fn assert_accepted(
     receiver: &mut Device,
     commit: &TransportMessage,
     gid: &GroupId,
 ) -> CanonicalizationResult {
-    assert_accepted_with_clock(receiver, commit, gid, None).await
+    assert_accepted_with_clock(receiver, commit, gid, None)
 }
 
-async fn assert_accepted_with_clock(
+fn assert_accepted_with_clock(
     receiver: &mut Device,
     commit: &TransportMessage,
     gid: &GroupId,
     clock: Option<&ManualConvergenceClock>,
 ) -> CanonicalizationResult {
     let before = receiver.engine.epoch(gid).unwrap().0;
-    receiver.engine.ingest(commit.clone()).await.unwrap();
+    receiver.engine.ingest(commit.clone()).unwrap();
     let cutoff = if let Some(clock) = clock {
         // Keep a controlled receiver's public clock coherent with the same
         // explicit full-settlement boundary the ordinary fixture uses.
@@ -513,7 +509,7 @@ async fn assert_accepted_with_clock(
 /// Replay drops `commit` as invalid against its candidate parent, so it never
 /// becomes an edge: the receiver stays at its epoch and keeps the parent open.
 /// Returns the rejection category replay reported.
-async fn assert_rejected_on_replay(
+fn assert_rejected_on_replay(
     receiver: &mut Device,
     commit: &TransportMessage,
     gid: &GroupId,
@@ -523,7 +519,6 @@ async fn assert_rejected_on_replay(
     receiver
         .engine
         .ingest(commit.clone())
-        .await
         .expect("commit is retained for convergence");
     let result = receiver
         .engine
@@ -594,8 +589,8 @@ fn assert_not_required(result: Result<SendResult, EngineError>) {
     );
 }
 
-async fn assert_rejected_at_ingest(receiver: &mut Device, proposal: &TransportMessage) {
-    let outcome = receiver.engine.ingest(proposal.clone()).await.unwrap();
+fn assert_rejected_at_ingest(receiver: &mut Device, proposal: &TransportMessage) {
+    let outcome = receiver.engine.ingest(proposal.clone()).unwrap();
     assert!(
         matches!(
             outcome,
@@ -680,12 +675,12 @@ where
 /// A fresh KeyPackage of `device` that also carries 0x800d data in its leaf,
 /// at KeyPackage level, or both. It keeps the device's signature key, so the
 /// account identity proof copied from the engine's own KeyPackage still holds.
-async fn key_package_with_account_devices_data(
+fn key_package_with_account_devices_data(
     device: &mut Device,
     in_leaf: bool,
     in_key_package: bool,
 ) -> KeyPackage {
-    let original = parse_key_package(&device.engine.fresh_key_package().await.unwrap());
+    let original = parse_key_package(&device.engine.fresh_key_package().unwrap());
     let leaf = original.leaf_node();
     let leaf_extensions = if in_leaf {
         with_account_devices_entry(leaf.extensions().clone())
@@ -1137,13 +1132,13 @@ fn builder_refuses_protocol_components_the_engine_does_not_implement() {
 
 // ── Before activation ───────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn account_devices_data_is_unknown_data_before_activation() {
+#[test]
+fn account_devices_data_is_unknown_data_before_activation() {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", false);
     let mut carol = device(b"carol", false);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
 
     // GroupContext data through the engine's own send path.
     let write = send_commit(
@@ -1156,9 +1151,8 @@ async fn account_devices_data_is_unknown_data_before_activation() {
             }],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &write, &gid).await;
+    );
+    assert_accepted(&mut bob, &write, &gid);
     assert_eq!(
         bob.engine
             .app_component(&gid, ACCOUNT_DEVICES_COMPONENT_ID)
@@ -1167,7 +1161,7 @@ async fn account_devices_data_is_unknown_data_before_activation() {
     );
 
     // KeyPackage-level and leaf data on an invited KeyPackage.
-    let carol_kp = key_package_with_account_devices_data(&mut carol, true, true).await;
+    let carol_kp = key_package_with_account_devices_data(&mut carol, true, true);
     let invite = send_commit(
         &mut alice,
         SendIntent::Invite {
@@ -1176,9 +1170,8 @@ async fn account_devices_data_is_unknown_data_before_activation() {
             initial_admins: vec![],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &invite, &gid).await;
+    );
+    assert_accepted(&mut bob, &invite, &gid);
 
     // A standalone AppDataUpdate for it is admitted like any other.
     let proposal = standalone_app_data_update(
@@ -1187,7 +1180,7 @@ async fn account_devices_data_is_unknown_data_before_activation() {
         ACCOUNT_DEVICES_COMPONENT_ID,
         AppDataUpdateOperation::Remove,
     );
-    let outcome = bob.engine.ingest(proposal).await.unwrap();
+    let outcome = bob.engine.ingest(proposal).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Processed),
         "unexpected rejection: {outcome:?}"
@@ -1196,12 +1189,12 @@ async fn account_devices_data_is_unknown_data_before_activation() {
 
 // ── Activation and support ──────────────────────────────────────────────────
 
-#[tokio::test]
-async fn upgrade_never_requires_account_devices() {
+#[test]
+fn upgrade_never_requires_account_devices() {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
 
     let upgradeable = alice.engine.upgradeable_capabilities(&gid).unwrap();
     assert!(
@@ -1212,31 +1205,30 @@ async fn upgrade_never_requires_account_devices() {
     );
 }
 
-#[tokio::test]
-async fn activation_and_adds_need_every_leaf_to_advertise_account_devices() {
+#[test]
+fn activation_and_adds_need_every_leaf_to_advertise_account_devices() {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", false);
     let mut carol = device(b"carol", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
     let gid = found_group(
         &mut alice,
         vec![carol_kp, bob_kp],
         false,
         &mut [&mut carol, &mut bob],
-    )
-    .await;
+    );
 
     // Committer: bob's leaf does not advertise 0x800d.
     let ids = with_account_devices(required(&alice.engine, &gid));
     assert_other_error(
-        alice.engine.send(update_required(&gid, &ids)).await,
+        alice.engine.send(update_required(&gid, &ids)),
         "invalid current-profile resulting state: member lacks a required app component",
     );
 
     // Receiver: the same activation, crafted.
     let crafted = crafted_commit(&alice, &gid, vec![], vec![required_list_update(&ids)], None);
-    assert_rejected_on_replay(&mut carol, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut carol, &crafted, &gid);
 
     // Once bob leaves, the group can activate; then a non-advertising
     // device cannot be added.
@@ -1247,52 +1239,43 @@ async fn activation_and_adds_need_every_leaf_to_advertise_account_devices() {
             members: vec![bob.engine.self_id()],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut carol, &remove, &gid).await;
-    activate(&mut alice, &gid, &mut [&mut carol]).await;
+    );
+    assert_accepted(&mut carol, &remove, &gid);
+    activate(&mut alice, &gid, &mut [&mut carol]);
 
     let mut dave = device(b"dave", false);
-    let dave_kp = dave.engine.fresh_key_package().await.unwrap();
-    assert_missing_account_devices(
-        alice
-            .engine
-            .send(SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: vec![dave_kp.clone()],
-                initial_admins: vec![],
-            })
-            .await,
-    );
+    let dave_kp = dave.engine.fresh_key_package().unwrap();
+    assert_missing_account_devices(alice.engine.send(SendIntent::Invite {
+        group_id: gid.clone(),
+        key_packages: vec![dave_kp.clone()],
+        initial_admins: vec![],
+    }));
     let crafted = crafted_commit(&alice, &gid, vec![dave_kp], vec![], None);
-    assert_rejected_on_replay(&mut carol, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut carol, &crafted, &gid);
 }
 
 // ── No data ─────────────────────────────────────────────────────────────────
 
-async fn requiring_group() -> (Device, Device, GroupId) {
+fn requiring_group() -> (Device, Device, GroupId) {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], true, &mut [&mut bob]);
     (alice, bob, gid)
 }
 
-#[tokio::test]
-async fn group_context_data_is_rejected_once_required() {
-    let (mut alice, mut bob, gid) = requiring_group().await;
+#[test]
+fn group_context_data_is_rejected_once_required() {
+    let (mut alice, mut bob, gid) = requiring_group();
 
     assert_refused(
-        alice
-            .engine
-            .send(SendIntent::UpdateAppComponents {
-                group_id: gid.clone(),
-                updates: vec![AppComponentData {
-                    component_id: ACCOUNT_DEVICES_COMPONENT_ID,
-                    data: vec![1],
-                }],
-            })
-            .await,
+        alice.engine.send(SendIntent::UpdateAppComponents {
+            group_id: gid.clone(),
+            updates: vec![AppComponentData {
+                component_id: ACCOUNT_DEVICES_COMPONENT_ID,
+                data: vec![1],
+            }],
+        }),
         "AppDataUpdate targets account-devices",
     );
 
@@ -1306,7 +1289,7 @@ async fn group_context_data_is_rejected_once_required() {
         )],
         None,
     );
-    assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut bob, &crafted, &gid);
 
     // `openmls#2286` (enforcing `draft-ietf-mls-extensions §4.7-4`) rejects
     // `AppDataUpdateProposal::remove` when the component already has no entry
@@ -1332,16 +1315,16 @@ async fn group_context_data_is_rejected_once_required() {
     // The committer's state is unchanged, so its next valid commit is the
     // child of the same parent the rejected commits named.
     let ids = required(&alice.engine, &gid);
-    let commit = send_commit(&mut alice, update_required(&gid, &ids), &gid).await;
-    assert_accepted(&mut bob, &commit, &gid).await;
+    let commit = send_commit(&mut alice, update_required(&gid, &ids), &gid);
+    assert_accepted(&mut bob, &commit, &gid);
 }
 
-#[tokio::test]
-async fn activation_with_group_context_data_must_remove_it() {
+#[test]
+fn activation_with_group_context_data_must_remove_it() {
     let mut alice = device(b"alice", true);
     let mut bob = device(b"bob", true);
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]).await;
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut alice, vec![bob_kp], false, &mut [&mut bob]);
     let write = send_commit(
         &mut alice,
         SendIntent::UpdateAppComponents {
@@ -1352,17 +1335,16 @@ async fn activation_with_group_context_data_must_remove_it() {
             }],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &write, &gid).await;
+    );
+    assert_accepted(&mut bob, &write, &gid);
 
     let ids = with_account_devices(required(&alice.engine, &gid));
     assert_refused(
-        alice.engine.send(update_required(&gid, &ids)).await,
+        alice.engine.send(update_required(&gid, &ids)),
         "GroupContext carries account-devices data",
     );
     let keeps_entry = crafted_commit(&alice, &gid, vec![], vec![required_list_update(&ids)], None);
-    assert_rejected_on_replay(&mut bob, &keeps_entry, &gid).await;
+    assert_rejected_on_replay(&mut bob, &keeps_entry, &gid);
 
     let removes_entry = crafted_commit(
         &alice,
@@ -1374,13 +1356,13 @@ async fn activation_with_group_context_data_must_remove_it() {
         ],
         None,
     );
-    assert_accepted(&mut bob, &removes_entry, &gid).await;
+    assert_accepted(&mut bob, &removes_entry, &gid);
     assert!(requires_account_devices(&bob.engine, &gid));
 }
 
-#[tokio::test]
-async fn added_key_package_data_is_rejected_once_required() {
-    let (mut alice, mut bob, gid) = requiring_group().await;
+#[test]
+fn added_key_package_data_is_rejected_once_required() {
+    let (mut alice, mut bob, gid) = requiring_group();
     let mut carol = device(b"carol", true);
 
     for (in_leaf, in_key_package, reason) in [
@@ -1391,26 +1373,23 @@ async fn added_key_package_data_is_rejected_once_required() {
             "an added KeyPackage carries account-devices data",
         ),
     ] {
-        let kp = key_package_with_account_devices_data(&mut carol, in_leaf, in_key_package).await;
+        let kp = key_package_with_account_devices_data(&mut carol, in_leaf, in_key_package);
         assert_refused(
-            alice
-                .engine
-                .send(SendIntent::Invite {
-                    group_id: gid.clone(),
-                    key_packages: vec![kp.clone()],
-                    initial_admins: vec![],
-                })
-                .await,
+            alice.engine.send(SendIntent::Invite {
+                group_id: gid.clone(),
+                key_packages: vec![kp.clone()],
+                initial_admins: vec![],
+            }),
             reason,
         );
         let crafted = crafted_commit(&alice, &gid, vec![kp], vec![], None);
-        assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
+        assert_rejected_on_replay(&mut bob, &crafted, &gid);
     }
 }
 
-#[tokio::test]
-async fn leaf_data_from_an_update_path_is_rejected_once_required() {
-    let (alice, mut bob, gid) = requiring_group().await;
+#[test]
+fn leaf_data_from_an_update_path_is_rejected_once_required() {
+    let (alice, mut bob, gid) = requiring_group();
     let own_leaf = load_group(&alice, &gid)
         .own_leaf_node()
         .unwrap()
@@ -1423,7 +1402,7 @@ async fn leaf_data_from_an_update_path_is_rejected_once_required() {
         vec![],
         Some(with_account_devices_entry(own_leaf)),
     );
-    assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut bob, &crafted, &gid);
 }
 
 // ── Leaf limit ──────────────────────────────────────────────────────────────
@@ -1433,16 +1412,12 @@ fn limit_error() -> String {
     format!("an account holds more than {MAX_LEAVES_PER_ACCOUNT} leaves")
 }
 
-#[tokio::test]
-async fn an_account_holds_at_most_the_leaf_limit() {
+#[test]
+fn an_account_holds_at_most_the_leaf_limit() {
     let mut alice = device(b"alice", true);
     let mut carol = device(b"carol", true);
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
-    let bob_kp = device(b"bob", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
+    let bob_kp = device(b"bob", true).engine.fresh_key_package().unwrap();
     // KeyPackages are last-resort, so the same ones found both groups below.
     let over_limit: Vec<_> = [carol_kp, bob_kp.clone()]
         .into_iter()
@@ -1453,56 +1428,50 @@ async fn an_account_holds_at_most_the_leaf_limit() {
 
     // Founding one leaf over the limit is refused
     // (`creation::a_founding_add_over_the_leaf_limit_is_refused_before_any_welcome`).
-    let refused = create(&mut alice, over_limit.clone(), vec![]).await;
+    let refused = create(&mut alice, over_limit.clone(), vec![]);
     assert!(refused.unwrap_err().to_string().contains(&limit_error));
 
     // At the limit the group is valid; one more leaf is not.
-    let gid = found_group(&mut alice, at_limit.to_vec(), true, &mut [&mut carol]).await;
+    let gid = found_group(&mut alice, at_limit.to_vec(), true, &mut [&mut carol]);
     assert_refused(
-        alice
-            .engine
-            .send(SendIntent::Invite {
-                group_id: gid.clone(),
-                key_packages: extra_bob.to_vec(),
-                initial_admins: vec![],
-            })
-            .await,
+        alice.engine.send(SendIntent::Invite {
+            group_id: gid.clone(),
+            key_packages: extra_bob.to_vec(),
+            initial_admins: vec![],
+        }),
         &limit_error,
     );
     let crafted = crafted_commit(&alice, &gid, extra_bob.to_vec(), vec![], None);
-    assert_rejected_on_replay(&mut carol, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut carol, &crafted, &gid);
 
     // Without the requirement the limit does not apply, and activation is
     // refused while an account is over it.
-    let gid = found_group(&mut alice, over_limit, false, &mut [&mut carol]).await;
+    let gid = found_group(&mut alice, over_limit, false, &mut [&mut carol]);
     let ids = with_account_devices(required(&alice.engine, &gid));
-    assert_refused(
-        alice.engine.send(update_required(&gid, &ids)).await,
-        &limit_error,
-    );
+    assert_refused(alice.engine.send(update_required(&gid, &ids)), &limit_error);
     let crafted = crafted_commit(&alice, &gid, vec![], vec![required_list_update(&ids)], None);
-    assert_rejected_on_replay(&mut carol, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut carol, &crafted, &gid);
 }
 
 // ── Never un-require ────────────────────────────────────────────────────────
 
-#[tokio::test]
-async fn a_requiring_group_never_stops_requiring_account_devices() {
-    let (mut alice, mut bob, gid) = requiring_group().await;
+#[test]
+fn a_requiring_group_never_stops_requiring_account_devices() {
+    let (mut alice, mut bob, gid) = requiring_group();
     let ids = without_account_devices(required(&alice.engine, &gid));
 
     assert_refused(
-        alice.engine.send(update_required(&gid, &ids)).await,
+        alice.engine.send(update_required(&gid, &ids)),
         "account-devices cannot be un-required",
     );
     let crafted = crafted_commit(&alice, &gid, vec![], vec![required_list_update(&ids)], None);
-    assert_rejected_on_replay(&mut bob, &crafted, &gid).await;
+    assert_rejected_on_replay(&mut bob, &crafted, &gid);
     assert!(requires_account_devices(&bob.engine, &gid));
 }
 
-#[tokio::test]
-async fn standalone_proposals_breaking_the_rules_are_rejected_at_ingest() {
-    let (alice, mut bob, gid) = requiring_group().await;
+#[test]
+fn standalone_proposals_breaking_the_rules_are_rejected_at_ingest() {
+    let (alice, mut bob, gid) = requiring_group();
     let ids = without_account_devices(required(&alice.engine, &gid));
 
     for proposal in [
@@ -1526,7 +1495,7 @@ async fn standalone_proposals_breaking_the_rules_are_rejected_at_ingest() {
         ),
         standalone_required_list_extensions(&alice, &gid, &ids),
     ] {
-        assert_rejected_at_ingest(&mut bob, &proposal).await;
+        assert_rejected_at_ingest(&mut bob, &proposal);
     }
 }
 
@@ -1535,8 +1504,8 @@ async fn standalone_proposals_breaking_the_rules_are_rejected_at_ingest() {
 /// Legacy groups never require 0x800d: even when one lists it, none of the
 /// rules applies there. 0x800d stays an opaque id that needs GroupContext data
 /// while required, as on the clients those groups were deployed with.
-#[tokio::test]
-async fn legacy_groups_are_not_subject_to_the_rules() {
+#[test]
+fn legacy_groups_are_not_subject_to_the_rules() {
     let legacy_device = |account: &[u8]| {
         let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
         let mut supported: Vec<_> = default_group_components().into_iter().collect();
@@ -1554,7 +1523,7 @@ async fn legacy_groups_are_not_subject_to_the_rules() {
     };
     let mut alice = legacy_device(b"alice");
     let mut bob = legacy_device(b"bob");
-    let bob_kp = bob.engine.fresh_key_package().await.unwrap();
+    let bob_kp = bob.engine.fresh_key_package().unwrap();
     let (gid, created) = alice
         .engine
         .create_group(CreateGroupRequest {
@@ -1565,16 +1534,13 @@ async fn legacy_groups_are_not_subject_to_the_rules() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("legacy founding group")
     };
     let welcomes = seal_and_bind(&mut alice.engine, &welcomes);
-    alice.engine.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob.engine, welcomes.into_iter().next().unwrap())
-        .await
-        .unwrap();
+    alice.engine.confirm_published(pending).unwrap();
+    join_raw(&mut bob.engine, welcomes.into_iter().next().unwrap()).unwrap();
 
     // The account-devices activation intent refuses a legacy group outright.
     assert_eq!(
@@ -1585,12 +1551,9 @@ async fn legacy_groups_are_not_subject_to_the_rules() {
         Some(cgka_traits::error::AccountDevicesActivationRefusal::LegacyProfile)
     );
     assert!(matches!(
-        alice
-            .engine
-            .send(SendIntent::EnableAccountDevices {
-                group_id: gid.clone(),
-            })
-            .await,
+        alice.engine.send(SendIntent::EnableAccountDevices {
+            group_id: gid.clone(),
+        }),
         Err(EngineError::AccountDevicesActivationRefused {
             reason: cgka_traits::error::AccountDevicesActivationRefusal::LegacyProfile,
             ..
@@ -1616,16 +1579,15 @@ async fn legacy_groups_are_not_subject_to_the_rules() {
             ],
         },
         &gid,
-    )
-    .await;
-    assert_accepted(&mut bob, &require_with_data, &gid).await;
+    );
+    assert_accepted(&mut bob, &require_with_data, &gid);
     assert!(requires_account_devices(&alice.engine, &gid));
     // Only an admin adds here, even another device of the author's account.
     let mut bob_laptop = legacy_device(b"bob");
-    let bob_laptop_kp = bob_laptop.engine.fresh_key_package().await.unwrap();
+    let bob_laptop_kp = bob_laptop.engine.fresh_key_package().unwrap();
     let welcome = crafted_welcome(&bob, &gid, &[bob_laptop_kp], vec![], vec![], &bob_laptop);
     assert_eq!(
-        join_outcome(&mut bob_laptop, &welcome).await,
+        join_outcome(&mut bob_laptop, &welcome),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     let removes_entry = crafted_commit(
@@ -1635,18 +1597,16 @@ async fn legacy_groups_are_not_subject_to_the_rules() {
         vec![AppDataUpdateProposal::remove(ACCOUNT_DEVICES_COMPONENT_ID)],
         None,
     );
-    assert_rejected_on_replay(&mut bob, &removes_entry, &gid).await;
+    assert_rejected_on_replay(&mut bob, &removes_entry, &gid);
     let ids = without_account_devices(required(&alice.engine, &gid));
-    let unrequire = send_commit(&mut alice, update_required(&gid, &ids), &gid).await;
-    assert_accepted(&mut bob, &unrequire, &gid).await;
+    let unrequire = send_commit(&mut alice, update_required(&gid, &ids), &gid);
+    assert_accepted(&mut bob, &unrequire, &gid);
 }
 
 // ── Welcome acceptance ──────────────────────────────────────────────────────
 
-async fn join_outcome(joiner: &mut Device, welcome: &TransportMessage) -> IngestOutcome {
-    ingest_raw(&mut joiner.engine, welcome.clone())
-        .await
-        .unwrap()
+fn join_outcome(joiner: &mut Device, welcome: &TransportMessage) -> IngestOutcome {
+    ingest_raw(&mut joiner.engine, welcome.clone()).unwrap()
 }
 
 fn refused(category: InputRejectionCategory) -> IngestOutcome {
@@ -1654,16 +1614,8 @@ fn refused(category: InputRejectionCategory) -> IngestOutcome {
 }
 
 /// `joiner` joins `gid` through `welcome`, and names `author` as its author.
-async fn assert_joins(
-    joiner: &mut Device,
-    welcome: &TransportMessage,
-    gid: &GroupId,
-    author: &Device,
-) {
-    assert_eq!(
-        join_outcome(joiner, welcome).await,
-        IngestOutcome::Processed
-    );
+fn assert_joins(joiner: &mut Device, welcome: &TransportMessage, gid: &GroupId, author: &Device) {
+    assert_eq!(join_outcome(joiner, welcome), IngestOutcome::Processed);
     let welcomers: Vec<_> = joiner
         .engine
         .drain_events()
@@ -1690,23 +1642,23 @@ fn is_admin(device: &Device, gid: &GroupId) -> bool {
 
 /// Bob's group, requiring 0x800d when `require` is set, with Alice's phone as
 /// a member who is not an admin, and Alice's laptop, which has not joined.
-async fn alice_and_a_new_device(require: bool) -> (Device, Device, Device, GroupId) {
+fn alice_and_a_new_device(require: bool) -> (Device, Device, Device, GroupId) {
     let mut bob = device(b"bob", true);
     let mut phone = device(b"alice", true);
     let laptop = device(b"alice", true);
-    let phone_kp = phone.engine.fresh_key_package().await.unwrap();
-    let gid = found_group(&mut bob, vec![phone_kp], require, &mut [&mut phone]).await;
+    let phone_kp = phone.engine.fresh_key_package().unwrap();
+    let gid = found_group(&mut bob, vec![phone_kp], require, &mut [&mut phone]);
     assert!(!is_admin(&phone, &gid));
     (bob, phone, laptop, gid)
 }
 
-#[tokio::test]
-async fn a_device_joins_through_its_own_accounts_welcome_once_required() {
-    let (bob, phone, mut laptop, gid) = alice_and_a_new_device(true).await;
-    let laptop_kp = laptop.engine.fresh_key_package().await.unwrap();
+#[test]
+fn a_device_joins_through_its_own_accounts_welcome_once_required() {
+    let (bob, phone, mut laptop, gid) = alice_and_a_new_device(true);
+    let laptop_kp = laptop.engine.fresh_key_package().unwrap();
     let welcome = crafted_welcome(&phone, &gid, &[laptop_kp], vec![], vec![], &laptop);
 
-    assert_joins(&mut laptop, &welcome, &gid, &phone).await;
+    assert_joins(&mut laptop, &welcome, &gid, &phone);
     assert!(requires_account_devices(&laptop.engine, &gid));
     let leaves_of = |account: &Device| {
         let id = account.engine.self_id();
@@ -1721,54 +1673,53 @@ async fn a_device_joins_through_its_own_accounts_welcome_once_required() {
     assert_eq!((leaves_of(&phone), leaves_of(&bob)), (2, 1));
 }
 
-#[tokio::test]
-async fn an_own_account_welcome_is_refused_before_account_devices_is_required() {
-    let (_bob, phone, mut laptop, gid) = alice_and_a_new_device(false).await;
-    let laptop_kp = laptop.engine.fresh_key_package().await.unwrap();
+#[test]
+fn an_own_account_welcome_is_refused_before_account_devices_is_required() {
+    let (_bob, phone, mut laptop, gid) = alice_and_a_new_device(false);
+    let laptop_kp = laptop.engine.fresh_key_package().unwrap();
     let welcome = crafted_welcome(&phone, &gid, &[laptop_kp], vec![], vec![], &laptop);
 
     assert_eq!(
-        join_outcome(&mut laptop, &welcome).await,
+        join_outcome(&mut laptop, &welcome),
         refused(InputRejectionCategory::AuthorizationFailed)
     );
     assert!(laptop.engine.epoch(&gid).is_err());
 }
 
-#[tokio::test]
-async fn another_accounts_non_admin_cannot_add_even_once_required() {
+#[test]
+fn another_accounts_non_admin_cannot_add_even_once_required() {
     let mut bob = device(b"bob", true);
     let mut phone = device(b"alice", true);
     let mut carol = device(b"carol", true);
-    let phone_kp = phone.engine.fresh_key_package().await.unwrap();
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
+    let phone_kp = phone.engine.fresh_key_package().unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
     let gid = found_group(
         &mut bob,
         vec![phone_kp, carol_kp],
         true,
         &mut [&mut phone, &mut carol],
-    )
-    .await;
+    );
 
     // Carol is no admin, and neither joiner is of her account, even the one
     // whose account is already a member.
     let mut laptop = device(b"alice", true);
     let mut dave = device(b"dave", true);
     for joiner in [&mut laptop, &mut dave] {
-        let kp = joiner.engine.fresh_key_package().await.unwrap();
+        let kp = joiner.engine.fresh_key_package().unwrap();
         let welcome = crafted_welcome(&carol, &gid, &[kp], vec![], vec![], joiner);
         assert_eq!(
-            join_outcome(joiner, &welcome).await,
+            join_outcome(joiner, &welcome),
             refused(InputRejectionCategory::AuthorizationFailed)
         );
     }
 }
 
-#[tokio::test]
-async fn a_group_info_with_account_devices_data_is_refused_once_required() {
-    let (bob, phone, mut laptop, gid) = alice_and_a_new_device(true).await;
+#[test]
+fn a_group_info_with_account_devices_data_is_refused_once_required() {
+    let (bob, phone, mut laptop, gid) = alice_and_a_new_device(true);
     let mut dave = device(b"dave", true);
-    let dave_kp = dave.engine.fresh_key_package().await.unwrap();
-    let laptop_kp = laptop.engine.fresh_key_package().await.unwrap();
+    let dave_kp = dave.engine.fresh_key_package().unwrap();
+    let laptop_kp = laptop.engine.fresh_key_package().unwrap();
 
     // An admin's Welcome and a same-account Welcome alike. Without the entry,
     // the same Add joins.
@@ -1782,19 +1733,19 @@ async fn a_group_info_with_account_devices_data_is_refused_once_required() {
             joiner,
         );
         assert_eq!(
-            join_outcome(joiner, &welcome).await,
+            join_outcome(joiner, &welcome),
             refused(InputRejectionCategory::InvalidEncoding)
         );
         let welcome = crafted_welcome(author, &gid, &[kp], vec![], vec![], joiner);
-        assert_joins(joiner, &welcome, &gid, author).await;
+        assert_joins(joiner, &welcome, &gid, author);
     }
 }
 
-#[tokio::test]
-async fn a_group_info_with_account_devices_data_is_unknown_data_before_activation() {
-    let (bob, _phone, _laptop, gid) = alice_and_a_new_device(false).await;
+#[test]
+fn a_group_info_with_account_devices_data_is_unknown_data_before_activation() {
+    let (bob, _phone, _laptop, gid) = alice_and_a_new_device(false);
     let mut dave = device(b"dave", true);
-    let dave_kp = dave.engine.fresh_key_package().await.unwrap();
+    let dave_kp = dave.engine.fresh_key_package().unwrap();
     let welcome = crafted_welcome(
         &bob,
         &gid,
@@ -1803,35 +1754,27 @@ async fn a_group_info_with_account_devices_data_is_unknown_data_before_activatio
         group_info_account_devices_entry(),
         &dave,
     );
-    assert_joins(&mut dave, &welcome, &gid, &bob).await;
+    assert_joins(&mut dave, &welcome, &gid, &bob);
 }
 
 /// The state rules the members apply to every Commit apply to the state a
 /// Welcome joins, whoever authored it.
-#[tokio::test]
-async fn a_joined_state_breaking_the_rules_is_refused() {
+#[test]
+fn a_joined_state_breaking_the_rules_is_refused() {
     let mut alice = device(b"alice", true);
     let mut carol = device(b"carol", true);
     let mut dave = device(b"dave", true);
-    let carol_kp = carol.engine.fresh_key_package().await.unwrap();
-    let dave_kp = dave.engine.fresh_key_package().await.unwrap();
-    let bob_kp = device(b"bob", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let carol_kp = carol.engine.fresh_key_package().unwrap();
+    let dave_kp = dave.engine.fresh_key_package().unwrap();
+    let bob_kp = device(b"bob", true).engine.fresh_key_package().unwrap();
     let founders: Vec<_> = [carol_kp, bob_kp.clone()]
         .into_iter()
         .chain((1..MAX_LEAVES_PER_ACCOUNT).map(|_| sibling_key_package(&bob_kp, b"bob")))
         .collect();
-    let gid = found_group(&mut alice, founders, true, &mut [&mut carol]).await;
-    let unsupported = device(b"erin", false)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let gid = found_group(&mut alice, founders, true, &mut [&mut carol]);
+    let unsupported = device(b"erin", false).engine.fresh_key_package().unwrap();
     let mut frank = device(b"frank", true);
-    let leaf_data = key_package_with_account_devices_data(&mut frank, true, false).await;
+    let leaf_data = key_package_with_account_devices_data(&mut frank, true, false);
 
     for (rule, extra, app_data) in [
         (
@@ -1853,13 +1796,13 @@ async fn a_joined_state_breaking_the_rules_is_refused() {
         let adds: Vec<_> = extra.into_iter().chain([dave_kp.clone()]).collect();
         let welcome = crafted_welcome(&alice, &gid, &adds, app_data, vec![], &dave);
         assert_eq!(
-            join_outcome(&mut dave, &welcome).await,
+            join_outcome(&mut dave, &welcome),
             refused(InputRejectionCategory::InvalidEncoding),
             "{rule}"
         );
     }
     let welcome = crafted_welcome(&alice, &gid, &[dave_kp], vec![], vec![], &dave);
-    assert_joins(&mut dave, &welcome, &gid, &alice).await;
+    assert_joins(&mut dave, &welcome, &gid, &alice);
 }
 
 // ── Same-account Commits ────────────────────────────────────────────────────
@@ -1875,33 +1818,28 @@ struct Members {
     gid: GroupId,
 }
 
-async fn members(require: bool) -> Members {
-    members_with_alice(require, device(b"alice", true)).await
+fn members(require: bool) -> Members {
+    members_with_alice(require, device(b"alice", true))
 }
 
-async fn members_with_alice(require: bool, alice: Device) -> Members {
-    members_with_initial_devices(require, alice, device(b"bob", true)).await
+fn members_with_alice(require: bool, alice: Device) -> Members {
+    members_with_initial_devices(require, alice, device(b"bob", true))
 }
 
-async fn members_with_initial_devices(
-    require: bool,
-    mut alice: Device,
-    mut bob: Device,
-) -> Members {
+fn members_with_initial_devices(require: bool, mut alice: Device, mut bob: Device) -> Members {
     let mut bob_sibling = device(b"bob", true);
     let mut carol = device(b"carol", true);
     let key_packages = vec![
-        bob.engine.fresh_key_package().await.unwrap(),
-        bob_sibling.engine.fresh_key_package().await.unwrap(),
-        carol.engine.fresh_key_package().await.unwrap(),
+        bob.engine.fresh_key_package().unwrap(),
+        bob_sibling.engine.fresh_key_package().unwrap(),
+        carol.engine.fresh_key_package().unwrap(),
     ];
     let gid = found_group(
         &mut alice,
         key_packages,
         require,
         &mut [&mut bob, &mut bob_sibling, &mut carol],
-    )
-    .await;
+    );
     Members {
         alice,
         bob,
@@ -1952,8 +1890,8 @@ fn remove_own_devices(gid: &GroupId, leaf_signature_keys: Vec<Vec<u8>>) -> SendI
 }
 
 /// A KeyPackage of a new device of `device`'s account.
-async fn new_sibling_key_package(device: &mut Device, account: &[u8]) -> KeyPackage {
-    sibling_key_package(&device.engine.fresh_key_package().await.unwrap(), account)
+fn new_sibling_key_package(device: &mut Device, account: &[u8]) -> KeyPackage {
+    sibling_key_package(&device.engine.fresh_key_package().unwrap(), account)
 }
 
 /// The priority `device`'s publish stamped on its own commit.
@@ -1995,11 +1933,11 @@ fn assert_refused_for_authorization(verdict: Result<CommitClass, CommitAuthority
     );
 }
 
-#[tokio::test]
-async fn a_non_admin_commits_its_own_accounts_adds_and_removes() {
+#[test]
+fn a_non_admin_commits_its_own_accounts_adds_and_removes() {
     // An Add of a new bob device.
-    let mut m = members(true).await;
-    let kp = new_sibling_key_package(&mut m.bob, b"bob").await;
+    let mut m = members(true);
+    let kp = new_sibling_key_package(&mut m.bob, b"bob");
     let (verdict, add) = craft(
         &m.bob,
         &m.gid,
@@ -2010,7 +1948,7 @@ async fn a_non_admin_commits_its_own_accounts_adds_and_removes() {
     );
     assert_eq!(verdict.unwrap(), CommitClass::SameAccount);
     for receiver in [&mut m.alice, &mut m.bob_sibling, &mut m.carol] {
-        let result = assert_accepted(receiver, &add, &m.gid).await;
+        let result = assert_accepted(receiver, &add, &m.gid);
         assert_eq!(
             traced_priority(&result, &add),
             CommitOrderingPriority::Ordinary
@@ -2018,31 +1956,30 @@ async fn a_non_admin_commits_its_own_accounts_adds_and_removes() {
     }
 
     // A Remove of bob's other device, through the committer's own send path.
-    let mut m = members(true).await;
+    let mut m = members(true);
     let sibling = signature_key(&m.bob_sibling, &m.gid);
     let remove = send_commit(
         &mut m.bob,
         remove_own_devices(&m.gid, vec![sibling]),
         &m.gid,
-    )
-    .await;
+    );
     assert_eq!(
         stamped_priority(&m.bob, &remove),
         CommitOrderingPriority::Ordinary
     );
     for receiver in [&mut m.alice, &mut m.carol] {
-        let result = assert_accepted(receiver, &remove, &m.gid).await;
+        let result = assert_accepted(receiver, &remove, &m.gid);
         assert_eq!(
             traced_priority(&result, &remove),
             CommitOrderingPriority::Ordinary
         );
     }
-    assert_accepted(&mut m.bob_sibling, &remove, &m.gid).await;
+    assert_accepted(&mut m.bob_sibling, &remove, &m.gid);
     assert!(m.bob_sibling.engine.group_record(&m.gid).unwrap().removed);
 
     // Both in one Commit.
-    let mut m = members(true).await;
-    let kp = new_sibling_key_package(&mut m.bob, b"bob").await;
+    let mut m = members(true);
+    let kp = new_sibling_key_package(&mut m.bob, b"bob");
     let (verdict, both) = craft(
         &m.bob,
         &m.gid,
@@ -2053,23 +1990,19 @@ async fn a_non_admin_commits_its_own_accounts_adds_and_removes() {
         },
     );
     assert_eq!(verdict.unwrap(), CommitClass::SameAccount);
-    assert_accepted(&mut m.carol, &both, &m.gid).await;
-    assert_accepted(&mut m.alice, &both, &m.gid).await;
+    assert_accepted(&mut m.carol, &both, &m.gid);
+    assert_accepted(&mut m.alice, &both, &m.gid);
 }
 
 /// Every Commit outside the same-account shape needs an admin. The committer
 /// refuses each one before publishing, and replay rejects it, leaving the
 /// receiver at the parent.
-#[tokio::test]
-async fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
-    let mut m = members(true).await;
+#[test]
+fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
+    let mut m = members(true);
     let gid = m.gid.clone();
-    let bob_kp = new_sibling_key_package(&mut m.bob, b"bob").await;
-    let dave_kp = device(b"dave", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let bob_kp = new_sibling_key_package(&mut m.bob, b"bob");
+    let dave_kp = device(b"dave", true).engine.fresh_key_package().unwrap();
     let carol_leaf = leaf(&m.carol, &gid);
     let profile = AppDataUpdateProposal::update(
         GROUP_PROFILE_COMPONENT_ID,
@@ -2111,7 +2044,7 @@ async fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
         let (verdict, commit) = craft(&m.bob, &gid, parts);
         assert_refused_for_authorization(verdict);
         assert_eq!(
-            assert_rejected_on_replay(&mut m.carol, &commit, &gid).await,
+            assert_rejected_on_replay(&mut m.carol, &commit, &gid),
             Some(ProposalRejectionCategory::AuthorizationFailed)
         );
     }
@@ -2127,10 +2060,7 @@ async fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
         (vec![sibling_key, carol_key], "belongs to another account"),
         (vec![signature_key(&m.bob, &gid)], "use SendIntent::Leave"),
     ] {
-        assert_refused(
-            m.bob.engine.send(remove_own_devices(&gid, keys)).await,
-            reason,
-        );
+        assert_refused(m.bob.engine.send(remove_own_devices(&gid, keys)), reason);
     }
 
     // An Add of bob's device carried by reference: alice, an admin, proposes
@@ -2139,7 +2069,7 @@ async fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
     // the refusal is the committer check, which replay reports as
     // `authorization_failed` like the proposal checks above (mdk#2647).
     let proposal = standalone_add(&m.alice, &gid, &bob_kp);
-    let outcome = m.carol.engine.ingest(proposal.clone()).await.unwrap();
+    let outcome = m.carol.engine.ingest(proposal.clone()).unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Processed),
         "an admin's Add proposal is admitted: {outcome:?}"
@@ -2157,7 +2087,7 @@ async fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
         "{verdict:?}"
     );
     assert_eq!(
-        assert_rejected_on_replay(&mut m.carol, &by_reference, &gid).await,
+        assert_rejected_on_replay(&mut m.carol, &by_reference, &gid),
         Some(ProposalRejectionCategory::AuthorizationFailed)
     );
 
@@ -2172,17 +2102,17 @@ async fn a_non_admin_cannot_commit_anything_beside_its_own_accounts_leaves() {
         },
     );
     assert_eq!(verdict.unwrap(), CommitClass::SameAccount);
-    assert_accepted(&mut m.carol, &add, &gid).await;
+    assert_accepted(&mut m.carol, &add, &gid);
 }
 
 /// Without the requirement, a Commit of one's own account's leaves needs an
 /// admin as before, and an admin's is `privileged`. The Commit that turns the
 /// requirement on authorizes nothing either.
-#[tokio::test]
-async fn without_account_devices_own_account_commits_need_an_admin() {
-    let mut m = members(false).await;
+#[test]
+fn without_account_devices_own_account_commits_need_an_admin() {
+    let mut m = members(false);
     let gid = m.gid.clone();
-    let bob_kp = new_sibling_key_package(&mut m.bob, b"bob").await;
+    let bob_kp = new_sibling_key_package(&mut m.bob, b"bob");
     let activation = required_list_update(&with_account_devices(required(&m.bob.engine, &gid)));
 
     for parts in [
@@ -2207,22 +2137,17 @@ async fn without_account_devices_own_account_commits_need_an_admin() {
         let (verdict, commit) = craft(&m.bob, &gid, parts);
         assert_refused_for_authorization(verdict);
         assert_eq!(
-            assert_rejected_on_replay(&mut m.carol, &commit, &gid).await,
+            assert_rejected_on_replay(&mut m.carol, &commit, &gid),
             Some(ProposalRejectionCategory::AuthorizationFailed)
         );
     }
-    assert_not_required(
-        m.bob
-            .engine
-            .send(remove_own_devices(
-                &gid,
-                vec![signature_key(&m.bob_sibling, &gid)],
-            ))
-            .await,
-    );
+    assert_not_required(m.bob.engine.send(remove_own_devices(
+        &gid,
+        vec![signature_key(&m.bob_sibling, &gid)],
+    )));
 
     // An admin adding its own device keeps today's `privileged` class.
-    let alice_kp = new_sibling_key_package(&mut m.alice, b"alice").await;
+    let alice_kp = new_sibling_key_package(&mut m.alice, b"alice");
     let invite = send_commit(
         &mut m.alice,
         SendIntent::Invite {
@@ -2231,13 +2156,12 @@ async fn without_account_devices_own_account_commits_need_an_admin() {
             initial_admins: vec![],
         },
         &gid,
-    )
-    .await;
+    );
     assert_eq!(
         stamped_priority(&m.alice, &invite),
         CommitOrderingPriority::Privileged
     );
-    let result = assert_accepted(&mut m.carol, &invite, &gid).await;
+    let result = assert_accepted(&mut m.carol, &invite, &gid);
     assert_eq!(
         traced_priority(&result, &invite),
         CommitOrderingPriority::Privileged
@@ -2246,8 +2170,8 @@ async fn without_account_devices_own_account_commits_need_an_admin() {
 
 /// For every class, the priority the committer stamps at publish equals the
 /// one each receiver's replay derives from the same parent.
-#[tokio::test]
-async fn the_stamp_and_replay_give_every_class_the_same_priority() {
+#[test]
+fn the_stamp_and_replay_give_every_class_the_same_priority() {
     let clock = manual_convergence_clock();
     let bob_clock = manual_convergence_clock();
     let alice = build_device(
@@ -2264,7 +2188,7 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
         Box::new(MockPeeler),
         Some(&bob_clock),
     );
-    let mut m = members_with_initial_devices(true, alice, bob).await;
+    let mut m = members_with_initial_devices(true, alice, bob);
     let gid = m.gid.clone();
 
     // Self-update.
@@ -2274,8 +2198,7 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
             group_id: gid.clone(),
         },
         &gid,
-    )
-    .await;
+    );
     assert_priorities_with_clocks(
         &m.carol,
         &commit,
@@ -2286,11 +2209,10 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
         ],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
+    );
 
     // Same-account, by an admin: alice invites a device of her own.
-    let alice_kp = new_sibling_key_package(&mut m.alice, b"alice").await;
+    let alice_kp = new_sibling_key_package(&mut m.alice, b"alice");
     let commit = send_commit(
         &mut m.alice,
         SendIntent::Invite {
@@ -2299,8 +2221,7 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
             initial_admins: vec![],
         },
         &gid,
-    )
-    .await;
+    );
     assert_priorities_with_clocks(
         &m.alice,
         &commit,
@@ -2311,15 +2232,10 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
         ],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
+    );
 
     // Admin-required: alice invites dave.
-    let dave_kp = device(b"dave", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let dave_kp = device(b"dave", true).engine.fresh_key_package().unwrap();
     let commit = send_commit(
         &mut m.alice,
         SendIntent::Invite {
@@ -2328,8 +2244,7 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
             initial_admins: vec![],
         },
         &gid,
-    )
-    .await;
+    );
     assert_priorities_with_clocks(
         &m.alice,
         &commit,
@@ -2340,8 +2255,7 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
         ],
         &gid,
         CommitOrderingPriority::Privileged,
-    )
-    .await;
+    );
 
     // SelfRemove-only: alice commits carol's Leave.
     let SendResult::Proposal { msg } = m
@@ -2350,13 +2264,12 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
         .send(SendIntent::Leave {
             group_id: gid.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected a SelfRemove proposal")
     };
     let leave = route_to_group(&msg, &gid);
-    m.alice.engine.ingest(leave.clone()).await.unwrap();
+    m.alice.engine.ingest(leave.clone()).unwrap();
     clock.advance_ms(75);
     // Explicit clock time, through the same drain: the host entry point's
     // wall-clock slice can expire on a loaded runner before this work lands.
@@ -2364,7 +2277,6 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
         m.alice
             .engine
             .converge_and_drain_queued_outbound_intents(&gid, clock.now().monotonic_ms)
-            .await
             .unwrap()
             .is_empty()
     );
@@ -2374,24 +2286,22 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
     m.alice
         .engine
         .confirm_published(publication.pending)
-        .await
         .unwrap();
     let commit = route_to_group(&publication.msg, &gid);
-    m.bob.engine.ingest(leave).await.unwrap();
+    m.bob.engine.ingest(leave).unwrap();
     assert_priorities_with_clocks(
         &m.alice,
         &commit,
         &mut [(&mut m.bob, Some(&bob_clock))],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
+    );
 
     // Bob also scheduled Carol's leave. The peer's confirmed commit has
     // advanced his epoch, so the now-due old schedule retires quietly.
     let before = send_intents::Untouched::of(&m.bob, &gid);
     bob_clock.advance_ms(75);
-    let retired = m.bob.engine.advance_convergence(&gid).await;
+    let retired = m.bob.engine.advance_convergence(&gid);
     assert!(
         matches!(&retired, Ok(ready) if ready.is_empty()),
         "a stale SelfRemove schedule must retire without failing public advance: {retired:?}"
@@ -2401,18 +2311,17 @@ async fn the_stamp_and_replay_give_every_class_the_same_priority() {
 
     // Same-account, by a non-admin: bob removes his other device.
     let sibling = signature_key(&m.bob_sibling, &gid);
-    let commit = send_commit(&mut m.bob, remove_own_devices(&gid, vec![sibling]), &gid).await;
+    let commit = send_commit(&mut m.bob, remove_own_devices(&gid, vec![sibling]), &gid);
     assert_priorities_with_clocks(
         &m.bob,
         &commit,
         &mut [(&mut m.alice, None)],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
+    );
 }
 
-async fn assert_priorities(
+fn assert_priorities(
     committer: &Device,
     commit: &TransportMessage,
     receivers: &mut [&mut Device],
@@ -2421,12 +2330,12 @@ async fn assert_priorities(
 ) {
     assert_eq!(stamped_priority(committer, commit), expected);
     for receiver in receivers.iter_mut() {
-        let result = assert_accepted(receiver, commit, gid).await;
+        let result = assert_accepted(receiver, commit, gid);
         assert_eq!(traced_priority(&result, commit), expected);
     }
 }
 
-async fn assert_priorities_with_clocks(
+fn assert_priorities_with_clocks(
     committer: &Device,
     commit: &TransportMessage,
     receivers: &mut [(&mut Device, Option<&ManualConvergenceClock>)],
@@ -2435,7 +2344,7 @@ async fn assert_priorities_with_clocks(
 ) {
     assert_eq!(stamped_priority(committer, commit), expected);
     for (receiver, clock) in receivers.iter_mut() {
-        let result = assert_accepted_with_clock(receiver, commit, gid, *clock).await;
+        let result = assert_accepted_with_clock(receiver, commit, gid, *clock);
         assert_eq!(traced_priority(&result, commit), expected);
     }
 }
@@ -2460,7 +2369,7 @@ fn standalone_add(sender: &Device, gid: &GroupId, kp: &KeyPackage) -> TransportM
 /// every other device, converge each device once, and return each device's
 /// branch-selection trace. Every device must select the same branch from the
 /// same candidates, scored the same way.
-async fn race(
+fn race(
     devices: &mut [&mut Device],
     commits: &[(usize, TransportMessage)],
     gid: &GroupId,
@@ -2469,7 +2378,7 @@ async fn race(
     for (index, device) in devices.iter_mut().enumerate() {
         for (sender, commit) in commits {
             if *sender != index {
-                device.engine.ingest(commit.clone()).await.unwrap();
+                device.engine.ingest(commit.clone()).unwrap();
             }
         }
         let result = device
@@ -2521,11 +2430,11 @@ fn selected_tip(trace: &BranchSelectionTrace) -> [u8; 32] {
         .tip_digest
 }
 
-async fn publish(device: &mut Device, result: SendResult, gid: &GroupId) -> TransportMessage {
+fn publish(device: &mut Device, result: SendResult, gid: &GroupId) -> TransportMessage {
     let SendResult::GroupEvolution { msg, pending, .. } = result else {
         panic!("expected GroupEvolution")
     };
-    device.engine.confirm_published(pending).await.unwrap();
+    device.engine.confirm_published(pending).unwrap();
     route_to_group(&msg, gid)
 }
 
@@ -2533,16 +2442,16 @@ async fn publish(device: &mut Device, result: SendResult, gid: &GroupId) -> Tran
 /// (`ordinary`), the other removes a member (`privileged`). The Remove wins on
 /// every client, including the adder, whose account sorts first and would
 /// otherwise win the committer comparison.
-#[tokio::test]
-async fn an_admins_remove_beats_an_admins_same_account_add() {
+#[test]
+fn an_admins_remove_beats_an_admins_same_account_add() {
     let mut first = device(b"alice", true);
     let mut second = device(b"bob", true);
     let mut carol = device(b"carol", true);
     let mut dave = device(b"dave", true);
     let key_packages = vec![
-        second.engine.fresh_key_package().await.unwrap(),
-        carol.engine.fresh_key_package().await.unwrap(),
-        dave.engine.fresh_key_package().await.unwrap(),
+        second.engine.fresh_key_package().unwrap(),
+        carol.engine.fresh_key_package().unwrap(),
+        dave.engine.fresh_key_package().unwrap(),
     ];
     let second_id = second.engine.self_id();
     let gid = found_group_with_admins(
@@ -2551,8 +2460,7 @@ async fn an_admins_remove_beats_an_admins_same_account_add() {
         true,
         vec![second_id],
         &mut [&mut second, &mut carol, &mut dave],
-    )
-    .await;
+    );
     let (mut adder, adder_account, mut remover) =
         if first.engine.self_id().as_slice() < second.engine.self_id().as_slice() {
             (first, b"alice".as_slice(), second)
@@ -2560,7 +2468,7 @@ async fn an_admins_remove_beats_an_admins_same_account_add() {
             (second, b"bob".as_slice(), first)
         };
 
-    let kp = new_sibling_key_package(&mut adder, adder_account).await;
+    let kp = new_sibling_key_package(&mut adder, adder_account);
     let add = adder
         .engine
         .send(SendIntent::Invite {
@@ -2568,25 +2476,22 @@ async fn an_admins_remove_beats_an_admins_same_account_add() {
             key_packages: vec![kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
-    let add = publish(&mut adder, add, &gid).await;
+    let add = publish(&mut adder, add, &gid);
     let remove = remover
         .engine
         .send(SendIntent::RemoveMembers {
             group_id: gid.clone(),
             members: vec![dave.engine.self_id()],
         })
-        .await
         .unwrap();
-    let remove = publish(&mut remover, remove, &gid).await;
+    let remove = publish(&mut remover, remove, &gid);
 
     let trace = race(
         &mut [&mut adder, &mut remover, &mut carol],
         &[(0, add.clone()), (1, remove.clone())],
         &gid,
-    )
-    .await;
+    );
     assert_eq!(
         selected_tip(&trace),
         <[u8; 32]>::from(Sha256::digest(&remove.payload))
@@ -2618,9 +2523,9 @@ fn traced_priority_of(
 /// Two devices of one account remove each other from one parent. Both
 /// Commits are `ordinary` from the same account, so the digest decides, the
 /// same way on every client, both committers included.
-#[tokio::test]
-async fn sibling_devices_removing_each_other_are_settled_by_digest() {
-    let mut m = members(true).await;
+#[test]
+fn sibling_devices_removing_each_other_are_settled_by_digest() {
+    let mut m = members(true);
     let gid = m.gid.clone();
     let bob_key = signature_key(&m.bob, &gid);
     let sibling_key = signature_key(&m.bob_sibling, &gid);
@@ -2628,23 +2533,20 @@ async fn sibling_devices_removing_each_other_are_settled_by_digest() {
         .bob
         .engine
         .send(remove_own_devices(&gid, vec![sibling_key]))
-        .await
         .unwrap();
-    let removes_sibling = publish(&mut m.bob, removes_sibling, &gid).await;
+    let removes_sibling = publish(&mut m.bob, removes_sibling, &gid);
     let removes_bob = m
         .bob_sibling
         .engine
         .send(remove_own_devices(&gid, vec![bob_key]))
-        .await
         .unwrap();
-    let removes_bob = publish(&mut m.bob_sibling, removes_bob, &gid).await;
+    let removes_bob = publish(&mut m.bob_sibling, removes_bob, &gid);
 
     let trace = race(
         &mut [&mut m.bob, &mut m.bob_sibling, &mut m.alice, &mut m.carol],
         &[(0, removes_sibling.clone()), (1, removes_bob.clone())],
         &gid,
-    )
-    .await;
+    );
     assert_eq!(decisive_rule(&trace), "tip_digest");
     for candidate in &trace.candidates {
         assert_eq!(candidate.tip_priority, CommitOrderingPriority::Ordinary);

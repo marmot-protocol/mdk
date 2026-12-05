@@ -39,8 +39,8 @@ pub(super) fn client(seed: &[u8]) -> (Engine<SqliteAccountStorage>, SqliteAccoun
     (engine, storage)
 }
 
-#[tokio::test]
-async fn unknown_routes_do_not_cache() {
+#[test]
+fn unknown_routes_do_not_cache() {
     let (mut engine, _) = client(b"unknown-route-cache");
     for route in 0..32u8 {
         let message = carried(
@@ -50,7 +50,7 @@ async fn unknown_routes_do_not_cache() {
             },
         );
         assert!(matches!(
-            engine.ingest(message).await.unwrap(),
+            engine.ingest(message).unwrap(),
             cgka_traits::IngestOutcome::Ignored {
                 category: cgka_traits::InputRejectionCategory::UnknownGroup,
             }
@@ -62,12 +62,12 @@ async fn unknown_routes_do_not_cache() {
     }
 }
 
-#[tokio::test]
-async fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
+#[test]
+fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
     let (mut alice, storage) = client(b"alice-rewind-gate");
     let (mut bob, _) = client(b"bob-rewind-gate");
     let (mut carol, _) = client(b"carol-rewind-gate");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group, created) = alice
         .create_group(CreateGroupRequest {
             name: "rewind gates".into(),
@@ -77,21 +77,19 @@ async fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("expected GroupCreated");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     // A staged invite: its commit is pending and its intent is recorded.
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let staged = alice
         .send(SendIntent::Invite {
             group_id: group.clone(),
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution { pending, msg, .. } = staged else {
         panic!("expected a staged evolution, got {staged:?}");
@@ -150,11 +148,11 @@ async fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
     assert!(alice.drain_auto_publish().is_empty());
     assert!(alice.auto_publish_buf.is_empty());
     assert!(matches!(
-        alice.confirm_published(pending).await,
+        alice.confirm_published(pending),
         Err(EngineError::UnknownPending)
     ));
     assert!(matches!(
-        alice.publish_failed(pending).await,
+        alice.publish_failed(pending),
         Err(EngineError::UnknownPending)
     ));
 
@@ -200,8 +198,8 @@ async fn a_failed_rewind_restore_quarantines_its_group_for_the_session() {
 // A failed restore leaves a retained anchor's OpenMLS state in the store until
 // the next open, so no engine path may load it (mdk#3280). Every other
 // quarantine keeps genuine local state, which its repair reads.
-#[tokio::test]
-async fn openmls_loads_refuse_only_a_failed_rewind_restore() {
+#[test]
+fn openmls_loads_refuse_only_a_failed_rewind_restore() {
     let (mut alice, _) = client(b"alice-mls-load-gate");
     let (group, created) = alice
         .create_group(CreateGroupRequest {
@@ -212,12 +210,11 @@ async fn openmls_loads_refuse_only_a_failed_rewind_restore() {
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("expected GroupCreated");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     // A read through the cache leaves the object cached; a fresh load skips it.
     let loads = |alice: &Engine<SqliteAccountStorage>| {
         (

@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use tls_codec::Serialize as _;
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_enable_group_disbanding(
+    pub(crate) fn do_enable_group_disbanding(
         &mut self,
         group_id: GroupId,
     ) -> Result<SendResult, EngineError> {
@@ -74,7 +74,6 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
         self.do_send_enable_disbanding_updates(group_id, updates)
-            .await
     }
 
     /// Persist the irreversible product intent and install its durable send
@@ -234,7 +233,7 @@ impl<S: StorageProvider> Engine<S> {
     /// branch. Returns `None` while another mutation owns the group, while
     /// Unrecoverable is paused, or once a disband candidate is already in its
     /// convergence pass.
-    pub(crate) async fn prepare_pending_disband(
+    pub(crate) fn prepare_pending_disband(
         &mut self,
         group_id: &GroupId,
     ) -> Result<Option<SendResult>, EngineError> {
@@ -656,10 +655,7 @@ mod tests {
         (engine, storage, clock)
     }
 
-    async fn create_solo_current_group(
-        engine: &mut Engine<SqliteAccountStorage>,
-        name: &str,
-    ) -> GroupId {
+    fn create_solo_current_group(engine: &mut Engine<SqliteAccountStorage>, name: &str) -> GroupId {
         let (group_id, created) = engine
             .create_group(CreateGroupRequest {
                 name: name.into(),
@@ -669,7 +665,6 @@ mod tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
         engine.drain_events();
@@ -784,25 +779,23 @@ mod tests {
         tracked_deferred_bytes
     }
 
-    #[tokio::test]
-    async fn disband_settlement_clears_group_runtime_shadow_state_without_touching_sibling_groups()
-    {
+    #[test]
+    fn disband_settlement_clears_group_runtime_shadow_state_without_touching_sibling_groups() {
         let (mut engine, storage, clock) = test_engine(b"disband-shadow-state");
-        let disbanded_group = create_solo_current_group(&mut engine, "disbanded").await;
-        let sibling_group = create_solo_current_group(&mut engine, "sibling").await;
+        let disbanded_group = create_solo_current_group(&mut engine, "disbanded");
+        let sibling_group = create_solo_current_group(&mut engine, "sibling");
 
         engine
             .send(SendIntent::Disband {
                 group_id: disbanded_group.clone(),
             })
-            .await
             .unwrap();
-        let prepared = engine.advance_convergence(&disbanded_group).await.unwrap();
+        let prepared = engine.advance_convergence(&disbanded_group).unwrap();
         let pending = match prepared.as_slice() {
             [SendResult::GroupEvolution { pending, .. }] => *pending,
             other => panic!("expected one prepared disband commit, got {other:?}"),
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         engine.drain_events();
 
         // Populate every shadow map on both groups right before convergence settles the disband.
@@ -834,7 +827,6 @@ mod tests {
         assert!(
             engine
                 .advance_convergence(&disbanded_group)
-                .await
                 .unwrap()
                 .is_empty()
         );
@@ -842,7 +834,6 @@ mod tests {
         assert!(
             engine
                 .advance_convergence(&disbanded_group)
-                .await
                 .unwrap()
                 .is_empty()
         );
@@ -972,13 +963,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn disband_request_and_local_termination_clear_stale_shadow_entries() {
+    #[test]
+    fn disband_request_and_local_termination_clear_stale_shadow_entries() {
         let (mut engine, _storage, _clock) = test_engine(b"disband-request-termination");
-        let group_unblocked = create_solo_current_group(&mut engine, "unblocked").await;
-        let group_staged = create_solo_current_group(&mut engine, "staged").await;
-        let group_terminated = create_solo_current_group(&mut engine, "terminated").await;
-        let sibling_group = create_solo_current_group(&mut engine, "sibling").await;
+        let group_unblocked = create_solo_current_group(&mut engine, "unblocked");
+        let group_staged = create_solo_current_group(&mut engine, "staged");
+        let group_terminated = create_solo_current_group(&mut engine, "terminated");
+        let sibling_group = create_solo_current_group(&mut engine, "sibling");
 
         // 1. do_request_disband with !preserve_staged_publish clears host_change_by_pending
         //    while keeping unfinished_staging_cleanups for prepare_pending_disband.
@@ -1025,7 +1016,6 @@ mod tests {
                 },
                 None,
             )
-            .await
             .unwrap();
         let staged_pending = match staged {
             SendResult::GroupEvolution { pending, .. } => pending,

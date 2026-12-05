@@ -23,7 +23,7 @@ enum Sender {
 
 /// Stage one change and store its fanout, every target refused before it
 /// could hold the commit.
-async fn refused_change(
+fn refused_change(
     sender: Sender,
 ) -> (
     cgka_engine::Engine<SqliteAccountStorage>,
@@ -43,12 +43,11 @@ async fn refused_change(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("create")
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     let (msg, pending) = evolution(match sender {
         Sender::Host => engine
             .send_host_change_with_audit_context(
@@ -59,13 +58,11 @@ async fn refused_change(
                 },
                 None,
             )
-            .await
             .unwrap(),
         Sender::Automatic => engine
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     });
     engine.drain_events();
@@ -116,14 +113,14 @@ async fn refused_change(
 /// Only a host's change rolled back on a later pass is recorded and
 /// announced; the staging pass and an automatic commit leave nothing behind.
 /// The record outlives the events and goes once the host acknowledges it.
-#[tokio::test]
-async fn a_host_change_rolled_back_on_a_later_pass_is_recorded_not_delivered() {
+#[test]
+fn a_host_change_rolled_back_on_a_later_pass_is_recorded_not_delivered() {
     for (sender, pass, recorded) in [
         (Sender::Host, RollbackPass::Staging, false),
         (Sender::Host, RollbackPass::Later, true),
         (Sender::Automatic, RollbackPass::Later, false),
     ] {
-        let (mut engine, storage, group_id, pending, mut fanout) = refused_change(sender).await;
+        let (mut engine, storage, group_id, pending, mut fanout) = refused_change(sender);
         assert_eq!(
             engine.host_change_kind(pending),
             matches!(sender, Sender::Host).then_some("update_group_data"),
@@ -131,7 +128,6 @@ async fn a_host_change_rolled_back_on_a_later_pass_is_recorded_not_delivered() {
         );
         engine
             .publish_failed_fanout(pending, &mut fanout, pass)
-            .await
             .unwrap();
         assert!(matches!(
             engine.epoch_state(&group_id),
@@ -193,10 +189,9 @@ async fn a_host_change_rolled_back_on_a_later_pass_is_recorded_not_delivered() {
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
         );
-        engine.confirm_published(next).await.unwrap();
+        engine.confirm_published(next).unwrap();
         assert_eq!(storage.changes_not_delivered(&group_id).unwrap(), records);
 
         assert!(

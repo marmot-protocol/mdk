@@ -696,7 +696,7 @@ impl AccountDeviceSession {
             method = "fresh_key_package",
             "creating fresh key package"
         );
-        let key_package = self.engine.fresh_key_package().await?;
+        let key_package = self.engine.fresh_key_package()?;
         tracing::debug!(
             target: TRACE_TARGET,
             method = "fresh_key_package",
@@ -1652,7 +1652,7 @@ impl AccountDeviceSession {
             "creating group"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.create_group(req).await;
+        let result = self.engine.create_group(req);
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
         let effects = self.create_effects(result).await?;
@@ -1687,8 +1687,7 @@ impl AccountDeviceSession {
                 optional_app_components,
                 welcome_check,
                 Some(context),
-            )
-            .await;
+            );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
         tracing::debug!(
@@ -1710,16 +1709,13 @@ impl AccountDeviceSession {
         context: AuditEventContext,
     ) -> SessionResult<CreateGroupEffects> {
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .create_group_with_siblings_and_audit_context(
-                request,
-                optional_app_components,
-                siblings,
-                welcome_check,
-                Some(context),
-            )
-            .await;
+        let result = self.engine.create_group_with_siblings_and_audit_context(
+            request,
+            optional_app_components,
+            siblings,
+            welcome_check,
+            Some(context),
+        );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
         let effects = self.create_effects(result).await?;
@@ -1743,16 +1739,13 @@ impl AccountDeviceSession {
             "creating group under a chosen id"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .create_group_with_chosen_id_and_audit_context(
-                req,
-                group_id,
-                roster_update,
-                welcome_deliver_until,
-                Some(context),
-            )
-            .await;
+        let result = self.engine.create_group_with_chosen_id_and_audit_context(
+            req,
+            group_id,
+            roster_update,
+            welcome_deliver_until,
+            Some(context),
+        );
         self.refresh_welcome_holds();
         let (group_id, result) = result?;
         let effects = self.create_effects(result).await?;
@@ -1767,7 +1760,7 @@ impl AccountDeviceSession {
             "sending local intent"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.send(intent).await;
+        let result = self.engine.send(intent);
         self.refresh_welcome_holds();
         let result = result?;
         tracing::debug!(
@@ -1791,10 +1784,7 @@ impl AccountDeviceSession {
             "sending local intent"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .send_with_audit_context(intent, Some(context))
-            .await;
+        let result = self.engine.send_with_audit_context(intent, Some(context));
         self.refresh_welcome_holds();
         let result = result?;
         tracing::debug!(
@@ -1823,8 +1813,7 @@ impl AccountDeviceSession {
         let _selection = self.pause_welcome_publishes().await;
         let result = self
             .engine
-            .send_host_change_with_audit_context(intent, Some(context))
-            .await;
+            .send_host_change_with_audit_context(intent, Some(context));
         self.refresh_welcome_holds();
         let result = result?;
         tracing::debug!(
@@ -1849,10 +1838,12 @@ impl AccountDeviceSession {
             "durably queueing local application-message intent"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .queue_app_message_with_audit_context(group_id, payload, only_to_members, Some(context))
-            .await;
+        let result = self.engine.queue_app_message_with_audit_context(
+            group_id,
+            payload,
+            only_to_members,
+            Some(context),
+        );
         self.refresh_welcome_holds();
         let result = result?;
         Ok(self.collect_effects(vec![result]))
@@ -1866,16 +1857,11 @@ impl AccountDeviceSession {
             "ingesting transport message"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let outcome = match self
-            .engine
-            .begin_ingest_with_audit_context(&msg, None)
-            .await
-        {
+        let outcome = match self.engine.begin_ingest_with_audit_context(&msg, None) {
             Ok(AuditedIngest::InboxSealed(pending)) => {
                 let unsealed = self.sealer.unseal(&msg).await;
                 self.engine
                     .ingest_unsealed_with_audit_context(pending, unsealed)
-                    .await
             }
             Ok(AuditedIngest::Complete(outcome)) => Ok(outcome),
             Err(error) => Err(error),
@@ -1914,14 +1900,12 @@ impl AccountDeviceSession {
         let _selection = self.pause_welcome_publishes().await;
         let outcome = self
             .engine
-            .begin_ingest_with_audit_context(&delivery.message, Some(transport_context))
-            .await;
+            .begin_ingest_with_audit_context(&delivery.message, Some(transport_context));
         let outcome = match outcome {
             Ok(AuditedIngest::InboxSealed(pending)) => {
                 let unsealed = self.sealer.unseal(&delivery.message).await;
                 self.engine
                     .ingest_unsealed_with_audit_context(pending, unsealed)
-                    .await
             }
             Ok(AuditedIngest::Complete(outcome)) => Ok(outcome),
             Err(error) => Err(error),
@@ -1970,8 +1954,7 @@ impl AccountDeviceSession {
         let _selection = self.pause_welcome_publishes().await;
         let outcome = self
             .engine
-            .join_sibling_welcome(message_id, welcome, created_at)
-            .await;
+            .join_sibling_welcome(message_id, welcome, created_at);
         self.refresh_welcome_holds();
         let outcome = outcome?;
         tracing::debug!(
@@ -2106,7 +2089,7 @@ impl AccountDeviceSession {
             "advancing convergence"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let results = self.engine.advance_convergence(group_id).await;
+        let results = self.engine.advance_convergence(group_id);
         self.refresh_welcome_holds();
         let results = results?;
         tracing::debug!(
@@ -2138,7 +2121,7 @@ impl AccountDeviceSession {
             "advancing convergence inputs without draining queued outbound intents"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let settled = self.engine.advance_convergence_inputs(group_id).await;
+        let settled = self.engine.advance_convergence_inputs(group_id);
         self.refresh_welcome_holds();
         let settled = settled?;
         tracing::debug!(
@@ -2239,7 +2222,7 @@ impl AccountDeviceSession {
         let mut joined = false;
         while let Some(offer) = retry.next_offer()? {
             let unsealed = self.sealer.unseal(offer.welcome()).await;
-            joined |= offer.apply(unsealed).await?;
+            joined |= offer.apply(unsealed)?;
         }
         Ok(joined)
     }
@@ -2288,7 +2271,6 @@ impl AccountDeviceSession {
             .map_err(EngineError::Peeler)?;
         self.engine
             .confirm_group_rejoin(welcome_id, token, unsealed)
-            .await
     }
 
     pub fn decline_group_rejoin(&mut self, welcome_id: &MessageId) -> SessionResult<()> {
@@ -2365,7 +2347,7 @@ impl AccountDeviceSession {
             "confirming published state"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let event = self.engine.confirm_published(pending).await;
+        let event = self.engine.confirm_published(pending);
         self.refresh_welcome_holds();
         let event = event?;
         let mut effects = self.collect_effects(vec![]);
@@ -2386,7 +2368,7 @@ impl AccountDeviceSession {
         fanout: &mut OutboundFanout,
     ) -> SessionResult<SessionEffects> {
         let _selection = self.pause_welcome_publishes().await;
-        let event = self.engine.confirm_published_fanout(pending, fanout).await;
+        let event = self.engine.confirm_published_fanout(pending, fanout);
         self.refresh_welcome_holds();
         let event = event?;
         let mut effects = self.collect_effects(vec![]);
@@ -2406,7 +2388,7 @@ impl AccountDeviceSession {
             "recording publish failure"
         );
         let _selection = self.pause_welcome_publishes().await;
-        let result = self.engine.publish_failed(pending).await;
+        let result = self.engine.publish_failed(pending);
         self.refresh_welcome_holds();
         result?;
         tracing::debug!(
@@ -2426,10 +2408,7 @@ impl AccountDeviceSession {
         pass: RollbackPass,
     ) -> SessionResult<SessionEffects> {
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .publish_failed_fanout(pending, fanout, pass)
-            .await;
+        let result = self.engine.publish_failed_fanout(pending, fanout, pass);
         self.refresh_welcome_holds();
         result?;
         Ok(self.collect_effects(vec![]))
@@ -2444,10 +2423,7 @@ impl AccountDeviceSession {
         pass: RollbackPass,
     ) -> SessionResult<SessionEffects> {
         let _selection = self.pause_welcome_publishes().await;
-        let result = self
-            .engine
-            .publish_not_delivered(pending, fanout, pass)
-            .await;
+        let result = self.engine.publish_not_delivered(pending, fanout, pass);
         self.refresh_welcome_holds();
         result?;
         Ok(self.collect_effects(vec![]))
@@ -2466,8 +2442,7 @@ impl AccountDeviceSession {
         let _selection = self.pause_welcome_publishes().await;
         let result = self
             .engine
-            .publish_refused_as_too_large(pending, fanout, artifact, size_class, pass)
-            .await;
+            .publish_refused_as_too_large(pending, fanout, artifact, size_class, pass);
         self.refresh_welcome_holds();
         result?;
         Ok(self.collect_effects(vec![]))

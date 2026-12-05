@@ -162,7 +162,7 @@ fn device_entry(label: &str) -> DeviceEntryV1 {
     }
 }
 
-async fn create_two_member_group(
+fn create_two_member_group(
     clock: &ManualConvergenceClock,
     registry_fn: fn() -> FeatureRegistry,
 ) -> (
@@ -180,7 +180,7 @@ async fn create_two_member_group(
         registry_fn(),
     );
     let mut bob = build_client(b"rollback-bob", bob_storage, clock, registry_fn());
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "initial name".into(),
@@ -190,17 +190,16 @@ async fn create_two_member_group(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected FoundingGroupCreated");
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    join_raw(&mut bob, welcome).await;
+    join_raw(&mut bob, welcome);
     (alice_storage, alice, bob, group_id)
 }
 
-async fn create_solo_device_group(
+fn create_solo_device_group(
     clock: &ManualConvergenceClock,
 ) -> (SqliteAccountStorage, Engine<SqliteAccountStorage>, GroupId) {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -228,26 +227,23 @@ async fn create_solo_device_group(
             }],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
     (storage, phone, group_id)
 }
 
-#[tokio::test]
-async fn self_update_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn self_update_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let (storage, mut alice, _bob, group_id) =
-        create_two_member_group(&clock, FeatureRegistry::new).await;
+        create_two_member_group(&clock, FeatureRegistry::new);
     let before_messages = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let before_group = storage.get_group(&group_id).unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .send(SendIntent::SelfUpdate {
-            group_id: group_id.clone(),
-        })
-        .await;
+    let result = alice.send(SendIntent::SelfUpdate {
+        group_id: group_id.clone(),
+    });
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -276,30 +272,28 @@ async fn self_update_prepare_pending_failure_leaves_no_orphans_and_retries() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .expect("retry SelfUpdate succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(
         alice.epoch(&group_id).unwrap(),
         EpochId(before_group.epoch.0 + 1)
     );
 }
 
-#[tokio::test]
-async fn disband_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn disband_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let (storage, mut alice, _bob, group_id) =
-        create_two_member_group(&clock, FeatureRegistry::new).await;
+        create_two_member_group(&clock, FeatureRegistry::new);
 
     assert!(matches!(
         alice
             .send(SendIntent::Disband {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
         SendResult::DisbandRequested { .. }
     ));
@@ -311,7 +305,7 @@ async fn disband_prepare_pending_failure_leaves_no_orphans_and_retries() {
     );
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice.prepare_pending_disband(&group_id).await;
+    let result = alice.prepare_pending_disband(&group_id);
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -340,37 +334,34 @@ async fn disband_prepare_pending_failure_leaves_no_orphans_and_retries() {
 
     let Some(SendResult::GroupEvolution { pending, .. }) = alice
         .prepare_pending_disband(&group_id)
-        .await
         .expect("retry disband preparation succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 }
 
-#[tokio::test]
-async fn invite_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn invite_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let (storage, mut alice, _bob, group_id) =
-        create_two_member_group(&clock, FeatureRegistry::new).await;
+        create_two_member_group(&clock, FeatureRegistry::new);
     let mut carol = build_client(
         b"rollback-carol",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         &clock,
         FeatureRegistry::new(),
     );
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let before_messages = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let before_group = storage.get_group(&group_id).unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .send(SendIntent::Invite {
-            group_id: group_id.clone(),
-            key_packages: vec![carol_kp.clone()],
-            initial_admins: vec![],
-        })
-        .await;
+    let result = alice.send(SendIntent::Invite {
+        group_id: group_id.clone(),
+        key_packages: vec![carol_kp.clone()],
+        initial_admins: vec![],
+    });
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -398,33 +389,29 @@ async fn invite_prepare_pending_failure_leaves_no_orphans_and_retries() {
             key_packages: vec![carol_kp],
             initial_admins: vec![],
         })
-        .await
         .expect("retry Invite succeeds")
     else {
         panic!("expected GroupEvolution");
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut carol, welcome).await;
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut carol, welcome);
     assert_eq!(alice.members(&group_id).unwrap().len(), 3);
 }
 
-#[tokio::test]
-async fn remove_members_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn remove_members_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
-    let (storage, mut alice, bob, group_id) =
-        create_two_member_group(&clock, FeatureRegistry::new).await;
+    let (storage, mut alice, bob, group_id) = create_two_member_group(&clock, FeatureRegistry::new);
     let bob_id = bob.self_id();
     let before_messages = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let before_group = storage.get_group(&group_id).unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .send(SendIntent::RemoveMembers {
-            group_id: group_id.clone(),
-            members: vec![bob_id.clone()],
-        })
-        .await;
+    let result = alice.send(SendIntent::RemoveMembers {
+        group_id: group_id.clone(),
+        members: vec![bob_id.clone()],
+    });
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -449,31 +436,28 @@ async fn remove_members_prepare_pending_failure_leaves_no_orphans_and_retries() 
             group_id: group_id.clone(),
             members: vec![bob_id],
         })
-        .await
         .expect("retry RemoveMembers succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(alice.members(&group_id).unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn update_group_data_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn update_group_data_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let (storage, mut alice, _bob, group_id) =
-        create_two_member_group(&clock, FeatureRegistry::new).await;
+        create_two_member_group(&clock, FeatureRegistry::new);
     let before_messages = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let before_group = storage.get_group(&group_id).unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("updated name".into()),
-            description: Some("updated desc".into()),
-        })
-        .await;
+    let result = alice.send(SendIntent::UpdateGroupData {
+        group_id: group_id.clone(),
+        name: Some("updated name".into()),
+        description: Some("updated desc".into()),
+    });
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -499,25 +483,24 @@ async fn update_group_data_prepare_pending_failure_leaves_no_orphans_and_retries
             name: Some("updated name".into()),
             description: Some("updated desc".into()),
         })
-        .await
         .expect("retry UpdateGroupData succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(storage.get_group(&group_id).unwrap().name, "updated name");
 }
 
-#[tokio::test]
-async fn upgrade_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn upgrade_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let (storage, mut alice, _bob, group_id) =
-        create_two_member_group(&clock, upgradeable_registry).await;
+        create_two_member_group(&clock, upgradeable_registry);
     let before_messages = storage.list_messages(&group_id, EpochId(0)).unwrap();
     let before_group = storage.get_group(&group_id).unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice.upgrade_group_capabilities(&group_id).await;
+    let result = alice.upgrade_group_capabilities(&group_id);
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -535,19 +518,18 @@ async fn upgrade_prepare_pending_failure_leaves_no_orphans_and_retries() {
 
     let SendResult::GroupEvolution { pending, .. } = alice
         .upgrade_group_capabilities(&group_id)
-        .await
         .expect("retry upgrade succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 }
 
-#[tokio::test]
-async fn auto_commit_prepare_pending_failure_leaves_no_orphans_or_stored_proposals() {
+#[test]
+fn auto_commit_prepare_pending_failure_leaves_no_orphans_or_stored_proposals() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let (storage, mut alice, mut bob, group_id) =
-        create_two_member_group(&clock, selfremove_registry).await;
+        create_two_member_group(&clock, selfremove_registry);
 
     let SendResult::Proposal {
         msg: leave_proposal,
@@ -555,7 +537,6 @@ async fn auto_commit_prepare_pending_failure_leaves_no_orphans_or_stored_proposa
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected Leave Proposal");
@@ -564,14 +545,13 @@ async fn auto_commit_prepare_pending_failure_leaves_no_orphans_or_stored_proposa
 
     // Ingest Bob's SelfRemove proposal, then advance the convergence clock past
     // the auto-commit delay and inject a prepare_pending failure during drain.
-    alice.ingest(leave_proposal).await.unwrap();
+    alice.ingest(leave_proposal).unwrap();
     let before_messages = storage.list_messages(&group_id, EpochId(0)).unwrap();
     clock.advance_ms(60_000);
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-        .await;
+    let result =
+        alice.converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms);
     assert_injected_prepare_pending_error(&result);
 
     let mls_after_fault = stored_mls_group(&storage, &group_id);
@@ -597,16 +577,16 @@ async fn auto_commit_prepare_pending_failure_leaves_no_orphans_or_stored_proposa
     assert!(alice.epoch_state(&group_id).unwrap().is_stable());
 }
 
-#[tokio::test]
-async fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
-    let (storage, mut phone, group_id) = create_solo_device_group(&clock).await;
+    let (storage, mut phone, group_id) = create_solo_device_group(&clock);
     let mut laptop = build_device_client(
         b"rollback-device-account",
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         &clock,
     );
-    let laptop_kp = laptop.fresh_key_package().await.unwrap();
+    let laptop_kp = laptop.fresh_key_package().unwrap();
     let link_roster_update = encode_device_roster_update_v1(
         &DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
             [2; 32],
@@ -625,14 +605,12 @@ async fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_re
     let before_group = storage.get_group(&group_id).unwrap();
 
     phone.epoch_manager.fail_next_prepare_pending_for_test();
-    let link_result = phone
-        .send(SendIntent::LinkDevice {
-            group_id: group_id.clone(),
-            key_package: laptop_kp.clone(),
-            roster_update: link_roster_update.clone(),
-            deliver_until: Timestamp(u64::MAX),
-        })
-        .await;
+    let link_result = phone.send(SendIntent::LinkDevice {
+        group_id: group_id.clone(),
+        key_package: laptop_kp.clone(),
+        roster_update: link_roster_update.clone(),
+        deliver_until: Timestamp(u64::MAX),
+    });
     assert_injected_prepare_pending_error(&link_result);
 
     assert!(
@@ -659,12 +637,11 @@ async fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_re
             roster_update: link_roster_update,
             deliver_until: Timestamp(u64::MAX),
         })
-        .await
         .expect("retry LinkDevice succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    phone.confirm_published(pending).await.unwrap();
+    phone.confirm_published(pending).unwrap();
     assert_eq!(phone.members(&group_id).unwrap().len(), 2);
 
     // Now inject a failure on UnlinkDevice for the linked laptop leaf.
@@ -676,13 +653,11 @@ async fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_re
     let before_unlink_group = storage.get_group(&group_id).unwrap();
 
     phone.epoch_manager.fail_next_prepare_pending_for_test();
-    let unlink_result = phone
-        .send(SendIntent::UnlinkDevice {
-            group_id: group_id.clone(),
-            leaf_signature_key: leaf_signature_key_bytes(&laptop_kp),
-            roster_update: unlink_roster_update.clone(),
-        })
-        .await;
+    let unlink_result = phone.send(SendIntent::UnlinkDevice {
+        group_id: group_id.clone(),
+        leaf_signature_key: leaf_signature_key_bytes(&laptop_kp),
+        roster_update: unlink_roster_update.clone(),
+    });
     assert_injected_prepare_pending_error(&unlink_result);
 
     assert!(
@@ -708,17 +683,16 @@ async fn link_and_unlink_device_prepare_pending_failure_leaves_no_orphans_and_re
             leaf_signature_key: leaf_signature_key_bytes(&laptop_kp),
             roster_update: unlink_roster_update,
         })
-        .await
         .expect("retry UnlinkDevice succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    phone.confirm_published(pending).await.unwrap();
+    phone.confirm_published(pending).unwrap();
     assert_eq!(phone.members(&group_id).unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let clock = ManualConvergenceClock::new(1_000, 10_000);
     let phone_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let mut alice_phone = build_device_client(b"rollback-alice", phone_storage.clone(), &clock);
@@ -732,8 +706,8 @@ async fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retri
         SqliteAccountStorage::in_memory_for_test().unwrap(),
         &clock,
     );
-    let laptop_kp = alice_laptop.fresh_key_package().await.unwrap();
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let laptop_kp = alice_laptop.fresh_key_package().unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
 
     let (group_id, created) = alice_phone
         .create_group(CreateGroupRequest {
@@ -744,7 +718,6 @@ async fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retri
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     assert!(matches!(created, SendResult::FoundingGroupCreated { .. }));
     let before_messages = phone_storage.list_messages(&group_id, EpochId(0)).unwrap();
@@ -753,12 +726,10 @@ async fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retri
     alice_phone
         .epoch_manager
         .fail_next_prepare_pending_for_test();
-    let result = alice_phone
-        .send(SendIntent::RemoveOwnAccountDevices {
-            group_id: group_id.clone(),
-            leaf_signature_keys: vec![leaf_signature_key_bytes(&laptop_kp)],
-        })
-        .await;
+    let result = alice_phone.send(SendIntent::RemoveOwnAccountDevices {
+        group_id: group_id.clone(),
+        leaf_signature_keys: vec![leaf_signature_key_bytes(&laptop_kp)],
+    });
     assert_injected_prepare_pending_error(&result);
 
     assert!(
@@ -783,17 +754,16 @@ async fn own_account_devices_prepare_pending_failure_leaves_no_orphans_and_retri
             group_id: group_id.clone(),
             leaf_signature_keys: vec![leaf_signature_key_bytes(&laptop_kp)],
         })
-        .await
         .expect("retry RemoveOwnAccountDevices succeeds")
     else {
         panic!("expected GroupEvolution");
     };
-    alice_phone.confirm_published(pending).await.unwrap();
+    alice_phone.confirm_published(pending).unwrap();
     assert_eq!(alice_phone.members(&group_id).unwrap().len(), 2);
 }
 
-#[tokio::test]
-async fn legacy_create_group_prepare_pending_failure_leaves_no_orphans_and_retries() {
+#[test]
+fn legacy_create_group_prepare_pending_failure_leaves_no_orphans_and_retries() {
     let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
     let key = signing_key(b"rollback-legacy-alice");
     let mut alice = EngineBuilder::new(storage.clone())
@@ -805,16 +775,14 @@ async fn legacy_create_group_prepare_pending_failure_leaves_no_orphans_and_retri
         .unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .create_group(CreateGroupRequest {
-            name: "legacy group".into(),
-            description: String::new(),
-            members: vec![],
-            required_features: vec![],
-            app_components: vec![],
-            initial_admins: vec![alice.self_id()],
-        })
-        .await;
+    let result = alice.create_group(CreateGroupRequest {
+        name: "legacy group".into(),
+        description: String::new(),
+        members: vec![],
+        required_features: vec![],
+        app_components: vec![],
+        initial_admins: vec![alice.self_id()],
+    });
     assert_injected_prepare_pending_error(&result);
     assert!(
         storage.list_groups().unwrap().is_empty(),
@@ -830,12 +798,11 @@ async fn legacy_create_group_prepare_pending_failure_leaves_no_orphans_and_retri
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .expect("retry legacy create_group succeeds")
     else {
         panic!("expected legacy GroupCreated");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     assert_eq!(storage.get_group(&group_id).unwrap().name, "legacy group");
 }
 
@@ -880,7 +847,7 @@ struct FailedSelfRemoveCleanupFixture {
 /// failure while `PendingCommitCleanupGuard::drop`'s proposal delete is aborted
 /// by a SQLite trigger on `QueuedProposal`, leaving both the staged commit and
 /// stored proposal intact (no torn write) until recovery resumes.
-async fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFixture {
+fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFixture {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("selfremove-guard-fault.sqlite");
     let db_key = SqlCipherKey::raw([0x5a; 32]);
@@ -898,7 +865,7 @@ async fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFi
         &clock,
         selfremove_registry(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "selfremove guard fault".into(),
@@ -908,13 +875,12 @@ async fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFi
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected FoundingGroupCreated");
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    join_raw(&mut bob, welcome).await;
+    join_raw(&mut bob, welcome);
 
     let SendResult::Proposal {
         msg: leave_proposal,
@@ -922,13 +888,12 @@ async fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFi
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected Leave Proposal");
     };
     let before_group = storage.get_group(&group_id).unwrap();
-    alice.ingest(leave_proposal).await.unwrap();
+    alice.ingest(leave_proposal).unwrap();
     clock.advance_ms(60_000);
 
     let observer = Connection::open(&db_path).unwrap();
@@ -943,9 +908,8 @@ async fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFi
         .unwrap();
 
     alice.epoch_manager.fail_next_prepare_pending_for_test();
-    let result = alice
-        .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-        .await;
+    let result =
+        alice.converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms);
     assert_injected_prepare_pending_error(&result);
 
     // Guard drop failed under the trigger: ProposalQueueRefs and QueuedProposal
@@ -975,19 +939,16 @@ async fn trigger_failed_self_remove_guard_cleanup() -> FailedSelfRemoveCleanupFi
     }
 }
 
-#[tokio::test]
-async fn auto_commit_guard_drop_fault_resumes_on_engine_retry_and_allows_send() {
-    let mut fixture = trigger_failed_self_remove_guard_cleanup().await;
+#[test]
+fn auto_commit_guard_drop_fault_resumes_on_engine_retry_and_allows_send() {
+    let mut fixture = trigger_failed_self_remove_guard_cleanup();
 
     // While the storage fault persists, a retry must fail cleanly without tearing
     // ProposalQueueRefs from QueuedProposal or dropping ownership of the cleanup.
-    let still_failing = fixture
-        .alice
-        .converge_and_drain_queued_outbound_intents(
-            &fixture.group_id,
-            fixture.clock.now().monotonic_ms,
-        )
-        .await;
+    let still_failing = fixture.alice.converge_and_drain_queued_outbound_intents(
+        &fixture.group_id,
+        fixture.clock.now().monotonic_ms,
+    );
     assert!(still_failing.is_err());
     assert_eq!(
         openmls_rows_for_label(&fixture.observer, b"ProposalQueueRefs"),
@@ -1010,7 +971,6 @@ async fn auto_commit_guard_drop_fault_resumes_on_engine_retry_and_allows_send() 
             &fixture.group_id,
             fixture.clock.now().monotonic_ms,
         )
-        .await
         .expect("normal retry resumes unfinished cleanup and stages SelfRemove");
     let mut auto_publishes = fixture.alice.drain_auto_publish();
     assert_eq!(
@@ -1021,7 +981,6 @@ async fn auto_commit_guard_drop_fault_resumes_on_engine_retry_and_allows_send() 
     fixture
         .alice
         .confirm_published(auto_publishes.remove(0).pending)
-        .await
         .unwrap();
     let mls_after_confirm = stored_mls_group(&fixture.storage, &fixture.group_id);
     assert!(mls_after_confirm.pending_commit().is_none());
@@ -1036,14 +995,13 @@ async fn auto_commit_guard_drop_fault_resumes_on_engine_retry_and_allows_send() 
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("outbound chat send succeeds after retry recovery");
     assert!(matches!(sent, SendResult::ApplicationMessage { .. }));
 }
 
-#[tokio::test]
-async fn auto_commit_guard_drop_fault_resumes_before_direct_outbound_chat_send() {
-    let mut fixture = trigger_failed_self_remove_guard_cleanup().await;
+#[test]
+fn auto_commit_guard_drop_fault_resumes_before_direct_outbound_chat_send() {
+    let mut fixture = trigger_failed_self_remove_guard_cleanup();
 
     fixture
         .observer
@@ -1064,7 +1022,6 @@ async fn auto_commit_guard_drop_fault_resumes_before_direct_outbound_chat_send()
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("direct outbound chat send resumes unfinished cleanup instead of failing");
     assert!(
         matches!(sent, SendResult::Queued { .. }),
@@ -1075,7 +1032,6 @@ async fn auto_commit_guard_drop_fault_resumes_before_direct_outbound_chat_send()
     fixture
         .alice
         .confirm_published(auto_publishes.remove(0).pending)
-        .await
         .unwrap();
     assert_eq!(fixture.alice.members(&fixture.group_id).unwrap().len(), 1);
 
@@ -1085,7 +1041,6 @@ async fn auto_commit_guard_drop_fault_resumes_before_direct_outbound_chat_send()
             &fixture.group_id,
             fixture.clock.now().monotonic_ms,
         )
-        .await
         .expect("queued chat drains after SelfRemove confirmation");
     assert!(
         matches!(drained.as_slice(), [SendResult::ApplicationMessage { .. }]),
@@ -1096,9 +1051,9 @@ async fn auto_commit_guard_drop_fault_resumes_before_direct_outbound_chat_send()
     assert!(!mls_after_drain.has_pending_proposals());
 }
 
-#[tokio::test]
-async fn auto_commit_guard_drop_fault_recovers_on_reopen_and_allows_send() {
-    let fixture = trigger_failed_self_remove_guard_cleanup().await;
+#[test]
+fn auto_commit_guard_drop_fault_recovers_on_reopen_and_allows_send() {
+    let fixture = trigger_failed_self_remove_guard_cleanup();
     let FailedSelfRemoveCleanupFixture {
         _dir,
         db_path,
@@ -1161,26 +1116,23 @@ async fn auto_commit_guard_drop_fault_recovers_on_reopen_and_allows_send() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("outbound chat send succeeds after reopen recovery");
     assert!(matches!(sent, SendResult::ApplicationMessage { .. }));
 
     clock.advance_ms(60_000);
     alice_reopened
         .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-        .await
         .unwrap();
     let mut auto_publishes = alice_reopened.drain_auto_publish();
     assert_eq!(auto_publishes.len(), 1);
     alice_reopened
         .confirm_published(auto_publishes.remove(0).pending)
-        .await
         .unwrap();
     assert_eq!(alice_reopened.members(&group_id).unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_apply() {
+#[test]
+fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_apply() {
     let dir = tempfile::tempdir().unwrap();
     let bob_path = dir.path().join("bob-leaver.sqlite");
     let bob_key = SqlCipherKey::raw([0x6b; 32]);
@@ -1200,7 +1152,7 @@ async fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_app
         &clock,
         selfremove_registry(),
     );
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "leaver reopen".into(),
@@ -1210,13 +1162,12 @@ async fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_app
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected FoundingGroupCreated");
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
-    join_raw(&mut bob, welcome).await;
+    join_raw(&mut bob, welcome);
 
     // Bob sends Leave (SelfRemove proposal), then restarts before Alice's
     // SelfRemove commit arrives.
@@ -1226,7 +1177,6 @@ async fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_app
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("expected Leave Proposal");
@@ -1253,16 +1203,15 @@ async fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_app
     );
 
     // Alice commits Bob's SelfRemove by reference; reopened Bob applies it cleanly.
-    alice.ingest(leave_proposal).await.unwrap();
+    alice.ingest(leave_proposal).unwrap();
     clock.advance_ms(60_000);
     alice
         .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-        .await
         .unwrap();
     let mut auto_publishes = alice.drain_auto_publish();
     assert_eq!(auto_publishes.len(), 1);
     let auto_publish = auto_publishes.remove(0);
-    alice.confirm_published(auto_publish.pending).await.unwrap();
+    alice.confirm_published(auto_publish.pending).unwrap();
 
     let commit_msg = cgka_traits::transport::TransportMessage {
         envelope: cgka_traits::transport::TransportEnvelope::GroupMessage {
@@ -1270,11 +1219,10 @@ async fn leaver_reopen_preserves_own_pending_self_remove_proposal_for_commit_app
         },
         ..auto_publish.msg
     };
-    bob_reopened.ingest(commit_msg).await.unwrap();
+    bob_reopened.ingest(commit_msg).unwrap();
     clock.advance_ms(60_000);
     bob_reopened
         .converge_and_drain_queued_outbound_intents(&group_id, clock.now().monotonic_ms)
-        .await
         .unwrap();
     assert!(
         reopened_bob_storage.get_group(&group_id).unwrap().removed,

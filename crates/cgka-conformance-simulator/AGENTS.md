@@ -220,7 +220,7 @@ command matrix beside durable evidence.
 
 The bus is **synchronous and deterministic**. `client.send_app(...)` enqueues; `bus.deliver_all()` (or `bus.step(n)`)
 flushes; `client.tick().await` ingests on the receiver. There is no async runtime cooperation; sending is `&mut self`
-and the engine is awaited inline.
+and the client calls the engine synchronously.
 
 Delivery policies (`DeliveryPolicy`):
 

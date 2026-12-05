@@ -299,10 +299,10 @@ pub const BACKGROUND_CONVERGENCE_BUDGET_MS: u64 = 500;
 /// reset or replace the cumulative replay budget for the frozen input graph.
 pub(crate) const BACKGROUND_CONVERGENCE_REPLAY_PROBES_PER_SLICE: usize = 32;
 
-/// Maximum deferred-history work admitted to one foreground outbound
-/// preflight (mdk#1176). The time bound is cooperative for synchronous storage
-/// and MLS operations already in progress; asynchronous peel waits receive
-/// only the deadline remainder.
+/// Cooperative deadline in milliseconds for deferred-history work in one
+/// foreground outbound preflight (mdk#1176). The engine checks its monotonic
+/// clock before starting another row. An admitted row can finish after the
+/// deadline, so this is not a cap on total send latency.
 pub const FOREGROUND_DEFERRED_PEEL_BUDGET_MS: u64 = 250;
 /// Maximum deferred-row attempts admitted to one foreground outbound
 /// preflight (mdk#1176).
@@ -371,7 +371,7 @@ pub(crate) struct DeferredPeelGroupState {
     /// additionally requires the storage write generation, covering same-name
     /// anchor replacement and pruning without reading anchor blobs. Untracked
     /// storage never reuses entries. Successful temporary rewinds update only
-    /// a matching generation after restoring live state, before any await.
+    /// a matching generation after restoring live state, before peeling.
     /// Entries cannot outgrow retained anchors, and are never persisted.
     past_peel_contexts: Option<Arc<crate::message_processor::ingest::PastPeelContextCache>>,
     /// Per-row verdicts backing `stored_convergence_commit_edges`: the
@@ -941,13 +941,13 @@ impl<S: StorageProvider> Engine<S> {
     /// Inbound pipeline. Never panics; every classifiable stale case returns
     /// a typed `StaleReason` inside `Ok(IngestOutcome::Stale { .. })`.
     /// `recorded` is [`Self::recorded_ingest`] for `msg`, read just before.
-    pub(crate) async fn do_ingest(
+    pub(crate) fn do_ingest(
         &mut self,
         msg: &TransportMessage,
         recorded: Result<Option<RecordedIngest>, EngineError>,
         unsealed: Option<Result<PeeledMessage, PeelerError>>,
     ) -> Result<IngestOutcome, EngineError> {
-        // Clear a marker left by cancellation/panic in an earlier ingest; only
+        // Clear a marker left by a panic in an earlier ingest; only
         // the current call may suppress its own seen-cache insertion.
         self.retryable_unpersisted_ingest_id = None;
         self.last_ingest_left_object_unpersisted = false;
@@ -972,15 +972,12 @@ impl<S: StorageProvider> Engine<S> {
             (TransportEnvelope::Welcome { recipient }, None) => self.ingest_welcome(recipient),
             (TransportEnvelope::Welcome { recipient }, Some(unsealed)) => {
                 match self.ingest_welcome(recipient) {
-                    IngestOutcome::InboxSealed => {
-                        self.ingest_welcome_unsealed(msg, unsealed).await?
-                    }
+                    IngestOutcome::InboxSealed => self.ingest_welcome_unsealed(msg, unsealed)?,
                     ignored => ignored,
                 }
             }
             (TransportEnvelope::GroupMessage { transport_group_id }, None) => {
-                self.ingest_group_message(msg, transport_group_id.clone())
-                    .await?
+                self.ingest_group_message(msg, transport_group_id.clone())?
             }
             (TransportEnvelope::GroupMessage { .. }, Some(_)) => {
                 return Err(EngineError::Peeler(PeelerError::Malformed(
@@ -1018,7 +1015,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(outcome)
     }
 
-    pub(crate) async fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
+    pub(crate) fn do_send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
         let group_id = self.validate_send_acceptance(&intent)?;
         self.resume_unfinished_staging_cleanup(&group_id)?;
         // Disband is an intent-persistence operation, not a Commit-preparation
@@ -1042,7 +1039,7 @@ impl<S: StorageProvider> Engine<S> {
             }
             intent => intent,
         };
-        if let Some(reason) = self.outbound_queue_reason(&group_id, &intent).await? {
+        if let Some(reason) = self.outbound_queue_reason(&group_id, &intent)? {
             if matches!(&intent, SendIntent::RecoverMembers { .. }) {
                 return Err(EngineError::GroupRecoveryUnsettled { group_id });
             }
@@ -1128,7 +1125,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let prepare_started = self.monotonic.elapsed();
-        let result = self.do_send_ready(intent).await;
+        let result = self.do_send_ready(intent);
         self.engine_metrics
             .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
         result
@@ -1356,7 +1353,7 @@ impl<S: StorageProvider> Engine<S> {
             .saturating_add(Duration::from_millis(BACKGROUND_CONVERGENCE_BUDGET_MS))
     }
 
-    pub(crate) async fn advance_convergence_and_drain_queued(
+    pub(crate) fn advance_convergence_and_drain_queued(
         &mut self,
         group_id: &GroupId,
     ) -> Result<Vec<SendResult>, EngineError> {
@@ -1365,21 +1362,19 @@ impl<S: StorageProvider> Engine<S> {
             self.convergence_now_ms(),
             Some(self.background_slice_deadline()),
         )
-        .await
     }
 
     /// Explicit-time drain: background work has a deterministic row allowance.
     /// Queued outbound preflight retains its separate foreground budget.
-    pub async fn converge_and_drain_queued_outbound_intents(
+    pub fn converge_and_drain_queued_outbound_intents(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
     ) -> Result<Vec<SendResult>, EngineError> {
         self.converge_and_drain_with_deadline(group_id, now_ms, None)
-            .await
     }
 
-    async fn converge_and_drain_with_deadline(
+    fn converge_and_drain_with_deadline(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
@@ -1395,13 +1390,11 @@ impl<S: StorageProvider> Engine<S> {
         // queued maintenance throttle the worker's entire deferred generation.
         // The generation/fairness barriers still settle before output drains;
         // each queued intent retains its foreground preflight below.
-        let settled = self
-            .advance_convergence_inputs_with_deadline(group_id, now_ms, deadline)
-            .await?;
+        let settled = self.advance_convergence_inputs_with_deadline(group_id, now_ms, deadline)?;
         if !settled {
             return Ok(Vec::new());
         }
-        if let Some(result) = self.prepare_pending_disband(group_id).await? {
+        if let Some(result) = self.prepare_pending_disband(group_id)? {
             return Ok(vec![result]);
         }
 
@@ -1414,9 +1407,7 @@ impl<S: StorageProvider> Engine<S> {
         // same-account evolution before automatic SelfRemove or
         // leave-maintenance mutation.
         if !reservation.is_available()
-            && self
-                .run_drain_maintenance(group_id, now_ms, LeaveGateCheck::Required)
-                .await?
+            && self.run_drain_maintenance(group_id, now_ms, LeaveGateCheck::Required)?
                 != MaintenanceGate::Clear
         {
             return Ok(Vec::new());
@@ -1435,16 +1426,12 @@ impl<S: StorageProvider> Engine<S> {
                 continue;
             }
             if !reservation.is_available()
-                && !self
-                    .advance_before_queued_outbound_intents(group_id, now_ms)
-                    .await?
+                && !self.advance_before_queued_outbound_intents(group_id, now_ms)?
             {
                 break;
             }
             if !reservation.is_available()
-                && self
-                    .run_drain_maintenance(group_id, now_ms, LeaveGateCheck::Required)
-                    .await?
+                && self.run_drain_maintenance(group_id, now_ms, LeaveGateCheck::Required)?
                     != MaintenanceGate::Clear
             {
                 break;
@@ -1452,9 +1439,10 @@ impl<S: StorageProvider> Engine<S> {
             self.engine_metrics
                 .note_queued_outbound_wait_ms(now_ms.saturating_sub(record.created_at_ms));
             let prepare_started = self.monotonic.elapsed();
-            let prepared = self
-                .do_send_ready_with_reissue_attempts(record.intent.clone(), record.reissue_attempts)
-                .await;
+            let prepared = self.do_send_ready_with_reissue_attempts(
+                record.intent.clone(),
+                record.reissue_attempts,
+            );
             self.engine_metrics
                 .note_outbound_wire_prepare_ms(self.elapsed_ms_since(prepare_started));
             let result = match prepared {
@@ -1556,9 +1544,7 @@ impl<S: StorageProvider> Engine<S> {
             // No already-queued admin or same-account intent was eligible for
             // the fairness attempt. Do not let unrelated app/leave/maintenance
             // work hold the next inbound generation indefinitely.
-            if self
-                .run_drain_maintenance(group_id, now_ms, LeaveGateCheck::DrainComplete)
-                .await?
+            if self.run_drain_maintenance(group_id, now_ms, LeaveGateCheck::DrainComplete)?
                 == MaintenanceGate::StagedCommit
             {
                 return Ok(drained);
@@ -1607,19 +1593,16 @@ impl<S: StorageProvider> Engine<S> {
         Ok(true)
     }
 
-    async fn run_drain_maintenance(
+    fn run_drain_maintenance(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
         leave_gate_check: LeaveGateCheck,
     ) -> Result<MaintenanceGate, EngineError> {
-        if self
-            .stage_due_self_remove_auto_commit(group_id, now_ms)
-            .await?
-        {
+        if self.stage_due_self_remove_auto_commit(group_id, now_ms)? {
             return Ok(MaintenanceGate::StagedCommit);
         }
-        if self.try_auto_repropose_leave_request(group_id).await == LeaveRedrive::SteppedDown {
+        if self.try_auto_repropose_leave_request(group_id) == LeaveRedrive::SteppedDown {
             return Ok(MaintenanceGate::StagedCommit);
         }
         if matches!(leave_gate_check, LeaveGateCheck::Required)
@@ -1627,7 +1610,7 @@ impl<S: StorageProvider> Engine<S> {
         {
             return Ok(MaintenanceGate::LeaveGated);
         }
-        if self.stage_replay_rotation(group_id).await? {
+        if self.stage_replay_rotation(group_id)? {
             return Ok(MaintenanceGate::StagedCommit);
         }
         Ok(MaintenanceGate::Clear)
@@ -1645,7 +1628,7 @@ impl<S: StorageProvider> Engine<S> {
         Ok(())
     }
 
-    async fn outbound_queue_reason(
+    fn outbound_queue_reason(
         &mut self,
         group_id: &GroupId,
         intent: &SendIntent,
@@ -1688,14 +1671,11 @@ impl<S: StorageProvider> Engine<S> {
             self.foreground_deferred_peel_budget_ms,
             self.foreground_deferred_peel_rows,
         );
-        match self
-            .advance_convergence_inputs_with_execution(
-                group_id,
-                now_ms,
-                DeferredPeelExecution::Foreground(&mut budget),
-            )
-            .await?
-        {
+        match self.advance_convergence_inputs_with_execution(
+            group_id,
+            now_ms,
+            DeferredPeelExecution::Foreground(&mut budget),
+        )? {
             AdvanceConvergenceStatus::Settled => {}
             AdvanceConvergenceStatus::Pending => {
                 return Ok(Some(OutboundQueueReason::ConvergencePending));
@@ -1726,15 +1706,12 @@ impl<S: StorageProvider> Engine<S> {
                 }
             ) && !FairnessReservation::load(self, group_id, &queued)?.is_available()
             {
-                self.stage_replay_rotation(group_id).await?;
+                self.stage_replay_rotation(group_id)?;
             }
             self.schedule_pending_convergence_group(group_id);
             return Ok(Some(OutboundQueueReason::ReplayRotation));
         }
-        if self
-            .stage_due_self_remove_auto_commit(group_id, now_ms)
-            .await?
-        {
+        if self.stage_due_self_remove_auto_commit(group_id, now_ms)? {
             return Ok(Some(OutboundQueueReason::SelfRemoveAutoCommit));
         }
         // A send never goes ahead of one queued earlier for the same group
@@ -1805,7 +1782,7 @@ impl<S: StorageProvider> Engine<S> {
     /// their bounded foreground opportunity before regenerating queued output.
     /// Rows already tested under the unchanged fingerprint are skipped, so
     /// historical-only maintenance remains behind the queue.
-    async fn advance_before_queued_outbound_intents(
+    fn advance_before_queued_outbound_intents(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
@@ -1819,8 +1796,7 @@ impl<S: StorageProvider> Engine<S> {
                 group_id,
                 now_ms,
                 DeferredPeelExecution::Foreground(&mut budget),
-            )
-            .await?,
+            )?,
             AdvanceConvergenceStatus::Settled
         ))
     }
@@ -2003,10 +1979,7 @@ impl<S: StorageProvider> Engine<S> {
     /// opaque transport bytes do not participate in canonicalization until a
     /// selected branch gives the peeler the epoch context needed to unwrap
     /// them.
-    pub async fn advance_convergence_inputs(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<bool, EngineError> {
+    pub fn advance_convergence_inputs(&mut self, group_id: &GroupId) -> Result<bool, EngineError> {
         if !self.prepare_convergence_input_advance(group_id)? {
             return Ok(false);
         }
@@ -2016,7 +1989,6 @@ impl<S: StorageProvider> Engine<S> {
             now_ms,
             Some(self.background_slice_deadline()),
         )
-        .await
     }
 
     /// Drive stored OpenMLS inputs to stability at an explicit monotonic time.
@@ -2026,16 +1998,15 @@ impl<S: StorageProvider> Engine<S> {
     /// the convergence clock and applies its cooperative time budget. This
     /// form shares the same row allowance but never consults elapsed time:
     /// `false` leaves durable work for a later deterministic tick.
-    pub async fn advance_convergence_inputs_until_settled(
+    pub fn advance_convergence_inputs_until_settled(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
     ) -> Result<bool, EngineError> {
         self.advance_convergence_inputs_with_deadline(group_id, now_ms, None)
-            .await
     }
 
-    async fn advance_convergence_inputs_with_deadline(
+    fn advance_convergence_inputs_with_deadline(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
@@ -2045,15 +2016,11 @@ impl<S: StorageProvider> Engine<S> {
             deadline,
             rows_remaining: MAX_DEFERRED_ROWS_PER_SWEEP,
         };
-        if !self
-            .retry_pending_confirmation_replay(group_id, &mut execution)
-            .await?
-        {
+        if !self.retry_pending_confirmation_replay(group_id, &mut execution)? {
             return Ok(false);
         }
         Ok(matches!(
-            self.advance_convergence_inputs_with_execution(group_id, now_ms, execution)
-                .await?,
+            self.advance_convergence_inputs_with_execution(group_id, now_ms, execution)?,
             AdvanceConvergenceStatus::Settled
         ))
     }
@@ -2061,7 +2028,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Retry raw input whose replay failed after confirmation, rollback, or join.
     /// Background drain and inputs-only entry points share this before later work; the
     /// terminal/pending gates still own whether the retained input may run.
-    async fn retry_pending_confirmation_replay(
+    fn retry_pending_confirmation_replay(
         &mut self,
         group_id: &GroupId,
         execution: &mut DeferredPeelExecution<'_>,
@@ -2072,10 +2039,7 @@ impl<S: StorageProvider> Engine<S> {
         if !self.prepare_convergence_input_advance(group_id)? {
             return Ok(false);
         }
-        match self
-            .replay_buffered_messages_with_execution(group_id, Some(execution))
-            .await
-        {
+        match self.replay_buffered_messages_with_execution(group_id, Some(execution)) {
             Ok(true) => {}
             Ok(false) => {
                 self.schedule_pending_convergence_group(group_id);
@@ -2091,7 +2055,7 @@ impl<S: StorageProvider> Engine<S> {
         self.prepare_convergence_input_advance(group_id)
     }
 
-    async fn advance_convergence_inputs_with_execution(
+    fn advance_convergence_inputs_with_execution(
         &mut self,
         group_id: &GroupId,
         now_ms: u64,
@@ -2156,9 +2120,7 @@ impl<S: StorageProvider> Engine<S> {
                 // first so newly available canonical context is visible. Return
                 // to the drain only when that durable slot actually exists.
                 execution.start_phase(self.monotonic.elapsed());
-                let peel = self
-                    .retry_deferred_peels_with_execution(group_id, &mut execution)
-                    .await;
+                let peel = self.retry_deferred_peels_with_execution(group_id, &mut execution);
                 execution.finish_phase(self.monotonic.elapsed());
                 let peel = peel?;
                 if peel.status == DeferredPeelWorkStatus::BudgetExhausted {
@@ -2183,9 +2145,7 @@ impl<S: StorageProvider> Engine<S> {
             }
 
             execution.start_phase(self.monotonic.elapsed());
-            let peel = self
-                .retry_deferred_peels_with_execution(group_id, &mut execution)
-                .await;
+            let peel = self.retry_deferred_peels_with_execution(group_id, &mut execution);
             execution.finish_phase(self.monotonic.elapsed());
             let peel = peel?;
             match peel.status {
@@ -2621,14 +2581,13 @@ impl<S: StorageProvider> Engine<S> {
     /// slice. Foreground outbound preflight uses the same lifecycle through
     /// [`Self::retry_deferred_peels_with_execution`] with the stricter
     /// 250 ms/four-attempt budget (mdk#1176).
-    pub async fn retry_deferred_peels(&mut self, group_id: &GroupId) -> Result<usize, EngineError> {
+    pub fn retry_deferred_peels(&mut self, group_id: &GroupId) -> Result<usize, EngineError> {
         let mut execution = DeferredPeelExecution::Background {
             deadline: None,
             rows_remaining: MAX_DEFERRED_ROWS_PER_SWEEP,
         };
         Ok(self
-            .retry_deferred_peels_with_execution(group_id, &mut execution)
-            .await?
+            .retry_deferred_peels_with_execution(group_id, &mut execution)?
             .progressed)
     }
 
@@ -2673,7 +2632,7 @@ impl<S: StorageProvider> Engine<S> {
             || self.epoch_manager.is_unrecoverable(group_id)
     }
 
-    async fn retry_deferred_peels_with_execution(
+    fn retry_deferred_peels_with_execution(
         &mut self,
         group_id: &GroupId,
         execution: &mut DeferredPeelExecution<'_>,
@@ -3199,10 +3158,7 @@ impl<S: StorageProvider> Engine<S> {
             let over_retry_budget = lifecycle.live_context_attempts >= retry_budget;
             execution.consume_row();
             attempted += 1;
-            let result = match self
-                .reingest_deferred_peel_row(group_id, &record, sweep)
-                .await
-            {
+            let result = match self.reingest_deferred_peel_row(group_id, &record, sweep) {
                 Ok(result) => result,
                 Err(error) => {
                     self.note_foreground_deferred_phase(
@@ -3292,7 +3248,7 @@ impl<S: StorageProvider> Engine<S> {
                 // the next normal convergence wake process the complete set.
                 self.storage.delete_deferred_peel_generation(group_id)?;
                 self.clear_peel_candidates(group_id);
-                // Reingest records admission time while the async sweep runs.
+                // Reingest records admission time while the sweep runs.
                 // Its completion cannot settle with the pre-sweep instant:
                 // even a zero-quiescence pass would then appear not yet due.
                 let completed_at = self.convergence_now();
@@ -3525,7 +3481,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Split out from the sweep loop so the retire/keep rules read as one
     /// rulebook rather than as control flow; the caller owns retry-budget
     /// accounting.
-    async fn reingest_deferred_peel_row(
+    fn reingest_deferred_peel_row(
         &mut self,
         group_id: &GroupId,
         record: &MessageRecord,
@@ -3538,10 +3494,7 @@ impl<S: StorageProvider> Engine<S> {
         let Some(msg) = stored_payload.as_raw_transport().cloned() else {
             return Ok(false);
         };
-        match self
-            .ingest_group_message_from_sweep(&msg, group_id.as_slice().to_vec(), sweep)
-            .await
-        {
+        match self.ingest_group_message_from_sweep(&msg, group_id.as_slice().to_vec(), sweep) {
             // The live caller classifies lineage for recovery evidence. A
             // sweep consumes only retention/progress, so its opaque result
             // deliberately carries no lineage and does not scan stored history.
@@ -4460,7 +4413,7 @@ impl<S: StorageProvider> Engine<S> {
         });
     }
 
-    pub(crate) async fn replay_buffered_messages(
+    pub(crate) fn replay_buffered_messages(
         &mut self,
         group_id: &GroupId,
     ) -> Result<(), EngineError> {
@@ -4471,7 +4424,6 @@ impl<S: StorageProvider> Engine<S> {
             .clear();
         let result = self
             .replay_buffered_messages_with_execution(group_id, None)
-            .await
             .map(|_| ());
         if result.is_err() {
             // The lifecycle change has committed; retained input still needs a wake.
@@ -4485,7 +4437,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Replay complete input operations within the caller's shared background allowance.
     /// Synchronous publication and rejoin callers pass no budget.
-    async fn replay_buffered_messages_with_execution(
+    fn replay_buffered_messages_with_execution(
         &mut self,
         group_id: &GroupId,
         mut execution: Option<&mut DeferredPeelExecution<'_>>,
@@ -4551,14 +4503,11 @@ impl<S: StorageProvider> Engine<S> {
             // Fetched per row: a row that applies invalidates the contexts,
             // and the rows behind it must not be offered stale ones.
             let past_contexts = self.past_peel_contexts(group_id);
-            match self
-                .ingest_group_message_from_sweep(
-                    &msg,
-                    group_id.as_slice().to_vec(),
-                    ingest::DeferredPeelSweep::LIVE.with_past_contexts(past_contexts.as_deref()),
-                )
-                .await
-            {
+            match self.ingest_group_message_from_sweep(
+                &msg,
+                group_id.as_slice().to_vec(),
+                ingest::DeferredPeelSweep::LIVE.with_past_contexts(past_contexts.as_deref()),
+            ) {
                 Ok(
                     Deferred(_)
                     | Outcome(
@@ -4835,8 +4784,8 @@ impl<S: StorageProvider> Engine<S> {
 mod deferred_peel_accounting_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn zero_budget_advance_preserves_row_and_rearms_recovery() {
+    #[test]
+    fn zero_budget_advance_preserves_row_and_rearms_recovery() {
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::message::{MessageRecord, StoredMessagePayload};
         use cgka_traits::storage::MessageStorage;
@@ -4851,10 +4800,9 @@ mod deferred_peel_accounting_tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = created {
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
         }
         let id = MessageId::new(vec![0x71; 32]);
         let record = MessageRecord {
@@ -4886,7 +4834,6 @@ mod deferred_peel_accounting_tests {
             assert!(
                 !engine
                     .retry_pending_confirmation_replay(&group_id, &mut execution)
-                    .await
                     .unwrap()
             );
             assert!(engine.pending_confirmation_replays.contains(&group_id));
@@ -4906,7 +4853,6 @@ mod deferred_peel_accounting_tests {
                     rows_remaining: MAX_DEFERRED_ROWS_PER_SWEEP,
                 },
             )
-            .await
             .unwrap();
         assert!(matches!(status, AdvanceConvergenceStatus::Pending));
         assert_eq!(engine.storage.get_message(&id).unwrap(), record);
@@ -4932,8 +4878,8 @@ mod deferred_peel_accounting_tests {
     }
 
     /// A permanently opaque prefix must not monopolize every confirmation retry slice.
-    #[tokio::test]
-    async fn confirmation_retry_resumes_after_deferred_prefix() {
+    #[test]
+    fn confirmation_retry_resumes_after_deferred_prefix() {
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::error::PeelerError;
         use cgka_traits::group_context::GroupContextSnapshot;
@@ -4968,10 +4914,9 @@ mod deferred_peel_accounting_tests {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         if let SendResult::GroupCreated { pending, .. } = created {
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
         }
         engine.peeler = std::sync::Arc::new(OpaquePeeler);
         let mut ids = Vec::new();
@@ -5008,7 +4953,6 @@ mod deferred_peel_accounting_tests {
         assert!(
             !engine
                 .retry_pending_confirmation_replay(&group_id, &mut execution)
-                .await
                 .unwrap()
         );
         assert_eq!(execution.row_limit(), 0);
@@ -5035,7 +4979,6 @@ mod deferred_peel_accounting_tests {
         assert!(
             engine
                 .retry_pending_confirmation_replay(&group_id, &mut execution)
-                .await
                 .unwrap()
         );
         assert_eq!(
@@ -5092,7 +5035,6 @@ mod deferred_peel_accounting_tests {
                 assert!(
                     !engine
                         .advance_convergence_inputs_until_settled(&group_id, 0)
-                        .await
                         .unwrap()
                 );
                 let current = engine
@@ -5170,7 +5112,6 @@ mod deferred_peel_accounting_tests {
                 };
                 engine
                     .retry_pending_confirmation_replay(&group_id, &mut execution)
-                    .await
                     .unwrap();
             }
             assert!(!engine.pending_confirmation_replays.contains(&group_id));
@@ -5184,8 +5125,8 @@ mod deferred_peel_accounting_tests {
         }
     }
 
-    #[tokio::test]
-    async fn canonical_application_drain_finishes_one_unit_after_time_or_rows_are_spent() {
+    #[test]
+    fn canonical_application_drain_finishes_one_unit_after_time_or_rows_are_spent() {
         use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
         use cgka_traits::engine::{CgkaEngine, CreateGroupRequest};
         use cgka_traits::message::{MessageRecord, StoredMessagePayload};
@@ -5201,10 +5142,9 @@ mod deferred_peel_accounting_tests {
                     app_components: vec![],
                     initial_admins: vec![],
                 })
-                .await
                 .unwrap();
             if let SendResult::GroupCreated { pending, .. } = created {
-                engine.confirm_published(pending).await.unwrap();
+                engine.confirm_published(pending).unwrap();
             }
             let mut ids = Vec::new();
             for index in 0..3 {
@@ -5224,7 +5164,6 @@ mod deferred_peel_accounting_tests {
                         group_id: group_id.clone(),
                         payload,
                     })
-                    .await
                     .unwrap()
                 else {
                     panic!("application");

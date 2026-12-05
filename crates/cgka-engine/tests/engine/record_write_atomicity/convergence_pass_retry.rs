@@ -165,20 +165,19 @@ struct FailingCatchUp {
     frank_leave: Option<TransportMessage>,
 }
 
-async fn failing_catch_up(label: &str) -> FailingCatchUp {
-    failing_catch_up_with(label, None).await
+fn failing_catch_up(label: &str) -> FailingCatchUp {
+    failing_catch_up_with(label, None)
 }
 
-async fn failing_catch_up_with(label: &str, frank_leaves: Option<FrankLeaves>) -> FailingCatchUp {
+fn failing_catch_up_with(label: &str, frank_leaves: Option<FrankLeaves>) -> FailingCatchUp {
     failing_catch_up_on_storage(
         label,
         frank_leaves,
         SqliteAccountStorage::in_memory_for_test().unwrap(),
     )
-    .await
 }
 
-async fn failing_catch_up_on_storage(
+fn failing_catch_up_on_storage(
     label: &str,
     frank_leaves: Option<FrankLeaves>,
     handle: SqliteAccountStorage,
@@ -202,9 +201,9 @@ async fn failing_catch_up_on_storage(
     let mut frank =
         frank_leaves.map(|_| build_selfremove_client(format!("frank-{label}").as_bytes()));
 
-    let mut members = vec![carol.fresh_key_package().await.unwrap()];
+    let mut members = vec![carol.fresh_key_package().unwrap()];
     if let Some(frank) = frank.as_mut() {
-        members.push(frank.fresh_key_package().await.unwrap());
+        members.push(frank.fresh_key_package().unwrap());
     }
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
@@ -215,26 +214,24 @@ async fn failing_catch_up_on_storage(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (welcome, frank_welcome) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             let frank_welcome = (welcomes.len() > 1).then(|| welcomes.remove(1));
             (welcomes.remove(0), frank_welcome)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut carol, welcome).await.unwrap();
+    join_raw(&mut carol, welcome).unwrap();
     let mut frank_leave = None;
     if let (Some(frank), Some(welcome)) = (frank.as_mut(), frank_welcome) {
-        join_raw(frank, welcome).await.unwrap();
+        join_raw(frank, welcome).unwrap();
         frank_leave = match frank
             .send(SendIntent::Leave {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         {
             SendResult::Proposal { msg } => Some(routed(msg, &group_id)),
@@ -246,12 +243,11 @@ async fn failing_catch_up_on_storage(
             .send(SendIntent::Leave {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap();
         assert!(matches!(sent, SendResult::Proposal { .. }), "got {sent:?}");
     }
     if frank_leaves == Some(FrankLeaves::BeforeTheBatch) {
-        let outcome = carol.ingest(frank_leave.take().unwrap()).await.unwrap();
+        let outcome = carol.ingest(frank_leave.take().unwrap()).unwrap();
         assert!(
             matches!(outcome, IngestOutcome::Processed),
             "got {outcome:?}"
@@ -264,19 +260,13 @@ async fn failing_catch_up_on_storage(
             .unwrap();
     }
 
-    let david_kp = david.fresh_key_package().await.unwrap();
-    let invite_david = routed(
-        published_invite(&mut alice, &group_id, david_kp).await,
-        &group_id,
-    );
-    let app_at_two = send_chat(&mut alice, &group_id, "after david").await;
-    let eve_kp = eve.fresh_key_package().await.unwrap();
-    let invite_eve = routed(
-        published_invite(&mut alice, &group_id, eve_kp).await,
-        &group_id,
-    );
+    let david_kp = david.fresh_key_package().unwrap();
+    let invite_david = routed(published_invite(&mut alice, &group_id, david_kp), &group_id);
+    let app_at_two = send_chat(&mut alice, &group_id, "after david");
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let invite_eve = routed(published_invite(&mut alice, &group_id, eve_kp), &group_id);
 
-    let ingested = carol.ingest(invite_david.clone()).await.unwrap();
+    let ingested = carol.ingest(invite_david.clone()).unwrap();
     assert!(
         matches!(ingested, IngestOutcome::Buffered { .. }),
         "the invite must enter convergence, got {ingested:?}"
@@ -385,9 +375,9 @@ impl FailingCatchUp {
     }
 }
 
-#[tokio::test]
-async fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
-    let mut case = failing_catch_up("retry-park").await;
+#[test]
+fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
+    let mut case = failing_catch_up("retry-park");
     case.fault.arm(ALWAYS);
 
     let mut expected_delay = CONVERGENCE_PASS_RETRY_BASE_MS;
@@ -440,7 +430,6 @@ async fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
         assert!(
             case.carol
                 .advance_convergence_inputs(&case.group_id)
-                .await
                 .is_ok()
         );
         assert_eq!(case.scheduled_delay_ms(), Some(1));
@@ -462,7 +451,6 @@ async fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
                     expected_epoch: None,
                     only_to_members: None,
                 })
-                .await
                 .expect("a send during backoff queues");
             assert!(
                 matches!(sent, SendResult::Queued { .. }),
@@ -485,7 +473,6 @@ async fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
     case.attempt().expect("a parked pass waits");
     case.carol
         .advance_convergence_inputs(&case.group_id)
-        .await
         .expect("a parked pass waits");
     assert_eq!(
         ALWAYS - case.fault.remaining(),
@@ -533,9 +520,9 @@ async fn a_failing_convergence_pass_backs_off_then_parks_after_its_budget() {
     );
 }
 
-#[tokio::test]
-async fn new_commit_input_reopens_a_parked_pass_and_an_application_does_not() {
-    let mut case = failing_catch_up("retry-reopen").await;
+#[test]
+fn new_commit_input_reopens_a_parked_pass_and_an_application_does_not() {
+    let mut case = failing_catch_up("retry-reopen");
     case.fault.arm(ALWAYS);
     case.fail_until_parked();
     let parked_generation = case
@@ -548,7 +535,7 @@ async fn new_commit_input_reopens_a_parked_pass_and_an_application_does_not() {
 
     // Live traffic is not new selection input: a busy group must not keep
     // re-arming a batch that fails.
-    case.carol.ingest(case.app_at_two.clone()).await.unwrap();
+    case.carol.ingest(case.app_at_two.clone()).unwrap();
     assert!(case.carol.convergence_pass_parked(&case.group_id).unwrap());
     assert_eq!(
         case.retry().unwrap().failed_attempts,
@@ -556,7 +543,7 @@ async fn new_commit_input_reopens_a_parked_pass_and_an_application_does_not() {
     );
 
     // A commit the batch does not hold reopens it with a fresh budget.
-    case.carol.ingest(case.invite_eve.clone()).await.unwrap();
+    case.carol.ingest(case.invite_eve.clone()).unwrap();
     assert!(!case.carol.convergence_pass_parked(&case.group_id).unwrap());
     let reopened = case
         .handle
@@ -586,24 +573,23 @@ async fn new_commit_input_reopens_a_parked_pass_and_an_application_does_not() {
 /// sees, still reopens a parked batch at its next schedule read. Loads that
 /// find every commit and proposal of the horizon in the batch pay for no
 /// reseed.
-#[tokio::test]
-async fn a_current_epoch_proposal_reopens_a_parked_pass_and_idle_loads_reseed_nothing() {
-    current_epoch_proposal_reopens_a_parked_pass("retry-proposal", FrankLeaves::Later).await;
+#[test]
+fn a_current_epoch_proposal_reopens_a_parked_pass_and_idle_loads_reseed_nothing() {
+    current_epoch_proposal_reopens_a_parked_pass("retry-proposal", FrankLeaves::Later);
 }
 
 /// Frank's proposal schedules the load itself: Carol, leaving too, schedules
 /// no auto-commit for it, and that schedule is no longer what wakes her.
-#[tokio::test]
-async fn a_current_epoch_proposal_schedules_its_own_load_of_a_parked_pass() {
+#[test]
+fn a_current_epoch_proposal_schedules_its_own_load_of_a_parked_pass() {
     current_epoch_proposal_reopens_a_parked_pass(
         "retry-proposal-leaving",
         FrankLeaves::LaterWhileCarolLeaves,
-    )
-    .await;
+    );
 }
 
-async fn current_epoch_proposal_reopens_a_parked_pass(label: &str, frank_leaves: FrankLeaves) {
-    let mut case = failing_catch_up_with(label, Some(frank_leaves)).await;
+fn current_epoch_proposal_reopens_a_parked_pass(label: &str, frank_leaves: FrankLeaves) {
+    let mut case = failing_catch_up_with(label, Some(frank_leaves));
     case.fault.arm(ALWAYS);
     case.fail_until_parked();
     case.fault.arm(0);
@@ -616,7 +602,7 @@ async fn current_epoch_proposal_reopens_a_parked_pass(label: &str, frank_leaves:
         assert_eq!(case.scheduled_delay_ms(), None);
         case.attempt().expect("a parked pass waits");
     }
-    case.carol.ingest(case.app_at_two.clone()).await.unwrap();
+    case.carol.ingest(case.app_at_two.clone()).unwrap();
     assert_eq!(case.scheduled_delay_ms(), None);
     assert_eq!(
         (case.graph_listings(), case.reseeds()),
@@ -631,7 +617,6 @@ async fn current_epoch_proposal_reopens_a_parked_pass(label: &str, frank_leaves:
     let outcome = case
         .carol
         .ingest(case.frank_leave.clone().unwrap())
-        .await
         .unwrap();
     assert!(
         matches!(outcome, IngestOutcome::Processed),
@@ -677,13 +662,12 @@ async fn current_epoch_proposal_reopens_a_parked_pass(label: &str, frank_leaves:
 /// so the batch's own commits were stored after it and every load has read
 /// them. When the direct path rewrites that older row into the stored
 /// proposal, the next load still reopens the batch.
-#[tokio::test]
-async fn a_proposal_rewritten_into_an_older_row_reopens_a_parked_pass() {
+#[test]
+fn a_proposal_rewritten_into_an_older_row_reopens_a_parked_pass() {
     let mut case = failing_catch_up_with(
         "retry-rewrite",
         Some(FrankLeaves::LaterUnderAnOlderDeferredRow),
-    )
-    .await;
+    );
     case.fault.arm(ALWAYS);
     case.fail_until_parked();
     case.fault.arm(0);
@@ -723,9 +707,9 @@ async fn a_proposal_rewritten_into_an_older_row_reopens_a_parked_pass() {
 /// only seeded at open reports no park until a schedule read hydrates it;
 /// a quarantined group reports none and its stored pass takes no retry.
 #[cfg(feature = "test-policy-overrides")]
-#[tokio::test]
-async fn an_unvalidated_group_reports_no_park_and_takes_no_retry() {
-    let mut case = failing_catch_up("retry-liveness").await;
+#[test]
+fn an_unvalidated_group_reports_no_park_and_takes_no_retry() {
+    let mut case = failing_catch_up("retry-liveness");
     case.fault.arm(ALWAYS);
     case.fail_until_parked();
     case.fault.arm(0);
@@ -757,9 +741,9 @@ async fn an_unvalidated_group_reports_no_park_and_takes_no_retry() {
     assert_eq!(case.retry(), parked, "the stored pass is left as it was");
 }
 
-#[tokio::test]
-async fn input_beyond_the_pass_horizon_leaves_a_parked_pass_parked() {
-    let mut case = failing_catch_up("retry-horizon").await;
+#[test]
+fn input_beyond_the_pass_horizon_leaves_a_parked_pass_parked() {
+    let mut case = failing_catch_up("retry-horizon");
     case.fault.arm(ALWAYS);
     case.fail_until_parked();
     case.fault.arm(0);
@@ -769,10 +753,10 @@ async fn input_beyond_the_pass_horizon_leaves_a_parked_pass_parked() {
     // same failing batch.
     let mut far_commit = None;
     for _ in 3..=7 {
-        far_commit = Some(next_routed_commit(&mut case.alice, &case.group_id).await);
+        far_commit = Some(next_routed_commit(&mut case.alice, &case.group_id));
     }
     let far_commit = far_commit.unwrap();
-    case.carol.ingest(far_commit).await.unwrap();
+    case.carol.ingest(far_commit).unwrap();
 
     assert!(case.carol.convergence_pass_parked(&case.group_id).unwrap());
     let retry = case.retry().unwrap();
@@ -780,9 +764,9 @@ async fn input_beyond_the_pass_horizon_leaves_a_parked_pass_parked() {
     assert!(retry.is_parked());
 }
 
-#[tokio::test]
-async fn an_explicit_retry_grants_one_attempt_and_a_failure_parks_again() {
-    let mut case = failing_catch_up("retry-explicit").await;
+#[test]
+fn an_explicit_retry_grants_one_attempt_and_a_failure_parks_again() {
+    let mut case = failing_catch_up("retry-explicit");
     case.fault.arm(ALWAYS);
     case.fail_until_parked();
 
@@ -827,9 +811,9 @@ async fn an_explicit_retry_grants_one_attempt_and_a_failure_parks_again() {
     );
 }
 
-#[tokio::test]
-async fn a_failed_pass_keeps_its_backoff_and_park_across_a_restart() {
-    let mut case = failing_catch_up("retry-restart").await;
+#[test]
+fn a_failed_pass_keeps_its_backoff_and_park_across_a_restart() {
+    let mut case = failing_catch_up("retry-restart");
     case.fault.arm(ALWAYS);
     assert!(case.attempt().is_err());
     case.clock.advance_ms(CONVERGENCE_PASS_RETRY_BASE_MS);
@@ -879,9 +863,9 @@ async fn a_failed_pass_keeps_its_backoff_and_park_across_a_restart() {
 /// parked one is idle, and neither the send nor the due SelfRemove auto-commit
 /// it holds back is runnable meanwhile.
 #[cfg(feature = "test-conformance-snapshot")]
-#[tokio::test]
-async fn structural_progress_waits_out_a_failed_pass_and_idles_a_parked_one() {
-    let mut case = failing_catch_up_with("retry-progress", Some(FrankLeaves::BeforeTheBatch)).await;
+#[test]
+fn structural_progress_waits_out_a_failed_pass_and_idles_a_parked_one() {
+    let mut case = failing_catch_up_with("retry-progress", Some(FrankLeaves::BeforeTheBatch));
     // The session drains these edges on every ingest.
     case.carol.drain_valid_proposal_groups();
     case.carol.drain_pending_convergence_groups();
@@ -904,7 +888,6 @@ async fn structural_progress_waits_out_a_failed_pass_and_idles_a_parked_one() {
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .expect("a send during backoff queues");
     assert!(matches!(sent, SendResult::Queued { .. }), "got {sent:?}");
     case.carol.drain_events();
@@ -952,8 +935,8 @@ async fn structural_progress_waits_out_a_failed_pass_and_idles_a_parked_one() {
 /// The final Completed write shares the transaction that applies its selected
 /// branch and dispositions. A genuine late backend failure must restore them
 /// together, and leave the same batch retryable (mdk#3068).
-#[tokio::test]
-async fn late_completed_pass_write_failure_restores_canonical_rows_and_retries() {
+#[test]
+fn late_completed_pass_write_failure_restores_canonical_rows_and_retries() {
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
     fn canonical_rows(connection: &rusqlite::Connection) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
@@ -995,8 +978,7 @@ async fn late_completed_pass_write_failure_restores_canonical_rows_and_retries()
         "late-completion",
         None,
         SqliteAccountStorage::open_encrypted(&database, &key).unwrap(),
-    )
-    .await;
+    );
     let observer = open_observer();
     let before = canonical_rows(&observer);
     let record_before = case.handle.get_group(&case.group_id).unwrap();

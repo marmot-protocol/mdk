@@ -278,9 +278,6 @@ fn build_deferred_bench_client(
 // ── retained-anchor snapshot capture ───────────────────────────────────────
 
 fn bench_retained_anchor_snapshot(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("retained_anchor_snapshot");
     for invitees in [0_usize, 32] {
         let storage = SqliteAccountStorage::in_memory().unwrap();
@@ -289,8 +286,8 @@ fn bench_retained_anchor_snapshot(c: &mut Criterion) {
             storage.clone(),
         );
         let key_packages = invitee_key_packages(invitees);
-        let (group_id, _) = rt
-            .block_on(alice.create_group(create_request(key_packages)))
+        let (group_id, _) = alice
+            .create_group(create_request(key_packages))
             .expect("create_group succeeds");
 
         group.bench_function(
@@ -320,15 +317,13 @@ fn bench_retained_anchor_snapshot(c: &mut Criterion) {
 /// Mint one fresh KeyPackage per invitee identity. Each identity gets its own
 /// throwaway engine because a KeyPackage binds the identity's MLS signer.
 fn invitee_key_packages(count: usize) -> Vec<KeyPackage> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         let identity = format!("bench-invitee-{index}");
         let mut engine = build_client(identity.as_bytes());
         out.push(
-            rt.block_on(engine.fresh_key_package())
+            engine
+                .fresh_key_package()
                 .expect("mint invitee key package"),
         );
     }
@@ -336,15 +331,13 @@ fn invitee_key_packages(count: usize) -> Vec<KeyPackage> {
 }
 
 fn retention_invitee_key_packages(count: usize) -> Vec<KeyPackage> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("helper runtime");
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         let identity = format!("bench-retention-invitee-{index}");
         let mut engine = build_retention_client(identity.as_bytes());
         out.push(
-            rt.block_on(engine.fresh_key_package())
+            engine
+                .fresh_key_package()
                 .expect("mint retention-aware invitee key package"),
         );
     }
@@ -379,13 +372,10 @@ fn create_request_with_retention(
 /// Welcome value counts the byte-bearing normalized row columns; SQLite page
 /// overhead is captured separately by the startup-scaling database footprint.
 fn report_storage_format_sizes(_: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let mut alice = build_client_with_storage(b"bench-alice-format-sizes", storage.clone());
-    let (group_id, result) = rt
-        .block_on(alice.create_group(create_request(invitee_key_packages(32))))
+    let (group_id, result) = alice
+        .create_group(create_request(invitee_key_packages(32)))
         .expect("create_group succeeds");
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("expected FoundingGroupCreated");
@@ -404,32 +394,31 @@ fn report_storage_format_sizes(_: &mut Criterion) {
 }
 
 fn confirm_group_evolution(
-    rt: &tokio::runtime::Runtime,
     engine: &mut Engine<SqliteAccountStorage>,
     result: SendResult,
 ) -> TransportMessage {
     let SendResult::GroupEvolution { msg, pending, .. } = result else {
         panic!("expected GroupEvolution");
     };
-    rt.block_on(engine.confirm_published(pending))
+    engine
+        .confirm_published(pending)
         .expect("confirm_published succeeds");
     msg
 }
 
 fn update_group_data(
-    rt: &tokio::runtime::Runtime,
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     sequence: usize,
 ) -> TransportMessage {
-    let result = rt
-        .block_on(engine.send(SendIntent::UpdateGroupData {
+    let result = engine
+        .send(SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
             name: Some(format!("bench-{sequence}")),
             description: None,
-        }))
+        })
         .expect("UpdateGroupData succeeds");
-    confirm_group_evolution(rt, engine, result)
+    confirm_group_evolution(engine, result)
 }
 
 fn app_payload_for(engine: &Engine<SqliteAccountStorage>) -> Vec<u8> {
@@ -447,9 +436,6 @@ fn app_payload_for(engine: &Engine<SqliteAccountStorage>) -> Vec<u8> {
 // ── create_group ────────────────────────────────────────────────────────────
 
 fn bench_create_group(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("create_group");
     for invitees in [1_usize, 8, 32] {
         for (retention, disappearing_message_secs) in [("disabled", None), ("enabled", Some(300))] {
@@ -458,29 +444,17 @@ fn bench_create_group(c: &mut Criterion) {
                 BenchmarkId::from_parameter(format!("{invitees} invitees, retention {retention}")),
                 &key_packages,
                 |b, key_packages| {
-                    let alice = std::sync::Arc::new(tokio::sync::Mutex::new(
-                        build_retention_client(b"bench-alice-create"),
-                    ));
-                    b.to_async(&rt).iter(|| {
-                        let alice = alice.clone();
-                        async move {
-                            let request = create_request_with_retention(
-                                key_packages.clone(),
-                                disappearing_message_secs,
-                            );
-                            let (group_id, result) = alice
-                                .lock()
-                                .await
-                                .create_group(request)
-                                .await
-                                .expect("create_group succeeds");
-                            // Sanity: founding creation returns one Welcome per invitee.
-                            debug_assert!(matches!(
-                                result,
-                                SendResult::FoundingGroupCreated { .. }
-                            ));
-                            group_id
-                        }
+                    let mut alice = build_retention_client(b"bench-alice-create");
+                    b.iter(|| {
+                        let request = create_request_with_retention(
+                            key_packages.clone(),
+                            disappearing_message_secs,
+                        );
+                        let (group_id, result) =
+                            alice.create_group(request).expect("create_group succeeds");
+                        // Sanity: founding creation returns one Welcome per invitee.
+                        debug_assert!(matches!(result, SendResult::FoundingGroupCreated { .. }));
+                        group_id
                     });
                 },
             );
@@ -492,9 +466,6 @@ fn bench_create_group(c: &mut Criterion) {
 // ── join_welcome ────────────────────────────────────────────────────────────
 
 fn bench_join_welcome(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("join_welcome");
     // A join consumes its Welcome, so every iteration needs a fresh one.
     // Warm-up and measurement both draw from the same pre-generated pool;
@@ -512,18 +483,15 @@ fn bench_join_welcome(c: &mut Criterion) {
         // final one as the invite target.
         let mut bob_kp = None;
         for _ in 0..stored_key_packages {
-            bob_kp = Some(
-                rt.block_on(bob.fresh_key_package())
-                    .expect("mint bob key package"),
-            );
+            bob_kp = Some(bob.fresh_key_package().expect("mint bob key package"));
         }
         let bob_kp = bob_kp.expect("at least one key package");
         let mut alice = build_client(b"bench-alice-join");
         // Untimed setup: alice founds a fresh group inviting bob per Welcome.
         let mut welcomes = Vec::with_capacity(PREGENERATED_WELCOMES);
         for _ in 0..PREGENERATED_WELCOMES {
-            let (_group_id, result) = rt
-                .block_on(alice.create_group(create_request(vec![bob_kp.clone()])))
+            let (_group_id, result) = alice
+                .create_group(create_request(vec![bob_kp.clone()]))
                 .expect("create_group succeeds");
             match result {
                 SendResult::FoundingGroupCreated { welcomes: outbound } => {
@@ -532,25 +500,17 @@ fn bench_join_welcome(c: &mut Criterion) {
                 other => panic!("expected FoundingGroupCreated, got {other:?}"),
             }
         }
-        let bob = std::sync::Arc::new(tokio::sync::Mutex::new(bob));
         group.bench_function(
             BenchmarkId::from_parameter(format!("{stored_key_packages} stored key packages")),
             |b| {
-                b.to_async(&rt).iter_batched(
+                b.iter_batched(
                     || {
                         let welcome = welcomes.pop().expect("pre-generated welcome pool");
                         let unsealed = raw_unseal(&welcome);
                         (welcome, unsealed)
                     },
                     |(welcome, unsealed)| {
-                        let bob = bob.clone();
-                        async move {
-                            bob.lock()
-                                .await
-                                .join_welcome(welcome, unsealed)
-                                .await
-                                .expect("join succeeds")
-                        }
+                        bob.join_welcome(welcome, unsealed).expect("join succeeds")
                     },
                     BatchSize::PerIteration,
                 );
@@ -563,9 +523,6 @@ fn bench_join_welcome(c: &mut Criterion) {
 /// Joining a larger group: every join ends with a buffered-message replay
 /// scan over the group's stored messages.
 fn bench_join_welcome_large_group(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("join_welcome_large_group");
     group.warm_up_time(std::time::Duration::from_millis(200));
     group.measurement_time(std::time::Duration::from_millis(300));
@@ -573,17 +530,15 @@ fn bench_join_welcome_large_group(c: &mut Criterion) {
     const PREGENERATED_WELCOMES: usize = 400;
     const OTHER_MEMBERS: usize = 31;
     let mut bob = build_client(b"bench-bob-join-large");
-    let bob_kp = rt
-        .block_on(bob.fresh_key_package())
-        .expect("mint bob key package");
+    let bob_kp = bob.fresh_key_package().expect("mint bob key package");
     let other_key_packages = invitee_key_packages(OTHER_MEMBERS);
     let mut alice = build_client(b"bench-alice-join-large");
     let mut welcomes = Vec::with_capacity(PREGENERATED_WELCOMES);
     for _ in 0..PREGENERATED_WELCOMES {
         let mut members = other_key_packages.clone();
         members.push(bob_kp.clone());
-        let (_group_id, result) = rt
-            .block_on(alice.create_group(create_request(members)))
+        let (_group_id, result) = alice
+            .create_group(create_request(members))
             .expect("create_group succeeds");
         match result {
             SendResult::FoundingGroupCreated { welcomes: outbound } => {
@@ -593,36 +548,24 @@ fn bench_join_welcome_large_group(c: &mut Criterion) {
             other => panic!("expected FoundingGroupCreated, got {other:?}"),
         }
     }
-    let bob = std::sync::Arc::new(tokio::sync::Mutex::new(bob));
     group.bench_function("32 members", |b| {
-        b.to_async(&rt).iter_batched(
+        b.iter_batched(
             || {
                 let welcome = welcomes.pop().expect("pre-generated welcome pool");
                 let unsealed = raw_unseal(&welcome);
                 (welcome, unsealed)
             },
-            |(welcome, unsealed)| {
-                let bob = bob.clone();
-                async move {
-                    bob.lock()
-                        .await
-                        .join_welcome(welcome, unsealed)
-                        .await
-                        .expect("join succeeds")
-                }
-            },
+            |(welcome, unsealed)| bob.join_welcome(welcome, unsealed).expect("join succeeds"),
             BatchSize::PerIteration,
         );
     });
     group.finish();
 }
 
-fn prepare_app_send(
-    rt: &tokio::runtime::Runtime,
-) -> (Engine<SqliteAccountStorage>, GroupId, Vec<u8>) {
+fn prepare_app_send() -> (Engine<SqliteAccountStorage>, GroupId, Vec<u8>) {
     let mut alice = build_client(b"bench-alice-app-send");
-    let (group_id, create) = rt
-        .block_on(alice.create_group(create_request(vec![])))
+    let (group_id, create) = alice
+        .create_group(create_request(vec![]))
         .expect("create_group succeeds");
     assert!(matches!(create, SendResult::FoundingGroupCreated { .. }));
     let payload = app_payload_for(&alice);
@@ -631,24 +574,21 @@ fn prepare_app_send(
 
 /// Pure application-message encryption and normalized-row persistence.
 fn bench_app_message_send(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("send_app_message");
     group.warm_up_time(std::time::Duration::from_millis(200));
     group.measurement_time(std::time::Duration::from_millis(300));
     group.sample_size(10);
     group.bench_function("current profile", |b| {
         b.iter_batched(
-            || prepare_app_send(&rt),
+            prepare_app_send,
             |(mut alice, group_id, payload)| {
-                let result = rt
-                    .block_on(alice.send(SendIntent::AppMessage {
+                let result = alice
+                    .send(SendIntent::AppMessage {
                         group_id,
                         payload,
                         expected_epoch: None,
                         only_to_members: None,
-                    }))
+                    })
                     .expect("app send succeeds");
                 assert!(matches!(result, SendResult::ApplicationMessage { .. }));
             },
@@ -703,7 +643,6 @@ struct DeferredPreflightFixture {
 }
 
 fn seed_deferred_backlog(
-    rt: &tokio::runtime::Runtime,
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     count: usize,
@@ -725,19 +664,17 @@ fn seed_deferred_backlog(
             },
         };
         assert!(matches!(
-            rt.block_on(engine.ingest(message))
+            engine
+                .ingest(message)
                 .expect("retain deferred benchmark row"),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
 }
 
-fn mark_backlog_unchanged(
-    rt: &tokio::runtime::Runtime,
-    engine: &mut Engine<SqliteAccountStorage>,
-    group_id: &GroupId,
-) {
-    rt.block_on(engine.retry_deferred_peels(group_id))
+fn mark_backlog_unchanged(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
+    engine
+        .retry_deferred_peels(group_id)
         .expect("complete one background fingerprint sweep");
 }
 
@@ -792,7 +729,6 @@ fn install_benchmark_recorder(
 }
 
 fn prepare_deferred_preflight_fixture(
-    rt: &tokio::runtime::Runtime,
     members: usize,
     recorder_enabled: bool,
     case: DeferredPreflightCase,
@@ -811,28 +747,28 @@ fn prepare_deferred_preflight_fixture(
     let mut engine =
         build_deferred_bench_client(identity.as_bytes(), storage.clone(), peeler.clone(), &audit);
     let key_packages = invitee_key_packages(members.saturating_sub(1));
-    let (group_id, result) = rt
-        .block_on(engine.create_group(create_request(key_packages)))
+    let (group_id, result) = engine
+        .create_group(create_request(key_packages))
         .expect("create matrix group");
     assert!(matches!(result, SendResult::FoundingGroupCreated { .. }));
 
     if matches!(case, DeferredPreflightCase::EpochChurn) {
         for sequence in 0..3 {
-            update_group_data(rt, &mut engine, &group_id, sequence);
+            update_group_data(&mut engine, &group_id, sequence);
         }
     }
 
     if !matches!(case, DeferredPreflightCase::Clean) {
-        seed_deferred_backlog(rt, &mut engine, &group_id, BACKLOG);
+        seed_deferred_backlog(&mut engine, &group_id, BACKLOG);
     }
 
     match case {
         DeferredPreflightCase::Clean | DeferredPreflightCase::ChangedContext => {}
         DeferredPreflightCase::UnchangedBacklog => {
-            mark_backlog_unchanged(rt, &mut engine, &group_id);
+            mark_backlog_unchanged(&mut engine, &group_id);
         }
         DeferredPreflightCase::Contested => {
-            mark_backlog_unchanged(rt, &mut engine, &group_id);
+            mark_backlog_unchanged(&mut engine, &group_id);
             let fingerprint = reset_deferred_fingerprints(&storage, &group_id, 0);
             storage
                 .put_deferred_peel_generation(&DeferredPeelGeneration {
@@ -842,7 +778,7 @@ fn prepare_deferred_preflight_fixture(
                 .expect("persist contested benchmark barrier");
         }
         DeferredPreflightCase::Restart => {
-            mark_backlog_unchanged(rt, &mut engine, &group_id);
+            mark_backlog_unchanged(&mut engine, &group_id);
             reset_deferred_fingerprints(&storage, &group_id, 4);
             drop(engine);
             engine =
@@ -865,18 +801,18 @@ fn prepare_deferred_preflight_fixture(
 }
 
 fn assert_deferred_preflight_contract(
-    rt: &tokio::runtime::Runtime,
     fixture: &mut DeferredPreflightFixture,
     case: DeferredPreflightCase,
 ) {
     let payload = app_payload_for(&fixture.engine);
-    let result = rt
-        .block_on(fixture.engine.send(SendIntent::AppMessage {
+    let result = fixture
+        .engine
+        .send(SendIntent::AppMessage {
             group_id: fixture.group_id.clone(),
             payload,
             expected_epoch: None,
             only_to_members: None,
-        }))
+        })
         .expect("matrix probe send");
     if case.expects_queue() {
         assert!(matches!(result, SendResult::Queued { .. }));
@@ -897,10 +833,6 @@ fn assert_deferred_preflight_contract(
 /// #1176 foreground deferred-maintenance evidence rail. These timings are
 /// compared on the same machine; they are not a shared-runner CI threshold.
 fn bench_deferred_outbound_preflight_matrix(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("deferred_outbound_preflight");
     group.warm_up_time(std::time::Duration::from_millis(200));
     group.measurement_time(std::time::Duration::from_millis(500));
@@ -914,29 +846,26 @@ fn bench_deferred_outbound_preflight_matrix(c: &mut Criterion) {
                     if recorder_enabled { "on" } else { "off" },
                     case.label()
                 );
-                let mut probe =
-                    prepare_deferred_preflight_fixture(&rt, members, recorder_enabled, case);
-                assert_deferred_preflight_contract(&rt, &mut probe, case);
+                let mut probe = prepare_deferred_preflight_fixture(members, recorder_enabled, case);
+                assert_deferred_preflight_contract(&mut probe, case);
                 group.bench_function(label, |b| {
                     b.iter_batched(
                         || {
-                            let fixture = prepare_deferred_preflight_fixture(
-                                &rt,
-                                members,
-                                recorder_enabled,
-                                case,
-                            );
+                            let fixture =
+                                prepare_deferred_preflight_fixture(members, recorder_enabled, case);
                             let payload = app_payload_for(&fixture.engine);
                             (fixture, payload)
                         },
                         |(mut fixture, payload)| {
-                            rt.block_on(fixture.engine.send(SendIntent::AppMessage {
-                                group_id: fixture.group_id,
-                                payload,
-                                expected_epoch: None,
-                                only_to_members: None,
-                            }))
-                            .expect("matrix send")
+                            fixture
+                                .engine
+                                .send(SendIntent::AppMessage {
+                                    group_id: fixture.group_id,
+                                    payload,
+                                    expected_epoch: None,
+                                    only_to_members: None,
+                                })
+                                .expect("matrix send")
                         },
                         BatchSize::PerIteration,
                     );
@@ -947,31 +876,26 @@ fn bench_deferred_outbound_preflight_matrix(c: &mut Criterion) {
     group.finish();
 }
 
-fn prepare_app_ingest(
-    rt: &tokio::runtime::Runtime,
-) -> (Engine<SqliteAccountStorage>, TransportMessage) {
+fn prepare_app_ingest() -> (Engine<SqliteAccountStorage>, TransportMessage) {
     let mut alice = build_client(b"bench-alice-app-ingest");
     let mut bob = build_client(b"bench-bob-app-ingest");
-    let bob_kp = rt
-        .block_on(bob.fresh_key_package())
-        .expect("mint bob key package");
-    let (group_id, create) = rt
-        .block_on(alice.create_group(create_request(vec![bob_kp])))
+    let bob_kp = bob.fresh_key_package().expect("mint bob key package");
+    let (group_id, create) = alice
+        .create_group(create_request(vec![bob_kp]))
         .expect("create_group succeeds");
     let SendResult::FoundingGroupCreated { welcomes } = create else {
         panic!("expected FoundingGroupCreated");
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
     let unsealed = raw_unseal(&welcome);
-    rt.block_on(bob.join_welcome(welcome, unsealed))
-        .expect("bob joins");
-    let result = rt
-        .block_on(alice.send(SendIntent::AppMessage {
+    bob.join_welcome(welcome, unsealed).expect("bob joins");
+    let result = alice
+        .send(SendIntent::AppMessage {
             group_id,
             payload: app_payload_for(&alice),
             expected_epoch: None,
             only_to_members: None,
-        }))
+        })
         .expect("app send succeeds");
     let SendResult::ApplicationMessage { msg, .. } = result else {
         panic!("expected ApplicationMessage");
@@ -982,17 +906,14 @@ fn prepare_app_ingest(
 /// Peeling, MLS decryption, validation, and normalized-row persistence for an
 /// inbound application message.
 fn bench_app_message_ingest(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("ingest_app_message");
     group.warm_up_time(std::time::Duration::from_millis(200));
     group.measurement_time(std::time::Duration::from_millis(300));
     group.sample_size(10);
     group.bench_function("current profile", |b| {
         b.iter_batched(
-            || prepare_app_ingest(&rt),
-            |(mut bob, message)| rt.block_on(bob.ingest(message)).expect("ingest succeeds"),
+            prepare_app_ingest,
+            |(mut bob, message)| bob.ingest(message).expect("ingest succeeds"),
             BatchSize::PerIteration,
         );
     });
@@ -1000,7 +921,6 @@ fn bench_app_message_ingest(c: &mut Criterion) {
 }
 
 fn prepare_rejoin_with_history(
-    rt: &tokio::runtime::Runtime,
     retained_commits: usize,
 ) -> (
     Engine<SqliteAccountStorage>,
@@ -1011,26 +931,25 @@ fn prepare_rejoin_with_history(
     let bob_storage = SqliteAccountStorage::in_memory().unwrap();
     let mut bob = build_client_with_storage(b"bench-bob-rejoin", bob_storage.clone());
     let bob_id = bob.self_id().clone();
-    let bob_kp = rt
-        .block_on(bob.fresh_key_package())
+    let bob_kp = bob
+        .fresh_key_package()
         .expect("mint initial bob key package");
-    let (group_id, create) = rt
-        .block_on(alice.create_group(create_request(vec![bob_kp])))
+    let (group_id, create) = alice
+        .create_group(create_request(vec![bob_kp]))
         .expect("create_group succeeds");
     let SendResult::FoundingGroupCreated { welcomes } = create else {
         panic!("expected FoundingGroupCreated");
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
     let unsealed = raw_unseal(&welcome);
-    rt.block_on(bob.join_welcome(welcome, unsealed))
+    bob.join_welcome(welcome, unsealed)
         .expect("initial join succeeds");
 
     // Build real canonical history on both peers. These commits become the
     // rows and retained checkpoints that the rejoin path must reconcile.
     for sequence in 0..retained_commits {
-        let commit = update_group_data(rt, &mut alice, &group_id, sequence);
-        rt.block_on(bob.ingest(commit))
-            .expect("bob ingests retained commit");
+        let commit = update_group_data(&mut alice, &group_id, sequence);
+        bob.ingest(commit).expect("bob ingests retained commit");
         bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
             .expect("retained commit converges");
     }
@@ -1043,28 +962,25 @@ fn prepare_rejoin_with_history(
         "fixture must retain the requested canonical history"
     );
 
-    let removal = rt
-        .block_on(alice.send(SendIntent::RemoveMembers {
+    let removal = alice
+        .send(SendIntent::RemoveMembers {
             group_id: group_id.clone(),
             members: vec![bob_id],
-        }))
+        })
         .expect("remove succeeds");
-    let removal_commit = confirm_group_evolution(rt, &mut alice, removal);
-    rt.block_on(bob.ingest(removal_commit))
-        .expect("bob ingests removal");
+    let removal_commit = confirm_group_evolution(&mut alice, removal);
+    bob.ingest(removal_commit).expect("bob ingests removal");
     bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .expect("removal converges");
 
-    let rejoin_kp = rt
-        .block_on(bob.fresh_key_package())
-        .expect("mint rejoin key package");
-    let rejoin = rt
-        .block_on(alice.send(SendIntent::Invite {
+    let rejoin_kp = bob.fresh_key_package().expect("mint rejoin key package");
+    let rejoin = alice
+        .send(SendIntent::Invite {
             group_id,
             key_packages: vec![rejoin_kp],
 
             initial_admins: vec![],
-        }))
+        })
         .expect("re-invite succeeds");
     let SendResult::GroupEvolution {
         welcomes, pending, ..
@@ -1074,7 +990,8 @@ fn prepare_rejoin_with_history(
     };
     let welcome = seal_and_bind(&mut alice, &welcomes).remove(0);
     let unsealed = raw_unseal(&welcome);
-    rt.block_on(alice.confirm_published(pending))
+    alice
+        .confirm_published(pending)
         .expect("confirm re-invite succeeds");
     (bob, welcome, unsealed)
 }
@@ -1083,9 +1000,6 @@ fn prepare_rejoin_with_history(
 /// retained by the joining device. Fixture construction is excluded from the
 /// timed interval; only the second `join_welcome` call is measured.
 fn bench_rejoin_welcome_with_history(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("rejoin_welcome_with_history");
     group.warm_up_time(std::time::Duration::from_millis(200));
     group.measurement_time(std::time::Duration::from_millis(300));
@@ -1095,9 +1009,9 @@ fn bench_rejoin_welcome_with_history(c: &mut Criterion) {
             BenchmarkId::from_parameter(format!("{retained_commits} retained commits")),
             |b| {
                 b.iter_batched(
-                    || prepare_rejoin_with_history(&rt, retained_commits),
+                    || prepare_rejoin_with_history(retained_commits),
                     |(mut bob, welcome, unsealed)| {
-                        rt.block_on(bob.join_welcome(welcome, unsealed))
+                        bob.join_welcome(welcome, unsealed)
                             .expect("rejoin succeeds")
                     },
                     BatchSize::PerIteration,
@@ -1109,17 +1023,16 @@ fn bench_rejoin_welcome_with_history(c: &mut Criterion) {
 }
 
 fn prepare_canonical_advance(
-    rt: &tokio::runtime::Runtime,
     retained_commits: usize,
 ) -> (Engine<SqliteAccountStorage>, GroupId, usize) {
     let storage = SqliteAccountStorage::in_memory().unwrap();
     let mut alice = build_client_with_storage(b"bench-alice-canonical-advance", storage.clone());
-    let (group_id, create) = rt
-        .block_on(alice.create_group(create_request(vec![])))
+    let (group_id, create) = alice
+        .create_group(create_request(vec![]))
         .expect("create_group succeeds");
     assert!(matches!(create, SendResult::FoundingGroupCreated { .. }));
     for sequence in 0..retained_commits {
-        update_group_data(rt, &mut alice, &group_id, sequence);
+        update_group_data(&mut alice, &group_id, sequence);
     }
     assert!(
         storage
@@ -1136,9 +1049,6 @@ fn prepare_canonical_advance(
 /// depths. The setup commits are real state advances but are excluded from the
 /// timed interval.
 fn bench_canonical_advance_with_history(c: &mut Criterion) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("bench runtime");
     let mut group = c.benchmark_group("canonical_advance_with_history");
     group.warm_up_time(std::time::Duration::from_millis(200));
     group.measurement_time(std::time::Duration::from_millis(300));
@@ -1148,9 +1058,9 @@ fn bench_canonical_advance_with_history(c: &mut Criterion) {
             BenchmarkId::from_parameter(format!("{retained_commits} retained commits")),
             |b| {
                 b.iter_batched(
-                    || prepare_canonical_advance(&rt, retained_commits),
+                    || prepare_canonical_advance(retained_commits),
                     |(mut alice, group_id, sequence)| {
-                        update_group_data(&rt, &mut alice, &group_id, sequence)
+                        update_group_data(&mut alice, &group_id, sequence)
                     },
                     BatchSize::PerIteration,
                 );

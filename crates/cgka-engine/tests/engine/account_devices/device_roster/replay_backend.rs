@@ -42,8 +42,8 @@ fn protocol_rows(sql: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         .collect()
 }
 
-#[tokio::test]
-async fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
+#[test]
+fn roster_departure_backend_read_failure_retains_public_apply_for_retry() {
     let dir = tempfile::tempdir().unwrap();
     let phone_path = dir.path().join("phone.sqlite");
     let laptop_path = dir.path().join("laptop.sqlite");
@@ -73,8 +73,7 @@ async fn roster_departure_backend_read_failure_retains_public_apply_for_retry() 
         // without a leaf.
         &roster(&[(1, "Phone"), (2, "Watch"), (3, "Laptop")]),
         &mut [&mut laptop],
-    )
-    .await;
+    );
     // Founding helper explicitly settles at 1_000_000. Keep the actual clock
     // beyond that boundary before opening the next real collecting pass.
     clock.advance_ms(2_000_000);
@@ -85,8 +84,7 @@ async fn roster_departure_backend_read_failure_retains_public_apply_for_retry() 
         &mut phone,
         roster_update(&gid, vec![DeviceRosterOperationV1::RemoveDevice(slot(2))]),
         &gid,
-    )
-    .await;
+    );
     let source_sql = observer(&phone_path, &phone_key);
     let group_key =
         serde_json::to_vec(&openmls::group::GroupId::from_slice(gid.as_slice())).unwrap();
@@ -99,7 +97,7 @@ async fn roster_departure_backend_read_failure_retains_public_apply_for_retry() 
         .unwrap();
     drop(source_sql);
     assert!(matches!(
-        laptop.engine.ingest(commit.clone()).await.unwrap(),
+        laptop.engine.ingest(commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert_eq!(laptop.engine.epoch(&gid).unwrap(), source_epoch);

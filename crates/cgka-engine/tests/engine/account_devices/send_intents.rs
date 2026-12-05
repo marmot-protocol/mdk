@@ -51,12 +51,8 @@ impl Untouched {
 
 /// `device`'s KeyPackage for a device of `account` that advertises nothing
 /// beyond the defaults, so it misses account-devices.
-async fn key_package_without_account_devices(account: &[u8]) -> KeyPackage {
-    device(account, false)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap()
+fn key_package_without_account_devices(account: &[u8]) -> KeyPackage {
+    device(account, false).engine.fresh_key_package().unwrap()
 }
 
 /// Put an Add of `kp` in `device`'s OpenMLS proposal store, where a replayed
@@ -74,15 +70,11 @@ pub(super) fn store_pending_add(device: &Device, gid: &GroupId, kp: &KeyPackage)
 /// carries its own proposals by value and nothing else, and the pending
 /// proposal stays where it was while the Commit is staged, after its publish
 /// fails, and after a refused intent.
-#[tokio::test]
-async fn own_account_intents_leave_pending_proposals_alone() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn own_account_intents_leave_pending_proposals_alone() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
-    let dave_kp = chat_device(b"dave")
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let dave_kp = chat_device(b"dave").engine.fresh_key_package().unwrap();
     store_pending_add(&m.bob, &gid, &dave_kp);
     assert_eq!(pending_proposals(&m.bob, &gid), 1);
 
@@ -92,8 +84,7 @@ async fn own_account_intents_leave_pending_proposals_alone() {
         (add_own_devices(&gid, vec![laptop_kp]), 1, 0),
         (remove_own_devices(&gid, vec![sibling]), 0, 1),
     ] {
-        let SendResult::GroupEvolution { pending, .. } = m.bob.engine.send(intent).await.unwrap()
-        else {
+        let SendResult::GroupEvolution { pending, .. } = m.bob.engine.send(intent).unwrap() else {
             panic!("expected GroupEvolution")
         };
         let group = load_group(&m.bob, &gid);
@@ -109,7 +100,7 @@ async fn own_account_intents_leave_pending_proposals_alone() {
         assert_eq!(staged.queued_proposals().count(), adds + removes);
         assert_eq!(pending_proposals(&m.bob, &gid), 1);
 
-        m.bob.engine.publish_failed(pending).await.unwrap();
+        m.bob.engine.publish_failed(pending).unwrap();
         assert!(load_group(&m.bob, &gid).pending_commit().is_none());
         assert_eq!(pending_proposals(&m.bob, &gid), 1);
     }
@@ -117,8 +108,7 @@ async fn own_account_intents_leave_pending_proposals_alone() {
     assert_refused(
         m.bob
             .engine
-            .send(add_own_devices(&gid, vec![unnamed(dave_kp)]))
-            .await,
+            .send(add_own_devices(&gid, vec![unnamed(dave_kp)])),
         "belongs to another account",
     );
     assert_eq!(pending_proposals(&m.bob, &gid), 1);
@@ -127,9 +117,9 @@ async fn own_account_intents_leave_pending_proposals_alone() {
 /// While each Commit's publish is pending, `members()` shows bob's devices as
 /// the Commit leaves them, each added device included although it shares
 /// bob's account. A failed publish puts them back.
-#[tokio::test]
-async fn members_show_a_pending_own_account_commit_until_its_publish_fails() {
-    let (mut m, mut new) = siblings(2).await;
+#[test]
+fn members_show_a_pending_own_account_commit_until_its_publish_fails() {
+    let (mut m, mut new) = siblings(2);
     let gid = m.gid.clone();
     let bob_id = m.bob.engine.self_id();
     let bob_devices = |device: &Device| {
@@ -171,12 +161,11 @@ async fn members_show_a_pending_own_account_commit_until_its_publish_fails() {
         ),
         (remove_own_devices(&gid, vec![sibling]), without_sibling),
     ] {
-        let SendResult::GroupEvolution { pending, .. } = m.bob.engine.send(intent).await.unwrap()
-        else {
+        let SendResult::GroupEvolution { pending, .. } = m.bob.engine.send(intent).unwrap() else {
             panic!("expected GroupEvolution")
         };
         assert_eq!(bob_devices(&m.bob), pending_devices);
-        m.bob.engine.publish_failed(pending).await.unwrap();
+        m.bob.engine.publish_failed(pending).unwrap();
         assert_eq!(bob_devices(&m.bob), before);
     }
 }
@@ -185,9 +174,9 @@ async fn members_show_a_pending_own_account_commit_until_its_publish_fails() {
 /// Commit is `ordinary` in bob's stamp and in every receiver's replay; the
 /// other members and bob's siblings accept it, the new device joins through
 /// its sibling Welcome, and the removed device sees its removal.
-#[tokio::test]
-async fn own_account_intents_reach_every_member_and_sibling() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn own_account_intents_reach_every_member_and_sibling() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let bob_id = m.bob.engine.self_id();
     let bob_leaves = |device: &Device| {
@@ -210,12 +199,11 @@ async fn own_account_intents_reach_every_member_and_sibling() {
         .bob
         .engine
         .send(add_own_devices(&gid, vec![laptop_kp]))
-        .await
         .unwrap()
     else {
         panic!("expected GroupEvolution")
     };
-    m.bob.engine.confirm_published(pending).await.unwrap();
+    m.bob.engine.confirm_published(pending).unwrap();
     let add = route_to_group(&msg, &gid);
     assert_priorities(
         &m.bob,
@@ -223,86 +211,76 @@ async fn own_account_intents_reach_every_member_and_sibling() {
         &mut [&mut m.alice, &mut m.bob_sibling, &mut m.carol],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
+    );
     assert!(welcomes.is_empty(), "{welcomes:?}");
     let [welcome] = &owed(&m.bob)[..] else {
         panic!("one sibling Welcome per added KeyPackage")
     };
-    assert_joins_from(&mut laptop, welcome, &gid, &m.bob).await;
+    assert_joins_from(&mut laptop, welcome, &gid, &m.bob);
     assert_eq!(bob_leaves(&m.alice), 3);
 
     let sibling = signature_key(&m.bob_sibling, &gid);
-    let remove = send_commit(&mut m.bob, remove_own_devices(&gid, vec![sibling]), &gid).await;
+    let remove = send_commit(&mut m.bob, remove_own_devices(&gid, vec![sibling]), &gid);
     assert_priorities(
         &m.bob,
         &remove,
         &mut [&mut m.alice, &mut m.carol, &mut laptop],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
-    assert_accepted(&mut m.bob_sibling, &remove, &gid).await;
+    );
+    assert_accepted(&mut m.bob_sibling, &remove, &gid);
     assert!(m.bob_sibling.engine.group_record(&gid).unwrap().removed);
     assert_eq!(bob_leaves(&m.alice), 2);
     assert_eq!(bob_leaves(&m.bob), 2);
 }
 
 /// An admin's own-device intent is same-account too, and `ordinary`.
-#[tokio::test]
-async fn an_admins_own_account_intent_is_ordinary() {
-    let (alice, mut new, _) = tagged_devices(b"alice", 1).await;
-    let mut m = routed_members(alice, chat_device(b"bob")).await;
+#[test]
+fn an_admins_own_account_intent_is_ordinary() {
+    let (alice, mut new, _) = tagged_devices(b"alice", 1);
+    let mut m = routed_members(alice, chat_device(b"bob"));
     let gid = m.gid.clone();
     let kp = handed(&mut new[0], slot(2), slot(1));
-    let add = send_commit(&mut m.alice, add_own_devices(&gid, vec![kp]), &gid).await;
+    let add = send_commit(&mut m.alice, add_own_devices(&gid, vec![kp]), &gid);
     assert_priorities(
         &m.alice,
         &add,
         &mut [&mut m.bob, &mut m.bob_sibling, &mut m.carol],
         &gid,
         CommitOrderingPriority::Ordinary,
-    )
-    .await;
+    );
 }
 
 /// Every request the classifier would not call same-account is refused
 /// before anything is recorded or published, and leaves the committer's group
 /// as it was. Afterwards a valid intent still goes through, so no refusal
 /// left a staged Commit behind.
-#[tokio::test]
-async fn own_account_intents_refuse_what_is_not_same_account() {
+#[test]
+fn own_account_intents_refuse_what_is_not_same_account() {
     // Without the requirement, for a non-admin and an admin alike.
-    let mut m = members(false).await;
+    let mut m = members(false);
     let gid = m.gid.clone();
     let before = Untouched::of(&m.bob, &gid);
-    let bob_kp = new_sibling_key_package(&mut m.bob, b"bob").await;
+    let bob_kp = new_sibling_key_package(&mut m.bob, b"bob");
     assert_not_required(
         m.bob
             .engine
-            .send(add_own_devices(&gid, vec![unnamed(bob_kp)]))
-            .await,
+            .send(add_own_devices(&gid, vec![unnamed(bob_kp)])),
     );
     let sibling = signature_key(&m.bob_sibling, &gid);
-    assert_not_required(
-        m.bob
-            .engine
-            .send(remove_own_devices(&gid, vec![sibling]))
-            .await,
-    );
+    assert_not_required(m.bob.engine.send(remove_own_devices(&gid, vec![sibling])));
     assert_eq!(Untouched::of(&m.bob, &gid), before);
     let before = Untouched::of(&m.alice, &gid);
-    let alice_kp = new_sibling_key_package(&mut m.alice, b"alice").await;
+    let alice_kp = new_sibling_key_package(&mut m.alice, b"alice");
     assert_not_required(
         m.alice
             .engine
-            .send(add_own_devices(&gid, vec![unnamed(alice_kp)]))
-            .await,
+            .send(add_own_devices(&gid, vec![unnamed(alice_kp)])),
     );
     assert_eq!(Untouched::of(&m.alice, &gid), before);
 
     // With it.
-    let mut m = members(true).await;
+    let mut m = members(true);
     let gid = m.gid.clone();
     let before = Untouched::of(&m.bob, &gid);
     for (intent, reason) in [
@@ -315,14 +293,10 @@ async fn own_account_intents_refuse_what_is_not_same_account() {
             "removing own account devices requires at least one device",
         ),
     ] {
-        assert_other_error(m.bob.engine.send(intent).await, reason);
+        assert_other_error(m.bob.engine.send(intent), reason);
         assert_eq!(Untouched::of(&m.bob, &gid), before);
     }
-    let dave_kp = device(b"dave", true)
-        .engine
-        .fresh_key_package()
-        .await
-        .unwrap();
+    let dave_kp = device(b"dave", true).engine.fresh_key_package().unwrap();
     let unknown_key = vec![0x5c; 32];
     for (intent, reason) in [
         (
@@ -333,7 +307,7 @@ async fn own_account_intents_refuse_what_is_not_same_account() {
             add_own_devices(
                 &gid,
                 vec![
-                    unnamed(new_sibling_key_package(&mut m.bob, b"bob").await),
+                    unnamed(new_sibling_key_package(&mut m.bob, b"bob")),
                     unnamed(dave_kp.clone()),
                 ],
             ),
@@ -352,15 +326,14 @@ async fn own_account_intents_refuse_what_is_not_same_account() {
             "no current leaf",
         ),
     ] {
-        assert_refused(m.bob.engine.send(intent).await, reason);
+        assert_refused(m.bob.engine.send(intent), reason);
         assert_eq!(Untouched::of(&m.bob, &gid), before);
     }
-    let missing = key_package_without_account_devices(b"bob").await;
+    let missing = key_package_without_account_devices(b"bob");
     let refused = m
         .bob
         .engine
-        .send(add_own_devices(&gid, vec![unnamed(missing)]))
-        .await;
+        .send(add_own_devices(&gid, vec![unnamed(missing)]));
     assert!(
         matches!(
             refused,
@@ -371,20 +344,20 @@ async fn own_account_intents_refuse_what_is_not_same_account() {
     assert_eq!(Untouched::of(&m.bob, &gid), before);
 
     let sibling = signature_key(&m.bob_sibling, &gid);
-    let remove = send_commit(&mut m.bob, remove_own_devices(&gid, vec![sibling]), &gid).await;
-    assert_accepted(&mut m.alice, &remove, &gid).await;
+    let remove = send_commit(&mut m.bob, remove_own_devices(&gid, vec![sibling]), &gid);
+    assert_accepted(&mut m.alice, &remove, &gid);
 }
 
 /// Restart keeps the publish lifecycle's rules: a staged same-account Add is
 /// rolled back at open like an Invite, and a staged same-account Remove is
 /// kept like any removal-bearing Commit.
-#[tokio::test]
-async fn restart_treats_own_account_intents_like_invites_and_removals() {
-    let (mut m, mut new) = siblings(1).await;
+#[test]
+fn restart_treats_own_account_intents_like_invites_and_removals() {
+    let (mut m, mut new) = siblings(1);
     let gid = m.gid.clone();
     let epoch = m.bob.engine.epoch(&gid).unwrap();
     let kp = handed(&mut new[0], slot(2), slot(1));
-    let staged = m.bob.engine.send(add_own_devices(&gid, vec![kp])).await;
+    let staged = m.bob.engine.send(add_own_devices(&gid, vec![kp]));
     assert!(matches!(staged, Ok(SendResult::GroupEvolution { .. })));
     assert_eq!(m.bob.engine.members(&gid).unwrap().len(), 5);
     let mut bob = restart(m.bob, b"bob");
@@ -401,10 +374,7 @@ async fn restart_treats_own_account_intents_like_invites_and_removals() {
     assert_eq!(bob.engine.members(&gid).unwrap().len(), 4);
 
     let sibling = signature_key(&m.bob_sibling, &gid);
-    let staged = bob
-        .engine
-        .send(remove_own_devices(&gid, vec![sibling]))
-        .await;
+    let staged = bob.engine.send(remove_own_devices(&gid, vec![sibling]));
     assert!(matches!(staged, Ok(SendResult::GroupEvolution { .. })));
     assert_eq!(bob.engine.members(&gid).unwrap().len(), 3);
     let bob = restart(bob, b"bob");
@@ -439,7 +409,7 @@ pub(super) fn queue(device: &Device, gid: &GroupId, id: &[u8], intent: SendInten
 
 /// carol's self-update, which every other member receives as ordinary
 /// inbound input.
-async fn inbound_self_update(m: &mut Members) -> TransportMessage {
+fn inbound_self_update(m: &mut Members) -> TransportMessage {
     let gid = m.gid.clone();
     send_commit(
         &mut m.carol,
@@ -448,14 +418,13 @@ async fn inbound_self_update(m: &mut Members) -> TransportMessage {
         },
         &gid,
     )
-    .await
 }
 
 /// Settle one pass on `receiver` from `first`, queue `intents`, then buffer
 /// `second`. Returns whether the completed pass still holds its fairness
 /// slot, which keeps `second` out of a new pass until the slot's one
 /// preparation attempt.
-async fn holds_the_slot(
+fn holds_the_slot(
     receiver: &mut Device,
     gid: &GroupId,
     first: TransportMessage,
@@ -493,32 +462,37 @@ async fn holds_the_slot(
 /// With inbound input waiting, a queued same-account intent gets the one
 /// preparation attempt after a pass settles in `Stable`, as an admin intent
 /// does, and inbound input proceeds after it.
-#[tokio::test]
-async fn a_queued_same_account_intent_gets_the_fairness_attempt() {
+#[test]
+fn a_queued_same_account_intent_gets_the_fairness_attempt() {
     for removes in [true, false] {
-        let (mut m, mut new) = siblings(1).await;
+        let (mut m, mut new) = siblings(1);
         let gid = m.gid.clone();
-        let first = inbound_self_update(&mut m).await;
-        let second = inbound_self_update(&mut m).await;
+        let first = inbound_self_update(&mut m);
+        let second = inbound_self_update(&mut m);
         let intent = if removes {
             remove_own_devices(&gid, vec![signature_key(&m.bob_sibling, &gid)])
         } else {
             add_own_devices(&gid, vec![handed(&mut new[0], slot(2), slot(1))])
         };
-        assert!(holds_the_slot(&mut m.bob, &gid, first, second, vec![intent]).await);
+        assert!(holds_the_slot(
+            &mut m.bob,
+            &gid,
+            first,
+            second,
+            vec![intent]
+        ));
 
         let drained = m
             .bob
             .engine
             .converge_and_drain_queued_outbound_intents(&gid, 1_000_200)
-            .await
             .unwrap();
         let [SendResult::GroupEvolution { msg, pending, .. }] = &drained[..] else {
             panic!("expected the same-account attempt, got {drained:?}")
         };
         let consumed = m.bob.storage.convergence_pass(&gid).unwrap().unwrap();
         assert!(!consumed.fairness_slot_available);
-        m.bob.engine.confirm_published(*pending).await.unwrap();
+        m.bob.engine.confirm_published(*pending).unwrap();
         assert_eq!(
             stamped_priority(&m.bob, &route_to_group(msg, &gid)),
             CommitOrderingPriority::Ordinary
@@ -528,14 +502,14 @@ async fn a_queued_same_account_intent_gets_the_fairness_attempt() {
 
 /// A queued self-update or Leave never holds the slot, in a group that
 /// requires account-devices or not.
-#[tokio::test]
-async fn self_updates_and_leaves_never_hold_the_fairness_slot() {
+#[test]
+fn self_updates_and_leaves_never_hold_the_fairness_slot() {
     for require in [true, false] {
         for leave in [false, true] {
-            let mut m = members(require).await;
+            let mut m = members(require);
             let gid = m.gid.clone();
-            let first = inbound_self_update(&mut m).await;
-            let second = inbound_self_update(&mut m).await;
+            let first = inbound_self_update(&mut m);
+            let second = inbound_self_update(&mut m);
             let intent = if leave {
                 SendIntent::Leave {
                     group_id: gid.clone(),
@@ -545,7 +519,13 @@ async fn self_updates_and_leaves_never_hold_the_fairness_slot() {
                     group_id: gid.clone(),
                 }
             };
-            assert!(!holds_the_slot(&mut m.bob, &gid, first, second, vec![intent]).await);
+            assert!(!holds_the_slot(
+                &mut m.bob,
+                &gid,
+                first,
+                second,
+                vec![intent]
+            ));
         }
     }
 }
@@ -555,23 +535,20 @@ async fn self_updates_and_leaves_never_hold_the_fairness_slot() {
 /// admin intent gets the slot exactly as it would alone, and preparing it
 /// later refuses it with the requirement's typed error and retires it
 /// (mdk#2694).
-#[tokio::test]
-async fn without_account_devices_a_same_account_intent_takes_no_fairness_attempt() {
-    let mut m = members(false).await;
+#[test]
+fn without_account_devices_a_same_account_intent_takes_no_fairness_attempt() {
+    let mut m = members(false);
     let gid = m.gid.clone();
-    let first = inbound_self_update(&mut m).await;
-    let second = inbound_self_update(&mut m).await;
-    let own_device = new_sibling_key_package(&mut m.alice, b"alice").await;
-    assert!(
-        !holds_the_slot(
-            &mut m.alice,
-            &gid,
-            first,
-            second,
-            vec![add_own_devices(&gid, vec![unnamed(own_device)])]
-        )
-        .await
-    );
+    let first = inbound_self_update(&mut m);
+    let second = inbound_self_update(&mut m);
+    let own_device = new_sibling_key_package(&mut m.alice, b"alice");
+    assert!(!holds_the_slot(
+        &mut m.alice,
+        &gid,
+        first,
+        second,
+        vec![add_own_devices(&gid, vec![unnamed(own_device)])]
+    ));
     m.alice
         .engine
         .converge_stored_openmls_messages_at(&gid, 2_000_000)
@@ -581,7 +558,6 @@ async fn without_account_devices_a_same_account_intent_takes_no_fairness_attempt
         .alice
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 2_000_100)
-        .await
         .unwrap();
     assert!(prepared.is_empty(), "{prepared:?}");
     let refusals = m
@@ -615,31 +591,27 @@ async fn without_account_devices_a_same_account_intent_takes_no_fairness_attempt
             .is_empty()
     );
 
-    let mut m = members(false).await;
+    let mut m = members(false);
     let gid = m.gid.clone();
-    let first = inbound_self_update(&mut m).await;
-    let second = inbound_self_update(&mut m).await;
-    let own_device = new_sibling_key_package(&mut m.alice, b"alice").await;
+    let first = inbound_self_update(&mut m);
+    let second = inbound_self_update(&mut m);
+    let own_device = new_sibling_key_package(&mut m.alice, b"alice");
     let rename = SendIntent::UpdateGroupData {
         group_id: gid.clone(),
         name: Some("held for one attempt".into()),
         description: None,
     };
-    assert!(
-        holds_the_slot(
-            &mut m.alice,
-            &gid,
-            first,
-            second,
-            vec![add_own_devices(&gid, vec![unnamed(own_device)]), rename]
-        )
-        .await
-    );
+    assert!(holds_the_slot(
+        &mut m.alice,
+        &gid,
+        first,
+        second,
+        vec![add_own_devices(&gid, vec![unnamed(own_device)]), rename]
+    ));
     let drained = m
         .alice
         .engine
         .converge_and_drain_queued_outbound_intents(&gid, 1_000_200)
-        .await
         .unwrap();
     let [SendResult::GroupEvolution { .. }] = &drained[..] else {
         panic!("expected the admin attempt, got {drained:?}")
@@ -660,11 +632,11 @@ async fn without_account_devices_a_same_account_intent_takes_no_fairness_attempt
 /// A refused queued same-account Add is retired and announced once, and the
 /// self-update behind it drains (mdk#2694). Specific sibling-admission
 /// refusals belong to `sibling_welcomes.rs`; this owns queue progress.
-#[tokio::test]
-async fn a_refused_queued_same_account_add_does_not_block_the_next_intent() {
-    let mut m = members(true).await;
+#[test]
+fn a_refused_queued_same_account_add_does_not_block_the_next_intent() {
+    let mut m = members(true);
     let gid = m.gid.clone();
-    let key_package = m.bob_sibling.engine.fresh_key_package().await.unwrap();
+    let key_package = m.bob_sibling.engine.fresh_key_package().unwrap();
     queue(
         &m.bob,
         &gid,
@@ -684,7 +656,6 @@ async fn a_refused_queued_same_account_add_does_not_block_the_next_intent() {
             m.bob
                 .engine
                 .converge_and_drain_queued_outbound_intents(&gid, 3_000_000 + pass)
-                .await
                 .expect("a refused queued intent must not fail the drain"),
         );
         refusals.extend(

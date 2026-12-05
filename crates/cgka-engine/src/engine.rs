@@ -15,7 +15,6 @@ use crate::identity::Identity;
 pub use crate::own_account_devices::{OwedSiblingWelcome, SiblingWelcomeResendOutcome};
 use crate::provider::{EngineCrypto, new_crypto};
 use crate::queued_intent_refusal::QueuedIntentRetirement;
-use async_trait::async_trait;
 use cgka_traits::OutboundFanout;
 use cgka_traits::app_components::{
     AppComponentId, AppComponentSet, DeviceRosterV1, DeviceTagClaim, default_group_components,
@@ -246,11 +245,8 @@ pub struct PendingInboxIngest<'msg> {
     recorder: Weak<dyn ForensicRecorder>,
 }
 
-/// Holds the engine for one local operation and keeps its audit context as
-/// [`Engine::current_audit_context`] while it does. Dropping the scope clears
-/// the context on every exit, including a future dropped mid-await, so a
-/// cancelled operation cannot lend its context to later rows that carry none
-/// of their own. The operation calls the engine through the scope.
+/// Keeps the audit context installed for one local operation. Dropping the
+/// scope clears it on every exit so no later operation inherits the context.
 struct OperationAuditScope<'a, S: StorageProvider> {
     engine: &'a mut Engine<S>,
 }
@@ -506,8 +502,8 @@ pub struct Engine<S: StorageProvider> {
     /// [`OperationAuditScope`] around their `do_*` call so the secondary rows
     /// those emit (e.g. `message_state_changed`, `group_context`) inherit the
     /// operation's `human_action` instead of landing context-free. `None`
-    /// outside a human-initiated operation, including after one is dropped
-    /// mid-await.
+    /// outside a human-initiated operation. The scope clears it on return
+    /// or unwind.
     pub(crate) current_audit_context: Option<AuditEventContext>,
 
     /// Stored groups that failed session-open hydration and were skipped so the
@@ -741,9 +737,9 @@ impl<S: StorageProvider> EngineBuilder<S> {
     /// duration metrics. Defaults to [`SystemMonotonicClock`].
     ///
     /// Convergence scheduling stays on [`Self::convergence_clock`], and
-    /// KeyPackage lifetimes on the system clock OpenMLS reads. A foreground
-    /// deferred-peel row is still cut off by a real timer, set to what this
-    /// clock says is left of the foreground budget.
+    /// KeyPackage lifetimes on the system clock OpenMLS reads. Foreground
+    /// deferred peels check this clock's budget between rows; a row that
+    /// starts runs to completion.
     pub fn monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
         self.monotonic = clock;
         self
@@ -1576,7 +1572,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Confirm MLS and persist the matching fanout's terminal MLS edge in the
     /// same backend transaction.
-    pub async fn confirm_published_fanout(
+    pub fn confirm_published_fanout(
         &mut self,
         pending: PendingStateRef,
         fanout: &mut OutboundFanout,
@@ -1586,7 +1582,6 @@ impl<S: StorageProvider> Engine<S> {
         }
         self.pending_group_id(pending)?;
         self.do_confirm_published_with_fanout(pending, Some(fanout))
-            .await
     }
 
     /// Roll back MLS and persist the matching all-failed fanout edge in the
@@ -1595,7 +1590,7 @@ impl<S: StorageProvider> Engine<S> {
     /// (mdk#2332).
     ///
     /// [`RollbackPass::Later`]: crate::publish::RollbackPass::Later
-    pub async fn publish_failed_fanout(
+    pub fn publish_failed_fanout(
         &mut self,
         pending: PendingStateRef,
         fanout: &mut OutboundFanout,
@@ -1614,7 +1609,6 @@ impl<S: StorageProvider> Engine<S> {
                 reason: "refused",
             }),
         )
-        .await
     }
 
     /// Whether `pending` is the commit of a queued invite that the drain
@@ -1665,7 +1659,7 @@ impl<S: StorageProvider> Engine<S> {
     /// recorded as not delivered (mdk#2332).
     ///
     /// [`RollbackPass::Later`]: crate::publish::RollbackPass::Later
-    pub async fn publish_refused_as_too_large(
+    pub fn publish_refused_as_too_large(
         &mut self,
         pending: PendingStateRef,
         fanout: Option<&mut OutboundFanout>,
@@ -1695,7 +1689,6 @@ impl<S: StorageProvider> Engine<S> {
                 reason: refusal.privacy_safe_kind(),
             }),
         )
-        .await
     }
 
     /// Roll back a pending commit that never reached a relay and was given up
@@ -1710,7 +1703,7 @@ impl<S: StorageProvider> Engine<S> {
     /// names, are recorded as not delivered (mdk#2332).
     ///
     /// [`RollbackPass::Later`]: crate::publish::RollbackPass::Later
-    pub async fn publish_not_delivered(
+    pub fn publish_not_delivered(
         &mut self,
         pending: PendingStateRef,
         fanout: &mut OutboundFanout,
@@ -1734,7 +1727,6 @@ impl<S: StorageProvider> Engine<S> {
                 reason: "not_delivered",
             }),
         )
-        .await
     }
 
     pub fn drain_valid_proposal_groups(&mut self) -> Vec<GroupId> {
@@ -1767,29 +1759,26 @@ impl<S: StorageProvider> Engine<S> {
     /// [`IngestOutcome::InboxSealed`] records no ingest rows here. Use
     /// [`Self::begin_ingest_with_audit_context`] to keep the provenance of an
     /// inbox delivery through unsealing.
-    pub async fn ingest_with_audit_context(
+    pub fn ingest_with_audit_context(
         &mut self,
         msg: &TransportMessage,
         transport_context: Option<marmot_forensics::AuditTransportContext>,
     ) -> Result<IngestOutcome, EngineError> {
         let context = self.ingest_audit_context(transport_context);
         self.audited_ingest(msg, context, IngestEntry::Unrecorded, None)
-            .await
             .map(AuditedIngest::into_outcome)
     }
 
     /// Ingest a borrowed delivery or return its continuation if it needs
     /// unsealing. The caller retains the original message and can start other
     /// deliveries before finishing this one.
-    pub async fn begin_ingest_with_audit_context<'msg>(
+    pub fn begin_ingest_with_audit_context<'msg>(
         &mut self,
         msg: &'msg TransportMessage,
         transport_context: Option<marmot_forensics::AuditTransportContext>,
     ) -> Result<AuditedIngest<'msg>, EngineError> {
         let context = self.ingest_audit_context(transport_context);
-        let result = self
-            .audited_ingest(msg, context, IngestEntry::Unrecorded, None)
-            .await?;
+        let result = self.audited_ingest(msg, context, IngestEntry::Unrecorded, None)?;
         if let AuditedIngest::InboxSealed(pending) = &result {
             self.record_ingest_entry(pending.msg, &pending.context);
         }
@@ -1799,7 +1788,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Finish an audited inbox delivery on the engine that started it, with
     /// the caller's unseal result. This consumes the continuation and records
     /// the outcome under the delivery's original audit context.
-    pub async fn ingest_unsealed_with_audit_context(
+    pub fn ingest_unsealed_with_audit_context(
         &mut self,
         pending: PendingInboxIngest<'_>,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
@@ -1816,7 +1805,6 @@ impl<S: StorageProvider> Engine<S> {
             IngestEntry::Recorded,
             Some(unsealed),
         )
-        .await
         .map(AuditedIngest::into_outcome)
     }
 
@@ -1839,7 +1827,7 @@ impl<S: StorageProvider> Engine<S> {
     /// Record the entry and outcome unless the engine needs the caller to
     /// unseal the delivery first. In that case the audited split API writes
     /// the entry when it returns the continuation.
-    async fn audited_ingest<'msg>(
+    fn audited_ingest<'msg>(
         &mut self,
         msg: &'msg TransportMessage,
         mut context: AuditEventContext,
@@ -1864,7 +1852,7 @@ impl<S: StorageProvider> Engine<S> {
         if record_entry && !replay && !inbox_preflight {
             self.record_ingest_entry(msg, &context);
         }
-        let result = self.do_ingest(msg, recorded, unsealed).await;
+        let result = self.do_ingest(msg, recorded, unsealed);
         if matches!(&result, Ok(IngestOutcome::InboxSealed)) {
             return Ok(AuditedIngest::InboxSealed(PendingInboxIngest {
                 msg,
@@ -1932,13 +1920,12 @@ impl<S: StorageProvider> Engine<S> {
         );
     }
 
-    pub async fn send_with_audit_context(
+    pub fn send_with_audit_context(
         &mut self,
         intent: SendIntent,
         context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
         self.accept_send_with_audit_context(intent, context, SendAcceptance::Prepare)
-            .await
     }
 
     /// Send a group change the host asked for (mdk#2332). It is sent as
@@ -1946,13 +1933,13 @@ impl<S: StorageProvider> Engine<S> {
     /// also noted as the host's, by the intent's stable kind, until it
     /// resolves ([`Self::host_change_kind`]). A queued change is named by its
     /// queued intent instead.
-    pub async fn send_host_change_with_audit_context(
+    pub fn send_host_change_with_audit_context(
         &mut self,
         intent: SendIntent,
         context: Option<AuditEventContext>,
     ) -> Result<SendResult, EngineError> {
         let intent_kind = crate::audit_helpers::send_intent_kind_str(&intent);
-        let result = self.send_with_audit_context(intent, context).await?;
+        let result = self.send_with_audit_context(intent, context)?;
         if let SendResult::GroupEvolution { pending, .. } = &result
             && let Some(group_id) = self.epoch_manager.group_for_pending(*pending)
         {
@@ -1971,7 +1958,7 @@ impl<S: StorageProvider> Engine<S> {
             .map(|(_, intent_kind)| *intent_kind)
     }
 
-    pub async fn queue_app_message_with_audit_context(
+    pub fn queue_app_message_with_audit_context(
         &mut self,
         group_id: GroupId,
         payload: Vec<u8>,
@@ -1988,10 +1975,9 @@ impl<S: StorageProvider> Engine<S> {
             context,
             SendAcceptance::QueueAppMessage,
         )
-        .await
     }
 
-    async fn accept_send_with_audit_context(
+    fn accept_send_with_audit_context(
         &mut self,
         intent: SendIntent,
         context: Option<AuditEventContext>,
@@ -2020,7 +2006,7 @@ impl<S: StorageProvider> Engine<S> {
         let result = {
             let mut engine = OperationAuditScope::enter(self, context.clone());
             match acceptance {
-                SendAcceptance::Prepare => engine.do_send(intent).await,
+                SendAcceptance::Prepare => engine.do_send(intent),
                 SendAcceptance::QueueAppMessage => {
                     let SendIntent::AppMessage {
                         group_id,
@@ -2070,7 +2056,7 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
-    pub async fn create_group_with_audit_context(
+    pub fn create_group_with_audit_context(
         &mut self,
         req: CreateGroupRequest,
         context: Option<AuditEventContext>,
@@ -2081,13 +2067,12 @@ impl<S: StorageProvider> Engine<S> {
             None,
             context,
         )
-        .await
     }
 
     /// `welcome_check` judges the founders' Welcomes before anything is
     /// written; a Welcome it finds too large refuses the create with
     /// [`EngineError::EventTooLarge`] (mdk#2334).
-    pub async fn create_group_with_optional_app_components_and_audit_context(
+    pub fn create_group_with_optional_app_components_and_audit_context(
         &mut self,
         req: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
@@ -2102,7 +2087,6 @@ impl<S: StorageProvider> Engine<S> {
             welcome_check,
             context,
         )
-        .await
     }
 
     /// Create a chat with private KeyPackages authenticated by the trusted device group.
@@ -2113,7 +2097,7 @@ impl<S: StorageProvider> Engine<S> {
     /// `welcome_check` judges the ordinary founders' Welcomes, never the
     /// siblings', as for
     /// [`Self::create_group_with_optional_app_components_and_audit_context`].
-    pub async fn create_group_with_siblings_and_audit_context(
+    pub fn create_group_with_siblings_and_audit_context(
         &mut self,
         req: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
@@ -2129,7 +2113,6 @@ impl<S: StorageProvider> Engine<S> {
             welcome_check,
             context,
         )
-        .await
     }
 
     /// Create a group under `group_id`, chosen by the host before the group
@@ -2143,7 +2126,7 @@ impl<S: StorageProvider> Engine<S> {
     /// founds a device group with no member. Otherwise this fails before
     /// anything is written. The founding Welcomes are never published from
     /// `welcome_deliver_until` on, the end of the new device's wait (D40).
-    pub async fn create_group_with_chosen_id_and_audit_context(
+    pub fn create_group_with_chosen_id_and_audit_context(
         &mut self,
         req: CreateGroupRequest,
         group_id: GroupId,
@@ -2157,10 +2140,9 @@ impl<S: StorageProvider> Engine<S> {
             welcome_deliver_until,
         };
         self.create_group_audited(req, Vec::new(), Vec::new(), Some(chosen), None, context)
-            .await
     }
 
-    async fn create_group_audited(
+    fn create_group_audited(
         &mut self,
         req: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
@@ -2187,15 +2169,13 @@ impl<S: StorageProvider> Engine<S> {
         // The outcome rows below stay inside the scope: the trailing
         // `group_context` row carries no context of its own and inherits it.
         let mut engine = OperationAuditScope::enter(self, context.clone());
-        let result = engine
-            .do_create_group(
-                req,
-                optional_app_components,
-                siblings,
-                chosen,
-                welcome_check,
-            )
-            .await;
+        let result = engine.do_create_group(
+            req,
+            optional_app_components,
+            siblings,
+            chosen,
+            welcome_check,
+        );
         match &result {
             Ok((group_id, send_result)) => {
                 let mut outcome_context = context.clone();
@@ -6163,21 +6143,18 @@ impl<S: StorageProvider> Engine<S> {
 // Trait methods stay thin: validate the trait boundary, then delegate to
 // the module that owns the behavior.
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
-    async fn ingest(&mut self, msg: TransportMessage) -> Result<IngestOutcome, EngineError> {
-        self.ingest_with_audit_context(&msg, None).await
+    fn ingest(&mut self, msg: TransportMessage) -> Result<IngestOutcome, EngineError> {
+        self.ingest_with_audit_context(&msg, None)
     }
 
-    async fn ingest_unsealed(
+    fn ingest_unsealed(
         &mut self,
         msg: TransportMessage,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
     ) -> Result<IngestOutcome, EngineError> {
         let context = self.ingest_audit_context(None);
         self.audited_ingest(&msg, context, IngestEntry::Unrecorded, Some(unsealed))
-            .await
             .map(AuditedIngest::into_outcome)
     }
 
@@ -6223,24 +6200,20 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
             .map_err(|error| EngineError::Backend(format!("load convergence cutoff: {error}")))
     }
 
-    async fn send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
-        self.send_with_audit_context(intent, None).await
+    fn send(&mut self, intent: SendIntent) -> Result<SendResult, EngineError> {
+        self.send_with_audit_context(intent, None)
     }
 
-    async fn queue_app_message(
+    fn queue_app_message(
         &mut self,
         group_id: GroupId,
         payload: Vec<u8>,
     ) -> Result<SendResult, EngineError> {
         self.queue_app_message_with_audit_context(group_id, payload, None, None)
-            .await
     }
 
-    async fn advance_convergence(
-        &mut self,
-        group_id: &GroupId,
-    ) -> Result<Vec<SendResult>, EngineError> {
-        self.advance_convergence_and_drain_queued(group_id).await
+    fn advance_convergence(&mut self, group_id: &GroupId) -> Result<Vec<SendResult>, EngineError> {
+        self.advance_convergence_and_drain_queued(group_id)
     }
 
     fn confirm_queued_outbound_intent(&mut self, intent_id: &MessageId) -> Result<(), EngineError> {
@@ -6251,25 +6224,22 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         self.retry_regenerated_queued_intent(group_id, intent_id);
     }
 
-    async fn confirm_published(
-        &mut self,
-        pending: PendingStateRef,
-    ) -> Result<GroupEvent, EngineError> {
-        self.do_confirm_published(pending).await
+    fn confirm_published(&mut self, pending: PendingStateRef) -> Result<GroupEvent, EngineError> {
+        self.do_confirm_published(pending)
     }
 
-    async fn publish_failed(&mut self, pending: PendingStateRef) -> Result<(), EngineError> {
-        self.do_publish_failed(pending).await
+    fn publish_failed(&mut self, pending: PendingStateRef) -> Result<(), EngineError> {
+        self.do_publish_failed(pending)
     }
 
-    async fn create_group(
+    fn create_group(
         &mut self,
         req: CreateGroupRequest,
     ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_with_audit_context(req, None).await
+        self.create_group_with_audit_context(req, None)
     }
 
-    async fn create_group_with_optional_app_components(
+    fn create_group_with_optional_app_components(
         &mut self,
         req: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
@@ -6280,10 +6250,9 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
             None,
             None,
         )
-        .await
     }
 
-    async fn join_welcome(
+    fn join_welcome(
         &mut self,
         welcome_msg: TransportMessage,
         unsealed: cgka_traits::ingest::PeeledMessage,
@@ -6294,7 +6263,6 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
             (unsealed, content_id),
             crate::group_lifecycle::WelcomeRoute::Delivery,
         )
-        .await
     }
 
     fn feature_status(
@@ -6321,12 +6289,12 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         self.do_upgradeable_capabilities(group_id)
     }
 
-    async fn upgrade_group_capabilities(
+    fn upgrade_group_capabilities(
         &mut self,
         group_id: &GroupId,
     ) -> Result<SendResult, EngineError> {
         self.ensure_group_live(group_id)?;
-        self.do_upgrade_group_capabilities(group_id).await
+        self.do_upgrade_group_capabilities(group_id)
     }
 
     fn group_context(&self, group_id: &GroupId) -> Result<Box<dyn GroupContext + '_>, EngineError> {
@@ -6525,11 +6493,11 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
             .delete_device_group_welcome_expectation(group_id)?)
     }
 
-    async fn fresh_key_package(&mut self) -> Result<KeyPackage, EngineError> {
+    fn fresh_key_package(&mut self) -> Result<KeyPackage, EngineError> {
         self.do_fresh_key_package()
     }
 
-    async fn delete_key_package(&mut self, key_package: &KeyPackage) -> Result<(), EngineError> {
+    fn delete_key_package(&mut self, key_package: &KeyPackage) -> Result<(), EngineError> {
         self.do_delete_key_package(key_package)
     }
 }

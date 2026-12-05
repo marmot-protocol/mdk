@@ -59,7 +59,7 @@ impl<S: StorageProvider> Drop for PreparingEvolutionGuard<S> {
 }
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_send_self_update(
+    pub(crate) fn do_send_self_update(
         &mut self,
         group_id: GroupId,
     ) -> Result<SendResult, EngineError> {

@@ -1118,7 +1118,7 @@ fn ring_oldest_raw_id(handle: &SqliteAccountStorage, group_id: &GroupId) -> Mess
 }
 
 /// One more commit from `alice`, routed for group ingestion.
-async fn next_routed_commit(
+fn next_routed_commit(
     alice: &mut cgka_engine::Engine<SqliteAccountStorage>,
     group_id: &GroupId,
 ) -> TransportMessage {
@@ -1126,11 +1126,10 @@ async fn next_routed_commit(
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1151,8 +1150,8 @@ async fn next_routed_commit(
 /// crash or a failing insert leaves the device having DELETED a raced commit to
 /// make room for a message it never kept — a net loss of exactly the evidence
 /// the ring exists to hold.
-#[tokio::test]
-async fn a_failed_ring_insert_rolls_back_the_room_it_made() {
+#[test]
+fn a_failed_ring_insert_rolls_back_the_room_it_made() {
     let insert_fault = LeaveWriteFault::default();
     let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
@@ -1168,7 +1167,7 @@ async fn a_failed_ring_insert_rolls_back_the_room_it_made() {
         insert_fault.clone(),
     );
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "ring-insert".into(),
@@ -1178,28 +1177,26 @@ async fn a_failed_ring_insert_rolls_back_the_room_it_made() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.remove(0)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     let removal = match alice
         .send(SendIntent::RemoveMembers {
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1211,7 +1208,6 @@ async fn a_failed_ring_insert_rolls_back_the_room_it_made() {
         },
         ..removal
     })
-    .await
     .unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .unwrap();
@@ -1219,17 +1215,17 @@ async fn a_failed_ring_insert_rolls_back_the_room_it_made() {
     assert!(bob_handle.get_group(&group_id).unwrap().removed);
 
     while ring_raw_rows(&bob_handle, &group_id) < REMOVED_RING_BOUND {
-        let routed = next_routed_commit(&mut alice, &group_id).await;
-        bob.ingest(routed).await.unwrap();
+        let routed = next_routed_commit(&mut alice, &group_id);
+        bob.ingest(routed).unwrap();
     }
     let oldest = ring_oldest_raw_id(&bob_handle, &group_id);
 
     // The ring is full, so this delivery owes an eviction before its insert.
     // The insert fails.
-    let overflow = next_routed_commit(&mut alice, &group_id).await;
+    let overflow = next_routed_commit(&mut alice, &group_id);
     let overflow_id = overflow.id.clone();
     insert_fault.arm_on_write(1);
-    let result = bob.ingest(overflow).await;
+    let result = bob.ingest(overflow);
     assert!(
         matches!(
             &result,
@@ -1287,8 +1283,8 @@ async fn a_failed_ring_insert_rolls_back_the_room_it_made() {
 /// oldest row cannot be released, the new message is not retained, so the bound
 /// is hard even under a persistently failing journal, and the refusal is still
 /// `Removed`. Once the journal accepts again, eviction and retention resume.
-#[tokio::test]
-async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
+#[test]
+fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
     let release_fault = LeaveWriteFault::default();
     let mut alice = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
@@ -1304,7 +1300,7 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         LeaveWriteFault::default(),
     );
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "ring-evict".into(),
@@ -1314,28 +1310,26 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.remove(0)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     let removal = match alice
         .send(SendIntent::RemoveMembers {
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1347,7 +1341,6 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         },
         ..removal
     })
-    .await
     .unwrap();
     bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
         .unwrap();
@@ -1385,11 +1378,10 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         {
             SendResult::GroupEvolution { msg, pending, .. } => {
-                alice.confirm_published(pending).await.unwrap();
+                alice.confirm_published(pending).unwrap();
                 msg
             }
             other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1400,7 +1392,7 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
             },
             ..commit
         };
-        bob.ingest(routed).await.unwrap();
+        bob.ingest(routed).unwrap();
     }
     assert_eq!(raw_rows(&bob_handle), REMOVED_RING_BOUND);
     let oldest = oldest_raw_id();
@@ -1411,11 +1403,10 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1429,7 +1420,6 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
             },
             ..overflow
         })
-        .await
         .expect("a failed eviction must not fail the ingest");
     assert!(
         matches!(
@@ -1466,11 +1456,10 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap()
         {
             SendResult::GroupEvolution { msg, pending, .. } => {
-                alice.confirm_published(pending).await.unwrap();
+                alice.confirm_published(pending).unwrap();
                 msg
             }
             other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1482,7 +1471,6 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
             },
             ..dropped
         })
-        .await
         .unwrap();
     }
     assert_eq!(
@@ -1496,11 +1484,10 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -1512,7 +1499,6 @@ async fn a_failed_ring_eviction_drops_the_new_message_and_keeps_the_bound() {
         },
         ..retry
     })
-    .await
     .unwrap();
     assert!(
         matches!(bob_handle.get_message(&oldest), Err(StorageError::NotFound)),
@@ -1615,7 +1601,7 @@ fn build_selfremove_client(identity: &[u8]) -> cgka_engine::Engine<SqliteAccount
     )
 }
 
-async fn setup_leave_fault_case(
+fn setup_leave_fault_case(
     identity: &[u8],
     fault: LeaveWriteFault,
     peeler: Box<dyn TransportPeeler>,
@@ -1626,7 +1612,7 @@ async fn setup_leave_fault_case(
 ) {
     let mut alice = build_selfremove_client(b"alice-leave-write-atomic");
     let (mut bob, bob_storage) = build_leave_write_fault_client(identity, fault, peeler);
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "leave write atomicity".into(),
@@ -1636,39 +1622,36 @@ async fn setup_leave_fault_case(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.remove(0)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
     (bob, bob_storage, group_id)
 }
 
 /// The proposal row, durable leave request, and distinct content marker are one
 /// transaction. A fault at any write leaves both durable and hot leave state
 /// untouched, and the same epoch remains retryable after reopening.
-#[tokio::test]
-async fn leave_persistence_failure_rolls_back_every_transactional_write() {
+#[test]
+fn leave_persistence_failure_rolls_back_every_transactional_write() {
     for fail_on_write in 1..=3 {
         let identity = format!("bob-leave-write-{fail_on_write}");
         let fault = LeaveWriteFault::default();
         let (mut bob, bob_storage, group_id) =
-            setup_leave_fault_case(identity.as_bytes(), fault.clone(), Box::new(MockPeeler)).await;
+            setup_leave_fault_case(identity.as_bytes(), fault.clone(), Box::new(MockPeeler));
         let epoch = bob.epoch(&group_id).unwrap();
         let rows_before = bob_storage.list_messages(&group_id, EpochId(0)).unwrap();
 
         fault.arm_on_write(fail_on_write);
-        let failed = bob
-            .send(SendIntent::Leave {
-                group_id: group_id.clone(),
-            })
-            .await;
+        let failed = bob.send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        });
         assert!(
             matches!(failed, Err(EngineError::Storage(StorageError::Busy(_)))),
             "write {fail_on_write} must surface its storage fault, got {failed:?}"
@@ -1691,11 +1674,9 @@ async fn leave_persistence_failure_rolls_back_every_transactional_write() {
             build_selfremove_client_on_storage(identity.as_bytes(), bob_storage.clone());
         reopened.hydrate_all_stored_groups().unwrap();
         assert_eq!(reopened.epoch(&group_id).unwrap(), epoch);
-        let retry = reopened
-            .send(SendIntent::Leave {
-                group_id: group_id.clone(),
-            })
-            .await;
+        let retry = reopened.send(SendIntent::Leave {
+            group_id: group_id.clone(),
+        });
         assert!(
             matches!(retry, Ok(SendResult::Proposal { .. })),
             "write {fail_on_write} must leave the same epoch retryable, got {retry:?}"
@@ -1705,15 +1686,14 @@ async fn leave_persistence_failure_rolls_back_every_transactional_write() {
 
 /// When the transport id already equals the content-derived id, persistence
 /// writes one proposal row rather than trying to insert a duplicate marker.
-#[tokio::test]
-async fn leave_persistence_skips_duplicate_content_marker_write() {
+#[test]
+fn leave_persistence_skips_duplicate_content_marker_write() {
     let fault = LeaveWriteFault::default();
     let (mut bob, bob_storage, group_id) = setup_leave_fault_case(
         b"bob-leave-content-id",
         fault.clone(),
         Box::new(ContentIdPeeler),
-    )
-    .await;
+    );
     let rows_before = bob_storage.list_messages(&group_id, EpochId(0)).unwrap();
 
     fault.arm_on_write(3);
@@ -1721,7 +1701,6 @@ async fn leave_persistence_skips_duplicate_content_marker_write() {
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::Proposal { msg } => msg,
@@ -1749,14 +1728,14 @@ async fn leave_persistence_skips_duplicate_content_marker_write() {
 /// A backend failure after OpenMLS consumes the joining KeyPackage must roll
 /// the complete Welcome attempt back. The identical transport object remains
 /// retryable and no terminal ingress marker may escape the failed attempt.
-#[tokio::test]
-async fn welcome_record_failure_restores_key_package_for_retry() {
+#[test]
+fn welcome_record_failure_restores_key_package_for_retry() {
     let mut alice = build_selfremove_client(b"alice-welcome-atomic");
     let fault = PutGroupFault::default();
     let (mut bob, bob_storage) =
         build_fault_selfremove_client(b"bob-welcome-atomic", fault.clone());
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "welcome atomicity".into(),
@@ -1766,7 +1745,6 @@ async fn welcome_record_failure_restores_key_package_for_retry() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let (pending, welcome) = match create {
         SendResult::GroupCreated { pending, welcomes } => {
@@ -1774,11 +1752,10 @@ async fn welcome_record_failure_restores_key_package_for_retry() {
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     fault.arm(1);
     let failed = join_raw(&mut bob, welcome.clone())
-        .await
         .expect_err("injected group-record write must fail the join");
     assert!(
         matches!(failed, EngineError::Storage(StorageError::Busy(_))),
@@ -1797,7 +1774,6 @@ async fn welcome_record_failure_restores_key_package_for_retry() {
     );
 
     let joined = join_raw(&mut bob, welcome.clone())
-        .await
         .expect("the identical Welcome must succeed after the transient fault");
     assert_eq!(joined, group_id);
     assert!(
@@ -1810,8 +1786,8 @@ async fn welcome_record_failure_restores_key_package_for_retry() {
 /// record (mdk#333): the record stays at the pre-stage epoch with all members,
 /// no orphaned pending publish or leaked snapshot survives, and the group
 /// keeps the original departure scheduled for an automatic retry (#3185).
-#[tokio::test]
-async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
+#[test]
+fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
     let fault = PutGroupFault::default();
     let clock = cgka_engine::ManualConvergenceClock::new(1_000_000, 1_700_000_000_000);
     let (mut alice, handle) = build_counted_fault_selfremove_client(
@@ -1824,8 +1800,8 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
     let mut carol = build_selfremove_client(b"carol-aca");
     let bob_member_id = bob.self_id();
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: "aca".into(),
@@ -1835,17 +1811,16 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let welcome_for_bob = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.remove(0)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome_for_bob).await.unwrap();
+    join_raw(&mut bob, welcome_for_bob).unwrap();
     assert_eq!(alice.epoch(&group_id).unwrap(), EpochId(1));
     assert_eq!(alice.members(&group_id).unwrap().len(), 3);
 
@@ -1855,7 +1830,6 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     {
         SendResult::Proposal { msg } => msg,
@@ -1867,7 +1841,7 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
         },
         ..proposal
     };
-    let outcome = alice.ingest(routed).await.unwrap();
+    let outcome = alice.ingest(routed).unwrap();
     assert!(matches!(outcome, IngestOutcome::Processed));
     assert!(alice.drain_auto_publish().is_empty());
     let delay = alice
@@ -1885,7 +1859,7 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
     // record projection's `put_group` after its sent artifacts are written
     // in the same transaction, before `begin_pending`.
     fault.arm(1);
-    let staged = alice.advance_convergence(&group_id).await;
+    let staged = alice.advance_convergence(&group_id);
     assert!(
         matches!(
             &staged,
@@ -1932,13 +1906,7 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
         alice.drain_pending_convergence_groups().contains(&group_id),
         "the host must be notified that the original departure still needs work"
     );
-    assert!(
-        alice
-            .advance_convergence(&group_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(alice.advance_convergence(&group_id).unwrap().is_empty());
     let mut publications = alice.drain_auto_publish();
     assert_eq!(
         publications.len(),
@@ -1946,7 +1914,7 @@ async fn auto_commit_record_write_failure_leaves_no_torn_group_record() {
         "retry must stage the original departure"
     );
     let publication = publications.remove(0);
-    alice.confirm_published(publication.pending).await.unwrap();
+    alice.confirm_published(publication.pending).unwrap();
     assert_eq!(
         alice
             .scheduled_self_remove_auto_commit_delay_ms(&group_id)
@@ -1973,7 +1941,7 @@ struct ConcurrentInviteFork {
     group_id: GroupId,
 }
 
-async fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
+fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
     let alice_fault = PutGroupFault::default();
     let bob_fault = PutGroupFault::default();
     let alice_snapshots = ApplySnapshotCounter::default();
@@ -1995,7 +1963,7 @@ async fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
 
     // Alice and bob are co-admins at epoch 1, so both can publish a privileged
     // invite commit from the same epoch.
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: label.into(),
@@ -2005,28 +1973,26 @@ async fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.remove(0)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Concurrent invites at epoch 1: neither admin has seen the other's commit.
-    let david_kp = david.fresh_key_package().await.unwrap();
-    let eve_kp = eve.fresh_key_package().await.unwrap();
+    let david_kp = david.fresh_key_package().unwrap();
+    let eve_kp = eve.fresh_key_package().unwrap();
     let alice_invite = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![david_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let bob_invite = bob
         .send(SendIntent::Invite {
@@ -2034,18 +2000,17 @@ async fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
             key_packages: vec![eve_kp],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let alice_commit = match alice_invite {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
     let bob_commit = match bob_invite {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            bob.confirm_published(pending).await.unwrap();
+            bob.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -2105,8 +2070,8 @@ async fn concurrent_invite_fork(label: &str) -> ConcurrentInviteFork {
 /// pass (the fault is transient) must still reorg the loser onto the winning
 /// branch, after which redelivery is a plain duplicate — never a `Buffered`
 /// promise of a replay that would never come.
-#[tokio::test]
-async fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
+#[test]
+fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
     let ConcurrentInviteFork {
         mut loser,
         loser_handle,
@@ -2114,8 +2079,8 @@ async fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
         routed_winner,
         group_id,
         ..
-    } = concurrent_invite_fork("mirror").await;
-    let ingested = loser.ingest(routed_winner.clone()).await.unwrap();
+    } = concurrent_invite_fork("mirror");
+    let ingested = loser.ingest(routed_winner.clone()).unwrap();
     assert!(
         matches!(ingested, IngestOutcome::Buffered { .. }),
         "the winning rival must enter convergence, got {ingested:?}"
@@ -2180,7 +2145,7 @@ async fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
 
     // With the winner applied, redelivery is a plain duplicate — not a
     // `Buffered` promise of a replay that would never come.
-    let redelivered = loser.ingest(routed_winner).await;
+    let redelivered = loser.ingest(routed_winner);
     assert!(
         matches!(
             redelivered,
@@ -2198,8 +2163,8 @@ async fn inbound_apply_record_mirror_failure_does_not_split_epoch_state() {
 /// usable: the caller commits its own work, the abandoned apply's writes stay
 /// undone, and the engine reloads the restored MLS state instead of reusing a
 /// group object cached during the apply.
-#[tokio::test]
-async fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_snapshot() {
+#[test]
+fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_full_snapshot() {
     let ConcurrentInviteFork {
         mut loser,
         loser_handle,
@@ -2207,8 +2172,8 @@ async fn failed_canonical_apply_rolls_back_inside_a_committing_caller_without_a_
         loser_apply_snapshots,
         routed_winner,
         group_id,
-    } = concurrent_invite_fork("savepoint").await;
-    let ingested = loser.ingest(routed_winner.clone()).await.unwrap();
+    } = concurrent_invite_fork("savepoint");
+    let ingested = loser.ingest(routed_winner.clone()).unwrap();
     assert!(
         matches!(ingested, IngestOutcome::Buffered { .. }),
         "the winning rival must enter convergence, got {ingested:?}"
@@ -2312,7 +2277,7 @@ fn plant_legacy_full_anchor(handle: &SqliteAccountStorage, group_id: &GroupId, e
     handle.release_group_snapshot(group_id, live).unwrap();
 }
 
-async fn send_chat<S: StorageProvider + 'static>(
+fn send_chat<S: StorageProvider + 'static>(
     engine: &mut cgka_engine::Engine<S>,
     group_id: &GroupId,
     text: &str,
@@ -2334,7 +2299,6 @@ async fn send_chat<S: StorageProvider + 'static>(
             expected_epoch: None,
             only_to_members: None,
         })
-        .await
         .unwrap()
     {
         SendResult::ApplicationMessage { msg, .. } => TransportMessage {
@@ -2347,7 +2311,7 @@ async fn send_chat<S: StorageProvider + 'static>(
     }
 }
 
-async fn published_invite<S: StorageProvider + 'static>(
+fn published_invite<S: StorageProvider + 'static>(
     engine: &mut cgka_engine::Engine<S>,
     group_id: &GroupId,
     invitee: cgka_traits::engine::KeyPackage,
@@ -2358,11 +2322,10 @@ async fn published_invite<S: StorageProvider + 'static>(
             key_packages: vec![invitee],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            engine.confirm_published(pending).await.unwrap();
+            engine.confirm_published(pending).unwrap();
             msg
         }
         other => panic!("expected GroupEvolution, got {other:?}"),
@@ -2389,10 +2352,10 @@ fn pending_message_ids(handle: &SqliteAccountStorage) -> Vec<MessageId> {
 /// output (its only durable copy until the app projects it), and a row or
 /// queued intent removed after the capture stays removed. Both the SQLite
 /// rewind and the generic one that puts the live rows back must hold this.
-#[tokio::test]
-async fn reorg_onto_a_legacy_full_anchor_keeps_live_records() {
-    reorg_onto_a_legacy_full_anchor("sqlite", sqlite_reorg_side, None).await;
-    reorg_onto_a_legacy_full_anchor("generic", generic_reorg_side, None).await;
+#[test]
+fn reorg_onto_a_legacy_full_anchor_keeps_live_records() {
+    reorg_onto_a_legacy_full_anchor("sqlite", sqlite_reorg_side, None);
+    reorg_onto_a_legacy_full_anchor("generic", generic_reorg_side, None);
 }
 
 /// A probe that reads the anchor holds only its snapshot guard, which puts
@@ -2400,30 +2363,29 @@ async fn reorg_onto_a_legacy_full_anchor_keeps_live_records() {
 /// through the generic rewind, after its full rollback has deleted the late
 /// application's pending output, the rewind must undo itself as one unit:
 /// the output stays durable for a restart, and the retried pass reorgs.
-#[tokio::test]
-async fn a_failed_generic_rewind_keeps_pending_app_output() {
+#[test]
+fn a_failed_generic_rewind_keeps_pending_app_output() {
     let fault = LeaveWriteFault::default();
     let sides = fault.clone();
     reorg_onto_a_legacy_full_anchor(
         "generic-faulted",
         move |id: &[u8]| build_leave_write_fault_client(id, sides.clone(), Box::new(MockPeeler)),
         Some(&fault),
-    )
-    .await;
+    );
 }
 
 /// The generic rewind must put back the complete pending app output when a
 /// legacy full snapshot removes its source row. Native SQLite produces the
 /// output before the delegating provider exists, and this call has no outer
 /// probe or transaction that could undo or conceal its committed result.
-#[tokio::test]
-async fn generic_rewind_puts_back_complete_pending_application_output() {
+#[test]
+fn generic_rewind_puts_back_complete_pending_application_output() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
 
     let (mut alice, _) = sqlite_reorg_side(b"alice-generic-pending-output");
     let (mut bob, handle) = sqlite_reorg_side(b"bob-generic-pending-output");
     let sender = alice.self_id();
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "generic pending output".into(),
@@ -2433,14 +2395,13 @@ async fn generic_rewind_puts_back_complete_pending_application_output() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("expected GroupCreated");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     bob.drain_events();
 
     let snapshot = "test-generic-pending-output-anchor";
@@ -2454,10 +2415,10 @@ async fn generic_rewind_puts_back_complete_pending_application_output() {
     )
     .encode()
     .unwrap();
-    let chat = send_chat(&mut alice, &group_id, "after the full snapshot").await;
+    let chat = send_chat(&mut alice, &group_id, "after the full snapshot");
     let message_id = MessageId::new(hex::decode(content_hex(&chat)).unwrap());
     assert!(matches!(
-        bob.ingest(chat).await.unwrap(),
+        bob.ingest(chat).unwrap(),
         IngestOutcome::Processed
     ));
     let expected_output = bob
@@ -2530,7 +2491,7 @@ async fn generic_rewind_puts_back_complete_pending_application_output() {
 /// Fork two co-admins at epoch 1 and reorg the loser onto a legacy full
 /// anchor of epoch 1. With `fault_first_put`, the loser's first convergence
 /// attempt fails at its first `put_message` and the retry settles.
-async fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
+fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     label: &str,
     build: impl Fn(&[u8]) -> (cgka_engine::Engine<S>, SqliteAccountStorage),
     fault_first_put: Option<&LeaveWriteFault>,
@@ -2542,7 +2503,7 @@ async fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     let mut david = build_selfremove_client(format!("david-{label}").as_bytes());
     let mut eve = build_selfremove_client(format!("eve-{label}").as_bytes());
 
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, create) = alice
         .create_group(CreateGroupRequest {
             name: label.into(),
@@ -2552,26 +2513,25 @@ async fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
             app_components: vec![],
             initial_admins: vec![bob.self_id()],
         })
-        .await
         .unwrap();
     let welcome = match create {
         SendResult::GroupCreated { pending, welcomes } => {
             let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             welcomes.remove(0)
         }
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    join_raw(&mut bob, welcome).await.unwrap();
+    join_raw(&mut bob, welcome).unwrap();
 
     // Each co-admin sends an application at epoch 1, then commits an invite
     // from epoch 1 without seeing the other's commit.
-    let alice_app = send_chat(&mut alice, &group_id, "alice at epoch 1").await;
-    let bob_app = send_chat(&mut bob, &group_id, "bob at epoch 1").await;
-    let david_kp = david.fresh_key_package().await.unwrap();
-    let eve_kp = eve.fresh_key_package().await.unwrap();
-    let alice_commit = published_invite(&mut alice, &group_id, david_kp).await;
-    let bob_commit = published_invite(&mut bob, &group_id, eve_kp).await;
+    let alice_app = send_chat(&mut alice, &group_id, "alice at epoch 1");
+    let bob_app = send_chat(&mut bob, &group_id, "bob at epoch 1");
+    let david_kp = david.fresh_key_package().unwrap();
+    let eve_kp = eve.fresh_key_package().unwrap();
+    let alice_commit = published_invite(&mut alice, &group_id, david_kp);
+    let bob_commit = published_invite(&mut bob, &group_id, eve_kp);
     let ordering_key = |committer: MemberId, commit: &TransportMessage| {
         CommitOrderingKey::from_commit_bytes(
             EpochId(1),
@@ -2627,7 +2587,7 @@ async fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
     // on both branches, so the reorg keeps it delivered.
     let late_app = MessageId::new(hex::decode(content_hex(&winner_app)).unwrap());
     assert!(matches!(
-        loser.ingest(winner_app).await.unwrap(),
+        loser.ingest(winner_app).unwrap(),
         IngestOutcome::Processed
     ));
     assert!(pending_message_ids(&handle).contains(&late_app));
@@ -2639,7 +2599,7 @@ async fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
         ..winner_commit
     };
     assert!(matches!(
-        loser.ingest(routed_winner.clone()).await.unwrap(),
+        loser.ingest(routed_winner.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let mut rows_before = handle
@@ -2810,8 +2770,8 @@ async fn reorg_onto_a_legacy_full_anchor<S: StorageProvider + 'static>(
 /// A profile projection failure occurs after the MLS commit is staged. It must
 /// leave pending state clear rather than retain an unowned sent Commit or
 /// a projected record that no caller can confirm or roll back (mdk#824).
-#[tokio::test]
-async fn update_group_data_record_write_failure_leaves_group_stable() {
+#[test]
+fn update_group_data_record_write_failure_leaves_group_stable() {
     let fault = PutGroupFault::default();
     let (mut alice, handle) = build_fault_selfremove_client(b"alice-ugd", fault.clone());
 
@@ -2824,24 +2784,21 @@ async fn update_group_data_record_write_failure_leaves_group_stable() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let pending = match create {
         SendResult::GroupCreated { pending, .. } => pending,
         other => panic!("expected GroupCreated, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let snapshot_baseline = handle.list_group_snapshots(&group_id).unwrap().len();
 
     let messages_before = handle.list_messages(&group_id, EpochId(0)).unwrap();
     fault.arm(1);
-    let failed = alice
-        .send(SendIntent::UpdateGroupData {
-            group_id: group_id.clone(),
-            name: Some("failed rename".into()),
-            description: None,
-        })
-        .await;
+    let failed = alice.send(SendIntent::UpdateGroupData {
+        group_id: group_id.clone(),
+        name: Some("failed rename".into()),
+        description: None,
+    });
     assert!(
         matches!(
             &failed,
@@ -2872,13 +2829,12 @@ async fn update_group_data_record_write_failure_leaves_group_stable() {
             name: Some("successful rename".into()),
             description: None,
         })
-        .await
         .expect("group must remain usable after compensation");
     let pending = match retry {
         SendResult::GroupEvolution { pending, .. } => pending,
         other => panic!("expected GroupEvolution, got {other:?}"),
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
 
     let record = handle.get_group(&group_id).unwrap();
     assert_eq!(record.name, "successful rename");
@@ -2906,7 +2862,7 @@ impl TransportPeeler for OpaquePeeler {
     }
 }
 
-async fn slow_preparation_case(
+fn slow_preparation_case(
     backlog: usize,
 ) -> (
     cgka_engine::Engine<FaultStorage>,
@@ -2948,12 +2904,11 @@ async fn slow_preparation_case(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("group creation");
     };
-    bob.confirm_published(pending).await.unwrap();
+    bob.confirm_published(pending).unwrap();
     let message = TransportMessage {
         id: MessageId::new(b"slow-preparation-opaque".to_vec()),
         payload: vec![42; 32],
@@ -2971,7 +2926,7 @@ async fn slow_preparation_case(
             ..message.clone()
         };
         assert!(matches!(
-            bob.ingest(message.clone()).await.unwrap(),
+            bob.ingest(message.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         ids.push(message.id);
@@ -2981,7 +2936,7 @@ async fn slow_preparation_case(
 
 /// A backlog of opaque rows over a group that has left `anchors` epochs
 /// behind, so every swept row is offered each retained anchor's peel context.
-async fn past_peel_backlog_case(
+fn past_peel_backlog_case(
     anchors: usize,
     backlog: usize,
 ) -> (
@@ -3025,12 +2980,11 @@ async fn past_peel_backlog_case(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("group creation");
     };
-    bob.confirm_published(pending).await.unwrap();
+    bob.confirm_published(pending).unwrap();
 
     // Each advance retains the epoch it leaves behind, so the sweep has
     // `anchors` historical peel contexts to offer every row.
@@ -3041,12 +2995,11 @@ async fn past_peel_backlog_case(
                 name: Some(format!("past peel backlog {epoch}")),
                 description: None,
             })
-            .await
             .unwrap()
         else {
             panic!("group data update");
         };
-        bob.confirm_published(pending).await.unwrap();
+        bob.confirm_published(pending).unwrap();
     }
 
     let mut ids = Vec::new();
@@ -3062,7 +3015,7 @@ async fn past_peel_backlog_case(
             },
         };
         assert!(matches!(
-            bob.ingest(message.clone()).await.unwrap(),
+            bob.ingest(message.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         ids.push(message.id);
@@ -3074,13 +3027,13 @@ async fn past_peel_backlog_case(
 /// it stays valid for the whole candidate generation. Re-deriving it per
 /// bounded slice made a long backlog pay one rewind of live state per anchor
 /// per slice.
-#[tokio::test]
-async fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice() {
+#[test]
+fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice() {
     const ANCHORS: usize = 3;
     // Deeper than two explicit-time row slices, so the generation is still
     // open after the second one and no completion convergence rewinds on its
     // own account.
-    let (mut bob, storage, group_id, ids, rewinds) = past_peel_backlog_case(ANCHORS, 200).await;
+    let (mut bob, storage, group_id, ids, rewinds) = past_peel_backlog_case(ANCHORS, 200);
     let before_sweeps = rewinds.count();
     assert_eq!(
         before_sweeps, ANCHORS,
@@ -3088,7 +3041,6 @@ async fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice()
     );
 
     bob.converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let first_slice_rewinds = rewinds.count() - before_sweeps;
     let attempts_after_first_slice = deferred_attempts(&storage, &ids);
@@ -3098,7 +3050,6 @@ async fn a_past_peel_context_is_derived_once_per_generation_not_once_per_slice()
     );
 
     bob.converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     assert!(
         deferred_attempts(&storage, &ids) > attempts_after_first_slice,
@@ -3124,8 +3075,8 @@ fn deferred_attempts(storage: &SqliteAccountStorage, ids: &[MessageId]) -> u32 {
         .sum()
 }
 
-async fn assert_slow_preparation_makes_durable_progress(metadata: bool) {
-    let (mut bob, storage, group_id, ids, delay) = slow_preparation_case(4).await;
+fn assert_slow_preparation_makes_durable_progress(metadata: bool) {
+    let (mut bob, storage, group_id, ids, delay) = slow_preparation_case(4);
     let before = deferred_attempts(&storage, &ids);
     delay.metadata_calls.store(0, Ordering::SeqCst);
     delay.graph_calls.store(0, Ordering::SeqCst);
@@ -3136,7 +3087,7 @@ async fn assert_slow_preparation_makes_durable_progress(metadata: bool) {
     };
     selected.store(600, Ordering::SeqCst);
     for _ in 0..3 {
-        bob.advance_convergence(&group_id).await.unwrap();
+        bob.advance_convergence(&group_id).unwrap();
     }
     let attempts = deferred_attempts(&storage, &ids);
     eprintln!(
@@ -3147,7 +3098,6 @@ async fn assert_slow_preparation_makes_durable_progress(metadata: bool) {
     // Positive control: identical durable work succeeds through the explicit-time
     // API. Its deterministic row allowance still applies, but it has no deadline.
     bob.advance_convergence_inputs_until_settled(&group_id, 1_000_000)
-        .await
         .unwrap();
     let control = deferred_attempts(&storage, &ids);
     assert!(
@@ -3160,40 +3110,40 @@ async fn assert_slow_preparation_makes_durable_progress(metadata: bool) {
     );
 }
 
-#[tokio::test]
-async fn slow_metadata_preparation_does_not_starve_background_retries() {
-    assert_slow_preparation_makes_durable_progress(true).await;
+#[test]
+fn slow_metadata_preparation_does_not_starve_background_retries() {
+    assert_slow_preparation_makes_durable_progress(true);
 }
 
-#[tokio::test]
-async fn slow_fingerprint_preparation_does_not_starve_background_retries() {
-    assert_slow_preparation_makes_durable_progress(false).await;
+#[test]
+fn slow_fingerprint_preparation_does_not_starve_background_retries() {
+    assert_slow_preparation_makes_durable_progress(false);
 }
 
 /// Restart/legacy normalization is a durable work unit, so a slow read must
 /// neither prevent it nor cause the same call to exceed its 64-row allowance.
-#[tokio::test]
-async fn slow_preparation_normalizes_bounded_slices_before_peeling() {
-    let (mut bob, storage, group_id, ids, delay) = slow_preparation_case(96).await;
+#[test]
+fn slow_preparation_normalizes_bounded_slices_before_peeling() {
+    let (mut bob, storage, group_id, ids, delay) = slow_preparation_case(96);
     for id in &ids {
         let mut row = storage.get_message(id).unwrap();
         row.deferred_peel = None;
         storage.put_message(&row).unwrap();
     }
     delay.metadata_ms.store(600, Ordering::SeqCst);
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     let normalized = ids
         .iter()
         .filter(|id| storage.get_message(id).unwrap().deferred_peel.is_some())
         .count();
     assert_eq!(normalized, 64, "normalization must obey the row allowance");
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     assert_eq!(
         deferred_attempts(&storage, &ids),
         0,
         "normalization consumes the expired slice"
     );
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     assert_eq!(
         deferred_attempts(&storage, &ids),
         1,
@@ -3203,8 +3153,8 @@ async fn slow_preparation_normalizes_bounded_slices_before_peeling() {
 
 /// A late group read must not publish partially reconstructed account capacity.
 #[cfg(feature = "test-policy-overrides")]
-#[tokio::test]
-async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
+#[test]
+fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     use cgka_traits::ingest::InboundResourceLimit;
     use cgka_traits::message::StoredMessagePayload;
 
@@ -3246,12 +3196,11 @@ async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("expected genuine group creation");
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         let message = TransportMessage {
             id: MessageId::new(format!("partial-account-{index}").into_bytes()),
             payload: vec![42 + index; 32],
@@ -3263,7 +3212,7 @@ async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
             },
         };
         assert!(matches!(
-            engine.ingest(message.clone()).await.unwrap(),
+            engine.ingest(message.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
         retained.push(storage.get_message(&message.id).unwrap());
@@ -3292,7 +3241,7 @@ async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     let retained_bytes: usize = retained.iter().map(|row| row.payload.len()).sum();
     let required_bytes = retained_bytes + encoded_incoming.len();
     rebuilt.set_deferred_peel_limits_for_tests(512, usize::MAX, required_bytes - 1);
-    let failed = rebuilt.ingest(incoming.clone()).await;
+    let failed = rebuilt.ingest(incoming.clone());
     assert!(
         matches!(
             &failed,
@@ -3310,7 +3259,7 @@ async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     ));
     assert!(
         matches!(
-            rebuilt.ingest(incoming.clone()).await.unwrap(),
+            rebuilt.ingest(incoming.clone()).unwrap(),
             IngestOutcome::ResourceRefused {
                 resource: InboundResourceLimit::TransportDeferredCapacity,
                 ..
@@ -3337,7 +3286,7 @@ async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
     rebuilt.set_deferred_peel_limits_for_tests(512, usize::MAX, required_bytes);
     assert!(
         matches!(
-            rebuilt.ingest(incoming.clone()).await.unwrap(),
+            rebuilt.ingest(incoming.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
         "the same input must fit at the exact complete-account byte boundary"
@@ -3353,9 +3302,9 @@ async fn deferred_account_reconstruction_retries_after_partial_scan_failure() {
 
 /// Due rows spend the one progress allowance on release, rather than being
 /// retried after expiry or all released in a single already-expired quantum.
-#[tokio::test]
-async fn slow_preparation_releases_exactly_one_expired_row() {
-    let (mut bob, storage, group_id, ids, delay) = slow_preparation_case(4).await;
+#[test]
+fn slow_preparation_releases_exactly_one_expired_row() {
+    let (mut bob, storage, group_id, ids, delay) = slow_preparation_case(4);
     for id in &ids {
         let mut row = storage.get_message(id).unwrap();
         row.deferred_peel
@@ -3365,7 +3314,7 @@ async fn slow_preparation_releases_exactly_one_expired_row() {
         storage.put_message(&row).unwrap();
     }
     delay.metadata_ms.store(600, Ordering::SeqCst);
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     let remaining = storage.list_deferred_message_metadata(&group_id).unwrap();
     assert_eq!(remaining.len(), 3);
     assert!(remaining.iter().all(|row| {
@@ -3379,14 +3328,14 @@ async fn slow_preparation_releases_exactly_one_expired_row() {
 
 /// Queued output must not turn background recovery into a four-row foreground
 /// send attempt. The frozen raw generation still completes before output drains.
-#[tokio::test]
+#[test]
 #[cfg(feature = "test-policy-overrides")]
-async fn queued_output_preserves_background_recovery_allowance() {
+fn queued_output_preserves_background_recovery_allowance() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::storage::DeferredPeelGenerationStorage;
 
     for explicit_time in [false, true] {
-        let (mut engine, storage, group_id, ids, _delay) = slow_preparation_case(96).await;
+        let (mut engine, storage, group_id, ids, _delay) = slow_preparation_case(96);
         // Keep the production four-row foreground limit. Its independent time
         // budget is enlarged only to make this row-accounting test deterministic.
         engine.set_foreground_deferred_peel_budget(5_000, 4);
@@ -3406,7 +3355,6 @@ async fn queued_output_preserves_background_recovery_allowance() {
                 expected_epoch: None,
                 only_to_members: None,
             })
-            .await
             .unwrap();
         let SendResult::Queued { intent_id, .. } = result else {
             panic!("foreground send must queue behind a partial generation");
@@ -3419,10 +3367,9 @@ async fn queued_output_preserves_background_recovery_allowance() {
         let advanced = if explicit_time {
             engine
                 .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-                .await
                 .unwrap()
         } else {
-            engine.advance_convergence(&group_id).await.unwrap()
+            engine.advance_convergence(&group_id).unwrap()
         };
         let background_attempts = deferred_attempts(&storage, &ids) - 4;
         eprintln!(
@@ -3463,7 +3410,6 @@ async fn queued_output_preserves_background_recovery_allowance() {
             drained.extend(
                 engine
                     .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001 + pass)
-                    .await
                     .unwrap(),
             );
             if !drained.is_empty() {
@@ -3486,11 +3432,7 @@ async fn queued_output_preserves_background_recovery_allowance() {
                 .is_none()
         );
         assert!(
-            engine
-                .advance_convergence(&group_id)
-                .await
-                .unwrap()
-                .is_empty(),
+            engine.advance_convergence(&group_id).unwrap().is_empty(),
             "an in-flight queued result must not regenerate twice"
         );
         engine.confirm_queued_outbound_intent(&intent_id).unwrap();
@@ -3503,7 +3445,7 @@ async fn queued_output_preserves_background_recovery_allowance() {
     }
 }
 
-async fn setup_own_intent_fault_case(
+fn setup_own_intent_fault_case(
     fault: LeaveWriteFault,
 ) -> (
     cgka_engine::Engine<FaultStorage>,
@@ -3542,19 +3484,18 @@ async fn setup_own_intent_fault_case(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = result else {
         panic!("create")
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     (engine, storage, group_id)
 }
 
-#[tokio::test]
-async fn own_intent_record_failure_releases_the_unreturned_pending_commit() {
+#[test]
+fn own_intent_record_failure_releases_the_unreturned_pending_commit() {
     let fault = LeaveWriteFault::default();
-    let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone()).await;
+    let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone());
     let epoch = engine.epoch(&group_id).unwrap();
     let intent = SendIntent::UpdateGroupData {
         group_id: group_id.clone(),
@@ -3563,7 +3504,7 @@ async fn own_intent_record_failure_releases_the_unreturned_pending_commit() {
     };
     fault.arm_on_write(1);
     assert!(matches!(
-        engine.send(intent.clone()).await,
+        engine.send(intent.clone()),
         Err(EngineError::Storage(StorageError::Busy(_)))
     ));
     assert!(
@@ -3575,22 +3516,21 @@ async fn own_intent_record_failure_releases_the_unreturned_pending_commit() {
     assert_eq!(engine.epoch(&group_id).unwrap(), epoch);
     let result = engine
         .send(intent)
-        .await
         .expect("the failed staging must remain retryable");
     let SendResult::GroupEvolution { pending, .. } = result else {
         panic!("retry stages immediately: {result:?}")
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     assert!(engine.epoch(&group_id).unwrap() > epoch);
 }
 
 /// A queued intent whose preparation fails on storage is held, not refused
 /// (mdk#2694): the drain reports the failure, the record stays queued with no
 /// refusal announced, and the next drain prepares it.
-#[tokio::test]
-async fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
+#[test]
+fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
     let fault = LeaveWriteFault::default();
-    let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone()).await;
+    let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone());
     storage
         .put_queued_outbound_intent(&QueuedOutboundIntent {
             id: MessageId::new(b"queued-held-edit".to_vec()),
@@ -3610,9 +3550,7 @@ async fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
     // commit intent, recorded after staging.
     fault.arm_on_write(1);
     assert!(matches!(
-        engine
-            .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-            .await,
+        engine.converge_and_drain_queued_outbound_intents(&group_id, 1_000_000),
         Err(EngineError::Storage(StorageError::Busy(_)))
     ));
     assert_eq!(
@@ -3632,12 +3570,11 @@ async fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
 
     let drained = engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .expect("the held intent prepares once storage recovers");
     let [SendResult::GroupEvolution { pending, .. }] = drained.as_slice() else {
         panic!("the held edit stages on the next drain: {drained:?}")
     };
-    engine.confirm_published(*pending).await.unwrap();
+    engine.confirm_published(*pending).unwrap();
     assert!(
         storage
             .list_queued_outbound_intents(&group_id)
@@ -3653,8 +3590,8 @@ async fn a_queued_intent_held_by_a_storage_failure_stays_queued() {
 /// too: the commit stays pending, the intent queued and nothing is recorded or
 /// announced, so the refusal can run again. It never leaves a rolled-back
 /// commit whose intent the next drain prepares again.
-#[tokio::test]
-async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
+#[test]
+fn a_too_large_queued_intent_is_retired_with_its_rollback() {
     use cgka_traits::{EpochState, EventSizeClass, OversizedArtifact};
 
     let termination_fault = LeaveWriteFault::default();
@@ -3690,12 +3627,11 @@ async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("create")
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     let intent_id = MessageId::new(b"queued-too-large-edit".to_vec());
     storage
         .put_queued_outbound_intent(&QueuedOutboundIntent {
@@ -3712,7 +3648,6 @@ async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
         .unwrap();
     let drained = engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let [SendResult::GroupEvolution { msg, pending, .. }] = drained.as_slice() else {
         panic!("the queued edit stages: {drained:?}")
@@ -3725,15 +3660,13 @@ async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
     for write in [1, 2] {
         termination_fault.arm_on_write(write);
         assert!(matches!(
-            engine
-                .publish_refused_as_too_large(
-                    pending,
-                    None,
-                    OversizedArtifact::Commit,
-                    EventSizeClass::Under64Kib,
-                    RollbackPass::Later,
-                )
-                .await,
+            engine.publish_refused_as_too_large(
+                pending,
+                None,
+                OversizedArtifact::Commit,
+                EventSizeClass::Under64Kib,
+                RollbackPass::Later,
+            ),
             Err(EngineError::Storage(StorageError::Busy(_)))
         ));
         assert_eq!(termination_fault.remaining(), 0);
@@ -3771,7 +3704,6 @@ async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
             EventSizeClass::Under64Kib,
             RollbackPass::Later,
         )
-        .await
         .expect("the refusal runs again once storage recovers");
     assert!(
         storage
@@ -3827,7 +3759,6 @@ async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
     assert!(
         engine
             .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-            .await
             .unwrap()
             .is_empty(),
         "the next drain prepares nothing"
@@ -3846,8 +3777,8 @@ async fn a_too_large_queued_intent_is_retired_with_its_rollback() {
 /// retirement fail with it. A storage failure inside that transaction leaves
 /// the commit, the intent and the fanout as they were. A fanout a relay may
 /// hold is never rolled back, whoever asks (mdk#1577).
-#[tokio::test]
-async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() {
+#[test]
+fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollback() {
     use cgka_traits::{
         EpochState, TransportEndpoint, TransportEndpointFailure, TransportEndpointFailureKind,
         TransportPublishRequest, TransportPublishTarget,
@@ -3887,12 +3818,11 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created else {
         panic!("create")
     };
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     let intent_id = MessageId::new(b"queued-undelivered-edit".to_vec());
     storage
         .put_queued_outbound_intent(&QueuedOutboundIntent {
@@ -3909,7 +3839,6 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
         .unwrap();
     let drained = engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     let [SendResult::GroupEvolution { msg, pending, .. }] = drained.as_slice() else {
         panic!("the queued edit stages: {drained:?}")
@@ -4004,13 +3933,11 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
     assert!(
         engine
             .publish_failed_fanout(pending, &mut exposed.clone(), RollbackPass::Later)
-            .await
             .is_err()
     );
     assert!(
         engine
             .publish_not_delivered(pending, &mut exposed, RollbackPass::Later)
-            .await
             .is_err()
     );
     assert!(still_pending(&engine));
@@ -4023,7 +3950,6 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
     assert!(
         engine
             .publish_not_delivered(pending, &mut stale, RollbackPass::Later)
-            .await
             .is_err()
     );
     assert!(
@@ -4079,9 +4005,7 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
         let mut attempt = fanout.clone();
         assert!(
             matches!(
-                engine
-                    .publish_not_delivered(pending, &mut attempt, RollbackPass::Later)
-                    .await,
+                engine.publish_not_delivered(pending, &mut attempt, RollbackPass::Later),
                 Err(EngineError::Storage(StorageError::Busy(_)))
             ),
             "{case}"
@@ -4111,7 +4035,6 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
 
     engine
         .publish_not_delivered(pending, &mut fanout, RollbackPass::Later)
-        .await
         .expect("a commit that reached no relay rolls back");
     assert!(!mls_commit_staged(&storage));
     assert_eq!(fanout.mls_state(), cgka_traits::FanoutMlsState::RolledBack);
@@ -4162,7 +4085,6 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
     assert!(
         engine
             .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-            .await
             .unwrap()
             .is_empty(),
         "the next drain prepares nothing"
@@ -4180,8 +4102,8 @@ async fn a_queued_intent_whose_commit_reached_no_relay_is_retired_with_its_rollb
 /// cannot say which intent it carries: its rollback keeps the intent, which
 /// the drain stages once more, named this time. A fanout naming an intent that
 /// is no longer queued still confirms: deleting the missing row would fail.
-#[tokio::test]
-async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
+#[test]
+fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
     use cgka_traits::{
         EpochState, EventSizeClass, OversizedArtifact, TransportEndpoint, TransportEndpointFailure,
         TransportEndpointFailureKind, TransportPublishRequest, TransportPublishTarget,
@@ -4222,12 +4144,11 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, .. } = created else {
             panic!("create")
         };
-        engine.confirm_published(pending).await.unwrap();
+        engine.confirm_published(pending).unwrap();
         let intent_id = MessageId::new(b"queued-named-edit".to_vec());
         storage
             .put_queued_outbound_intent(&QueuedOutboundIntent {
@@ -4244,7 +4165,6 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
             .unwrap();
         let drained = engine
             .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-            .await
             .unwrap();
         let [SendResult::GroupEvolution { msg, pending, .. }] = drained.as_slice() else {
             panic!("{resolution:?}: the queued edit stages: {drained:?}")
@@ -4333,7 +4253,6 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
                 fanout.abandon_unsent_targets().unwrap();
                 engine
                     .publish_not_delivered(pending, &mut fanout, RollbackPass::Later)
-                    .await
                     .unwrap();
             }
             Resolution::Confirmed | Resolution::ConfirmedAfterTheIntentWent => {
@@ -4342,7 +4261,6 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
                 fanout.mark_target_accepted(0).unwrap();
                 engine
                     .confirm_published_fanout(pending, &mut fanout)
-                    .await
                     .unwrap();
             }
             Resolution::TooLarge => {
@@ -4362,7 +4280,6 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
                         EventSizeClass::Under64Kib,
                         RollbackPass::Later,
                     )
-                    .await
                     .unwrap();
             }
         }
@@ -4382,7 +4299,6 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
         let queued = storage.list_queued_outbound_intents(&group_id).unwrap();
         let next = engine
             .converge_and_drain_queued_outbound_intents(&group_id, 2_000_000)
-            .await
             .unwrap();
         match resolution {
             Resolution::NotDelivered | Resolution::TooLarge => {
@@ -4424,8 +4340,8 @@ async fn a_drained_commit_retires_its_queued_intent_after_a_restart() {
 /// is retired then (mdk#2842). A failed retirement leaves it for the next
 /// drain, and the pass still returns the message it prepared before it: had
 /// the drain failed, that message would stay marked in flight, unpublished.
-#[tokio::test]
-async fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
+#[test]
+fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
     use cgka_traits::app_event::{MARMOT_APP_EVENT_KIND_CHAT, MarmotAppEvent};
     use cgka_traits::group::ProtocolProfile;
 
@@ -4462,7 +4378,6 @@ async fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let payload = MarmotAppEvent::new(
         hex::encode(engine.self_id().as_slice()),
@@ -4473,23 +4388,18 @@ async fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
     )
     .encode()
     .unwrap();
-    let queued = engine
-        .queue_app_message(group_id.clone(), payload)
-        .await
-        .unwrap();
+    let queued = engine.queue_app_message(group_id.clone(), payload).unwrap();
     assert!(matches!(queued, SendResult::Queued { .. }), "{queued:?}");
     let enable = engine
         .send(SendIntent::EnableDisbanding {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     assert!(matches!(enable, SendResult::Queued { .. }), "{enable:?}");
 
     termination_fault.arm_on_write(1);
     let drained = engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .expect("a failed retirement does not fail the drain");
     let [
         SendResult::ApplicationMessage { msg, .. },
@@ -4514,7 +4424,6 @@ async fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
 
     let drained = engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     assert!(
         matches!(drained.as_slice(), [SendResult::NoChange { .. }]),
@@ -4528,11 +4437,11 @@ async fn a_queued_no_change_whose_retirement_fails_keeps_the_pass() {
     );
 }
 
-#[tokio::test]
-async fn superseded_own_intent_transfer_is_atomic_on_each_storage_failure() {
+#[test]
+fn superseded_own_intent_transfer_is_atomic_on_each_storage_failure() {
     for fail_on_write in 1..=2 {
         let fault = LeaveWriteFault::default();
-        let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone()).await;
+        let (mut engine, storage, group_id) = setup_own_intent_fault_case(fault.clone());
         // Persist an independently evidenced superseded edit against the current
         // baseline. This targets the recovery transfer, not branch selection.
         let commit_id = MessageId::new(vec![42; 32]);
@@ -4659,24 +4568,23 @@ fn opaque_row(label: &[u8], group_id: &GroupId) -> TransportMessage {
 /// transition audit row would be invisible to the retry, which enumerates
 /// `PeelDeferred` only, so it would hold its share of the account budget for
 /// the rest of the engine incarnation.
-#[tokio::test]
+#[test]
 #[cfg(feature = "test-policy-overrides")]
-async fn a_failed_terminal_retirement_leaves_every_row_deferred_for_the_next_pass() {
-    assert_deferred_retirement(DeferredRetirementCase::Terminal).await;
+fn a_failed_terminal_retirement_leaves_every_row_deferred_for_the_next_pass() {
+    assert_deferred_retirement(DeferredRetirementCase::Terminal);
 }
 
-#[tokio::test]
+#[test]
 #[cfg(feature = "test-policy-overrides")]
-async fn a_failed_retryable_transition_keeps_the_row_and_its_account_capacity() {
-    assert_deferred_retirement(DeferredRetirementCase::RetryableWrite).await;
+fn a_failed_retryable_transition_keeps_the_row_and_its_account_capacity() {
+    assert_deferred_retirement(DeferredRetirementCase::RetryableWrite);
 }
 
-#[tokio::test]
+#[test]
 #[cfg(feature = "test-policy-overrides")]
-async fn deferred_release_keeps_refusal_when_group_lookup_is_unavailable() {
+fn deferred_release_keeps_refusal_when_group_lookup_is_unavailable() {
     for fail_group_read in [false, true] {
-        assert_deferred_retirement(DeferredRetirementCase::ExpiredRelease { fail_group_read })
-            .await;
+        assert_deferred_retirement(DeferredRetirementCase::ExpiredRelease { fail_group_read });
     }
 }
 
@@ -4699,7 +4607,7 @@ fn unseal_retirement_welcome(message: &TransportMessage, carrier_time: bool) -> 
 }
 
 #[cfg(feature = "test-policy-overrides")]
-async fn assert_deferred_retirement(case: DeferredRetirementCase) {
+fn assert_deferred_retirement(case: DeferredRetirementCase) {
     let retryable_write_failure = matches!(case, DeferredRetirementCase::RetryableWrite);
     let expiring = matches!(case, DeferredRetirementCase::ExpiredRelease { .. });
     let deferred_release_read_fault = DeferredReleaseReadFault::default();
@@ -4740,7 +4648,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         .expect("convergence policy accepted");
     let mut alice = build_selfremove_client(b"alice-retire-atomic");
 
-    let carol_kp = carol.fresh_key_package().await.unwrap();
+    let carol_kp = carol.fresh_key_package().unwrap();
     let (group_a, created) = alice
         .create_group(CreateGroupRequest {
             name: "retire atomically".into(),
@@ -4750,13 +4658,12 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
             app_components: vec![],
             initial_admins: vec![alice.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("group creation");
     };
     let welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let mut welcome = welcomes
         .iter()
         .find(|welcome| {
@@ -4769,7 +4676,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         welcome.timestamp = Timestamp(1_000_000_000);
     }
     let unsealed = unseal_retirement_welcome(&welcome, expiring);
-    carol.join_welcome(welcome, unsealed).await.unwrap();
+    carol.join_welcome(welcome, unsealed).unwrap();
     carol.drain_events();
     if expiring {
         assert_eq!(
@@ -4789,7 +4696,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
     ];
     for row in &rows {
         assert!(matches!(
-            carol.ingest(row.clone()).await.unwrap(),
+            carol.ingest(row.clone()).unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ));
     }
@@ -4806,12 +4713,11 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, .. } = created_b else {
         panic!("group creation");
     };
-    carol.confirm_published(pending).await.unwrap();
+    carol.confirm_published(pending).unwrap();
     // Exactly the two group-A rows' worth of account budget.
     carol.set_deferred_peel_limits_for_tests(512, usize::MAX, row_bytes.saturating_mul(2));
 
@@ -4832,7 +4738,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         if fail_group_read {
             deferred_release_read_fault.arm();
         }
-        assert_eq!(carol.retry_deferred_peels(&group_a).await.unwrap(), 2);
+        assert_eq!(carol.retry_deferred_peels(&group_a).unwrap(), 2);
         for row in &rows {
             assert!(matches!(
                 handle.get_message(&row.id),
@@ -4880,14 +4786,14 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         );
         assert!(
             matches!(
-                carol.ingest(probe).await.unwrap(),
+                carol.ingest(probe).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ),
             "both release paths return the account bytes"
         );
         assert!(
             matches!(
-                carol.ingest(rows[0].clone()).await.unwrap(),
+                carol.ingest(rows[0].clone()).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ),
             "a released exact id remains eligible for redelivery"
@@ -4910,7 +4816,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         assert!(before_mls.is_some());
         backend_unavailable.store(true, Ordering::SeqCst);
         failed_state_fault.arm_on_state_write(MessageState::Retryable, 1);
-        assert!(matches!(carol.retry_deferred_peels(&group_a).await,
+        assert!(matches!(carol.retry_deferred_peels(&group_a),
             Err(EngineError::Storage(StorageError::Busy(detail)))
                 if detail == "injected message-state write failure"
         ));
@@ -4935,12 +4841,12 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
             "the capacity probe must fit the one row whose transition is retried"
         );
         assert!(matches!(
-            carol.ingest(probe.clone()).await.unwrap(),
+            carol.ingest(probe.clone()).unwrap(),
             IngestOutcome::ResourceRefused { .. }
         ));
         failed_state_fault.disarm();
         backend_unavailable.store(true, Ordering::SeqCst);
-        assert!(matches!(carol.retry_deferred_peels(&group_a).await,
+        assert!(matches!(carol.retry_deferred_peels(&group_a),
             Err(EngineError::Peeler(PeelerError::Backend(detail)))
                 if detail == "injected marker peeler unavailable"
         ));
@@ -4961,7 +4867,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         backend_unavailable.store(false, Ordering::SeqCst);
         assert!(
             matches!(
-                carol.ingest(probe).await.unwrap(),
+                carol.ingest(probe).unwrap(),
                 IngestOutcome::TransportDeferred { .. }
             ),
             "only the committed Retryable transition returns account capacity"
@@ -4975,11 +4881,10 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
             group_id: group_a.clone(),
             members: vec![MemberId::new(pad32(b"carol-retire-atomic"))],
         })
-        .await
         .unwrap()
     {
         SendResult::GroupEvolution { msg, pending, .. } => {
-            alice.confirm_published(pending).await.unwrap();
+            alice.confirm_published(pending).unwrap();
             TransportMessage {
                 envelope: TransportEnvelope::GroupMessage {
                     transport_group_id: group_a.as_slice().to_vec(),
@@ -4993,7 +4898,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
     // The removing commit may realize the removal on the direct apply or
     // through a convergence pass; drive both so the retirement runs wherever
     // this delivery happens to own it.
-    let mut error = carol.ingest(removal).await.err();
+    let mut error = carol.ingest(removal).err();
     for _ in 0..4 {
         if error.is_some()
             || carol
@@ -5002,7 +4907,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         {
             break;
         }
-        error = carol.advance_convergence(&group_a).await.err();
+        error = carol.advance_convergence(&group_a).err();
     }
     let error = error.expect("the injected mid-retire write failure must surface");
     assert!(
@@ -5022,7 +4927,6 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         matches!(
             carol
                 .ingest(opaque_row(b"budget-probe-0001", &group_b))
-                .await
                 .unwrap(),
             IngestOutcome::ResourceRefused { .. }
         ),
@@ -5034,7 +4938,7 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
     // off before its next attempt (mdk#2684), so grant it that attempt now.
     failed_state_fault.disarm();
     carol.retry_failed_convergence_pass(&group_a).unwrap();
-    carol.advance_convergence(&group_a).await.unwrap();
+    carol.advance_convergence(&group_a).unwrap();
     for row in &rows {
         assert_eq!(
             handle.get_message(&row.id).unwrap().state,
@@ -5046,7 +4950,6 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
         matches!(
             carol
                 .ingest(opaque_row(b"budget-probe-0002", &group_b))
-                .await
                 .unwrap(),
             IngestOutcome::TransportDeferred { .. }
         ),
@@ -5057,8 +4960,8 @@ async fn assert_deferred_retirement(case: DeferredRetirementCase) {
 /// A copy that discovers its previously silent eviction must not commit its
 /// removed marker until every terminal cleanup write succeeds. Both a queued
 /// send and an empty queue must yield exactly one native termination on retry.
-#[tokio::test]
-async fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
+#[test]
+fn eviction_realization_retries_all_cleanup_before_announcing_termination() {
     for (queued_count, fault_write) in [(1, 1), (1, 2), (0, 1)] {
         let termination_fault = LeaveWriteFault::default();
         let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -5087,7 +4990,7 @@ async fn eviction_realization_retries_all_cleanup_before_announcing_termination(
         .build()
         .unwrap();
         let mut alice = build_selfremove_client(b"eviction-atomic-alice");
-        let bob_kp = bob.fresh_key_package().await.unwrap();
+        let bob_kp = bob.fresh_key_package().unwrap();
         let (group_id, created) = alice
             .create_group(CreateGroupRequest {
                 name: "atomic eviction".into(),
@@ -5097,32 +5000,29 @@ async fn eviction_realization_retries_all_cleanup_before_announcing_termination(
                 app_components: vec![],
                 initial_admins: vec![],
             })
-            .await
             .unwrap();
         let SendResult::GroupCreated { pending, welcomes } = created else {
             panic!("group creation");
         };
         let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-        alice.confirm_published(pending).await.unwrap();
-        join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+        alice.confirm_published(pending).unwrap();
+        join_raw(&mut bob, welcomes.remove(0)).unwrap();
         let SendResult::GroupEvolution { msg, pending, .. } = alice
             .send(SendIntent::RemoveMembers {
                 group_id: group_id.clone(),
                 members: vec![bob.self_id()],
             })
-            .await
             .unwrap()
         else {
             panic!("removal commit");
         };
-        alice.confirm_published(pending).await.unwrap();
+        alice.confirm_published(pending).unwrap();
         bob.ingest(TransportMessage {
             envelope: TransportEnvelope::GroupMessage {
                 transport_group_id: group_id.as_slice().to_vec(),
             },
             ..msg
         })
-        .await
         .unwrap();
         bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
             .unwrap();
@@ -5159,9 +5059,9 @@ async fn eviction_realization_retries_all_cleanup_before_announcing_termination(
                 })
                 .unwrap();
         }
-        let input = next_routed_commit(&mut alice, &group_id).await;
+        let input = next_routed_commit(&mut alice, &group_id);
         termination_fault.arm_on_write(fault_write);
-        let error = bob.ingest(input.clone()).await.unwrap_err();
+        let error = bob.ingest(input.clone()).unwrap_err();
         assert!(format!("{error:?}").contains("injected termination cleanup failure"));
         assert!(
             !handle.get_group(&group_id).unwrap().removed,
@@ -5181,7 +5081,7 @@ async fn eviction_realization_retries_all_cleanup_before_announcing_termination(
             "failed transaction cannot announce removal"
         );
 
-        bob.ingest(input.clone()).await.unwrap();
+        bob.ingest(input.clone()).unwrap();
         assert!(handle.get_group(&group_id).unwrap().removed);
         assert!(
             handle
@@ -5207,7 +5107,7 @@ async fn eviction_realization_retries_all_cleanup_before_announcing_termination(
                 .count(),
             1
         );
-        bob.ingest(input).await.unwrap();
+        bob.ingest(input).unwrap();
         assert!(
             bob.drain_events().is_empty(),
             "completed realization stays idempotent"
@@ -5216,23 +5116,19 @@ async fn eviction_realization_retries_all_cleanup_before_announcing_termination(
 }
 
 /// Canonical removal and its terminal cleanup commit together, including the pass.
-#[tokio::test]
-async fn convergence_membership_cleanup_rolls_back_canonical_apply_on_failure() {
+#[test]
+fn convergence_membership_cleanup_rolls_back_canonical_apply_on_failure() {
     for (queued_count, fault_write) in [(1, 1), (1, 2), (0, 1)] {
-        assert_convergence_membership_fault(queued_count, fault_write, false).await;
+        assert_convergence_membership_fault(queued_count, fault_write, false);
     }
 }
 
-#[tokio::test]
-async fn convergence_membership_events_survive_post_commit_disband_read_failure() {
-    assert_convergence_membership_fault(1, 0, true).await;
+#[test]
+fn convergence_membership_events_survive_post_commit_disband_read_failure() {
+    assert_convergence_membership_fault(1, 0, true);
 }
 
-async fn assert_convergence_membership_fault(
-    queued_count: usize,
-    fault_write: usize,
-    post_commit: bool,
-) {
+fn assert_convergence_membership_fault(queued_count: usize, fault_write: usize, post_commit: bool) {
     let termination_fault = LeaveWriteFault::default();
     let post_commit_disband_read_fault = LeaveWriteFault::default();
     let inner = SqliteAccountStorage::in_memory_for_test().unwrap();
@@ -5261,7 +5157,7 @@ async fn assert_convergence_membership_fault(
     .build()
     .unwrap();
     let mut alice = build_selfremove_client(b"eviction-atomic-alice");
-    let bob_kp = bob.fresh_key_package().await.unwrap();
+    let bob_kp = bob.fresh_key_package().unwrap();
     let (group_id, created) = alice
         .create_group(CreateGroupRequest {
             name: "atomic eviction".into(),
@@ -5271,32 +5167,29 @@ async fn assert_convergence_membership_fault(
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = created else {
         panic!("group creation");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     let SendResult::GroupEvolution { msg, pending, .. } = alice
         .send(SendIntent::RemoveMembers {
             group_id: group_id.clone(),
             members: vec![bob.self_id()],
         })
-        .await
         .unwrap()
     else {
         panic!("removal commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     bob.ingest(TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
         },
         ..msg
     })
-    .await
     .unwrap();
     bob.drain_events();
     let before = handle.get_group(&group_id).unwrap();
@@ -5356,7 +5249,7 @@ async fn assert_convergence_membership_fault(
                 .count(),
             1
         );
-        bob.advance_convergence(&group_id).await.unwrap();
+        bob.advance_convergence(&group_id).unwrap();
         assert!(!bob.drain_events().iter().any(|event| matches!(
             event,
             cgka_traits::engine::GroupEvent::LocalGroupCopyTerminated { .. }
@@ -5410,8 +5303,8 @@ async fn assert_convergence_membership_fault(
 }
 
 /// A terminal cleanup fault cannot erase activity from earlier canonical commits.
-#[tokio::test]
-async fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
+#[test]
+fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
     use cgka_engine::ManualConvergenceClock;
     use cgka_traits::engine::{GroupEvent, GroupStateChange};
     use cgka_traits::group::ProtocolProfile;
@@ -5454,18 +5347,17 @@ async fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
         .create_group(CreateGroupRequest {
             name: "before rename".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current-profile founding group");
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     bob.drain_events();
     let joined = handle.committed_roster(&group_id).unwrap().unwrap();
     assert_eq!(joined.members.ids().len(), 2);
@@ -5479,21 +5371,19 @@ async fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
             name: Some("committed before disband".into()),
             description: None,
         })
-        .await
         .unwrap()
     else {
         panic!("rename commit");
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     alice
         .send(SendIntent::Disband {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap();
     let mut prepared = None;
     for _ in 0..8 {
-        let sends = alice.advance_convergence(&group_id).await.unwrap();
+        let sends = alice.advance_convergence(&group_id).unwrap();
         if let [SendResult::GroupEvolution { msg, pending, .. }] = sends.as_slice() {
             prepared = Some((msg.clone(), *pending));
             break;
@@ -5502,7 +5392,7 @@ async fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
         clock.advance_ms(1_000);
     }
     let (mut disband, pending) = prepared.expect("scheduled disband");
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     for message in [&mut rename, &mut disband] {
         message.envelope = TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
@@ -5575,7 +5465,7 @@ async fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
         })
         .collect();
     assert!(matches!(&changes[..], [GroupStateChange::GroupDisbanded]));
-    bob.advance_convergence(&group_id).await.unwrap();
+    bob.advance_convergence(&group_id).unwrap();
     assert!(
         !bob.drain_events()
             .iter()
@@ -5585,8 +5475,8 @@ async fn disband_cleanup_failure_preserves_earlier_canonical_activity_once() {
 
 /// The final joined-anchor write shares the native join's consumed keys,
 /// disposition, dedup, application output and maintenance transaction.
-#[tokio::test]
-async fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
+#[test]
+fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("late-welcome-anchor.sqlite");
     let key = storage_sqlite::SqlCipherKey::raw([0x97; 32]);
@@ -5608,12 +5498,11 @@ async fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
         .create_group(CreateGroupRequest {
             name: "late anchor join".into(),
             description: String::new(),
-            members: vec![bob.fresh_key_package().await.unwrap()],
+            members: vec![bob.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("expected Current founding")
@@ -5670,7 +5559,7 @@ async fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
          BEGIN SELECT RAISE(ABORT, 'late-welcome-anchor-fault'); END;",
         )
         .unwrap();
-    let failed = join_raw(&mut bob, welcome.clone()).await;
+    let failed = join_raw(&mut bob, welcome.clone());
     assert!(
         matches!(&failed, Err(EngineError::Storage(StorageError::Backend(detail))) if detail.contains("late-welcome-anchor-fault")),
         "final joined-anchor write must be the failing step: {failed:?}"
@@ -5710,10 +5599,7 @@ async fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
         .execute_batch("DROP TRIGGER fail_joined_anchor")
         .unwrap();
     let mut reopened = build(b"late-anchor-bob", storage.clone());
-    assert_eq!(
-        join_raw(&mut reopened, welcome.clone()).await.unwrap(),
-        group_id
-    );
+    assert_eq!(join_raw(&mut reopened, welcome.clone()).unwrap(), group_id);
     assert_eq!(
         reopened.epoch(&group_id).unwrap(),
         alice.epoch(&group_id).unwrap()
@@ -5740,7 +5626,7 @@ async fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
     );
     assert_eq!(storage.list_pending_application_events().unwrap().len(), 1);
     assert!(matches!(
-        join_raw(&mut restarted, welcome).await,
+        join_raw(&mut restarted, welcome),
         Err(EngineError::WelcomeAlreadyProcessed)
     ));
 }
@@ -5748,17 +5634,17 @@ async fn late_welcome_anchor_failure_restores_complete_join_across_reopen() {
 /// Ordinary Invite has no native-recovery descriptor to compensate its
 /// unreturned Commit and Welcomes. A late projection fault must leave no
 /// publication work owned by a handle the caller never received (mdk#3071).
-#[tokio::test]
-async fn ordinary_invite_late_projection_failure_rewinds_staged_artifacts() {
-    late_member_projection_failure(true).await;
+#[test]
+fn ordinary_invite_late_projection_failure_rewinds_staged_artifacts() {
+    late_member_projection_failure(true);
 }
 
-#[tokio::test]
-async fn ordinary_removal_late_projection_failure_rewinds_sent_artifacts() {
-    late_member_projection_failure(false).await;
+#[test]
+fn ordinary_removal_late_projection_failure_rewinds_sent_artifacts() {
+    late_member_projection_failure(false);
 }
 
-async fn late_member_projection_failure(invite: bool) {
+fn late_member_projection_failure(invite: bool) {
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
     let directory = tempfile::tempdir().unwrap();
@@ -5796,27 +5682,26 @@ async fn late_member_projection_failure(invite: bool) {
             members: if invite {
                 vec![]
             } else {
-                vec![bob.fresh_key_package().await.unwrap()]
+                vec![bob.fresh_key_package().unwrap()]
             },
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = result else {
         panic!("Current founding result")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
     if !invite {
-        join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+        join_raw(&mut bob, welcomes.remove(0)).unwrap();
     }
     let intent = if invite {
         SendIntent::Invite {
             group_id: group_id.clone(),
             key_packages: vec![
-                bob.fresh_key_package().await.unwrap(),
-                carol.as_mut().unwrap().fresh_key_package().await.unwrap(),
+                bob.fresh_key_package().unwrap(),
+                carol.as_mut().unwrap().fresh_key_package().unwrap(),
             ],
             initial_admins: vec![],
         }
@@ -5857,7 +5742,7 @@ async fn late_member_projection_failure(invite: bool) {
             messages_before.len() + if invite { 4 } else { 2 },
         ))
         .unwrap();
-    let failed = alice.send(intent.clone()).await;
+    let failed = alice.send(intent.clone());
     assert!(
         matches!(&failed, Err(EngineError::Storage(StorageError::Backend(detail)))
             if detail.contains("ordinary-invite-projection-fault")),
@@ -5893,7 +5778,7 @@ async fn late_member_projection_failure(invite: bool) {
         .unwrap();
     let mut alice = build(b"ordinary-invite-rollback-alice", storage);
     alice.hydrate_all_stored_groups().unwrap();
-    let retry = alice.send(intent).await.unwrap();
+    let retry = alice.send(intent).unwrap();
     let SendResult::GroupEvolution {
         pending,
         welcomes,
@@ -5904,16 +5789,11 @@ async fn late_member_projection_failure(invite: bool) {
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
     assert_eq!(welcomes.len(), if invite { 2 } else { 0 });
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     if invite {
+        assert_eq!(join_raw(&mut bob, welcomes.remove(0)).unwrap(), group_id);
         assert_eq!(
-            join_raw(&mut bob, welcomes.remove(0)).await.unwrap(),
-            group_id
-        );
-        assert_eq!(
-            join_raw(carol.as_mut().unwrap(), welcomes.remove(0))
-                .await
-                .unwrap(),
+            join_raw(carol.as_mut().unwrap(), welcomes.remove(0)).unwrap(),
             group_id
         );
     } else {
@@ -5924,7 +5804,7 @@ async fn late_member_projection_failure(invite: bool) {
             ..msg
         };
         assert!(matches!(
-            bob.ingest(routed).await.unwrap(),
+            bob.ingest(routed).unwrap(),
             IngestOutcome::Buffered { .. }
         ));
         bob.converge_stored_openmls_messages_at(&group_id, 1_000_000)
@@ -5943,8 +5823,8 @@ async fn late_member_projection_failure(invite: bool) {
 
 /// Backend failure while materializing an authentic branch must retain that
 /// branch, rather than use the Replay verdict for invalid peer input (mdk#3081).
-#[tokio::test]
-async fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
+#[test]
+fn native_replay_storage_failure_retains_the_authenticated_commit_for_retry() {
     use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
     use cgka_traits::message::StoredMessagePayload;
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
@@ -5978,25 +5858,23 @@ async fn native_replay_storage_failure_retains_the_authenticated_commit_for_retr
         .create_group(CreateGroupRequest {
             name: "native replay backend".into(),
             description: String::new(),
-            members: vec![carol.fresh_key_package().await.unwrap()],
+            members: vec![carol.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current founding result")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
     let added = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![bob.fresh_key_package().await.unwrap()],
+            key_packages: vec![bob.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution {
         msg: commit,
@@ -6007,8 +5885,8 @@ async fn native_replay_storage_failure_retains_the_authenticated_commit_for_retr
         panic!("actual peer invite")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     let commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
@@ -6054,7 +5932,7 @@ async fn native_replay_storage_failure_retains_the_authenticated_commit_for_retr
     );
     assert_eq!(carol.epoch(&group_id).unwrap(), EpochId(1));
     assert!(matches!(
-        carol.ingest(commit.clone()).await.unwrap(),
+        carol.ingest(commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let retained = storage.get_message(&content_id).unwrap();
@@ -6111,18 +5989,17 @@ async fn native_replay_storage_failure_retains_the_authenticated_commit_for_retr
         &mut alice,
         &group_id,
         "after native replay storage recovery",
-    )
-    .await;
+    );
     assert!(matches!(
-        carol.ingest(application).await.unwrap(),
+        carol.ingest(application).unwrap(),
         IngestOutcome::Processed
     ));
 }
 
 /// Real native proposal persistence is infrastructure, not a verdict on its
 /// authenticated sender or the peer commit replaying that source epoch.
-#[tokio::test]
-async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
+#[test]
+fn native_proposal_store_failure_retains_the_authenticated_branch_for_retry() {
     use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
@@ -6155,18 +6032,17 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
         .create_group(CreateGroupRequest {
             name: "native proposal storage".into(),
             description: String::new(),
-            members: vec![carol.fresh_key_package().await.unwrap()],
+            members: vec![carol.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current founding result")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
     let SendResult::GroupEvolution {
         msg: add_commit,
         pending,
@@ -6174,24 +6050,23 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
     } = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![bob.fresh_key_package().await.unwrap()],
+            key_packages: vec![bob.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap()
     else {
         panic!("real peer invite")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     let add_commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
         },
         ..add_commit
     };
-    carol.ingest(add_commit).await.unwrap();
+    carol.ingest(add_commit).unwrap();
     clock.advance_ms(10_000);
     carol
         .converge_stored_openmls_messages_at(&group_id, clock.now().monotonic_ms)
@@ -6201,7 +6076,6 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
         .send(SendIntent::Leave {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("actual SelfRemove proposal")
@@ -6213,7 +6087,7 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
         ..proposal
     };
     assert!(matches!(
-        carol.ingest(proposal.clone()).await.unwrap(),
+        carol.ingest(proposal.clone()).unwrap(),
         IngestOutcome::Processed
     ));
     let proposal_id = MessageId::new(hex::decode(content_hex(&proposal)).unwrap());
@@ -6226,12 +6100,11 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
         .send(SendIntent::SelfUpdate {
             group_id: group_id.clone(),
         })
-        .await
         .unwrap()
     else {
         panic!("real peer self update")
     };
-    alice.confirm_published(pending).await.unwrap();
+    alice.confirm_published(pending).unwrap();
     let commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
             transport_group_id: group_id.as_slice().to_vec(),
@@ -6273,7 +6146,7 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
         "native proposal probe failed to restore all columns"
     );
     assert!(matches!(
-        carol.ingest(commit.clone()).await.unwrap(),
+        carol.ingest(commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let retained_commit = storage.get_message(&content_id).unwrap();
@@ -6326,17 +6199,17 @@ async fn native_proposal_store_failure_retains_the_authenticated_branch_for_retr
         storage.get_message(&content_id).unwrap().state,
         MessageState::Processed
     );
-    let application = send_chat(&mut alice, &group_id, "after native proposal retry").await;
+    let application = send_chat(&mut alice, &group_id, "after native proposal retry");
     assert!(matches!(
-        carol.ingest(application).await.unwrap(),
+        carol.ingest(application).unwrap(),
         IngestOutcome::Processed
     ));
 }
 
 /// Native private-message persistence must preserve its infrastructure error
 /// class, retained bytes, and actual application delivery after retry.
-#[tokio::test]
-async fn native_private_message_storage_failure_retains_the_authenticated_branch_for_retry() {
+#[test]
+fn native_private_message_storage_failure_retains_the_authenticated_branch_for_retry() {
     use cgka_engine::{ConvergenceClock, ManualConvergenceClock};
     use cgka_traits::message::StoredMessagePayload;
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
@@ -6370,25 +6243,23 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
         .create_group(CreateGroupRequest {
             name: "native replay backend".into(),
             description: String::new(),
-            members: vec![carol.fresh_key_package().await.unwrap()],
+            members: vec![carol.fresh_key_package().unwrap()],
             required_features: vec![],
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::FoundingGroupCreated { welcomes } = created else {
         panic!("current founding result")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    join_raw(&mut carol, welcomes.remove(0)).await.unwrap();
+    join_raw(&mut carol, welcomes.remove(0)).unwrap();
     let added = alice
         .send(SendIntent::Invite {
             group_id: group_id.clone(),
-            key_packages: vec![bob.fresh_key_package().await.unwrap()],
+            key_packages: vec![bob.fresh_key_package().unwrap()],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     let SendResult::GroupEvolution {
         msg: commit,
@@ -6399,8 +6270,8 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
         panic!("actual peer invite")
     };
     let mut welcomes = seal_and_bind(&mut alice, &welcomes);
-    alice.confirm_published(pending).await.unwrap();
-    join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
+    alice.confirm_published(pending).unwrap();
+    join_raw(&mut bob, welcomes.remove(0)).unwrap();
     let expected_private_payload = cgka_traits::app_event::MarmotAppEvent::new(
         hex::encode(alice.self_id().as_slice()),
         1_700_000_000,
@@ -6410,7 +6281,7 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
     )
     .encode()
     .unwrap();
-    let private_application = send_chat(&mut alice, &group_id, "private ratchet replay").await;
+    let private_application = send_chat(&mut alice, &group_id, "private ratchet replay");
     let application_id = MessageId::new(hex::decode(content_hex(&private_application)).unwrap());
     let commit = TransportMessage {
         envelope: TransportEnvelope::GroupMessage {
@@ -6442,11 +6313,11 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
     };
     let native_before = native_rows(&observer);
     assert!(matches!(
-        carol.ingest(commit.clone()).await.unwrap(),
+        carol.ingest(commit.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     assert!(matches!(
-        carol.ingest(private_application.clone()).await.unwrap(),
+        carol.ingest(private_application.clone()).unwrap(),
         IngestOutcome::Buffered { .. }
     ));
     let retained_application = storage.get_message(&application_id).unwrap();
@@ -6586,7 +6457,7 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
         assert_eq!(payload, &expected_private_payload);
     }
     assert!(matches!(
-        carol.ingest(private_application).await.unwrap(),
+        carol.ingest(private_application).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::Duplicate
         }
@@ -6600,10 +6471,9 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
         &mut alice,
         &group_id,
         "after native replay storage recovery",
-    )
-    .await;
+    );
     assert!(matches!(
-        carol.ingest(application).await.unwrap(),
+        carol.ingest(application).unwrap(),
         IngestOutcome::Processed
     ));
 }
@@ -6614,8 +6484,8 @@ async fn native_private_message_storage_failure_retains_the_authenticated_branch
 /// without its Cancel. A Cancel whose read fails changes nothing: the
 /// request and its marker stay, and the same Cancel succeeds once storage
 /// recovers.
-#[tokio::test]
-async fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
+#[test]
+fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::storage::LeaveBlockReason;
 
@@ -6653,7 +6523,6 @@ async fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     storage
         .put_leave_request(&LeaveRequest {
@@ -6674,7 +6543,6 @@ async fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
     leave_write_fault.arm_on_write(1);
     engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-        .await
         .unwrap();
     assert_eq!(leave_write_fault.remaining(), 0, "the marker write failed");
     assert_eq!(stored_marker(), None);
@@ -6684,7 +6552,6 @@ async fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
     );
     engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_001)
-        .await
         .unwrap();
     assert_eq!(stored_marker(), Some(LeaveBlockReason::LastActiveAdmin));
     assert!(!engine.leave_redrive_owed(&group_id).unwrap());
@@ -6716,8 +6583,8 @@ async fn a_blocked_leave_retries_its_marker_and_cancel_after_storage_faults() {
 /// the request is not recorded either, and the next drain records it. Once
 /// that leave is blocked and cancelled, no queued row is left behind to
 /// record it again.
-#[tokio::test]
-async fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
+#[test]
+fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::storage::LeaveBlockReason;
 
@@ -6754,7 +6621,6 @@ async fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
             app_components: vec![],
             initial_admins: vec![],
         })
-        .await
         .unwrap();
     // The leave was queued while another admin remained, and the account is
     // the last admin by the time the drain reaches it.
@@ -6780,9 +6646,7 @@ async fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
 
     queue_delete_fault.arm_on_write(1);
     assert!(matches!(
-        engine
-            .converge_and_drain_queued_outbound_intents(&group_id, 1_000_000)
-            .await,
+        engine.converge_and_drain_queued_outbound_intents(&group_id, 1_000_000),
         Err(EngineError::Storage(_))
     ));
     assert_eq!(queue_delete_fault.remaining(), 0, "the row's delete failed");
@@ -6801,7 +6665,6 @@ async fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
     for now_ms in [1_000_001, 1_000_002] {
         engine
             .converge_and_drain_queued_outbound_intents(&group_id, now_ms)
-            .await
             .unwrap();
     }
     assert_eq!(queued_leaves(), 0, "the request replaced the queued leave");
@@ -6816,7 +6679,6 @@ async fn a_queued_admin_leave_hands_off_to_its_request_in_one_transaction() {
     engine.cancel_leave(&group_id).unwrap();
     engine
         .converge_and_drain_queued_outbound_intents(&group_id, 1_000_003)
-        .await
         .unwrap();
     assert_eq!(
         storage.leave_request(&group_id).unwrap(),

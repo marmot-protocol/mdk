@@ -37,7 +37,7 @@ enum AppDataCommitPurpose {
 }
 
 impl<S: StorageProvider> Engine<S> {
-    pub(crate) async fn do_send_update_group_data(
+    pub(crate) fn do_send_update_group_data(
         &mut self,
         group_id: GroupId,
         name: Option<String>,
@@ -67,22 +67,20 @@ impl<S: StorageProvider> Engine<S> {
                 data: profile_bytes,
             }],
         )
-        .await
     }
 
-    pub(crate) async fn do_send_update_app_components(
+    pub(crate) fn do_send_update_app_components(
         &mut self,
         group_id: GroupId,
         updates: Vec<AppComponentData>,
     ) -> Result<SendResult, EngineError> {
         self.do_send_app_data_updates(group_id, updates, Vec::new())
-            .await
     }
 
     /// Internal-only entry point for `SendIntent::EnableDisbanding`, which is
     /// the sole caller allowed to install `GROUP_LIFECYCLE_COMPONENT_ID`
     /// through the `AppDataUpdate` staging path.
-    pub(crate) async fn do_send_enable_disbanding_updates(
+    pub(crate) fn do_send_enable_disbanding_updates(
         &mut self,
         group_id: GroupId,
         updates: Vec<AppComponentData>,
@@ -94,13 +92,12 @@ impl<S: StorageProvider> Engine<S> {
             AppDataCommitPurpose::Ordinary,
             true,
         )
-        .await
     }
 
     /// [`Self::do_send_update_app_components`] for a Commit that carries only
     /// `updates`: proposals pending in the store stay there. A leave's
     /// automatic step-down uses it (mdk#3014).
-    pub(crate) async fn do_send_isolated_app_component_updates(
+    pub(crate) fn do_send_isolated_app_component_updates(
         &mut self,
         group_id: GroupId,
         updates: Vec<AppComponentData>,
@@ -114,7 +111,6 @@ impl<S: StorageProvider> Engine<S> {
             },
             false,
         )
-        .await
     }
 
     /// Stage a [`cgka_traits::engine::SendIntent::RecordRemovedSlot`]: one
@@ -126,7 +122,7 @@ impl<S: StorageProvider> Engine<S> {
     /// intent kind is what keeps it out of the queue and out of re-issue.
     /// Like an unlink, it is refused with
     /// [`EngineError::LinkDeviceUnsettled`] while a Commit is in flight.
-    pub(crate) async fn do_send_record_removed_slot(
+    pub(crate) fn do_send_record_removed_slot(
         &mut self,
         group_id: GroupId,
         roster_update: Vec<u8>,
@@ -180,10 +176,9 @@ impl<S: StorageProvider> Engine<S> {
                 data: roster_update,
             }],
         )
-        .await
     }
 
-    pub(crate) async fn do_send_import_device_group_rejections(
+    pub(crate) fn do_send_import_device_group_rejections(
         &mut self,
         group_id: GroupId,
         roster_update: Vec<u8>,
@@ -240,10 +235,9 @@ impl<S: StorageProvider> Engine<S> {
             },
             false,
         )
-        .await
     }
 
-    pub(crate) async fn do_send_mark_device_group_moved(
+    pub(crate) fn do_send_mark_device_group_moved(
         &mut self,
         group_id: GroupId,
         slot: DeviceSlotId,
@@ -280,7 +274,6 @@ impl<S: StorageProvider> Engine<S> {
             AppDataCommitPurpose::MoveStatus(slot),
             false,
         )
-        .await
     }
 
     /// Stage a [`cgka_traits::engine::SendIntent::ReplaceDeviceEntry`]: one
@@ -288,7 +281,7 @@ impl<S: StorageProvider> Engine<S> {
     /// `expected` there. A direct send, a drained queued copy and a re-issue
     /// after a lost fork are all prepared here, so an entry computed from an
     /// older read never replaces a newer one.
-    pub(crate) async fn do_send_replace_device_entry(
+    pub(crate) fn do_send_replace_device_entry(
         &mut self,
         group_id: GroupId,
         slot: DeviceSlotId,
@@ -314,14 +307,13 @@ impl<S: StorageProvider> Engine<S> {
                 data: update,
             }],
         )
-        .await
     }
 
     /// Stage a [`cgka_traits::engine::SendIntent::ReplaceAccountEntry`]: one
     /// roster `SetAccount`, only while the roster still holds `expected` as
     /// its account entry, compared wherever the Commit is prepared, as for
     /// [`Self::do_send_replace_device_entry`].
-    pub(crate) async fn do_send_replace_account_entry(
+    pub(crate) fn do_send_replace_account_entry(
         &mut self,
         group_id: GroupId,
         expected: AccountEntryV1,
@@ -343,14 +335,13 @@ impl<S: StorageProvider> Engine<S> {
                 data: update,
             }],
         )
-        .await
     }
 
     /// Stage one admin Commit that sets each of `updates` and removes each of
     /// `removals`. [`Self::do_send_update_app_components`] sends updates only;
     /// account-devices activation also removes an entry its component never
     /// defined ([`crate::account_devices_activation`]).
-    pub(crate) async fn do_send_app_data_updates(
+    pub(crate) fn do_send_app_data_updates(
         &mut self,
         group_id: GroupId,
         updates: Vec<AppComponentData>,
@@ -363,10 +354,9 @@ impl<S: StorageProvider> Engine<S> {
             AppDataCommitPurpose::Ordinary,
             false,
         )
-        .await
     }
 
-    async fn do_send_app_data_updates_with_purpose(
+    fn do_send_app_data_updates_with_purpose(
         &mut self,
         group_id: GroupId,
         updates: Vec<AppComponentData>,

@@ -21,7 +21,7 @@ fn branch_id(path: &[&TransportMessage]) -> String {
 }
 
 /// One confirmed rival self-update whose bytes make `wins` hold.
-async fn rival_update_where(
+fn rival_update_where(
     rival: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     wins: impl Fn(&TransportMessage) -> bool,
@@ -32,36 +32,31 @@ async fn rival_update_where(
                 .send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
                 })
-                .await
                 .unwrap(),
         );
         let commit = route(commit, group_id);
         if wins(&commit) {
-            rival.confirm_published(pending).await.unwrap();
+            rival.confirm_published(pending).unwrap();
             return commit;
         }
-        rival.publish_failed(pending).await.unwrap();
+        rival.publish_failed(pending).unwrap();
     }
     panic!("a branch-id order holds with probability 1/2 per commit");
 }
 
-async fn own_update(
-    engine: &mut Engine<SqliteAccountStorage>,
-    group_id: &GroupId,
-) -> TransportMessage {
+fn own_update(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) -> TransportMessage {
     let (commit, pending) = evolution(
         engine
             .send(SendIntent::SelfUpdate {
                 group_id: group_id.clone(),
             })
-            .await
             .unwrap(),
     );
-    engine.confirm_published(pending).await.unwrap();
+    engine.confirm_published(pending).unwrap();
     route(commit, group_id)
 }
 
-async fn settle(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
+fn settle(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId) {
     let result = engine
         .converge_stored_openmls_messages_at(group_id, u64::MAX)
         .unwrap();
@@ -81,7 +76,7 @@ struct PhantomTie {
 /// chain B, C (own), D, F (own), G. The phantom `[A, C, D, F, G]` sorts after
 /// the real `[B, C, D, F, G]`, so it wins the tie wherever both exist.
 /// `passive_members` only widen the tree.
-async fn phantom_tie(passive_members: usize) -> PhantomTie {
+fn phantom_tie(passive_members: usize) -> PhantomTie {
     // Equal-depth renames order by committer identity: the rival's must sort
     // first so its B displaces X's A.
     let (rival_name, x_name): (&[u8], &[u8]) = if committer_wins(
@@ -94,10 +89,10 @@ async fn phantom_tie(passive_members: usize) -> PhantomTie {
     };
     let (mut x, x_storage) = build_client(x_name);
     let (mut rival, _) = build_client(rival_name);
-    let mut members = vec![rival.fresh_key_package().await.unwrap()];
+    let mut members = vec![rival.fresh_key_package().unwrap()];
     for index in 0..passive_members {
         let (mut passive, _) = build_client(format!("phantom-passive-{index}").as_bytes());
-        members.push(passive.fresh_key_package().await.unwrap());
+        members.push(passive.fresh_key_package().unwrap());
     }
     let (group_id, create) = x
         .create_group(CreateGroupRequest {
@@ -108,22 +103,19 @@ async fn phantom_tie(passive_members: usize) -> PhantomTie {
             app_components: vec![],
             initial_admins: vec![rival.self_id()],
         })
-        .await
         .unwrap();
     let SendResult::GroupCreated { pending, welcomes } = create else {
         panic!("expected GroupCreated");
     };
     let welcomes = seal_and_bind(&mut x, &welcomes);
-    x.confirm_published(pending).await.unwrap();
-    join_raw(&mut rival, welcome_for(&welcomes, rival_name))
-        .await
-        .unwrap();
+    x.confirm_published(pending).unwrap();
+    join_raw(&mut rival, welcome_for(&welcomes, rival_name)).unwrap();
 
     // A and B fork from epoch 1. B wins, and A is parked with its stamp.
-    let a = alice_rename_commit(&mut x, &group_id, "a").await;
-    let b = alice_rename_commit(&mut rival, &group_id, "b").await;
-    x.ingest(b.clone()).await.unwrap();
-    settle(&mut x, &group_id).await;
+    let a = alice_rename_commit(&mut x, &group_id, "a");
+    let b = alice_rename_commit(&mut rival, &group_id, "b");
+    x.ingest(b.clone()).unwrap();
+    settle(&mut x, &group_id);
     assert_message_state(&x_storage, &b, MessageState::Processed);
     assert_eq!(
         x_storage.get_message(&a.id).unwrap().state,
@@ -133,15 +125,14 @@ async fn phantom_tie(passive_members: usize) -> PhantomTie {
     // X's own C is built on B; the rival follows with D. Before the fix, the
     // pass for D saw [A, C, D] beside [B, C, D]. Make the real branch win
     // that tie so A stays parked.
-    let c = own_update(&mut x, &group_id).await;
-    rival.ingest(c.clone()).await.unwrap();
-    settle(&mut rival, &group_id).await;
+    let c = own_update(&mut x, &group_id);
+    rival.ingest(c.clone()).unwrap();
+    settle(&mut rival, &group_id);
     let d = rival_update_where(&mut rival, &group_id, |d| {
         branch_id(&[&b, &c, d]) > branch_id(&[&a, &c, d])
-    })
-    .await;
-    x.ingest(d.clone()).await.unwrap();
-    settle(&mut x, &group_id).await;
+    });
+    x.ingest(d.clone()).unwrap();
+    settle(&mut x, &group_id);
     assert_eq!(
         x_storage.get_message(&a.id).unwrap().state,
         MessageState::ConvergenceDeferred
@@ -149,14 +140,13 @@ async fn phantom_tie(passive_members: usize) -> PhantomTie {
 
     // X's own F follows the remote D, and the rival's G follows F. Applying
     // the phantom must replay the own F after the remote D.
-    let f = own_update(&mut x, &group_id).await;
-    rival.ingest(f.clone()).await.unwrap();
-    settle(&mut rival, &group_id).await;
+    let f = own_update(&mut x, &group_id);
+    rival.ingest(f.clone()).unwrap();
+    settle(&mut rival, &group_id);
     let g = rival_update_where(&mut rival, &group_id, |g| {
         branch_id(&[&a, &c, &d, &f, g]) > branch_id(&[&b, &c, &d, &f, g])
-    })
-    .await;
-    x.ingest(g.clone()).await.unwrap();
+    });
+    x.ingest(g.clone()).unwrap();
     PhantomTie {
         x,
         x_storage,
@@ -167,8 +157,8 @@ async fn phantom_tie(passive_members: usize) -> PhantomTie {
     }
 }
 
-#[tokio::test]
-async fn own_checkpoint_rejects_parked_sibling_parent() {
+#[test]
+fn own_checkpoint_rejects_parked_sibling_parent() {
     let PhantomTie {
         mut x,
         x_storage,
@@ -176,7 +166,7 @@ async fn own_checkpoint_rejects_parked_sibling_parent() {
         group_id,
         a,
         remote,
-    } = phantom_tie(0).await;
+    } = phantom_tie(0);
 
     // Before the fix the phantom won, and its apply failed after the decision
     // on the own F: the pass stayed Resolving and every re-entry replayed the
@@ -228,9 +218,9 @@ async fn own_checkpoint_rejects_parked_sibling_parent() {
 /// the new tip. Run with `--ignored --nocapture`; it reports and asserts
 /// nothing about timing. `PHANTOM_TIE_PASSIVE_MEMBERS` sets the group widths
 /// (comma-separated, default `0,32`).
-#[tokio::test]
+#[test]
 #[ignore = "measurement; run explicitly with --ignored --nocapture"]
-async fn phantom_tie_first_message_measurement() {
+fn phantom_tie_first_message_measurement() {
     const MAX_ADVANCES: usize = 8;
     let widths = std::env::var("PHANTOM_TIE_PASSIVE_MEMBERS").unwrap_or_else(|_| "0,32".into());
     for width in widths.split(',').map(|width| width.trim().parse().unwrap()) {
@@ -239,16 +229,15 @@ async fn phantom_tie_first_message_measurement() {
             mut rival,
             group_id,
             ..
-        } = phantom_tie(width).await;
-        let message = send_app(&mut rival, &group_id, b"after the tie".to_vec()).await;
-        let _ = x.ingest(message).await;
+        } = phantom_tie(width);
+        let message = send_app(&mut rival, &group_id, b"after the tie".to_vec());
+        let _ = x.ingest(message);
         x.drain_events();
         let started = std::time::Instant::now();
         let mut failed = 0;
         let mut delivered_after = None;
         for advance in 1..=MAX_ADVANCES {
             if x.advance_convergence_inputs_until_settled(&group_id, u64::MAX)
-                .await
                 .is_err()
             {
                 failed += 1;

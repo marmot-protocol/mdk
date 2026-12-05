@@ -138,14 +138,11 @@ fn build_routed_engine(storage: SqliteAccountStorage) -> Engine<SqliteAccountSto
         .expect("build routed engine")
 }
 
-async fn create_confirmed_group(
-    engine: &mut Engine<SqliteAccountStorage>,
-    with_route: bool,
-) -> GroupId {
-    create_confirmed_group_with_route(engine, with_route.then_some(ROUTE_BYTES)).await
+fn create_confirmed_group(engine: &mut Engine<SqliteAccountStorage>, with_route: bool) -> GroupId {
+    create_confirmed_group_with_route(engine, with_route.then_some(ROUTE_BYTES))
 }
 
-async fn create_confirmed_group_with_route(
+fn create_confirmed_group_with_route(
     engine: &mut Engine<SqliteAccountStorage>,
     route: Option<[u8; 32]>,
 ) -> GroupId {
@@ -168,11 +165,10 @@ async fn create_confirmed_group_with_route(
             app_components,
             initial_admins: vec![],
         })
-        .await
         .expect("create group");
     match send_result {
         SendResult::GroupCreated { pending, .. } => {
-            engine.confirm_published(pending).await.expect("confirm");
+            engine.confirm_published(pending).expect("confirm");
         }
         // Current-profile founding creation is already canonical locally.
         SendResult::FoundingGroupCreated { .. } => {}
@@ -207,16 +203,13 @@ fn insert_marmot_group_without_openmls_state(
         .expect("insert marmot group record without openmls state");
 }
 
-#[tokio::test]
-async fn seeded_group_is_listed_but_gated_until_hydrated() {
+#[test]
+fn seeded_group_is_listed_but_gated_until_hydrated() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, false).await;
+    let group_id = create_confirmed_group(&mut initial, false);
     let stored_epoch = storage.get_group(&group_id).unwrap().epoch;
-    let package = initial
-        .fresh_key_package()
-        .await
-        .expect("healthy candidate");
+    let package = initial.fresh_key_package().expect("healthy candidate");
     initial
         .invite_key_package_requirements(&group_id)
         .expect("requirements of a live group")
@@ -354,8 +347,8 @@ async fn seeded_group_is_listed_but_gated_until_hydrated() {
     );
 }
 
-#[tokio::test]
-async fn ensure_hydrated_failure_quarantines_with_open_time_parity() {
+#[test]
+fn ensure_hydrated_failure_quarantines_with_open_time_parity() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let broken_group = GroupId::new(b"missing-openmls-state".to_vec());
     insert_marmot_group_without_openmls_state(&storage, &broken_group, 7);
@@ -401,11 +394,11 @@ async fn ensure_hydrated_failure_quarantines_with_open_time_parity() {
     );
 }
 
-#[tokio::test]
-async fn cheap_pass_is_idempotent_and_never_demotes_a_live_group() {
+#[test]
+fn cheap_pass_is_idempotent_and_never_demotes_a_live_group() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, false).await;
+    let group_id = create_confirmed_group(&mut initial, false);
     drop(initial);
 
     let mut reopened = build_engine(storage);
@@ -422,11 +415,11 @@ async fn cheap_pass_is_idempotent_and_never_demotes_a_live_group() {
     assert!(reopened.members(&group_id).is_ok());
 }
 
-#[tokio::test]
-async fn ingest_hydrates_seeded_group_resolved_through_durable_route() {
+#[test]
+fn ingest_hydrates_seeded_group_resolved_through_durable_route() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_routed_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, true).await;
+    let group_id = create_confirmed_group(&mut initial, true);
     drop(initial);
 
     // Group establishment persisted the transport route durably.
@@ -443,18 +436,16 @@ async fn ingest_hydrates_seeded_group_resolved_through_durable_route() {
 
     // An inbound message addressed to the transport route resolves through
     // the durably seeded index and promotes the group before the peel.
-    let _ = reopened
-        .ingest(TransportMessage {
-            id: MessageId::new(b"inbound-two-phase".to_vec()),
-            payload: b"not real mls bytes".to_vec(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ROUTE_BYTES.to_vec(),
-            },
-        })
-        .await;
+    let _ = reopened.ingest(TransportMessage {
+        id: MessageId::new(b"inbound-two-phase".to_vec()),
+        payload: b"not real mls bytes".to_vec(),
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("mock".into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: ROUTE_BYTES.to_vec(),
+        },
+    });
     assert!(
         reopened.unhydrated_group_ids().is_empty(),
         "ingest must hydrate the routed group on demand"
@@ -463,11 +454,11 @@ async fn ingest_hydrates_seeded_group_resolved_through_durable_route() {
     assert!(reopened.quarantined_groups().is_empty());
 }
 
-#[tokio::test]
-async fn ingest_backfills_route_for_record_predating_route_table() {
+#[test]
+fn ingest_backfills_route_for_record_predating_route_table() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_routed_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, true).await;
+    let group_id = create_confirmed_group(&mut initial, true);
     drop(initial);
 
     // Simulate a store migrated from before the route table: the group
@@ -485,18 +476,16 @@ async fn ingest_backfills_route_for_record_predating_route_table() {
     // The routing miss triggers the one-shot backfill: the group's MLS state
     // is loaded once, its route persisted and indexed, and the message then
     // resolves and hydrates the group.
-    let _ = reopened
-        .ingest(TransportMessage {
-            id: MessageId::new(b"inbound-backfill".to_vec()),
-            payload: b"not real mls bytes".to_vec(),
-            timestamp: Timestamp(0),
-            causal_deps: vec![],
-            source: TransportSource("mock".into()),
-            envelope: TransportEnvelope::GroupMessage {
-                transport_group_id: ROUTE_BYTES.to_vec(),
-            },
-        })
-        .await;
+    let _ = reopened.ingest(TransportMessage {
+        id: MessageId::new(b"inbound-backfill".to_vec()),
+        payload: b"not real mls bytes".to_vec(),
+        timestamp: Timestamp(0),
+        causal_deps: vec![],
+        source: TransportSource("mock".into()),
+        envelope: TransportEnvelope::GroupMessage {
+            transport_group_id: ROUTE_BYTES.to_vec(),
+        },
+    });
     assert!(
         reopened.unhydrated_group_ids().is_empty(),
         "backfilled route must resolve and hydrate the group"
@@ -509,15 +498,15 @@ async fn ingest_backfills_route_for_record_predating_route_table() {
     assert!(reopened.members(&group_id).is_ok());
 }
 
-#[tokio::test]
-async fn unknown_route_backfill_probes_at_most_four_pending_groups() {
+#[test]
+fn unknown_route_backfill_probes_at_most_four_pending_groups() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_routed_engine(storage.clone());
     let routes = [[0x41; 32], [0x42; 32], [0x43; 32], [0x44; 32], [0x45; 32]];
     let mut expected = Vec::new();
     let mut before_groups = Vec::new();
     for route in routes {
-        let group_id = create_confirmed_group_with_route(&mut initial, Some(route)).await;
+        let group_id = create_confirmed_group_with_route(&mut initial, Some(route));
         before_groups.push(storage.get_group(&group_id).unwrap());
         expected.push((route.to_vec(), group_id));
     }
@@ -548,7 +537,7 @@ async fn unknown_route_backfill_probes_at_most_four_pending_groups() {
     ] {
         let msg = inbound([0xee; 32], id);
         assert!(matches!(
-            reopened.ingest(msg.clone()).await.unwrap(),
+            reopened.ingest(msg.clone()).unwrap(),
             IngestOutcome::Ignored {
                 category: InputRejectionCategory::UnknownGroup
             }
@@ -588,14 +577,14 @@ async fn unknown_route_backfill_probes_at_most_four_pending_groups() {
     }
 }
 
-#[tokio::test]
-async fn failed_route_backfill_retries_after_group_context_is_repaired() {
+#[test]
+fn failed_route_backfill_retries_after_group_context_is_repaired() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("route-backfill.db");
     let key = storage_sqlite::SqlCipherKey::raw([0x53; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let mut initial = build_routed_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, true).await;
+    let group_id = create_confirmed_group(&mut initial, true);
     let before = storage.get_group(&group_id).unwrap();
     let members = initial.members(&group_id).unwrap();
     storage
@@ -672,7 +661,7 @@ async fn failed_route_backfill_retries_after_group_context_is_repaired() {
 
     let msg = inbound(ROUTE_BYTES, b"retry-after-context-repair");
     assert!(matches!(
-        reopened.ingest(msg.clone()).await.unwrap(),
+        reopened.ingest(msg.clone()).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::UnknownGroup
         }
@@ -697,7 +686,7 @@ async fn failed_route_backfill_retries_after_group_context_is_repaired() {
     // on exact wrapper redelivery, without explicit hydration or another nudge.
     write_context(&context.4);
     assert!(matches!(
-        reopened.ingest(msg).await.unwrap(),
+        reopened.ingest(msg).unwrap(),
         IngestOutcome::Ignored {
             category: InputRejectionCategory::InvalidEncoding
         }
@@ -725,16 +714,16 @@ fn route_pairs(storage: &SqliteAccountStorage) -> Vec<(Vec<u8>, GroupId)> {
     pairs
 }
 
-async fn confirm_evolution(engine: &mut Engine<SqliteAccountStorage>, result: SendResult) {
+fn confirm_evolution(engine: &mut Engine<SqliteAccountStorage>, result: SendResult) {
     match result {
         SendResult::GroupEvolution { pending, .. } => {
-            engine.confirm_published(pending).await.expect("confirm");
+            engine.confirm_published(pending).expect("confirm");
         }
         other => panic!("expected group evolution, got {other:?}"),
     }
 }
 
-async fn rotate_route(
+fn rotate_route(
     engine: &mut Engine<SqliteAccountStorage>,
     group_id: &GroupId,
     new_route: [u8; 32],
@@ -749,21 +738,19 @@ async fn rotate_route(
                 data: encode_nostr_routing_v1(&routing).expect("encode routing"),
             }],
         })
-        .await
         .expect("rotate routing");
-    confirm_evolution(engine, result).await;
+    confirm_evolution(engine, result);
 }
 
-async fn rename_group(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId, name: &str) {
+fn rename_group(engine: &mut Engine<SqliteAccountStorage>, group_id: &GroupId, name: &str) {
     let result = engine
         .send(SendIntent::UpdateGroupData {
             group_id: group_id.clone(),
             name: Some(name.into()),
             description: None,
         })
-        .await
         .expect("rename group");
-    confirm_evolution(engine, result).await;
+    confirm_evolution(engine, result);
 }
 
 fn inbound(route: [u8; 32], id: &[u8]) -> TransportMessage {
@@ -786,8 +773,8 @@ fn inbound(route: [u8; 32], id: &[u8]) -> TransportMessage {
 /// projected members. When the write fails, a missing roster stays missing
 /// and its group live, while a wrong one quarantines its group until an open
 /// can replace it.
-#[tokio::test]
-async fn full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one() {
+#[test]
+fn full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_one() {
     use cgka_traits::storage::{CommittedMembers, CommittedRosterStorage};
     use storage_sqlite::{SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher};
 
@@ -796,8 +783,8 @@ async fn full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_o
     let key = SqlCipherKey::raw([0x31; 32]);
     let storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
     let mut initial = build_engine(storage.clone());
-    let missing = create_confirmed_group(&mut initial, false).await;
-    let wrong = create_confirmed_group(&mut initial, false).await;
+    let missing = create_confirmed_group(&mut initial, false);
+    let wrong = create_confirmed_group(&mut initial, false);
     let recorded = storage.committed_roster(&wrong).unwrap().unwrap();
     drop(initial);
 
@@ -863,8 +850,8 @@ async fn full_hydration_records_a_missing_committed_roster_and_repairs_a_wrong_o
 /// before committed rosters existed gets one: the members its tombstone
 /// records. A wrong roster the write cannot replace fails the group closed
 /// there, as full hydration does, until an open can replace it.
-#[tokio::test]
-async fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
+#[test]
+fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
     use cgka_engine::ManualConvergenceClock;
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::storage::{CommittedMembers, CommittedRosterStorage, DisbandTombstoneStorage};
@@ -894,8 +881,8 @@ async fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
             .unwrap()
     };
     let mut bob = bob_engine(storage.clone());
-    let group = found_and_join(&mut alice, &mut bob).await;
-    let disband = published_disband(&mut alice, &clock, &group).await;
+    let group = found_and_join(&mut alice, &mut bob);
+    let disband = published_disband(&mut alice, &clock, &group);
     bob.buffer_openmls_convergence_message_at(&group, disband, 1_000)
         .unwrap();
     for now in [1_000_000, 2_000_000, 3_000_000] {
@@ -964,11 +951,11 @@ async fn cheap_pass_records_a_settled_disbands_roster_from_its_tombstone() {
     assert_eq!(roster_members(&storage), Some(former));
 }
 
-#[tokio::test]
-async fn hydrate_all_fully_hydrates_unrecoverable_groups() {
+#[test]
+fn hydrate_all_fully_hydrates_unrecoverable_groups() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_routed_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, true).await;
+    let group_id = create_confirmed_group(&mut initial, true);
     drop(initial);
 
     // Mark the durable halt and wipe the route rows: full hydration must
@@ -1008,13 +995,13 @@ async fn hydrate_all_fully_hydrates_unrecoverable_groups() {
     );
 }
 
-#[tokio::test]
-async fn stale_route_stamp_triggers_backfill_repair_after_restart() {
+#[test]
+fn stale_route_stamp_triggers_backfill_repair_after_restart() {
     const ROTATED: [u8; 32] = [0x42; 32];
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut initial = build_routed_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut initial, true).await;
-    rotate_route(&mut initial, &group_id, ROTATED).await;
+    let group_id = create_confirmed_group(&mut initial, true);
+    rotate_route(&mut initial, &group_id, ROTATED);
     drop(initial);
 
     // Simulate a crash between the rotation commit apply and the post-commit
@@ -1031,7 +1018,7 @@ async fn stale_route_stamp_triggers_backfill_repair_after_restart() {
     // resolves through the bounded probe, hydrates the group, and repairs
     // the durable row. (Trusting any surviving row would send this message
     // down the UnknownGroup path instead.)
-    let _ = reopened.ingest(inbound(ROTATED, b"post-rotation")).await;
+    let _ = reopened.ingest(inbound(ROTATED, b"post-rotation"));
     assert!(
         reopened.unhydrated_group_ids().is_empty(),
         "current-route traffic must resolve and hydrate after the crash window"
@@ -1043,13 +1030,13 @@ async fn stale_route_stamp_triggers_backfill_repair_after_restart() {
     );
 }
 
-#[tokio::test]
-async fn rotated_route_is_retired_once_retention_window_passes() {
+#[test]
+fn rotated_route_is_retired_once_retention_window_passes() {
     const ROTATED: [u8; 32] = [0x42; 32];
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let mut engine = build_routed_engine(storage.clone());
-    let group_id = create_confirmed_group(&mut engine, true).await;
-    rotate_route(&mut engine, &group_id, ROTATED).await;
+    let group_id = create_confirmed_group(&mut engine, true);
+    rotate_route(&mut engine, &group_id, ROTATED);
 
     // Both routes coexist through the overlap window right after rotation.
     assert_eq!(
@@ -1064,7 +1051,7 @@ async fn rotated_route_is_retired_once_retention_window_passes() {
     // max_rewind_commits = 5); each commit apply refreshes the current
     // route's stamp and retires rows the window moved past.
     for step in 0..7 {
-        rename_group(&mut engine, &group_id, &format!("rename {step}")).await;
+        rename_group(&mut engine, &group_id, &format!("rename {step}"));
     }
     assert_eq!(
         route_pairs(&storage),
@@ -1080,13 +1067,13 @@ async fn rotated_route_is_retired_once_retention_window_passes() {
     reopened
         .hydrate_stable_groups_from_storage()
         .expect("cheap pass");
-    let _ = reopened.ingest(inbound(ROTATED, b"post-retirement")).await;
+    let _ = reopened.ingest(inbound(ROTATED, b"post-retirement"));
     assert!(reopened.unhydrated_group_ids().is_empty());
     assert!(reopened.members(&group_id).is_ok());
 }
 
-#[tokio::test]
-async fn failed_promotion_in_convergence_buffer_persists_no_row() {
+#[test]
+fn failed_promotion_in_convergence_buffer_persists_no_row() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let broken_group = GroupId::new(b"missing-openmls-state".to_vec());
     insert_marmot_group_without_openmls_state(&storage, &broken_group, 7);
@@ -1136,8 +1123,8 @@ async fn failed_promotion_in_convergence_buffer_persists_no_row() {
     );
 }
 
-#[tokio::test]
-async fn failed_promotion_in_convergence_advance_propagates() {
+#[test]
+fn failed_promotion_in_convergence_advance_propagates() {
     let storage = SqliteAccountStorage::in_memory_for_test().expect("storage");
     let broken_group = GroupId::new(b"missing-openmls-state".to_vec());
     insert_marmot_group_without_openmls_state(&storage, &broken_group, 7);
@@ -1150,9 +1137,7 @@ async fn failed_promotion_in_convergence_advance_propagates() {
     // A fresh promotion failure must propagate instead of letting the
     // advance loop read convergence state for the rejected group (and
     // potentially report it settled).
-    let result = engine
-        .advance_convergence_inputs_until_settled(&broken_group, 0)
-        .await;
+    let result = engine.advance_convergence_inputs_until_settled(&broken_group, 0);
     assert!(
         matches!(result, Err(EngineError::UnknownGroup(ref id)) if id == &broken_group),
         "failed promotion must propagate: {result:?}"

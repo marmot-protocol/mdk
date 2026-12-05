@@ -22,19 +22,19 @@ enum StagingKind {
     Unlink,
 }
 
-#[tokio::test]
-async fn late_link_projection_failure_preserves_the_complete_staging_owner() {
-    late_staging_failure(StagingKind::Link).await;
+#[test]
+fn late_link_projection_failure_preserves_the_complete_staging_owner() {
+    late_staging_failure(StagingKind::Link);
 }
 
-#[tokio::test]
-async fn late_same_account_add_projection_failure_preserves_the_complete_staging_owner() {
-    late_staging_failure(StagingKind::Sibling).await;
+#[test]
+fn late_same_account_add_projection_failure_preserves_the_complete_staging_owner() {
+    late_staging_failure(StagingKind::Sibling);
 }
 
-#[tokio::test]
-async fn late_unlink_projection_failure_preserves_the_complete_staging_owner() {
-    late_staging_failure(StagingKind::Unlink).await;
+#[test]
+fn late_unlink_projection_failure_preserves_the_complete_staging_owner() {
+    late_staging_failure(StagingKind::Unlink);
 }
 
 fn independent_rows(
@@ -69,7 +69,7 @@ fn independent_rows(
         .collect()
 }
 
-async fn late_staging_failure(kind: StagingKind) {
+fn late_staging_failure(kind: StagingKind) {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("device-staging.sqlite");
     let key = SqlCipherKey::raw([0xa6; 32]);
@@ -82,10 +82,9 @@ async fn late_staging_failure(kind: StagingKind) {
                 &mut phone,
                 &roster(&[(1, "Phone"), (2, "Laptop")]),
                 &mut [&mut laptop],
-            )
-            .await;
+            );
             let mut tablet = roster_device(b"alice");
-            let key_package = tablet.engine.fresh_key_package().await.unwrap();
+            let key_package = tablet.engine.fresh_key_package().unwrap();
             let update = DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::SetDevice(
                 slot(3),
                 DeviceEntryV1 {
@@ -111,8 +110,7 @@ async fn late_staging_failure(kind: StagingKind) {
                 &mut phone,
                 &roster(&[(1, "Phone"), (2, "Laptop")]),
                 &mut [&mut laptop],
-            )
-            .await;
+            );
             let update =
                 DeviceRosterUpdateV1::new(vec![DeviceRosterOperationV1::RemoveDevice(slot(2))])
                     .unwrap();
@@ -127,10 +125,9 @@ async fn late_staging_failure(kind: StagingKind) {
             let (bob, mut new, device_gid) = tag_devices(vec![
                 roster_device_on(storage.clone(), b"bob"),
                 roster_device(b"bob"),
-            ])
-            .await;
+            ]);
             let mut laptop = new.remove(0);
-            let members = routed_members(chat_device(b"alice"), bob).await;
+            let members = routed_members(chat_device(b"alice"), bob);
             let private = handed(&mut laptop, slot(2), slot(1));
             let intent = add_own_devices(&members.gid, vec![private]);
             (
@@ -172,7 +169,7 @@ async fn late_staging_failure(kind: StagingKind) {
             before_messages.len() + outgoing_rows
         ))
         .unwrap();
-    let failed = sender.engine.send(intent.clone()).await;
+    let failed = sender.engine.send(intent.clone());
     assert!(
         matches!(&failed,Err(EngineError::Storage(StorageError::Backend(detail))) if detail.contains("device-staging-projection-fault")),
         "{kind:?}: final projection must be the failing step: {failed:?}"
@@ -227,12 +224,12 @@ async fn late_staging_failure(kind: StagingKind) {
         pending,
         welcomes,
         msg,
-    } = sender.engine.send(intent).await.unwrap()
+    } = sender.engine.send(intent).unwrap()
     else {
         panic!("{kind:?}: expected staged retry")
     };
     let welcomes = seal_and_bind(&mut sender.engine, &welcomes);
-    sender.engine.confirm_published(pending).await.unwrap();
+    sender.engine.confirm_published(pending).unwrap();
     match kind {
         StagingKind::Link => {
             assert_eq!(welcomes.len(), 1);
@@ -242,11 +239,11 @@ async fn late_staging_failure(kind: StagingKind) {
                 &sender,
                 key_package.as_ref().unwrap(),
             );
-            assert_joins(&mut target, &welcomes[0], &group_id, &sender).await;
+            assert_joins(&mut target, &welcomes[0], &group_id, &sender);
         }
         StagingKind::Unlink => {
             assert!(welcomes.is_empty());
-            assert_accepted(&mut target, &route_to_group(&msg, &group_id), &group_id).await;
+            assert_accepted(&mut target, &route_to_group(&msg, &group_id), &group_id);
             assert!(target.engine.group_record(&group_id).unwrap().removed);
             assert!(!roster_of(&sender, &group_id).devices.contains_key(&slot(2)));
         }
@@ -254,7 +251,7 @@ async fn late_staging_failure(kind: StagingKind) {
             assert!(welcomes.is_empty());
             let owed = owed(&sender);
             assert_eq!(owed.len(), 1);
-            assert_joins_from(&mut target, &owed[0], &group_id, &sender).await;
+            assert_joins_from(&mut target, &owed[0], &group_id, &sender);
         }
     }
     assert_eq!(
