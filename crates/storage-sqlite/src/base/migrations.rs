@@ -467,6 +467,8 @@ mod migration_0237_transport_fanout_schedule;
 mod migration_0238_local_submission_media_receipt;
 #[path = "migrations/0239_multi_suite_lifecycle_and_history_keys.rs"]
 mod migration_0239_multi_suite_lifecycle_and_history_keys;
+#[path = "migrations/0240_chat_list_agent_session_title.rs"]
+mod migration_0240_chat_list_agent_session_title;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1755,6 +1757,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0239_multi_suite_lifecycle_and_history_keys",
         suspend_foreign_keys: &[],
         apply: migration_0239_multi_suite_lifecycle_and_history_keys::apply,
+    },
+    Migration {
+        version: 240,
+        name: "0240_chat_list_agent_session_title",
+        suspend_foreign_keys: &[],
+        apply: migration_0240_chat_list_agent_session_title::apply,
     },
 ];
 
@@ -3102,6 +3110,7 @@ mod tests {
         run(&mut conn, &MIGRATIONS[..77]).unwrap();
         let value = crate::StoredChatPresentation {
             presentation: crate::ConversationPresentation {
+                agent_session: None,
                 title: crate::PresentationText::Literal("Chat".into()),
                 avatar: crate::SelectedAvatar::RemoteImage {
                     url: "https://example.com/avatar.png".into(),

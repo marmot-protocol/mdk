@@ -11,6 +11,15 @@ impl PresentationMaintenance {
         let app = &client.app;
         let storage = app.account_storage(&client.state.label)?;
         let shared = app.shared_storage()?;
+        // Rows projected before the agent session title get it here, one
+        // bounded step per pass, off every read path. Each row whose title
+        // changed is queued for the worker to publish after this pass.
+        let backfill = storage.app_storage().backfill_chat_list_agent_sessions();
+        if let Ok(step) = &backfill {
+            for group_id_hex in &step.changed_groups {
+                client.queue_agent_session_row_update(group_id_hex.clone());
+            }
+        }
         let result =
             crate::chat_presentation::maintenance::prepare_batch(&storage, &shared, account_id);
         // Inspect committed state even after a failed later step. A fresh worker always compares,
@@ -25,7 +34,8 @@ impl PresentationMaintenance {
             );
             self.last_notified = Some(version);
         }
-        result
+        let more = backfill?.more;
+        Ok(result? || more)
     }
 }
 

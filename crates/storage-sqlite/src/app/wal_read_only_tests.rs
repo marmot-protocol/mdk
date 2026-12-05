@@ -66,6 +66,7 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
                 avatar_source: PresentationSource::GroupFallback,
                 peer_id: Some(peer.clone()),
                 resolution: PresentationResolution::Cached,
+                agent_session: None,
             },
             profile_version: Some(ChatPresentationVersion {
                 store_epoch: app.chat_presentation_version().unwrap().store_epoch,
@@ -144,9 +145,11 @@ fn seed_rich_account(store: &SqliteAccountStorage) {
         license: None,
     })
     .unwrap();
+    app.backfill_chat_list_agent_sessions().unwrap();
 }
 
 fn assert_all_ui_reads_succeed(app: &SqliteAppStorage) {
+    app.backfill_chat_list_agent_sessions().unwrap();
     let message_id = format!("{:064x}", 1);
     let window = app
         .read_chat_list_window(ChatListWindowQuery {

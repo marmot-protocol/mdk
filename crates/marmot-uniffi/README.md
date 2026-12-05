@@ -1193,6 +1193,9 @@ Take `snapshot()` once (generation plus sequence zero), then consume `next()` as
 Each row contains the existing chat-list fields and MDK's selected title/avatar; hosts render the typed fallback text
 with their own localization and load the selected avatar descriptor without a roster/profile lookup.
 `presentedChatList` and `presentedChatListRow` provide the same local contract for one-shot and creation/rebind paths.
+Rows and conversation presentations also carry `agentSession`, the display-only title of the chat's latest agent
+session: the agent's plaintext, null when there is none or that agent is blocked, and refreshed on edits, deletions and
+pruning. See [agent session title](CHAT-LIST-ROWS.md#agent-session-title).
 
 First use can await bounded local preparation. `ChatPresentationNotReady` means preparation did not advance and may be
 retried after maintenance; it is not an empty list or missing group. Storage errors remain errors. Ready reads do no
