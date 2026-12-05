@@ -189,6 +189,10 @@ use crate::TimelineMessageChange;
 #[derive(Clone)]
 pub struct MarmotAppRuntime {
     events: broadcast::Sender<MarmotAppEvent>,
+    /// The listener every notification wake of a wake-collection runtime
+    /// (`CursorPersistence::Frozen`) drains; `None` for any other runtime,
+    /// whose wakes each listen for themselves. See `WakeNotificationListener`.
+    wake_listener: Option<Arc<Mutex<WakeNotificationListener>>>,
     shared: RuntimeSharedServices,
     accounts: AccountManager,
     setup: onboarding::SetupState,
@@ -524,6 +528,10 @@ pub struct RuntimeSharedServices {
 type AccountCatchUpBarrier = (String, Arc<tokio::sync::Barrier>);
 
 const MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT: usize = MAX_SEEN_EVENT_IDS;
+
+/// Capacity of the runtime's event channel, and of the events a notification
+/// wake listener holds for a later wake.
+const RUNTIME_EVENT_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 struct MessageSubscriptionSeenIds {
@@ -1889,12 +1897,15 @@ pub enum MarmotAppEvent {
 
 impl MarmotAppRuntime {
     pub fn new(app: MarmotApp) -> Self {
-        let (events, _) = broadcast::channel(1024);
+        let (events, _) = broadcast::channel(RUNTIME_EVENT_CAPACITY);
+        let wake_listener = (app.cursor_persistence() == crate::CursorPersistence::Frozen)
+            .then(|| Arc::new(Mutex::new(WakeNotificationListener::new(&events))));
         let shared = RuntimeSharedServices::for_app(&app);
         let setup = onboarding::SetupState::new();
         let accounts = AccountManager::new(app, events.clone(), shared.clone(), setup.clone());
         Self {
             events,
+            wake_listener,
             shared,
             accounts,
             setup,
@@ -2186,9 +2197,34 @@ impl MarmotAppRuntime {
         let work = async move {
             let max_wait = Duration::from_millis(u64::from(max_wait_ms.max(1)));
             let started = Instant::now();
-            let recovery_watermark = notifications::unix_now_seconds();
-            let mut events = self.events.subscribe();
-            let catch_up = timeout(max_wait, self.catch_up_accounts()).await;
+            let mut held_listener;
+            let mut wake_listener;
+            let listener = match &self.wake_listener {
+                // Wakes take the runtime's listener in turn, within their
+                // own budget, so no two drain it at once.
+                Some(shared) => match timeout(max_wait, shared.lock()).await {
+                    Ok(guard) => {
+                        held_listener = guard;
+                        &mut *held_listener
+                    }
+                    Err(_) => {
+                        return BackgroundNotificationCollection {
+                            status: NotificationCollectionStatus::Failed,
+                            notifications: Vec::new(),
+                            error: Some("notification wake collection timed out".into()),
+                        };
+                    }
+                },
+                None => {
+                    wake_listener = WakeNotificationListener::new(&self.events);
+                    &mut wake_listener
+                }
+            };
+            let catch_up = timeout(
+                max_wait.saturating_sub(started.elapsed()),
+                self.catch_up_accounts(),
+            )
+            .await;
             let remaining = max_wait.saturating_sub(started.elapsed());
             match catch_up {
                 Ok(Ok(())) => {}
@@ -2196,14 +2232,7 @@ impl MarmotAppRuntime {
                     // Catch-up failed, but events already published into this
                     // receiver must still be projected so a partial ingest is not
                     // discarded as an empty failure.
-                    let drained = drain_wake_notification_events(&mut events, Duration::ZERO).await;
-                    let notifications = project_wake_notification_events(
-                        self.accounts.app.clone(),
-                        drained,
-                        Some(recovery_watermark),
-                    )
-                    .await
-                    .unwrap_or_default();
+                    let notifications = listener.collect(&self.accounts.app, Duration::ZERO).await;
                     if notifications.is_empty() {
                         return BackgroundNotificationCollection {
                             status: NotificationCollectionStatus::Failed,
@@ -2222,14 +2251,7 @@ impl MarmotAppRuntime {
                     // receiver must still be projected. A background wake often
                     // exhausts its budget on cold sockets after messages have
                     // already landed.
-                    let drained = drain_wake_notification_events(&mut events, Duration::ZERO).await;
-                    let notifications = project_wake_notification_events(
-                        self.accounts.app.clone(),
-                        drained,
-                        Some(recovery_watermark),
-                    )
-                    .await
-                    .unwrap_or_default();
+                    let notifications = listener.collect(&self.accounts.app, Duration::ZERO).await;
                     let timed_out = notifications.is_empty();
                     return BackgroundNotificationCollection {
                         status: if timed_out {
@@ -2243,14 +2265,7 @@ impl MarmotAppRuntime {
                 }
             }
 
-            let drained = drain_wake_notification_events(&mut events, remaining).await;
-            let notifications = project_wake_notification_events(
-                self.accounts.app.clone(),
-                drained,
-                Some(recovery_watermark),
-            )
-            .await
-            .unwrap_or_default();
+            let notifications = listener.collect(&self.accounts.app, remaining).await;
             BackgroundNotificationCollection {
                 status: if notifications.is_empty() {
                     NotificationCollectionStatus::NoData
@@ -10674,17 +10689,80 @@ where
         .map_err(|err| AppError::BlockingTask(err.to_string()))?
 }
 
+/// What a notification wake reports from: the runtime's events since the
+/// listener was made, less what it already reported.
+///
+/// A wake-collection runtime (`CursorPersistence::Frozen`, the iOS NSE) keeps
+/// one for its whole life, made with the runtime: its worker can read a
+/// message over an open socket before that message's push wakes the runtime,
+/// and the listener holds that event for the next wake (#3939). Any other
+/// runtime makes one per wake, so a wake never reports again what the
+/// foreground already received live.
+///
+/// The event channel is bounded (`RUNTIME_EVENT_CAPACITY`), so a listener
+/// that falls behind lags rather than grows. A lagged wake rebuilds from the
+/// stored messages received since the listener was made, as
+/// `subscribe_notifications` does, and reports only what it has not reported.
+struct WakeNotificationListener {
+    events: broadcast::Receiver<MarmotAppEvent>,
+    /// Events taken off `events` that no wake has finished projecting. They
+    /// stay here, not in the wake, so a wake the host cancels leaves them to
+    /// the next one.
+    pending: WakeNotificationDrain,
+    recovery_watermark: u64,
+    reported: MessageSubscriptionSeenIds,
+}
+
+impl WakeNotificationListener {
+    fn new(events: &broadcast::Sender<MarmotAppEvent>) -> Self {
+        // Read before subscribing, so the receiver misses nothing newer.
+        let recovery_watermark = notifications::unix_now_seconds();
+        Self {
+            events: events.subscribe(),
+            pending: WakeNotificationDrain::default(),
+            recovery_watermark,
+            reported: MessageSubscriptionSeenIds::with_limit(MESSAGE_SUBSCRIPTION_SEEN_ID_LIMIT),
+        }
+    }
+
+    async fn collect(&mut self, app: &MarmotApp, wait: Duration) -> Vec<NotificationUpdate> {
+        drain_wake_notification_events(&mut self.events, &mut self.pending, wait).await;
+        let mut notifications = project_wake_notification_events(
+            app.clone(),
+            self.pending.clone(),
+            Some(self.recovery_watermark),
+        )
+        .await
+        .unwrap_or_default();
+        self.pending = WakeNotificationDrain::default();
+        notifications.retain(|update| self.reported.should_emit(update.delivery_key.clone()));
+        notifications
+    }
+}
+
+#[derive(Clone, Default)]
 struct WakeNotificationDrain {
     events: Vec<MarmotAppEvent>,
     lagged: bool,
 }
 
+impl WakeNotificationDrain {
+    fn push(&mut self, event: MarmotAppEvent) {
+        // Held events stay within the channel's bound; past it, the wake
+        // rebuilds from storage as it does for a lag.
+        if self.events.len() >= RUNTIME_EVENT_CAPACITY {
+            self.events.clear();
+            self.lagged = true;
+        }
+        self.events.push(event);
+    }
+}
+
 async fn drain_wake_notification_events(
     events: &mut broadcast::Receiver<MarmotAppEvent>,
+    drained: &mut WakeNotificationDrain,
     remaining: Duration,
-) -> WakeNotificationDrain {
-    let mut drained = Vec::new();
-    let mut lagged = false;
+) {
     let drain_until = Instant::now() + remaining;
     loop {
         match events.try_recv() {
@@ -10701,22 +10779,18 @@ async fn drain_wake_notification_events(
                 {
                     Ok(Ok(event)) => drained.push(event),
                     Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                        lagged = true;
+                        drained.lagged = true;
                         continue;
                     }
                     Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
                 }
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                lagged = true;
+                drained.lagged = true;
                 continue;
             }
             Err(broadcast::error::TryRecvError::Closed) => break,
         }
-    }
-    WakeNotificationDrain {
-        events: drained,
-        lagged,
     }
 }
 

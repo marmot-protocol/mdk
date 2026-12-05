@@ -340,6 +340,380 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
     live_runtime.shutdown().await;
 }
 
+/// Hand bob's newest sends to Alice's relay plane and wait until Alice's
+/// worker has ingested `text` on its own and published its `MessageReceived`,
+/// so the next wake starts after the event it must report. Returns the next
+/// relay cursor and the message's id.
+async fn deliver_and_await_worker_ingest(
+    relay: &ScriptedPushRelayClient,
+    runtime: &MarmotAppRuntime,
+    app: &MarmotApp,
+    from: usize,
+    text: &str,
+) -> (usize, String) {
+    let mut observed = runtime.subscribe();
+    let next = deliver_new_events_to_plane(relay, from, &app.inner.relay_plane).await;
+    let message_id_hex = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match observed.recv().await {
+                Ok(MarmotAppEvent::MessageReceived(received))
+                    if received.message.plaintext == text =>
+                {
+                    break received.message.message_id_hex;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("runtime events closed before the worker ingested the push")
+                }
+            }
+        }
+    })
+    .await
+    .expect("Alice's worker ingests the pushed message without a wake");
+    (next, message_id_hex)
+}
+
+/// Wait until the wall clock's Unix second is past `second`. Notification
+/// watermarks and retention expiry are `SystemTime` seconds, which paused
+/// Tokio time cannot move.
+async fn wait_until_clock_passes(second: u64) {
+    while crate::notifications::unix_now_seconds() <= second {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Overrun the runtime's bounded event channel so a wake listener lags and
+/// the events it held are overwritten.
+fn overrun_runtime_events(runtime: &MarmotAppRuntime) {
+    for _ in 0..2_048 {
+        let _ = runtime.events.send(MarmotAppEvent::LinkedDevicesChanged {
+            account_id_hex: String::new(),
+            account_label: String::new(),
+        });
+    }
+}
+
+fn wake_previews(wake: &crate::BackgroundNotificationCollection) -> Vec<(String, Option<String>)> {
+    wake.notifications
+        .iter()
+        .map(|n| (n.group_id_hex.clone(), n.preview_text.clone()))
+        .collect()
+}
+
+/// A `CursorPersistence::Frozen` runtime (the iOS NSE) reports, at the next
+/// wake, a message its worker ingested while no wake was collecting, and
+/// reports it only once (#3939, #4028). Each push here is ingested and
+/// published before its wake starts, as when a relay delivers a message over
+/// an open socket ahead of its APNs push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_wake_reports_message_ingested_before_the_wake_exactly_once() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let mut cursor = fx.relay.published_events.lock().unwrap().len();
+    for text in ["hello in group A", "second push in group A"] {
+        fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+        cursor =
+            deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text)
+                .await
+                .0;
+        let wake = frozen_runtime
+            .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+            .await;
+        assert_eq!(wake.error, None);
+        assert_eq!(
+            wake.status,
+            NotificationCollectionStatus::NewData,
+            "the wake must report {text:?}, which the worker ingested before the wake began"
+        );
+        assert_eq!(
+            wake_previews(&wake),
+            vec![(group_a_hex.clone(), Some(text.to_owned()))]
+        );
+    }
+
+    let wake = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert_eq!(
+        (wake.status, wake_previews(&wake)),
+        (NotificationCollectionStatus::NoData, Vec::new()),
+        "a wake must not report a message an earlier wake already reported"
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
+/// When a `CursorPersistence::Frozen` runtime's wake listener falls more
+/// than the event channel's capacity behind between wakes, the next wake
+/// rebuilds from stored messages: it still reports the message ingested
+/// since the previous wake, and not one that wake already reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_lagged_wake_recovers_messages_since_the_last_wake_once() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+    let reported = (group_a_hex.clone(), Some("reported by wake 1".to_owned()));
+    let between = (group_a_hex, Some("ingested between wakes".to_owned()));
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    fx.bob
+        .send(&fx.group_a, b"reported by wake 1")
+        .await
+        .unwrap();
+    let (cursor, _) = deliver_and_await_worker_ingest(
+        &fx.relay,
+        &frozen_runtime,
+        &frozen_app,
+        cursor,
+        "reported by wake 1",
+    )
+    .await;
+    let wake1 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake_previews(&wake1), vec![reported.clone()]);
+
+    fx.bob
+        .send(&fx.group_a, b"ingested between wakes")
+        .await
+        .unwrap();
+    deliver_and_await_worker_ingest(
+        &fx.relay,
+        &frozen_runtime,
+        &frozen_app,
+        cursor,
+        "ingested between wakes",
+    )
+    .await;
+    // Recovery keeps rows observed in its watermark's own second, so let the
+    // clock pass the ingest's second: a watermark taken at this wake would
+    // then exclude the message.
+    wait_until_clock_passes(crate::notifications::unix_now_seconds()).await;
+    overrun_runtime_events(&frozen_runtime);
+
+    let wake2 = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake2.error, None);
+    assert_eq!(wake2.status, NotificationCollectionStatus::NewData);
+    let previews = wake_previews(&wake2);
+    assert!(
+        previews.contains(&between),
+        "a lagged wake must recover the message ingested since the last wake: {previews:?}"
+    );
+    assert!(
+        !previews.contains(&reported),
+        "a lagged wake must not repeat what an earlier wake reported: {previews:?}"
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
+/// A foreground (`CursorPersistence::Advance`) runtime's wake reports only
+/// what arrives while it collects: a message the worker ingested before the
+/// wake was already delivered live, so the wake must not notify it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advance_wake_does_not_report_message_ingested_before_the_wake() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let live_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Advance);
+    let live_runtime = MarmotAppRuntime::new(live_app.clone());
+    live_runtime.reconcile_accounts().await.unwrap();
+    live_runtime.catch_up_accounts().await.unwrap();
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let text = "seen in the foreground";
+    fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+    deliver_and_await_worker_ingest(&fx.relay, &live_runtime, &live_app, cursor, text).await;
+
+    let wake = live_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert_eq!(
+        (wake.status, wake_previews(&wake)),
+        (NotificationCollectionStatus::NoData, Vec::new()),
+        "a foreground runtime's wake must not re-report a message delivered before it"
+    );
+
+    live_runtime.shutdown().await;
+}
+
+/// A wake the host cancels after it took a message's event off a
+/// `CursorPersistence::Frozen` runtime's listener leaves that message to the
+/// next wake: a cancelled UniFFI call aborts the wake's task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_cancelled_wake_leaves_drained_messages_to_the_next_wake() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let text = "drained by a cancelled wake";
+    fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+    deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text).await;
+
+    let runtime_for_wake = frozen_runtime.clone();
+    let cancelled = tokio::spawn(async move {
+        runtime_for_wake
+            .collect_notifications_after_wake(30_000, NotificationWakeSource::ApnsNse)
+            .await
+    });
+    // The wake listener is now the channel's only receiver, so once nothing
+    // is queued the wake has taken the message's event.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !frozen_runtime.events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the wake drains the held event");
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+
+    let wake = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert_eq!(
+        wake_previews(&wake),
+        vec![(group_a_hex, Some(text.to_owned()))],
+        "the next wake must report what the cancelled wake drained"
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
+/// Receive a message on a `CursorPersistence::Frozen` runtime, let bob delete
+/// it before any wake, optionally overrun the event channel so the wake lags
+/// and rebuilds from storage, and check the wake never shows its text.
+async fn assert_frozen_wake_withholds_deleted_message(lagged: bool) {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let text = "deleted before the wake";
+    fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+    let (cursor, message_id_hex) =
+        deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text)
+            .await;
+    fx.bob
+        .delete_message(&fx.group_a, &message_id_hex)
+        .await
+        .unwrap();
+    deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !frozen_app
+            .reaction_target("alice", &group_a_hex, &message_id_hex)
+            .unwrap()
+            .is_some_and(|row| row.deleted)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Alice's worker applies the deletion without a wake");
+    if lagged {
+        overrun_runtime_events(&frozen_runtime);
+    }
+
+    let wake = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert!(
+        wake.notifications
+            .iter()
+            .all(|n| n.preview_text.as_deref() != Some(text)),
+        "a wake (lagged: {lagged}) must not show a deleted message's text: {:?}",
+        wake.notifications
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
+/// A `CursorPersistence::Frozen` wake never shows the text of a held message
+/// that was deleted before the wake reported it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_wake_withholds_a_held_message_deleted_before_the_wake() {
+    assert_frozen_wake_withholds_deleted_message(false).await;
+}
+
+/// A lagged `CursorPersistence::Frozen` wake, which rebuilds from raw stored
+/// events, never shows the text of a message deleted before the wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_lagged_wake_withholds_a_message_deleted_before_the_wake() {
+    assert_frozen_wake_withholds_deleted_message(true).await;
+}
+
+/// A `CursorPersistence::Frozen` wake never shows the text of a held message
+/// whose disappearing-message retention expired, and storage pruned it,
+/// before the wake reported it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_wake_withholds_a_held_message_whose_retention_expired() {
+    let mut fx = setup_three_groups_for_alice_and_bob().await;
+    let frozen_app = open_alice_app(&fx.alice_dir, &fx.relay, CursorPersistence::Frozen);
+    let frozen_runtime = MarmotAppRuntime::new(frozen_app.clone());
+    frozen_runtime.reconcile_accounts().await.unwrap();
+    frozen_runtime.catch_up_accounts().await.unwrap();
+    let group_a_hex = hex::encode(fx.group_a.as_slice());
+
+    let cursor = fx.relay.published_events.lock().unwrap().len();
+    let text = "disappears before the wake";
+    fx.bob
+        .update_message_retention(&fx.group_a, 1)
+        .await
+        .unwrap();
+    fx.bob.send(&fx.group_a, text.as_bytes()).await.unwrap();
+    let (_, message_id_hex) =
+        deliver_and_await_worker_ingest(&fx.relay, &frozen_runtime, &frozen_app, cursor, text)
+            .await;
+    wait_until_clock_passes(crate::notifications::unix_now_seconds()).await;
+    frozen_app
+        .secure_prune_expired_account_app_events(
+            "alice",
+            &group_a_hex,
+            crate::notifications::unix_now_seconds(),
+        )
+        .unwrap();
+    assert!(
+        frozen_app
+            .reaction_target("alice", &group_a_hex, &message_id_hex)
+            .unwrap()
+            .is_none(),
+        "retention must have pruned the message's row"
+    );
+
+    let wake = frozen_runtime
+        .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
+        .await;
+    assert_eq!(wake.error, None);
+    assert!(
+        wake.notifications
+            .iter()
+            .all(|n| n.preview_text.as_deref() != Some(text)),
+        "a wake must not show an expired message's text: {:?}",
+        wake.notifications
+    );
+
+    frozen_runtime.shutdown().await;
+}
+
 /// Direct `AppClient` open under `CursorPersistence::Frozen` also hydrates 0
 /// groups at open, ignores unknown-group deliveries without hydrating existing
 /// groups, and joins an inbound GiftWrap/Welcome without hydrating unrelated

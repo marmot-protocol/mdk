@@ -189,6 +189,9 @@
     "crates/marmot-app/src/runtime/account_worker/tests/automatic_group_recovery_tests.rs": {
       "sleep": 7
     },
+    "crates/marmot-app/src/runtime/account_worker/tests/frozen_lazy_hydration_tests.rs": {
+      "sleep": 1
+    },
     "crates/marmot-app/src/runtime/account_worker/tests/local_submission_queue_tests.rs": {
       "sleep": 4,
       "short_timeout": 1

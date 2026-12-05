@@ -2166,17 +2166,31 @@ fn notification_update_from_message(
         return Ok(None);
     };
     let storage = app.account_storage(&event.account_label)?.app_storage();
+    let group_id_hex = hex::encode(event.message.group_id.as_slice());
     if storage.suppress_blocked_notification(
         &event.message.sender,
-        &hex::encode(event.message.group_id.as_slice()),
+        &group_id_hex,
         &event.message.message_id_hex,
     )? {
+        return Ok(None);
+    }
+    // The message may have expired, or been deleted or invalidated, since it
+    // arrived: a wake reports events it held between wakes, and lag recovery
+    // reads raw stored events. Removed text never reaches a preview.
+    if event
+        .message
+        .retention
+        .and_then(|retention| retention.expires_at)
+        .is_some_and(|expires_at| expires_at <= unix_now_seconds())
+        || storage
+            .timeline_message_target(&group_id_hex, &event.message.message_id_hex)?
+            .is_some_and(|row| row.deleted || row.invalidated)
+    {
         return Ok(None);
     }
     if !resolver.local_enabled(app, &event.account_label, &storage)? {
         return Err(AppError::NotificationsDisabled);
     }
-    let group_id_hex = hex::encode(event.message.group_id.as_slice());
     let group = match resolver.group(app, &event.account_label, &group_id_hex) {
         Ok(group) => group,
         Err(AppError::UnknownGroup(_)) => return Ok(None),
