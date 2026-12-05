@@ -5677,7 +5677,7 @@ async fn directory_endpoint_change_retries_a_batch_left_pending_by_partial_failu
     timeout(Duration::from_secs(5), async {
         loop {
             if let DirectoryRelayPlaneEvent::Record(record) = events.recv().await.unwrap()
-                && record.event.id == profile.id.to_hex()
+                && record.event().id == profile.id.to_hex()
             {
                 break;
             }
@@ -5781,7 +5781,7 @@ async fn directory_forwards_immediate_event_while_rebuild_is_pending() {
     let DirectoryRelayPlaneEvent::Record(record) = record else {
         panic!("immediate matching event must be forwarded while subscribe is still pending");
     };
-    assert_eq!(record.event.id, profile.id.to_hex());
+    assert_eq!(record.event().id, profile.id.to_hex());
     assert_eq!(directory.stats().await.active_subscriptions, 0);
 
     directory
@@ -5885,6 +5885,7 @@ async fn directory_forwarder_verifies_each_notification_independently() {
         .unwrap();
     let mut forwarded = Vec::new();
     while let Ok(DirectoryRelayPlaneEvent::Record(record)) = events.try_recv() {
+        let record = record.into_record();
         forwarded.push((record.endpoints, record.event));
     }
     let expected = NostrTransportEvent::from_nostr_event(&valid).unwrap();
@@ -5901,6 +5902,280 @@ async fn directory_forwarder_verifies_each_notification_independently() {
             ),
         ],
         "only authentic per-message copies cross the directory notification boundary, with each relay's endpoint preserved"
+    );
+}
+
+#[test]
+fn verified_event_signature_cache_enforces_verify_id_caches_schnorr_and_evicts_fifo() {
+    assert_eq!(VERIFIED_SIGNATURE_CACHE_CAPACITY, 4096);
+
+    let keys = Keys::generate();
+    let e1 = EventBuilder::new(Kind::Metadata, r#"{"name":"one"}"#)
+        .finalize(&keys)
+        .unwrap();
+    let e2 = EventBuilder::new(Kind::Metadata, r#"{"name":"two"}"#)
+        .finalize(&keys)
+        .unwrap();
+    let e3 = EventBuilder::new(Kind::Metadata, r#"{"name":"three"}"#)
+        .finalize(&keys)
+        .unwrap();
+
+    let mut cache = VerifiedEventSignatureCache::new(2);
+    assert!(cache.verify(&e1));
+    assert_eq!(cache.schnorr_verifications(), 1);
+    assert_eq!(cache.len(), 1);
+    assert!(cache.contains_event(&e1));
+
+    // Cache hit verifies ID hash again without repeating Schnorr verification.
+    assert!(cache.verify(&e1));
+    assert_eq!(cache.schnorr_verifications(), 1);
+
+    // Forged content reusing cached (id, pubkey, sig) must fail verify_id()
+    // before consulting the signature cache (mdk#2521 / mdk#709).
+    let mut forged = e1.clone();
+    forged.content = r#"{"name":"forged"}"#.into();
+    assert!(cache.contains_event(&forged));
+    assert!(!cache.verify(&forged));
+    assert_eq!(cache.schnorr_verifications(), 1);
+
+    // Zeroed signature on a valid ID fails Schnorr and is not cached.
+    let mut bad_sig = e2.clone();
+    bad_sig.sig = nostr::event::Signature::from_byte_array([0; 64]);
+    assert!(bad_sig.verify_id());
+    assert!(!cache.verify(&bad_sig));
+    assert_eq!(cache.schnorr_verifications(), 2);
+    assert!(!cache.contains_event(&bad_sig));
+    assert!(!cache.verify(&bad_sig));
+    assert_eq!(cache.schnorr_verifications(), 3);
+
+    // Filling past capacity=2 evicts the oldest entry FIFO.
+    assert!(cache.verify(&e2));
+    assert!(cache.verify(&e3));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.schnorr_verifications(), 5);
+    assert!(!cache.contains_event(&e1));
+    assert!(cache.contains_event(&e2));
+    assert!(cache.contains_event(&e3));
+
+    // Re-verifying evicted e1 triggers a fresh Schnorr check and evicts e2.
+    assert!(cache.verify(&e1));
+    assert_eq!(cache.schnorr_verifications(), 6);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.contains_event(&e1));
+    assert!(!cache.contains_event(&e2));
+    assert!(cache.contains_event(&e3));
+
+    // Zero-capacity cache still verifies without storing entries.
+    let mut zero_cache = VerifiedEventSignatureCache::new(0);
+    assert!(zero_cache.verify(&e1));
+    assert_eq!(zero_cache.len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_forwarder_filters_before_crypto_verify_and_preserves_per_relay_endpoints() {
+    let keys = Keys::generate();
+    let other_keys = Keys::generate();
+    let sub_id = "directory_identity";
+    let tag_sub_id = "directory_deletions";
+    let endpoint_a = RelayUrl::parse("wss://relay-a.example").unwrap();
+    let endpoint_b = RelayUrl::parse("wss://relay-b.example").unwrap();
+    let auth_blocked_endpoint = RelayUrl::parse("wss://relay-auth.example").unwrap();
+    let unknown_endpoint = RelayUrl::parse("wss://relay-unknown.example").unwrap();
+
+    let directory = DirectoryRelayPlane::new(Arc::new(RecordingDirectoryFetcher::default()));
+    let mut tag_filter =
+        DirectorySubscriptionFilter::new(vec![keys.public_key().to_hex()], vec![5]);
+    tag_filter.reference = Some(('k', "30443".to_owned()));
+    let mut desired = HashMap::new();
+    desired.insert(
+        sub_id.to_owned(),
+        DirectorySubscriptionFilter::new(vec![keys.public_key().to_hex()], vec![0]),
+    );
+    desired.insert(tag_sub_id.to_owned(), tag_filter);
+    directory.replace_subscriptions(desired).await.unwrap();
+    directory
+        .set_subscription_endpoints(&[
+            endpoint_a.clone(),
+            endpoint_b.clone(),
+            auth_blocked_endpoint.clone(),
+        ])
+        .await;
+    assert!(
+        directory
+            .mark_auth_required(sub_id, auth_blocked_endpoint.as_str())
+            .await
+    );
+
+    let valid = EventBuilder::new(Kind::Metadata, r#"{"name":"authentic"}"#)
+        .finalize(&keys)
+        .unwrap();
+    let wrong_author = EventBuilder::new(Kind::Metadata, r#"{"name":"stranger"}"#)
+        .finalize(&other_keys)
+        .unwrap();
+    let wrong_kind = EventBuilder::new(Kind::TextNote, "unsolicited")
+        .finalize(&keys)
+        .unwrap();
+    let wrong_tag = EventBuilder::new(Kind::from(5), "")
+        .tag(nostr_sdk::prelude::Tag::parse(["k", "0"]).unwrap())
+        .finalize(&keys)
+        .unwrap();
+    let matching_tag = EventBuilder::new(Kind::from(5), "")
+        .tag(nostr_sdk::prelude::Tag::parse(["k", "30443"]).unwrap())
+        .finalize(&keys)
+        .unwrap();
+
+    let (sender, mut events) = broadcast::channel(16);
+    let mut cache = VerifiedEventSignatureCache::new(VERIFIED_SIGNATURE_CACHE_CAPACITY);
+
+    // Every rejected filter case must exit BEFORE hashing/Schnorr-verifying.
+    let sub = SubscriptionId::new(sub_id);
+    let other_sub = SubscriptionId::new("unknown_sub");
+    let tag_sub = SubscriptionId::new(tag_sub_id);
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &sub,
+        &endpoint_a,
+        &wrong_author,
+    )
+    .await;
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &sub,
+        &endpoint_a,
+        &wrong_kind,
+    )
+    .await;
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &other_sub,
+        &endpoint_a,
+        &valid,
+    )
+    .await;
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &sub,
+        &unknown_endpoint,
+        &valid,
+    )
+    .await;
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &sub,
+        &auth_blocked_endpoint,
+        &valid,
+    )
+    .await;
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &tag_sub,
+        &endpoint_a,
+        &wrong_tag,
+    )
+    .await;
+    assert_eq!(
+        cache.schnorr_verifications(),
+        0,
+        "unrequested notifications must be filtered before any Schnorr check"
+    );
+    assert_eq!(cache.len(), 0);
+    assert!(matches!(
+        events.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Admitted copies from two relays trigger Schnorr verification once and preserve each endpoint.
+    forward_directory_relay_event(&directory, &sender, &mut cache, &sub, &endpoint_a, &valid).await;
+    forward_directory_relay_event(&directory, &sender, &mut cache, &sub, &endpoint_b, &valid).await;
+    assert_eq!(cache.schnorr_verifications(), 1);
+
+    // Tampered copy on a matching filter fails verify_id() even when (id, pubkey, sig) is cached.
+    let mut forged = valid.clone();
+    forged.content = r#"{"name":"tampered"}"#.into();
+    forward_directory_relay_event(&directory, &sender, &mut cache, &sub, &endpoint_b, &forged)
+        .await;
+    assert_eq!(cache.schnorr_verifications(), 1);
+
+    // Matching referenced tag copy also passes filter and verifies once.
+    forward_directory_relay_event(
+        &directory,
+        &sender,
+        &mut cache,
+        &tag_sub,
+        &endpoint_a,
+        &matching_tag,
+    )
+    .await;
+    assert_eq!(cache.schnorr_verifications(), 2);
+
+    let mut forwarded = Vec::new();
+    while let Ok(DirectoryRelayPlaneEvent::Record(record)) = events.try_recv() {
+        let record = record.into_record();
+        forwarded.push((record.endpoints, record.event));
+    }
+    assert_eq!(
+        forwarded,
+        vec![
+            (
+                vec![TransportEndpoint(endpoint_a.to_string())],
+                NostrTransportEvent::from_nostr_event(&valid).unwrap(),
+            ),
+            (
+                vec![TransportEndpoint(endpoint_b.to_string())],
+                NostrTransportEvent::from_nostr_event(&valid).unwrap(),
+            ),
+            (
+                vec![TransportEndpoint(endpoint_a.to_string())],
+                NostrTransportEvent::from_nostr_event(&matching_tag).unwrap(),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn verified_directory_relay_event_record_rejects_forged_events() {
+    let keys = Keys::generate();
+    let valid = EventBuilder::new(Kind::Metadata, r#"{"name":"authentic"}"#)
+        .finalize(&keys)
+        .unwrap();
+    let endpoints = vec![TransportEndpoint("wss://relay.example".into())];
+
+    let verified =
+        VerifiedDirectoryRelayEventRecord::try_from_nostr_event(endpoints.clone(), &valid)
+            .expect("valid signed event wraps cleanly");
+    assert_eq!(
+        verified.event(),
+        &NostrTransportEvent::from_nostr_event(&valid).unwrap()
+    );
+    assert_eq!(verified.as_record().endpoints, endpoints);
+    assert_eq!(
+        verified.into_record().event,
+        NostrTransportEvent::from_nostr_event(&valid).unwrap()
+    );
+
+    let mut forged_body = valid.clone();
+    forged_body.content = r#"{"name":"forged"}"#.into();
+    assert!(
+        VerifiedDirectoryRelayEventRecord::try_from_nostr_event(endpoints.clone(), &forged_body)
+            .is_err()
+    );
+
+    let mut invalid_sig = valid;
+    invalid_sig.sig = nostr::event::Signature::from_byte_array([0; 64]);
+    assert!(
+        VerifiedDirectoryRelayEventRecord::try_from_nostr_event(endpoints, &invalid_sig).is_err()
     );
 }
 
@@ -6015,7 +6290,7 @@ async fn directory_live_auth_challenge(deny_read: bool) {
         let DirectoryRelayPlaneEvent::Record(record) = record else {
             panic!("optional AUTH must not trigger a recovery rebuild");
         };
-        assert_eq!(record.event.id, expected_id);
+        assert_eq!(record.event().id, expected_id);
         let stats = relay_plane.inner.directory.stats().await;
         assert_eq!(stats.auth_required_routes, 0);
         assert_eq!(stats.active_subscriptions, 1);
@@ -6056,10 +6331,13 @@ async fn directory_notification_lag_requests_refresh() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_auth_required_blocks_only_the_rejecting_endpoint() {
-    let author = "11".repeat(32);
+    let keys = Keys::generate();
+    let author = keys.public_key().to_hex();
+    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"auth-check"}"#)
+        .finalize(&keys)
+        .unwrap();
     let id = "directory_users_shared";
-    let directory =
-        directory_plane_with_active_subscription(id, vec![author.clone()], vec![0]).await;
+    let directory = directory_plane_with_active_subscription(id, vec![author], vec![0]).await;
     let blocked = RelayUrl::parse("wss://blocked.example").unwrap();
     let healthy = RelayUrl::parse("wss://healthy.example").unwrap();
     assert!(
@@ -6075,12 +6353,12 @@ async fn directory_auth_required_blocks_only_the_rejecting_endpoint() {
     assert!(directory.mark_auth_required(id, blocked.as_str()).await);
     assert!(
         !directory
-            .accepts_live_event_from(id, blocked.as_str(), &author, 0, &[])
+            .accepts_live_nostr_event_from(id, blocked.as_str(), &profile)
             .await
     );
     assert!(
         directory
-            .accepts_live_event_from(id, healthy.as_str(), &author, 0, &[])
+            .accepts_live_nostr_event_from(id, healthy.as_str(), &profile)
             .await
     );
     let stats = directory.stats().await;
@@ -7463,7 +7741,7 @@ async fn directory_wire_rejects_forgery_when_verified_ids_outlive_seen_state() {
     else {
         panic!("expected initial profile")
     };
-    assert_eq!(record.event.id, seed.id.to_hex());
+    assert_eq!(record.event().id, seed.id.to_hex());
     let client = plane.inner.transport.directory_client.as_ref().unwrap();
     assert_eq!(
         client.database().check_id(&seed.id).await.unwrap(),
@@ -7508,8 +7786,8 @@ async fn directory_wire_rejects_forgery_when_verified_ids_outlive_seen_state() {
                 panic!("expected authenticated profile")
             };
             assert_eq!(
-                record.event,
-                NostrTransportEvent::from_nostr_event(event).unwrap()
+                record.event(),
+                &NostrTransportEvent::from_nostr_event(event).unwrap()
             );
         }
     }

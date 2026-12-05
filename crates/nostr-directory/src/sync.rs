@@ -19,8 +19,8 @@ use super::records::MUTE_LIST_KIND;
 use super::resources::{BlockListSink, DirectoryResources};
 use crate::{KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
 use transport_nostr::{
-    DirectoryEventQuery, DirectoryRelayEventRecord, DirectoryRelayPlaneEvent, DirectorySyncBatch,
-    DirectorySyncPlan, MarmotRelayPlane,
+    DirectoryEventQuery, DirectoryRelayPlaneEvent, DirectorySyncBatch, DirectorySyncPlan,
+    MarmotRelayPlane, VerifiedDirectoryRelayEventRecord,
 };
 use transport_nostr_adapter::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST,
@@ -697,7 +697,7 @@ pub async fn run_directory_sync_worker<
                 if !batch.is_empty() {
                     let directory = directory.clone();
                     let _ = blocking_directory_task(move || {
-                        directory.ingest_directory_relay_events(batch);
+                        directory.ingest_verified_directory_relay_events(batch);
                         Ok(())
                     })
                     .await;
@@ -719,24 +719,28 @@ fn handle_directory_plane_event<R: DirectoryResources + DirectoryObserver + Bloc
     block_task: &mut Option<BlockListReconcileTask>,
     block_adoptions: &mut JoinSet<Result<(), DirectoryError>>,
     max_block_adoptions: usize,
-    batch: &mut Vec<DirectoryRelayEventRecord>,
+    batch: &mut Vec<VerifiedDirectoryRelayEventRecord>,
     need_recovery: &mut bool,
 ) -> bool {
     match event {
         Ok(DirectoryRelayPlaneEvent::Record(record)) => {
-            if record.event.kind == MUTE_LIST_KIND {
+            if record.event().kind == MUTE_LIST_KIND {
                 if block_adoptions.len() < max_block_adoptions {
-                    block_adoptions.spawn(directory.resources.adopt_block_list_event(record.event));
+                    block_adoptions.spawn(
+                        directory
+                            .resources
+                            .adopt_block_list_event(record.into_record().event),
+                    );
                 } else {
                     // Bound queued decryptions. A complete owned-account
                     // relay fetch recovers the current replacements.
                     request_block_reconcile(directory, block_rebuilds, block_task);
                 }
             } else {
-                if record.event.kind == KIND_MARMOT_KEY_PACKAGE {
+                if record.event().kind == KIND_MARMOT_KEY_PACKAGE {
                     directory
                         .resources
-                        .account_key_package_published(&record.event.pubkey);
+                        .account_key_package_published(&record.event().pubkey);
                 }
                 batch.push(record);
             }
