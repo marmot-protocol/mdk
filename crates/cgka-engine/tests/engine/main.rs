@@ -21,5 +21,6 @@ mod publish_lifecycle;
 mod record_write_atomicity;
 mod scaffold;
 mod sqlite_storage;
+mod supplied_ratchet_tree;
 mod two_phase_hydration;
 mod update_group_data;

@@ -82,6 +82,15 @@ fn typed_inbound_rejection_display_is_fixed_and_privacy_safe() {
     );
     assert!(!EngineError::GroupRecoverySourceMismatch { group_id }.is_transient());
     assert_eq!(
+        EngineError::WelcomeRatchetTreeUnavailable.to_string(),
+        "welcome ratchet tree unavailable"
+    );
+    assert_eq!(
+        EngineError::WelcomeRatchetTreeUnavailable.privacy_safe_kind(),
+        "welcome_ratchet_tree_unavailable"
+    );
+    assert!(!EngineError::WelcomeRatchetTreeUnavailable.is_transient());
+    assert_eq!(
         PeelerError::InvalidSignature.to_string(),
         "invalid transport signature"
     );

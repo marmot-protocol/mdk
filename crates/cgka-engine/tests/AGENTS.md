@@ -23,7 +23,7 @@ cargo insta review
 
 ## Tier 2 — Engine integration tests (3 binaries)
 
-Consolidated into 3 integration harnesses: `engine/main.rs` (20 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
+Consolidated into 3 integration harnesses: `engine/main.rs` (21 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
 
 **What they prove:** real OpenMLS-backed engine behavior across one or more engine instances using a pass-through
 `MockPeeler`. Most files use in-memory `Engine<SqliteAccountStorage>` opened with `in_memory_for_test()`, which skips
@@ -287,6 +287,15 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   - **Owns:** SQLCipher-backed `Engine<SqliteAccountStorage>` create + confirm smoke, sender-ratchet migration,
     history-key continuity, safe-export source/puncture persistence, local-forget atomicity and restart behavior, and
     a re-join offer left out on a failed MLS load, which `rejoin_offers` reports as an incomplete listing
+
+- **File:** `engine/supplied_ratchet_tree.rs`
+  - **Owns:** Supplied ratchet tree Welcome joins (marmot-protocol/mdk#3516 Rules `R1`, `R3`, `R4`): direct join,
+    unsealed ingest, and audited-context ingest with a caller-supplied TLS `RatchetTreeIn`, keeping outbound Welcomes
+    inline (`use_ratchet_tree_extension(true)`), strict single-source enforcement (refusing dual sources and neither
+    source without consuming the KeyPackage or marking `WelcomeContentId`), OpenMLS integrity verification across
+    malformed/truncated/trailing/wrong-epoch/unrelated-group/tampered trees, local-reset date and sender isolation,
+    SQLite rollback of non-last-resort private KeyPackages on sibling Welcome refusals, and tree-less rejoin consent
+    and trusted-removal retry.
 
 - **File:** `engine/pq_provider_kats.rs`
   - **Owns:** Cross-provider PQ known-answer tests (`openmls_libcrux_crypto` vs `openmls_rust_crypto` across HPKE

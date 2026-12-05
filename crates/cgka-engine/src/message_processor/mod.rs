@@ -946,6 +946,7 @@ impl<S: StorageProvider> Engine<S> {
         msg: &TransportMessage,
         recorded: Result<Option<RecordedIngest>, EngineError>,
         unsealed: Option<Result<PeeledMessage, PeelerError>>,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<IngestOutcome, EngineError> {
         // Clear a marker left by cancellation/panic in an earlier ingest; only
         // the current call may suppress its own seen-cache insertion.
@@ -973,7 +974,8 @@ impl<S: StorageProvider> Engine<S> {
             (TransportEnvelope::Welcome { recipient }, Some(unsealed)) => {
                 match self.ingest_welcome(recipient) {
                     IngestOutcome::InboxSealed => {
-                        self.ingest_welcome_unsealed(msg, unsealed).await?
+                        self.ingest_welcome_unsealed(msg, unsealed, ratchet_tree)
+                            .await?
                     }
                     ignored => ignored,
                 }

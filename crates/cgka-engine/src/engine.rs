@@ -1773,7 +1773,7 @@ impl<S: StorageProvider> Engine<S> {
         transport_context: Option<marmot_forensics::AuditTransportContext>,
     ) -> Result<IngestOutcome, EngineError> {
         let context = self.ingest_audit_context(transport_context);
-        self.audited_ingest(msg, context, IngestEntry::Unrecorded, None)
+        self.audited_ingest(msg, context, IngestEntry::Unrecorded, None, None)
             .await
             .map(AuditedIngest::into_outcome)
     }
@@ -1788,7 +1788,7 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<AuditedIngest<'msg>, EngineError> {
         let context = self.ingest_audit_context(transport_context);
         let result = self
-            .audited_ingest(msg, context, IngestEntry::Unrecorded, None)
+            .audited_ingest(msg, context, IngestEntry::Unrecorded, None, None)
             .await?;
         if let AuditedIngest::InboxSealed(pending) = &result {
             self.record_ingest_entry(pending.msg, &pending.context);
@@ -1804,6 +1804,18 @@ impl<S: StorageProvider> Engine<S> {
         pending: PendingInboxIngest<'_>,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
     ) -> Result<IngestOutcome, EngineError> {
+        self.ingest_unsealed_with_ratchet_tree_and_audit_context(pending, unsealed, None)
+            .await
+    }
+
+    /// Finish an audited inbox delivery with an optional caller-supplied TLS
+    /// ratchet tree for tree-less Welcomes (marmot-protocol/mdk#3516).
+    pub async fn ingest_unsealed_with_ratchet_tree_and_audit_context(
+        &mut self,
+        pending: PendingInboxIngest<'_>,
+        unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<IngestOutcome, EngineError> {
         // Each engine owns its recorder Arc, even when the recorders share a sink.
         if !std::ptr::addr_eq(pending.recorder.as_ptr(), Arc::as_ptr(&self.recorder)) {
             return Err(EngineError::Backend(
@@ -1815,9 +1827,48 @@ impl<S: StorageProvider> Engine<S> {
             pending.context,
             IngestEntry::Recorded,
             Some(unsealed),
+            ratchet_tree,
         )
         .await
         .map(AuditedIngest::into_outcome)
+    }
+
+    /// Finish ingesting an unsealed inbox delivery with an optional
+    /// caller-supplied TLS ratchet tree (marmot-protocol/mdk#3516).
+    pub async fn ingest_unsealed_with_ratchet_tree(
+        &mut self,
+        msg: TransportMessage,
+        unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<IngestOutcome, EngineError> {
+        let context = self.ingest_audit_context(None);
+        self.audited_ingest(
+            &msg,
+            context,
+            IngestEntry::Unrecorded,
+            Some(unsealed),
+            ratchet_tree,
+        )
+        .await
+        .map(AuditedIngest::into_outcome)
+    }
+
+    /// Accept a Welcome addressed to the local identity with an optional
+    /// caller-supplied TLS ratchet tree (marmot-protocol/mdk#3516).
+    pub async fn join_welcome_with_ratchet_tree(
+        &mut self,
+        welcome_msg: TransportMessage,
+        unsealed: cgka_traits::ingest::PeeledMessage,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<GroupId, EngineError> {
+        let content_id = crate::welcome_content::WelcomeContentId::of(&unsealed)?;
+        self.do_join_welcome(
+            welcome_msg,
+            (unsealed, content_id),
+            crate::group_lifecycle::WelcomeRoute::Delivery,
+            ratchet_tree,
+        )
+        .await
     }
 
     fn ingest_audit_context(
@@ -1847,6 +1898,7 @@ impl<S: StorageProvider> Engine<S> {
         unsealed: Option<
             Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
         >,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<AuditedIngest<'msg>, EngineError> {
         // A relay replay of a message this engine already holds or sent ends
         // `Ignored { Duplicate | OwnEcho }` before any work, and replay storms
@@ -1864,7 +1916,7 @@ impl<S: StorageProvider> Engine<S> {
         if record_entry && !replay && !inbox_preflight {
             self.record_ingest_entry(msg, &context);
         }
-        let result = self.do_ingest(msg, recorded, unsealed).await;
+        let result = self.do_ingest(msg, recorded, unsealed, ratchet_tree).await;
         if matches!(&result, Ok(IngestOutcome::InboxSealed)) {
             return Ok(AuditedIngest::InboxSealed(PendingInboxIngest {
                 msg,
@@ -6175,10 +6227,8 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         msg: TransportMessage,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
     ) -> Result<IngestOutcome, EngineError> {
-        let context = self.ingest_audit_context(None);
-        self.audited_ingest(&msg, context, IngestEntry::Unrecorded, Some(unsealed))
+        self.ingest_unsealed_with_ratchet_tree(msg, unsealed, None)
             .await
-            .map(AuditedIngest::into_outcome)
     }
 
     fn drain_events(&mut self) -> Vec<GroupEvent> {
@@ -6288,13 +6338,8 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         welcome_msg: TransportMessage,
         unsealed: cgka_traits::ingest::PeeledMessage,
     ) -> Result<GroupId, EngineError> {
-        let content_id = crate::welcome_content::WelcomeContentId::of(&unsealed)?;
-        self.do_join_welcome(
-            welcome_msg,
-            (unsealed, content_id),
-            crate::group_lifecycle::WelcomeRoute::Delivery,
-        )
-        .await
+        self.join_welcome_with_ratchet_tree(welcome_msg, unsealed, None)
+            .await
     }
 
     fn feature_status(

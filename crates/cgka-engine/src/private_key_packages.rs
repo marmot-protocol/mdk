@@ -595,6 +595,19 @@ impl<S: StorageProvider> Engine<S> {
         welcome: &SiblingWelcome,
         created_at: Option<Timestamp>,
     ) -> Result<SiblingWelcomeJoin, EngineError> {
+        self.join_sibling_welcome_with_ratchet_tree(message_id, welcome, created_at, None)
+            .await
+    }
+
+    /// Join a chat from a sibling Welcome with an optional caller-supplied
+    /// TLS ratchet tree for tree-less Welcomes (marmot-protocol/mdk#3516).
+    pub async fn join_sibling_welcome_with_ratchet_tree(
+        &mut self,
+        message_id: &MessageId,
+        welcome: &SiblingWelcome,
+        created_at: Option<Timestamp>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<SiblingWelcomeJoin, EngineError> {
         let msg = TransportMessage {
             id: sibling_welcome_id(message_id),
             payload: welcome.welcome.clone(),
@@ -628,6 +641,7 @@ impl<S: StorageProvider> Engine<S> {
                     invitation_generation: welcome.invitation_generation,
                     forwarded: welcome.forwarded.clone(),
                 },
+                ratchet_tree,
             )
             .await;
         if let Err(EngineError::SiblingWelcomeHeld { group_id }) = joined {
