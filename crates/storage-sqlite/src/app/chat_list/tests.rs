@@ -3207,6 +3207,7 @@ fn folder_pending_tracks_submission_handoff() {
         request_json: Some("{}".to_owned()),
         state: 0,
         outcome_json: None,
+        media_upload_receipt_json: None,
     })
     .unwrap();
     app.record_app_event(&event).unwrap();
@@ -3250,6 +3251,7 @@ fn folder_pending_tracks_folded_edits() {
         request_json: Some("{}".to_owned()),
         state: 0,
         outcome_json: None,
+        media_upload_receipt_json: None,
     })
     .unwrap();
     app.record_app_event(&edit).unwrap();

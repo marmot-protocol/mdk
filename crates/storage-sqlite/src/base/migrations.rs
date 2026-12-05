@@ -463,6 +463,8 @@ mod migration_0235_openmls_write_epoch;
 mod migration_0236_recovery_route_pacing;
 #[path = "migrations/0237_transport_fanout_schedule.rs"]
 mod migration_0237_transport_fanout_schedule;
+#[path = "migrations/0238_local_submission_media_receipt.rs"]
+mod migration_0238_local_submission_media_receipt;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1739,6 +1741,12 @@ const MIGRATIONS: &[Migration] = &[
         name: "0237_transport_fanout_schedule",
         suspend_foreign_keys: &[],
         apply: migration_0237_transport_fanout_schedule::apply,
+    },
+    Migration {
+        version: 238,
+        name: "0238_local_submission_media_receipt",
+        suspend_foreign_keys: &[],
+        apply: migration_0238_local_submission_media_receipt::apply,
     },
 ];
 
