@@ -107,7 +107,7 @@ pub use transport_nostr_adapter::{
 };
 
 pub const ACCOUNT_DELIVERY_BUFFER: usize = 1024;
-const DIRECTORY_EVENT_BUFFER: usize = 1024;
+const DIRECTORY_EVENT_BUFFER: usize = 4096;
 pub(crate) const DIRECTORY_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const RELAY_PLANE_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const RELAY_PLANE_TASK_ABORT_WAIT: Duration = Duration::from_millis(250);

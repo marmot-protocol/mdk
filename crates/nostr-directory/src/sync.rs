@@ -3,24 +3,34 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use cgka_traits::TransportEndpoint;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 use super::Directory;
 use super::observer::DirectoryObserver;
+use super::published_records::KEY_PACKAGE_READ_PAGE;
 use super::records::MUTE_LIST_KIND;
 use super::resources::{BlockListSink, DirectoryResources};
 use crate::{KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA};
-use transport_nostr::{DirectorySyncBatch, DirectorySyncPlan, MarmotRelayPlane};
+use transport_nostr::{
+    DirectoryEventQuery, DirectoryRelayEventRecord, DirectoryRelayPlaneEvent, DirectorySyncBatch,
+    DirectorySyncPlan, MarmotRelayPlane,
+};
 use transport_nostr_adapter::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST,
 };
 
 pub(crate) const DIRECTORY_SYNC_USER_BATCH_SIZE: usize = 200;
+const DIRECTORY_INGEST_BATCH_SIZE: usize = 64;
+const DIRECTORY_RECOVERY_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+const DIRECTORY_RECOVERY_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const DIRECTORY_RECOVERY_HEALTHY_WINDOW: Duration = Duration::from_secs(30);
 
 /// Records synced for every known directory user (local or transitively
 /// discovered). Contact lists are deliberately excluded here: subscribing to
@@ -69,17 +79,271 @@ pub enum DirectorySyncCommand {
     Shutdown,
 }
 
+type RebuildResponder = oneshot::Sender<Result<DirectorySyncRunSummary, String>>;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DirectoryRecoveryRebuildQueue {
     active: bool,
     pending: bool,
 }
 
-struct DirectoryRecoveryRebuildTask(JoinHandle<Result<DirectorySyncRunSummary, DirectoryError>>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveSync {
+    Idle,
+    Normal,
+    Recovery,
+}
 
-impl Drop for DirectoryRecoveryRebuildTask {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoverySchedule {
+    Idle,
+    /// Lag arrived while an active sync was running, before any armed deadline
+    /// came due.
+    PendingAfterActive,
+    Armed(Instant),
+    DueNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncKind {
+    Normal,
+    Recovery,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DirectorySyncState {
+    active: ActiveSync,
+    pending_normal: bool,
+    recovery: RecoverySchedule,
+    recovery_delay: Duration,
+    last_recovery_finished_at: Option<Instant>,
+}
+
+impl Default for DirectorySyncState {
+    fn default() -> Self {
+        Self {
+            active: ActiveSync::Idle,
+            pending_normal: false,
+            recovery: RecoverySchedule::Idle,
+            recovery_delay: DIRECTORY_RECOVERY_INITIAL_BACKOFF,
+            last_recovery_finished_at: None,
+        }
+    }
+}
+
+impl DirectorySyncState {
+    fn request_normal(&mut self) -> Option<SyncKind> {
+        if self.active == ActiveSync::Idle {
+            self.active = ActiveSync::Normal;
+            Some(SyncKind::Normal)
+        } else {
+            self.pending_normal = true;
+            None
+        }
+    }
+
+    fn request_recovery(&mut self, now: Instant) {
+        if matches!(self.recovery, RecoverySchedule::Idle) {
+            if self.active == ActiveSync::Idle {
+                self.arm_recovery(now);
+            } else {
+                self.recovery = RecoverySchedule::PendingAfterActive;
+            }
+        }
+    }
+
+    fn arm_recovery(&mut self, now: Instant) {
+        if self.last_recovery_finished_at.is_some_and(|finished| {
+            now.saturating_duration_since(finished) >= DIRECTORY_RECOVERY_HEALTHY_WINDOW
+        }) {
+            self.recovery_delay = DIRECTORY_RECOVERY_INITIAL_BACKOFF;
+        }
+        let delay = self.recovery_delay.min(DIRECTORY_RECOVERY_MAX_BACKOFF);
+        self.recovery = RecoverySchedule::Armed(now + delay);
+    }
+
+    fn on_recovery_deadline(&mut self) -> Option<SyncKind> {
+        match self.recovery {
+            RecoverySchedule::Armed(_) => {
+                if self.active == ActiveSync::Idle {
+                    Some(self.start_recovery())
+                } else {
+                    self.recovery = RecoverySchedule::DueNow;
+                    None
+                }
+            }
+            RecoverySchedule::Idle
+            | RecoverySchedule::PendingAfterActive
+            | RecoverySchedule::DueNow => None,
+        }
+    }
+
+    fn start_recovery(&mut self) -> SyncKind {
+        self.active = ActiveSync::Recovery;
+        self.recovery = RecoverySchedule::Idle;
+        self.last_recovery_finished_at = None;
+        self.recovery_delay = self
+            .recovery_delay
+            .saturating_mul(2)
+            .min(DIRECTORY_RECOVERY_MAX_BACKOFF);
+        SyncKind::Recovery
+    }
+
+    fn complete(&mut self, succeeded: bool, now: Instant) -> Option<SyncKind> {
+        let finished = std::mem::replace(&mut self.active, ActiveSync::Idle);
+        // Record completion across both success and failure so a quiet window
+        // resets backoff even after earlier offline failures, while rapid retries
+        // continue doubling toward the cap.
+        if finished == ActiveSync::Recovery {
+            self.last_recovery_finished_at = Some(now);
+            if !succeeded && matches!(self.recovery, RecoverySchedule::Idle) {
+                self.recovery = RecoverySchedule::PendingAfterActive;
+            }
+        }
+        if std::mem::take(&mut self.pending_normal) {
+            self.active = ActiveSync::Normal;
+            return Some(SyncKind::Normal);
+        }
+        match self.recovery {
+            RecoverySchedule::DueNow => Some(self.start_recovery()),
+            RecoverySchedule::PendingAfterActive => {
+                self.arm_recovery(now);
+                None
+            }
+            RecoverySchedule::Idle | RecoverySchedule::Armed(_) => None,
+        }
+    }
+
+    fn recovery_deadline(&self) -> Option<Instant> {
+        match self.recovery {
+            RecoverySchedule::Armed(deadline) => Some(deadline),
+            RecoverySchedule::Idle
+            | RecoverySchedule::PendingAfterActive
+            | RecoverySchedule::DueNow => None,
+        }
+    }
+}
+
+struct DirectorySyncTask {
+    responders: Vec<RebuildResponder>,
+    handle: JoinHandle<Result<DirectorySyncRunSummary, DirectoryError>>,
+}
+
+impl Drop for DirectorySyncTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.handle.abort();
+    }
+}
+
+#[derive(Default)]
+struct DirectorySyncScheduler {
+    state: DirectorySyncState,
+    task: Option<DirectorySyncTask>,
+    pending_responders: Vec<RebuildResponder>,
+}
+
+impl DirectorySyncScheduler {
+    fn has_active(&self) -> bool {
+        self.task.is_some()
+    }
+
+    fn recovery_deadline(&self) -> Option<Instant> {
+        self.state.recovery_deadline()
+    }
+
+    fn request_normal<R: DirectoryResources + DirectoryObserver + BlockListSink>(
+        &mut self,
+        respond: Option<RebuildResponder>,
+        directory: &Directory<R>,
+        relay_plane: &MarmotRelayPlane,
+    ) {
+        match self.state.request_normal() {
+            Some(kind) => {
+                self.spawn_task(kind, respond.into_iter().collect(), directory, relay_plane);
+            }
+            None => {
+                if let Some(respond) = respond {
+                    self.pending_responders.push(respond);
+                }
+            }
+        }
+    }
+
+    fn request_recovery(&mut self, now: Instant) {
+        self.state.request_recovery(now);
+    }
+
+    fn on_recovery_deadline<R: DirectoryResources + DirectoryObserver + BlockListSink>(
+        &mut self,
+        directory: &Directory<R>,
+        relay_plane: &MarmotRelayPlane,
+    ) {
+        if let Some(kind) = self.state.on_recovery_deadline() {
+            self.spawn_task(kind, Vec::new(), directory, relay_plane);
+        }
+    }
+
+    fn complete<R: DirectoryResources + DirectoryObserver + BlockListSink>(
+        &mut self,
+        join_result: Result<
+            Result<DirectorySyncRunSummary, DirectoryError>,
+            tokio::task::JoinError,
+        >,
+        directory: &Directory<R>,
+        relay_plane: &MarmotRelayPlane,
+        now: Instant,
+    ) {
+        let mut task = self
+            .task
+            .take()
+            .expect("active sync task must exist when completing");
+        let reply = match join_result {
+            Ok(result) => result.map_err(|err| err.to_string()),
+            Err(join_err) => Err(DirectoryError::BlockingTask(join_err.to_string()).to_string()),
+        };
+        let succeeded = reply.is_ok();
+        if !succeeded && self.state.active == ActiveSync::Recovery {
+            tracing::warn!(
+                target: "nostr_directory::sync",
+                method = "run_directory_sync_worker",
+                "directory lag recovery batch pass failed",
+            );
+        }
+        for responder in std::mem::take(&mut task.responders) {
+            let _ = responder.send(reply.clone());
+        }
+        if let Some(next_kind) = self.state.complete(succeeded, now) {
+            let responders = match next_kind {
+                SyncKind::Normal => std::mem::take(&mut self.pending_responders),
+                SyncKind::Recovery => Vec::new(),
+            };
+            self.spawn_task(next_kind, responders, directory, relay_plane);
+        }
+    }
+
+    fn spawn_task<R: DirectoryResources + DirectoryObserver + BlockListSink>(
+        &mut self,
+        kind: SyncKind,
+        responders: Vec<RebuildResponder>,
+        directory: &Directory<R>,
+        relay_plane: &MarmotRelayPlane,
+    ) {
+        let handle = match kind {
+            SyncKind::Normal => tokio::spawn(run_directory_sync_once(
+                directory.clone(),
+                relay_plane.clone(),
+            )),
+            SyncKind::Recovery => tokio::spawn(run_directory_recovery_once(
+                directory.clone(),
+                relay_plane.clone(),
+            )),
+        };
+        self.task = Some(DirectorySyncTask { responders, handle });
+    }
+
+    fn shutdown(&mut self) {
+        drop(self.task.take());
+        self.pending_responders.clear();
     }
 }
 
@@ -310,6 +574,23 @@ impl DirectorySyncHandle {
     pub fn rebuild_queued(&self) -> bool {
         self.rebuild_queued.load(Ordering::SeqCst)
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_unit_test(
+        commands: mpsc::Sender<DirectorySyncCommand>,
+        abort: AbortHandle,
+    ) -> Self {
+        Self {
+            commands,
+            abort,
+            rebuild_queued: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_rebuild_queued_for_unit_test(&self) {
+        self.rebuild_queued.store(false, Ordering::SeqCst);
+    }
 }
 
 pub async fn run_directory_sync_worker<
@@ -318,57 +599,46 @@ pub async fn run_directory_sync_worker<
     directory: Directory<R>,
     relay_plane: MarmotRelayPlane,
     mut commands: mpsc::Receiver<DirectorySyncCommand>,
-    mut directory_events: tokio::sync::broadcast::Receiver<
-        transport_nostr::DirectoryRelayPlaneEvent,
-    >,
+    mut directory_events: tokio::sync::broadcast::Receiver<DirectoryRelayPlaneEvent>,
     rebuild_queued: Arc<AtomicBool>,
 ) {
-    let mut recovery_rebuilds = DirectoryRecoveryRebuildQueue::default();
-    let mut recovery_task: Option<DirectoryRecoveryRebuildTask> = None;
+    let mut sync_scheduler = DirectorySyncScheduler::default();
     let mut block_rebuilds = DirectoryRecoveryRebuildQueue::default();
     let mut block_task: Option<BlockListReconcileTask> = None;
     // JoinSet aborts all remaining adoption tasks when the worker is dropped.
     let mut block_adoptions = JoinSet::new();
     const MAX_BLOCK_ADOPTIONS: usize = 32;
     loop {
+        let recovery_deadline = sync_scheduler.recovery_deadline();
         tokio::select! {
             command = commands.recv() => {
                 match command {
                     Some(DirectorySyncCommand::Rebuild { respond }) => {
                         rebuild_queued.store(false, Ordering::SeqCst);
-                        let result =
-                            run_directory_sync_once(directory.clone(), relay_plane.clone(), false).await;
                         request_block_reconcile(&directory, &mut block_rebuilds, &mut block_task);
-                        if let Some(respond) = respond {
-                            let _ = respond.send(result.map_err(|err| err.to_string()));
-                        }
+                        sync_scheduler.request_normal(respond, &directory, &relay_plane);
                     }
                     Some(DirectorySyncCommand::Shutdown) | None => {
-                        drop(recovery_task.take());
+                        sync_scheduler.shutdown();
                         return;
                     }
                 }
             }
-            recovery_result = async {
-                let task = recovery_task
+            sync_result = async {
+                let task = sync_scheduler
+                    .task
                     .as_mut()
-                    .expect("recovery task is present when this select arm is enabled");
-                (&mut task.0).await
-            }, if recovery_task.is_some() => {
-                recovery_task = None;
-                if !matches!(recovery_result, Ok(Ok(_))) {
-                    tracing::warn!(
-                        target: "nostr_directory::sync",
-                        method = "run_directory_sync_worker",
-                        "directory subscription recovery rebuild failed",
-                    );
-                }
-                if recovery_rebuilds.complete() {
-                    recovery_task = Some(spawn_directory_recovery_rebuild(
-                        directory.clone(),
-                        relay_plane.clone(),
-                    ));
-                }
+                    .expect("sync task is present when this select arm is enabled");
+                (&mut task.handle).await
+            }, if sync_scheduler.has_active() => {
+                sync_scheduler.complete(sync_result, &directory, &relay_plane, Instant::now());
+            }
+            () = async {
+                let deadline = recovery_deadline
+                    .expect("recovery deadline is present when this select arm is enabled");
+                tokio::time::sleep_until(deadline).await;
+            }, if recovery_deadline.is_some() => {
+                sync_scheduler.on_recovery_deadline(&directory, &relay_plane);
             }
             block_result = async {
                 (&mut block_task.as_mut().expect("enabled while task is present").0).await
@@ -387,67 +657,202 @@ pub async fn run_directory_sync_worker<
                 }
             }
             event = directory_events.recv() => {
-                match event {
-                    Ok(transport_nostr::DirectoryRelayPlaneEvent::Record(record)) => {
-                        if record.event.kind == MUTE_LIST_KIND {
-                            if block_adoptions.len() < MAX_BLOCK_ADOPTIONS {
-                                block_adoptions
-                                    .spawn(directory.resources.adopt_block_list_event(record.event));
-                            } else {
-                                // Bound queued decryptions. A complete owned-account
-                                // relay fetch recovers the current replacements.
-                                request_block_reconcile(&directory, &mut block_rebuilds, &mut block_task);
+                let mut batch = Vec::new();
+                let mut need_recovery = false;
+                let mut closed = false;
+                let mut next = Some(event);
+                for _ in 0..DIRECTORY_INGEST_BATCH_SIZE {
+                    let current = match next.take() {
+                        Some(current) => current,
+                        None => match directory_events.try_recv() {
+                            Ok(event) => Ok(event),
+                            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))
                             }
-                        } else {
-                            if record.event.kind == KIND_MARMOT_KEY_PACKAGE {
-                                directory.resources.account_key_package_published(&record.event.pubkey);
+                            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                closed = true;
+                                break;
                             }
-                            let directory = directory.clone();
-                            let _ = blocking_directory_task(move || directory.ingest_directory_relay_event(record)).await;
-                        }
+                        },
+                    };
+                    if handle_directory_plane_event(
+                        current,
+                        &directory,
+                        &mut block_rebuilds,
+                        &mut block_task,
+                        &mut block_adoptions,
+                        MAX_BLOCK_ADOPTIONS,
+                        &mut batch,
+                        &mut need_recovery,
+                    ) {
+                        closed = true;
+                        break;
                     }
-                    Ok(transport_nostr::DirectoryRelayPlaneEvent::RecoveryRequired)
-                    | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        request_block_reconcile(&directory, &mut block_rebuilds, &mut block_task);
-                        if recovery_rebuilds.request() {
-                            recovery_task = Some(spawn_directory_recovery_rebuild(
-                                directory.clone(),
-                                relay_plane.clone(),
-                            ));
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        drop(recovery_task.take());
-                        return;
-                    }
+                }
+                if need_recovery {
+                    request_block_reconcile(&directory, &mut block_rebuilds, &mut block_task);
+                    sync_scheduler.request_recovery(Instant::now());
+                }
+                if !batch.is_empty() {
+                    let directory = directory.clone();
+                    let _ = blocking_directory_task(move || {
+                        directory.ingest_directory_relay_events(batch);
+                        Ok(())
+                    })
+                    .await;
+                }
+                if closed {
+                    sync_scheduler.shutdown();
+                    return;
                 }
             }
         }
     }
 }
 
-fn spawn_directory_recovery_rebuild<R: DirectoryResources + DirectoryObserver + BlockListSink>(
-    directory: Directory<R>,
-    relay_plane: MarmotRelayPlane,
-) -> DirectoryRecoveryRebuildTask {
-    DirectoryRecoveryRebuildTask(tokio::spawn(run_directory_sync_once(
-        directory,
-        relay_plane,
-        true,
-    )))
+#[allow(clippy::too_many_arguments)]
+fn handle_directory_plane_event<R: DirectoryResources + DirectoryObserver + BlockListSink>(
+    event: Result<DirectoryRelayPlaneEvent, tokio::sync::broadcast::error::RecvError>,
+    directory: &Directory<R>,
+    block_rebuilds: &mut DirectoryRecoveryRebuildQueue,
+    block_task: &mut Option<BlockListReconcileTask>,
+    block_adoptions: &mut JoinSet<Result<(), DirectoryError>>,
+    max_block_adoptions: usize,
+    batch: &mut Vec<DirectoryRelayEventRecord>,
+    need_recovery: &mut bool,
+) -> bool {
+    match event {
+        Ok(DirectoryRelayPlaneEvent::Record(record)) => {
+            if record.event.kind == MUTE_LIST_KIND {
+                if block_adoptions.len() < max_block_adoptions {
+                    block_adoptions.spawn(directory.resources.adopt_block_list_event(record.event));
+                } else {
+                    // Bound queued decryptions. A complete owned-account
+                    // relay fetch recovers the current replacements.
+                    request_block_reconcile(directory, block_rebuilds, block_task);
+                }
+            } else {
+                if record.event.kind == KIND_MARMOT_KEY_PACKAGE {
+                    directory
+                        .resources
+                        .account_key_package_published(&record.event.pubkey);
+                }
+                batch.push(record);
+            }
+            false
+        }
+        Ok(DirectoryRelayPlaneEvent::RecoveryRequired)
+        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+            *need_recovery = true;
+            false
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => true,
+    }
+}
+
+fn recovery_queries_for_batch(batch: &DirectorySyncBatch) -> Vec<DirectoryEventQuery> {
+    if batch.authors.is_empty() {
+        return Vec::new();
+    }
+    // Background directory sync is a best-effort cache warmer over
+    // `default_relays` (authoritative per-author lossless KeyPackage/deletion
+    // reads run on demand in `member_key_packages` / `key_package_recovery`).
+    // Fetching via `fetch_directory_events_with_completion` avoids cross-relay
+    // limit truncation, while `KEY_PACKAGE_READ_PAGE` (500) stays above
+    // `DIRECTORY_SYNC_USER_BATCH_SIZE` (200) for replaceable-kind batches and
+    // matches `published_records::key_package_queries`.
+    let limit = KEY_PACKAGE_READ_PAGE.max(batch.authors.len());
+    if batch.kinds == [5]
+        && batch.reference.as_ref() == Some(&('k', KIND_MARMOT_KEY_PACKAGE.to_string()))
+    {
+        return vec![DirectoryEventQuery::key_package_deletions(
+            batch.authors.clone(),
+            limit,
+        )];
+    }
+    batch
+        .kinds
+        .iter()
+        .copied()
+        .filter(|kind| *kind != MUTE_LIST_KIND)
+        .map(|kind| DirectoryEventQuery::new(kind, batch.authors.clone(), limit))
+        .collect()
 }
 
 async fn run_directory_sync_once<R: DirectoryResources + DirectoryObserver + BlockListSink>(
     directory: Directory<R>,
     relay_plane: MarmotRelayPlane,
-    force_rebuild: bool,
 ) -> Result<DirectorySyncRunSummary, DirectoryError> {
     let plan = blocking_directory_task(move || directory.directory_sync_plan()).await?;
     let watched_user_count = plan.watched_user_count;
     let subscriptions = relay_plane
-        .sync_directory_user_subscriptions(plan, force_rebuild)
+        .sync_directory_user_subscriptions(plan, false)
         .await
         .map_err(DirectoryError::RelayDirectory)?;
+    Ok(DirectorySyncRunSummary {
+        watched_user_count,
+        active_subscriptions: subscriptions.active_subscriptions,
+        subscriptions_created: subscriptions.subscriptions_created,
+        subscriptions_removed: subscriptions.subscriptions_removed,
+    })
+}
+
+async fn run_directory_recovery_once<R: DirectoryResources + DirectoryObserver + BlockListSink>(
+    directory: Directory<R>,
+    relay_plane: MarmotRelayPlane,
+) -> Result<DirectorySyncRunSummary, DirectoryError> {
+    let plan = blocking_directory_task({
+        let directory = directory.clone();
+        move || directory.directory_sync_plan()
+    })
+    .await?;
+    let watched_user_count = plan.watched_user_count;
+    let endpoints = plan.endpoints.clone();
+    let queries = plan
+        .batches
+        .iter()
+        .flat_map(recovery_queries_for_batch)
+        .collect::<Vec<_>>();
+    // Refresh live subscription diffs without forcing healthy subscriptions to
+    // tear down and replay into the lossy broadcast channel.
+    let subscriptions = relay_plane
+        .sync_directory_user_subscriptions(plan, false)
+        .await
+        .map_err(DirectoryError::RelayDirectory)?;
+    if !endpoints.is_empty() && !queries.is_empty() {
+        // Run all recovery queries in a single `fetch_directory_events_with_completion`
+        // call so each relay opens at most one WebSocket connection and reuses it
+        // across 3-filter REQ chunks.
+        let outcome = relay_plane
+            .fetch_directory_events_with_completion(endpoints, queries)
+            .await
+            .map_err(DirectoryError::RelayDirectory)?;
+        for chunk in outcome.records.chunks(DIRECTORY_INGEST_BATCH_SIZE) {
+            let chunk = chunk.to_vec();
+            for record in &chunk {
+                if record.event.kind == KIND_MARMOT_KEY_PACKAGE {
+                    directory
+                        .resources
+                        .account_key_package_published(&record.event.pubkey);
+                }
+            }
+            let directory = directory.clone();
+            blocking_directory_task(move || {
+                directory.ingest_directory_relay_events(chunk);
+                Ok(())
+            })
+            .await?;
+        }
+        // Best-effort cache warming: retry when no configured relay completed
+        // cleanly and fewer than one page arrived, while accepting a 500-event
+        // page cap or partial healthy-relay answer without spinning every 60s.
+        if outcome.complete_endpoints.is_empty() && outcome.records.len() < KEY_PACKAGE_READ_PAGE {
+            return Err(DirectoryError::RelayDirectory(
+                "directory lag recovery incomplete across all endpoints".into(),
+            ));
+        }
+    }
     Ok(DirectorySyncRunSummary {
         watched_user_count,
         active_subscriptions: subscriptions.active_subscriptions,
@@ -680,5 +1085,147 @@ mod tests {
         ));
 
         task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_backoff_doubles_to_cap_and_resets_after_healthy_window() {
+        let mut state = DirectorySyncState::default();
+        let mut cursor = Instant::now();
+
+        state.request_recovery(cursor);
+        let first = state.recovery_deadline().expect("first recovery armed");
+        assert_eq!(first - cursor, DIRECTORY_RECOVERY_INITIAL_BACKOFF);
+        // Repeated lag while armed must keep the original deadline.
+        state.request_recovery(cursor + Duration::from_secs(1));
+        assert_eq!(state.recovery_deadline(), Some(first));
+
+        // Consecutive recoveries within the healthy window double up to 60s.
+        let mut expected = DIRECTORY_RECOVERY_INITIAL_BACKOFF;
+        cursor = first;
+        for _ in 0..8 {
+            assert_eq!(state.on_recovery_deadline(), Some(SyncKind::Recovery));
+            cursor += Duration::from_millis(50);
+            assert_eq!(state.complete(true, cursor), None);
+            assert_eq!(state.recovery_deadline(), None);
+            expected = (expected * 2).min(DIRECTORY_RECOVERY_MAX_BACKOFF);
+            state.request_recovery(cursor);
+            let next = state.recovery_deadline().expect("next recovery armed");
+            assert_eq!(next - cursor, expected);
+            cursor = next;
+        }
+        assert_eq!(expected, DIRECTORY_RECOVERY_MAX_BACKOFF);
+
+        // Surviving a healthy window without new lag resets backoff back to 2s,
+        // even after an earlier failed recovery (`complete` always updates completion time).
+        assert_eq!(state.on_recovery_deadline(), Some(SyncKind::Recovery));
+        let failed_at = cursor + Duration::from_millis(50);
+        assert_eq!(state.complete(false, failed_at), None);
+        assert!(state.recovery_deadline().is_some());
+        assert_eq!(state.on_recovery_deadline(), Some(SyncKind::Recovery));
+        let settled_at = failed_at + Duration::from_millis(50);
+        assert_eq!(state.complete(true, settled_at), None);
+        assert_eq!(state.recovery_deadline(), None);
+        let after_quiet = settled_at + DIRECTORY_RECOVERY_HEALTHY_WINDOW;
+        state.request_recovery(after_quiet);
+        let reset = state.recovery_deadline().expect("reset recovery armed");
+        assert_eq!(reset - after_quiet, DIRECTORY_RECOVERY_INITIAL_BACKOFF);
+
+        // Failed recovery automatically re-arms with doubled backoff (`4s -> 8s`)
+        // without needing any second lag notification, then clears on success.
+        cursor = reset;
+        assert_eq!(state.on_recovery_deadline(), Some(SyncKind::Recovery));
+        cursor += Duration::from_millis(50);
+        assert_eq!(state.complete(false, cursor), None);
+        let retry_1 = state
+            .recovery_deadline()
+            .expect("failed recovery self-rearms");
+        assert_eq!(retry_1 - cursor, Duration::from_secs(4));
+
+        assert_eq!(state.on_recovery_deadline(), Some(SyncKind::Recovery));
+        cursor = retry_1 + Duration::from_millis(50);
+        assert_eq!(state.complete(false, cursor), None);
+        let retry_2 = state
+            .recovery_deadline()
+            .expect("second failed recovery self-rearms");
+        assert_eq!(retry_2 - cursor, Duration::from_secs(8));
+
+        assert_eq!(state.on_recovery_deadline(), Some(SyncKind::Recovery));
+        assert_eq!(
+            state.complete(true, retry_2 + Duration::from_millis(50)),
+            None
+        );
+        assert_eq!(state.recovery_deadline(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_scheduler_prioritizes_normal_and_coalesces_backed_off_recovery() {
+        let mut state = DirectorySyncState::default();
+        let t0 = Instant::now();
+
+        // Lag schedules backed-off recovery instead of starting immediately.
+        state.request_recovery(t0);
+        assert_eq!(state.recovery_deadline(), Some(t0 + Duration::from_secs(2)));
+
+        // Explicit normal rebuild runs right away without clearing pending recovery.
+        assert_eq!(state.request_normal(), Some(SyncKind::Normal));
+        // Recovery deadline firing during normal rebuild queues recovery for completion.
+        assert_eq!(state.on_recovery_deadline(), None);
+        assert_eq!(
+            state.complete(true, t0 + Duration::from_secs(2)),
+            Some(SyncKind::Recovery)
+        );
+
+        // Additional lag while recovery is active schedules the doubled backoff (4s)
+        // only once the active recovery finishes.
+        let t_active = t0 + Duration::from_secs(2);
+        state.request_recovery(t_active);
+        assert_eq!(state.recovery_deadline(), None);
+        let t_done = t_active + Duration::from_millis(100);
+        assert_eq!(state.complete(true, t_done), None);
+        assert_eq!(
+            state.recovery_deadline(),
+            Some(t_done + Duration::from_secs(4))
+        );
+    }
+
+    #[test]
+    fn recovery_queries_for_batch_maps_directory_and_deletion_batches_without_mute_lists() {
+        let authors = vec![account_id(1), account_id(2)];
+        let local_batch = DirectorySyncBatch {
+            subscription_id: "directory_local_0_x".into(),
+            authors: authors.clone(),
+            kinds: DIRECTORY_SYNC_LOCAL_ACCOUNT_KINDS.to_vec(),
+            reference: None,
+            since: None,
+        };
+        let local_queries = recovery_queries_for_batch(&local_batch);
+        assert!(
+            local_queries
+                .iter()
+                .all(|query| query.kind != MUTE_LIST_KIND),
+            "mute lists are reconciled by BlockListSink, not finite directory queries"
+        );
+        assert_eq!(
+            local_queries.len(),
+            DIRECTORY_SYNC_LOCAL_ACCOUNT_KINDS.len() - 1
+        );
+        for query in &local_queries {
+            assert_eq!(query.limit, KEY_PACKAGE_READ_PAGE.max(authors.len()));
+        }
+
+        let deletion_batch = DirectorySyncBatch {
+            subscription_id: "directory_users-deletions_0_y".into(),
+            authors: authors.clone(),
+            kinds: vec![5],
+            reference: Some(('k', KIND_MARMOT_KEY_PACKAGE.to_string())),
+            since: None,
+        };
+        assert_eq!(
+            recovery_queries_for_batch(&deletion_batch),
+            vec![DirectoryEventQuery::key_package_deletions(
+                authors.clone(),
+                KEY_PACKAGE_READ_PAGE.max(authors.len()),
+            )]
+        );
     }
 }

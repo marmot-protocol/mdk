@@ -908,6 +908,12 @@ impl<R: DirectoryResources> Directory<R> {
         Ok(())
     }
 
+    pub(crate) fn ingest_directory_relay_events(&self, records: Vec<RelayEventRecord>) {
+        for record in records {
+            let _ = self.ingest_directory_relay_event(record);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn save_directory_entry(
         &self,
@@ -984,6 +990,7 @@ impl<R: DirectoryResources> Directory<R> {
             key_package: None,
         };
         let mut changed = false;
+        let mut created_new_user = false;
         let result: Result<(), DirectoryError> = (|| {
             let _lane = self
                 .state
@@ -1004,6 +1011,7 @@ impl<R: DirectoryResources> Directory<R> {
                 })
                 .transpose()?;
             let mut current = select_newer_directory_entry(cached_entry, shared_entry);
+            created_new_user = current.is_none();
             let mut proposed = match current.clone() {
                 Some(existing) => Some(existing),
                 None if create_missing => {
@@ -1068,7 +1076,7 @@ impl<R: DirectoryResources> Directory<R> {
         // the shared row changed but a later account-cache write failed.
         if changed {
             self.resources.directory_entry_changed(&account_id_hex);
-            if result.is_ok() {
+            if result.is_ok() && created_new_user {
                 self.request_directory_sync_rebuild();
             }
         }
