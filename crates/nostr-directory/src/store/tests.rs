@@ -62,6 +62,35 @@ impl DirectoryResources for Resources {
     fn account_key_package_published(&self, _: &str) {}
 }
 
+struct NoopObservation;
+
+impl crate::DirectoryObservation for NoopObservation {
+    fn counts_only(self) -> Self {
+        self
+    }
+
+    fn count(&self, _: &str, _: crate::ObservedUnit, _: u64) {}
+
+    fn directory_sample(&self, _: &str, _: &str, _: u64) {}
+
+    fn finish(self, _: &str) {}
+
+    fn discard(self) {}
+}
+
+impl crate::DirectoryObserver for Resources {
+    type Observation = NoopObservation;
+
+    fn begin(
+        &self,
+        _: crate::ObservedFamily,
+        _: &'static str,
+        _: crate::ObservedUnit,
+    ) -> Option<Self::Observation> {
+        None
+    }
+}
+
 fn relay_lists(created_at: u64) -> AccountRelayListStatus {
     let mut status = AccountRelayListStatus::empty();
     status.nip65.created_at = created_at;
@@ -2199,6 +2228,181 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
             .key_package
             .is_none(),
         "fallback kind-5 deletion must clear cached KeyPackage for other author"
+    );
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}
+
+#[tokio::test]
+async fn directory_sync_plan_reads_only_ids_without_loading_follows_or_json() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static CACHE_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static SHARED_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let local_author = "10".repeat(32);
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x3b; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: local_author.clone(),
+                label: "local".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared: shared.clone(),
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: None,
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let cache_user = "20".repeat(32);
+    let uppercase_shared_user = "AB".repeat(32);
+    let lowercase_shared_user = uppercase_shared_user.to_ascii_lowercase();
+    let unpromoted_user = "30".repeat(32);
+
+    directory
+        .save_directory_entry(&UserDirectoryRecord {
+            account_id_hex: cache_user.clone(),
+            npub: npub_for_account_id(&cache_user).unwrap(),
+            local_account: None,
+            profile: Some(UserProfileMetadata {
+                name: Some("Cache User".into()),
+                created_at: 100,
+                ..Default::default()
+            }),
+            follows: vec!["40".repeat(32)],
+            follow_source_relays: vec!["wss://relay.example".into()],
+            follows_created_at: 100,
+            relay_lists: AccountRelayListStatus::empty(),
+            key_package: None,
+        })
+        .unwrap();
+    cache
+        .remember_search_graph_follows(
+            &unpromoted_user,
+            &npub_for_account_id(&unpromoted_user).unwrap(),
+            &["50".repeat(32)],
+            200,
+            false,
+        )
+        .unwrap();
+    shared
+        .put_public_directory_user(&PublicDirectoryUserRecord {
+            account_id_hex: uppercase_shared_user,
+            npub: npub_for_account_id(&lowercase_shared_user).unwrap(),
+            profile_json: Some("not-valid-json".into()),
+            relay_lists_json: "not-valid-json".into(),
+            key_package_json: None,
+            event_id_hex: None,
+            event_kind: None,
+            event_created_at: None,
+            follows: vec!["60".repeat(32)],
+            follows_created_at: 100,
+        })
+        .unwrap();
+    cache
+        .lock()
+        .unwrap()
+        .execute("UPDATE directory_users SET relay_lists_json = 'broken'", [])
+        .unwrap();
+
+    CACHE_STMTS.with(|stmts| stmts.borrow_mut().clear());
+    SHARED_STMTS.with(|stmts| stmts.borrow_mut().clear());
+    cache
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    CACHE_STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                }
+            }),
+        )
+        .unwrap();
+    shared
+        .trace_queries_for_test(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    SHARED_STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                }
+            }),
+        )
+        .unwrap();
+
+    let plan = directory.directory_sync_plan().unwrap();
+
+    cache
+        .lock()
+        .unwrap()
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    shared
+        .trace_queries_for_test(TraceEventCodes::empty(), None)
+        .unwrap();
+
+    for (db_name, stmts) in [
+        ("cache", CACHE_STMTS.with(|stmts| stmts.take())),
+        ("shared", SHARED_STMTS.with(|stmts| stmts.take())),
+    ] {
+        assert_eq!(stmts.len(), 1, "{db_name} expected 1 statement: {stmts:?}");
+        for sql in &stmts {
+            for forbidden in [
+                "directory_user_follows",
+                "directory_follow_source_relays",
+                "directory_search_graph_users",
+                "profile_json",
+                "relay_lists_json",
+                "key_package_json",
+            ] {
+                assert!(
+                    !sql.contains(forbidden),
+                    "{db_name} query for directory_sync_plan must not touch {forbidden}: {sql}"
+                );
+            }
+        }
+    }
+
+    let expected_plan = crate::plan_directory_sync(
+        vec![cgka_traits::TransportEndpoint("wss://relay.example".into())],
+        vec![local_author.clone()],
+        vec![local_author, cache_user, lowercase_shared_user],
+        None,
+    );
+    assert_eq!(plan, expected_plan);
+    assert_eq!(plan.watched_user_count, 3);
+    assert!(
+        !plan
+            .batches
+            .iter()
+            .any(|batch| batch.authors.contains(&unpromoted_user)),
+        "un-promoted search-graph users must stay out of directory_sync_plan"
     );
 
     cache.close().unwrap();

@@ -2,6 +2,7 @@ mod migrations;
 
 use super::unix_now_seconds;
 use crate::error::DirectoryError;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use storage_sqlite::{
-    CloseableConnection, ConnectionGuard, SqlCipherHardening, SqlCipherKey, open_hardened_sqlcipher,
+    CloseableConnection, ConnectionGuard, SqlCipherHardening, SqlCipherKey,
+    configure_statement_cache, open_hardened_sqlcipher,
 };
 
 use crate::{AccountRelayListStatus, UserDirectoryRecord, UserProfileMetadata};
@@ -89,6 +91,7 @@ impl DirectoryCache {
     }
 
     fn from_connection(mut conn: Connection) -> Result<Self, DirectoryError> {
+        configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
         conn.create_scalar_function(
             "marmot_search_rank",
@@ -157,20 +160,83 @@ impl DirectoryCache {
         Self::record_from_directory_user_row(&conn, row).map(Some)
     }
 
-    pub fn entries(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {
+    pub fn known_user_ids(&self) -> Result<Vec<String>, DirectoryError> {
         let conn = self.lock()?;
-        let mut statement = conn.prepare(
-            "SELECT account_id_hex, npub, local_account_json, profile_json,
-                    relay_lists_json, key_package_json, follows_created_at
+        let mut statement = conn.prepare_cached(
+            "SELECT account_id_hex
              FROM directory_users
              ORDER BY account_id_hex",
         )?;
-        let rows = statement.query_map([], directory_user_row_from_row)?;
-        let mut entries = Vec::new();
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
         for row in rows {
-            entries.push(Self::record_from_directory_user_row(&conn, row?)?);
+            ids.push(row?);
         }
-        Ok(entries)
+        Ok(ids)
+    }
+
+    pub fn entries(&self) -> Result<Vec<UserDirectoryRecord>, DirectoryError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut follows_by_account: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut statement = tx.prepare_cached(
+                "SELECT account_id_hex, follow_account_id_hex
+                 FROM directory_user_follows
+                 ORDER BY account_id_hex, position, follow_account_id_hex",
+            )?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+            for row in rows {
+                let (account_id_hex, follow) = row?;
+                follows_by_account
+                    .entry(account_id_hex)
+                    .or_default()
+                    .push(follow);
+            }
+        }
+        let mut follow_sources_by_account: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut statement = tx.prepare_cached(
+                "SELECT account_id_hex, relay_url
+                 FROM directory_follow_source_relays
+                 ORDER BY account_id_hex, position, relay_url",
+            )?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+            for row in rows {
+                let (account_id_hex, relay_url) = row?;
+                follow_sources_by_account
+                    .entry(account_id_hex)
+                    .or_default()
+                    .push(relay_url);
+            }
+        }
+        let user_rows = {
+            let mut statement = tx.prepare_cached(
+                "SELECT account_id_hex, npub, local_account_json, profile_json,
+                        relay_lists_json, key_package_json, follows_created_at
+                 FROM directory_users
+                 ORDER BY account_id_hex",
+            )?;
+            statement
+                .query_map([], directory_user_row_from_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+
+        user_rows
+            .into_iter()
+            .map(|row| {
+                let follows = follows_by_account
+                    .remove(&row.account_id_hex)
+                    .unwrap_or_default();
+                let follow_source_relays = follow_sources_by_account
+                    .remove(&row.account_id_hex)
+                    .unwrap_or_default();
+                decode_directory_user_row(row, follows, follow_source_relays)
+            })
+            .collect()
     }
 
     pub(crate) fn profiles_for_ids(
@@ -360,7 +426,7 @@ impl DirectoryCache {
     ) -> Result<(), DirectoryError> {
         let now = unix_now_seconds() as i64;
         let follows_created_at = i64::try_from(entry.follows_created_at).unwrap_or(i64::MAX);
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO directory_users (
                 account_id_hex,
                 npub,
@@ -380,20 +446,20 @@ impl DirectoryCache {
                 key_package_json = excluded.key_package_json,
                 follows_created_at = excluded.follows_created_at,
                 updated_at = excluded.updated_at",
-            params![
-                &entry.account_id_hex,
-                &entry.npub,
-                optional_json(&entry.local_account)?,
-                optional_json(&entry.profile)?,
-                serde_json::to_string(&entry.relay_lists)?,
-                optional_json(&entry.key_package)?,
-                follows_created_at,
-                now,
-            ],
-        )?;
+        )?
+        .execute(params![
+            &entry.account_id_hex,
+            &entry.npub,
+            optional_json(&entry.local_account)?,
+            optional_json(&entry.profile)?,
+            serde_json::to_string(&entry.relay_lists)?,
+            optional_json(&entry.key_package)?,
+            follows_created_at,
+            now,
+        ])?;
         Self::replace_follow_rows(
             conn,
-            "directory_user_follows",
+            FollowTable::User,
             &entry.account_id_hex,
             &entry.follows,
             now,
@@ -447,7 +513,7 @@ impl DirectoryCache {
         )?;
         Self::replace_follow_rows(
             conn,
-            "directory_user_follows",
+            FollowTable::User,
             &entry.account_id_hex,
             &entry.follows,
             now,
@@ -507,7 +573,7 @@ impl DirectoryCache {
         if let Some(follows) = &follows {
             Self::replace_follow_rows(
                 conn,
-                "directory_search_graph_follows",
+                FollowTable::SearchGraph,
                 &entry.account_id_hex,
                 follows,
                 now,
@@ -520,14 +586,13 @@ impl DirectoryCache {
         conn: &Connection,
         account_id_hex: &str,
     ) -> Result<Option<DirectoryUserRow>, DirectoryError> {
-        conn.query_row(
+        conn.prepare_cached(
             "SELECT account_id_hex, npub, local_account_json, profile_json,
                     relay_lists_json, key_package_json, follows_created_at
              FROM directory_users
              WHERE account_id_hex = ?1",
-            [account_id_hex],
-            directory_user_row_from_row,
-        )
+        )?
+        .query_row([account_id_hex], directory_user_row_from_row)
         .optional()
         .map_err(DirectoryError::from)
     }
@@ -536,19 +601,9 @@ impl DirectoryCache {
         conn: &Connection,
         row: DirectoryUserRow,
     ) -> Result<UserDirectoryRecord, DirectoryError> {
-        let follows = Self::follow_rows(conn, "directory_user_follows", &row.account_id_hex)?;
+        let follows = Self::follow_rows(conn, FollowTable::User, &row.account_id_hex)?;
         let follow_source_relays = Self::follow_source_rows(conn, &row.account_id_hex)?;
-        Ok(UserDirectoryRecord {
-            account_id_hex: row.account_id_hex,
-            npub: row.npub,
-            local_account: optional_value(row.local_account_json)?,
-            profile: optional_value(row.profile_json)?,
-            follows,
-            follow_source_relays,
-            follows_created_at: row.follows_created_at,
-            relay_lists: serde_json::from_str(&row.relay_lists_json)?,
-            key_package: optional_value(row.key_package_json)?,
-        })
+        decode_directory_user_row(row, follows, follow_source_relays)
     }
 
     /// The un-promoted search-graph record for an account, ignoring the
@@ -565,29 +620,28 @@ impl DirectoryCache {
     ) -> Result<Option<UserDirectoryRecord>, DirectoryError> {
         let conn = self.lock()?;
         let Some(row) = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT account_id_hex, npub, profile_json, follows_known,
                         follows_created_at, metadata_expires_at
-             FROM directory_search_graph_users
-             WHERE account_id_hex = ?1",
-                [account_id_hex],
-                |row| {
-                    Ok(SearchGraphUserRow {
-                        account_id_hex: row.get(0)?,
-                        npub: row.get(1)?,
-                        profile_json: row.get(2)?,
-                        follows_known: row.get::<_, i64>(3)? != 0,
-                        follows_created_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                        metadata_expires_at: row.get(5)?,
-                    })
-                },
-            )
+                 FROM directory_search_graph_users
+                 WHERE account_id_hex = ?1",
+            )?
+            .query_row([account_id_hex], |row| {
+                Ok(SearchGraphUserRow {
+                    account_id_hex: row.get(0)?,
+                    npub: row.get(1)?,
+                    profile_json: row.get(2)?,
+                    follows_known: row.get::<_, i64>(3)? != 0,
+                    follows_created_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                    metadata_expires_at: row.get(5)?,
+                })
+            })
             .optional()?
         else {
             return Ok(None);
         };
         let follows = if row.follows_known {
-            Self::follow_rows(&conn, "directory_search_graph_follows", &row.account_id_hex)?
+            Self::follow_rows(&conn, FollowTable::SearchGraph, &row.account_id_hex)?
         } else {
             Vec::new()
         };
@@ -648,17 +702,16 @@ impl DirectoryCache {
     ) -> Result<Option<Vec<String>>, DirectoryError> {
         let conn = self.lock()?;
         let known = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT follows_known FROM directory_search_graph_users WHERE account_id_hex = ?1",
-                [account_id_hex],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([account_id_hex], |row| row.get::<_, i64>(0))
             .optional()?
             .is_some_and(|known| known != 0);
         if !known {
             return Ok(None);
         }
-        Self::follow_rows(&conn, "directory_search_graph_follows", account_id_hex).map(Some)
+        Self::follow_rows(&conn, FollowTable::SearchGraph, account_id_hex).map(Some)
     }
 
     /// Record one account in the un-promoted search graph.
@@ -705,7 +758,7 @@ impl DirectoryCache {
         }
         let next_created_at = created_at.max(existing_created_at);
         let next_created_at_i64 = i64::try_from(next_created_at).unwrap_or(i64::MAX);
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO directory_search_graph_users (
                 account_id_hex,
                 npub,
@@ -722,15 +775,9 @@ impl DirectoryCache {
                 follows_updated_at = excluded.follows_updated_at,
                 follows_created_at = excluded.follows_created_at,
                 updated_at = excluded.updated_at",
-            params![account_id_hex, npub, now, next_created_at_i64],
-        )?;
-        Self::replace_follow_rows(
-            &tx,
-            "directory_search_graph_follows",
-            account_id_hex,
-            follows,
-            now,
-        )?;
+        )?
+        .execute(params![account_id_hex, npub, now, next_created_at_i64])?;
+        Self::replace_follow_rows(&tx, FollowTable::SearchGraph, account_id_hex, follows, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -741,13 +788,14 @@ impl DirectoryCache {
     ) -> Result<Option<(Vec<String>, u64)>, DirectoryError> {
         let conn = self.lock()?;
         let row = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT follows_known, follows_created_at
                  FROM directory_search_graph_users
                  WHERE account_id_hex = ?1",
-                [account_id_hex],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
+            )?
+            .query_row([account_id_hex], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
             .optional()?;
         let Some((known, created_at)) = row else {
             return Ok(None);
@@ -755,7 +803,7 @@ impl DirectoryCache {
         if known == 0 {
             return Ok(None);
         }
-        let follows = Self::follow_rows(&conn, "directory_search_graph_follows", account_id_hex)?;
+        let follows = Self::follow_rows(&conn, FollowTable::SearchGraph, account_id_hex)?;
         Ok(Some((follows, u64::try_from(created_at).unwrap_or(0))))
     }
 
@@ -764,11 +812,10 @@ impl DirectoryCache {
         account_id_hex: &str,
     ) -> Result<u64, DirectoryError> {
         let existing = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT follows_created_at FROM directory_search_graph_users WHERE account_id_hex = ?1",
-                [account_id_hex],
-                |row| row.get::<_, i64>(0),
-            )
+            )?
+            .query_row([account_id_hex], |row| row.get::<_, i64>(0))
             .optional()?
             .and_then(|value| u64::try_from(value).ok())
             .unwrap_or(0);
@@ -799,7 +846,7 @@ impl DirectoryCache {
         };
         let next_follows_created_at_i64 =
             i64::try_from(next_follows_created_at).unwrap_or(i64::MAX);
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO directory_search_graph_users (
                 account_id_hex,
                 npub,
@@ -831,23 +878,23 @@ impl DirectoryCache {
                     ELSE directory_search_graph_users.follows_created_at
                 END,
                 updated_at = excluded.updated_at",
-            params![
-                &record.account_id_hex,
-                &record.npub,
-                optional_json(&record.profile)?,
-                metadata_updated_at,
-                metadata_expires_at,
-                i64::from(update_follows),
-                follows_updated_at,
-                next_follows_created_at_i64,
-                now,
-                update_follows,
-            ],
-        )?;
+        )?
+        .execute(params![
+            &record.account_id_hex,
+            &record.npub,
+            optional_json(&record.profile)?,
+            metadata_updated_at,
+            metadata_expires_at,
+            i64::from(update_follows),
+            follows_updated_at,
+            next_follows_created_at_i64,
+            now,
+            update_follows,
+        ])?;
         if update_follows && let Some(follows) = &record.follows {
             Self::replace_follow_rows(
                 conn,
-                "directory_search_graph_follows",
+                FollowTable::SearchGraph,
                 &record.account_id_hex,
                 follows,
                 now,
@@ -858,33 +905,24 @@ impl DirectoryCache {
 
     fn replace_follow_rows(
         conn: &Connection,
-        table: &str,
+        table: FollowTable,
         account_id_hex: &str,
         follows: &[String],
         now: i64,
     ) -> Result<(), DirectoryError> {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE account_id_hex = ?1"),
-            [account_id_hex],
-        )?;
+        conn.prepare_cached(table.delete_sql())?
+            .execute([account_id_hex])?;
+        if follows.is_empty() {
+            return Ok(());
+        }
+        let mut insert = conn.prepare_cached(table.insert_sql())?;
         for (position, follow) in follows.iter().enumerate() {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {table} (
-                        account_id_hex,
-                        follow_account_id_hex,
-                        position,
-                        updated_at
-                     )
-                     VALUES (?1, ?2, ?3, ?4)"
-                ),
-                params![
-                    account_id_hex,
-                    follow,
-                    i64::try_from(position).unwrap_or(i64::MAX),
-                    now,
-                ],
-            )?;
+            insert.execute(params![
+                account_id_hex,
+                follow,
+                i64::try_from(position).unwrap_or(i64::MAX),
+                now,
+            ])?;
         }
         Ok(())
     }
@@ -895,26 +933,29 @@ impl DirectoryCache {
         source_relays: &[String],
         now: i64,
     ) -> Result<(), DirectoryError> {
-        conn.execute(
+        conn.prepare_cached(
             "DELETE FROM directory_follow_source_relays WHERE account_id_hex = ?1",
-            [account_id_hex],
+        )?
+        .execute([account_id_hex])?;
+        if source_relays.is_empty() {
+            return Ok(());
+        }
+        let mut insert = conn.prepare_cached(
+            "INSERT INTO directory_follow_source_relays (
+                account_id_hex,
+                relay_url,
+                position,
+                updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4)",
         )?;
         for (position, relay_url) in source_relays.iter().enumerate() {
-            conn.execute(
-                "INSERT INTO directory_follow_source_relays (
-                    account_id_hex,
-                    relay_url,
-                    position,
-                    updated_at
-                 )
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    account_id_hex,
-                    relay_url,
-                    i64::try_from(position).unwrap_or(i64::MAX),
-                    now,
-                ],
-            )?;
+            insert.execute(params![
+                account_id_hex,
+                relay_url,
+                i64::try_from(position).unwrap_or(i64::MAX),
+                now,
+            ])?;
         }
         Ok(())
     }
@@ -925,7 +966,7 @@ impl DirectoryCache {
         reason: &str,
         now: i64,
     ) -> Result<(), DirectoryError> {
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO directory_known_user_reasons (
                 account_id_hex,
                 reason,
@@ -935,21 +976,17 @@ impl DirectoryCache {
              VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(account_id_hex, reason) DO UPDATE SET
                 last_seen_at = excluded.last_seen_at",
-            params![account_id_hex, reason, now],
-        )?;
+        )?
+        .execute(params![account_id_hex, reason, now])?;
         Ok(())
     }
 
     fn follow_rows(
         conn: &Connection,
-        table: &str,
+        table: FollowTable,
         account_id_hex: &str,
     ) -> Result<Vec<String>, DirectoryError> {
-        let mut statement = conn.prepare(&format!(
-            "SELECT follow_account_id_hex FROM {table}
-             WHERE account_id_hex = ?1
-             ORDER BY position, follow_account_id_hex"
-        ))?;
+        let mut statement = conn.prepare_cached(table.select_sql())?;
         let rows = statement.query_map([account_id_hex], |row| row.get::<_, String>(0))?;
         let mut follows = Vec::new();
         for row in rows {
@@ -962,7 +999,7 @@ impl DirectoryCache {
         conn: &Connection,
         account_id_hex: &str,
     ) -> Result<Vec<String>, DirectoryError> {
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT relay_url FROM directory_follow_source_relays
              WHERE account_id_hex = ?1
              ORDER BY position, relay_url",
@@ -1089,6 +1126,79 @@ struct DirectoryUserRow {
     relay_lists_json: String,
     key_package_json: Option<String>,
     follows_created_at: u64,
+}
+
+#[derive(Clone, Copy)]
+enum FollowTable {
+    User,
+    SearchGraph,
+}
+
+impl FollowTable {
+    fn select_sql(self) -> &'static str {
+        match self {
+            Self::User => {
+                "SELECT follow_account_id_hex FROM directory_user_follows
+                 WHERE account_id_hex = ?1
+                 ORDER BY position, follow_account_id_hex"
+            }
+            Self::SearchGraph => {
+                "SELECT follow_account_id_hex FROM directory_search_graph_follows
+                 WHERE account_id_hex = ?1
+                 ORDER BY position, follow_account_id_hex"
+            }
+        }
+    }
+
+    fn delete_sql(self) -> &'static str {
+        match self {
+            Self::User => "DELETE FROM directory_user_follows WHERE account_id_hex = ?1",
+            Self::SearchGraph => {
+                "DELETE FROM directory_search_graph_follows WHERE account_id_hex = ?1"
+            }
+        }
+    }
+
+    fn insert_sql(self) -> &'static str {
+        match self {
+            Self::User => {
+                "INSERT INTO directory_user_follows (
+                     account_id_hex,
+                     follow_account_id_hex,
+                     position,
+                     updated_at
+                  )
+                  VALUES (?1, ?2, ?3, ?4)"
+            }
+            Self::SearchGraph => {
+                "INSERT INTO directory_search_graph_follows (
+                     account_id_hex,
+                     follow_account_id_hex,
+                     position,
+                     updated_at
+                  )
+                  VALUES (?1, ?2, ?3, ?4)"
+            }
+        }
+    }
+}
+
+fn decode_directory_user_row(
+    row: DirectoryUserRow,
+    follows: Vec<String>,
+    follow_source_relays: Vec<String>,
+) -> Result<UserDirectoryRecord, DirectoryError> {
+    Ok(UserDirectoryRecord {
+        account_id_hex: row.account_id_hex,
+        npub: row.npub,
+        local_account: optional_value(row.local_account_json)?,
+        profile: optional_value(row.profile_json)?,
+        follows,
+        follow_source_relays,
+        follows_created_at: row.follows_created_at,
+        relay_lists: serde_json::from_str(&row.relay_lists_json)?,
+        key_package: optional_value(row.key_package_json)?,
+    })
 }
 
 struct SearchGraphUserRow {
@@ -1869,5 +1979,113 @@ mod tests {
         assert_eq!(user_count, 1);
         assert!(!legacy_table_exists);
         assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
+    }
+
+    #[test]
+    fn entries_batches_reads_in_three_queries_and_preserves_ordering() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+        thread_local! {
+            static SELECTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        let (_dir, cache) = test_cache();
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)
+                .unwrap(),
+            "DirectoryCache must enable QPSG alongside statement caching"
+        );
+
+        let mut expected_ids = Vec::new();
+        for index in 1..=20_u8 {
+            let id = account_id(index);
+            expected_ids.push(id.clone());
+            // Insert out-of-lex-order follows and source relays to prove position order survives batching.
+            let mut record = directory_record(
+                id.clone(),
+                vec![account_id(200 - index), account_id(100 + index)],
+            );
+            record.follow_source_relays = vec![
+                format!("wss://z-relay-{index}.example"),
+                format!("wss://a-relay-{index}.example"),
+            ];
+            record.follows_created_at = 1_700_000_000 + u64::from(index);
+            record.profile = Some(UserProfileMetadata {
+                name: Some(format!("user-{index}")),
+                created_at: 1_700_000_000 + u64::from(index),
+                source_relays: vec!["wss://profile.example".into()],
+                ..Default::default()
+            });
+            cache.put(&record).unwrap();
+        }
+        for unpromoted in 21..=25_u8 {
+            let id = account_id(unpromoted);
+            cache
+                .remember_search_graph_follows(
+                    &id,
+                    &npub_for_account_id_lossy(&id),
+                    &[account_id(1)],
+                    1_700_000_100,
+                    false,
+                )
+                .unwrap();
+        }
+
+        SELECTS.with(|stmts| stmts.borrow_mut().clear());
+        cache
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.trim_start().starts_with("SELECT")
+                    {
+                        SELECTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        let batched = cache.entries().unwrap();
+        let entry_selects = SELECTS.with(|stmts| stmts.take());
+
+        let ids = cache.known_user_ids().unwrap();
+        let id_selects = SELECTS.with(|stmts| stmts.take());
+        cache
+            .lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+
+        assert_eq!(
+            entry_selects.len(),
+            3,
+            "entries() must batch reads in 3 queries regardless of user count: {entry_selects:?}"
+        );
+        assert_eq!(batched.len(), 20);
+        for record in &batched {
+            assert_eq!(
+                record,
+                &cache.entry(&record.account_id_hex).unwrap().unwrap()
+            );
+        }
+
+        assert_eq!(
+            id_selects.len(),
+            1,
+            "known_user_ids() must execute 1 query: {id_selects:?}"
+        );
+        assert_eq!(ids, expected_ids);
+
+        // Corrupt JSON must not affect ID-only planning reads.
+        cache
+            .lock()
+            .unwrap()
+            .execute("UPDATE directory_users SET relay_lists_json = 'broken'", [])
+            .unwrap();
+        assert_eq!(cache.known_user_ids().unwrap(), expected_ids);
     }
 }

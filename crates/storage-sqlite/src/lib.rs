@@ -184,7 +184,7 @@ pub use app::transport::transport_reconciliation::{
 pub use base::connection::{
     CloseableConnection, ConnectionGuard, DatabaseCloser, SqlCipherHardening, SqlCipherKey,
     SqliteJournalMode, SqliteStorageOptions, SqliteSynchronous, SqliteTimingObserver,
-    SqliteTimingOperation, open_hardened_sqlcipher,
+    SqliteTimingOperation, configure_statement_cache, open_hardened_sqlcipher,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use base::connection::{SnapshotFault, relax_storage_for_test_process};

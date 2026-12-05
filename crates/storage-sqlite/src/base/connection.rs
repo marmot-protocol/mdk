@@ -548,7 +548,7 @@ pub(crate) const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 256;
 /// Starting in SQLite `3.54.1`, equality predicates (`col = ?`) set
 /// `Vdbe.expmask` + `smimask` when QPSG is off, and `sqlite3_clear_bindings`
 /// (run on `CachedStatement` drop) expires any statement with `expmask != 0`.
-pub(crate) fn configure_statement_cache(
+pub fn configure_statement_cache(
     connection: &rusqlite::Connection,
     capacity: usize,
 ) -> StorageResult<()> {

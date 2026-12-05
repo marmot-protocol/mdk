@@ -763,6 +763,41 @@ impl SqliteSharedStorage {
         self.public_directory_users_capped(PUBLIC_DIRECTORY_USERS_MAX)
     }
 
+    /// Account ids of every cached public-directory identity, ordered and
+    /// bounded by [`PUBLIC_DIRECTORY_USERS_MAX`].
+    pub fn public_directory_user_ids(&self) -> StorageResult<Vec<String>> {
+        self.public_directory_user_ids_capped(PUBLIC_DIRECTORY_USERS_MAX)
+    }
+
+    fn public_directory_user_ids_capped(&self, max: usize) -> StorageResult<Vec<String>> {
+        let cap = i64::try_from(max).unwrap_or(i64::MAX);
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT account_id_hex
+                 FROM directory_users
+                 ORDER BY account_id_hex
+                 LIMIT ?1",
+            )
+            .storage()?;
+        let ids = stmt
+            .query_map(params![cap], |row| row.get::<_, String>(0))
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        if ids.len() >= max {
+            // no silent caps: surface (aggregate count only, privacy-safe) that
+            // the listing was truncated so an operator can tell the bound bit.
+            tracing::warn!(
+                target: "storage_sqlite::shared",
+                method = "public_directory_user_ids",
+                cap = max,
+                "public directory id listing hit the defensive cap; results truncated",
+            );
+        }
+        Ok(ids)
+    }
+
     /// Read raw profiles, their timestamps, and ranks for a normalized query.
     /// Empty IDs scan at most 10,000 matching identities in account-ID order.
     /// Requested IDs include nonmatches so newer profiles suppress stale matches
@@ -1812,6 +1847,71 @@ mod tests {
             .unwrap();
         assert_eq!(stored.npub, record.npub);
         assert_eq!(stored.follows, vec![follow]);
+    }
+
+    #[test]
+    fn public_directory_user_ids_reads_only_ids_and_enforces_cap() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SQL_STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let id_c = "cc".repeat(32);
+        let id_a = "aa".repeat(32);
+        let id_b = "bb".repeat(32);
+        for (id, follow) in [(&id_c, "dd"), (&id_a, "ee"), (&id_b, "ff")] {
+            storage
+                .put_public_directory_user(&directory_user(&id[..2], std::slice::from_ref(&follow)))
+                .unwrap();
+        }
+        storage
+            .lock()
+            .unwrap()
+            .execute("UPDATE directory_users SET relay_lists_json = 'broken'", [])
+            .unwrap();
+
+        SQL_STMTS.with(|stmts| stmts.borrow_mut().clear());
+        storage
+            .trace_queries_for_test(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        SQL_STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        let ids = storage.public_directory_user_ids().unwrap();
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+
+        let selects: Vec<_> = SQL_STMTS
+            .with(|stmts| stmts.take())
+            .into_iter()
+            .filter(|sql| sql.trim_start().starts_with("SELECT"))
+            .collect();
+        assert_eq!(selects.len(), 1, "expected 1 SELECT query, got {selects:?}");
+        for forbidden in [
+            "directory_user_follows",
+            "profile_json",
+            "relay_lists_json",
+            "key_package_json",
+        ] {
+            assert!(
+                !selects[0].contains(forbidden),
+                "public_directory_user_ids query must not reference {forbidden}: {}",
+                selects[0]
+            );
+        }
+        assert_eq!(ids, vec![id_a.clone(), id_b.clone(), id_c]);
+        assert_eq!(
+            storage.public_directory_user_ids_capped(2).unwrap(),
+            vec![id_a, id_b]
+        );
     }
 
     #[test]
