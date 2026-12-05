@@ -479,7 +479,7 @@ impl CloseableConnection {
     }
 
     fn close_taken(
-        connection: rusqlite::Connection,
+        mut connection: rusqlite::Connection,
         hooks: Option<&ConnectionHooks>,
         skip_checkpoint_on_close: bool,
     ) -> StorageResult<()> {
@@ -489,7 +489,7 @@ impl CloseableConnection {
             // rather than replaying this session's log. A failure is not fatal.
             // Noted first: it moves every other connection's `data_version`, and
             // so may the rollback of a transaction the close finds open, which
-            // fires no rollback hook (rusqlite removes hooks before closing).
+            // fires no rollback hook (we clear hooks before closing).
             if let Some(hooks) = hooks {
                 (hooks.hookless_move)(HooklessMove::WalTruncate);
             }
@@ -503,6 +503,7 @@ impl CloseableConnection {
             }
         }
 
+        clear_hooks_before_close(&mut connection);
         match connection.close() {
             Ok(()) => Ok(()),
             Err((connection, error)) => {
@@ -519,9 +520,47 @@ impl CloseableConnection {
     }
 }
 
+/// Clear closure hooks stored in SQLite `sqlite3_set_clientdata` before
+/// closing or dropping a connection.
+///
+/// `rusqlite 0.41` attaches `rollback_hook`/`commit_hook`/`progress_handler`/
+/// `trace_v2` closures via `sqlite3_set_clientdata`, whose destructors SQLite
+/// runs in `sqlite3Close` before `sqlite3LeaveMutexAndCloseZombie` rolls back
+/// any open transaction via `sqlite3RollbackAll`.
+fn clear_hooks_before_close(connection: &mut rusqlite::Connection) {
+    let _ = connection.rollback_hook(None::<fn()>);
+    let _ = connection.commit_hook(None::<fn() -> bool>);
+    let _ = connection.progress_handler(0, None::<fn() -> bool>);
+    let _ = connection.trace_v2(
+        rusqlite::trace::TraceEventCodes::empty(),
+        None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+    );
+}
+
 /// rusqlite's default statement cache holds 16 entries; this crate issues
 /// well over a hundred distinct statement texts on the engine paths alone.
 pub(crate) const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 256;
+
+/// Size `connection`'s prepared-statement cache and enable SQLite's Query
+/// Planner Stability Guarantee so cached equality queries do not recompile on
+/// every rebind.
+///
+/// Starting in SQLite `3.54.1`, equality predicates (`col = ?`) set
+/// `Vdbe.expmask` + `smimask` when QPSG is off, and `sqlite3_clear_bindings`
+/// (run on `CachedStatement` drop) expires any statement with `expmask != 0`.
+pub(crate) fn configure_statement_cache(
+    connection: &rusqlite::Connection,
+    capacity: usize,
+) -> StorageResult<()> {
+    connection.set_prepared_statement_cache_capacity(capacity);
+    connection
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            true,
+        )
+        .storage()?;
+    Ok(())
+}
 
 /// Canonicalize a hex-encoded group id to lowercase ASCII at the storage boundary.
 ///
@@ -908,9 +947,9 @@ impl SharedConnection {
         mask: rusqlite::trace::TraceEventCodes,
         callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
     ) -> StorageResult<()> {
-        self.lock()?.trace_v2(mask, callback);
+        self.lock()?.trace_v2(mask, callback).storage()?;
         if let Some(ro) = &self.inner.read_only {
-            ro.connection.lock()?.trace_v2(mask, callback);
+            ro.connection.lock()?.trace_v2(mask, callback).storage()?;
         }
         Ok(())
     }
@@ -1993,7 +2032,7 @@ fn open_read_only_companion(
         ro.pragma_update(None, "temp_store", "MEMORY").storage()?;
     }
     register_connection_functions(&ro)?;
-    ro.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+    configure_statement_cache(&ro, PREPARED_STATEMENT_CACHE_CAPACITY)?;
     create_device_labels_table(&ro)?;
     // Set `query_only = ON` after creating `temp.device_labels` because SQLite
     // blocks even `TEMP` DDL while `query_only` is active.
@@ -2057,7 +2096,7 @@ fn finish_account_open_parts(
     }
     let is_wal = apply_operational_pragmas(&connection, &options)?;
     register_connection_functions(&connection)?;
-    connection.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+    configure_statement_cache(&connection, PREPARED_STATEMENT_CACHE_CAPACITY)?;
     let migration_started = std::time::Instant::now();
     let migrations_applied = migrations::run_all_observed(&mut connection, observer)?;
     let migration_duration = migration_started.elapsed();
@@ -2190,7 +2229,7 @@ impl CloseableConnection {
 
 impl Drop for CloseableConnection {
     fn drop(&mut self) {
-        let connection = self
+        let mut connection = self
             .slot
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2199,6 +2238,11 @@ impl Drop for CloseableConnection {
             && !connection.is_autocommit()
         {
             (hooks.hookless_move)(HooklessMove::Rollback);
+        }
+        // Clear clientdata hooks before closing so SQLite does not destroy
+        // `rollback_hook` closure data ahead of `sqlite3RollbackAll`.
+        if let Some(connection) = connection.as_mut() {
+            clear_hooks_before_close(connection);
         }
         // Close before marking, so a closer that is waiting returns only once
         // the database file is closed, and a registration
@@ -4031,7 +4075,7 @@ mod tests {
                 latched.is_none(),
                 "{case}: a rollback SQLite already made must not latch the connection: {latched:?}"
             );
-            let conn = store.lock().unwrap();
+            let mut conn = store.lock().unwrap();
             conn.commit_hook(None::<fn() -> bool>).unwrap();
             conn.execute_batch("PRAGMA max_page_count = 1073741824")
                 .unwrap();
@@ -4376,10 +4420,14 @@ mod tests {
 
         CHECKPOINT_RO_STATE.store(0, Ordering::Release);
         *CHECKED_INNER.lock().unwrap() = Some(Arc::downgrade(&store.connection.inner));
-        store.lock().unwrap().trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_rw_checkpoint),
-        );
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_rw_checkpoint),
+            )
+            .unwrap();
 
         let close_result = store.close();
         let _ = CHECKED_INNER.lock().unwrap().take();
@@ -4475,11 +4523,13 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
 
         let _store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
             connection,
@@ -4497,11 +4547,14 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let connection = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection =
+            rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
 
         open_hardened_sqlcipher(
             &connection,
@@ -4985,22 +5038,26 @@ mod tests {
         let key = SqlCipherKey::raw([0x42; 32]);
         let dir = tempfile::tempdir().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
         let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
             connection,
             &key,
             SqliteStorageOptions::default(),
         )
         .unwrap();
-        let hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        hardened
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
         open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
 
         let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
@@ -5056,22 +5113,26 @@ mod tests {
         let key = SqlCipherKey::raw([0x42; 32]);
         let dir = tempfile::tempdir().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
         let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
             connection,
             &key,
             SqliteStorageOptions::default(),
         )
         .unwrap();
-        let hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        hardened
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
         open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
 
         let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();

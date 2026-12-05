@@ -15,7 +15,7 @@ use cgka_conformance_simulator::openmls_projection::{
 };
 use cgka_conformance_simulator::{ClientBuilder, HarnessClient, TransportBus};
 use cgka_engine::feature_registry::FeatureRegistry;
-use cgka_engine::provider::EngineOpenMlsProvider;
+use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
 use cgka_engine::{DEFAULT_CIPHERSUITE, openmls_projection::OpenMlsProjectionError};
 use cgka_traits::app_components::{GROUP_PROFILE_COMPONENT_ID, encode_component_vectors};
 use cgka_traits::capabilities::{
@@ -38,7 +38,6 @@ use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::AppDataUpdateOperation;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 use tls_codec::Serialize;
@@ -128,7 +127,7 @@ fn raw_group_profile_update_proposal(
     client: &HarnessClient,
     group_id: &GroupId,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<storage_sqlite::SqliteAccountStorage>::new(
         &crypto,
         client.storage().mls_storage(),
@@ -174,7 +173,7 @@ fn raw_group_profile_update_proposal(
 }
 
 fn stored_pending_proposal_count(client: &HarnessClient, group_id: &GroupId) -> usize {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<storage_sqlite::SqliteAccountStorage>::new(
         &crypto,
         client.storage().mls_storage(),
@@ -1813,7 +1812,7 @@ fn assert_message_id_state(
 }
 
 fn stored_openmls_epoch(storage: &storage_sqlite::SqliteAccountStorage, group_id: &GroupId) -> u64 {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<storage_sqlite::SqliteAccountStorage>::new(
         &crypto,
         storage.mls_storage(),

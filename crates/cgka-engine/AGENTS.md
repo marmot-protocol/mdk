@@ -40,7 +40,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | --- | --- |
 | `engine.rs` | `Engine<S>`, `EngineBuilder`, `CgkaEngine` impl, `drain_events` / `drain_auto_publish` / `drain_auto_proposals` queues, and `SystemMonotonicClock`. Re-exports `SystemWallClock` and `OsEntropy` from `cgka_traits`. |
 | `identity.rs` | Local signer + credential bundle; `member_id_of_processed_message` / `member_id_of_sender` chokepoints |
-| `provider.rs` | Ad-hoc `OpenMlsProvider` adapter composed from crypto + storage |
+| `provider.rs` | Single internal OpenMLS crypto boundary (`EngineCrypto` = `openmls_rust_crypto::RustCrypto`, `new_crypto()`) and ad-hoc `OpenMlsProvider` adapter composed from crypto + storage. Production retains `RustCrypto` (Config A) because `openmls_libcrux_crypto` currently uses non-strict `hacl::ed25519::verify` without weak/small-order public-key or `R` checks. `openmls_libcrux_crypto` and `draft-ietf-mls-pq-ciphersuites` are enabled only in `[dev-dependencies]` for cross-provider PQ KATs; production group creation, KeyPackage publication, and `LeafNode.capabilities.ciphersuites` stay strictly on `0x0001` (`DEFAULT_CIPHERSUITE`). |
 | `feature_registry.rs` | Runtime feature → capability-requirement registry |
 | `capabilities.rs` | `cgka_traits::Capability` ↔ OpenMLS `Capabilities` translation |
 | `capability_manager.rs` | `feature_status`, `upgradeable_capabilities` (read from every current leaf), own-leaf and added-leaf profile checks |

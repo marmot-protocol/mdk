@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::provider::EngineOpenMlsProvider;
+use crate::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use crate::roster_tag_keys::RosterTagSighting;
 use crate::snapshot_guard::{RewindSite, Rewinds};
 use cgka_traits::app_event::AppMessageRetentionDecision;
@@ -27,7 +27,6 @@ use openmls::prelude::{
     BasicCredential, ContentType, MlsMessageBodyIn, MlsMessageIn, ProcessedMessage,
     ProcessedMessageContent, Proposal, ProtocolMessage, Sender, WireFormat,
 };
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as _, Serialize as TlsSerialize};
@@ -586,7 +585,7 @@ pub(crate) fn own_commit_post_merge_epoch_authenticator(merged: &MlsGroup) -> St
 /// authenticated references.
 pub(crate) fn mark_consumed_proposal_records_processed<S: StorageProvider>(
     storage: &S,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     mls_group: &mut MlsGroup,
     group_id: &GroupId,
     source_epoch: EpochId,
@@ -1650,7 +1649,7 @@ pub(crate) fn engine_projection_error(error: EngineError) -> OpenMlsProjectionEr
 pub(crate) fn missing_anchor_is_proven_local_history_with_anchored_epochs<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group: &cgka_traits::group::Group,
     epoch: u64,
     anchored_epochs: &BTreeSet<u64>,
@@ -1922,7 +1921,7 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
             .map(|(commit, _)| commit.source_epoch)
             .min();
         let mut proven_missing_anchor_epochs: BTreeMap<u64, bool> = BTreeMap::new();
-        let mut crypto: Option<RustCrypto> = None;
+        let mut crypto: Option<EngineCrypto> = None;
 
         for (commit, own_stamp) in candidate_commits {
             if unresolved_commit_state(commit.state)
@@ -1936,7 +1935,7 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
                 {
                     Some(proven) => proven,
                     None => {
-                        let crypto = crypto.get_or_insert_with(RustCrypto::default);
+                        let crypto = crypto.get_or_insert_with(new_crypto);
                         // Propagate storage/rewind faults intentionally so a
                         // transient backend failure retries under pass backoff
                         // rather than misclassifying a genuine anchor gap as
@@ -2890,7 +2889,7 @@ fn capture_candidate_tip_context<S: StorageProvider>(
             _ => Ok(None),
         };
     }
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
     // Reads the candidate tip this rewind window just replayed (see clippy.toml).
@@ -3466,7 +3465,7 @@ fn late_application_source_metadata<S: StorageProvider>(
     if late_epochs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let mut sources = BTreeMap::new();
     for epoch in late_epochs {
         let source =
@@ -3504,7 +3503,7 @@ fn enrich_late_observations_in_active_window<S: StorageProvider>(
     let snapshots = storage
         .list_group_snapshots(group_id)
         .map_err(|error| OpenMlsProjectionError::Snapshot(format!("{error:?}")))?;
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let mut sources = BTreeMap::new();
     for epoch in late_epochs {
         let Some(snapshot_name) = snapshots
@@ -4097,7 +4096,7 @@ fn update_group_record_from_replay<S: StorageProvider>(
     // app-component state. Mirror those into the Marmot record so
     // `feature_status` / `members()` / display name / admin checks all see
     // the post-canonical truth.
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
     let mut disbanded = false;
@@ -4617,7 +4616,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
             .protocol_profile
             == ProtocolProfile::Legacy;
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
     let mut mls_group = MlsGroup::load(provider.storage(), &mls_group_id)
@@ -5501,7 +5500,7 @@ pub(crate) fn retained_anchor_epoch_from_snapshot_name(name: &str) -> Option<u64
 pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     epoch: EpochId,
     site: RewindSite,
@@ -5529,7 +5528,7 @@ pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
 
 fn read_retained_anchor_group<S: StorageProvider, T>(
     storage: &S,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     snapshot_name: &str,
     epoch: EpochId,
@@ -5587,7 +5586,7 @@ fn read_retained_anchor_application_source_fields<S: StorageProvider>(
 pub(crate) fn retained_anchor_application_source<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     epoch: EpochId,
 ) -> Result<Option<RetainedAnchorApplicationSource>, EngineError> {
@@ -5612,7 +5611,7 @@ pub(crate) fn retained_anchor_application_source<S: StorageProvider>(
 pub(crate) fn retained_anchor_media_secret<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     epoch: EpochId,
 ) -> Result<Option<cgka_traits::SecretBytes>, EngineError> {

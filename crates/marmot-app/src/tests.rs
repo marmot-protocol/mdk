@@ -16505,11 +16505,13 @@ fn app_unit_tests_open_databases_without_sqlcipher_memory_security() {
     }
     let dir = tempfile::tempdir().unwrap();
     let _app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
-    let connection = rusqlite::Connection::open(dir.path().join("probe.sqlite")).unwrap();
-    connection.trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(record_cipher_pragma),
-    );
+    let mut connection = rusqlite::Connection::open(dir.path().join("probe.sqlite")).unwrap();
+    connection
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(record_cipher_pragma),
+        )
+        .unwrap();
 
     storage_sqlite::open_hardened_sqlcipher(
         &connection,

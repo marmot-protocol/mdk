@@ -800,7 +800,7 @@ fn with_another_mls_key_for_ciphersuite(
     dictionary.insert(
         cgka_traits::app_components::DEVICE_TAG_COMPONENT_ID,
         cgka_engine::device_tag::seal_device_tag(
-            &RustCrypto::default(),
+            &new_crypto(),
             &roster.leaf_tag_key,
             &template.slot,
             &device_signer(sibling),
@@ -2582,7 +2582,7 @@ async fn delivered_sibling_welcome_repair_uses_target_participation_not_the_adds
         // Catch the joiner up with the other device's participation Commit.
         assert_accepted(&mut laptop, &tablet_update, &gid).await;
         if target_uses_update_proposal {
-            let crypto = RustCrypto::default();
+            let crypto = new_crypto();
             let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
                 &crypto,
                 laptop.storage.mls_storage(),

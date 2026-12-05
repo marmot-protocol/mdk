@@ -2223,9 +2223,14 @@ mod tests {
         drop(conn);
         let mut conn = keyed_connection(&path);
         WORK.set((0, 0));
-        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
         assert_eq!(run_all(&mut conn).unwrap(), 0);
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        conn.trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
         assert_eq!(WORK.get(), (1, 0), "SELECTs and BEGINs on current reopen");
     }
 

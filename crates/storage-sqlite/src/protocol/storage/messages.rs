@@ -2416,7 +2416,7 @@ mod tests {
         static PRUNE_SQL: Mutex<String> = Mutex::new(String::new());
         let store = SqliteAccountStorage::in_memory().unwrap();
         {
-            let conn = store.lock().unwrap();
+            let mut conn = store.lock().unwrap();
             // Sparse keys catch incorrect cutoffs based on MAX(rowid) - capacity.
             conn.execute(
                 "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
@@ -2427,7 +2427,7 @@ mod tests {
             .unwrap();
             conn.trace_v2(
                 TraceEventCodes::SQLITE_TRACE_PROFILE,
-                Some(|event| {
+                Some(|event: TraceEvent<'_>| {
                     let TraceEvent::Profile(statement, _) = event else {
                         return;
                     };
@@ -2438,13 +2438,15 @@ mod tests {
                         *PRUNE_SQL.lock().unwrap() = statement.sql().into_owned();
                     }
                 }),
-            );
+            )
+            .unwrap();
         }
         let id = mid(42);
         store.put_ingress_dedup_marker(&id).unwrap();
         store.put_ingress_dedup_marker(&id).unwrap();
-        let conn = store.lock().unwrap();
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        let mut conn = store.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         let bounds: (i64, i64) = conn
             .query_row(
                 "SELECT count(*), min(insert_order) FROM cgka_ingress_dedup",
@@ -2500,21 +2502,27 @@ mod tests {
         // Measure the statement production runs, captured from a real listing.
         static LISTING_SQL: Mutex<String> = Mutex::new(String::new());
         let store = SqliteAccountStorage::in_memory().unwrap();
-        store.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_PROFILE,
-            Some(|event| {
-                let TraceEvent::Profile(statement, _) = event else {
-                    return;
-                };
-                let sql = statement.sql();
-                if sql.starts_with("SELECT") && sql.contains("FROM pending_application_events") {
-                    *LISTING_SQL.lock().unwrap() = sql.into_owned();
-                }
-            }),
-        );
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(|event: TraceEvent<'_>| {
+                    let TraceEvent::Profile(statement, _) = event else {
+                        return;
+                    };
+                    let sql = statement.sql();
+                    if sql.starts_with("SELECT") && sql.contains("FROM pending_application_events")
+                    {
+                        *LISTING_SQL.lock().unwrap() = sql.into_owned();
+                    }
+                }),
+            )
+            .unwrap();
         assert!(store.list_pending_application_events().unwrap().is_empty());
-        let conn = store.lock().unwrap();
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        let mut conn = store.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         let production_sql = LISTING_SQL.lock().unwrap().clone();
         assert!(!production_sql.is_empty());
 

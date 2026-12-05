@@ -22,9 +22,6 @@ cgka-traits.workspace = true
 futures.workspace = true
 hex.workspace = true
 marmot-forensics.workspace = true
-# Seals a backup's archive key off the account worker, under the engine's own
-# stateless provider.
-openmls_rust_crypto.workspace = true
 rand.workspace = true
 sha2.workspace = true
 storage-sqlite.workspace = true

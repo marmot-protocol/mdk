@@ -31,11 +31,11 @@ fn modifier_lookup_bounds() {
         Ok::<_, cgka_traits::StorageError>(())
     })
     .unwrap();
-    let conn = store.lock().unwrap();
+    let mut conn = store.lock().unwrap();
     conn.flush_prepared_statement_cache();
     conn.trace_v2(
         TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
+        Some(|event: TraceEvent<'_>| {
             if let TraceEvent::Profile(stmt, _) = event
                 && stmt.sql().contains("FROM message_modifier_edges AS edges")
             {
@@ -43,7 +43,8 @@ fn modifier_lookup_bounds() {
                 LOOKUPS.fetch_add(1, Ordering::Relaxed);
             }
         }),
-    );
+    )
+    .unwrap();
     for target in ["missing", "history-0"] {
         for kind in [
             MARMOT_APP_EVENT_KIND_REACTION,
@@ -63,7 +64,8 @@ fn modifier_lookup_bounds() {
             }
         }
     }
-    conn.trace_v2(TraceEventCodes::empty(), None);
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     assert_eq!(LOOKUPS.load(Ordering::Relaxed), 6);
 }
 
@@ -79,28 +81,32 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     static POLL_VOTES: AtomicUsize = AtomicUsize::new(0);
     static REPREPARES: AtomicUsize = AtomicUsize::new(0);
     let store = SqliteAccountStorage::in_memory().unwrap();
-    store.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
-            if let TraceEvent::Profile(stmt, _) = event
-                && stmt.sql().contains("FROM message_modifier_edges AS edges")
-            {
-                let sql = stmt.sql();
-                let counter = if sql.contains("voter_rank") {
-                    &POLL_VOTES
-                } else if sql.contains("edges.target_message_id_hex IN") {
-                    &DELETED_REACTIONS
-                } else {
-                    &TARGETED
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-                REPREPARES.fetch_add(
-                    stmt.get_status(rusqlite::StatementStatus::RePrepare) as usize,
-                    Ordering::Relaxed,
-                );
-            }
-        }),
-    );
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(stmt, _) = event
+                    && stmt.sql().contains("FROM message_modifier_edges AS edges")
+                {
+                    let sql = stmt.sql();
+                    let counter = if sql.contains("voter_rank") {
+                        &POLL_VOTES
+                    } else if sql.contains("edges.target_message_id_hex IN") {
+                        &DELETED_REACTIONS
+                    } else {
+                        &TARGETED
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    REPREPARES.fetch_add(
+                        stmt.get_status(rusqlite::StatementStatus::RePrepare) as usize,
+                        Ordering::Relaxed,
+                    );
+                }
+            }),
+        )
+        .unwrap();
     let app = store.app_storage();
     for index in 0..3u64 {
         let at = 100 * (index + 1);
@@ -126,7 +132,8 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     store
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
 
     assert!(TARGETED.load(Ordering::Relaxed) > 3);
     assert!(DELETED_REACTIONS.load(Ordering::Relaxed) > 3);

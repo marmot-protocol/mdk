@@ -219,12 +219,11 @@ impl<S: StorageProvider> Drop for PendingCommitCleanupGuard<S> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use crate::provider::EngineOpenMlsProvider;
+    use crate::provider::{EngineOpenMlsProvider, new_crypto};
     use crate::wire_format::PURE_PLAINTEXT_WIRE_FORMAT_POLICY;
     use openmls::group::{MlsGroupCreateConfig, MlsGroupJoinConfig};
     use openmls::prelude::{BasicCredential, CredentialWithKey, KeyPackage};
     use openmls_basic_credential::SignatureKeyPair;
-    use openmls_rust_crypto::RustCrypto;
     use openmls_traits::OpenMlsProvider as _;
     use openmls_traits::types::Ciphersuite;
     use rusqlite::{Connection, types::Value};
@@ -254,8 +253,8 @@ mod tests {
         let alice_storage = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
         let bob_storage = SqliteAccountStorage::in_memory_for_test().unwrap();
 
-        let alice_crypto = RustCrypto::default();
-        let bob_crypto = RustCrypto::default();
+        let alice_crypto = new_crypto();
+        let bob_crypto = new_crypto();
         let alice_provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
             &alice_crypto,
             alice_storage.mls_storage(),

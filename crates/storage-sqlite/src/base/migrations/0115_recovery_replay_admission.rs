@@ -63,7 +63,7 @@ mod tests {
 
     fn columns(conn: &Connection, table: &str) -> String {
         let statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
-        statement.column_names().join(",")
+        statement.column_names().collect::<Vec<_>>().join(",")
     }
 
     fn rows(conn: &Connection, table: &str, columns: &str) -> Vec<Vec<Value>> {

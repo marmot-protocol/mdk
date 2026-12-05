@@ -62,7 +62,7 @@ async fn key_package_without_account_devices(account: &[u8]) -> KeyPackage {
 /// Put an Add of `kp` in `device`'s OpenMLS proposal store, where a replayed
 /// proposal waits for a Commit.
 pub(super) fn store_pending_add(device: &Device, gid: &GroupId, kp: &KeyPackage) {
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, device.storage.mls_storage());
     load_group(device, gid)

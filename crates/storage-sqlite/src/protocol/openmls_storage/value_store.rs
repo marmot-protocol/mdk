@@ -906,7 +906,8 @@ mod tests {
         WORK.set((0, 0));
         mls.lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
         store
             .lock()
             .unwrap()
@@ -918,7 +919,13 @@ mod tests {
             mls.read_json::<u8>(label, b"missing".to_vec()).unwrap(),
             None
         );
-        mls.lock().unwrap().trace_v2(TraceEventCodes::empty(), None);
+        mls.lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
         assert_eq!(WORK.get(), (1, 0), "current-key SELECTs and legacy DELETEs");
 
         let key = b"imported".to_vec();
@@ -980,7 +987,8 @@ mod tests {
         reader
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
         for _ in 0..2 {
             assert_eq!(
                 reader
@@ -993,7 +1001,11 @@ mod tests {
         reader
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
         assert_eq!(
             WORK.get(),
             (2, 0),
@@ -1023,8 +1035,9 @@ mod tests {
         let commits = Arc::new(AtomicUsize::new(0));
         let failures = Arc::new(AtomicUsize::new(0));
         {
-            let conn = mls.lock().unwrap();
-            conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+            let mut conn = mls.lock().unwrap();
+            conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+                .unwrap();
             let observed = commits.clone();
             conn.commit_hook(Some(move || {
                 observed.fetch_add(1, Ordering::Relaxed);
@@ -1049,9 +1062,10 @@ mod tests {
         let label = OpenMlsValueLabel::test_public(b"RefreshList");
         let result = mls.append_entity(label, b"list".to_vec(), None, &TestEntity(7));
         {
-            let conn = mls.lock().unwrap();
+            let mut conn = mls.lock().unwrap();
             conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-            conn.trace_v2(TraceEventCodes::empty(), None);
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
             conn.commit_hook(None::<fn() -> bool>).unwrap();
         }
         assert!(

@@ -36,7 +36,6 @@ use openmls::prelude::{
     ProcessedMessageContent, ProtocolMessage, ProtocolVersion,
 };
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use sha2::Digest as _;
 use storage_sqlite::SqliteAccountStorage;
@@ -349,7 +348,7 @@ fn load_group_and_signer(
     member: &MemberId,
     group_id: &GroupId,
 ) -> (MlsGroup, SignatureKeyPair) {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -391,7 +390,7 @@ fn raw_self_remove_proposal(
     group_id: &GroupId,
     aad: &[u8],
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let (mut group, signer) = load_group_and_signer(storage, sender, group_id);
@@ -407,7 +406,7 @@ fn raw_self_update_proposal(
     sender: &MemberId,
     group_id: &GroupId,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let (mut group, signer) = load_group_and_signer(storage, sender, group_id);
@@ -422,7 +421,7 @@ fn proposal_reference_for(
     group_id: &GroupId,
     proposal: &TransportMessage,
 ) -> Vec<u8> {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -455,7 +454,7 @@ fn clone_key_package_for_invite(kp: &KeyPackage) -> openmls::prelude::KeyPackage
         MlsMessageBodyIn::KeyPackage(kp) => kp,
         _ => panic!("expected MLS KeyPackage message"),
     };
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     kp_in
         .validate(&crypto, ProtocolVersion::Mls10)
         .expect("validate KeyPackage")
@@ -467,7 +466,7 @@ fn welcome_from_existing_non_admin(
     group_id: &GroupId,
     invitee_key_package: &KeyPackage,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -512,7 +511,7 @@ fn add_proposal_from_member(
     group_id: &GroupId,
     invitee_key_package: &KeyPackage,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -563,7 +562,7 @@ fn welcome_from_fork_with_self_promoted_admin(
     invitee_key_package: &KeyPackage,
     forged_admin_policy: Vec<u8>,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -2566,7 +2565,7 @@ fn raw_remove_leaves_commit(
     leaves: &[u32],
 ) -> TransportMessage {
     let (mut mls_group, signer) = load_group_and_signer(storage, sender, group_id);
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let leaves: Vec<_> = leaves
@@ -5741,7 +5740,7 @@ async fn selfremove_local_selection_uses_lowest_complete_message_digest_after_re
     alice.hydrate_all_stored_groups().unwrap();
     advance_selfremove_auto_commit(&mut alice, &group_id, &clock).await;
 
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -5898,7 +5897,7 @@ async fn multiple_leavers_stage_one_selfremove_only_commit_excluding_unrelated_p
     }
     advance_selfremove_auto_commit(&mut alice, &group_id, &clock).await;
 
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -7054,7 +7053,7 @@ async fn historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh(
         DEFAULT_CIPHERSUITE.signature_algorithm(),
     )
     .unwrap();
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob_storage.mls_storage());
     // Historical protocol producer: create this context directly, never alter
@@ -7379,7 +7378,7 @@ async fn pure_self_update_excludes_an_authentic_stored_peer_proposal() {
     alice.confirm_published(pending).await.unwrap();
     join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
     let proposal = raw_self_update_proposal(&bob_storage, &bob.self_id(), &gid);
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let (mut source, _) = load_group_and_signer(&alice_storage, &alice.self_id(), &gid);
@@ -7498,7 +7497,7 @@ async fn a_leave_step_down_excludes_an_authentic_stored_peer_proposal() {
     alice.confirm_published(pending).await.unwrap();
     join_raw(&mut bob, welcomes.remove(0)).await.unwrap();
     let proposal = raw_self_update_proposal(&bob_storage, &bob.self_id(), &gid);
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let (mut source, _) = load_group_and_signer(&alice_storage, &alice.self_id(), &gid);

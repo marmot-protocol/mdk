@@ -288,6 +288,14 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     history-key continuity, safe-export source/puncture persistence, local-forget atomicity and restart behavior, and
     a re-join offer left out on a failed MLS load, which `rejoin_offers` reports as an incomplete listing
 
+- **File:** `engine/pq_provider_kats.rs`
+  - **Owns:** Cross-provider PQ known-answer tests (`openmls_libcrux_crypto` vs `openmls_rust_crypto` across HPKE
+    `X-Wing`/`ML-KEM-768`/`ML-KEM-1024`, `ML-DSA-44/65/87`, and MLS Welcome/Commit/Application round-trips on
+    `0x0052`/`0x0051`/`0x0907`), the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
+    strict production `0x0001` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
+    `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds while normal production builds
+    of `cgka-engine` and `marmot-uniffi` exclude it)
+
 - **File:** `crash_recovery_sqlite.rs`
   - **Owns:** Debug-feature-gated subprocess-kill coverage at retained-anchor rewind and historical-apply transaction
     boundaries. Reopens encrypted SQLite, observes the stranded pre-hydration state, then verifies hydration restores

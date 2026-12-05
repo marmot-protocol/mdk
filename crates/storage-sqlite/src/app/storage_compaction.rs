@@ -126,7 +126,7 @@ impl SqliteAppStorage {
     }
 
     fn compact_database_pausing(&self, pause: &dyn Fn()) -> StorageResult<bool> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         if !conn.is_autocommit() {
             return Err(StorageError::Backend(
                 "database compaction cannot run inside a transaction".into(),

@@ -51,7 +51,6 @@ use openmls::component::ComponentData;
 use openmls::group::MlsGroup;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal, Proposal};
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use sha2::{Digest, Sha256};
 use storage_sqlite::SqliteAccountStorage;
@@ -501,7 +500,7 @@ fn raw_commit(
     group_id: &GroupId,
     proposals: Vec<Proposal>,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -4013,7 +4012,7 @@ async fn unresolved_moderation_proof_preserves_source_epoch_retention() {
     storage
         .create_group_state_snapshot(&gid, "test-before-report")
         .unwrap();
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mut group = MlsGroup::load(
@@ -4131,7 +4130,7 @@ async fn later_admin_promotion_does_not_authorize_an_earlier_removal() {
     ));
     // A hostile client can bypass send preflight. Authenticate its real MLS
     // ciphertext on receive; never substitute the later promoted policy.
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, bob_storage.mls_storage());
     let mut group = MlsGroup::load(
@@ -4578,7 +4577,7 @@ fn raw_update_path_commit(
     use openmls::prelude::{
         BasicCredential, Capabilities, CredentialType, CredentialWithKey, LeafNodeParameters,
     };
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mut group = MlsGroup::load(
@@ -4787,7 +4786,7 @@ async fn legacy_profile_rejects_dropping_admin_policy_on_send_and_replay() {
 
     // Standalone proposals on Legacy must also refuse un-requiring or dropping
     // 0x8003 before entering the proposal store.
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(gid.as_slice());
@@ -5063,7 +5062,7 @@ async fn legacy_profile_enforces_lifecycle_transitions_and_disband_shape() {
         .build()
         .unwrap();
     let mut carol = build(b"legacy-enable-carol");
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, alice_storage.mls_storage());
     let mut alice_modern = EngineBuilder::new(alice_storage.clone())

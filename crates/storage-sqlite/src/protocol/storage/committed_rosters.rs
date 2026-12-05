@@ -377,22 +377,27 @@ mod tests {
                 .put_committed_roster(&group_id, &members(&[0, 9]))
                 .unwrap();
         })));
-        reader.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_PROFILE,
-            Some(|event| {
-                if let TraceEvent::Profile(statement, _) = event
-                    && statement.sql().contains("FROM cgka_committed_rosters")
-                    && let Some(write) = AFTER_REVISION_READ.take()
-                {
-                    write();
-                }
-            }),
-        );
+        reader
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Profile(statement, _) = event
+                        && statement.sql().contains("FROM cgka_committed_rosters")
+                        && let Some(write) = AFTER_REVISION_READ.take()
+                    {
+                        write();
+                    }
+                }),
+            )
+            .unwrap();
         let during = reader.committed_roster(&group.id).unwrap().unwrap();
         reader
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         assert!(
             AFTER_REVISION_READ.with_borrow(Option::is_none),
             "the concurrent writer never ran"

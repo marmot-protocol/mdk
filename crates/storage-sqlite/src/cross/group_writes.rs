@@ -591,7 +591,7 @@ fn note_named(scope: i64, kind: i64, key: ValueRef<'_>) -> Option<Note> {
 /// once per connection, after migrations.
 pub(crate) fn install(connection: &SharedConnection) -> StorageResult<GroupWriteCounter> {
     let counter = {
-        let conn = connection.lock()?;
+        let mut conn = connection.lock()?;
         let counter =
             GroupWriteCounter::for_file(crate::cross::handles::database_file(&conn)?, connection);
         lock(&counter.connection.pending).applied_changes = conn.total_changes();

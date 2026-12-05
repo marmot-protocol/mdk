@@ -505,7 +505,7 @@ async fn upgrade_group_capabilities_rejects_app_component_without_group_state() 
     {
         use cgka_traits::storage::StorageProvider as _;
         use openmls_traits::OpenMlsProvider as _;
-        let crypto = openmls_rust_crypto::RustCrypto::default();
+        let crypto = cgka_engine::provider::new_crypto();
         let provider = cgka_engine::provider::EngineOpenMlsProvider::<SqliteAccountStorage>::new(
             &crypto,
             storage.mls_storage(),
@@ -1696,15 +1696,14 @@ fn raw_remove_leaf_commit(
     group_id: &GroupId,
     leaf: u32,
 ) -> TransportMessage {
-    use cgka_engine::provider::EngineOpenMlsProvider;
+    use cgka_engine::provider::{EngineOpenMlsProvider, new_crypto};
     use cgka_traits::storage::{AccountDeviceSignerStorage, StorageProvider};
     use openmls::group::MlsGroup;
     use openmls_basic_credential::SignatureKeyPair;
-    use openmls_rust_crypto::RustCrypto;
     use openmls_traits::OpenMlsProvider as _;
     use tls_codec::Serialize as _;
 
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mut mls_group = MlsGroup::load(

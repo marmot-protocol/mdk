@@ -283,7 +283,7 @@ impl SqliteSharedStorage {
              PRAGMA temp_store = MEMORY;",
         )
         .storage()?;
-        conn.set_prepared_statement_cache_capacity(128);
+        crate::base::connection::configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
         crate::base::text_search::register_search_functions(&conn).storage()?;
         directory_search::register(&conn).storage()?;
@@ -1385,16 +1385,20 @@ mod tests {
         let ids = (1..=1000)
             .map(|id| format!("{id:064x}"))
             .collect::<Vec<_>>();
-        storage.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let TraceEvent::Stmt(_, sql) = event
-                    && sql.starts_with("SELECT")
-                {
-                    SELECTS.set(SELECTS.get() + 1);
-                }
-            }),
-        );
+        storage
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("SELECT")
+                    {
+                        SELECTS.set(SELECTS.get() + 1);
+                    }
+                }),
+            )
+            .unwrap();
         for id in &ids {
             assert!(storage.public_directory_user(id).unwrap().is_some());
         }
@@ -1408,7 +1412,8 @@ mod tests {
         storage
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         let selected = storage.directory_profiles_for_ids(&ids[10..12]).unwrap();
         assert_eq!(selected.len(), 2);
         assert!(
@@ -1513,7 +1518,8 @@ mod tests {
         storage
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(on_statement));
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(on_statement))
+            .unwrap();
     }
 
     fn directory_user(prefix: &str, follows: &[&str]) -> PublicDirectoryUserRecord {

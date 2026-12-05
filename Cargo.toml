@@ -49,15 +49,18 @@ jsonschema = { version = "0.56.0", default-features = false }
 # OpenMLS family — exact-pinned to an upstream main commit. It carries the
 # draft-10 last-resort KeyPackage encoding (openmls#2133), the RustCrypto 0.14 /
 # HPKE 0.8 provider (openmls#2249 and #2261; fixes RUSTSEC-2026-0387 and
-# RUSTSEC-2026-0330/0331), and the 0.9.1/0.9.2 security fixes, none of which
+# RUSTSEC-2026-0330/0331), the 0.9.1/0.9.2 security fixes, ML-DSA stack
+# isolation (openmls#2339), explicit libcrux `sys_rng` (openmls#2340), and
+# `libcrux-ecdsa` 0.0.10 (openmls#2343; fixes RUSTSEC-2026-0625), none of which
 # any OpenMLS release has together yet.
 # Keep every companion crate on the same repository commit to prevent source skew.
 # Migration: once an upstream OpenMLS release contains all of them, replace all
-# four git entries together with that release series.
-openmls = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
-openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2" }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
-openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
+# five git entries together with that release series.
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
 tls_codec = "~0.5"
 
 # async
@@ -125,7 +128,7 @@ nostr-relay-builder = "0.44"
 # reqwest/rustls stack, so the SDK's record-time histogram API is not needed.
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 prost = "0.14"
-rusqlite = { version = "0.40.1", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }
+rusqlite = { version = "0.41.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }
 tempfile = "3"
 flate2 = "1"
 uuid = { version = "1", features = ["v4"] }
@@ -168,10 +171,10 @@ workspace-hack = { path = "crates/workspace-hack" }
 # release contains it, then remove this patch and update the libcrux path.
 [patch.crates-io]
 hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
-# libsqlite3-sys 0.38.2 still bundles SQLCipher 4.14.0, whose enhanced
-# memory-security allocator emits one WARN for every mlock failure. Pin the
-# merged 4.17.0 amalgamation until a crates.io release contains that lineage.
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+# libsqlite3-sys 0.39.1 on crates.io pins sqlcipher-src =419.0.6 (RUSTSEC-2026-0502 /
+# SQLite CVE-2026-119375). Pin the upstream 0.39.1 commit that bumps sqlcipher-src to
+# 420.0.0 (SQLCipher 4.20.0 / SQLite 3.54.1) until rusqlite/openmls advance to >=0.42.
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
 # Dev and test builds give workspace crates line tables only, so panics and
 # backtraces keep file:line. Full variable-level debug info cost a quarter of

@@ -4407,7 +4407,7 @@ fn private_package_with_lifetime(
     else {
         panic!("expected a KeyPackage")
     };
-    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let template = template.validate(&crypto, ProtocolVersion::Mls10).unwrap();
     let leaf = template.leaf_node();
     let mut dictionary = leaf

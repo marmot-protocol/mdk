@@ -1147,7 +1147,7 @@ fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_befor
     else {
         panic!("expected a KeyPackage")
     };
-    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let template = template.validate(&crypto, ProtocolVersion::Mls10).unwrap();
     let leaf = template.leaf_node();
     MlsKeyPackage::builder()
@@ -2096,7 +2096,7 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
     else {
         panic!("expected a KeyPackage")
     };
-    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let parsed = parsed.validate(&crypto, ProtocolVersion::Mls10).unwrap();
     let leaf = parsed.leaf_node();
     let scratch = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();

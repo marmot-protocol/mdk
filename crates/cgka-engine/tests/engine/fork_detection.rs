@@ -51,7 +51,6 @@ use cgka_traits::transport::{
 use cgka_traits::types::{EpochId, MemberId, MessageId};
 use openmls::group::MlsGroup;
 use openmls_basic_credential::SignatureKeyPair;
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider as _;
 use std::collections::BTreeSet;
 use storage_sqlite::SqliteAccountStorage;
@@ -274,7 +273,7 @@ fn raw_self_update_commit(
     sender: &MemberId,
     group_id: &cgka_traits::types::GroupId,
 ) -> TransportMessage {
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
@@ -1242,7 +1241,7 @@ async fn commit_refused_by_the_incoming_wire_format_policy_reports_the_device_ep
     // commit carries stays genuine, and the refusal comes from OpenMLS's real
     // incoming-policy check.
     {
-        let crypto = RustCrypto::default();
+        let crypto = cgka_engine::provider::new_crypto();
         let provider = EngineOpenMlsProvider::<SqliteAccountStorage>::new(
             &crypto,
             alice_storage.mls_storage(),
@@ -2073,7 +2072,7 @@ async fn rival_win_leaves_displaced_own_commit_reconsiderable() {
         .converge_stored_openmls_messages_at(&group_id, u64::MAX)
         .unwrap();
     assert_eq!(david.epoch(&group_id).unwrap(), x.epoch(&group_id).unwrap());
-    let crypto = RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let mls_id = openmls::group::GroupId::from_slice(group_id.as_slice());
     let canonical_provider =
         EngineOpenMlsProvider::<SqliteAccountStorage>::new(&crypto, x_storage.mls_storage());

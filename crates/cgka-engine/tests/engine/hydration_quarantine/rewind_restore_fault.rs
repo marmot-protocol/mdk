@@ -754,7 +754,7 @@ async fn past_peel_excludes_writers() {
     fork.carol.hydrate_all_stored_groups().unwrap();
     let before = image(&fork.storage, &fork.group);
     let writer = SqliteAccountStorage::open_encrypted(&database, &key).unwrap();
-    let observer = rusqlite::Connection::open(&database).unwrap();
+    let mut observer = rusqlite::Connection::open(&database).unwrap();
     open_hardened_sqlcipher(&observer, &key, SqlCipherHardening::live_cache()).unwrap();
     observer.busy_handler(Some(on_busy)).unwrap();
     let (attempt, start) = mpsc::channel();

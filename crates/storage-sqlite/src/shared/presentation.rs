@@ -128,13 +128,18 @@ mod tests {
         store
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
         QUERIES.with(|count| count.set(0));
         let profile = store.directory_presentation("aa").unwrap();
         store
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
         assert_eq!(profile.profile_json, record("aa", "Alice").profile_json);
         assert_eq!(QUERIES.with(Cell::get), 1);
     }
