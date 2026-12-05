@@ -53,6 +53,14 @@ const MIGRATIONS: &[Migration] = &[
                 .map_err(sqlite_error)
         },
     },
+    Migration {
+        version: 7,
+        name: "0007_key_package_evidence_indexes",
+        apply: |tx| {
+            tx.execute_batch(include_str!("v7.sql"))
+                .map_err(sqlite_error)
+        },
+    },
 ];
 
 fn version_2(tx: &Transaction<'_>) -> StorageResult<()> {

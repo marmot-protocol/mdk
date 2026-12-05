@@ -8,8 +8,11 @@ use error::SharedSqliteResultExt;
 
 use crate::base::codec::unix_now_seconds_i64;
 use crate::base::connection::CachedSql;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use crate::base::connection::{CloseableConnection, ConnectionGuard};
@@ -45,6 +48,9 @@ pub struct SqliteSharedStorage {
     /// must be lock-free at suspension needs an explicit close, not a dropped
     /// clone.
     conn: Arc<CloseableConnection>,
+    /// Unix timestamp (`unix_now_seconds_i64`) of the last committed transaction
+    /// that swept expired KeyPackage replacements and barriers.
+    last_stale_prune_at: Arc<AtomicI64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +131,49 @@ const KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP: i64 = 1_000;
 const KEY_PACKAGE_REPLACEMENT_CAP: i64 = 500;
 const KEY_PACKAGE_EVIDENCE_MAX_AGE_SECS: i64 = 30 * 24 * 60 * 60;
 const KEY_PACKAGE_EVIDENCE_FUTURE_SKEW_SECS: i64 = 5 * 60;
+
+const SQL_PRUNE_REPLACEMENTS_STALE: &str =
+    "DELETE FROM directory_key_package_replacements WHERE event_created_at <= ?1";
+const SQL_PRUNE_REPLACEMENTS_PER_ACCOUNT: &str =
+    "SELECT account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
+     FROM directory_key_package_replacements
+     WHERE account_id_hex = ?1
+     ORDER BY observed_at DESC, event_created_at DESC, event_id_hex ASC, key_package_id ASC
+     LIMIT -1 OFFSET ?2";
+const SQL_PRUNE_REPLACEMENTS_GLOBAL: &str =
+    "SELECT account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
+     FROM directory_key_package_replacements
+     ORDER BY observed_at DESC, event_created_at DESC, event_id_hex ASC,
+              account_id_hex ASC, key_package_id ASC
+     LIMIT -1 OFFSET ?1";
+
+const SQL_PRUNE_BARRIERS_STALE_DELETED: &str = "DELETE FROM public_key_package_barriers
+     WHERE deleted_event_id IS NOT NULL AND observed_at <= ?1";
+const SQL_PRUNE_BARRIERS_STALE_SLOT: &str = "DELETE FROM public_key_package_barriers
+     WHERE deleted_event_id IS NULL AND event_created_at <= ?1";
+const SQL_PRUNE_BARRIERS_PER_ACCOUNT: &str = "SELECT account_id_hex, key_package_id, event_id_hex,
+            deleted_event_id, event_created_at, observed_at, kind
+     FROM public_key_package_barriers
+     WHERE account_id_hex = ?1
+     ORDER BY observed_at DESC, event_created_at DESC, event_id_hex ASC,
+              key_package_id ASC, deleted_event_id ASC
+     LIMIT -1 OFFSET 500";
+const SQL_PRUNE_BARRIERS_GLOBAL: &str = "SELECT account_id_hex, key_package_id, event_id_hex,
+            deleted_event_id, event_created_at, observed_at, kind
+     FROM public_key_package_barriers
+     ORDER BY observed_at DESC, event_created_at DESC, event_id_hex ASC,
+              account_id_hex ASC, key_package_id ASC, deleted_event_id ASC
+     LIMIT -1 OFFSET 1000";
+
+const SQL_PRUNE_WATERMARKS_STALE_EXACT: &str = "DELETE FROM public_key_package_eviction_watermarks
+     WHERE kind = 'exact_deletion' AND evicted_at <= ?1";
+const SQL_PRUNE_WATERMARKS_STALE_OTHER: &str = "DELETE FROM public_key_package_eviction_watermarks
+     WHERE kind <> 'exact_deletion' AND event_created_at <= ?1";
+const SQL_PRUNE_WATERMARKS_GLOBAL: &str =
+    "SELECT account_id_hex, event_id_hex, event_created_at, evicted_at, kind
+     FROM public_key_package_eviction_watermarks
+     ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex ASC, account_id_hex ASC
+     LIMIT -1 OFFSET 1000";
 
 /// The newest creation time whose KeyPackage evidence a prune at `now` drops.
 fn key_package_evidence_stale_before(now: i64) -> i64 {
@@ -271,6 +320,17 @@ impl SqliteSharedStorage {
         self.conn.closer()
     }
 
+    /// Install a SQLite statement/row trace for dependent-crate regression tests.
+    /// SQL and row identities must never be logged by production code.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn trace_queries_for_test(
+        &self,
+        mask: rusqlite::trace::TraceEventCodes,
+        callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
+    ) -> StorageResult<()> {
+        self.lock()?.trace_v2(mask, callback).storage()
+    }
+
     fn from_connection(mut conn: rusqlite::Connection) -> StorageResult<Self> {
         conn.busy_timeout(Duration::from_millis(SHARED_BUSY_TIMEOUT_MS))
             .storage()?;
@@ -289,6 +349,7 @@ impl SqliteSharedStorage {
         directory_search::register(&conn).storage()?;
         Ok(Self {
             conn: Arc::new(CloseableConnection::new(conn, CLOSED_DETAIL)),
+            last_stale_prune_at: Arc::new(AtomicI64::new(i64::MIN)),
         })
     }
 
@@ -318,22 +379,90 @@ impl SqliteSharedStorage {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .storage()?;
-            // Prune after each entry: eviction can change which row the
-            // next entry conflicts with, including on an exact replay.
+            let now = unix_now_seconds_i64();
+            let stale_before = key_package_evidence_stale_before(now);
+            let mut ran_stale_replacements = false;
+            let mut ran_stale_barriers = false;
+            // Prune cap evictions after each changed replacement or barrier entry:
+            // eviction can change which row the next entry conflicts with,
+            // including on an exact replay. No-op replacements skip cap scans
+            // and only sweep stale evidence once the retention cutoff advances.
             for (replacements, barriers) in groups {
                 for record in replacements.as_ref() {
-                    write_key_package_replacement(&tx, record)?;
-                    prune_key_package_replacements(&tx)?;
-                    prune_key_package_barriers(&tx, unix_now_seconds_i64())?;
+                    if write_key_package_replacement(&tx, record)? {
+                        let need_repl_stale = !ran_stale_replacements
+                            || i64::try_from(record.event_created_at)
+                                .is_ok_and(|ts| ts <= stale_before);
+                        let outcome = prune_key_package_replacements(
+                            &tx,
+                            &record.account_id_hex,
+                            now,
+                            need_repl_stale,
+                        )?;
+                        if need_repl_stale {
+                            ran_stale_replacements = true;
+                        }
+                        if !outcome.promoted_barrier_accounts.is_empty() {
+                            prune_key_package_barriers(
+                                &tx,
+                                outcome.promoted_barrier_accounts.iter().map(String::as_str),
+                                now,
+                                true,
+                            )?;
+                            ran_stale_barriers = true;
+                        } else {
+                            let barriers_stale_deleted = if !ran_stale_barriers {
+                                ran_stale_barriers = true;
+                                prune_stale_key_package_barriers(&tx, now)?
+                            } else {
+                                false
+                            };
+                            if outcome.stale_deleted || barriers_stale_deleted {
+                                delete_orphan_key_package_evidence_revisions(&tx)?;
+                            }
+                        }
+                    }
                 }
                 for record in barriers.as_ref() {
                     if write_key_package_barrier(&tx, record)? {
                         bump_key_package_revision(&tx, &record.account_id_hex)?;
                     }
-                    prune_key_package_barriers(&tx, unix_now_seconds_i64())?;
+                    let replacements_stale_deleted = if !ran_stale_replacements {
+                        ran_stale_replacements = true;
+                        prune_stale_key_package_replacements(&tx, now)?
+                    } else {
+                        false
+                    };
+                    prune_key_package_barriers(
+                        &tx,
+                        std::iter::once(record.account_id_hex.as_str()),
+                        now,
+                        replacements_stale_deleted,
+                    )?;
+                    ran_stale_barriers = true;
                 }
             }
-            tx.commit().storage()
+            if (!ran_stale_replacements || !ran_stale_barriers)
+                && now > self.last_stale_prune_at.load(Ordering::Relaxed)
+            {
+                let mut stale_deleted = false;
+                if !ran_stale_replacements {
+                    stale_deleted |= prune_stale_key_package_replacements(&tx, now)?;
+                    ran_stale_replacements = true;
+                }
+                if !ran_stale_barriers {
+                    stale_deleted |= prune_stale_key_package_barriers(&tx, now)?;
+                    ran_stale_barriers = true;
+                }
+                if stale_deleted {
+                    delete_orphan_key_package_evidence_revisions(&tx)?;
+                }
+            }
+            tx.commit().storage()?;
+            if ran_stale_replacements && ran_stale_barriers {
+                self.last_stale_prune_at.fetch_max(now, Ordering::Relaxed);
+            }
+            Ok(())
         })
     }
 
@@ -1010,6 +1139,15 @@ impl SqliteSharedStorage {
     }
 }
 
+fn key_package_barrier_kind_from_str(kind: &str) -> rusqlite::Result<PublicKeyPackageBarrierKind> {
+    match kind {
+        "replacement" => Ok(PublicKeyPackageBarrierKind::Replacement),
+        "deletion" => Ok(PublicKeyPackageBarrierKind::Deletion),
+        "exact_deletion" => Ok(PublicKeyPackageBarrierKind::ExactDeletion),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 fn key_package_barrier_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<PublicKeyPackageBarrierRecord> {
@@ -1020,19 +1158,14 @@ fn key_package_barrier_from_row(
         deleted_event_id: row.get(3)?,
         event_created_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
         observed_at: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
-        kind: match row.get::<_, String>(6)?.as_str() {
-            "replacement" => PublicKeyPackageBarrierKind::Replacement,
-            "deletion" => PublicKeyPackageBarrierKind::Deletion,
-            "exact_deletion" => PublicKeyPackageBarrierKind::ExactDeletion,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
+        kind: key_package_barrier_kind_from_str(&row.get::<_, String>(6)?)?,
     })
 }
 
 fn write_key_package_replacement(
     tx: &Transaction<'_>,
     record: &PublicKeyPackageReplacementRecord,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     let changed = tx
         .execute_cached(
             "INSERT INTO directory_key_package_replacements (
@@ -1061,7 +1194,7 @@ fn write_key_package_replacement(
     if changed != 0 {
         bump_key_package_revision(tx, &record.account_id_hex)?;
     }
-    Ok(())
+    Ok(changed != 0)
 }
 
 fn write_key_package_barrier(
@@ -1114,194 +1247,274 @@ fn bump_key_package_revision(tx: &Transaction<'_>, account_id_hex: &str) -> Stor
     Ok(())
 }
 
-fn prune_key_package_replacements(tx: &Transaction<'_>) -> StorageResult<()> {
-    let stale_before = key_package_evidence_stale_before(unix_now_seconds_i64());
-    tx.execute_cached(
-        "DELETE FROM directory_key_package_replacements WHERE event_created_at <= ?1",
-        [stale_before],
-    )
-    .storage()?;
-    for (query, cap) in [
-        (
-            "SELECT account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
-         FROM (
-            SELECT *, ROW_NUMBER() OVER (
-                PARTITION BY account_id_hex
-                ORDER BY observed_at DESC, event_created_at DESC, event_id_hex, key_package_id
-            ) AS retention_position
-            FROM directory_key_package_replacements
-         ) WHERE retention_position > ?1",
-            KEY_PACKAGE_REPLACEMENT_CAP,
-        ),
-        (
-            "SELECT account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
-         FROM directory_key_package_replacements
-         ORDER BY observed_at DESC, event_created_at DESC, event_id_hex,
-                  account_id_hex, key_package_id
-         LIMIT -1 OFFSET ?1",
-            KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP,
-        ),
-    ] {
-        let pruned = {
-            let mut statement = tx.prepare_cached(query).storage()?;
-            statement
-                .query_map([cap], |row| {
-                    Ok(PublicKeyPackageBarrierRecord {
-                        account_id_hex: row.get(0)?,
-                        key_package_id: row.get(1)?,
-                        event_id_hex: row.get(2)?,
-                        deleted_event_id: None,
-                        event_created_at: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                        observed_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                        kind: PublicKeyPackageBarrierKind::Replacement,
-                    })
-                })
-                .storage()?
-                .map(|row| row.storage())
-                .collect::<StorageResult<Vec<_>>>()?
-        };
-        for record in pruned {
-            write_key_package_barrier(tx, &record)?;
-            tx.execute_cached(
-                "DELETE FROM directory_key_package_replacements
-                 WHERE account_id_hex = ?1 AND key_package_id = ?2",
-                params![&record.account_id_hex, &record.key_package_id],
-            )
-            .storage()?;
-        }
+struct ReplacementPruneOutcome {
+    stale_deleted: bool,
+    promoted_barrier_accounts: BTreeSet<String>,
+}
+
+fn prune_stale_key_package_replacements(tx: &Transaction<'_>, now: i64) -> StorageResult<bool> {
+    let stale_before = key_package_evidence_stale_before(now);
+    Ok(tx
+        .execute_cached(SQL_PRUNE_REPLACEMENTS_STALE, [stale_before])
+        .storage()?
+        > 0)
+}
+
+fn prune_key_package_replacements(
+    tx: &Transaction<'_>,
+    affected_account_id_hex: &str,
+    now: i64,
+    run_stale_sweep: bool,
+) -> StorageResult<ReplacementPruneOutcome> {
+    let stale_deleted = if run_stale_sweep {
+        prune_stale_key_package_replacements(tx, now)?
+    } else {
+        false
+    };
+    let mut promoted_barrier_accounts = BTreeSet::new();
+    let per_account_pruned = collect_evicted_replacements(
+        tx,
+        SQL_PRUNE_REPLACEMENTS_PER_ACCOUNT,
+        params![affected_account_id_hex, KEY_PACKAGE_REPLACEMENT_CAP],
+    )?;
+    promote_evicted_replacements_to_barriers(
+        tx,
+        per_account_pruned,
+        &mut promoted_barrier_accounts,
+    )?;
+    let global_pruned = collect_evicted_replacements(
+        tx,
+        SQL_PRUNE_REPLACEMENTS_GLOBAL,
+        params![KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP],
+    )?;
+    promote_evicted_replacements_to_barriers(tx, global_pruned, &mut promoted_barrier_accounts)?;
+    Ok(ReplacementPruneOutcome {
+        stale_deleted,
+        promoted_barrier_accounts,
+    })
+}
+
+fn collect_evicted_replacements<P: rusqlite::Params>(
+    tx: &Transaction<'_>,
+    query: &str,
+    bind_params: P,
+) -> StorageResult<Vec<PublicKeyPackageBarrierRecord>> {
+    let mut statement = tx.prepare_cached(query).storage()?;
+    statement
+        .query_map(bind_params, |row| {
+            Ok(PublicKeyPackageBarrierRecord {
+                account_id_hex: row.get(0)?,
+                key_package_id: row.get(1)?,
+                event_id_hex: row.get(2)?,
+                deleted_event_id: None,
+                event_created_at: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                observed_at: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                kind: PublicKeyPackageBarrierKind::Replacement,
+            })
+        })
+        .storage()?
+        .map(|row| row.storage())
+        .collect()
+}
+
+fn promote_evicted_replacements_to_barriers(
+    tx: &Transaction<'_>,
+    pruned: Vec<PublicKeyPackageBarrierRecord>,
+    promoted_barrier_accounts: &mut BTreeSet<String>,
+) -> StorageResult<()> {
+    for record in pruned {
+        write_key_package_barrier(tx, &record)?;
+        promoted_barrier_accounts.insert(record.account_id_hex.clone());
+        tx.execute_cached(
+            "DELETE FROM directory_key_package_replacements
+             WHERE account_id_hex = ?1 AND key_package_id = ?2",
+            params![&record.account_id_hex, &record.key_package_id],
+        )
+        .storage()?;
     }
     Ok(())
 }
 
-fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<()> {
+struct EvictedWatermark {
+    account_id_hex: String,
+    event_id_hex: String,
+    event_created_at: i64,
+    evicted_at: i64,
+    kind: PublicKeyPackageBarrierKind,
+}
+
+fn prune_stale_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<bool> {
     let stale_before = key_package_evidence_stale_before(now);
+    let mut deleted_any = false;
     for statement in [
-        "DELETE FROM public_key_package_barriers
-         WHERE (deleted_event_id IS NOT NULL AND observed_at <= ?1)
-            OR (deleted_event_id IS NULL AND event_created_at <= ?1)",
-        "DELETE FROM public_key_package_eviction_watermarks
-         WHERE (kind = 'exact_deletion' AND evicted_at <= ?1)
-            OR (kind <> 'exact_deletion' AND event_created_at <= ?1)",
+        SQL_PRUNE_BARRIERS_STALE_DELETED,
+        SQL_PRUNE_BARRIERS_STALE_SLOT,
+        SQL_PRUNE_WATERMARKS_STALE_EXACT,
+        SQL_PRUNE_WATERMARKS_STALE_OTHER,
         "DELETE FROM public_key_package_eviction_fallback
          WHERE (kind = 'exact_deletion' AND evicted_at <= ?1)
             OR (kind <> 'exact_deletion' AND event_created_at <= ?1)",
     ] {
-        tx.execute_cached(statement, [stale_before]).storage()?;
+        deleted_any |= tx.execute_cached(statement, [stale_before]).storage()? > 0;
     }
-    for query in [
-        "SELECT account_id_hex, key_package_id, event_id_hex,
-                        deleted_event_id, event_created_at, observed_at, kind
-                 FROM (
-                    SELECT *, ROW_NUMBER() OVER (
-                        PARTITION BY account_id_hex
-                        ORDER BY observed_at DESC, event_created_at DESC, event_id_hex,
-                                 key_package_id, deleted_event_id
-                    ) AS retention_position
-                    FROM public_key_package_barriers
-                 ) WHERE retention_position > 500",
-        "SELECT account_id_hex, key_package_id, event_id_hex,
-                        deleted_event_id, event_created_at, observed_at, kind
-                 FROM public_key_package_barriers
-                 ORDER BY observed_at DESC, event_created_at DESC, event_id_hex,
-                          account_id_hex, key_package_id, deleted_event_id
-                 LIMIT -1 OFFSET 1000",
-    ] {
-        let pruned = {
-            let mut statement = tx.prepare_cached(query).storage()?;
-            statement
-                .query_map([], key_package_barrier_from_row)
-                .storage()?
-                .map(|row| row.storage())
-                .collect::<StorageResult<Vec<_>>>()?
+    Ok(deleted_any)
+}
+
+fn prune_key_package_barriers<'a>(
+    tx: &Transaction<'_>,
+    affected_accounts: impl IntoIterator<Item = &'a str>,
+    now: i64,
+    caller_deleted_rows: bool,
+) -> StorageResult<()> {
+    let stale_deleted = prune_stale_key_package_barriers(tx, now)?;
+    let mut deleted_any = caller_deleted_rows || stale_deleted;
+
+    let unique_accounts: BTreeSet<&'a str> = affected_accounts.into_iter().collect();
+    for account_id_hex in unique_accounts {
+        let per_account_pruned =
+            collect_evicted_barriers(tx, SQL_PRUNE_BARRIERS_PER_ACCOUNT, params![account_id_hex])?;
+        deleted_any |= promote_evicted_barriers_to_watermarks(tx, now, per_account_pruned)?;
+    }
+
+    let global_pruned = collect_evicted_barriers(tx, SQL_PRUNE_BARRIERS_GLOBAL, [])?;
+    deleted_any |= promote_evicted_barriers_to_watermarks(tx, now, global_pruned)?;
+
+    deleted_any |= prune_evicted_watermarks_to_fallback(tx)?;
+
+    if deleted_any {
+        delete_orphan_key_package_evidence_revisions(tx)?;
+    }
+    Ok(())
+}
+
+fn collect_evicted_barriers<P: rusqlite::Params>(
+    tx: &Transaction<'_>,
+    query: &str,
+    bind_params: P,
+) -> StorageResult<Vec<PublicKeyPackageBarrierRecord>> {
+    let mut statement = tx.prepare_cached(query).storage()?;
+    statement
+        .query_map(bind_params, key_package_barrier_from_row)
+        .storage()?
+        .map(|row| row.storage())
+        .collect()
+}
+
+fn promote_evicted_barriers_to_watermarks(
+    tx: &Transaction<'_>,
+    now: i64,
+    pruned: Vec<PublicKeyPackageBarrierRecord>,
+) -> StorageResult<bool> {
+    let promoted = !pruned.is_empty();
+    for record in pruned {
+        let (watermark_kind, watermark_deleted_event_id) = match record.kind {
+            PublicKeyPackageBarrierKind::Deletion if record.deleted_event_id.is_some() => {
+                (PublicKeyPackageBarrierKind::ExactDeletion, None)
+            }
+            _ => (record.kind, record.deleted_event_id.clone()),
         };
-        for record in pruned {
-            let (watermark_kind, watermark_deleted_event_id) = match record.kind {
-                PublicKeyPackageBarrierKind::Deletion if record.deleted_event_id.is_some() => {
-                    (PublicKeyPackageBarrierKind::ExactDeletion, None)
-                }
-                _ => (record.kind, record.deleted_event_id.clone()),
-            };
-            tx.execute_cached(
-                "INSERT INTO public_key_package_eviction_watermarks (
-                    account_id_hex, key_package_id, event_id_hex, deleted_event_id,
-                    event_created_at, evicted_at, kind
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(account_id_hex) DO UPDATE SET
-                    key_package_id = excluded.key_package_id,
-                    event_id_hex = excluded.event_id_hex,
-                    deleted_event_id = excluded.deleted_event_id,
-                    event_created_at = excluded.event_created_at,
-                    kind = excluded.kind,
-                    evicted_at = MAX(public_key_package_eviction_watermarks.evicted_at, excluded.evicted_at)
-                 WHERE excluded.kind = 'exact_deletion'
-                    OR (public_key_package_eviction_watermarks.kind != 'exact_deletion'
-                        AND (excluded.event_created_at >
-                                 public_key_package_eviction_watermarks.event_created_at
-                             OR (excluded.event_created_at =
-                                 public_key_package_eviction_watermarks.event_created_at
-                                 AND ((excluded.kind = 'deletion'
-                                       AND public_key_package_eviction_watermarks.kind = 'replacement')
-                                      OR (excluded.kind = public_key_package_eviction_watermarks.kind
-                                          AND excluded.event_id_hex <=
-                                              public_key_package_eviction_watermarks.event_id_hex)))))",
-                params![
-                    &record.account_id_hex,
-                    &record.key_package_id,
-                    &record.event_id_hex,
-                    &watermark_deleted_event_id,
-                    u64_to_i64(record.event_created_at)?,
-                    now,
-                    watermark_kind.as_str(),
-                ],
-            )
-            .storage()?;
-            tx.execute_cached(
-                "UPDATE public_key_package_eviction_watermarks
-                 SET evicted_at = MAX(evicted_at, ?2) WHERE account_id_hex = ?1",
-                params![&record.account_id_hex, now],
-            )
-            .storage()?;
-            tx.execute_cached(
-                "DELETE FROM public_key_package_barriers
-                 WHERE account_id_hex = ?1 AND key_package_id = ?2
-                   AND deleted_event_id IS ?3 AND kind = ?4",
-                params![
-                    &record.account_id_hex,
-                    &record.key_package_id,
-                    &record.deleted_event_id,
-                    record.kind.as_str(),
-                ],
-            )
-            .storage()?;
-        }
+        tx.execute_cached(
+            "INSERT INTO public_key_package_eviction_watermarks (
+                account_id_hex, key_package_id, event_id_hex, deleted_event_id,
+                event_created_at, evicted_at, kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(account_id_hex) DO UPDATE SET
+                key_package_id = excluded.key_package_id,
+                event_id_hex = excluded.event_id_hex,
+                deleted_event_id = excluded.deleted_event_id,
+                event_created_at = excluded.event_created_at,
+                kind = excluded.kind,
+                evicted_at = MAX(public_key_package_eviction_watermarks.evicted_at, excluded.evicted_at)
+             WHERE excluded.kind = 'exact_deletion'
+                OR (public_key_package_eviction_watermarks.kind != 'exact_deletion'
+                    AND (excluded.event_created_at >
+                             public_key_package_eviction_watermarks.event_created_at
+                         OR (excluded.event_created_at =
+                             public_key_package_eviction_watermarks.event_created_at
+                             AND ((excluded.kind = 'deletion'
+                                   AND public_key_package_eviction_watermarks.kind = 'replacement')
+                                  OR (excluded.kind = public_key_package_eviction_watermarks.kind
+                                      AND excluded.event_id_hex <=
+                                          public_key_package_eviction_watermarks.event_id_hex)))))",
+            params![
+                &record.account_id_hex,
+                &record.key_package_id,
+                &record.event_id_hex,
+                &watermark_deleted_event_id,
+                u64_to_i64(record.event_created_at)?,
+                now,
+                watermark_kind.as_str(),
+            ],
+        )
+        .storage()?;
+        tx.execute_cached(
+            "UPDATE public_key_package_eviction_watermarks
+             SET evicted_at = MAX(evicted_at, ?2) WHERE account_id_hex = ?1",
+            params![&record.account_id_hex, now],
+        )
+        .storage()?;
+        tx.execute_cached(
+            "DELETE FROM public_key_package_barriers
+             WHERE account_id_hex = ?1 AND key_package_id = ?2
+               AND deleted_event_id IS ?3 AND kind = ?4",
+            params![
+                &record.account_id_hex,
+                &record.key_package_id,
+                &record.deleted_event_id,
+                record.kind.as_str(),
+            ],
+        )
+        .storage()?;
     }
-    tx.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS key_package_prune_watermarks (
-            account_id_hex TEXT PRIMARY KEY
-         ) WITHOUT ROWID;
-         DELETE FROM key_package_prune_watermarks;
-         INSERT INTO key_package_prune_watermarks
-         SELECT account_id_hex FROM public_key_package_eviction_watermarks
-         ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-         LIMIT -1 OFFSET 1000;",
-    )
-    .storage()?;
+    Ok(promoted)
+}
+
+fn prune_evicted_watermarks_to_fallback(tx: &Transaction<'_>) -> StorageResult<bool> {
+    let evicted = {
+        let mut statement = tx.prepare_cached(SQL_PRUNE_WATERMARKS_GLOBAL).storage()?;
+        statement
+            .query_map([], |row| {
+                let kind: String = row.get(4)?;
+                Ok(EvictedWatermark {
+                    account_id_hex: row.get(0)?,
+                    event_id_hex: row.get(1)?,
+                    event_created_at: row.get(2)?,
+                    evicted_at: row.get(3)?,
+                    kind: key_package_barrier_kind_from_str(&kind)?,
+                })
+            })
+            .storage()?
+            .map(|row| row.storage())
+            .collect::<StorageResult<Vec<_>>>()?
+    };
+    let Some(winner) = evicted.iter().min_by_key(|watermark| {
+        (
+            if watermark.kind == PublicKeyPackageBarrierKind::ExactDeletion {
+                0_u8
+            } else {
+                1_u8
+            },
+            Reverse(watermark.event_created_at),
+            if watermark.kind == PublicKeyPackageBarrierKind::Deletion {
+                0_u8
+            } else {
+                1_u8
+            },
+            watermark.event_id_hex.as_str(),
+            Reverse(watermark.evicted_at),
+        )
+    }) else {
+        return Ok(false);
+    };
+    let max_evicted_at = evicted
+        .iter()
+        .map(|watermark| watermark.evicted_at)
+        .max()
+        .unwrap_or(0);
     tx.execute_cached(
         "INSERT INTO public_key_package_eviction_fallback (
             id, event_id_hex, event_created_at, evicted_at, kind
-         )
-         SELECT 1, event_id_hex, event_created_at, evicted_at, kind
-         FROM public_key_package_eviction_watermarks
-         WHERE account_id_hex IN (
-            SELECT account_id_hex FROM key_package_prune_watermarks
-         )
-         ORDER BY
-            CASE WHEN kind = 'exact_deletion' THEN 0 ELSE 1 END,
-            event_created_at DESC,
-            CASE WHEN kind = 'deletion' THEN 0 ELSE 1 END,
-            event_id_hex,
-            evicted_at DESC
-         LIMIT 1
+         ) VALUES (1, ?1, ?2, ?3, ?4)
          ON CONFLICT(id) DO UPDATE SET
             event_id_hex = excluded.event_id_hex,
             event_created_at = excluded.event_created_at,
@@ -1315,32 +1528,32 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
                                AND public_key_package_eviction_fallback.kind = 'replacement')
                               OR (excluded.kind = public_key_package_eviction_fallback.kind
                                   AND excluded.event_id_hex <= public_key_package_eviction_fallback.event_id_hex)))))",
-        [],
+        params![
+            &winner.event_id_hex,
+            winner.event_created_at,
+            winner.evicted_at,
+            winner.kind.as_str(),
+        ],
     )
     .storage()?;
     tx.execute_cached(
         "UPDATE public_key_package_eviction_fallback
-         SET evicted_at = MAX(evicted_at, COALESCE((
-            SELECT MAX(evicted_at) FROM public_key_package_eviction_watermarks
-            WHERE account_id_hex IN (
-                SELECT account_id_hex FROM key_package_prune_watermarks
-            )), 0))
-         WHERE id = 1 AND EXISTS (
-            SELECT 1 FROM public_key_package_eviction_watermarks
-            WHERE account_id_hex IN (
-                SELECT account_id_hex FROM key_package_prune_watermarks
-            ))",
-        [],
+         SET evicted_at = MAX(evicted_at, ?1)
+         WHERE id = 1",
+        [max_evicted_at],
     )
     .storage()?;
-    tx.execute_cached(
-        "DELETE FROM public_key_package_eviction_watermarks
-         WHERE account_id_hex IN (
-            SELECT account_id_hex FROM key_package_prune_watermarks
-         )",
-        [],
-    )
-    .storage()?;
+    for watermark in &evicted {
+        tx.execute_cached(
+            "DELETE FROM public_key_package_eviction_watermarks WHERE account_id_hex = ?1",
+            [&watermark.account_id_hex],
+        )
+        .storage()?;
+    }
+    Ok(true)
+}
+
+fn delete_orphan_key_package_evidence_revisions(tx: &Transaction<'_>) -> StorageResult<()> {
     tx.execute_cached(
         "DELETE FROM public_key_package_evidence_revisions
          WHERE NOT EXISTS (
@@ -3203,6 +3416,509 @@ mod tests {
 
         assert_eq!(storage.audit_log_settings().unwrap(), updated);
     }
+
+    #[test]
+    fn key_package_prune_queries_use_indexes_without_temp_btrees() {
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let now = unix_now_seconds_i64();
+        let account = "aa".repeat(32);
+        {
+            let conn = storage.lock().unwrap();
+            conn.execute(
+                "INSERT INTO directory_key_package_replacements (
+                    account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
+                 ) VALUES (?1, 'slot-1', ?2, ?3, ?4)",
+                params![&account, "bb".repeat(32), now, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO public_key_package_barriers (
+                    account_id_hex, key_package_id, event_id_hex, deleted_event_id,
+                    event_created_at, observed_at, kind
+                 ) VALUES (?1, 'slot-1', ?2, NULL, ?3, ?4, 'replacement'),
+                          (?1, 'slot-2', ?2, ?5, ?3, ?4, 'deletion')",
+                params![&account, "cc".repeat(32), now, now, "dd".repeat(32)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO public_key_package_eviction_watermarks (
+                    account_id_hex, key_package_id, event_id_hex, deleted_event_id,
+                    event_created_at, evicted_at, kind
+                 ) VALUES (?1, 'slot-1', ?2, NULL, ?3, ?4, 'exact_deletion'),
+                          (?5, 'slot-2', ?6, NULL, ?3, ?4, 'replacement')",
+                params![
+                    &account,
+                    "ee".repeat(32),
+                    now,
+                    now,
+                    "11".repeat(32),
+                    "ff".repeat(32),
+                ],
+            )
+            .unwrap();
+        }
+
+        let conn = storage.lock().unwrap();
+        let queries: [(&str, &str, Vec<rusqlite::types::Value>, bool); 10] = [
+            (
+                "replacements_stale",
+                SQL_PRUNE_REPLACEMENTS_STALE,
+                vec![0_i64.into()],
+                false,
+            ),
+            (
+                "replacements_per_account",
+                SQL_PRUNE_REPLACEMENTS_PER_ACCOUNT,
+                vec![account.clone().into(), KEY_PACKAGE_REPLACEMENT_CAP.into()],
+                false,
+            ),
+            (
+                "replacements_global",
+                SQL_PRUNE_REPLACEMENTS_GLOBAL,
+                vec![KEY_PACKAGE_REPLACEMENT_GLOBAL_CAP.into()],
+                true,
+            ),
+            (
+                "barriers_stale_deleted",
+                SQL_PRUNE_BARRIERS_STALE_DELETED,
+                vec![0_i64.into()],
+                false,
+            ),
+            (
+                "barriers_stale_slot",
+                SQL_PRUNE_BARRIERS_STALE_SLOT,
+                vec![0_i64.into()],
+                false,
+            ),
+            (
+                "barriers_per_account",
+                SQL_PRUNE_BARRIERS_PER_ACCOUNT,
+                vec![account.into()],
+                false,
+            ),
+            ("barriers_global", SQL_PRUNE_BARRIERS_GLOBAL, vec![], true),
+            (
+                "watermarks_stale_exact",
+                SQL_PRUNE_WATERMARKS_STALE_EXACT,
+                vec![0_i64.into()],
+                false,
+            ),
+            (
+                "watermarks_stale_other",
+                SQL_PRUNE_WATERMARKS_STALE_OTHER,
+                vec![0_i64.into()],
+                false,
+            ),
+            (
+                "watermarks_global",
+                SQL_PRUNE_WATERMARKS_GLOBAL,
+                vec![],
+                true,
+            ),
+        ];
+
+        for (label, sql, bind_params, require_covering) in queries {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect(label);
+            let details: Vec<String> = stmt
+                .query_map(params_from_iter(bind_params), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(!details.is_empty(), "{label}: empty query plan");
+            for detail in &details {
+                assert!(
+                    !detail.contains("TEMP B-TREE"),
+                    "{label}: unexpected TEMP B-TREE in plan: {details:?}"
+                );
+                assert!(
+                    !(detail.starts_with("SCAN ") && !detail.contains("USING ")),
+                    "{label}: bare table scan without index in plan: {details:?}"
+                );
+            }
+            assert!(
+                details.iter().any(|detail| detail.contains("USING INDEX")
+                    || detail.contains("USING COVERING INDEX")),
+                "{label}: expected indexed plan, got {details:?}"
+            );
+            if require_covering {
+                assert!(
+                    details
+                        .iter()
+                        .any(|detail| detail.contains("USING COVERING INDEX")),
+                    "{label}: expected covering index in plan, got {details:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_key_package_replacement_write_skips_pruning() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+        thread_local! {
+            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let record = PublicKeyPackageReplacementRecord {
+            account_id_hex: "aa".repeat(32),
+            key_package_id: "slot-1".into(),
+            event_id_hex: "55".repeat(32),
+            event_created_at: fresh_timestamp(10),
+            observed_at: 100,
+        };
+        storage.put_public_key_package_replacement(&record).unwrap();
+        // Pin past the wall-clock second so same-cutoff replays stay on the fast path.
+        storage
+            .last_stale_prune_at
+            .store(unix_now_seconds_i64() + 60, Ordering::Relaxed);
+
+        storage
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        STMTS.with(|stmts| stmts.borrow_mut().clear());
+
+        // 1. Exact duplicate replay
+        storage.put_public_key_package_replacement(&record).unwrap();
+        // 2. Older created_at loser
+        storage
+            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
+                event_id_hex: "11".repeat(32),
+                event_created_at: fresh_timestamp(5),
+                observed_at: 200,
+                ..record.clone()
+            })
+            .unwrap();
+        // 3. Equal created_at, larger event_id_hex NIP-01 tie-break loser
+        storage
+            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
+                event_id_hex: "ff".repeat(32),
+                observed_at: 300,
+                ..record.clone()
+            })
+            .unwrap();
+
+        storage
+            .lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+
+        let executed = STMTS.with(|stmts| stmts.take());
+        let selects: Vec<_> = executed
+            .iter()
+            .filter(|sql| sql.trim_start().starts_with("SELECT"))
+            .collect();
+        let deletes: Vec<_> = executed
+            .iter()
+            .filter(|sql| sql.trim_start().starts_with("DELETE"))
+            .collect();
+        let replacement_inserts = executed
+            .iter()
+            .filter(|sql| {
+                sql.trim_start()
+                    .starts_with("INSERT INTO directory_key_package_replacements")
+            })
+            .count();
+        assert_eq!(replacement_inserts, 3);
+        assert!(
+            deletes.is_empty(),
+            "no-op replacement writes must not run prune DELETEs: {deletes:?}"
+        );
+        assert!(
+            selects.is_empty(),
+            "no-op replacement writes must not run prune SELECTs: {selects:?}"
+        );
+    }
+
+    #[test]
+    fn key_package_stale_expiry_runs_across_replays_non_evicting_writes_and_barriers() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+        thread_local! {
+            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        let trace_stmts = |storage: &SqliteSharedStorage| {
+            STMTS.with(|stmts| stmts.borrow_mut().clear());
+            storage
+                .lock()
+                .unwrap()
+                .trace_v2(
+                    TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(|event: TraceEvent<'_>| {
+                        if let TraceEvent::Stmt(_, sql) = event {
+                            STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                        }
+                    }),
+                )
+                .unwrap();
+        };
+        let take_traced = |storage: &SqliteSharedStorage| {
+            storage
+                .lock()
+                .unwrap()
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            STMTS.with(|stmts| stmts.take())
+        };
+
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let now = unix_now_seconds_i64();
+        let expired_ts = key_package_evidence_stale_before(now) - 10;
+        let account_a = "aa".repeat(32);
+        let account_b = "bb".repeat(32);
+        let repl_b = PublicKeyPackageReplacementRecord {
+            account_id_hex: account_b.clone(),
+            key_package_id: "slot-b".into(),
+            event_id_hex: "22".repeat(32),
+            event_created_at: fresh_timestamp(20),
+            observed_at: now as u64,
+        };
+        storage.put_public_key_package_replacement(&repl_b).unwrap();
+
+        // 1. Cutoff-advanced no-op replay expires stale replacement + orphan revision without cap SELECTs.
+        {
+            let conn = storage.lock().unwrap();
+            conn.execute(
+                "INSERT INTO directory_key_package_replacements (
+                    account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
+                 ) VALUES (?1, 'slot-a', ?2, ?3, ?3)",
+                params![&account_a, "11".repeat(32), expired_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO public_key_package_evidence_revisions (account_id_hex, revision)
+                 VALUES (?1, 10)",
+                params![&account_a],
+            )
+            .unwrap();
+        }
+        storage
+            .last_stale_prune_at
+            .store(now - 1, Ordering::Relaxed);
+        trace_stmts(&storage);
+        storage.put_public_key_package_replacement(&repl_b).unwrap();
+        let executed = take_traced(&storage);
+        let selects: Vec<_> = executed
+            .iter()
+            .filter(|sql| sql.trim_start().starts_with("SELECT"))
+            .collect();
+        assert!(
+            selects.is_empty(),
+            "cutoff-advanced replay must not run cap-prune SELECTs: {selects:?}"
+        );
+        assert!(
+            storage
+                .public_key_package_replacements(&account_a)
+                .unwrap()
+                .is_empty(),
+            "cutoff-advanced replay must expire stale replacements"
+        );
+        assert_eq!(
+            storage.key_package_evidence_revision(&account_a).unwrap(),
+            0
+        );
+
+        // 2. Non-evicting effective replacement write expires stale barrier + orphan revision without barrier cap SELECTs.
+        {
+            let conn = storage.lock().unwrap();
+            conn.execute(
+                "INSERT INTO public_key_package_barriers (
+                    account_id_hex, key_package_id, event_id_hex, deleted_event_id,
+                    event_created_at, observed_at, kind
+                 ) VALUES (?1, '', ?2, ?3, ?4, ?4, 'deletion')",
+                params![&account_a, "33".repeat(32), "44".repeat(32), expired_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO public_key_package_evidence_revisions (account_id_hex, revision)
+                 VALUES (?1, 11)",
+                params![&account_a],
+            )
+            .unwrap();
+        }
+        trace_stmts(&storage);
+        storage
+            .put_public_key_package_replacement(&PublicKeyPackageReplacementRecord {
+                key_package_id: "slot-b2".into(),
+                event_id_hex: "55".repeat(32),
+                event_created_at: fresh_timestamp(30),
+                ..repl_b.clone()
+            })
+            .unwrap();
+        let executed = take_traced(&storage);
+        let barrier_selects: Vec<_> = executed
+            .iter()
+            .filter(|sql| {
+                sql.trim_start().starts_with("SELECT")
+                    && (sql.contains("public_key_package_barriers")
+                        || sql.contains("public_key_package_eviction_watermarks"))
+            })
+            .collect();
+        assert!(
+            barrier_selects.is_empty(),
+            "non-evicting replacement write must not run barrier/watermark cap SELECTs: {barrier_selects:?}"
+        );
+        assert!(
+            storage
+                .public_key_package_barriers(&account_a)
+                .unwrap()
+                .is_empty(),
+            "non-evicting replacement write must expire stale barriers"
+        );
+        assert_eq!(
+            storage.key_package_evidence_revision(&account_a).unwrap(),
+            0
+        );
+
+        // 3. Barrier-only write expires stale replacement + orphan revision without replacement cap SELECTs.
+        {
+            let conn = storage.lock().unwrap();
+            conn.execute(
+                "INSERT INTO directory_key_package_replacements (
+                    account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
+                 ) VALUES (?1, 'slot-a2', ?2, ?3, ?3)",
+                params![&account_a, "66".repeat(32), expired_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO public_key_package_evidence_revisions (account_id_hex, revision)
+                 VALUES (?1, 12)",
+                params![&account_a],
+            )
+            .unwrap();
+        }
+        trace_stmts(&storage);
+        storage
+            .put_public_key_package_barrier(&PublicKeyPackageBarrierRecord {
+                account_id_hex: account_b,
+                key_package_id: String::new(),
+                event_id_hex: "77".repeat(32),
+                deleted_event_id: Some("88".repeat(32)),
+                event_created_at: fresh_timestamp(40),
+                observed_at: now as u64,
+                kind: PublicKeyPackageBarrierKind::Deletion,
+            })
+            .unwrap();
+        let executed = take_traced(&storage);
+        let replacement_selects: Vec<_> = executed
+            .iter()
+            .filter(|sql| {
+                sql.trim_start().starts_with("SELECT")
+                    && sql.contains("directory_key_package_replacements")
+            })
+            .collect();
+        assert!(
+            replacement_selects.is_empty(),
+            "barrier-only write must not run replacement cap SELECTs: {replacement_selects:?}"
+        );
+        assert!(
+            storage
+                .public_key_package_replacements(&account_a)
+                .unwrap()
+                .is_empty(),
+            "barrier-only write must expire stale replacements"
+        );
+        assert_eq!(
+            storage.key_package_evidence_revision(&account_a).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn put_key_package_evidence_batches_multiple_groups_in_one_transaction() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::RefCell;
+        thread_local! {
+            static STMTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event {
+                        STMTS.with(|stmts| stmts.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
+        STMTS.with(|stmts| stmts.borrow_mut().clear());
+
+        let account_a = "aa".repeat(32);
+        let account_b = "bb".repeat(32);
+        let account_c = "cc".repeat(32);
+        let repl_a = PublicKeyPackageReplacementRecord {
+            account_id_hex: account_a.clone(),
+            key_package_id: "slot-a".into(),
+            event_id_hex: "11".repeat(32),
+            event_created_at: fresh_timestamp(10),
+            observed_at: 100,
+        };
+        let repl_b = PublicKeyPackageReplacementRecord {
+            account_id_hex: account_b.clone(),
+            key_package_id: "slot-b".into(),
+            event_id_hex: "22".repeat(32),
+            event_created_at: fresh_timestamp(20),
+            observed_at: 101,
+        };
+        let barrier_c = PublicKeyPackageBarrierRecord {
+            account_id_hex: account_c.clone(),
+            key_package_id: String::new(),
+            event_id_hex: "33".repeat(32),
+            deleted_event_id: Some("44".repeat(32)),
+            event_created_at: fresh_timestamp(30),
+            observed_at: fresh_timestamp(30),
+            kind: PublicKeyPackageBarrierKind::Deletion,
+        };
+
+        storage
+            .put_key_package_evidence(&[
+                (vec![repl_a.clone()], vec![]),
+                (vec![repl_b.clone()], vec![barrier_c.clone()]),
+            ])
+            .unwrap();
+
+        storage
+            .lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+
+        let executed = STMTS.with(|stmts| stmts.take());
+        let begins = executed
+            .iter()
+            .filter(|sql| sql.trim().eq_ignore_ascii_case("BEGIN IMMEDIATE"))
+            .count();
+        assert_eq!(
+            begins, 1,
+            "batched put_key_package_evidence must commit in one transaction: {executed:?}"
+        );
+        assert_eq!(
+            storage.public_key_package_replacements(&account_a).unwrap(),
+            [repl_a]
+        );
+        assert_eq!(
+            storage.public_key_package_replacements(&account_b).unwrap(),
+            [repl_b]
+        );
+        assert_eq!(
+            storage.public_key_package_barriers(&account_c).unwrap(),
+            [barrier_c]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3221,7 +3937,7 @@ mod migration_contract_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(row, (6, "0006_directory_follows_created_at".into()));
+        assert_eq!(row, (7, "0007_key_package_evidence_indexes".into()));
     }
 
     #[test]
