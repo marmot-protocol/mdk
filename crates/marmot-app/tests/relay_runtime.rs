@@ -4361,6 +4361,14 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     let bob_id = bob.account.account_id_hex.clone();
     let bob_label = bob.account.label.clone();
     let mut events = runtime.subscribe();
+    let bob_key_packages = async || {
+        runtime
+            .key_package_maintenance_status(&bob_id)
+            .await
+            .unwrap()
+            .expect("Bob has a KeyPackage lifecycle")
+    };
+    let first_key_package = bob_key_packages().await.current_key_package_ref;
 
     let group_id = runtime
         .create_group(
@@ -4384,9 +4392,14 @@ async fn app_runtime_delete_group_local_removes_projection_without_publishing_le
     accept_group_invite_retrying_busy(&runtime, &bob_id, &group_id)
         .await
         .unwrap();
-    // Bob's maintenance replaces the KeyPackage the first invite consumed
-    // while Alice's next invite may still be built from it. The replaced key
-    // stays usable for a retention window, so he joins either way (mdk#2344).
+    // Publish Bob's replacement for the KeyPackage the first invite consumed
+    // before inviting him again. Otherwise Alice's lookup can read the
+    // consumed package, then journal the replacement before selecting, which
+    // fences the package it read and reports Bob `Incomplete`.
+    runtime.run_due_maintenance(&bob_id).await.unwrap();
+    let replaced = bob_key_packages().await;
+    assert!(replaced.pending_replacement.is_none());
+    assert_ne!(replaced.current_key_package_ref, first_key_package);
 
     let second_group_id = runtime
         .create_group(
