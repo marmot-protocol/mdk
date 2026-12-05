@@ -2914,7 +2914,7 @@ async fn approved_unsigned_relay_repair_rejects_modified_checkpoint_before_signi
             .account_home()
             .set_account_onboarding(&id, &serde_json::to_vec(&changed).unwrap())
             .unwrap();
-        assert!(runtime.account_setup().run_onboarding(&id).await.is_err());
+        let snapshot = runtime.account_setup().run_onboarding(&id).await.unwrap();
         assert!(network.attempts.lock().is_empty());
         let rejected = runtime
             .accounts()
@@ -2922,6 +2922,7 @@ async fn approved_unsigned_relay_repair_rejects_modified_checkpoint_before_signi
             .onboarding_checkpoint(&id)
             .unwrap()
             .unwrap();
+        assert_eq!(snapshot, rejected.snapshot);
         assert!(!rejected.approved);
         assert!(rejected.snapshot.proposal.is_none());
         assert_eq!(
@@ -14669,4 +14670,125 @@ async fn auto_inbox_superseded_by_newer_directory_declaration_verifies_effective
         }
         runtime.shutdown_and_close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_approved_preview_failing_validation_returns_saved_refusal() {
+    let directory = tempfile::tempdir().unwrap();
+    let network = Arc::new(Network::default());
+    let runtime = runtime(directory.path(), network.clone());
+    let keys = nostr::prelude::Keys::generate();
+    let id = keys.public_key().to_hex();
+    let sign_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let signer = CountingAutoInboxSigner {
+        keys: keys.clone(),
+        reject: Arc::new(AtomicBool::new(false)),
+        sign_calls: sign_calls.clone(),
+        fail_discovery_on_sign: None,
+    };
+    runtime
+        .account_setup()
+        .begin_external_signer_onboarding(id.clone(), signer, options())
+        .await
+        .unwrap();
+
+    let source = signed(
+        &keys,
+        10050,
+        vec![vec!["relay".into(), retired_relay_fixture_endpoint()]],
+        "",
+        unix_now_seconds() - 2,
+    );
+    *network.events.lock() = vec![source.clone()];
+    let manager = runtime.accounts();
+    let mut checkpoint = manager
+        .setup_records()
+        .onboarding_checkpoint(&id)
+        .unwrap()
+        .unwrap();
+    checkpoint.set(
+        OnboardingStep::InboxRelays,
+        OnboardingStatus::NeedsInput,
+        vec![],
+    );
+    checkpoint.records[OnboardingStep::InboxRelays.index()] = Some(source);
+    manager
+        .account_setup()
+        .save_onboarding(&mut checkpoint)
+        .unwrap();
+
+    let preview = manager
+        .account_setup()
+        .propose_onboarding_relay_repair(&id, OnboardingStep::InboxRelays)
+        .await
+        .unwrap();
+    let stale_epoch_err = manager
+        .account_setup()
+        .approve_onboarding_repair_in_epoch(&id, preview.revision, &"f".repeat(64))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_epoch_err, AppError::OnboardingActionUnavailable),
+        "expected OnboardingActionUnavailable for stale recovery_epoch, got {stale_epoch_err:?}"
+    );
+
+    let mut approved = manager
+        .setup_records()
+        .onboarding_checkpoint(&id)
+        .unwrap()
+        .unwrap();
+    approved.approved = true;
+    approved
+        .snapshot
+        .proposal
+        .as_mut()
+        .unwrap()
+        .previous_event_id = Some("0".repeat(64));
+    manager
+        .account_setup()
+        .save_onboarding(&mut approved)
+        .unwrap();
+
+    let result = manager.account_setup().run_onboarding(&id).await.unwrap();
+    assert!(result.proposal.is_none());
+    let state = &result.steps[OnboardingStep::InboxRelays.index()];
+    assert_eq!(state.status, OnboardingStatus::RetryableFailure);
+    let changed = state
+        .findings
+        .iter()
+        .find(|finding| finding.issue == OnboardingIssue::RecordChanged)
+        .unwrap();
+    assert_eq!(changed.context, OnboardingFindingContext::RepairApproval);
+    assert_eq!(
+        changed.purpose,
+        OnboardingCheckPurpose::DeclarationValidation
+    );
+    assert_eq!(changed.outcome, OnboardingCheckOutcome::Failure);
+    assert!(!state.actions.is_empty());
+    assert!(state.actions.contains(&OnboardingAction::Retry));
+    assert!(
+        state
+            .actions
+            .contains(&OnboardingAction::EditDiscoveryRelays)
+    );
+    assert!(!state.actions.contains(&OnboardingAction::ApproveRepair));
+    assert!(
+        changed
+            .actions
+            .iter()
+            .all(|action| state.actions.contains(action))
+    );
+
+    let saved = manager
+        .setup_records()
+        .onboarding_checkpoint(&id)
+        .unwrap()
+        .unwrap();
+    assert!(!saved.approved);
+    assert!(saved.signed_repair.is_none());
+    assert_eq!(saved.snapshot, result);
+    assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
+    assert!(network.attempts.lock().is_empty());
+
+    runtime.shutdown_and_close().await.unwrap();
 }
