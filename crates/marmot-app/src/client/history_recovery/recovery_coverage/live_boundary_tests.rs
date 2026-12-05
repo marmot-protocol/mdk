@@ -2,6 +2,7 @@
 //! live REQ's count proves, what its open REQ vouches for while it lasts, and
 //! what ends that.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use storage_sqlite::{RecoveryCoverageProof, TransportReconciliationRoute};
@@ -10,7 +11,7 @@ use transport_nostr_adapter::{
 };
 
 use super::scenario_tests::{
-    Fixture, STORED_AT, fixture, fixture_with_stored, owed, reactivate, relay, routes,
+    Fixture, RELAY, STORED_AT, fixture, fixture_with_stored, owed, reactivate, relay, routes,
 };
 use super::{
     LiveCountFact, LiveCoverage, fence_plan, live_boundary_since, observe_live_counts,
@@ -18,6 +19,7 @@ use super::{
 };
 use crate::client::history_recovery::recovery_runner::LiveFence;
 use crate::client::history_recovery::recovery_runner::LiveTailRead;
+use crate::tests::{ScriptedPushRelayClient, client_on_app_relay_plane};
 use crate::unix_now_seconds;
 
 const HOUR: u64 = 60 * 60;
@@ -1074,5 +1076,227 @@ async fn empty_slice_live_coverage_fast_path_skips_second_observation_and_honors
     assert!(
         live.settled.is_empty(),
         "mid-observation account-wide loss must not mark any durable entry settled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_live_counts_requires_both_placement_flags_and_masks_unvouched_sent_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dir = tempfile::tempdir().unwrap();
+    crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
+    relay_mock.vouch_sent_nothing.store(true, SeqCst);
+    let mut app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![RELAY.to_owned()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .with_test_relay_client(relay_mock.clone());
+    app.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            relay_mock.clone(),
+            relay_mock.clone(),
+            app.inner.config.allow_loopback_relay_endpoints,
+        );
+    relay_mock.connect_relays(&[RELAY]).await;
+    let mut client = client_on_app_relay_plane(&app, "alice").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            client.synchronize_native_replay().await.unwrap();
+            let observation = client.adapter.replay_admission().await;
+            if client
+                .recovery_owner
+                .native_replay_authorizes(observation.generation())
+                && observation.sources().next().is_some()
+                && observation
+                    .sources()
+                    .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
+            {
+                break;
+            }
+            drop(observation);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("inbox source reaches admission");
+
+    let mut observation = client.adapter.replay_admission().await;
+    assert!(!observation.pending && !observation.spill_pending);
+
+    let (placed, vouched_facts, _) = observe_live_counts(&observation, true);
+    assert!(placed);
+    assert!(!vouched_facts.is_empty());
+    assert!(
+        vouched_facts.iter().all(|fact| fact.count.sent_nothing),
+        "vouched observation must keep sent_nothing"
+    );
+
+    let (_, unvouched_facts, _) = observe_live_counts(&observation, false);
+    assert_eq!(unvouched_facts.len(), vouched_facts.len());
+    assert!(
+        unvouched_facts.iter().all(|fact| !fact.count.sent_nothing),
+        "unvouched observation must mask sent_nothing"
+    );
+
+    observation.pending = true;
+    observation.spill_pending = false;
+    assert!(!observe_live_counts(&observation, true).0);
+
+    observation.pending = false;
+    observation.spill_pending = true;
+    assert!(!observe_live_counts(&observation, true).0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn record_native_coverage_honors_delivery_loss_guards_and_matches_streaming_fact_keys() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let dir = tempfile::tempdir().unwrap();
+    crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
+    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
+    let mut app_handle = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![RELAY.to_owned()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .with_test_relay_client(relay_mock.clone());
+    app_handle.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            Some(Duration::from_secs(60)),
+            relay_mock.clone(),
+            relay_mock.clone(),
+            app_handle.inner.config.allow_loopback_relay_endpoints,
+        );
+    let mut state = app_handle.load_state("alice").unwrap();
+    state.last_transport_timestamp = Some(unix_now_seconds().saturating_sub(60));
+    app_handle.save_state(&state).unwrap();
+    relay_mock.connect_relays(&[RELAY]).await;
+    let mut client = client_on_app_relay_plane(&app_handle, "alice").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            client.synchronize_native_replay().await.unwrap();
+            let observation = client.adapter.replay_admission().await;
+            if client
+                .recovery_owner
+                .native_replay_authorizes(observation.generation())
+                && observation.sources().next().is_some()
+                && observation
+                    .sources()
+                    .all(|source| source.endpoints().all(|endpoint| endpoint.admitted()))
+            {
+                break;
+            }
+            drop(observation);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("inbox source reaches admission");
+
+    let app = app_handle.account_storage("alice").unwrap().app_storage();
+    let later = unix_now_seconds() + HOUR;
+    app.widen_recovery_coverage_goals(
+        &[INBOX],
+        retention_floor(unix_now_seconds()),
+        storage_sqlite::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    let reads = || relay_mock.connection_reads.load(SeqCst);
+    let before_probe = reads();
+    let probe_facts = observe_live_counts(&client.adapter.replay_admission().await, true).1;
+    let per_look = reads() - before_probe;
+    assert_eq!(probe_facts.len(), 1, "inbox-only client has one live fact");
+    assert!(per_look > 0);
+
+    // Part A: non-empty slice write on a single-fact inbox client must match `now.key == fact.key`
+    // and establish a standing tail.
+    {
+        let mut live = client.history_recovery.state.live_coverage.lock().await;
+        live.settled.clear();
+        live.tails = Default::default();
+    }
+    let before_part_a = reads();
+    let tails = client.live_tails(&app, later).await;
+    assert_eq!(
+        reads() - before_part_a,
+        2 * per_look,
+        "initial unsettled slice must enter the non-empty write path and observe twice"
+    );
+    assert!(
+        tails.owed_until(&INBOX, &relay(), later) < later,
+        "single-fact non-empty write must establish inbox tail via exact key match"
+    );
+
+    // Part B: early loss guard before durable slice calculation returns before slice writes or 2nd look.
+    {
+        let mut live = client.history_recovery.state.live_coverage.lock().await;
+        live.settled.clear();
+        live.tails = Default::default();
+    }
+    client.delivery_overflow_recovery_pending = true;
+    let before_part_b = reads();
+    let tails_b = client.live_tails(&app, later).await;
+    assert_eq!(
+        reads() - before_part_b,
+        per_look,
+        "early delivery_loss_blocks_cursor guard must skip slice write and 2nd observation"
+    );
+    assert!(
+        client
+            .history_recovery
+            .state
+            .live_coverage
+            .lock()
+            .await
+            .settled
+            .is_empty()
+    );
+    assert_eq!(
+        tails_b.owed_until(&INBOX, &relay(), later),
+        later,
+        "early delivery_loss_blocks_cursor guard must leave inbox tail unset"
+    );
+    client.delivery_overflow_recovery_pending = false;
+
+    // Part C: loss starting during the post-write observation triggers the second guard even when
+    // slices were written and `input_placed` stayed true.
+    let before_part_c = reads();
+    let adapter = client.adapter.clone();
+    *relay_mock.on_connection_read_at.lock().unwrap() = Some((
+        before_part_c + per_look + 1,
+        Box::new(move || {
+            let _ = adapter.start_delivery_overflow_recovery(99);
+        }),
+    ));
+    let tails_c = client.live_tails(&app, later).await;
+    assert_eq!(
+        reads() - before_part_c,
+        2 * per_look,
+        "post-write observation must still run before hitting second guard"
+    );
+    assert!(client.delivery_loss_blocks_cursor());
+    assert!(
+        !client
+            .history_recovery
+            .state
+            .live_coverage
+            .lock()
+            .await
+            .settled
+            .is_empty(),
+        "slices were settled before post-write loss arrived"
+    );
+    assert_eq!(
+        tails_c.owed_until(&INBOX, &relay(), later),
+        later,
+        "post-write delivery_loss_blocks_cursor guard must withhold live tail"
     );
 }

@@ -641,6 +641,9 @@ pub(crate) type HeldReply = fn(&NostrSubscription, &TransportEndpoint) -> bool;
 /// on.
 type HeldPublish = (u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
+/// A one-shot callback paired with the 1-based `connection_reads` count that fires it.
+type ScheduledReadHook = (usize, Box<dyn FnOnce() + Send>);
+
 #[derive(Default)]
 pub(crate) struct ScriptedPushRelayClient {
     publish_results: std::sync::Mutex<std::collections::VecDeque<bool>>,
@@ -672,6 +675,12 @@ pub(crate) struct ScriptedPushRelayClient {
     /// Optional one-shot callback invoked when `relay_connection` is read
     /// during `adapter.replay_admission()`, for testing mid-observation loss.
     pub(crate) on_connection_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// When true, `reply_sent_nothing` vouches that the scripted relay sent no
+    /// EVENT frames for the REQ.
+    pub(crate) vouch_sent_nothing: std::sync::atomic::AtomicBool,
+    /// Optional one-shot callback invoked when `connection_reads` reaches the
+    /// matching 1-based read count in `relay_connection`.
+    pub(crate) on_connection_read_at: std::sync::Mutex<Option<ScheduledReadHook>>,
     subscription_attempts: std::sync::Mutex<Vec<NostrSubscription>>,
     block_next_subscribe: std::sync::atomic::AtomicBool,
     blocked_subscribe_count: std::sync::atomic::AtomicUsize,
@@ -1713,6 +1722,9 @@ impl NostrRelayClient for ScriptedPushRelayClient {
         subscription_id: &str,
     ) -> bool {
         self.messages.reply_sent_nothing(subscription_id)
+            || self
+                .vouch_sent_nothing
+                .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn relay_connection(
@@ -1726,6 +1738,17 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             self.connection_attempt.fetch_add(1, SeqCst);
         }
         if let Some(hook) = self.on_connection_read.lock().unwrap().take() {
+            hook();
+        }
+        let targeted_hook = {
+            let mut slot = self.on_connection_read_at.lock().unwrap();
+            if slot.as_ref().is_some_and(|(target, _)| *target == read) {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = targeted_hook {
             hook();
         }
         let attempt = self.connection_attempt.load(SeqCst);

@@ -3704,6 +3704,42 @@ mod tests {
                 Error::StorageError(std::io::Error::other("local storage")),
                 None,
             ),
+            (
+                proposal,
+                Error::UnauthorizedExternalApplicationMessage,
+                Some(InvalidSignature),
+            ),
+            (
+                proposal,
+                Error::ValidationError(ValidationError::UnableToDecrypt(
+                    MessageDecryptionError::AeadError,
+                )),
+                Some(InvalidEncoding),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::SenderTypeExternal),
+                Some(InvalidSignature),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::SenderTypeNewMemberProposal),
+                Some(InvalidSignature),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::ExternalCommitValidation(
+                    ExternalCommitValidationError::NoExternalInitProposals,
+                )),
+                Some(InvalidEncoding),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::ExternalCommitValidation(
+                    ExternalCommitValidationError::LibraryError(test_library_error()),
+                )),
+                None,
+            ),
         ];
         for (content, error, expected) in rows {
             assert_eq!(
@@ -3917,6 +3953,27 @@ mod tests {
             (
                 commit,
                 Error::InvalidCommit(StageCommitError::MissingProposal),
+                None,
+            ),
+            (
+                commit,
+                Error::ValidationError(ValidationError::UpdatePathError(
+                    openmls::treesync::errors::UpdatePathError::InvalidType,
+                )),
+                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::UpdatePathError(
+                    ApplyUpdatePathError::PathMismatch,
+                )),
+                Some(ProposalOrCommit(PropCat::InvalidEncoding)),
+            ),
+            (
+                commit,
+                Error::InvalidCommit(StageCommitError::UpdatePathError(
+                    ApplyUpdatePathError::LibraryError(test_library_error()),
+                )),
                 None,
             ),
         ];
@@ -4160,6 +4217,171 @@ mod tests {
         provider: openmls_rust_crypto::OpenMlsRustCrypto,
         signer: openmls_basic_credential::SignatureKeyPair,
         group: MlsGroup,
+    }
+
+    fn test_library_error() -> openmls::error::LibraryError {
+        use openmls::prelude::KeyPackage;
+        use openmls_traits::crypto::OpenMlsCrypto;
+        use openmls_traits::types::{
+            AeadType, Ciphersuite, CryptoError, ExporterSecret, HashType, HpkeCiphertext,
+            HpkeConfig, HpkeKeyPair, KemOutput, SignatureScheme,
+        };
+        use tls_codec::SecretVLBytes;
+
+        struct FailingCrypto;
+
+        impl OpenMlsCrypto for FailingCrypto {
+            fn supports(&self, _ciphersuite: Ciphersuite) -> Result<(), CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn supported_ciphersuites(&self) -> Vec<Ciphersuite> {
+                Vec::new()
+            }
+
+            fn hkdf_extract(
+                &self,
+                _hash_type: HashType,
+                _salt: &[u8],
+                _ikm: &[u8],
+            ) -> Result<SecretVLBytes, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hmac(
+                &self,
+                _hash_type: HashType,
+                _key: &[u8],
+                _message: &[u8],
+            ) -> Result<SecretVLBytes, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hkdf_expand(
+                &self,
+                _hash_type: HashType,
+                _prk: &[u8],
+                _info: &[u8],
+                _okm_len: usize,
+            ) -> Result<SecretVLBytes, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hash(&self, _hash_type: HashType, _data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+                Err(CryptoError::CryptoLibraryError)
+            }
+
+            fn aead_encrypt(
+                &self,
+                _alg: AeadType,
+                _key: &[u8],
+                _data: &[u8],
+                _nonce: &[u8],
+                _aad: &[u8],
+            ) -> Result<Vec<u8>, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn aead_decrypt(
+                &self,
+                _alg: AeadType,
+                _key: &[u8],
+                _ct_tag: &[u8],
+                _nonce: &[u8],
+                _aad: &[u8],
+            ) -> Result<Vec<u8>, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn signature_key_gen(
+                &self,
+                _alg: SignatureScheme,
+            ) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn verify_signature(
+                &self,
+                _alg: SignatureScheme,
+                _data: &[u8],
+                _pk: &[u8],
+                _signature: &[u8],
+            ) -> Result<(), CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn sign(
+                &self,
+                _alg: SignatureScheme,
+                _data: &[u8],
+                _key: &[u8],
+            ) -> Result<Vec<u8>, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hpke_seal(
+                &self,
+                _config: HpkeConfig,
+                _pk_r: &[u8],
+                _info: &[u8],
+                _aad: &[u8],
+                _ptxt: &[u8],
+            ) -> Result<HpkeCiphertext, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hpke_open(
+                &self,
+                _config: HpkeConfig,
+                _input: &HpkeCiphertext,
+                _sk_r: &[u8],
+                _info: &[u8],
+                _aad: &[u8],
+            ) -> Result<Vec<u8>, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hpke_setup_sender_and_export(
+                &self,
+                _config: HpkeConfig,
+                _pk_r: &[u8],
+                _info: &[u8],
+                _exporter_context: &[u8],
+                _exporter_length: usize,
+            ) -> Result<(KemOutput, ExporterSecret), CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn hpke_setup_receiver_and_export(
+                &self,
+                _config: HpkeConfig,
+                _enc: &[u8],
+                _sk_r: &[u8],
+                _info: &[u8],
+                _exporter_context: &[u8],
+                _exporter_length: usize,
+            ) -> Result<ExporterSecret, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn derive_hpke_keypair(
+                &self,
+                _config: HpkeConfig,
+                _ikm: &[u8],
+            ) -> Result<HpkeKeyPair, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+        }
+
+        let (_, provider, signer, cred) = raw_keypair(0x99);
+        let kp = KeyPackage::builder()
+            .leaf_node_capabilities(raw_caps())
+            .build(crate::engine::DEFAULT_CIPHERSUITE, &provider, &signer, cred)
+            .unwrap()
+            .key_package()
+            .clone();
+        kp.hash_ref(&FailingCrypto)
+            .expect_err("failing crypto must yield LibraryError")
     }
 
     fn raw_pubkey(seed: u8) -> [u8; 32] {
