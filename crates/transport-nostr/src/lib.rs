@@ -17,8 +17,8 @@ use cgka_traits::{
 };
 use futures::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
 use nostr_sdk::prelude::{
-    Client as NostrSdkClient, ClientNotification, Filter, Kind, PublicKey, RelayMessage, RelayUrl,
-    SingleLetterTag, SubscriptionId, Timestamp as NostrTimestamp,
+    Client as NostrSdkClient, ClientNotification, Event as NostrEvent, Filter, Kind, PublicKey,
+    RelayMessage, RelayUrl, SingleLetterTag, SubscriptionId, Timestamp as NostrTimestamp,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -91,8 +91,9 @@ pub use directory::{
     DirectoryInspectionError, DirectoryRelayEventRecord, DirectoryRelayFetcher,
     DirectoryRelayPlane, DirectoryRelayStats, DirectorySubscriptionFilter,
     DirectorySubscriptionSyncSummary, DirectorySyncBatch, DirectorySyncPlan,
-    NostrSdkDirectoryRelayFetcher, PublicEventFetch,
+    NostrSdkDirectoryRelayFetcher, PublicEventFetch, VerifiedDirectoryRelayEventRecord,
 };
+use directory::{VERIFIED_SIGNATURE_CACHE_CAPACITY, VerifiedEventSignatureCache};
 pub use safety::{RelaySafetyPolicy, canonical_relay, recovery_required_endpoints, same_relay};
 pub use telemetry::rollup_from_snapshots;
 
@@ -615,7 +616,7 @@ async fn drain_join_handles(
 
 #[derive(Clone, Debug)]
 pub enum DirectoryRelayPlaneEvent {
-    Record(DirectoryRelayEventRecord),
+    Record(VerifiedDirectoryRelayEventRecord),
     RecoveryRequired,
 }
 
@@ -3610,6 +3611,36 @@ fn spawn_relay_notification_forwarder_scoped(
     spawn_relay_notification_supervisor_scoped(source, transport, account_id)
 }
 
+/// Filter a live directory `RelayMessage::Event` against active subscriptions
+/// before running boundary verification and Schnorr caching.
+async fn forward_directory_relay_event(
+    directory: &DirectoryRelayPlane,
+    events: &broadcast::Sender<DirectoryRelayPlaneEvent>,
+    signature_cache: &mut VerifiedEventSignatureCache,
+    subscription_id: &SubscriptionId,
+    relay_url: &RelayUrl,
+    event: &NostrEvent,
+) {
+    // Check active subscription ownership before cryptographic verification so
+    // unrequested notifications on shared/noisy relays avoid hashing & Schnorr work.
+    if !directory
+        .accepts_live_nostr_event_from(subscription_id.as_str(), relay_url.as_str(), event)
+        .await
+    {
+        return;
+    }
+    // SDK admission and seen-state are not authentication at MDK's directory
+    // boundary (mdk#2521). `verify_with_cache` runs `verify_id()` on every copy
+    // and caches only the verified Schnorr tuple.
+    if let Ok(record) = VerifiedDirectoryRelayEventRecord::verify_with_cache(
+        vec![TransportEndpoint(relay_url.to_string())],
+        event,
+        signature_cache,
+    ) {
+        let _ = events.send(DirectoryRelayPlaneEvent::Record(record));
+    }
+}
+
 /// Public directory interests have their own unauthenticated SDK client and
 /// receiver. A gap here invalidates directory coverage without interrupting
 /// an account's live delivery or attributing the loss to an account.
@@ -3617,14 +3648,17 @@ fn spawn_relay_notification_forwarder_scoped(
 /// Admission reads per-message `RelayMessage::Event` frames rather than
 /// first-seen `ClientNotification::Event` so SDK pool `seen_event_ids` cannot
 /// suppress copies from another relay, reconnect, or rebuilt subscription.
-/// Every supplied wire event is still verified independently (`event.verify()`)
-/// at MDK's directory boundary (mdk#2521).
+/// Active subscription filtering runs before cryptographic verification, and
+/// every admitted copy still passes unconditional `verify_id()` plus bounded
+/// Schnorr-cache verification at MDK's directory boundary (`mdk#2521`).
 fn spawn_directory_notification_forwarder(
     mut receiver: DirectoryNotificationStream,
     events: broadcast::Sender<DirectoryRelayPlaneEvent>,
     directory: DirectoryRelayPlane,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut signature_cache =
+            VerifiedEventSignatureCache::new(VERIFIED_SIGNATURE_CACHE_CAPACITY);
         loop {
             match receiver.next().await {
                 // Ignore SDK first-seen Event notifications; every wire EVENT
@@ -3639,30 +3673,15 @@ fn spawn_directory_notification_forwarder(
                         subscription_id,
                         event,
                     } => {
-                        // SDK admission and seen-state are not authentication at
-                        // MDK's directory boundary (mdk#2521). Verify the supplied
-                        // wire bytes (id hash + Schnorr signature) on every copy.
-                        if event.verify().is_err() {
-                            continue;
-                        }
-                        if let Ok(event) = NostrTransportEvent::from_nostr_event(event.as_ref())
-                            && directory
-                                .accepts_live_event_from(
-                                    subscription_id.as_str(),
-                                    relay_url.as_str(),
-                                    &event.pubkey,
-                                    event.kind,
-                                    &event.tags,
-                                )
-                                .await
-                        {
-                            let _ = events.send(DirectoryRelayPlaneEvent::Record(
-                                DirectoryRelayEventRecord {
-                                    endpoints: vec![TransportEndpoint(relay_url.to_string())],
-                                    event,
-                                },
-                            ));
-                        }
+                        forward_directory_relay_event(
+                            &directory,
+                            &events,
+                            &mut signature_cache,
+                            &subscription_id,
+                            &relay_url,
+                            event.as_ref(),
+                        )
+                        .await;
                     }
                     RelayMessage::Closed {
                         subscription_id,

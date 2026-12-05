@@ -8,7 +8,9 @@ use std::collections::HashMap;
 #[cfg(any(test, feature = "test-support"))]
 use storage_sqlite::PublicDirectoryUserRecord;
 use storage_sqlite::{PublicKeyPackageEvidenceSnapshot, SqliteSharedStorage};
-use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;
+use transport_nostr::{
+    DirectoryRelayEventRecord as RelayEventRecord, VerifiedDirectoryRelayEventRecord,
+};
 use transport_nostr_adapter::{
     KIND_MARMOT_INBOX_RELAY_LIST, KIND_MARMOT_KEY_PACKAGE, KIND_NIP65_RELAY_LIST,
 };
@@ -883,15 +885,41 @@ impl<R: DirectoryResources> Directory<R> {
             return;
         }
         let freshness = self.directory_freshness();
+        let authenticated = records
+            .into_iter()
+            .filter(|record| {
+                freshness.accepts(record) && record.event.to_verified_nostr_event().is_ok()
+            })
+            .collect();
+        self.ingest_authenticated_directory_relay_events(authenticated);
+    }
+
+    pub(crate) fn ingest_verified_directory_relay_events(
+        &self,
+        records: Vec<VerifiedDirectoryRelayEventRecord>,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let freshness = self.directory_freshness();
+        let authenticated = records
+            .into_iter()
+            .filter(|record| freshness.accepts(record.as_record()))
+            .map(VerifiedDirectoryRelayEventRecord::into_record)
+            .collect();
+        self.ingest_authenticated_directory_relay_events(authenticated);
+    }
+
+    fn ingest_authenticated_directory_relay_events(&self, records: Vec<RelayEventRecord>) {
+        if records.is_empty() {
+            return;
+        }
         let mut prepared = Vec::with_capacity(records.len());
         let mut evidence_groups: Vec<(
             Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
             Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
         )> = Vec::new();
         for record in records {
-            if !freshness.accepts(&record) || record.event.to_verified_nostr_event().is_err() {
-                continue;
-            }
             let Ok(account_id_hex) = parse_account_id_hex(&record.event.pubkey) else {
                 continue;
             };
@@ -935,7 +963,7 @@ impl<R: DirectoryResources> Directory<R> {
             if let Err(error) = commit_result {
                 tracing::warn!(
                     target: "nostr_directory::store",
-                    method = "ingest_directory_relay_events",
+                    method = "ingest_authenticated_directory_relay_events",
                     error_kind = error.privacy_safe_kind(),
                     group_count = evidence_groups.len(),
                     "batched key-package evidence commit failed; falling back to per-event ingest"

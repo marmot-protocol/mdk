@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
@@ -26,7 +26,7 @@ use transport_nostr_adapter::{
     FiniteEnd, FiniteLimits, FiniteReply, FiniteRequests, KIND_MARMOT_KEY_PACKAGE,
     NostrAcquisitionCancellation as CancellationToken, RELAY_REPLAY_PAGE_LIMIT,
 };
-use transport_nostr_peeler::{NostrTransportEvent, SdkSigner};
+use transport_nostr_peeler::{NostrPeelerError, NostrTransportEvent, SdkSigner};
 
 use super::{DIRECTORY_RELAY_CONNECT_WAIT, RELAY_PLANE_SHUTDOWN_WAIT, RELAY_PLANE_TASK_ABORT_WAIT};
 
@@ -156,10 +156,154 @@ pub struct DirectoryEventQuery {
     external_inbox_auth: bool,
 }
 
+pub(crate) const VERIFIED_SIGNATURE_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct VerifiedSignatureKey {
+    event_id: [u8; 32],
+    pubkey: [u8; 32],
+    sig: [u8; 64],
+}
+
+impl VerifiedSignatureKey {
+    fn from_event(event: &Event) -> Self {
+        Self {
+            event_id: event.id.to_bytes(),
+            pubkey: event.pubkey.to_bytes(),
+            sig: event.sig.to_bytes(),
+        }
+    }
+}
+
+/// Bounded FIFO cache of Schnorr-verified `(event_id, pubkey, sig)` tuples
+/// used by a single directory notification forwarder task.
+///
+/// [`Event::verify_id`] still runs unconditionally on every call so forged
+/// content or tags reusing a cached `(id, pubkey, sig)` tuple (`mdk#2521`,
+/// `mdk#709`) are always rejected before consulting the cache.
+#[derive(Debug)]
+pub(crate) struct VerifiedEventSignatureCache {
+    capacity: usize,
+    entries: HashSet<VerifiedSignatureKey>,
+    order: VecDeque<VerifiedSignatureKey>,
+    #[cfg(test)]
+    schnorr_verifications: usize,
+}
+
+impl VerifiedEventSignatureCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashSet::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+            #[cfg(test)]
+            schnorr_verifications: 0,
+        }
+    }
+
+    pub(crate) fn verify(&mut self, event: &Event) -> bool {
+        // Canonical ID verification must run on every event copy before
+        // consulting the cached signature set; otherwise tampered body/tags
+        // could reuse a valid `(id, pubkey, sig)` tuple.
+        if !event.verify_id() {
+            return false;
+        }
+        let key = VerifiedSignatureKey::from_event(event);
+        if self.entries.contains(&key) {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.schnorr_verifications += 1;
+        }
+        if !event.verify_signature() {
+            return false;
+        }
+        if self.capacity > 0 {
+            if self.order.len() == self.capacity
+                && let Some(evicted) = self.order.pop_front()
+            {
+                self.entries.remove(&evicted);
+            }
+            if self.entries.insert(key) {
+                self.order.push_back(key);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_event(&self, event: &Event) -> bool {
+        self.entries
+            .contains(&VerifiedSignatureKey::from_event(event))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn schnorr_verifications(&self) -> usize {
+        self.schnorr_verifications
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryRelayEventRecord {
     pub endpoints: Vec<TransportEndpoint>,
     pub event: NostrTransportEvent,
+}
+
+/// Directory relay event record whose canonical ID hash and Schnorr signature
+/// have already been verified at the `transport-nostr` boundary.
+///
+/// Intentionally does not implement `Deserialize` or expose mutable fields so
+/// callers cannot bypass [`Self::try_from_nostr_event`] (or the forwarder's
+/// `VerifiedEventSignatureCache`) before feeding `nostr-directory`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedDirectoryRelayEventRecord(DirectoryRelayEventRecord);
+
+impl VerifiedDirectoryRelayEventRecord {
+    /// Verify `event`'s canonical ID hash and Schnorr signature
+    /// (`Event::verify`) and wrap the boundary DTO.
+    pub fn try_from_nostr_event(
+        endpoints: Vec<TransportEndpoint>,
+        event: &Event,
+    ) -> Result<Self, NostrPeelerError> {
+        event
+            .verify()
+            .map_err(|_| NostrPeelerError::InvalidSignature)?;
+        let event = NostrTransportEvent::from_nostr_event(event)?;
+        Ok(Self(DirectoryRelayEventRecord { endpoints, event }))
+    }
+
+    pub(crate) fn verify_with_cache(
+        endpoints: Vec<TransportEndpoint>,
+        event: &Event,
+        cache: &mut VerifiedEventSignatureCache,
+    ) -> Result<Self, NostrPeelerError> {
+        if !cache.verify(event) {
+            return Err(NostrPeelerError::InvalidSignature);
+        }
+        let event = NostrTransportEvent::from_nostr_event(event)?;
+        Ok(Self(DirectoryRelayEventRecord { endpoints, event }))
+    }
+
+    /// Verified boundary transport event payload.
+    pub fn event(&self) -> &NostrTransportEvent {
+        &self.0.event
+    }
+
+    /// Borrow the underlying directory relay record.
+    pub fn as_record(&self) -> &DirectoryRelayEventRecord {
+        &self.0
+    }
+
+    /// Unwrap into the underlying directory relay record.
+    pub fn into_record(self) -> DirectoryRelayEventRecord {
+        self.0
+    }
 }
 
 /// The directory subscriptions the plane keeps live: the relays to read and
@@ -197,6 +341,11 @@ pub struct DirectorySubscriptionFilter {
     pub(crate) reference: Option<(char, String)>,
 }
 
+fn tag_matches_reference(reference: &(char, String), tag: &[String]) -> bool {
+    tag.first().and_then(|name| name.parse::<char>().ok()) == Some(reference.0)
+        && tag.get(1) == Some(&reference.1)
+}
+
 impl DirectorySubscriptionFilter {
     pub fn new(authors: Vec<String>, kinds: Vec<u64>) -> Self {
         Self {
@@ -208,17 +357,24 @@ impl DirectorySubscriptionFilter {
 
     #[cfg(test)]
     fn accepts(&self, author: &str, kind: u64) -> bool {
-        self.accepts_event(author, kind, &[])
+        self.authors.contains(author) && self.kinds.contains(&kind)
     }
 
-    fn accepts_event(&self, author: &str, kind: u64, tags: &[Vec<String>]) -> bool {
+    fn accepts_nostr_event(&self, event: &Event) -> bool {
+        let kind = u64::from(event.kind.as_u16());
+        if !self.kinds.contains(&kind) {
+            return false;
+        }
+        let mut author_hex = [0u8; 64];
+        hex::encode_to_slice(event.pubkey.as_bytes(), &mut author_hex)
+            .expect("32-byte public key always encodes into 64 hex bytes");
+        let author = std::str::from_utf8(&author_hex).expect("hex output is valid ASCII UTF-8");
         self.authors.contains(author)
-            && self.kinds.contains(&kind)
-            && self.reference.as_ref().is_none_or(|(name, value)| {
-                tags.iter().any(|tag| {
-                    tag.first().and_then(|tag| tag.parse::<char>().ok()) == Some(*name)
-                        && tag.get(1) == Some(value)
-                })
+            && self.reference.as_ref().is_none_or(|reference| {
+                event
+                    .tags
+                    .iter()
+                    .any(|tag| tag_matches_reference(reference, tag.as_slice()))
             })
     }
 }
@@ -1211,26 +1367,24 @@ impl DirectoryRelayPlane {
             .is_some_and(|filter| filter.accepts(author, kind))
     }
 
-    pub(crate) async fn accepts_live_event_from(
+    pub(crate) async fn accepts_live_nostr_event_from(
         &self,
         subscription_id: &str,
         endpoint: &str,
-        author: &str,
-        kind: u64,
-        tags: &[Vec<String>],
+        event: &Event,
     ) -> bool {
         let state = self.lock_state();
         // Pending rebuild means coverage is unknown and a retry is still owed.
         // A signed, filter-matching EVENT can arrive before SDK subscribe
         // returns; retain that positive observation without claiming coverage.
         state.active_endpoints.contains(endpoint)
-            && !state
-                .auth_required
-                .contains(&(subscription_id.to_owned(), endpoint.to_owned()))
             && state
                 .active_subscriptions
                 .get(subscription_id)
-                .is_some_and(|filter| filter.accepts_event(author, kind, tags))
+                .is_some_and(|filter| filter.accepts_nostr_event(event))
+            && !state
+                .auth_required
+                .contains(&(subscription_id.to_owned(), endpoint.to_owned()))
     }
 }
 

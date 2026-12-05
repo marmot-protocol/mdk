@@ -42,8 +42,7 @@ async fn worker_clears_background_rebuild_flag_when_dequeuing_command() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_account_lock_does_not_stall_directory_drain_or_rebuild_completion() {
     use std::time::Duration;
-    use transport_nostr::{DirectoryRelayEventRecord, DirectoryRelayPlaneEvent};
-    use transport_nostr_peeler::NostrTransportEvent;
+    use transport_nostr::{DirectoryRelayPlaneEvent, VerifiedDirectoryRelayEventRecord};
 
     let dir = tempfile::tempdir().unwrap();
     let app = MarmotApp::with_relays(dir.path(), vec![]);
@@ -69,10 +68,7 @@ async fn blocked_account_lock_does_not_stall_directory_drain_or_rebuild_completi
     for _ in 0..40 {
         events
             .send(DirectoryRelayPlaneEvent::Record(
-                DirectoryRelayEventRecord {
-                    endpoints: vec![],
-                    event: NostrTransportEvent::from_nostr_event(&mute).unwrap(),
-                },
+                VerifiedDirectoryRelayEventRecord::try_from_nostr_event(vec![], &mute).unwrap(),
             ))
             .unwrap();
     }
@@ -85,10 +81,7 @@ async fn blocked_account_lock_does_not_stall_directory_drain_or_rebuild_completi
     .unwrap();
     events
         .send(DirectoryRelayPlaneEvent::Record(
-            DirectoryRelayEventRecord {
-                endpoints: vec![],
-                event: NostrTransportEvent::from_nostr_event(&profile).unwrap(),
-            },
+            VerifiedDirectoryRelayEventRecord::try_from_nostr_event(vec![], &profile).unwrap(),
         ))
         .unwrap();
     let (respond, response) = oneshot::channel();
@@ -687,8 +680,7 @@ async fn live_directory_lag_burst_converges_without_force_rebuild_storm() {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::time::timeout;
-    use transport_nostr::{DirectoryRelayEventRecord, DirectoryRelayPlaneEvent};
-    use transport_nostr_peeler::NostrTransportEvent;
+    use transport_nostr::{DirectoryRelayPlaneEvent, VerifiedDirectoryRelayEventRecord};
 
     let temp = tempfile::tempdir().unwrap();
     let burst_keys = Keys::generate();
@@ -774,10 +766,7 @@ async fn live_directory_lag_burst_converges_without_force_rebuild_storm() {
             .finalize(&burst_keys)
             .unwrap();
         let _ = events.send(DirectoryRelayPlaneEvent::Record(
-            DirectoryRelayEventRecord {
-                endpoints: vec![],
-                event: NostrTransportEvent::from_nostr_event(&profile).unwrap(),
-            },
+            VerifiedDirectoryRelayEventRecord::try_from_nostr_event(vec![], &profile).unwrap(),
         ));
     }
 

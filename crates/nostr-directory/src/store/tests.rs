@@ -2440,3 +2440,112 @@ async fn directory_sync_plan_reads_only_ids_without_loading_follows_or_json() {
     shared.close().unwrap();
     plane.shutdown().await;
 }
+
+#[tokio::test]
+async fn ingest_verified_directory_relay_events_enforces_freshness_while_raw_ingest_rejects_forgery()
+ {
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Timestamp};
+    use std::sync::atomic::AtomicU64;
+    use transport_nostr_peeler::NostrTransportEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let local_author = "10".repeat(32);
+    let cache = DirectoryCache::open(
+        temp.path().join("directory.sqlite3"),
+        &storage_sqlite::SqlCipherKey::raw([0x3c; 32]),
+    )
+    .unwrap();
+    let shared = SqliteSharedStorage::in_memory().unwrap();
+    let now = crate::unix_now_seconds();
+    let test_clock = Arc::new(AtomicU64::new(now));
+    let plane = MarmotRelayPlane::full_history();
+    let directory = Directory::new(
+        Resources {
+            account: DirectoryAccount {
+                account_id_hex: local_author,
+                label: "local".into(),
+                local_signing: true,
+                active_signing: true,
+            },
+            cache: cache.clone(),
+            shared: shared.clone(),
+            changed: None,
+            opening_shared: None,
+        },
+        DirectoryConfig {
+            directory_relays: vec![],
+            default_relays: vec![],
+            max_future_skew: Duration::from_secs(60),
+            open_ranking: None,
+            fallback_seeds: vec![],
+            http_builder: Ok,
+            test_clock: Some(test_clock),
+        },
+        plane.clone(),
+        DirectoryState::default(),
+    );
+
+    let endpoint = cgka_traits::TransportEndpoint("wss://relay.example".into());
+
+    let future_keys = Keys::generate();
+    let future_author = future_keys.public_key().to_hex();
+    let future_profile = EventBuilder::new(Kind::Metadata, r#"{"name":"future"}"#)
+        .custom_created_at(Timestamp::from_secs(now + 120))
+        .finalize(&future_keys)
+        .unwrap();
+    let future_verified = transport_nostr::VerifiedDirectoryRelayEventRecord::try_from_nostr_event(
+        vec![endpoint.clone()],
+        &future_profile,
+    )
+    .unwrap();
+    directory.ingest_verified_directory_relay_events(vec![future_verified]);
+    assert!(
+        cache.entry(&future_author).unwrap().is_none(),
+        "pre-verified batch ingest must still enforce freshness bounds"
+    );
+
+    let valid_keys = Keys::generate();
+    let valid_author = valid_keys.public_key().to_hex();
+    let valid_profile = EventBuilder::new(Kind::Metadata, r#"{"name":"verified"}"#)
+        .custom_created_at(Timestamp::from_secs(now))
+        .finalize(&valid_keys)
+        .unwrap();
+    let valid_verified = transport_nostr::VerifiedDirectoryRelayEventRecord::try_from_nostr_event(
+        vec![endpoint.clone()],
+        &valid_profile,
+    )
+    .unwrap();
+    directory.ingest_verified_directory_relay_events(vec![valid_verified]);
+    assert_eq!(
+        cache
+            .entry(&valid_author)
+            .unwrap()
+            .and_then(|entry| entry.profile)
+            .and_then(|profile| profile.name),
+        Some("verified".to_owned())
+    );
+
+    // Raw batch ingestion (`ingest_directory_relay_events`, used by recovery
+    // fetches and unverified callers) must still reject forged events.
+    let mut forged_event = NostrTransportEvent::from_nostr_event(&valid_profile).unwrap();
+    forged_event.content = r#"{"name":"raw-forged"}"#.into();
+    forged_event.created_at = now + 1;
+    let forged_raw = RelayEventRecord {
+        endpoints: vec![endpoint],
+        event: forged_event,
+    };
+    directory.ingest_directory_relay_events(vec![forged_raw]);
+    assert_eq!(
+        cache
+            .entry(&valid_author)
+            .unwrap()
+            .and_then(|entry| entry.profile)
+            .and_then(|profile| profile.name),
+        Some("verified".to_owned()),
+        "raw batch ingest must reject tampered events even when fresh"
+    );
+
+    cache.close().unwrap();
+    shared.close().unwrap();
+    plane.shutdown().await;
+}
