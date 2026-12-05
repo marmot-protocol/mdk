@@ -2,9 +2,9 @@
 
 use marmot_app::{
     ChatClosedToLinkedDevices, ChatClosedToLinkedDevicesReason, DeviceGroupMoveSibling,
-    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkEmoji, DeviceLinkEndReason,
-    DeviceLinkPrompt, DeviceLinkPromptState, DeviceLinkSnapshot, LinkChatProgress,
-    NewDeviceLinkState,
+    DeviceGroupMoveState, DeviceGroupMoveView, DeviceLinkAttempt, DeviceLinkAttemptState,
+    DeviceLinkEmoji, DeviceLinkEndReason, DeviceLinkPrompt, DeviceLinkPromptState,
+    DeviceLinkSnapshot, LinkChatProgress, NewDeviceLinkState,
 };
 
 use crate::conversions::AccountDevicesActivationFfi;
@@ -197,6 +197,51 @@ impl From<DeviceLinkPrompt> for DeviceLinkPromptFfi {
             slot_id_hex: value.slot_id_hex,
             requested_at: value.requested_at,
             state: value.state.into(),
+        }
+    }
+}
+
+/// Activity of one incoming request. It contains no pairing code.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DeviceLinkAttemptFfi {
+    /// Opaque id scoped to the account worker's lifetime.
+    pub attempt_id: String,
+    /// When this device read the request, in Unix seconds by its own clock.
+    pub received_at: u64,
+    pub state: DeviceLinkAttemptStateFfi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceLinkAttemptStateFfi {
+    /// Waiting for the code comparison or the user's choice.
+    Pending,
+    /// A device chose to link it, or added it to the device group, but the
+    /// new device has not yet joined and made its first change there.
+    Linking,
+    /// The new device joined the device group and made its first change there.
+    Linked,
+    /// The new device can't join, or the account has no free device slot.
+    CannotLink,
+    Ended {
+        reason: DeviceLinkEndReasonFfi,
+    },
+}
+
+impl From<DeviceLinkAttempt> for DeviceLinkAttemptFfi {
+    fn from(value: DeviceLinkAttempt) -> Self {
+        let state = match value.state {
+            DeviceLinkAttemptState::Pending => DeviceLinkAttemptStateFfi::Pending,
+            DeviceLinkAttemptState::Linking => DeviceLinkAttemptStateFfi::Linking,
+            DeviceLinkAttemptState::Linked => DeviceLinkAttemptStateFfi::Linked,
+            DeviceLinkAttemptState::CannotLink => DeviceLinkAttemptStateFfi::CannotLink,
+            DeviceLinkAttemptState::Ended { reason } => DeviceLinkAttemptStateFfi::Ended {
+                reason: reason.into(),
+            },
+        };
+        Self {
+            attempt_id: value.attempt_id,
+            received_at: value.received_at,
+            state,
         }
     }
 }

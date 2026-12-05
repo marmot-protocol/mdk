@@ -162,6 +162,7 @@ re-delivery and expiry continue through the existing ingress deduplication and r
 | Structure | Bound | Reclamation |
 | --- | --- | --- |
 | `AppClient.device_link_changed` | One flag | Set at open and when a pairing drive changes linking as hosts read it; cleared at the same seams, which announce `DeviceLinkChanged`; dropped with the client, whose replacement opens with it set. |
+| `AppClient.device_link_activity_changed` | One flag | Set at open and when a pairing drive changes the incoming activity hosts read; cleared before the drive waits on its outbox or at the device-group seams, which announce `DeviceLinkActivityChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.linked_devices_changed` | One flag | Set at open and by a hidden device-group event or a change of device-group trust; cleared at the next account-level or applied-summary publication seam, which announces `LinkedDevicesChanged`; dropped with the client, whose replacement opens with it set. |
 | `AppClient.pending_recovery_words` | One entry: 16 bytes of zeroized entropy and two word positions | Set by `begin_recovery_words`, replacing any earlier one; cleared once the words are confirmed or cancelled; dropped (and zeroized) with the client, whose replacement opens without it. |
 | `AppClient.key_package_refresh_overdue` and `key_package_refresh_overdue_changed` | One `Option<bool>` and one flag | The answer is replaced after each maintenance pass; a change sets the flag, which the next account-level or applied-summary publication seam clears by announcing `KeyPackageRefreshOverdueChanged`. Both are dropped with the client, whose replacement opens with the flag set. |
@@ -197,6 +198,7 @@ only in memory, so every structure here is dropped with the client, ending any l
 | `DevicePairing.quiet_since` | One `Instant` per pending link in `device_links` | Removed when its link is decided, when its device group stops being quiet or its roster lists the link, and when the link is no longer pending. |
 | `DevicePairing.removed_after_join` | One flag | Set when this device is removed from a device group it joined before its first commit there landed; cleared by the next start, and dropped with the client. |
 | `DevicePairing.last_view` | One `DeviceLinkSnapshot` of the link and prompts above | Replaced at the end of a drive whose view differs, which raises `DeviceLinkChanged`. |
+| `DevicePairing.activity` | One `DeviceLinkAttempt` per prompt above | Replaced before a drive's outbox flush and at its end when it differs, which raises `DeviceLinkActivityChanged`. |
 
 ### `storage-sqlite` attachment acquisition (`src/attachment_acquisition.rs`)
 

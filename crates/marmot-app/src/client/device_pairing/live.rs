@@ -154,6 +154,10 @@ pub(crate) struct DevicePairing {
     /// Linking as hosts were last told it changed; empty when the client
     /// opens, which announces it.
     last_view: DeviceLinkSnapshot,
+    /// Incoming link activity as hosts were last told it changed: what
+    /// `device_link_activity` answers. None while pairing is off or the view
+    /// could not be read.
+    activity: Option<Vec<crate::DeviceLinkAttempt>>,
     /// When each pending link was first seen missing from its quiet device
     /// group's roster, keyed by group and slot; the settlement window counts
     /// from then. In memory, so a restart starts the window again.
@@ -170,8 +174,11 @@ pub(crate) struct DevicePairing {
 
 impl DevicePairing {
     pub(crate) fn new(inbox: Option<PairingInbox>) -> Self {
+        // A fresh pairing inbox starts without any observed attempts.
+        let activity = inbox.as_ref().map(|_| Vec::new());
         Self {
             inbox,
+            activity,
             // A failed link this device approved may still be listed: the
             // first drive after open reads the roster (mdk#3265).
             roster_changed: true,
@@ -240,7 +247,10 @@ struct Prompt {
     session_id: SessionId,
     key_package_event_id: KeyPackageEventId,
     key_package_ref: KeyPackageRef,
+    /// The sender's timestamp, capped at `received_at`. Expiry counts from it.
     requested_at: u64,
+    /// When this device read the request, by its own clock.
+    received_at: u64,
     found: Option<FoundKeyPackage>,
     stage: Stage,
     /// When `stage` last changed.
@@ -327,9 +337,10 @@ impl Stage {
 }
 
 impl AppClient {
-    pub(super) async fn device_link_live(
+    pub(crate) async fn device_link_live(
         &mut self,
         op: DeviceLinkOp,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
     ) -> Result<DeviceLinkSnapshot, AppError> {
         if !self.app.device_groups_enabled() {
             return Err(AppError::DeviceGroupRefused("pairing_unsupported"));
@@ -355,7 +366,8 @@ impl AppClient {
             DeviceLinkOp::ResetForRepair => unreachable!("handled before the pairing drive"),
         };
         // Send what the op owes even when it was refused.
-        self.drive_device_pairing_live().await;
+        self.drive_device_pairing_live(unix_now_seconds(), publish_before_outbox)
+            .await;
         result?;
         self.device_link_snapshot()
     }
@@ -434,17 +446,24 @@ impl AppClient {
         *self.device_pairing = DevicePairing::new(inbox);
         self.note_device_roster_changed();
         self.device_link_changed = true;
+        self.device_link_activity_changed = true;
+        self.mark_read_state_dirty();
         self.chat_history_imports_changed = true;
         self.refresh_device_labels(true);
         Ok(())
     }
 
-    pub(super) async fn drive_device_pairing_live(&mut self) {
-        self.drive_device_pairing_at(unix_now_seconds()).await;
+    /// [`Self::drive_device_pairing_live`] as of `now`.
+    #[cfg(test)]
+    pub(crate) async fn drive_device_pairing_at(&mut self, now: u64) {
+        self.drive_device_pairing_live(now, None).await;
     }
 
-    /// [`Self::drive_device_pairing_live`] as of `now`.
-    pub(crate) async fn drive_device_pairing_at(&mut self, now: u64) {
+    pub(super) async fn drive_device_pairing_live(
+        &mut self,
+        now: u64,
+        publish_before_outbox: Option<&mut (dyn FnMut(&mut Self) + Send)>,
+    ) {
         if !self.app.device_groups_enabled() {
             return;
         }
@@ -503,21 +522,93 @@ impl AppClient {
         self.device_pairing.prompts.retain(|prompt| {
             !prompt.stage.is_terminal() || now < prompt.updated_at.saturating_add(SESSION_TTL_SECS)
         });
+        // The incoming activity is settled here. Let the worker announce it
+        // before an external signer or relay can hold up the owed pairing
+        // messages. `DeviceLinkChanged` waits for the flush below: hosts
+        // re-read the interactive snapshot through this worker.
+        if !self.device_pairing.outbox.is_empty()
+            && let Some(publish) = publish_before_outbox
+        {
+            let view = self.device_link_snapshot();
+            self.note_device_link_activity(view.as_ref().ok());
+            publish(self);
+        }
         self.flush_pairing_outbox(now).await;
         self.note_device_link_view();
     }
 
     /// Raise `DeviceLinkChanged` when linking, as hosts would read it,
-    /// differs from what they were last told. A view that can't be read now
-    /// is compared at the next drive.
+    /// differs from what they were last told, and `DeviceLinkActivityChanged`
+    /// when the incoming activity does. A snapshot that can't be read now is
+    /// compared at the next drive, while the activity becomes unavailable.
     fn note_device_link_view(&mut self) {
-        let Ok(view) = self.device_link_snapshot() else {
+        let view = self.device_link_snapshot();
+        self.note_device_link_activity(view.as_ref().ok());
+        let Ok(view) = view else {
             return;
         };
         if view != self.device_pairing.last_view {
             self.device_pairing.last_view = view;
             self.device_link_changed = true;
         }
+    }
+
+    /// Record the incoming activity `view` shows, raising
+    /// `DeviceLinkActivityChanged` when it differs from what hosts were last
+    /// told.
+    fn note_device_link_activity(&mut self, view: Option<&DeviceLinkSnapshot>) {
+        let activity = view.map(|view| self.device_link_activity_of(view));
+        if activity != self.device_pairing.activity {
+            self.device_pairing.activity = activity;
+            self.device_link_activity_changed = true;
+            self.mark_read_state_dirty();
+        }
+    }
+
+    /// The incoming activity of `view`. A prompt another device added counts
+    /// as linked only once the device group shows the new device's first
+    /// commit, as [`Self::decide_device_links`] requires for a link this
+    /// device made; until then, or when that can't be read, it is linking.
+    fn device_link_activity_of(
+        &mut self,
+        view: &DeviceLinkSnapshot,
+    ) -> Vec<crate::DeviceLinkAttempt> {
+        let added_elsewhere = view
+            .prompts
+            .iter()
+            .any(|prompt| matches!(prompt.state, DeviceLinkPromptState::AddedElsewhere { .. }));
+        let made = if added_elsewhere {
+            self.trusted_device_roster()
+                .ok()
+                .flatten()
+                .and_then(|(group_id, roster)| {
+                    self.runtime.made_device_links(&group_id, &roster).ok()
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        view.prompts
+            .iter()
+            .map(|shown| {
+                let link_made = shown
+                    .slot_id_hex
+                    .as_deref()
+                    .and_then(|slot| device_slot(slot).ok())
+                    .is_some_and(|slot| made.contains(&slot));
+                let received_at = self
+                    .device_pairing
+                    .prompts
+                    .iter()
+                    .find(|prompt| prompt.id == shown.prompt_id)
+                    .map_or(shown.requested_at, |prompt| prompt.received_at);
+                crate::DeviceLinkAttempt {
+                    attempt_id: shown.prompt_id.clone(),
+                    received_at,
+                    state: crate::DeviceLinkAttemptState::of_prompt(&shown.state, link_made),
+                }
+            })
+            .collect()
     }
 
     async fn receive_pairing_message(&mut self, inbound: InboundPairingMessage, now: u64) {
@@ -556,6 +647,7 @@ impl AppClient {
                     key_package_event_id: request.key_package_event_id,
                     key_package_ref: request.key_package_ref.clone(),
                     requested_at: inbound.created_at.min(now),
+                    received_at: now,
                     found: None,
                     stage: Stage::Checking,
                     updated_at: now,
@@ -2274,6 +2366,11 @@ impl AppClient {
             ));
         }
         Ok(())
+    }
+
+    /// The incoming activity hosts were last told of. Reading it does no I/O.
+    pub(crate) fn device_link_activity(&self) -> Option<Vec<crate::DeviceLinkAttempt>> {
+        self.device_pairing.activity.clone()
     }
 
     // The view.

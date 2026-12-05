@@ -931,6 +931,7 @@ pub(crate) fn handle_app_runtime_event(
         // Linking a new device may have changed; the CLI does not link
         // devices.
         marmot_app::MarmotAppEvent::DeviceLinkChanged { .. } => {}
+        marmot_app::MarmotAppEvent::DeviceLinkActivityChanged { .. } => {}
         // Chat history from another device may have changed; the CLI does
         // not link devices.
         marmot_app::MarmotAppEvent::ChatHistoryImportsChanged { .. } => {}
