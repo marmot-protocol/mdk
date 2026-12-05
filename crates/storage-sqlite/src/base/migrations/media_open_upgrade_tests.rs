@@ -268,7 +268,7 @@ fn partial_upgrade_preserves_chunk_pages_and_restores_foreign_keys() {
             crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
         apply: migration_0105_file_attachment_partials::apply,
     };
-    apply_migration(&mut connection, &migration).unwrap();
+    apply_migration(&mut connection, &migration, None).unwrap();
     assert!(
         pages(&connection) <= before + 16,
         "account open duplicated partial ciphertext pages"
@@ -346,7 +346,7 @@ fn failed_parent_rebuild_rolls_back_and_restores_foreign_key_enforcement() {
             ))
         },
     };
-    assert!(apply_migration(&mut connection, &migration).is_err());
+    assert!(apply_migration(&mut connection, &migration, None).is_err());
     assert!(
         connection
             .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
@@ -709,7 +709,7 @@ fn rebuild_rejects_invalid_references_before_committing_a_ledger_row() {
             crate::base::migrations::migration_0105_file_attachment_partials::SUSPEND_FOREIGN_KEYS,
         apply: migration_0105_file_attachment_partials::apply,
     };
-    assert!(apply_migration(&mut connection, &migration).is_err());
+    assert!(apply_migration(&mut connection, &migration, None).is_err());
     assert!(
         !connection
             .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
@@ -755,7 +755,8 @@ fn unwinding_rebuild_restores_enforcement_and_rolls_back_metadata() {
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_migration(
             &mut connection,
-            &migration
+            &migration,
+            None,
         )))
         .is_err()
     );

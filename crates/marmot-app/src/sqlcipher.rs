@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -53,9 +53,9 @@ const SQLCIPHER_V2_VERDICT_CACHE_CAPACITY: usize = 256;
 /// Aggregate, privacy-safe counters for the opt-in app-performance export:
 /// every run is a raw-key recovery probe and every skip uses a cached verdict.
 /// Passphrase KDFs run only while upgrading old databases. Counts only, no keys.
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 static SQLCIPHER_MIGRATION_PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 static SQLCIPHER_MIGRATION_PROBE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Process-local cache of probe verdicts: database file -> salt whose derived
@@ -77,7 +77,7 @@ static SQLCIPHER_V2_VERDICTS: LazyLock<Mutex<SqlcipherV2VerdictCache>> =
 
 /// Aggregate probe run/skip counts since process start
 /// `(runs, skips)`, exported via the app-performance telemetry snapshot.
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 pub(crate) fn sqlcipher_migration_probe_counters() -> (u64, u64) {
     (
         SQLCIPHER_MIGRATION_PROBE_RUNS.load(Ordering::Relaxed),
@@ -87,7 +87,7 @@ pub(crate) fn sqlcipher_migration_probe_counters() -> (u64, u64) {
 
 /// Counts one probe run or skip. The app-performance recorder gets the reader first, so no
 /// snapshot misses a count.
-#[cfg(feature = "app-performance-telemetry")]
+#[cfg(any(test, feature = "app-performance-telemetry"))]
 fn count_sqlcipher_migration_probe(counter: &AtomicU64) {
     marmot_observability::hand_in_sqlcipher_probe_counters(sqlcipher_migration_probe_counters);
     counter.fetch_add(1, Ordering::Relaxed);
@@ -252,7 +252,7 @@ impl MarmotApp {
             if !sqlcipher_raw_marker_path(db_path).exists()
                 && sqlcipher_v2_verdict_cached(db_path, &salt)
             {
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
             } else {
                 if !probe_raw_sqlcipher(db_path, &raw_key)? {
@@ -299,6 +299,7 @@ impl MarmotApp {
         kind: SqlcipherDatabaseKind,
     ) -> Result<[u8; SQLCIPHER_SALT_LEN], AppError> {
         let probe = self
+            .inner
             .startup_diagnostics
             .observe(crate::NativeStartupStage::SaltRead);
         let result = self.sqlcipher_salt_observed(label, keys, db_path, kind, &probe);
@@ -344,10 +345,10 @@ impl MarmotApp {
                     && !sqlcipher_raw_marker_path(db_path).exists()
                     && sqlcipher_v2_verdict_cached(db_path, &salt)
                 {
-                    #[cfg(feature = "app-performance-telemetry")]
+                    #[cfg(any(test, feature = "app-performance-telemetry"))]
                     count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
                 } else {
-                    let observation = self.product_analytics.begin(
+                    let observation = self.inner.product_analytics.begin(
                         crate::ProductFamily::Storage,
                         "recovery",
                         crate::ProductUnit::Attempt,
@@ -393,7 +394,7 @@ impl MarmotApp {
             let legacy_key = SqlCipherKey::new(legacy_sqlcipher_key_material(label, keys, kind))?;
             let new_key =
                 SqlCipherKey::raw(*derive_sqlcipher_key_material(label, keys, &salt, kind)?);
-            let observation = self.product_analytics.begin(
+            let observation = self.inner.product_analytics.begin(
                 crate::ProductFamily::Storage,
                 "recovery",
                 crate::ProductUnit::Attempt,
@@ -479,7 +480,7 @@ fn check_raw_sqlcipher_marker(db_path: &Path) -> Result<(), AppError> {
     }
 }
 
-fn sync_sqlcipher_directory(db_path: &Path) -> Result<(), AppError> {
+pub(crate) fn sync_sqlcipher_directory(db_path: &Path) -> Result<(), AppError> {
     #[cfg(unix)]
     if let Some(parent) = db_path.parent() {
         File::open(parent)?.sync_all()?;
@@ -516,7 +517,7 @@ fn write_private_new(path: &Path, contents: &[u8]) -> Result<(), AppError> {
 
 // The publisher consumes the staging pathname on success. Never unlink it a
 // second time: after rename (or unlink), another thread can reuse that name.
-fn write_private_new_using(
+pub(crate) fn write_private_new_using(
     path: &Path,
     contents: &[u8],
     publish: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
@@ -623,7 +624,7 @@ fn probe_raw_sqlcipher(db_path: &Path, key: &SqlCipherKey) -> Result<bool, AppEr
     check_raw_sqlcipher_marker(db_path)?;
     fs_private::ensure_private_db_files(db_path)?;
     let conn = Connection::open(db_path)?;
-    #[cfg(feature = "app-performance-telemetry")]
+    #[cfg(any(test, feature = "app-performance-telemetry"))]
     count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_RUNS);
     #[cfg(test)]
     record_probe_attempt_for_test(db_path);
@@ -910,7 +911,8 @@ mod tests {
         #[cfg(feature = "product-analytics-export")]
         let app = {
             let mut configured = app;
-            configured.product_analytics = marmot_observability::test_product_collector();
+            configured.inner_mut().product_analytics =
+                marmot_observability::test_product_collector();
             configured.set_usage_diagnostics_consent(true).unwrap();
             configured
         };
@@ -964,7 +966,7 @@ mod tests {
         assert_eq!(value, "kept");
         #[cfg(feature = "product-analytics-export")]
         {
-            let rows = app.product_analytics.test_payloads();
+            let rows = app.inner.product_analytics.test_payloads();
             assert!(
                 rows.iter()
                     .any(|row| row["eventName"] == "mdk_storage_summary"
@@ -1175,15 +1177,14 @@ mod tests {
     #[test]
     fn a_counted_probe_reaches_every_performance_snapshot() {
         // The counters are process-global atomics shared with every test in this process, so
-        // compare a fresh recorder's snapshots around one count instead of exact values.
-        let skips = || {
-            crate::AppPerformanceTelemetry::default()
-                .snapshot()
-                .sqlcipher_migration_probe_skips
-        };
-        let before = skips();
+        // compare a fresh recorder's snapshots around the counts instead of exact values.
+        let snapshot = || crate::AppPerformanceTelemetry::default().snapshot();
+        let before = snapshot();
+        count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_RUNS);
         count_sqlcipher_migration_probe(&SQLCIPHER_MIGRATION_PROBE_SKIPS);
-        assert!(skips() > before);
+        let after = snapshot();
+        assert!(after.sqlcipher_migration_probe_runs > before.sqlcipher_migration_probe_runs);
+        assert!(after.sqlcipher_migration_probe_skips > before.sqlcipher_migration_probe_skips);
     }
 
     #[test]

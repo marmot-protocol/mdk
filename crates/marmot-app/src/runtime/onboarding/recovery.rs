@@ -219,7 +219,7 @@ impl AccountSetup<'_> {
             .account_home()
             .set_account_signed_out(&account.label, true)?;
         // Reaping may wait or fail before cache-drop emits its reset signal.
-        self.app().presentation_signals.catalog_changed();
+        self.app().inner.presentation_signals.catalog_changed();
         if let Some(worker) = self
             .manager
             .take_worker_locked(&account.account_id_hex)

@@ -1,6 +1,6 @@
 //! Persistent account home: local Nostr account records and signing credentials.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,8 +11,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{AccountHomeError, AccountHomeResult};
 use crate::io::{
-    read_json, read_private_json, read_private_json_bounded, validate_account_label,
-    validate_existing_account_label, write_private_bytes, write_private_json,
+    read_json, read_private_json, read_private_json_bounded, sync_directory,
+    validate_account_label, validate_existing_account_label, write_private_bytes,
+    write_private_json,
 };
 use crate::secret_store::{
     AccountSecretStore, KeychainSecretStore, LocalFileSecretStore,
@@ -40,6 +41,12 @@ const TRACE_TARGET: &str = "marmot_account::home";
 /// deliberately not under `accounts/` so account enumeration never observes a
 /// tombstone as a live record.
 const WIPE_TOMBSTONE_DIR: &str = ".wipe-tombstones";
+/// Owner-only directory under the home root storing durable cleanup journals
+/// for post-commit wipe work (named tombstones and independent secret-store
+/// credentials) when deletion fails or a wipe is interrupted before finishing.
+const PENDING_CREDENTIAL_CLEANUPS_DIR: &str = ".pending-credential-cleanups";
+const PENDING_CREDENTIAL_CLEANUP_VERSION: u32 = 1;
+const MAX_PENDING_CREDENTIAL_CLEANUP_BYTES: u64 = 16 * 1024;
 
 /// Disambiguates concurrent tombstone names within a single process.
 static TOMBSTONE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -47,21 +54,13 @@ static TOMBSTONE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Persistent home for local Nostr account records and their signing
 /// credentials.
 ///
-/// `AccountHome` is **not safe for arbitrary concurrent mutation**.
-/// Methods such as [`AccountHome::create_account`] and
-/// [`AccountHome::import_account`] perform check-then-act sequences over
-/// the filesystem and the secret store (e.g. checking
-/// [`AccountSecretStore::has_secret_for_label`] /
-/// [`AccountSecretStore::has_secret_for_account_id`] before writing a
-/// credential). Two callers racing those methods can both observe the
-/// pre-state and both proceed, which can produce duplicate writes. The
-/// duplicate-key guard in `write_signing_account_for_label` is advisory,
-/// not atomic; callers needing concurrent imports must serialize
-/// mutations externally.
-///
-/// Session credential mutations and [`AccountHome::remove_account`] share an
-/// internal mutation lock. Removals on twin records sharing a credential cannot
-/// both skip deletion and orphan it.
+/// One `AccountHome` instance and its clones serialize check-then-act
+/// filesystem and secret-store mutations through their shared internal mutation
+/// lock (including account creation/import, session credential mutations,
+/// pending-cleanup reconciliation, and [`AccountHome::remove_account`]).
+/// Independently opened `AccountHome` handles in the same process, as well as
+/// callers across separate processes, must still serialize mutations
+/// externally.
 #[derive(Clone)]
 pub struct AccountHome {
     root: PathBuf,
@@ -272,6 +271,85 @@ impl AccountSummary {
     }
 }
 
+/// Outcome returned by [`AccountHome::reconcile_pending_credential_cleanups`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingCredentialCleanupReport {
+    /// Journals whose remaining tombstones and credentials finished cleaning up.
+    pub reconciled: usize,
+    /// Journals whose cleanup could not finish yet and remain pending on disk.
+    pub pending: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PendingCredentialCleanup {
+    version: u32,
+    label: String,
+    account_id_hex: String,
+    tombstone_name: Option<String>,
+    remove_signing_secret: bool,
+    remove_external_database_secret: bool,
+}
+
+impl PendingCredentialCleanup {
+    fn has_remaining_work(&self) -> bool {
+        self.tombstone_name.is_some()
+            || self.remove_signing_secret
+            || self.remove_external_database_secret
+    }
+
+    fn is_valid(&self) -> bool {
+        self.version == PENDING_CREDENTIAL_CLEANUP_VERSION
+            && validate_existing_account_label(&self.label).is_ok()
+            && is_valid_account_id_hex(&self.account_id_hex)
+            && self
+                .tombstone_name
+                .as_deref()
+                .is_none_or(|name| validate_existing_account_label(name).is_ok())
+    }
+}
+
+#[derive(Default)]
+struct LiveAccountInventory {
+    accounts: Vec<AccountSummary>,
+    incomplete_labels: HashSet<String>,
+    incomplete_account_ids: HashSet<String>,
+}
+
+fn is_valid_account_id_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn path_present(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn scrub_tombstoned_local_secrets(tombstone: &Path, method: &'static str) {
+    let secret_path = tombstone.join(ACCOUNT_SECRET_FILE);
+    if scrub_and_remove_local_secret_file(&secret_path).is_err() {
+        tracing::warn!(
+            target: TRACE_TARGET,
+            method = method,
+            "failed to scrub tombstoned local signing secret before directory deletion"
+        );
+    }
+    let external_secret_path = tombstone.join(EXTERNAL_SQLCIPHER_SECRET_FILE);
+    if scrub_and_remove_local_secret_file(&external_secret_path).is_err() {
+        tracing::warn!(
+            target: TRACE_TARGET,
+            method = method,
+            "failed to scrub tombstoned external SQLCipher secret before directory deletion"
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct StoredKeySecurity {
     /// NIP-49 KEY_SECURITY_BYTE. 0x00 = weak/insecure (revealed/exported in
@@ -378,6 +456,7 @@ impl AccountHome {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         validate_account_label(&account.label)?;
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account.label).exists() {
             return Err(AccountHomeError::AccountExists(account.label));
         }
@@ -489,6 +568,7 @@ impl AccountHome {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         validate_existing_account_label(label)?;
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
 
         let account_id_hex = keys.public_key().to_hex();
         if self.account_record_path(label).exists() {
@@ -581,6 +661,7 @@ impl AccountHome {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         validate_account_label(&account_id_hex)?;
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
 
         if self.account_record_path(&account_id_hex).exists() {
             let account = self.account(&account_id_hex)?;
@@ -949,6 +1030,11 @@ impl AccountHome {
 
     pub fn add_public_account(&self, public_key: &str) -> AccountHomeResult<AccountSummary> {
         let account_id_hex = Self::account_id_for_public_key(public_key)?;
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account_id_hex).exists() {
             return Err(AccountHomeError::AccountExists(account_id_hex));
         }
@@ -973,6 +1059,7 @@ impl AccountHome {
             .mutation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&account_id_hex).exists() {
             let mut account = self.account(&account_id_hex)?;
             if account.local_signing {
@@ -1482,15 +1569,16 @@ impl AccountHome {
         expected: Option<&AccountSummary>,
         preserve_account_id_credential: bool,
     ) -> AccountHomeResult<()> {
-        // Hold the mutation lock across the shared-credential check and
-        // the matching `remove_secret` call so two concurrent removals on
-        // twin records cannot both observe the other as still present,
-        // both skip deletion, and orphan the shared credential. The lock
-        // also serializes the rename-to-tombstone commit point.
+        // Hold the shared handle mutation lock across reconciliation, the
+        // shared-credential check, the pre-commit journal, the rename commit
+        // point, and secret deletion. Independently opened `AccountHome`
+        // handles (in this or another process) must serialize externally so
+        // they do not reconcile a pre-commit journal before rename commits.
         let _guard = self
             .mutation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         let account = self.account(account_ref)?;
         if expected.is_some_and(|expected| expected != &account) {
             return Err(AccountHomeError::AccountExists(account.label));
@@ -1526,12 +1614,52 @@ impl AccountHome {
         // before the wipe commits so a vault failure remains actionable.
         self.remove_nip46_session_inner(&account, Nip46Removal::Recorded)?;
 
+        let live_dir = self.account_dir(&account.label);
+        let live_dir_exists = live_dir.exists();
+        let tombstone_name = self.allocate_tombstone_name(&account.label)?;
+        let mut pending = PendingCredentialCleanup {
+            version: PENDING_CREDENTIAL_CLEANUP_VERSION,
+            label: account.label.clone(),
+            account_id_hex: account.account_id_hex.clone(),
+            tombstone_name: live_dir_exists.then(|| tombstone_name.clone()),
+            remove_signing_secret,
+            remove_external_database_secret: account.external_signing,
+        };
+        if live_dir_exists {
+            fs_private::create_dir_all_private(&self.wipe_tombstones_dir())?;
+        }
+        let journal_path = if pending.has_remaining_work() {
+            fs_private::create_dir_all_private(&self.pending_credential_cleanups_dir())?;
+            // Publish the cleanup and tombstone directories in `self.root`
+            // before writing the journal or crossing the wipe commit point.
+            sync_directory(&self.root)?;
+            let path = self.pending_credential_cleanup_path(&tombstone_name);
+            write_private_json(&path, &pending)?;
+            Some(path)
+        } else {
+            if live_dir_exists {
+                sync_directory(&self.root)?;
+            }
+            None
+        };
+
         // Commit point: atomically move the live account directory into the
         // tombstone namespace. After this returns Ok the account is no longer a
         // live record and the MLS DB can never be observed half-wiped. A
         // missing directory is treated as already-removed (idempotent).
-        let live_dir = self.account_dir(&account.label);
-        let tombstone = self.move_account_dir_to_tombstone(&account.label, &live_dir)?;
+        let moved_tombstone = match self.move_account_dir_to_tombstone(&live_dir, &tombstone_name) {
+            Ok(moved) => moved,
+            Err(err) => {
+                if let Some(path) = journal_path.as_ref() {
+                    let _ = fs::remove_file(path);
+                    let _ = sync_directory(&self.pending_credential_cleanups_dir());
+                }
+                return Err(err);
+            }
+        };
+        if !moved_tombstone {
+            pending.tombstone_name = None;
+        }
 
         // The wipe already committed. Never return early from post-commit
         // cleanup failures: always attempt independent secret-store deletion,
@@ -1540,18 +1668,22 @@ impl AccountHome {
         // plaintext key material is always scrubbed and callers are never told
         // an independent credential was removed when its deletion failed.
         let mut post_commit_secret_err: Option<AccountHomeError> = None;
-        if account.external_signing
-            && let Err(err) = self
+        if pending.remove_external_database_secret {
+            match self
                 .secret_store
                 .remove_secret(&external_database_credential(&account))
-        {
-            tracing::warn!(
-                target: TRACE_TARGET,
-                method = "remove_account",
-                kind = "external_database",
-                "failed to remove independent credential after wipe commit"
-            );
-            post_commit_secret_err = Some(err);
+            {
+                Ok(()) => pending.remove_external_database_secret = false,
+                Err(err) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "remove_account",
+                        kind = "external_database",
+                        "failed to remove independent credential after wipe commit"
+                    );
+                    post_commit_secret_err = Some(err);
+                }
+            }
         }
 
         // Drop the signing secret unless a twin record still depends on a
@@ -1560,15 +1692,20 @@ impl AccountHome {
         // a no-op (NotFound -> Ok); the tombstoned secret file is scrubbed below
         // before recursive directory deletion. For the keychain store the entry
         // is independent of the directory and is removed here.
-        if remove_signing_secret && let Err(err) = self.secret_store.remove_secret(&account) {
-            tracing::warn!(
-                target: TRACE_TARGET,
-                method = "remove_account",
-                kind = "signing",
-                "failed to remove independent credential after wipe commit"
-            );
-            if post_commit_secret_err.is_none() {
-                post_commit_secret_err = Some(err);
+        if pending.remove_signing_secret {
+            match self.secret_store.remove_secret(&account) {
+                Ok(()) => pending.remove_signing_secret = false,
+                Err(err) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "remove_account",
+                        kind = "signing",
+                        "failed to remove independent credential after wipe commit"
+                    );
+                    if post_commit_secret_err.is_none() {
+                        post_commit_secret_err = Some(err);
+                    }
+                }
             }
         }
 
@@ -1576,68 +1713,297 @@ impl AccountHome {
         // tombstone with the account directory before `remove_secret` ran. Scrub
         // that file explicitly before the recursive unlink so destructive wipe
         // does not devolve to `remove_dir_all` on plaintext key material.
-        if let Some(tombstone) = tombstone.as_ref() {
-            let secret_path = tombstone.join(ACCOUNT_SECRET_FILE);
-            if scrub_and_remove_local_secret_file(&secret_path).is_err() {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "remove_account",
-                    "failed to scrub tombstoned local signing secret before directory deletion"
-                );
-            }
-            let external_secret_path = tombstone.join(EXTERNAL_SQLCIPHER_SECRET_FILE);
-            if scrub_and_remove_local_secret_file(&external_secret_path).is_err() {
-                tracing::warn!(
-                    target: TRACE_TARGET,
-                    method = "remove_account",
-                    "failed to scrub tombstoned external SQLCipher secret before directory deletion"
-                );
-            }
+        if moved_tombstone && self.delete_wipe_tombstone(&tombstone_name, "remove_account") {
+            pending.tombstone_name = None;
         }
 
-        // Best-effort deletion of the tombstoned bytes. A failure here leaves
-        // orphaned bytes outside the live `accounts/` namespace, never a
-        // partially wiped *live* account, so the wipe is still considered
-        // complete.
-        if let Some(tombstone) = tombstone
-            && let Err(err) = fs::remove_dir_all(&tombstone)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(
-                target: TRACE_TARGET,
-                method = "remove_account",
-                "failed to delete wiped account tombstone; bytes are orphaned but no live account remains"
-            );
+        if let Some(path) = journal_path.as_ref() {
+            let _ = self.finish_pending_credential_cleanup(path, &pending, "remove_account");
         }
+
         if let Some(err) = post_commit_secret_err {
             return Err(err);
         }
         Ok(())
     }
 
-    /// Atomically rename a live account directory into the tombstone namespace.
+    /// Reconcile any durable post-commit wipe work left behind when
+    /// secret-store deletion failed or a wipe crashed before completing.
     ///
-    /// Returns the tombstone path on success, or `None` if the live directory
-    /// did not exist (already removed). On any other error the live directory
-    /// is left untouched so the caller can report that the wipe never started.
-    fn move_account_dir_to_tombstone(
+    /// Safe across process restarts: named tombstones are scrubbed and deleted
+    /// without touching unrelated directories in `.wipe-tombstones`, and
+    /// credentials owned by a live account or live signing twin are never
+    /// deleted.
+    pub fn reconcile_pending_credential_cleanups(
         &self,
-        label: &str,
-        live_dir: &Path,
-    ) -> AccountHomeResult<Option<PathBuf>> {
-        if !live_dir.exists() {
-            return Ok(None);
+    ) -> AccountHomeResult<PendingCredentialCleanupReport> {
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_locked()
+    }
+
+    fn reconcile_pending_credential_cleanups_best_effort_locked(&self) {
+        if self.reconcile_pending_credential_cleanups_locked().is_err() {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "reconcile_pending_credential_cleanups_best_effort",
+                "pending credential cleanup reconciliation aborted; will retry on later mutation or startup"
+            );
         }
-        let tombstone_root = self.root.join(WIPE_TOMBSTONE_DIR);
-        fs_private::create_dir_all_private(&tombstone_root)?;
+    }
+
+    fn reconcile_pending_credential_cleanups_locked(
+        &self,
+    ) -> AccountHomeResult<PendingCredentialCleanupReport> {
+        let cleanups_dir = self.pending_credential_cleanups_dir();
+        match fs::symlink_metadata(&cleanups_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PendingCredentialCleanupReport::default());
+            }
+            Err(err) => return Err(err.into()),
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "pending credential cleanups path is not a real directory",
+                )
+                .into());
+            }
+            Ok(_) => {}
+        }
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&cleanups_dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.ends_with(".json") {
+                entries.push((name, entry));
+            }
+        }
+        if entries.is_empty() {
+            return Ok(PendingCredentialCleanupReport::default());
+        }
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let inventory = self.live_account_inventory_strict()?;
+        let mut report = PendingCredentialCleanupReport::default();
+
+        for (_, entry) in entries {
+            let is_regular_file = entry
+                .file_type()
+                .map(|file_type| file_type.is_file())
+                .unwrap_or(false);
+            if !is_regular_file {
+                tracing::warn!(
+                    target: TRACE_TARGET,
+                    method = "reconcile_pending_credential_cleanups",
+                    "skipping invalid entry in pending credential cleanup directory"
+                );
+                report.pending += 1;
+                continue;
+            }
+
+            let entry_path = entry.path();
+            let mut record = match read_private_json_bounded::<PendingCredentialCleanup>(
+                &entry_path,
+                MAX_PENDING_CREDENTIAL_CLEANUP_BYTES,
+            ) {
+                Ok(record) if record.is_valid() => record,
+                Ok(_) | Err(_) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "reconcile_pending_credential_cleanups",
+                        "skipping unreadable or invalid pending credential cleanup journal"
+                    );
+                    report.pending += 1;
+                    continue;
+                }
+            };
+
+            if let Some(tombstone_name) = record.tombstone_name.clone()
+                && self
+                    .delete_wipe_tombstone(&tombstone_name, "reconcile_pending_credential_cleanups")
+            {
+                record.tombstone_name = None;
+            }
+
+            let synthetic_summary = AccountSummary {
+                label: record.label.clone(),
+                account_id_hex: record.account_id_hex.clone(),
+                local_signing: false,
+                external_signing: false,
+                signed_out: false,
+                unlinked: false,
+            };
+            let exact_live_signing_account = inventory.accounts.iter().any(|other| {
+                other.local_signing
+                    && other.label == record.label
+                    && other.account_id_hex == record.account_id_hex
+            });
+            let live_signing_label = inventory
+                .accounts
+                .iter()
+                .any(|other| other.local_signing && other.label == record.label)
+                || inventory.incomplete_labels.contains(&record.label);
+            let live_external_label = inventory.accounts.iter().any(|other| {
+                other.external_signing && !other.local_signing && other.label == record.label
+            }) || inventory.incomplete_labels.contains(&record.label);
+            let live_signing_twin =
+                inventory.accounts.iter().any(|other| {
+                    other.local_signing && other.account_id_hex == record.account_id_hex
+                }) || inventory
+                    .incomplete_account_ids
+                    .contains(&record.account_id_hex);
+
+            if record.remove_external_database_secret {
+                if live_external_label
+                    || self
+                        .secret_store
+                        .remove_secret(&external_database_credential(&synthetic_summary))
+                        .is_ok()
+                {
+                    record.remove_external_database_secret = false;
+                } else {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = "reconcile_pending_credential_cleanups",
+                        kind = "external_database",
+                        "failed to remove independent credential during cleanup reconciliation"
+                    );
+                }
+            }
+
+            if record.remove_signing_secret {
+                let mut remove_wiped_signing_secret = || {
+                    if self.secret_store.remove_secret(&synthetic_summary).is_ok() {
+                        record.remove_signing_secret = false;
+                    } else {
+                        tracing::warn!(
+                            target: TRACE_TARGET,
+                            method = "reconcile_pending_credential_cleanups",
+                            kind = "signing",
+                            "failed to remove independent credential during cleanup reconciliation"
+                        );
+                    }
+                };
+                if exact_live_signing_account {
+                    record.remove_signing_secret = false;
+                } else if live_signing_twin || live_signing_label {
+                    // Account-id-keyed credentials are protected by a live
+                    // signing twin (same `account_id_hex`), whereas label-keyed
+                    // stores keep independent entries per label so only a live
+                    // local-signing `record.label` protects that label slot;
+                    // lookup failures retain the journal.
+                    match self
+                        .secret_store
+                        .has_secret_for_account_id(&record.account_id_hex)
+                    {
+                        Ok(true) if live_signing_twin => {
+                            record.remove_signing_secret = false;
+                        }
+                        Ok(false) if live_signing_label => {
+                            record.remove_signing_secret = false;
+                        }
+                        Ok(_) => remove_wiped_signing_secret(),
+                        Err(_) => {
+                            tracing::warn!(
+                                target: TRACE_TARGET,
+                                method = "reconcile_pending_credential_cleanups",
+                                "failed to check account-id credential during cleanup reconciliation"
+                            );
+                        }
+                    }
+                } else {
+                    remove_wiped_signing_secret();
+                }
+            }
+
+            if self.finish_pending_credential_cleanup(
+                &entry_path,
+                &record,
+                "reconcile_pending_credential_cleanups",
+            ) {
+                report.reconciled += 1;
+            } else {
+                report.pending += 1;
+            }
+        }
+
+        Ok(report)
+    }
+
+    fn live_account_inventory_strict(&self) -> AccountHomeResult<LiveAccountInventory> {
+        let dir = self.accounts_dir();
+        match fs::symlink_metadata(&dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LiveAccountInventory::default());
+            }
+            Err(err) => return Err(err.into()),
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "accounts directory path is not a real directory",
+                )
+                .into());
+            }
+            Ok(_) => {}
+        }
+
+        let mut inventory = LiveAccountInventory::default();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "account directory entry must not be a symlink",
+                )
+                .into());
+            }
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(dir_label) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "account directory name is not valid UTF-8",
+                )
+                .into());
+            };
+            let record_path = entry.path().join(ACCOUNT_RECORD_FILE);
+            if path_present(&record_path)? {
+                let account = Self::read_account_record(record_path)?;
+                if account.label != dir_label {
+                    inventory.incomplete_labels.insert(dir_label);
+                }
+                inventory.accounts.push(account);
+            } else {
+                inventory.incomplete_labels.insert(dir_label.clone());
+                if validate_existing_account_label(&dir_label).is_ok()
+                    && let Some(setup) = self.raw_account_setup_state(&dir_label)?
+                {
+                    inventory
+                        .incomplete_account_ids
+                        .insert(setup.account_id_hex);
+                }
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn allocate_tombstone_name(&self, label: &str) -> AccountHomeResult<String> {
+        let tombstone_root = self.wipe_tombstones_dir();
+        let cleanups_dir = self.pending_credential_cleanups_dir();
         for _ in 0..32 {
             let attempt = TOMBSTONE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tombstone =
-                tombstone_root.join(format!("{label}.{}.{attempt}", std::process::id()));
-            match fs::rename(live_dir, &tombstone) {
-                Ok(()) => return Ok(Some(tombstone)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err.into()),
+            let candidate = format!("{label}.{}.{attempt}", std::process::id());
+            if !path_present(&tombstone_root.join(&candidate))?
+                && !path_present(&cleanups_dir.join(format!("{candidate}.json")))?
+            {
+                return Ok(candidate);
             }
         }
         Err(std::io::Error::new(
@@ -1645,6 +2011,134 @@ impl AccountHome {
             "could not allocate unique account wipe tombstone",
         )
         .into())
+    }
+
+    /// Atomically rename a live account directory into the tombstone namespace.
+    ///
+    /// Returns `Ok(true)` on success, or `Ok(false)` if the live directory
+    /// did not exist (already removed). On any other error the live directory
+    /// is left untouched so the caller can report that the wipe never started.
+    fn move_account_dir_to_tombstone(
+        &self,
+        live_dir: &Path,
+        tombstone_name: &str,
+    ) -> AccountHomeResult<bool> {
+        let tombstone_root = self.wipe_tombstones_dir();
+        let tombstone = tombstone_root.join(tombstone_name);
+        match fs::rename(live_dir, &tombstone) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Only treat ENOENT as "already removed" when `live_dir` is
+                // absent; if `.wipe-tombstones` disappeared, leave live intact.
+                if matches!(
+                    fs::symlink_metadata(live_dir),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return Ok(false);
+                }
+                return Err(err.into());
+            }
+            Err(err) => return Err(err.into()),
+        }
+        if sync_directory(&tombstone_root).is_err() {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "move_account_dir_to_tombstone",
+                "failed to sync wipe tombstone directory after commit"
+            );
+        }
+        if let Some(accounts_dir) = live_dir.parent()
+            && sync_directory(accounts_dir).is_err()
+        {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = "move_account_dir_to_tombstone",
+                "failed to sync accounts directory after commit"
+            );
+        }
+        Ok(true)
+    }
+
+    fn delete_wipe_tombstone(&self, tombstone_name: &str, method: &'static str) -> bool {
+        let ensure_real_dir = |path: &Path| -> Option<bool> {
+            match fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(true),
+                Ok(meta) if meta.file_type().is_dir() => None,
+                Ok(_) | Err(_) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = method,
+                        "skipping unsafe or symlinked wipe tombstone during cleanup"
+                    );
+                    Some(false)
+                }
+            }
+        };
+
+        let tombstone_root = self.wipe_tombstones_dir();
+        if let Some(done) = ensure_real_dir(&tombstone_root) {
+            return done;
+        }
+        let tombstone_path = tombstone_root.join(tombstone_name);
+        match ensure_real_dir(&tombstone_path) {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                scrub_tombstoned_local_secrets(&tombstone_path, method);
+                match fs::remove_dir_all(&tombstone_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            target: TRACE_TARGET,
+                            method = method,
+                            "failed to delete wiped account tombstone; bytes are orphaned but no live account remains"
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        if sync_directory(&tombstone_root).is_err() {
+            tracing::warn!(
+                target: TRACE_TARGET,
+                method = method,
+                "failed to sync wipe tombstone directory after deletion"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn finish_pending_credential_cleanup(
+        &self,
+        path: &Path,
+        pending: &PendingCredentialCleanup,
+        method: &'static str,
+    ) -> bool {
+        if !pending.has_remaining_work() {
+            match fs::remove_file(path) {
+                Ok(()) => {
+                    let _ = sync_directory(&self.pending_credential_cleanups_dir());
+                    return true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => {
+                    tracing::warn!(
+                        target: TRACE_TARGET,
+                        method = method,
+                        "failed to remove completed pending credential cleanup journal"
+                    );
+                    return false;
+                }
+            }
+        }
+        // Keep the initial journal immutable on disk until every remaining step
+        // completes: tombstone scrub and secret-store removal are idempotent and
+        // live-account ownership checks protect active credentials, whereas
+        // rewriting an existing journal in place on Windows uses a `.old.`
+        // two-step rename whose crash window could hide the journal from startup.
+        false
     }
 
     /// Account-id-keyed stores hold one credential per account id, so records
@@ -1772,16 +2266,17 @@ impl AccountHome {
     ) -> AccountHomeResult<AccountSummary> {
         let label = label.to_owned();
         validate_account_label(&label)?;
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reconcile_pending_credential_cleanups_best_effort_locked();
         if self.account_record_path(&label).exists()
             || self.secret_store.has_secret_for_label(&label)?
         {
             return Err(AccountHomeError::AccountExists(label));
         }
         let account_id_hex = keys.public_key().to_hex();
-        // NOTE: this check-then-write is advisory. Concurrent callers can
-        // both observe an empty store and both proceed. See the `AccountHome`
-        // type-level docs; callers needing concurrent imports must serialize
-        // externally.
         if self
             .secret_store
             .has_secret_for_account_id(&account_id_hex)?
@@ -1852,6 +2347,19 @@ impl AccountHome {
 
     fn accounts_dir(&self) -> PathBuf {
         self.root.join("accounts")
+    }
+
+    fn wipe_tombstones_dir(&self) -> PathBuf {
+        self.root.join(WIPE_TOMBSTONE_DIR)
+    }
+
+    fn pending_credential_cleanups_dir(&self) -> PathBuf {
+        self.root.join(PENDING_CREDENTIAL_CLEANUPS_DIR)
+    }
+
+    fn pending_credential_cleanup_path(&self, tombstone_name: &str) -> PathBuf {
+        self.pending_credential_cleanups_dir()
+            .join(format!("{tombstone_name}.json"))
     }
 
     fn account_record_path(&self, label: &str) -> PathBuf {

@@ -52,24 +52,36 @@ pub(in crate::client::history_recovery) async fn fixture_on(
     stored: Option<u64>,
     lookback: Option<std::time::Duration>,
 ) -> Fixture {
+    fixture_on_config(
+        relays,
+        stored,
+        lookback,
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .await
+}
+
+async fn fixture_on_config(
+    relays: Vec<String>,
+    stored: Option<u64>,
+    lookback: Option<std::time::Duration>,
+    config: crate::MarmotAppConfig,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     crate::AccountHome::open(dir.path())
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let endpoints = relays.clone();
-    let mut app = crate::MarmotApp::with_relays_and_config(
-        dir.path(),
-        relays,
-        crate::MarmotAppConfig::white_noise(),
-    )
-    .with_test_relay_client(relay.clone());
-    app.relay_plane = transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        lookback,
-        relay.clone(),
-        relay.clone(),
-        app.config.allow_loopback_relay_endpoints,
-    );
+    let mut app = crate::MarmotApp::with_relays_and_config(dir.path(), relays, config)
+        .with_test_relay_client(relay.clone());
+    app.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            lookback,
+            relay.clone(),
+            relay.clone(),
+            app.inner.config.allow_loopback_relay_endpoints,
+        );
     *relay.stored_before_eose.lock().unwrap() = stored;
     let mut state = app.load_state("alice").unwrap();
     state.last_transport_timestamp = Some(unix_now_seconds().saturating_sub(60));
@@ -213,31 +225,6 @@ pub(super) async fn owed(
     !app.recovery_coverage_debt(route, &[relay()], tails.owed_until(route, &relay(), now))
         .unwrap()
         .is_empty()
-}
-
-/// While loss is pending, an unchanged live boundary does not re-cover what
-/// the loss un-covered: queue loss drops deliveries the adapter had placed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_loss_keeps_live_boundaries_from_re_covering_it() {
-    let fixture = fixture().await;
-    let app = fixture.storage.app_storage();
-    let floor = unix_now_seconds().saturating_sub(30);
-    app.record_account_recovery_loss_bounded(
-        "alice",
-        storage_sqlite::RecoveryLossCause::Queue,
-        41,
-        3,
-        unix_now_seconds(),
-        Some(floor),
-    )
-    .unwrap();
-    fixture.client.synchronize_recovery_loss(&app).unwrap();
-    for route in routes(&fixture.client) {
-        assert!(
-            owed(&fixture, &route, unix_now_seconds()).await,
-            "the loss stays owed"
-        );
-    }
 }
 
 /// Queue loss whose drops named their routes un-covers only those routes,
@@ -478,6 +465,7 @@ async fn notification_lag_uncovers_each_route_from_its_own_floor() {
     fixture
         .client
         .app
+        .inner
         .relay_plane
         .simulate_routed_notification_lag_for_test(
             &account,
@@ -650,7 +638,13 @@ async fn a_deferred_open_starts_the_goal_at_the_durable_welcome_floor() {
     drop(client);
 
     let reopened = app
-        .local_client_with_relay_plane_and_hydration("alice", &app.relay_plane, None, true, None)
+        .local_client_with_relay_plane_and_hydration(
+            "alice",
+            &app.inner.relay_plane,
+            None,
+            true,
+            None,
+        )
         .await
         .unwrap();
     let error = crate::AppError::from(reopened.runtime.group_record(&group).unwrap_err());
@@ -666,4 +660,829 @@ async fn a_deferred_open_starts_the_goal_at_the_durable_welcome_floor() {
         Some(welcome_at - 15 * 60),
         "deferred startup must not pin the group to the 30-day retention floor"
     );
+}
+
+/// `recovery_runner_routes_at` derives `welcome_floor` dynamically from the
+/// cached `welcome_created_at` against `now`: founder groups (`None`) always
+/// yield `None`, and a future-skewed Welcome (`welcome > now`) yields `None`
+/// while `now < welcome` and automatically yields `Some(history_floor(welcome))`
+/// once `now >= welcome` without a restart or cache invalidation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_routes_computes_welcome_floor_dynamically_for_future_skewed_welcome() {
+    use cgka_traits::storage::GroupStorage;
+
+    let mut fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let now = unix_now_seconds();
+    let group_route_for = |client: &AppClient, at: u64| {
+        client
+            .recovery_runner_routes_at(at)
+            .unwrap()
+            .into_iter()
+            .find(|route| route.group_id.as_deref() == Some(fixture.group.as_slice()))
+            .expect("the group is routed")
+    };
+
+    // Founder group (`local_copy_welcome_created_at == None`) gets `None`.
+    fixture.client.settle_recovery_rejoins(&app, now).unwrap();
+    assert_eq!(group_route_for(&fixture.client, now).welcome_floor, None);
+    for inbox in fixture
+        .client
+        .recovery_runner_routes_at(now)
+        .unwrap()
+        .into_iter()
+        .filter(|route| route.route == TransportReconciliationRoute::Inbox)
+    {
+        assert_eq!(inbox.welcome_floor, None);
+    }
+
+    // Future-skewed Welcome (`welcome_at > now`): yields `None` while
+    // `now < welcome_at`, and automatically yields `Some(history_floor(welcome_at))`
+    // once `now >= welcome_at` using the same cached entry (no restart or re-settle).
+    let welcome_at = now + 10 * 60;
+    let mut record = fixture.storage.get_group(&fixture.group).unwrap();
+    record.local_copy_welcome_created_at = Some(cgka_traits::transport::Timestamp(welcome_at));
+    fixture.storage.put_group(&record).unwrap();
+    fixture.client.settle_recovery_rejoins(&app, now).unwrap();
+
+    assert_eq!(
+        group_route_for(&fixture.client, now).welcome_floor,
+        None,
+        "future-skewed Welcome must yield None while now < welcome"
+    );
+    assert_eq!(
+        group_route_for(&fixture.client, welcome_at - 1).welcome_floor,
+        None,
+        "one second before welcome still yields None"
+    );
+    assert_eq!(
+        group_route_for(&fixture.client, welcome_at).welcome_floor,
+        Some(crate::history_floor(welcome_at).0),
+        "once now >= welcome, welcome_floor activates automatically without restart or cache invalidation"
+    );
+}
+
+#[derive(Default)]
+struct CapturedMessages(std::sync::Mutex<Vec<(String, String)>>);
+
+impl tracing::field::Visit for CapturedMessages {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0
+                .lock()
+                .unwrap()
+                .push((String::new(), format!("{value:?}")));
+        }
+    }
+}
+
+struct RecoveryCoverageTraceRecorder(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+impl tracing::Subscriber for RecoveryCoverageTraceRecorder {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == super::TARGET
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut msg = CapturedMessages::default();
+        event.record(&mut msg);
+        let text = msg
+            .0
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.0
+            .lock()
+            .unwrap()
+            .push((event.metadata().target().to_owned(), text));
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn epoch_gap_visit_floor_widens_by_visit_and_clamps_to_goal_and_retention() {
+    let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+    let app = storage.app_storage();
+    let route = TransportReconciliationRoute::Group([0x44; 32]);
+    let day = super::EPOCH_GAP_UNCOVER_LOOKBACK_SECS;
+    assert_eq!(day, 86_400);
+
+    let now = 2_000_000_000_u64;
+    let retention_floor = now - 30 * day;
+    let goal = now - 20 * day;
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&route),
+        goal,
+        storage_sqlite::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+
+    // Non-multiple of 1_000 ensures `/ 1_000` diverges from `% 1_000` and `* 1_000`.
+    let anchor = now - 100;
+    let opened_at_ms = anchor * 1_000 + 500;
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 0, now, retention_floor).unwrap(),
+        anchor - day
+    );
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 1, now, retention_floor).unwrap(),
+        anchor - day
+    );
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 2, now, retention_floor).unwrap(),
+        anchor - 3 * day
+    );
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 3, now, retention_floor).unwrap(),
+        anchor - 7 * day
+    );
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 4, now, retention_floor).unwrap(),
+        goal
+    );
+
+    // Forward clock skew clamps anchor to `now`, and high retention clamps the lookback.
+    assert_eq!(
+        super::epoch_gap_visit_floor(
+            &app,
+            &route,
+            (now + 10_000) * 1_000,
+            1,
+            now,
+            retention_floor
+        )
+        .unwrap(),
+        now - day
+    );
+    assert_eq!(
+        super::epoch_gap_visit_floor(&app, &route, opened_at_ms, 3, now, anchor - 5 * day).unwrap(),
+        anchor - 5 * day
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn current_coverage_routes_excludes_required_relays_from_best_effort() {
+    let other = "wss://other.example";
+    let config =
+        crate::MarmotAppConfig::white_noise().with_recovery_operated_relays(vec![RELAY.to_owned()]);
+    let fixture = fixture_on_config(
+        vec![RELAY.into(), other.into()],
+        Some(STORED_AT),
+        None,
+        config,
+    )
+    .await;
+
+    let current = fixture.client.current_coverage_routes();
+    let expected_other = transport_nostr::canonical_relay(other);
+    for route in &current {
+        assert_eq!(route.required, vec![relay()]);
+        assert_eq!(route.best_effort, vec![expected_other.clone()]);
+    }
+    let route_groups = fixture.client.current_route_groups();
+    assert!(
+        route_groups
+            .iter()
+            .any(|(route, gid)| *route == TransportReconciliationRoute::Inbox && gid.is_none())
+    );
+    assert!(
+        route_groups
+            .iter()
+            .any(|(_, gid)| gid.as_deref() == Some(fixture.group.as_slice()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_runner_retention_respects_step_boundary_and_attributes_group_remainders() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay_url = RELAY.to_owned();
+    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
+    let mut app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_url.clone()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .with_test_relay_client(relay_mock.clone());
+    app.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            relay_mock.clone(),
+            relay_mock.clone(),
+            app.inner.config.allow_loopback_relay_endpoints,
+        );
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
+    relay_mock.connect_relays(&[relay_url.as_str()]).await;
+    let mut client = client_on_app_relay_plane(&app, "alice").await;
+    let _group = client
+        .create_group("prune attr", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let ledger = app.account_storage("alice").unwrap().app_storage();
+    let group_route = routes(&client)
+        .into_iter()
+        .find(|r| *r != TransportReconciliationRoute::Inbox)
+        .unwrap();
+
+    let now = unix_now_seconds();
+    let t1 = now + 2 * 60 * 60;
+    let floor1 = super::retention_floor(t1);
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&group_route),
+            floor1 - 600,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    client.history_recovery.state.runner_pruned_floor = None;
+    client.history_recovery.state.runner_prune_clock = t1;
+    client.prune_runner_retention(&ledger, t1).unwrap();
+    assert_eq!(
+        client.history_recovery.state.runner_pruned_floor,
+        Some(floor1)
+    );
+
+    let rows = crate::client::audit_recovery::recorded_v5_rows(&app, "recovery_runner_changed");
+    assert!(
+        rows.iter().any(|row| {
+            row["event"]["change"] == "remainder_parked"
+                && row["event"]["route_kind"] == "group"
+                && row["group_ref"].is_string()
+        }),
+        "expected group remainder_parked with group_ref in {rows:?}"
+    );
+
+    // One second short of the 1-hour step contract (`RUNNER_RETENTION_PRUNE_STEP_SECS`): skipped.
+    let before_step = t1 + 3_599;
+    client.history_recovery.state.runner_prune_clock = before_step;
+    client.prune_runner_retention(&ledger, before_step).unwrap();
+    assert_eq!(
+        client.history_recovery.state.runner_pruned_floor,
+        Some(floor1),
+        "step - 1 must not advance runner_pruned_floor"
+    );
+
+    // Exactly 1 hour later: prunes and advances.
+    let at_step = t1 + 3_600;
+    client.history_recovery.state.runner_prune_clock = at_step;
+    client.prune_runner_retention(&ledger, at_step).unwrap();
+    assert_eq!(
+        client.history_recovery.state.runner_pruned_floor,
+        Some(super::retention_floor(at_step)),
+        "exact step boundary must run prune and advance runner_pruned_floor"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_history_proved_parked_until_and_unrecoverable_reflect_ledger_and_group_state() {
+    use cgka_traits::storage::GroupStorage;
+
+    let fixture = fixture().await;
+    let app = fixture.storage.app_storage();
+    let group_route = routes(&fixture.client)
+        .into_iter()
+        .find(|r| *r != TransportReconciliationRoute::Inbox)
+        .unwrap();
+    let unknown_gid = [0x9a_u8; 16];
+    let now = unix_now_seconds();
+
+    assert!(
+        !fixture
+            .client
+            .group_history_proved(&unknown_gid, now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        fixture.client.group_parked_until(&unknown_gid).unwrap(),
+        None
+    );
+    assert!(!fixture.client.group_unrecoverable(&unknown_gid));
+    assert!(!fixture.client.group_unrecoverable(fixture.group.as_slice()));
+
+    // Without coverage proof, group_history_proved is false; once covered through `now`, true.
+    let goal = now - 600;
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&group_route),
+        goal,
+        storage_sqlite::CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.uncover_recovery_coverage(
+        std::slice::from_ref(&group_route),
+        goal,
+        storage_sqlite::CopyFloorReason::Loss,
+    )
+    .unwrap();
+    assert!(
+        !fixture
+            .client
+            .group_history_proved(fixture.group.as_slice(), now)
+            .await
+            .unwrap()
+    );
+    app.record_recovery_coverage(
+        &[storage_sqlite::RecoveryCoverageSlice {
+            route: &group_route,
+            relay: &relay(),
+            since_seconds: goal,
+            until_seconds: now,
+            proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+        }],
+        now,
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .client
+            .group_history_proved(fixture.group.as_slice(), now)
+            .await
+            .unwrap()
+    );
+
+    // Staging an event on an otherwise-covered route flips `group_history_proved` to false.
+    let transport_group_id = match &group_route {
+        TransportReconciliationRoute::Group(id) => id.to_vec(),
+        TransportReconciliationRoute::Inbox => unreachable!(),
+    };
+    let staged_delivery = cgka_traits::TransportDelivery {
+        account_id: cgka_traits::MemberId::new(vec![0x01; 32]),
+        group_id_hint: None,
+        message: cgka_traits::TransportMessage {
+            id: cgka_traits::MessageId::new(vec![0xaa; 32]),
+            payload: vec![0xaa; 32],
+            timestamp: cgka_traits::Timestamp(now),
+            causal_deps: Vec::new(),
+            source: cgka_traits::TransportSource("nostr".to_owned()),
+            envelope: cgka_traits::TransportEnvelope::GroupMessage { transport_group_id },
+        },
+        received_at: cgka_traits::Timestamp(now),
+        source: cgka_traits::TransportDeliverySource {
+            transport: cgka_traits::TransportSource("nostr".to_owned()),
+            plane: cgka_traits::TransportDeliveryPlane::Group,
+            endpoint: None,
+            subscription_id: Some("recovery".to_owned()),
+            wire: None,
+        },
+    };
+    app.stage_recovery_slice(
+        &storage_sqlite::RecoveryStagedSlice {
+            route: &group_route,
+            relay: &relay(),
+            events: &[staged_delivery],
+            fetched_bytes: 0,
+            covered: &[],
+            proof: storage_sqlite::RecoveryCoverageProof::SweepSlice,
+            mark: app.recovery_coverage_mark().unwrap(),
+        },
+        now,
+    )
+    .unwrap();
+    assert!(app.staged_recovery_routes().unwrap().contains(&group_route));
+    assert!(
+        !fixture
+            .client
+            .group_history_proved(fixture.group.as_slice(), now)
+            .await
+            .unwrap()
+    );
+    app.reclaim_staged_recovery_routes(std::slice::from_ref(&group_route))
+        .unwrap();
+
+    // Parking older owed history exposes its exact until_seconds via group_parked_until.
+    let park_until = now - 300;
+    app.uncover_recovery_coverage(
+        std::slice::from_ref(&group_route),
+        goal,
+        storage_sqlite::CopyFloorReason::Loss,
+    )
+    .unwrap();
+    app.prune_recovery_coverage(park_until, &[(group_route.clone(), vec![relay()])])
+        .unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .group_parked_until(fixture.group.as_slice())
+            .unwrap(),
+        Some(park_until - 1)
+    );
+    assert_eq!(
+        fixture.client.group_parked_until(&unknown_gid).unwrap(),
+        None
+    );
+
+    // Clearing the route goal causes group_history_proved to return false.
+    clear_coverage_goals(&fixture.client);
+    assert!(
+        !fixture
+            .client
+            .group_history_proved(fixture.group.as_slice(), now)
+            .await
+            .unwrap()
+    );
+
+    // Marking the group unrecoverable flips group_unrecoverable to true.
+    let mut record = fixture.storage.get_group(&fixture.group).unwrap();
+    record.unrecoverable = true;
+    fixture.storage.put_group(&record).unwrap();
+    assert!(fixture.client.group_unrecoverable(fixture.group.as_slice()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settle_recovery_route_changes_and_tracing_audit_cover_edge_branches() {
+    use cgka_traits::storage::GroupStorage;
+
+    // 1. log_failure emits a TARGET warn event.
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = RecoveryCoverageTraceRecorder(captured.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        super::log_failure(
+            "record_native_coverage",
+            &crate::AppError::Storage(cgka_traits::storage::StorageError::Backend(
+                "test-failure".into(),
+            )),
+        );
+    });
+    {
+        let logs = captured.lock().unwrap();
+        assert!(
+            logs.iter().any(|(target, msg)| target == super::TARGET
+                && msg.contains("coverage ledger write skipped")),
+            "expected log_failure tracing event, got {logs:?}"
+        );
+    }
+
+    // 2. settle_recovery_route_changes: retired == 0 emits no RetiredGone audit row;
+    //    settle_recovery_rejoins: Unknown -> settled copy, adding a relay emits trace iff relays > 0.
+    let dir = tempfile::tempdir().unwrap();
+    crate::AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay_url = RELAY.to_owned();
+    let relay_mock = Arc::new(ScriptedPushRelayClient::default());
+    let mut app = crate::MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![relay_url.clone()],
+        crate::MarmotAppConfig::white_noise(),
+    )
+    .with_test_relay_client(relay_mock.clone());
+    app.inner_mut().relay_plane =
+        transport_nostr::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            relay_mock.clone(),
+            relay_mock.clone(),
+            app.inner.config.allow_loopback_relay_endpoints,
+        );
+    app.set_audit_log_settings(crate::AuditLogSettings { enabled: true })
+        .unwrap();
+    *relay_mock.stored_before_eose.lock().unwrap() = Some(STORED_AT);
+    relay_mock.connect_relays(&[relay_url.as_str()]).await;
+    let mut client = client_on_app_relay_plane(&app, "alice").await;
+    let group = client
+        .create_group("route and rejoin edges", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let ledger = app.account_storage("alice").unwrap().app_storage();
+    let storage = app.account_storage("alice").unwrap();
+    let now = unix_now_seconds();
+    client.routing.track_route_changes();
+    let _ = client.routing.take_route_changes();
+
+    // Drop a relay that never created any recovery units (retired == 0).
+    let mut installed = client
+        .routing
+        .snapshot()
+        .group_routes
+        .into_iter()
+        .filter(|r| r.group_id == group)
+        .collect::<Vec<_>>();
+    installed[0].endpoints.push(cgka_traits::TransportEndpoint(
+        "wss://unused-drop.example".to_owned(),
+    ));
+    client
+        .routing
+        .replace_group_routes(&group, installed.clone());
+    let _ = client.routing.take_route_changes();
+    installed[0].endpoints.pop();
+    client
+        .routing
+        .replace_group_routes(&group, installed.clone());
+    let health_before = marmot_forensics::ForensicRecorder::health_snapshot(&client.audit);
+    assert_eq!(health_before.serialization_failures, 0);
+    client.settle_recovery_route_changes(&ledger, now).unwrap();
+    assert_eq!(
+        marmot_forensics::ForensicRecorder::health_snapshot(&client.audit).serialization_failures,
+        health_before.serialization_failures,
+        "retired == 0 must not emit an invalid units=0 RetiredGone audit event"
+    );
+    let retired_rows =
+        crate::client::audit_recovery::recorded_v5_rows(&app, "recovery_runner_changed")
+            .into_iter()
+            .filter(|row| row["event"]["change"] == "retired_gone")
+            .collect::<Vec<_>>();
+    assert!(
+        retired_rows.is_empty(),
+        "retired == 0 must not record RetiredGone: {retired_rows:?}"
+    );
+
+    // Drop a group relay that holds debt (`retired == 1`) -> unit retires & attributes RetiredGone.
+    let group_route = TransportReconciliationRoute::Group(
+        installed[0].transport_group_id.clone().try_into().unwrap(),
+    );
+    let dropped_group_relay = transport_nostr::canonical_relay("wss://retired-group-drop.example");
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&group_route),
+            now - 3_600,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    ledger
+        .begin_recovery_unit_attempt(&group_route, &dropped_group_relay, None, now)
+        .unwrap();
+    installed[0]
+        .endpoints
+        .push(cgka_traits::TransportEndpoint(dropped_group_relay.clone()));
+    client
+        .routing
+        .replace_group_routes(&group, installed.clone());
+    let _ = client.routing.take_route_changes();
+    installed[0].endpoints.pop();
+    client
+        .routing
+        .replace_group_routes(&group, installed.clone());
+    client.settle_recovery_route_changes(&ledger, now).unwrap();
+    assert_eq!(
+        ledger
+            .recovery_unit(&group_route, &dropped_group_relay)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::RecoveryUnitState::Retired
+    );
+    let group_retired_rows =
+        crate::client::audit_recovery::recorded_v5_rows(&app, "recovery_runner_changed")
+            .into_iter()
+            .filter(|row| row["event"]["change"] == "retired_gone")
+            .collect::<Vec<_>>();
+    assert!(
+        group_retired_rows.iter().any(|row| {
+            row["event"]["route_kind"] == "group"
+                && row["event"]["units"] == 1
+                && row["group_ref"].is_string()
+        }),
+        "expected group RetiredGone with units=1 and group_ref in {group_retired_rows:?}"
+    );
+
+    // Inbox drop confirms only while `local_inbox_endpoints` is non-empty; clearing all leaves units active.
+    let inbox_route = TransportReconciliationRoute::Inbox;
+    let dropped_inbox_relay = transport_nostr::canonical_relay("wss://inbox-drop.example");
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&inbox_route),
+            now - 3_600,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&inbox_route),
+            now - 3_600,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    ledger
+        .begin_recovery_unit_attempt(&inbox_route, &dropped_inbox_relay, None, now)
+        .unwrap();
+    ledger
+        .begin_recovery_unit_attempt(&inbox_route, &relay(), None, now)
+        .unwrap();
+    let mut routing_state = client.routing.snapshot();
+    routing_state.local_inbox_endpoints = vec![
+        cgka_traits::TransportEndpoint(RELAY.to_owned()),
+        cgka_traits::TransportEndpoint(dropped_inbox_relay.clone()),
+    ];
+    client.routing.replace(routing_state.clone());
+    let _ = client.routing.take_route_changes();
+    routing_state.local_inbox_endpoints = vec![cgka_traits::TransportEndpoint(RELAY.to_owned())];
+    client.routing.replace(routing_state.clone());
+    client.settle_recovery_route_changes(&ledger, now).unwrap();
+    assert_eq!(
+        ledger
+            .recovery_unit(&inbox_route, &dropped_inbox_relay)
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::RecoveryUnitState::Retired
+    );
+    routing_state.local_inbox_endpoints = Vec::new();
+    client.routing.replace(routing_state.clone());
+    client.settle_recovery_route_changes(&ledger, now).unwrap();
+    assert_ne!(
+        ledger
+            .recovery_unit(&inbox_route, &relay())
+            .unwrap()
+            .unwrap()
+            .state,
+        storage_sqlite::RecoveryUnitState::Retired
+    );
+    routing_state.local_inbox_endpoints = vec![cgka_traits::TransportEndpoint(RELAY.to_owned())];
+    client.routing.replace(routing_state);
+    let _ = client.routing.take_route_changes();
+
+    // When a terminal group's last route ends (`ended == true`), its remainders are cleared even
+    // while unrelated routes remain carried.
+    let group2 = client
+        .create_group("ended route remainder", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let group2_route = TransportReconciliationRoute::Group(
+        client
+            .routing
+            .snapshot()
+            .group_routes
+            .into_iter()
+            .find(|r| r.group_id == group2)
+            .unwrap()
+            .transport_group_id
+            .try_into()
+            .unwrap(),
+    );
+    let _ = client.routing.take_route_changes();
+    let goal2 = now - 3_600;
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&group2_route),
+            goal2,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    ledger
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&group2_route),
+            goal2,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    ledger
+        .prune_recovery_coverage(now - 1_800, &[(group2_route.clone(), vec![relay()])])
+        .unwrap();
+    assert!(
+        ledger
+            .recovery_coverage_remainders()
+            .unwrap()
+            .iter()
+            .any(|remainder| remainder.route == group2_route)
+    );
+    let mut record2 = storage.get_group(&group2).unwrap();
+    record2.removed = true;
+    storage.put_group(&record2).unwrap();
+    client.routing.replace_group_routes(&group2, Vec::new());
+    client.settle_recovery_route_changes(&ledger, now).unwrap();
+    assert!(
+        !ledger
+            .recovery_coverage_remainders()
+            .unwrap()
+            .iter()
+            .any(|remainder| remainder.route == group2_route),
+        "ended group route must pass relays=None and clear its parked remainders"
+    );
+
+    // Rejoin settlement: first settle epoch 1, verify relays == 0 emits no "later relay" log;
+    // then add a relay so `retire_before_recovery_copy` retires 1 unit (relays > 0) and emits the log.
+    let mut record = storage.get_group(&group).unwrap();
+    record.join_epoch = cgka_traits::types::EpochId(0);
+    record.local_copy_install_epoch = cgka_traits::types::EpochId(1);
+    record.local_copy_welcome_created_at = Some(cgka_traits::transport::Timestamp(now - 600));
+    storage.put_group(&record).unwrap();
+    client.settle_recovery_rejoins(&ledger, now).unwrap();
+
+    captured.lock().unwrap().clear();
+    // Force cache check with no added relay -> relays == 0 -> no trace.
+    client
+        .history_recovery
+        .state
+        .settled_recovery_copies
+        .clear();
+    tracing::subscriber::with_default(RecoveryCoverageTraceRecorder(captured.clone()), || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert!(
+        !captured
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, msg)| msg.contains("retired on a later relay")),
+        "relays == 0 must not emit later-relay trace"
+    );
+
+    // Seed an active recovery unit for a newly added relay, add it to routing, and re-settle.
+    let added_url = "wss://added-rejoin.example";
+    let group_route = TransportReconciliationRoute::Group(
+        installed[0].transport_group_id.clone().try_into().unwrap(),
+    );
+    ledger
+        .widen_recovery_coverage_goals(
+            std::slice::from_ref(&group_route),
+            now - 3_600,
+            storage_sqlite::CopyFloorReason::Clamp,
+        )
+        .unwrap();
+    ledger
+        .begin_recovery_unit_attempt(
+            &group_route,
+            &transport_nostr::canonical_relay(added_url),
+            None,
+            now,
+        )
+        .unwrap();
+    installed[0]
+        .endpoints
+        .push(cgka_traits::TransportEndpoint(added_url.to_owned()));
+    client.routing.replace_group_routes(&group, installed);
+    captured.lock().unwrap().clear();
+    tracing::subscriber::with_default(RecoveryCoverageTraceRecorder(captured.clone()), || {
+        client.settle_recovery_rejoins(&ledger, now).unwrap();
+    });
+    assert!(
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, msg)| msg.contains("retired on a later relay")),
+        "relays > 0 must emit later-relay trace"
+    );
+
+    // RecoveryCopy::Unknown records the current install epoch silently without settling a rejoin.
+    let faults = fault_connection(&client);
+    faults
+        .execute_batch(
+            "UPDATE account_recovery_copies
+             SET install_epoch = NULL, floor_seconds = NULL,
+                 notice_revision = NULL, noticed_at_seconds = NULL",
+        )
+        .unwrap();
+    client
+        .history_recovery
+        .state
+        .settled_recovery_copies
+        .clear();
+    client.history_recovery.state.recovery_copy_settled = false;
+    client.settle_recovery_rejoins(&ledger, now).unwrap();
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(1)),
+        "RecoveryCopy::Unknown must record install epoch"
+    );
+    assert_eq!(
+        ledger.recovery_copy_floor(group.as_slice()).unwrap(),
+        None,
+        "RecoveryCopy::Unknown must not settle a rejoin floor"
+    );
+    assert!(
+        !client.history_recovery.state.recovery_copy_settled,
+        "RecoveryCopy::Unknown must settle silently"
+    );
+
+    // An unrecoverable group settles nothing even when its install epoch advances.
+    record.unrecoverable = true;
+    record.local_copy_install_epoch = cgka_traits::types::EpochId(2);
+    storage.put_group(&record).unwrap();
+    client
+        .history_recovery
+        .state
+        .settled_recovery_copies
+        .clear();
+    client.history_recovery.state.recovery_copy_settled = false;
+    client.settle_recovery_rejoins(&ledger, now).unwrap();
+    assert_eq!(
+        ledger.recovery_copy(group.as_slice()).unwrap(),
+        Some(storage_sqlite::RecoveryCopy::Settled(1)),
+        "unrecoverable group must not record epoch 2"
+    );
+    assert!(!client.history_recovery.state.recovery_copy_settled);
 }

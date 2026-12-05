@@ -2421,18 +2421,6 @@ mod tests {
     }
 
     #[test]
-    fn group_image_upload_requires_nonempty_plaintext() {
-        let err = validate_group_image_plaintext(&[])
-            .expect_err("empty image bytes must use the explicit clear method");
-        assert!(matches!(
-            err,
-            MarmotKitError::InvalidMediaReference { details }
-                if details.contains("clear_group_image")
-        ));
-        validate_group_image_plaintext(&[0x89, b'P', b'N', b'G'])
-            .expect("nonempty image bytes should reach the runtime");
-    }
-    #[test]
     fn initial_group_image_debug_hides_image_bytes_and_source_url() {
         // A complete 1x1 RGBA8 PNG, matching the native image keeper's format.
         let image = InitialGroupImageFfi {

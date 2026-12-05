@@ -7,18 +7,19 @@ engine, storage, adapter, or peeler internals. File coverage is summarized in
 
 ## Runtime tests
 
-`runtime.rs` drives `AccountDeviceRuntime` over a real session and a scripted transport; the files under `runtime/` are
-pulled into that one binary with `include!`. They set up scenarios through the session accessors that the
-`test-support` feature exposes, which this crate enables for its own tests as a dev-dependency.
+The test files are modules of one `session` harness (`session/main.rs`); shared helpers stay in `support/`.
+`session/runtime.rs` drives `AccountDeviceRuntime` over a real session and a scripted transport; the files under
+`session/runtime/` are pulled into that module with `include!`. They set up scenarios through the session accessors
+that the `test-support` feature exposes, which this crate enables for its own tests as a dev-dependency.
 
 ## Nostr stack harness
 
 `support/nostr_stack.rs` is a no-network harness: the real `NostrTransportAdapter` and `NostrMlsPeeler` with relay
 sockets replaced by an in-memory `NostrRelayClient`. Use it for production-shaped session/adapter/peeler behavior:
-publish ack/fail lifecycle, inbox and group subscription routing, NIP-59 Welcome delivery, kind `445` group delivery,
-and duplicate, dropped, or reordered relay deliveries.
+below-quorum Welcome publish reports, inbox and group subscription routing, NIP-59 Welcome delivery, kind `445` group
+delivery, and duplicate, dropped, or reordered relay deliveries.
 
-`nostr_stack/chaos.rs` is the seeded chaos module in the `nostr_stack` integration binary and imports its `support`
+`session/nostr_stack/chaos.rs` is the seeded chaos module under `nostr_stack` and imports the harness's `support`
 module. Keep reports reproducible by seed and write artifacts under `target/`, never into the repo. Lifecycle chaos
 stays at the adapter/session boundary: assert routed `IngestOutcome`s and emitted `GroupEvent`s, not internal engine
 state. Preserve all six delivery scripts and their default convergence settings when moving them. The separate
@@ -30,16 +31,17 @@ Never connect to real relays from these tests.
 ## Fixtures
 
 `support/storage_fixture.rs` opts runnable runtime and lifecycle fixtures into storage's existing test-process
-relaxation, then delegates to `tempfile::tempdir`. Those binaries route this module directly with `#[path]`. The Nostr
+relaxation, then delegates to `tempfile::tempdir`. `session/main.rs` routes this module directly with `#[path]`. The Nostr
 harness opts in at the start of `NostrStackHarness::new`. Keep original keys, option arguments, private directories,
 encrypted files, independent handles and every open/drop/reopen and assertion. The opt-in skips allocator enablement
 and uses `synchronous=NORMAL`; it does not establish production `FULL` or power-loss guarantees.
 
 `support/openmls_state.rs` deletes a closed account's OpenMLS group state, keeping its Marmot record and fanouts, so a
-runtime test can reopen a group whose hydration quarantines it. Only the runtime binary routes it.
+runtime test can reopen a group whose hydration quarantines it. Only `session/runtime.rs` routes it.
 
 `support/hydrated_recovery.rs` holds native recovery setup, paused-wave harnesses and shared wave-gate assertions.
-`runtime/hydrated_welcome.rs` includes it in the same private scope and declares the tests that invoke those scenarios.
+`session/runtime/hydrated_welcome.rs` includes it in the same private scope and declares the tests that invoke those
+scenarios.
 
 Keep the ignored `send_skips_slow_relay` body and its native `tempfile::tempdir` path unchanged. Required nextest runs
 isolate each test; a fresh process selecting only that diagnostic retains dependent storage defaults. A mixed run

@@ -12,9 +12,10 @@ use nostr_sdk::prelude::RelayUrl;
 use super::Directory;
 use super::resources::DirectoryResources;
 use crate::published_records::{
-    KeyPackageJournalFence, KeyPackageRecoveryEvidence, KeyPackageRecoveryTarget,
-    key_package_queries, key_package_read_page_full, newest_publication_first, package_is_deleted,
-    select_fenced_key_packages, select_fenced_or_reject, verified_deletions,
+    KeyPackageChecks, KeyPackageJournalFence, KeyPackageRecoveryEvidence, KeyPackageRecoveryTarget,
+    KeyPackageSelection, KeyPackageValidation, has_recovery_package, key_package_queries,
+    key_package_read_page_full, newest_publication_first, package_is_deleted,
+    recover_package_targets, select_fenced_or_reject, verified_deletions,
     without_revoked_slot_winners,
 };
 use crate::{DirectoryFreshness, FetchedKeyPackage};
@@ -26,10 +27,10 @@ const RECOVERY_ENDPOINT_LIMIT: usize = 8;
 /// incomplete. Proving a candidate undeleted spends none of it.
 const RECOVERY_CANDIDATE_LIMIT: usize = 12;
 
-pub(super) struct RecoveredKeyPackageRecords {
+pub(super) struct RecoveredKeyPackageRecords<'r> {
     /// Admission cutoff shared with final selection: time passing during a
     /// deletion lookup must never admit a different, unchecked candidate.
-    pub(super) freshness: DirectoryFreshness,
+    freshness: DirectoryFreshness,
     pub(super) records: Vec<DirectoryRelayEventRecord>,
     /// Everything the lookup observed, when `records` is only part of it.
     /// Final selection checks the journal against this.
@@ -37,27 +38,36 @@ pub(super) struct RecoveredKeyPackageRecords {
     pub(super) cache_evidence: Option<KeyPackageRecoveryEvidence>,
     /// Every KeyPackage read behind `records` completed.
     pub(super) complete: bool,
+    validation: KeyPackageValidation<'r>,
 }
 
-impl RecoveredKeyPackageRecords {
+impl RecoveredKeyPackageRecords<'_> {
+    pub(super) fn select_raw(
+        &mut self,
+        account: &str,
+        fence: Option<&KeyPackageJournalFence>,
+    ) -> Result<KeyPackageSelection, DirectoryError> {
+        let seen = self.seen.as_deref().unwrap_or(&self.records);
+        select_fenced_or_reject(
+            account,
+            &self.records,
+            self.freshness,
+            KeyPackageChecks::Final(&mut self.validation),
+            fence.map(|fence| fence.over(seen)),
+        )
+        .map_err(|(error, _)| error)
+    }
+
     /// The final selection, which revalidates each package on the wall clock.
     /// A non-empty selection may still leave out a device (D12). After a
     /// complete read, an empty one or a refusal is the verdict, unless
     /// `fence` keeps a publication the lookup did not account for.
     pub(super) fn select(
-        &self,
+        &mut self,
         account: &str,
-        requirements: Option<&KeyPackageRequirements>,
         fence: Option<&KeyPackageJournalFence>,
     ) -> Result<Vec<FetchedKeyPackage>, DirectoryError> {
-        let seen = self.seen.as_deref().unwrap_or(&self.records);
-        match select_fenced_key_packages(
-            account,
-            &self.records,
-            self.freshness,
-            requirements,
-            fence.map(|fence| fence.over(seen)),
-        ) {
+        match self.select_raw(account, fence) {
             Ok(selection) if !selection.value.is_empty() => Ok(selection.value),
             // Losing an incomplete read's package to revalidation says
             // nothing about what the recipient published.
@@ -75,7 +85,7 @@ impl RecoveredKeyPackageRecords {
     }
 }
 
-pub(super) struct KeyPackageRecoveryRequest<'a> {
+pub(super) struct KeyPackageRecoveryRequest<'a, 'r> {
     pub(super) account: &'a str,
     pub(super) searched: &'a [TransportEndpoint],
     pub(super) observed: Vec<DirectoryRelayEventRecord>,
@@ -86,7 +96,7 @@ pub(super) struct KeyPackageRecoveryRequest<'a> {
     pub(super) hints: Vec<DirectoryRelayEventRecord>,
     pub(super) primary_complete: bool,
     pub(super) discovery: &'a [TransportEndpoint],
-    pub(super) requirements: Option<&'a KeyPackageRequirements>,
+    pub(super) requirements: Option<&'r KeyPackageRequirements>,
     /// Replacements and deletions the journal already knows.
     pub(super) fence: Option<&'a KeyPackageJournalFence>,
     /// Public metadata only. Membership callers must never nominate a cache.
@@ -98,10 +108,10 @@ pub(super) struct KeyPackageRecoveryRequest<'a> {
 impl<R: DirectoryResources> Directory<R> {
     /// Recover only after normal selection fails. Never replace a positive
     /// normal lookup with another network stage, or admit cached member bytes.
-    pub(super) async fn recover_key_package_records(
+    pub(super) async fn recover_key_package_records<'r>(
         &self,
-        request: KeyPackageRecoveryRequest<'_>,
-    ) -> Result<RecoveredKeyPackageRecords, DirectoryError> {
+        request: KeyPackageRecoveryRequest<'_, 'r>,
+    ) -> Result<RecoveredKeyPackageRecords<'r>, DirectoryError> {
         let KeyPackageRecoveryRequest {
             account,
             searched,
@@ -130,15 +140,14 @@ impl<R: DirectoryResources> Directory<R> {
         let freshness = self.directory_freshness();
         // What the read found is used even when the read was incomplete:
         // every device is sought, not guaranteed (mdk#2628, D12).
-        if select_fenced_key_packages(
+        let mut validation = KeyPackageValidation::new(requirements);
+        if has_recovery_package(
             account,
             &observed,
             freshness,
-            requirements,
+            &mut validation,
             fence.map(|fence| fence.over(&observed)),
-        )
-        .is_ok_and(|selection| !selection.value.is_empty())
-        {
+        ) {
             // Losing this package decides nothing if a supplementary read was
             // skipped or an earlier read's package went unserved.
             let complete = primary_complete
@@ -150,6 +159,7 @@ impl<R: DirectoryResources> Directory<R> {
                 seen: None,
                 cache_evidence: None,
                 complete,
+                validation,
             });
         }
         let mut package_coverage = primary_complete;
@@ -216,12 +226,13 @@ impl<R: DirectoryResources> Directory<R> {
                         freshness,
                     );
                     let journal = refreshed.as_ref().or(fence);
-                    let selected = match select_fenced_or_reject(
+                    let selected = match recover_package_targets(
                         account,
                         &records,
                         freshness,
-                        requirements,
+                        &mut validation,
                         journal.map(|fence| fence.over(&observed)),
+                        wanted,
                     ) {
                         Err((DirectoryError::KeyPackageRequirements(error), Some(refused)))
                             if key_package_requirements_are_incompatible(&error) =>
@@ -244,15 +255,9 @@ impl<R: DirectoryResources> Directory<R> {
                             vec![refused]
                         }
                         Err((error, _)) => return Err(error),
-                        Ok(selection) => {
-                            let mut selected = selection
-                                .value
-                                .iter()
-                                .take(wanted)
-                                .map(KeyPackageRecoveryTarget::from_fetched)
-                                .collect::<Vec<_>>();
+                        Ok((mut selected, rejected_future)) => {
                             if selected.is_empty()
-                                && selection.rejected_future
+                                && rejected_future
                                 && let Some(cached) = cached_target
                                     .as_ref()
                                     .filter(|target| evidence.allows_target(target))
@@ -270,6 +275,7 @@ impl<R: DirectoryResources> Directory<R> {
                                     seen: Some(observed),
                                     cache_evidence: Some(evidence),
                                     complete: true,
+                                    validation,
                                 });
                             }
                             refusal = false;
@@ -286,7 +292,7 @@ impl<R: DirectoryResources> Directory<R> {
             else {
                 let complete = verdict_coverage(&deletions, refreshed.as_ref().or(fence));
                 return Ok(proven_records(
-                    account, observed, &deletions, freshness, &proven, complete,
+                    account, observed, &deletions, freshness, &proven, complete, validation,
                 ));
             };
             if !package_coverage || routes.is_empty() || revocations == RECOVERY_CANDIDATE_LIMIT {
@@ -425,14 +431,15 @@ impl<R: DirectoryResources> Directory<R> {
 /// the diagnostic cache fallback, whose exact target was checked. Losing the
 /// proven candidates is a verdict only with `complete` coverage and no other
 /// fresh package left unproven here.
-fn proven_records(
+fn proven_records<'r>(
     account: &str,
     observed: Vec<DirectoryRelayEventRecord>,
     deletions: &[DirectoryRelayEventRecord],
     freshness: DirectoryFreshness,
     proven: &BTreeSet<String>,
     complete: bool,
-) -> RecoveredKeyPackageRecords {
+    validation: KeyPackageValidation<'r>,
+) -> RecoveredKeyPackageRecords<'r> {
     let (mut records, evidence) =
         without_revoked_slot_winners(account, observed.clone(), deletions, freshness);
     let unproven = |record: &DirectoryRelayEventRecord| {
@@ -447,6 +454,7 @@ fn proven_records(
         seen: Some(observed),
         cache_evidence: Some(evidence),
         complete: complete && !alternate,
+        validation,
     }
 }
 
@@ -602,6 +610,7 @@ mod tests {
             directory.directory_freshness(),
             &BTreeSet::new(),
             true,
+            KeyPackageValidation::new(None),
         );
         assert!(recovered.records.is_empty());
         let barriers = shared.public_key_package_barriers(&account).unwrap();

@@ -1014,7 +1014,9 @@ impl AppGroupRecord {
             route.nostr_group_id_hex != current.nostr_group_id_hex
                 || normalized_relays(&route.relays) != normalized_relays(&current.relays)
         });
-        self.admin_policy = projection.admin_policy.clone();
+        if !projection.admin_policy_incomplete {
+            self.admin_policy = projection.admin_policy.clone();
+        }
         self.message_retention = projection.message_retention.clone();
         // MLS is authoritative for the components the projection carries
         // opaquely; any other unknown component stays as stored.
@@ -1115,10 +1117,7 @@ impl AppGroupRecord {
         }
     }
 
-    /// Retire prior routes only after every protocol retention window has
-    /// advanced beyond the route's last epoch. Returns whether anything was
-    /// retired.
-    pub(crate) fn prune_prior_nostr_routes(&mut self, current_epoch: u64) -> bool {
+    fn oldest_live_prior_route_epoch(current_epoch: u64) -> u64 {
         // MDK currently runs the protocol-pinned convergence and application
         // history depths. The only runtime override is settlement timing, so
         // deriving these two depths from the canonical default is intentional.
@@ -1127,7 +1126,27 @@ impl AppGroupRecord {
             .convergence
             .max_rewind_commits
             .max(policy.app_message_past_epoch_limit);
-        let oldest_live_epoch = current_epoch.saturating_sub(retained_depth);
+        current_epoch.saturating_sub(retained_depth)
+    }
+
+    /// Whether any prior route has retired past every protocol retention window
+    /// at `current_epoch`, checked without taking a mutable borrow on the group
+    /// mirror.
+    pub(crate) fn has_expired_prior_nostr_routes(&self, current_epoch: u64) -> bool {
+        if self.prior_nostr_routes.is_empty() {
+            return false;
+        }
+        let oldest_live_epoch = Self::oldest_live_prior_route_epoch(current_epoch);
+        self.prior_nostr_routes
+            .iter()
+            .any(|route| route.last_epoch < oldest_live_epoch)
+    }
+
+    /// Retire prior routes only after every protocol retention window has
+    /// advanced beyond the route's last epoch. Returns whether anything was
+    /// retired.
+    pub(crate) fn prune_prior_nostr_routes(&mut self, current_epoch: u64) -> bool {
+        let oldest_live_epoch = Self::oldest_live_prior_route_epoch(current_epoch);
         let before = self.prior_nostr_routes.len();
         self.prior_nostr_routes
             .retain(|route| route.last_epoch >= oldest_live_epoch);
@@ -1318,6 +1337,7 @@ mod prior_nostr_route_tests {
             group_metadata: Some(group),
             profile: AppGroupProfileComponent::new(group.name.clone(), group.description.clone()),
             admin_policy: AppGroupAdminPolicyComponent::new(Vec::new()),
+            admin_policy_incomplete: false,
             message_retention: AppGroupMessageRetentionComponent::disabled(),
             opaque_components: Vec::new(),
             avatar_url: AppGroupAvatarUrlComponent::absent(),
@@ -1598,6 +1618,30 @@ mod prior_nostr_route_tests {
             2,
             "the oldest route is evicted first"
         );
+    }
+
+    #[test]
+    fn refresh_from_group_preserves_admin_policy_when_projection_is_incomplete() {
+        let mut record = AppGroupRecord::new(
+            hex::encode([9u8; 16]),
+            routing(1, "wss://current.example"),
+            "group".to_owned(),
+            String::new(),
+            AppGroupImageInput::default(),
+            AppGroupAdminPolicyComponent::new(vec![[0xaa; 32]]),
+            AppGroupMessageRetentionComponent::disabled(),
+        );
+        let group = group(1);
+
+        let mut incomplete = projection(routing(1, "wss://current.example"), &group);
+        incomplete.admin_policy_incomplete = true;
+        record.refresh_from_group(&incomplete);
+        assert_eq!(record.admin_policy.admins, vec!["aa".repeat(32)]);
+
+        let mut complete = projection(routing(1, "wss://current.example"), &group);
+        complete.admin_policy = AppGroupAdminPolicyComponent::new(vec![[0xbb; 32]]);
+        record.refresh_from_group(&complete);
+        assert_eq!(record.admin_policy.admins, vec!["bb".repeat(32)]);
     }
 }
 
@@ -2135,6 +2179,7 @@ pub(crate) struct EventGroupProjection<'a> {
     pub(crate) group_metadata: Option<&'a Group>,
     pub(crate) profile: AppGroupProfileComponent,
     pub(crate) admin_policy: AppGroupAdminPolicyComponent,
+    pub(crate) admin_policy_incomplete: bool,
     pub(crate) message_retention: AppGroupMessageRetentionComponent,
     /// The [`CARRIED_OPAQUE_COMPONENTS`] the group's MLS state holds.
     pub(crate) opaque_components: Vec<AppGroupOpaqueComponent>,
@@ -2329,7 +2374,7 @@ mod delete_moderation_grant_tests {
 /// canonical id does not match or the inner `pubkey` is not the authenticated
 /// sender — both are integrity failures that must not reach the timeline.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_received_event(
+pub fn decode_received_event(
     payload: &[u8],
     sender_hex: &str,
     sender_display_name: Option<String>,
@@ -2590,12 +2635,7 @@ pub(crate) fn add_group(
     projection: &EventGroupProjection<'_>,
     confirmation: GroupConfirmationProjection,
 ) {
-    let group_id_hex = hex::encode(group_id.as_slice());
-    if let Some(existing) = state
-        .groups
-        .iter_mut()
-        .find(|group| group.group_id_hex == group_id_hex)
-    {
+    if let Some(existing) = state.groups.get_mut(group_id) {
         existing.refresh_from_group(projection);
         existing.apply_confirmation_state(confirmation);
         return;
@@ -3431,7 +3471,7 @@ mod group_roster_api_tests {
             label: "alice".to_owned(),
             seen_events: Vec::new(),
             last_transport_timestamp: None,
-            groups: Vec::new(),
+            groups: Vec::new().into(),
         };
         let display_names = HashMap::new();
 

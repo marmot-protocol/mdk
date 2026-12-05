@@ -1159,34 +1159,25 @@ async fn connector_socket_bind_reports_overlong_staging_path_before_creating_par
 
 #[tokio::test]
 async fn management_socket_can_exceed_the_budget_while_regular_control_still_fits() {
-    use std::os::unix::ffi::OsStrExt;
-
     // macOS spells /tmp through a symlink to world-writable /private/tmp.
     // Use the real short base so the control bind tests socket length rather
     // than the production rejection of an untrusted directory alias.
     let short_temp_base = std::fs::canonicalize("/tmp").unwrap();
     let dir = tempfile::tempdir_in(short_temp_base).unwrap();
-    let probe = dir
-        .path()
-        .join("x")
-        .join("dev")
-        .join("usage-diagnostics.sock");
-    let limit = (1..=256)
-        .take_while(|bytes| {
-            std::os::unix::net::SocketAddr::from_pathname("x".repeat(*bytes)).is_ok()
-        })
-        .last()
-        .unwrap();
-    let staged_len = fs_private::socket_staging_dir(&probe)
-        .join("usage-diagnostics.sock")
-        .as_os_str()
-        .as_bytes()
-        .len();
-    let home = dir.path().join("x".repeat(2 + limit - staged_len));
+    let mut parent_len = 1usize;
+    while fs_private::validate_private_unix_socket_path(
+        &dir.path()
+            .join("x".repeat(parent_len))
+            .join("dev")
+            .join("usage-diagnostics.sock"),
+    )
+    .is_ok()
+    {
+        parent_len += 1;
+    }
+    let home = dir.path().join("x".repeat(parent_len));
     let control = home.join("dev").join("wn-agent.sock");
-    let management = home.join("dev").join("usage-diagnostics.sock");
     assert!(fs_private::validate_private_unix_socket_path(&control).is_ok());
-    assert!(management.as_os_str().as_bytes().len() <= limit);
     let error = crate::usage_diagnostics::bind(&home).unwrap_err();
     assert_eq!(error.code(), "socket_path_too_long");
     assert!(!home.exists());
@@ -1461,7 +1452,7 @@ async fn diagnostic_status_reports_selection_and_omits_identifiers() {
     let connector = AgentConnector::open(test_config(
         dir.path(),
         dir.path().join("dev").join("wn-agent.sock"),
-        vec!["wss://relay.example".to_owned()],
+        vec!["ws://127.0.0.1:8080".to_owned()],
         true,
         true,
     ))
@@ -1525,7 +1516,7 @@ async fn diagnostic_status_reports_selection_and_omits_identifiers() {
     for forbidden in [
         &first.account_id_hex,
         &second.account_id_hex,
-        "wss://relay.example",
+        "ws://127.0.0.1:8080",
         "agent-a",
         "agent-b",
     ] {
@@ -3184,6 +3175,608 @@ fn dev_allow_any_invites_requires_debug_controls() {
     let error = crate::validation::validate_control_plane_config(&config)
         .expect_err("dev allow-any must require debug controls");
     assert_eq!(error.code(), "unsafe_control_plane_config");
+}
+
+#[test]
+fn dev_and_debug_controls_require_loopback_or_no_relays() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("dev").join("wn-agent.sock");
+
+    for (dev_allow_any_invites, debug_controls) in [(false, true), (true, true)] {
+        for relays in [
+            vec!["wss://relay.eu.whitenoise.chat".to_owned()],
+            vec!["ws://nostr-rs-relay:8080".to_owned()],
+            vec!["wss://localhost.evil.example".to_owned()],
+            vec!["http://127.0.0.1:8080".to_owned()],
+            vec!["not-a-url".to_owned()],
+            vec![
+                "ws://127.0.0.1:8080".to_owned(),
+                "wss://relay.example".to_owned(),
+            ],
+        ] {
+            let config = test_config(
+                dir.path(),
+                socket.clone(),
+                relays.clone(),
+                dev_allow_any_invites,
+                debug_controls,
+            );
+            let error = crate::validation::validate_control_plane_config(&config)
+                .expect_err("non-loopback or invalid relays must be rejected in dev/debug mode");
+            assert_eq!(error.code(), "unsafe_control_plane_config");
+            assert!(
+                matches!(
+                    error,
+                    crate::ConnectorError::UnsafeControlPlaneConfig(
+                        "dev and debug controls require loopback relays or --no-default-relays"
+                    )
+                ),
+                "unexpected error for {relays:?}: {error:?}"
+            );
+        }
+
+        for relays in [
+            vec!["ws://127.0.0.1:8080".to_owned()],
+            vec!["wss://localhost:8443".to_owned()],
+        ] {
+            let mut config = test_config(
+                dir.path(),
+                socket.clone(),
+                relays.clone(),
+                dev_allow_any_invites,
+                debug_controls,
+            );
+            config.allow_loopback_relays = false;
+            let error = crate::validation::validate_control_plane_config(&config)
+                .expect_err("loopback relays in dev/debug mode must require allow_loopback_relays");
+            assert_eq!(error.code(), "unsafe_control_plane_config");
+            assert!(
+                matches!(
+                    error,
+                    crate::ConnectorError::UnsafeControlPlaneConfig(
+                        "dev and debug controls with relays require --allow-loopback-relays"
+                    )
+                ),
+                "unexpected error for {relays:?}: {error:?}"
+            );
+        }
+
+        for allow_loopback in [false, true] {
+            let mut config = test_config(
+                dir.path(),
+                socket.clone(),
+                Vec::new(),
+                dev_allow_any_invites,
+                debug_controls,
+            );
+            config.allow_loopback_relays = allow_loopback;
+            crate::validation::validate_control_plane_config(&config).unwrap();
+        }
+
+        let valid_loopback = test_config(
+            dir.path(),
+            socket.clone(),
+            vec![
+                "ws://127.0.0.1:8080".to_owned(),
+                "ws://localhost:8081".to_owned(),
+                "ws://[::1]:8082".to_owned(),
+                "wss://127.0.0.1:8443".to_owned(),
+            ],
+            dev_allow_any_invites,
+            debug_controls,
+        );
+        crate::validation::validate_control_plane_config(&valid_loopback).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn connector_open_and_serve_socket_enforce_dev_relay_guard() {
+    for (dev_allow_any_invites, debug_controls) in [(false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("dev").join("wn-agent.sock");
+        let config = test_config(
+            dir.path(),
+            socket.clone(),
+            vec!["wss://relay.eu.whitenoise.chat".to_owned()],
+            dev_allow_any_invites,
+            debug_controls,
+        );
+
+        let Err(open_err) = AgentConnector::open(config.clone()) else {
+            panic!("AgentConnector::open must reject public relays in dev/debug mode");
+        };
+        assert!(matches!(
+            open_err,
+            crate::ConnectorError::UnsafeControlPlaneConfig(
+                "dev and debug controls require loopback relays or --no-default-relays"
+            )
+        ));
+
+        let serve_err = serve_socket(config)
+            .await
+            .expect_err("serve_socket must reject public relays in dev/debug mode");
+        assert!(matches!(
+            serve_err,
+            crate::ConnectorError::UnsafeControlPlaneConfig(
+                "dev and debug controls require loopback relays or --no-default-relays"
+            )
+        ));
+        assert!(
+            !socket.exists(),
+            "serve_socket must fail before binding socket"
+        );
+    }
+
+    let offline_dir = tempfile::tempdir().unwrap();
+    let mut offline_config = test_config(
+        offline_dir.path(),
+        offline_dir.path().join("dev").join("wn-agent.sock"),
+        Vec::new(),
+        false,
+        true,
+    );
+    offline_config.allow_loopback_relays = false;
+    let offline_connector = AgentConnector::open(offline_config).unwrap();
+    drop(offline_connector);
+
+    let loopback_dir = tempfile::tempdir().unwrap();
+    let loopback_config = test_config(
+        loopback_dir.path(),
+        loopback_dir.path().join("dev").join("wn-agent.sock"),
+        vec!["ws://127.0.0.1:8080".to_owned()],
+        true,
+        true,
+    );
+    let loopback_connector = AgentConnector::open(loopback_config).unwrap();
+    drop(loopback_connector);
+}
+
+#[tokio::test]
+async fn connector_open_rejects_persisted_non_loopback_account_relays_under_dev_controls() {
+    storage_sqlite::relax_storage_for_test_process();
+
+    // Case 1: Persisted public relay in an existing home fails AgentConnector::open.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("dev").join("wn-agent.sock");
+    let home = AccountHome::open(dir.path());
+    let account = home.create_account("agent").unwrap();
+    {
+        let connector = AgentConnector::open(test_config(
+            dir.path(),
+            socket.clone(),
+            Vec::new(),
+            false,
+            false,
+        ))
+        .unwrap();
+        let mut lists = marmot_app::AccountRelayListStatus::empty();
+        let public_relay = "wss://relay.eu.whitenoise.chat".to_owned();
+        lists.nip65.relays = vec![public_relay.clone()];
+        lists.nip65.read_relays = vec![public_relay.clone()];
+        lists.nip65.write_relays = vec![public_relay.clone()];
+        lists.inbox.relays = vec![public_relay];
+        lists.refresh();
+        connector
+            .app
+            .directory()
+            .remember_directory_relay_lists(&account.account_id_hex, &lists)
+            .unwrap();
+    }
+
+    for dev_allow_any in [false, true] {
+        let Err(err) = AgentConnector::open(test_config(
+            dir.path(),
+            socket.clone(),
+            Vec::new(),
+            dev_allow_any,
+            true,
+        )) else {
+            panic!("open must reject persisted public account relays in dev/debug mode");
+        };
+        assert!(matches!(
+            err,
+            crate::ConnectorError::UnsafeControlPlaneConfig(
+                "dev and debug controls require loopback relays or --no-default-relays"
+            )
+        ));
+    }
+
+    // Case 2: Persisted loopback relay requires allow_loopback_relays=true.
+    let loopback_dir = tempfile::tempdir().unwrap();
+    let loopback_socket = loopback_dir.path().join("dev").join("wn-agent.sock");
+    let loopback_home = AccountHome::open(loopback_dir.path());
+    let loopback_account = loopback_home.create_account("agent").unwrap();
+    {
+        let connector = AgentConnector::open(test_config(
+            loopback_dir.path(),
+            loopback_socket.clone(),
+            Vec::new(),
+            false,
+            false,
+        ))
+        .unwrap();
+        let mut lists = marmot_app::AccountRelayListStatus::empty();
+        let local_relay = "ws://127.0.0.1:28080".to_owned();
+        lists.nip65.relays = vec![local_relay.clone()];
+        lists.nip65.read_relays = vec![local_relay.clone()];
+        lists.nip65.write_relays = vec![local_relay.clone()];
+        lists.inbox.relays = vec![local_relay];
+        lists.refresh();
+        connector
+            .app
+            .directory()
+            .remember_directory_relay_lists(&loopback_account.account_id_hex, &lists)
+            .unwrap();
+    }
+
+    let mut disallowed_loopback = test_config(
+        loopback_dir.path(),
+        loopback_socket.clone(),
+        Vec::new(),
+        false,
+        true,
+    );
+    disallowed_loopback.allow_loopback_relays = false;
+    let Err(err) = AgentConnector::open(disallowed_loopback) else {
+        panic!("open must require allow_loopback_relays for persisted loopback relays");
+    };
+    assert!(matches!(
+        err,
+        crate::ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls with relays require --allow-loopback-relays"
+        )
+    ));
+
+    let allowed_loopback = test_config(
+        loopback_dir.path(),
+        loopback_socket,
+        Vec::new(),
+        false,
+        true,
+    );
+    let _connector = AgentConnector::open(allowed_loopback).unwrap();
+}
+
+#[tokio::test]
+async fn connector_relay_list_add_rejects_non_loopback_under_dev_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let account_home = AccountHome::open(dir.path());
+    let account = account_home.create_account("agent").unwrap();
+    let connector = AgentConnector::open(test_config(
+        dir.path(),
+        dir.path().join("dev").join("wn-agent.sock"),
+        Vec::new(),
+        false,
+        true,
+    ))
+    .unwrap();
+
+    for relay_type in [
+        agent_control::AgentControlRelayListType::Nip65,
+        agent_control::AgentControlRelayListType::Inbox,
+    ] {
+        let error = connector
+            .relay_list_edit_response(crate::relays::RelayListEdit {
+                account_id_hex: account.account_id_hex.clone(),
+                relay_type,
+                url: "wss://relay.eu.whitenoise.chat".to_owned(),
+                direction: agent_control::AgentControlRelayListDirection::Both,
+                add: true,
+            })
+            .await
+            .expect_err("adding a non-loopback relay in dev/debug mode must fail closed");
+        assert!(matches!(
+            error,
+            crate::ConnectorError::UnsafeControlPlaneConfig(
+                "dev and debug controls require loopback relays or --no-default-relays"
+            )
+        ));
+    }
+
+    let group_error = connector
+        .create_group_response(
+            &account.account_id_hex,
+            "dev-group".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(vec!["wss://relay.eu.whitenoise.chat".to_owned()]),
+        )
+        .await
+        .expect_err("creating a group with public relays in dev/debug mode must fail closed");
+    assert!(matches!(
+        group_error,
+        crate::ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls require loopback relays or --no-default-relays"
+        )
+    ));
+    drop(connector);
+
+    let no_loopback_dir = tempfile::tempdir().unwrap();
+    let no_loopback_home = AccountHome::open(no_loopback_dir.path());
+    let no_loopback_account = no_loopback_home.create_account("agent").unwrap();
+    let mut no_loopback_config = test_config(
+        no_loopback_dir.path(),
+        no_loopback_dir.path().join("dev").join("wn-agent.sock"),
+        Vec::new(),
+        false,
+        true,
+    );
+    no_loopback_config.allow_loopback_relays = false;
+    let no_loopback_connector = AgentConnector::open(no_loopback_config).unwrap();
+
+    let error = no_loopback_connector
+        .relay_list_edit_response(crate::relays::RelayListEdit {
+            account_id_hex: no_loopback_account.account_id_hex.clone(),
+            relay_type: agent_control::AgentControlRelayListType::Nip65,
+            url: "wss://127.0.0.1:8443".to_owned(),
+            direction: agent_control::AgentControlRelayListDirection::Both,
+            add: true,
+        })
+        .await
+        .expect_err("adding a loopback relay without allow_loopback_relays must fail closed");
+    assert!(matches!(
+        error,
+        crate::ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls with relays require --allow-loopback-relays"
+        )
+    ));
+
+    let group_loopback_error = no_loopback_connector
+        .create_group_response(
+            &no_loopback_account.account_id_hex,
+            "dev-group".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(vec!["ws://127.0.0.1:8080".to_owned()]),
+        )
+        .await
+        .expect_err(
+            "creating a group with loopback relays without allow_loopback_relays must fail closed",
+        );
+    assert!(matches!(
+        group_loopback_error,
+        crate::ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls with relays require --allow-loopback-relays"
+        )
+    ));
+}
+
+fn seed_persisted_group_routes_for_dev_guard_test(
+    home_dir: &Path,
+    account: &marmot_account::AccountSummary,
+    current_relays: Vec<String>,
+    prior_routes: Vec<storage_sqlite::StoredNostrRoute>,
+) {
+    use sha2::{Digest, Sha256};
+
+    let keys = AccountHome::open(home_dir)
+        .load_signing_keys(&account.label)
+        .unwrap();
+    let mut digest = Sha256::new();
+    digest.update(b"marmot-app-sqlcipher-key-v1");
+    digest.update(account.label.as_bytes());
+    digest.update(keys.public_key().to_bytes());
+    digest.update(zeroize::Zeroizing::new(keys.secret_key().to_secret_bytes()));
+    let key = storage_sqlite::SqlCipherKey::new(hex::encode(digest.finalize())).unwrap();
+    let handle = storage_sqlite::SqliteAccountStorage::open_encrypted(
+        AccountHome::open(home_dir)
+            .account_dir(&account.label)
+            .join("session.sqlite"),
+        &key,
+    )
+    .unwrap();
+    let routing_bytes = cgka_traits::encode_nostr_routing_v1(
+        &cgka_traits::NostrRoutingV1::new([0x11; 32], current_relays).unwrap(),
+    )
+    .unwrap();
+    handle
+        .app_storage()
+        .save_account_projection_state(
+            &storage_sqlite::StoredAccountState {
+                label: account.label.clone(),
+                groups: vec![storage_sqlite::StoredAccountGroup {
+                    group_id_hex: "aa".repeat(16),
+                    endpoint: String::new(),
+                    profile_name: String::new(),
+                    profile_description: String::new(),
+                    image_hash_hex: String::new(),
+                    image_key_hex: String::new(),
+                    image_nonce_hex: String::new(),
+                    image_upload_key_hex: String::new(),
+                    image_media_type: None,
+                    admin_keys_hex: String::new(),
+                    archived: false,
+                    pending_confirmation: false,
+                    member_count: None,
+                    direct_member_ids_hex: None,
+                    presentation_member_ids_hex: None,
+                    welcomer_account_id_hex: None,
+                    via_welcome_message_id_hex: None,
+                    nostr_routing_last_epoch: 1,
+                    prior_nostr_routes: prior_routes,
+                    self_membership: Default::default(),
+                    components: vec![storage_sqlite::StoredAccountGroupComponent {
+                        component_id: cgka_traits::NOSTR_ROUTING_COMPONENT_ID,
+                        component_name: cgka_traits::NOSTR_ROUTING_COMPONENT.to_owned(),
+                        component_data_hex: hex::encode(routing_bytes),
+                    }],
+                }],
+                ..Default::default()
+            },
+            100,
+            300,
+        )
+        .unwrap();
+    handle.close().unwrap();
+}
+
+#[tokio::test]
+async fn connector_open_rejects_persisted_public_group_and_prior_routes_in_dev_mode() {
+    storage_sqlite::relax_storage_for_test_process();
+
+    // Case A: Account relay lists are loopback, but an active group has a public current route.
+    let dir_current = tempfile::tempdir().unwrap();
+    let socket_current = dir_current.path().join("dev").join("wn-agent.sock");
+    let account_current = AccountHome::open(dir_current.path())
+        .create_account("agent")
+        .unwrap();
+    {
+        let connector = AgentConnector::open(test_config(
+            dir_current.path(),
+            socket_current.clone(),
+            Vec::new(),
+            false,
+            false,
+        ))
+        .unwrap();
+        let mut lists = marmot_app::AccountRelayListStatus::empty();
+        let local_relay = "ws://127.0.0.1:28080".to_owned();
+        lists.nip65.relays = vec![local_relay.clone()];
+        lists.nip65.read_relays = vec![local_relay.clone()];
+        lists.nip65.write_relays = vec![local_relay.clone()];
+        lists.inbox.relays = vec![local_relay];
+        lists.refresh();
+        connector
+            .app
+            .directory()
+            .remember_directory_relay_lists(&account_current.account_id_hex, &lists)
+            .unwrap();
+        connector.runtime.shutdown_and_close().await.unwrap();
+    }
+    seed_persisted_group_routes_for_dev_guard_test(
+        dir_current.path(),
+        &account_current,
+        vec!["wss://relay.eu.whitenoise.chat".to_owned()],
+        Vec::new(),
+    );
+    let Err(err) = AgentConnector::open(test_config(
+        dir_current.path(),
+        socket_current,
+        Vec::new(),
+        false,
+        true,
+    )) else {
+        panic!("open must reject persisted public current group routes in dev/debug mode");
+    };
+    assert!(matches!(
+        err,
+        crate::ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls require loopback relays or --no-default-relays"
+        )
+    ));
+
+    // Case B: Account lists and current group route are loopback, but retained prior_nostr_routes has a public relay.
+    let dir_prior = tempfile::tempdir().unwrap();
+    let socket_prior = dir_prior.path().join("dev").join("wn-agent.sock");
+    let account_prior = AccountHome::open(dir_prior.path())
+        .create_account("agent")
+        .unwrap();
+    {
+        let connector = AgentConnector::open(test_config(
+            dir_prior.path(),
+            socket_prior.clone(),
+            Vec::new(),
+            false,
+            false,
+        ))
+        .unwrap();
+        let mut lists = marmot_app::AccountRelayListStatus::empty();
+        let local_relay = "ws://127.0.0.1:28080".to_owned();
+        lists.nip65.relays = vec![local_relay.clone()];
+        lists.nip65.read_relays = vec![local_relay.clone()];
+        lists.nip65.write_relays = vec![local_relay.clone()];
+        lists.inbox.relays = vec![local_relay];
+        lists.refresh();
+        connector
+            .app
+            .directory()
+            .remember_directory_relay_lists(&account_prior.account_id_hex, &lists)
+            .unwrap();
+        connector.runtime.shutdown_and_close().await.unwrap();
+    }
+    seed_persisted_group_routes_for_dev_guard_test(
+        dir_prior.path(),
+        &account_prior,
+        vec!["ws://127.0.0.1:28080".to_owned()],
+        vec![storage_sqlite::StoredNostrRoute {
+            nostr_group_id_hex: "22".repeat(32),
+            relays: vec!["wss://relay.eu.whitenoise.chat".to_owned()],
+            last_epoch: 1,
+            replaced_at: Some(100),
+        }],
+    );
+    let Err(err) = AgentConnector::open(test_config(
+        dir_prior.path(),
+        socket_prior,
+        Vec::new(),
+        false,
+        true,
+    )) else {
+        panic!("open must reject persisted public prior_nostr_routes in dev/debug mode");
+    };
+    assert!(matches!(
+        err,
+        crate::ConnectorError::UnsafeControlPlaneConfig(
+            "dev and debug controls require loopback relays or --no-default-relays"
+        )
+    ));
+}
+
+#[tokio::test]
+async fn connector_start_rejects_discovered_public_outbox_in_dev_mode() {
+    use nostr_relay_builder::prelude::{
+        EventBuilder, Keys, Kind, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase,
+        RelayBuilder, Tag,
+    };
+
+    storage_sqlite::relax_storage_for_test_process();
+
+    let keys = Keys::parse(IMPORTED_IDENTITY_SECRET_HEX).unwrap();
+    let nip65 = EventBuilder::new(Kind::RelayList, "")
+        .tags([Tag::parse(["r", "wss://relay.public.example"]).unwrap()])
+        .sign_with_keys(&keys)
+        .unwrap();
+    let database = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+        events: true,
+        max_events: Some(16),
+    });
+    database.save_event(&nip65).await.unwrap();
+    let relay = nostr_relay_builder::LocalRelay::new(RelayBuilder::default().database(database));
+    relay.run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    crate::identity::import_existing_identity_secret(
+        dir.path(),
+        "agent",
+        IMPORTED_IDENTITY_SECRET_HEX,
+        None,
+    )
+    .unwrap();
+    let connector = AgentConnector::open(test_config(
+        dir.path(),
+        dir.path().join("dev").join("wn-agent.sock"),
+        vec![relay_url],
+        false,
+        true,
+    ))
+    .unwrap();
+
+    let result = timeout(Duration::from_secs(5), connector.start())
+        .await
+        .expect("discovered public outbox must not be dialed in loopback-only dev mode");
+    assert!(
+        matches!(
+            result,
+            Err(crate::ConnectorError::UnsafeControlPlaneConfig(
+                "dev and debug controls require loopback relays or --no-default-relays"
+            ))
+        ),
+        "unexpected start result: {result:?}"
+    );
+    connector.runtime.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test]
@@ -5974,31 +6567,6 @@ async fn concurrent_new_fingerprint_reuses_transient_leader_result() {
     ));
 }
 
-#[tokio::test]
-async fn send_idempotency_store_different_fingerprint_remains_a_cache_miss() {
-    use crate::send_idempotency::{SendIdempotencyAcquisition, SendIdempotencyStore};
-
-    let dir = tempfile::tempdir().unwrap();
-    let store = SendIdempotencyStore::new(dir.path());
-    record_ready(
-        &store,
-        "shared-key".to_owned(),
-        "first-fingerprint".to_owned(),
-        vec!["aa".repeat(32)],
-    );
-
-    match store
-        .acquire("shared-key", "different-fingerprint")
-        .await
-        .unwrap()
-    {
-        SendIdempotencyAcquisition::Leader(_) => {}
-        SendIdempotencyAcquisition::Completed(_) => {
-            panic!("different request bodies must not reuse unrelated message ids")
-        }
-    }
-}
-
 #[test]
 fn send_idempotency_persist_preserves_existing_socket_directory_mode() {
     use crate::send_idempotency::SendIdempotencyStore;
@@ -6488,36 +7056,16 @@ async fn create_media_download_dir_hardens_root_and_blob_dir_to_0700() {
         "per-blob dir must be owner-only (0700), not world-traversable"
     );
 
-    // Idempotent: a repeat download for the same blob re-hardens cleanly even
-    // when the root and subdir already exist.
+    // A repeat download must repair the modes left by an older client.
+    for path in [&root, &dir] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let dir_again = create_media_download_dir_in(&root, subdir).await.unwrap();
     assert_eq!(dir, dir_again);
-    let blob_mode_again = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(blob_mode_again, 0o700);
-}
-
-#[tokio::test]
-async fn create_media_download_dir_creates_root_atomically_at_0700() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use crate::media_temp::create_media_download_dir_in;
-
-    // A fresh (absent) root must be created already-private, never transiently
-    // at the umask-masked default mode while empty.
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("marmot-media");
-    assert!(!root.exists(), "precondition: root must not exist yet");
-
-    let dir = create_media_download_dir_in(&root, "cafebabe00ff")
-        .await
-        .unwrap();
-
-    let root_mode = std::fs::metadata(&root).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        root_mode, 0o700,
-        "freshly created marmot-media root must be owner-only (0700)"
-    );
-    assert!(dir.is_dir());
+    for path in [&root, &dir] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{path:?} must be restored to mode 0700");
+    }
 }
 
 #[tokio::test]

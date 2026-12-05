@@ -17,8 +17,12 @@ fn a_move_keeps_old_trust_until_made_and_retries_its_atomic_cut_after_reopen() {
             ],
         ) = alice_devices::<4>().await;
         // Only this real loopback media fixture needs the existing dev dial opt-in.
-        moving.app.config.allow_loopback_blob_endpoints = true;
-        original.app.config.allow_loopback_blob_endpoints = true;
+        moving.app.inner_mut().config.allow_loopback_blob_endpoints = true;
+        original
+            .app
+            .inner_mut()
+            .config
+            .allow_loopback_blob_endpoints = true;
         // Construct each real HTTP transport with that existing configuration.
         moving = reopen(moving).await;
         original = reopen(original).await;

@@ -490,6 +490,7 @@ impl AppClient {
             let account = self.app.account_home().account(&self.state.label)?;
             let _audit_export_mutation = self
                 .app
+                .inner
                 .audit_export_lifecycle
                 .mutate_account(&account.account_id_hex);
             self.audit.rotate()?;

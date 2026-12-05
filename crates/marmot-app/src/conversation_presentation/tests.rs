@@ -371,7 +371,7 @@ fn conversation_profile_only_commit_invalidates_historical_author_and_refreshes(
     let id = "cc".repeat(32);
     let page = page(vec![message(&input.group_id_hex, &id)]);
     let before = project(&app, &input, &page);
-    let mut signals = app.presentation_signals.profile_updates.subscribe();
+    let mut signals = app.inner.presentation_signals.profile_updates.subscribe();
     profile(&app, &id, "New name", 1);
     let changed = signals.try_recv().unwrap();
     assert!(before.depends_on_profile(&changed));

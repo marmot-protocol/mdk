@@ -334,3 +334,119 @@ fn scoped_epoch_gap_visit_preserves_best_effort_coverage_and_group_delete_purges
     assert!(app.recovery_epoch_gap(group.as_slice()).unwrap().is_none());
     assert!(app.pending_epoch_backfill_intents().unwrap().is_empty());
 }
+
+#[test]
+fn given_up_epoch_gaps_tracks_parked_and_retired_and_respects_epoch_advance() {
+    let storage = SqliteAccountStorage::in_memory().unwrap();
+    let app = storage.app_storage();
+    let active_group = [1u8; 16];
+    let parked_group = [2u8; 16];
+    let retired_group = [3u8; 16];
+    let route_parked = TransportReconciliationRoute::Group([2; 32]);
+
+    for (group, epoch) in [
+        (active_group, 5u64),
+        (parked_group, 7u64),
+        (retired_group, 9u64),
+    ] {
+        app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group),
+            stalled_epoch: epoch,
+        }])
+        .unwrap();
+    }
+
+    // Active gaps are not given up.
+    assert!(app.recovery_given_up_epoch_gaps().unwrap().is_empty());
+    assert!(
+        !app.recovery_epoch_gap_given_up(&active_group, Some(5))
+            .unwrap()
+    );
+
+    // Exhausting `parked_group` marks it given up.
+    let parked_ticket = app
+        .recovery_epoch_gap(&parked_group)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app.begin_recovery_epoch_gap_retry(parked_ticket, &[(route_parked, 100)], 1_000)
+            .unwrap()
+    );
+    assert!(
+        app.finish_recovery_epoch_gap_retry(parked_ticket, 1, 1_010, 30, true)
+            .unwrap()
+    );
+
+    // Exhausting then dismissing `retired_group` marks `retired = 1`.
+    let route_retired = TransportReconciliationRoute::Group([3; 32]);
+    let retired_ticket = app
+        .recovery_epoch_gap(&retired_group)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app.begin_recovery_epoch_gap_retry(retired_ticket, &[(route_retired, 100)], 1_000)
+            .unwrap()
+    );
+    assert!(
+        app.finish_recovery_epoch_gap_retry(retired_ticket, 1, 1_010, 30, true)
+            .unwrap()
+    );
+    let parked_retired = app
+        .recovery_epoch_gap(&retired_group)
+        .unwrap()
+        .unwrap()
+        .ticket;
+    assert!(
+        app.retire_parked_recovery_obligation(
+            parked_retired.id,
+            parked_retired.revision,
+            1_020_000
+        )
+        .unwrap()
+    );
+
+    let given_up = app.recovery_given_up_epoch_gaps().unwrap();
+    assert_eq!(
+        given_up,
+        vec![(parked_group.to_vec(), 7), (retired_group.to_vec(), 9)]
+    );
+    assert!(
+        app.recovery_epoch_gap_given_up(&parked_group, Some(7))
+            .unwrap()
+    );
+    assert!(
+        app.recovery_epoch_gap_given_up(&retired_group, Some(9))
+            .unwrap()
+    );
+    assert!(
+        app.recovery_epoch_gap_given_up(&retired_group, None)
+            .unwrap()
+    );
+    // Advancing local_epoch past stalled_epoch stops treating the gap as given up.
+    assert!(
+        !app.recovery_epoch_gap_given_up(&retired_group, Some(10))
+            .unwrap()
+    );
+    assert!(
+        !app.recovery_epoch_gap_given_up(&parked_group, Some(8))
+            .unwrap()
+    );
+
+    // Explicit repair unparks `exhausted = 1`, while leaving user-dismissed
+    // `retired = 1` intact.
+    app.rearm_all_recovery_units().unwrap();
+    assert_eq!(
+        app.recovery_given_up_epoch_gaps().unwrap(),
+        vec![(retired_group.to_vec(), 9)]
+    );
+    assert!(
+        !app.recovery_epoch_gap_given_up(&parked_group, Some(7))
+            .unwrap()
+    );
+    assert!(
+        app.recovery_epoch_gap_given_up(&retired_group, Some(9))
+            .unwrap()
+    );
+}

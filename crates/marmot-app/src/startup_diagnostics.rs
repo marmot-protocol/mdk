@@ -289,11 +289,11 @@ impl Drop for NativeStartupProbe {
 impl crate::MarmotApp {
     /// Enable/revoke native startup observations independently of upload consent. Disabled by default.
     pub fn set_startup_diagnostics_enabled(&self, enabled: bool) {
-        self.startup_diagnostics.set_enabled(enabled);
+        self.inner.startup_diagnostics.set_enabled(enabled);
     }
     /// Return bounded anonymous progress without opening storage or loading account secrets.
     pub fn startup_diagnostics_snapshot(&self) -> NativeStartupSnapshot {
-        self.startup_diagnostics.snapshot()
+        self.inner.startup_diagnostics.snapshot()
     }
 }
 
@@ -352,7 +352,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let app = crate::MarmotApp::with_relays(root.path(), Vec::new());
         app.set_startup_diagnostics_enabled(true);
-        let held = app.account_storages.lock().unwrap();
+        let held = app.inner.account_storages.lock().unwrap();
         let worker = {
             let app = app.clone();
             std::thread::spawn(move || app.account_storage("synthetic-private-label").is_err())
@@ -393,12 +393,13 @@ mod tests {
     fn cached_account_reads_preserve_first_open_history() {
         let root = tempfile::tempdir().unwrap();
         let app = crate::MarmotApp::with_relays(root.path(), Vec::new());
-        app.account_storages.lock().unwrap().insert(
+        app.inner.account_storages.lock().unwrap().insert(
             "synthetic-private-label".to_owned(),
             storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap(),
         );
         app.set_startup_diagnostics_enabled(true);
         let first_open = app
+            .inner
             .startup_diagnostics
             .observe(NativeStartupStage::MigrationApply);
         first_open.progress(NativeStartupStage::MigrationApply, Some(104), 1);

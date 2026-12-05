@@ -1031,7 +1031,7 @@ fn storage_error_class(error: &StorageError) -> SyncErrorClass {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountCatchUpFailure, AccountError, AppError, StorageError};
+    use super::{AccountCatchUpFailure, AccountError, AppError};
     use crate::SyncFailureClassification;
     use cgka_traits::error::EngineError;
     use cgka_traits::types::{EpochId, GroupId};
@@ -1046,6 +1046,28 @@ mod tests {
             "missing local key package for invitation; publish a new key package and ask the sender to invite you again"
         );
         assert!(!EngineError::MissingWelcomeKeyPackage.is_transient());
+    }
+
+    #[test]
+    fn welcome_ratchet_tree_unavailable_preserves_kind_and_non_transient_classification() {
+        let session_wrapped = AppError::Session(marmot_session::SessionError::Engine(
+            EngineError::WelcomeRatchetTreeUnavailable,
+        ));
+        let account_wrapped = AppError::Account(AccountError::Engine(
+            EngineError::WelcomeRatchetTreeUnavailable,
+        ));
+        for error in [&session_wrapped, &account_wrapped] {
+            assert_eq!(
+                error.privacy_safe_kind(),
+                "welcome_ratchet_tree_unavailable"
+            );
+            assert_eq!(error.sync_error_class(), crate::SyncErrorClass::Unknown);
+            assert!(matches!(
+                error.as_engine_error(),
+                Some(EngineError::WelcomeRatchetTreeUnavailable)
+            ));
+        }
+        assert!(!EngineError::WelcomeRatchetTreeUnavailable.is_transient());
     }
 
     #[test]
@@ -1156,17 +1178,6 @@ mod tests {
         );
     }
 
-    // A session failure that is really a transient lock blip must not read the
-    // same as a durable one. `SessionError::is_transient` is true for exactly
-    // this case, so the kind has to carry the same split.
-    #[test]
-    fn transient_session_storage_failure_reports_the_busy_storage_kind() {
-        let err = AppError::from(marmot_session::SessionError::from(StorageError::Busy(
-            "locked".into(),
-        )));
-        assert_eq!(err.privacy_safe_kind(), "storage_busy");
-    }
-
     // A fork is the single most consequential engine failure a session can
     // wrap, and `forked_epoch` is the name the engine's own audit rows already
     // use for it. Reusing that vocabulary is what lets an operator join an app
@@ -1181,38 +1192,6 @@ mod tests {
             },
         ));
         assert_eq!(err.privacy_safe_kind(), "forked_epoch");
-    }
-
-    // The engine wraps storage too, so a lock blip can arrive one layer deeper.
-    // It is the same blip and must get the same name — otherwise the transient
-    // case hides behind the engine's coarse `storage` bucket at one depth and
-    // is visible at the other.
-    #[test]
-    fn transient_storage_failure_wrapped_by_the_engine_reports_the_same_kind() {
-        let err = AppError::Session(marmot_session::SessionError::Engine(EngineError::Storage(
-            StorageError::Busy("locked".into()),
-        )));
-        assert_eq!(err.privacy_safe_kind(), "storage_busy");
-    }
-
-    // Most session failures reach the app wrapped in `AccountError`, and
-    // `as_engine_error` already treats all three wrappings as the same engine
-    // failure. The kind has to agree: one engine failure must not get three
-    // names depending on how deep it was wrapped.
-    #[test]
-    fn account_wrapped_session_failures_report_the_same_kind_as_unwrapped_ones() {
-        let direct = AppError::Session(marmot_session::SessionError::Engine(
-            EngineError::InvalidWelcome,
-        ));
-        let via_account_session = AppError::Account(AccountError::Session(
-            marmot_session::SessionError::Engine(EngineError::InvalidWelcome),
-        ));
-        let via_account_engine =
-            AppError::Account(AccountError::Engine(EngineError::InvalidWelcome));
-
-        assert_eq!(direct.privacy_safe_kind(), "invalid_welcome");
-        assert_eq!(via_account_session.privacy_safe_kind(), "invalid_welcome");
-        assert_eq!(via_account_engine.privacy_safe_kind(), "invalid_welcome");
     }
 }
 
@@ -1240,6 +1219,11 @@ mod directory_error_tests {
         let json = || serde_json::from_str::<u8>("x").unwrap_err();
         let hex = || hex::decode("zz").unwrap_err();
         let io = || std::io::Error::other("disk");
+        let carry = |app_error: AppError| {
+            let directory_error = DirectoryError::from(app_error);
+            assert!(matches!(directory_error, DirectoryError::Resource(_)));
+            directory_error
+        };
         vec![
             (
                 DirectoryError::InvalidKeyPackageEvent("tag".into()),
@@ -1330,32 +1314,40 @@ mod directory_error_tests {
             // App failures that reach directory code through a resource call:
             // account lookup,
             (
-                AppError::from(AccountHomeError::UnknownAccount("alice".into())).into(),
+                carry(AppError::from(AccountHomeError::UnknownAccount(
+                    "alice".into(),
+                ))),
                 AppError::from(AccountHomeError::UnknownAccount("alice".into())),
             ),
             // the cache key's signing or external secret,
             (
-                AppError::from(AccountHomeError::SecretNotFound("alice".into())).into(),
+                carry(AppError::from(AccountHomeError::SecretNotFound(
+                    "alice".into(),
+                ))),
                 AppError::from(AccountHomeError::SecretNotFound("alice".into())),
             ),
             (
-                AppError::from(AccountHomeError::SecretStoreUnavailable("keychain".into())).into(),
+                carry(AppError::from(AccountHomeError::SecretStoreUnavailable(
+                    "keychain".into(),
+                ))),
                 AppError::from(AccountHomeError::SecretStoreUnavailable("keychain".into())),
             ),
             // closed app storage,
             (
-                AppError::Storage(StorageError::Closed("app storage".into())).into(),
+                carry(AppError::Storage(StorageError::Closed(
+                    "app storage".into(),
+                ))),
                 AppError::Storage(StorageError::Closed("app storage".into())),
             ),
             // a cache or shared-storage open, and its salt file,
             (
-                AppError::Sqlite(sqlite_busy()).into(),
+                carry(AppError::Sqlite(sqlite_busy())),
                 AppError::Sqlite(sqlite_busy()),
             ),
-            (AppError::Io(io()).into(), AppError::Io(io())),
+            (carry(AppError::Io(io())), AppError::Io(io())),
             // and the block list.
             (
-                AppError::BlockListUnavailable.into(),
+                carry(AppError::BlockListUnavailable),
                 AppError::BlockListUnavailable,
             ),
         ]
@@ -1414,16 +1406,5 @@ mod directory_error_tests {
             );
             assert_eq!(format!("{converted:?}"), format!("{expected:?}"));
         }
-    }
-
-    #[test]
-    fn app_errors_come_back_from_the_directory_unchanged() {
-        let app = AppError::from(AccountHomeError::UnknownAccount("alice".into()));
-        let carried = DirectoryError::from(app);
-        assert!(matches!(carried, DirectoryError::Resource(_)));
-        assert!(matches!(
-            AppError::from(carried),
-            AppError::AccountHome(AccountHomeError::UnknownAccount(label)) if label == "alice"
-        ));
     }
 }

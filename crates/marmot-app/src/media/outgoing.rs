@@ -207,6 +207,24 @@ impl HostSource {
             })
     }
 
+    pub(crate) fn plaintext_digest(mut self) -> Result<String, AppError> {
+        let mut hash = Sha256::new();
+        let mut buffer = Zeroizing::new(vec![0; FILE_TRANSFER_BUFFER_BYTES]);
+        while self.read < self.len {
+            self.control.check()?;
+            let len = (self.len - self.read).min(buffer.len() as u64) as usize;
+            self.read_exact(&mut buffer[..len]).map_err(source_error)?;
+            hash.update(&buffer[..len]);
+        }
+        if !self.unchanged() {
+            return Err(AppError::InvalidEncryptedMedia(
+                "media source changed during reading".into(),
+            ));
+        }
+        self.control.check()?;
+        Ok(hex::encode(hash.finalize()))
+    }
+
     /// A second handle on the source, for checking it is unchanged while the
     /// store still holds this one as the body it reads.
     pub(crate) fn watch(&self) -> Result<HostSourceWatch, AppError> {
@@ -844,7 +862,8 @@ impl SendStaging {
     ) -> Result<Self, AppError> {
         let storage = app.account_storage(account)?;
         let media = app.account_media_store(account, &storage)?;
-        let fallback_policy = crate::runtime::attachment_controls::default_policy(&app.config);
+        let fallback_policy =
+            crate::runtime::attachment_controls::default_policy(&app.inner.config);
         Self::open_with_handles(
             storage,
             media,
@@ -918,7 +937,7 @@ pub(crate) fn send_disk_policy(
     app: &MarmotApp,
     storage: &SqliteAccountStorage,
 ) -> Result<DiskPolicy, AppError> {
-    let fallback = crate::runtime::attachment_controls::default_policy(&app.config);
+    let fallback = crate::runtime::attachment_controls::default_policy(&app.inner.config);
     send_disk_policy_with_fallback(storage, &fallback)
 }
 

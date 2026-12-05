@@ -278,22 +278,24 @@ fn published_count(relay: &ScriptedPushRelayClient) -> usize {
     relay.published_events.lock().unwrap().len()
 }
 
-pub(in crate::tests) async fn send_text(
-    client: &mut AppClient,
-    chat: &GroupId,
-    content: &str,
-) -> String {
-    client
-        .send_app_event(
-            chat,
-            AppMessageIntent::Chat {
-                content: content.to_owned(),
-            },
-        )
-        .await
-        .unwrap()
-        .0
-        .id
+pub(in crate::tests) fn send_text<'a>(
+    client: &'a mut AppClient,
+    chat: &'a GroupId,
+    content: &'a str,
+) -> impl std::future::Future<Output = String> + 'a {
+    crate::client::boxed(move || async move {
+        client
+            .send_app_event(
+                chat,
+                AppMessageIntent::Chat {
+                    content: content.to_owned(),
+                },
+            )
+            .await
+            .unwrap()
+            .0
+            .id
+    })
 }
 
 /// The phone edits the laptop's roster entry and the laptop takes the
@@ -2099,6 +2101,80 @@ fn pruning_imported_history_is_announced() {
         assert!(history_state(&devices.laptop, &chat).is_empty());
         assert!(!device_group_seam(&mut devices.laptop), "nothing new");
     });
+}
+
+/// A deferred device-label refresh that succeeds during an otherwise
+/// account-clean recheck turn must still invalidate A's `chat_history_imports`
+/// answer so hosts never read stale source names after `ChatHistoryImportsChanged`
+/// (mdk#3805).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_device_label_refresh_updates_published_read_state_on_recheck() {
+    let (mut devices, group, chat, _first) = Box::pin(history_devices()).await;
+    name_phone(&mut devices, &group, "Phone").await;
+    add_laptop(&mut devices, &chat).await;
+    devices.phone.drive_history_deliveries().await;
+    deliver_all(&mut devices.laptop, &devices.relay).await;
+    assert!(device_group_seam(&mut devices.laptop));
+
+    devices.laptop.start_read_state(
+        crate::client::read_state::read_state_channel().0,
+        crate::client::read_state::UploadsInFlight::default(),
+    );
+    let state = devices.laptop.subscribe_read_state().unwrap();
+    devices.laptop.close_read_state_unit();
+    devices.laptop.publish_read_state();
+    assert!(matches!(
+        state.borrow().account.chat_history_imports.as_deref(),
+        Ok([ChatHistoryImport { state: ChatHistoryImportState::Imported { from, .. }, .. }])
+            if *from == phone_named(&devices, "Phone")
+    ));
+
+    // Rename the phone while the laptop's temp device_labels write fails,
+    // leaving a deferred refresh due after its roster change drains.
+    name_phone(&mut devices, &group, "Renamed phone").await;
+    storage(&devices.laptop_app)
+        .execute_batch_for_test(
+            "CREATE TEMP TRIGGER refuse_device_label_write BEFORE INSERT ON device_labels \
+             BEGIN SELECT RAISE(ABORT, 'device label write blocked'); END;",
+        )
+        .unwrap();
+    let failed = device_group_events(&mut devices.laptop);
+    assert!(
+        failed
+            .iter()
+            .any(|event| matches!(event, crate::MarmotAppEvent::LinkedDevicesChanged { .. }))
+    );
+    assert!(!failed.iter().any(|event| matches!(
+        event,
+        crate::MarmotAppEvent::ChatHistoryImportsChanged { .. }
+    )));
+    devices.laptop.open_read_state_unit();
+    devices.laptop.close_read_state_unit();
+    devices.laptop.publish_read_state();
+    assert!(matches!(
+        state.borrow().account.chat_history_imports.as_deref(),
+        Ok([ChatHistoryImport { state: ChatHistoryImportState::Imported { from, .. }, .. }])
+            if *from == phone_named(&devices, "Phone")
+    ));
+
+    // Drop the trigger and simulate an otherwise account-clean recheck turn
+    // (closed unit + mark_read_state_recheck): the deferred refresh must still
+    // update A's published history-import source label.
+    storage(&devices.laptop_app)
+        .execute_batch_for_test("DROP TRIGGER temp.refuse_device_label_write")
+        .unwrap();
+    devices.laptop.mark_read_state_recheck();
+    let recovered = device_group_events(&mut devices.laptop);
+    assert!(recovered.iter().any(|event| matches!(
+        event,
+        crate::MarmotAppEvent::ChatHistoryImportsChanged { .. }
+    )));
+    devices.laptop.publish_read_state();
+    assert!(matches!(
+        state.borrow().account.chat_history_imports.as_deref(),
+        Ok([ChatHistoryImport { state: ChatHistoryImportState::Imported { from, .. }, .. }])
+            if *from == phone_named(&devices, "Renamed phone")
+    ));
 }
 
 /// Deleting the chat's data locally removes its imported rows through the

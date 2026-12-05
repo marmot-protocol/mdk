@@ -30,5 +30,8 @@ c_mirror! {
         opt_str event_json,
         /// When a relay last confirmed the event, in Unix seconds.
         opt_copy has_fetched_at/fetched_at: u64,
+        /// A `nostr:` URI with public relay hints for the same target; NULL when
+        /// none is known. Copy it when non-NULL, else the authored reference.
+        opt_str share_reference,
     }
 }

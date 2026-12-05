@@ -1,0 +1,423 @@
+//! Deterministic real-writer fixture generator for `account-v0.17.0.sql`.
+//!
+//! Run inside a checkout of tag `v0.17.0` (`4df811aea99269b437a6023be9446a5141e93cbe`):
+//! ```sh
+//! cargo run --offline --locked -p storage-sqlite --example write_fixture -- \
+//!     <encrypted-out.sqlite> <plain-out.sqlite>
+//! sqlite3 <plain-out.sqlite> .dump > crates/storage-sqlite/fixtures/account-v0.17.0.sql
+//! ```
+//! Key used for the encrypted write pass: `SqlCipherKey::raw([0x17; 32])`.
+
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use cgka_traits::capabilities::GroupCapabilities;
+use cgka_traits::group::{Group, Member, ProtocolProfile};
+use cgka_traits::storage::{CommittedMembers, GroupStorage as _, MessageStorage as _};
+use cgka_traits::types::{EpochId, GroupId, MemberId, MessageId};
+use media_store::{Category, MediaStore};
+use sha2::{Digest, Sha256};
+use storage_sqlite::{
+    AttachmentKeepMedia, AvatarFileImage, AvatarImageFormat, AvatarPublication, BackupHistorySource,
+    BackupRestoreArchive, BackupRunHead, BackupSchedule, CopyFloorReason, DeviceGroupRecord,
+    DeviceGroupTrust, FirstTrustedRoster, LocalSubmission, MuteSetting, RecoveryCoverageProof,
+    RecoveryCoverageSlice, RecoveryLossCause, RecoveryRelayCaps, SmallStateItem, SmallStateRule,
+    SmallStateValue, SmallStateVersion, SqlCipherHardening, SqlCipherKey, SqliteAccountStorage,
+    SqliteMediaCatalog, StoredAccountGroup, StoredAccountState, StoredAppEvent,
+    StoredEpochBackfillIntent, StoredEpochStallEvidence, StoredMessageDraftAttachment,
+    TransportReconciliationRoute, open_hardened_sqlcipher,
+};
+
+struct DeterministicSmallStateRule(AtomicU8);
+
+impl SmallStateRule for DeterministicSmallStateRule {
+    fn wins(&self, incoming: &SmallStateItem, held: &SmallStateItem) -> bool {
+        (incoming.version.map(|v| v.version), &incoming.group_id_hex)
+            > (held.version.map(|v| v.version), &held.group_id_hex)
+    }
+
+    fn new_change_id(&self) -> [u8; 16] {
+        let next = self.0.fetch_add(1, Ordering::Relaxed);
+        [0x50_u8.saturating_add(next); 16]
+    }
+
+    fn pin_index(&self, pinned: &[String]) -> usize {
+        pinned.len()
+    }
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let enc_path = PathBuf::from(args.next().expect("encrypted sqlite output path"));
+    let plain_path = PathBuf::from(args.next().expect("plaintext sqlite output path"));
+    assert!(args.next().is_none(), "expected <enc_path> <plain_path>");
+
+    if let Some(parent) = enc_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    if let Some(parent) = plain_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let _ = std::fs::remove_file(&enc_path);
+    let _ = std::fs::remove_file(&plain_path);
+
+    let key = SqlCipherKey::raw([0x17; 32]);
+    let store = SqliteAccountStorage::open_encrypted(&enc_path, &key).unwrap();
+    assert_eq!(store.migration_summary().0, 182);
+
+    let group_bytes = [0x17_u8; 16];
+    let group_id = GroupId::new(group_bytes.to_vec());
+    let group_hex = hex::encode(group_bytes);
+    let dev_group_hex = "27".repeat(16);
+    let route_id = [0x37_u8; 32];
+    let local_member_hex = "11".repeat(32);
+    let peer_member_hex = "22".repeat(32);
+
+    let group = Group {
+        id: group_id.clone(),
+        name: "v0.17.0 Fixture Chat".to_owned(),
+        description: "Synthetic real-writer v0.17.0 era account".to_owned(),
+        epoch: EpochId(4),
+        members: vec![
+            Member {
+                id: MemberId::new([0x11; 32].to_vec()),
+                credential: b"cred-alice-v017".to_vec(),
+            },
+            Member {
+                id: MemberId::new([0x22; 32].to_vec()),
+                credential: b"cred-bob-v017".to_vec(),
+            },
+        ],
+        required_capabilities: GroupCapabilities::default(),
+        protocol_profile: ProtocolProfile::Current,
+        removed: false,
+        unrecoverable: false,
+        disbanded: None,
+        join_epoch: EpochId(1),
+        local_copy_install_epoch: EpochId(1),
+        self_removed_sibling_slots: Default::default(),
+        local_copy_welcome_created_at: None,
+        device_roster_departures: Vec::new(),
+    };
+    let committed = CommittedMembers::of_members(&group.members);
+    store.put_group_with_roster(&group, &committed).unwrap();
+
+    store
+        .put_ingress_dedup_marker(&MessageId::new([0xD7; 32].to_vec()))
+        .unwrap();
+    store
+        .put_processed_transport_id(&group_id, &MessageId::new([0xE7; 32].to_vec()))
+        .unwrap();
+
+    let app = store.app_storage();
+    app.save_account_projection_state(
+        &StoredAccountState {
+            label: "v017-account".to_owned(),
+            seen_events: vec!["a7".repeat(32)],
+            last_transport_timestamp: Some(1_770_000_200),
+            groups: vec![StoredAccountGroup {
+                group_id_hex: group_hex.clone(),
+                endpoint: "wss://relay.example".to_owned(),
+                profile_name: "v0.17.0 Fixture Chat".to_owned(),
+                profile_description: "Synthetic v0.17.0 era chat".to_owned(),
+                image_hash_hex: String::new(),
+                image_key_hex: String::new(),
+                image_nonce_hex: String::new(),
+                image_upload_key_hex: String::new(),
+                image_media_type: None,
+                admin_keys_hex: local_member_hex.clone(),
+                archived: false,
+                pending_confirmation: false,
+                member_count: Some(2),
+                direct_member_ids_hex: Some(vec![local_member_hex.clone(), peer_member_hex.clone()]),
+                presentation_member_ids_hex: Some(vec![
+                    local_member_hex.clone(),
+                    peer_member_hex.clone(),
+                ]),
+                welcomer_account_id_hex: None,
+                via_welcome_message_id_hex: None,
+                nostr_routing_last_epoch: 4,
+                prior_nostr_routes: Vec::new(),
+                self_membership: Default::default(),
+                components: Vec::new(),
+            }],
+        },
+        64,
+        300,
+    )
+    .unwrap();
+
+    // Write a root message plus a pre-0208 NIP-22 kind-1111 comment so upgrading
+    // through migration 0208 repairs `reply_to_message_id_hex`.
+    let root_msg_hex = "b7".repeat(32);
+    let comment_msg_hex = "c7".repeat(32);
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: group_hex.clone(),
+        message_id_hex: root_msg_hex.clone(),
+        source_message_id_hex: None,
+        source_epoch: Some(4),
+        direction: "inbound".to_owned(),
+        sender: peer_member_hex.clone(),
+        plaintext: "root message before nip22".to_owned(),
+        kind: 9,
+        tags: vec![vec!["h".to_owned(), hex::encode(route_id)]],
+        recorded_at: 1_770_000_050,
+        received_at: 1_770_000_055,
+        origin_commit_id: None,
+        moderation_grant: false,
+    })
+    .unwrap();
+    app.record_app_event(&StoredAppEvent {
+        group_id_hex: group_hex.clone(),
+        message_id_hex: comment_msg_hex,
+        source_message_id_hex: None,
+        source_epoch: Some(4),
+        direction: "inbound".to_owned(),
+        sender: peer_member_hex.clone(),
+        plaintext: "nip22 comment written pre-0208".to_owned(),
+        kind: 1111,
+        tags: vec![
+            vec!["h".to_owned(), hex::encode(route_id)],
+            vec!["k".to_owned(), "1".to_owned()],
+            vec!["e".to_owned(), root_msg_hex.clone()],
+        ],
+        recorded_at: 1_770_000_060,
+        received_at: 1_770_000_065,
+        origin_commit_id: None,
+        moderation_grant: false,
+    })
+    .unwrap();
+
+    let no_mentions = |_sender: &str, _tags: &[Vec<String>]| false;
+    app.ensure_chat_list_rows(&local_member_hex, &no_mentions)
+        .unwrap();
+
+    // Device groups (0125): Creating -> Created via trust_device_group.
+    assert!(
+        app.insert_device_group(&DeviceGroupRecord {
+            group_id_hex: dev_group_hex.clone(),
+            trust: DeviceGroupTrust::Creating,
+            key_package_ref_hex: Some("aa".repeat(32)),
+            recorded_at: 1_770_000_010,
+        })
+        .unwrap()
+    );
+    app.trust_device_group(
+        &dev_group_hex,
+        DeviceGroupTrust::Creating,
+        DeviceGroupTrust::Created,
+        None,
+        1_770_000_015,
+        &FirstTrustedRoster {
+            own: &[],
+            roster: &[],
+            now: 1_770_000_015,
+        },
+    )
+    .unwrap();
+
+    // Small state (0161).
+    assert!(app.start_small_state().unwrap());
+    app.set_chat_pinned(&group_hex, true).unwrap();
+    let rule = DeterministicSmallStateRule(AtomicU8::new(1));
+    app.sync_small_state(
+        &local_member_hex,
+        &[SmallStateItem {
+            group_id_hex: group_hex.clone(),
+            value: SmallStateValue::Mute(MuteSetting::Muted),
+            version: Some(SmallStateVersion {
+                version: 1,
+                change_id: [0x58; 16],
+            }),
+        }],
+        &rule,
+        &no_mentions,
+    )
+    .unwrap();
+    app.begin_small_state_broadcast(1_770_000_060, 4).unwrap();
+
+    // Backups (0163, 0164, 0168).
+    let backup_recovery_key = [0xB7_u8; 32];
+    let backup_writer = [0x37_u8; 32];
+    let backup_id = [0x57_u8; 16];
+    let condemned_backup_id = [0x67_u8; 16];
+    let head_sha = [0xD7_u8; 32];
+    app.keep_recovery_key(&backup_recovery_key).unwrap();
+    app.schedule_backup_pass(BackupSchedule {
+        next_pass_at: 1_770_005_000,
+        failed_passes: 0,
+    })
+    .unwrap();
+    app.note_backup_writer(&backup_recovery_key, &backup_writer, 1_770_000_020)
+        .unwrap();
+    app.begin_backup_run(&backup_id, &backup_recovery_key, 1_770_000_030)
+        .unwrap();
+    app.record_backup_run_head(
+        &backup_id,
+        &BackupRunHead {
+            sha256: hex::encode(head_sha),
+            size: 128,
+            server: "https://blossom.example".to_owned(),
+            publish_until: 1_770_100_000,
+        },
+    )
+    .unwrap();
+    app.condemn_backup_blobs(
+        &backup_recovery_key,
+        &condemned_backup_id,
+        &[("e7".repeat(32), "https://blossom.example".to_owned())],
+        1_770_000_040,
+        1_770_000_050,
+    )
+    .unwrap();
+    app.put_backup_restore_archive(
+        &BackupRestoreArchive {
+            source: BackupHistorySource {
+                recovery_public_key: backup_recovery_key,
+                backup_id,
+                head_sha256: head_sha,
+                written_at: 1_770_000_030,
+            },
+            head_server: "https://blossom.example".to_owned(),
+            head_size: 128,
+        },
+        std::slice::from_ref(&group_id),
+    )
+    .unwrap();
+
+    // Gen-2 coverage ledger / recovery units / epoch-gap (0123..0153).
+    let route = TransportReconciliationRoute::Group(route_id);
+    let relay = "wss://relay.example";
+    app.record_account_recovery_loss(
+        "v017-account",
+        RecoveryLossCause::Queue,
+        1,
+        1,
+        1_770_000_070,
+    )
+    .unwrap();
+    app.widen_recovery_coverage_goals(
+        std::slice::from_ref(&route),
+        1_770_000_000,
+        CopyFloorReason::Clamp,
+    )
+    .unwrap();
+    app.record_recovery_coverage(
+        &[RecoveryCoverageSlice {
+            route: &route,
+            relay,
+            since_seconds: 1_770_000_000,
+            until_seconds: 1_770_000_100,
+            proof: RecoveryCoverageProof::SweepSlice,
+        }],
+        1_770_000_080,
+    )
+    .unwrap();
+    app.begin_recovery_unit_attempt(
+        &route,
+        relay,
+        Some(RecoveryRelayCaps {
+            max_limit: Some(500),
+            negentropy: true,
+        }),
+        1_770_000_085,
+    )
+    .unwrap();
+    app.record_recovery_unit_slicing(&route, relay, 60, Some(500))
+        .unwrap();
+    app.arm_epoch_backfill_intents(&[StoredEpochBackfillIntent {
+        group_id_hex: group_hex.clone(),
+        stalled_epoch: 3,
+    }])
+    .unwrap();
+    app.record_recovery_evidence(
+        &[StoredEpochStallEvidence {
+            group_id_hex: group_hex.clone(),
+            stalled_epoch: 3,
+            fruitless_completions: 1,
+            fruitless_reported: false,
+            last_arm_at_ms: 1_770_000_090,
+        }],
+        1,
+    )
+    .unwrap();
+
+    // Pre-0209 inline draft + local submission + media catalog.
+    app.save_message_draft(
+        &group_hex,
+        "inline draft from v0.17.0",
+        Some(&root_msg_hex),
+        &[StoredMessageDraftAttachment {
+            id: "att-v017-1".to_owned(),
+            file_name: "clip.png".to_owned(),
+            media_type: "image/png".to_owned(),
+            plaintext: b"synthetic-v017-inline-bytes".to_vec(),
+            dim: Some("24x24".to_owned()),
+            thumbhash: None,
+            duration_seconds: None,
+            waveform_samples: Vec::new(),
+        }],
+    )
+    .unwrap();
+
+    app.insert_local_submission(&LocalSubmission {
+        group_id_hex: group_hex,
+        client_token: "token-v017-1".to_owned(),
+        message_id_hex: "f7".repeat(32),
+        request_hash: vec![0x17; 32],
+        payload_hash: vec![0x27; 32],
+        payload: Some(b"pending-v017-payload".to_vec()),
+        request_json: Some("{\"kind\":9}".to_owned()),
+        state: 0,
+        outcome_json: None,
+    })
+    .unwrap();
+
+    app.set_attachment_keep_media(AttachmentKeepMedia::SixMonths)
+        .unwrap();
+
+    let avatar_ref = app
+        .bind_avatar_source(&peer_member_hex, "https://cdn.example/avatar-v017.png")
+        .unwrap();
+    let avatar_bytes = b"\x89PNG\r\n\x1a\nsynthetic-avatar-v017".to_vec();
+    let avatar_len = avatar_bytes.len() as u64;
+    let avatar_digest: [u8; 32] = Sha256::digest(&avatar_bytes).into();
+    let avatar_file_image =
+        AvatarFileImage::new(avatar_len, AvatarImageFormat::Png, 32, 32).unwrap();
+    let avatar_status = app.avatar_status(&avatar_ref, 1_770_000_070).unwrap();
+    let avatar_pub = AvatarPublication::new(
+        app.clone(),
+        avatar_ref,
+        avatar_status.content_revision,
+        avatar_file_image,
+        Some(1_770_010_000),
+    )
+    .unwrap();
+    let media_dir = enc_path.parent().unwrap().join("media-v017");
+    let media_store = MediaStore::new(&media_dir, SqliteMediaCatalog::new(app.clone()));
+    let mut avatar_cursor = Cursor::new(avatar_bytes);
+    media_store
+        .publish(
+            &avatar_pub,
+            Category::Cache,
+            &mut avatar_cursor,
+            avatar_len,
+            avatar_digest,
+            1_770_000_080,
+            &|| false,
+        )
+        .unwrap();
+
+    media_store.close();
+    drop(app);
+    store.close().unwrap();
+
+    let conn = rusqlite::Connection::open(&enc_path).unwrap();
+    open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
+    conn.execute_batch(&format!(
+        "ATTACH DATABASE '{}' AS plain KEY ''; SELECT sqlcipher_export('plain'); DETACH DATABASE plain;",
+        plain_path.display()
+    ))
+    .unwrap();
+}

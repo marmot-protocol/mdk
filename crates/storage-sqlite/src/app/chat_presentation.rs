@@ -170,26 +170,26 @@ fn invalid(detail: &str) -> StorageError {
 
 impl SqliteAppStorage {
     pub fn chat_presentation_version(&self) -> StorageResult<ChatPresentationVersion> {
-        let conn = self.lock()?;
-        conn.query_row(
-            "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
-            [],
-            |r| {
-                Ok(ChatPresentationVersion {
-                    store_epoch: r.get(0)?,
-                    revision: nonnegative(r, 1)?,
-                })
-            },
-        )
-        .storage()
+        self.connection.with_read_only(|conn| {
+            conn.query_row(
+                "SELECT store_epoch, revision FROM chat_presentation_meta WHERE id = 1",
+                [],
+                |r| {
+                    Ok(ChatPresentationVersion {
+                        store_epoch: r.get(0)?,
+                        revision: nonnegative(r, 1)?,
+                    })
+                },
+            )
+            .storage()
+        })
     }
     /// Missing/pending are explicit; this read never writes or hydrates. Same-subject dirty
     /// values remain renderable as LastKnown. Membership changes erase old-subject evidence.
     pub fn chat_presentation(&self, group: &str) -> StorageResult<ChatPresentationRead> {
         let group = canonical_group_id_hex(group);
-        let conn = self.lock()?;
-        let row: Option<(Option<Vec<u8>>, bool)> = conn
-            .query_row(
+        let row: Option<(Option<Vec<u8>>, bool)> = self.connection.with_read_only(|conn| {
+            conn.query_row(
                 "SELECT presentation_json,
                         presentation_applied_source_revision != presentation_source_revision
                  FROM chat_list_rows WHERE group_id_hex = ?1",
@@ -197,7 +197,8 @@ impl SqliteAppStorage {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .storage()?;
+            .storage()
+        })?;
         match row {
             None => Ok(ChatPresentationRead::Missing),
             Some((None, _)) => Ok(ChatPresentationRead::Pending),
@@ -209,8 +210,8 @@ impl SqliteAppStorage {
     /// Whether the presentation pass has rows left: a legacy row to
     /// initialize, or an input not yet applied. Reads only (mdk#2923).
     pub fn chat_presentation_work_pending(&self) -> StorageResult<bool> {
-        self.lock()?
-            .query_row_cached(
+        self.connection.with_read_only(|conn| {
+            conn.query_row_cached(
                 "SELECT EXISTS(SELECT 1 FROM chat_presentation_row_work)
                      OR EXISTS(SELECT 1 FROM chat_list_rows INDEXED BY chat_presentation_pending
                          WHERE presentation_json IS NULL
@@ -219,6 +220,7 @@ impl SqliteAppStorage {
                 |row| row.get(0),
             )
             .storage()
+        })
     }
 
     /// The pending partial index is the durable backfill worklist. Committed rows leave it;
@@ -273,7 +275,7 @@ impl SqliteAppStorage {
         group: &str,
     ) -> StorageResult<Option<ChatPresentationInput>> {
         self.connection
-            .with_deferred_read(|conn| presentation_input_tx(conn, group))
+            .with_deferred_read_only(|conn| presentation_input_tx(conn, group))
     }
 
     /// Account orchestration supplies the complete authoritative two-account roster, including named groups.

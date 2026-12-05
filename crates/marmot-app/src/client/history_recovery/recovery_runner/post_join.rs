@@ -38,7 +38,7 @@ impl AppClient {
             let storage = self.app.account_storage(&self.state.label)?;
             let app = storage.app_storage();
             let now = super::host::unix_now();
-            let routes = self.recovery_runner_routes();
+            let routes = self.recovery_runner_routes_at(now)?;
             let mut waiting = HashSet::new();
             for group in self.state.groups.clone() {
                 let Ok(bytes) = hex::decode(&group.group_id_hex) else {

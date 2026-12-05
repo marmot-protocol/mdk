@@ -258,13 +258,17 @@ pub(crate) struct SignInNudges(std::sync::Mutex<BTreeMap<String, bool>>);
 
 impl SignInNudges {
     /// A KeyPackage `account_id_hex` published arrived live, or a Welcome
-    /// named one this device did not publish.
-    pub(crate) fn nudge(&self, account_id_hex: &str) {
+    /// named one this device did not publish. Returns `true` only when a
+    /// tracked local account transitions from unnudged to nudged, so other
+    /// accounts' KeyPackages and repeated nudges before the next check emit
+    /// no worker wake.
+    pub(crate) fn nudge(&self, account_id_hex: &str) -> bool {
         if let Ok(mut accounts) = self.0.lock()
             && let Some(nudged) = accounts.get_mut(account_id_hex)
         {
-            *nudged = true;
+            return !std::mem::replace(nudged, true);
         }
+        false
     }
 
     /// Whether a KeyPackage of `account_id_hex` arrived since the last
@@ -307,7 +311,7 @@ impl AppClient {
         }
         let now = Instant::now();
         let account_id_hex = hex::encode(self.runtime.self_id().as_slice());
-        if !self.sign_in_schedule.reading && self.app.sign_in_nudges.take(&account_id_hex) {
+        if !self.sign_in_schedule.reading && self.app.inner.sign_in_nudges.take(&account_id_hex) {
             let schedule = &mut self.sign_in_schedule;
             let earliest = schedule
                 .last
@@ -399,7 +403,7 @@ impl AppClient {
         let own = self.own_key_packages()?;
         let read = SlotRead {
             directory: self.app.directory(),
-            relay_plane: self.app.relay_plane.clone(),
+            relay_plane: self.app.inner.relay_plane.clone(),
             account_id_hex: hex::encode(self.runtime.self_id().as_slice()),
             own_slot: own.slot.clone(),
             step: self.lane_step(crate::RuntimePerformanceOperation::SignInSlotRead),
@@ -1024,7 +1028,7 @@ impl AppClient {
         storage: &SqliteAppStorage,
         roster: &DeviceRosterV1,
     ) -> Result<(), AppError> {
-        let removed = removed_slots(roster, self.app.config.directory_max_future_skew);
+        let removed = removed_slots(roster, self.app.inner.config.directory_max_future_skew);
         if storage.record_sign_in_removals(&removed)? {
             self.unrecognized_sign_ins_changed = true;
         }

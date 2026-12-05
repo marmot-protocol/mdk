@@ -962,8 +962,16 @@ impl MarmotAppRuntime {
         let kinds = query.kinds.clone();
         let account_label = account.label.clone();
         let app = self.accounts.app.clone();
-        let subscription_policy_storage = app.account_storage(&account_label)?;
         let mut events = self.events.subscribe();
+        let open_permit = self
+            .shared
+            .lifecycle()
+            .begin_account_open(&account_id_hex)?;
+        if self.accounts.account_is_tearing_down(&account_id_hex) {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::UnknownAccount(account_label),
+            ));
+        }
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         // Lag recovery must NOT inherit the caller's initial-replay `limit`.
         // That limit caps the *initial* snapshot to the latest N rows; reusing
@@ -975,10 +983,18 @@ impl MarmotAppRuntime {
         // `seen_message_ids` to dedupe what was already delivered. See #180.
         let recovery_query = messages_recovery_query(&query);
         let snapshot_query = query;
-        let app_for_snapshot = app.clone();
-        let account_label_for_snapshot = account_label.clone();
-        let snapshot = blocking_app_task(move || {
-            app_for_snapshot.messages_with_query(&account_label_for_snapshot, snapshot_query)
+        // Opening the store may derive its key and migrate it: never on an
+        // async worker (mdk#3805). Hold the open permit inside the blocking
+        // task until both handle publication and initial snapshot finish so
+        // concurrent removal drains this open before evicting caches.
+        let app_for_init = app.clone();
+        let account_label_for_init = account_label.clone();
+        let (subscription_policy_storage, snapshot) = blocking_app_task(move || {
+            let _permit = open_permit;
+            let storage = app_for_init.account_storage(&account_label_for_init)?;
+            let snapshot =
+                app_for_init.messages_with_query(&account_label_for_init, snapshot_query)?;
+            Ok((storage, snapshot))
         })
         .await?;
         let mut seen_message_ids = MessageSubscriptionSeenIds::from_ids(
@@ -1125,25 +1141,36 @@ impl MarmotAppRuntime {
         let group_id_hex = query.group_id_hex.clone();
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let mut block_changes = app.block_list_updates.subscribe();
-        let policy_storage = app.account_storage(&account_label)?;
-        let subscription_policy_storage = policy_storage.clone();
-        let mut policy_revision = policy_storage.app_storage().block_list_revision()?;
+        let mut block_changes = app.inner.block_list_updates.subscribe();
+        let open_permit = self
+            .shared
+            .lifecycle()
+            .begin_account_open(&account_id_hex)?;
+        if self.accounts.account_is_tearing_down(&account_id_hex) {
+            return Err(AppError::AccountHome(
+                marmot_account::AccountHomeError::UnknownAccount(account_label),
+            ));
+        }
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let snapshot_query = query.clone();
-        let app_for_snapshot = app.clone();
-        let account_label_for_snapshot = account_label.clone();
-        let snapshot = blocking_app_task(move || {
+        let app_for_init = app.clone();
+        let account_label_for_init = account_label.clone();
+        let (policy_storage, mut policy_revision, snapshot) = blocking_app_task(move || {
+            let _permit = open_permit;
+            let storage = app_for_init.account_storage(&account_label_for_init)?;
+            let revision = storage.app_storage().block_list_revision()?;
             let _span = tracing::debug_span!(
                 target: "marmot_app::runtime",
                 "timeline_subscription_snapshot",
                 method = "subscribe_timeline_messages"
             )
             .entered();
-            app_for_snapshot
-                .timeline_messages_with_query(&account_label_for_snapshot, snapshot_query)
+            let snapshot = app_for_init
+                .timeline_messages_with_query(&account_label_for_init, snapshot_query)?;
+            Ok((storage, revision, snapshot))
         })
         .await?;
+        let subscription_policy_storage = policy_storage.clone();
         // Preserve durable filters and ordering; each window read sets its own cursor.
         let mut base_query = query.clone();
         base_query.pagination = TimelinePagination::default();
@@ -1269,7 +1296,7 @@ impl MarmotAppRuntime {
         let account_label = account.label.clone();
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let mut block_changes = app.block_list_updates.subscribe();
+        let mut block_changes = app.inner.block_list_updates.subscribe();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let app_for_snapshot = app.clone();
         let account_label_for_snapshot = account_label.clone();
@@ -1421,7 +1448,7 @@ impl MarmotAppRuntime {
         let account_label = account.label.clone();
         let app = self.accounts.app.clone();
         let mut events = self.events.subscribe();
-        let mut block_changes = app.block_list_updates.subscribe();
+        let mut block_changes = app.inner.block_list_updates.subscribe();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let app_for_snapshot = app.clone();
         let account_label_for_snapshot = account_label.clone();
@@ -1811,9 +1838,9 @@ impl MarmotAppRuntime {
         self.shared.lifecycle().ensure_running()?;
         let mut events = self.events.subscribe();
         let app = self.accounts.app.clone();
-        let mut profiles = app.presentation_signals.profile_updates.subscribe();
-        let mut account_resets = app.presentation_signals.account_resets.subscribe();
-        let mut catalog = app.presentation_signals.subscribe_catalog();
+        let mut profiles = app.inner.presentation_signals.profile_updates.subscribe();
+        let mut account_resets = app.inner.presentation_signals.account_resets.subscribe();
+        let mut catalog = app.inner.presentation_signals.subscribe_catalog();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let (updates_tx, updates_rx) = mpsc::channel(APP_RUNTIME_SUBSCRIPTION_BUFFER);
         tokio::spawn(async move {
@@ -1834,12 +1861,13 @@ impl MarmotAppRuntime {
                         // signal receiver also has pending entries and clears the cache.
                         if !account_resets.is_empty() || matches!(catalog.has_changed(), Ok(true)) {
                             resolver = notifications::NotificationResolver::default();
-                            account_resets = app.presentation_signals.account_resets.subscribe();
+                            account_resets =
+                                app.inner.presentation_signals.account_resets.subscribe();
                             catalog.borrow_and_update();
                         }
                         if !profiles.is_empty() {
                             resolver.invalidate_users();
-                            profiles = app.presentation_signals.profile_updates.subscribe();
+                            profiles = app.inner.presentation_signals.profile_updates.subscribe();
                         }
                         if let Some((_, group_id)) = runtime_group_event_route(&event) {
                             resolver.invalidate_group(group_id);
@@ -1849,7 +1877,8 @@ impl MarmotAppRuntime {
                         }
                         let app_for_lookup = app.clone();
                         #[cfg(test)]
-                        app.notification_dispatches
+                        app.inner
+                            .notification_dispatches
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let (returned_resolver, result) = match blocking_app_task(move || {
                             let result = notifications::notification_update_from_event_cached(

@@ -1,5 +1,6 @@
 use crate::{SqliteResultExt, base::migrations};
 use cgka_traits::storage::{StorageError, StorageResult};
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -273,6 +274,9 @@ pub struct CloseableConnection {
     /// Detail carried by the [`StorageError::Closed`] this connection raises,
     /// naming which database is closed.
     closed_detail: &'static str,
+    /// Read-only companion WAL connections skip the closing WAL truncate: only
+    /// the read-write owner checkpoints once the read-only companion closes.
+    skip_checkpoint_on_close: bool,
     hooks: OnceLock<ConnectionHooks>,
 }
 
@@ -326,11 +330,28 @@ impl CloseableConnection {
     /// the [`StorageError::Closed`] raised after a close.
     #[must_use]
     pub fn new(connection: rusqlite::Connection, closed_detail: &'static str) -> Self {
+        Self::new_with_close_mode(connection, closed_detail, false)
+    }
+
+    #[must_use]
+    pub(crate) fn new_read_only(
+        connection: rusqlite::Connection,
+        closed_detail: &'static str,
+    ) -> Self {
+        Self::new_with_close_mode(connection, closed_detail, true)
+    }
+
+    fn new_with_close_mode(
+        connection: rusqlite::Connection,
+        closed_detail: &'static str,
+        skip_checkpoint_on_close: bool,
+    ) -> Self {
         Self {
             slot: Mutex::new(Some(connection)),
             closed: AtomicBool::new(false),
             released: Arc::default(),
             closed_detail,
+            skip_checkpoint_on_close,
             hooks: OnceLock::new(),
         }
     }
@@ -361,6 +382,27 @@ impl CloseableConnection {
             Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
         };
         if guard.is_none() {
+            return Err(StorageError::Closed(self.closed_detail.to_string()));
+        }
+        Ok(Some(ConnectionGuard {
+            guard,
+            hooks: &self.hooks,
+        }))
+    }
+
+    /// Borrow the connection if it is neither busy nor closing: `Ok(None)` when
+    /// another thread currently holds `slot`, or [`StorageError::Closed`] once
+    /// [`Self::begin_close`] or [`Self::close`] has begun.
+    pub(crate) fn try_lock(&self) -> StorageResult<Option<ConnectionGuard<'_>>> {
+        if self.is_closed() {
+            return Err(StorageError::Closed(self.closed_detail.to_string()));
+        }
+        let guard = match self.slot.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
+        if self.is_closed() || guard.is_none() {
             return Err(StorageError::Closed(self.closed_detail.to_string()));
         }
         Ok(Some(ConnectionGuard {
@@ -422,7 +464,7 @@ impl CloseableConnection {
         let Some(connection) = slot.take() else {
             return Ok(());
         };
-        let result = Self::close_taken(connection, self.hooks.get());
+        let result = Self::close_taken(connection, self.hooks.get(), self.skip_checkpoint_on_close);
         self.released.mark();
         result
     }
@@ -437,27 +479,31 @@ impl CloseableConnection {
     }
 
     fn close_taken(
-        connection: rusqlite::Connection,
+        mut connection: rusqlite::Connection,
         hooks: Option<&ConnectionHooks>,
+        skip_checkpoint_on_close: bool,
     ) -> StorageResult<()> {
-        // TRUNCATE folds the WAL back into the main database and resets the
-        // file to zero length, so the next open starts from a clean sidecar
-        // rather than replaying this session's log. A failure is not fatal.
-        // Noted first: it moves every other connection's `data_version`, and
-        // so may the rollback of a transaction the close finds open, which
-        // fires no rollback hook (rusqlite removes hooks before closing).
-        if let Some(hooks) = hooks {
-            (hooks.hookless_move)(HooklessMove::WalTruncate);
-        }
-        if let Err(error) = checkpoint_truncate(&connection) {
-            tracing::debug!(
-                target: "storage_sqlite::base::connection",
-                method = "close",
-                error_kind = sqlite_error_kind(&error),
-                "wal checkpoint before close failed; closing anyway",
-            );
+        if !skip_checkpoint_on_close {
+            // TRUNCATE folds the WAL back into the main database and resets the
+            // file to zero length, so the next open starts from a clean sidecar
+            // rather than replaying this session's log. A failure is not fatal.
+            // Noted first: it moves every other connection's `data_version`, and
+            // so may the rollback of a transaction the close finds open, which
+            // fires no rollback hook (we clear hooks before closing).
+            if let Some(hooks) = hooks {
+                (hooks.hookless_move)(HooklessMove::WalTruncate);
+            }
+            if let Err(error) = checkpoint_truncate(&connection) {
+                tracing::debug!(
+                    target: "storage_sqlite::base::connection",
+                    method = "close",
+                    error_kind = sqlite_error_kind(&error),
+                    "wal checkpoint before close failed; closing anyway",
+                );
+            }
         }
 
+        clear_hooks_before_close(&mut connection);
         match connection.close() {
             Ok(()) => Ok(()),
             Err((connection, error)) => {
@@ -474,9 +520,47 @@ impl CloseableConnection {
     }
 }
 
+/// Clear closure hooks stored in SQLite `sqlite3_set_clientdata` before
+/// closing or dropping a connection.
+///
+/// `rusqlite 0.41` attaches `rollback_hook`/`commit_hook`/`progress_handler`/
+/// `trace_v2` closures via `sqlite3_set_clientdata`, whose destructors SQLite
+/// runs in `sqlite3Close` before `sqlite3LeaveMutexAndCloseZombie` rolls back
+/// any open transaction via `sqlite3RollbackAll`.
+fn clear_hooks_before_close(connection: &mut rusqlite::Connection) {
+    let _ = connection.rollback_hook(None::<fn()>);
+    let _ = connection.commit_hook(None::<fn() -> bool>);
+    let _ = connection.progress_handler(0, None::<fn() -> bool>);
+    let _ = connection.trace_v2(
+        rusqlite::trace::TraceEventCodes::empty(),
+        None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+    );
+}
+
 /// rusqlite's default statement cache holds 16 entries; this crate issues
 /// well over a hundred distinct statement texts on the engine paths alone.
 pub(crate) const PREPARED_STATEMENT_CACHE_CAPACITY: usize = 256;
+
+/// Size `connection`'s prepared-statement cache and enable SQLite's Query
+/// Planner Stability Guarantee so cached equality queries do not recompile on
+/// every rebind.
+///
+/// Starting in SQLite `3.54.1`, equality predicates (`col = ?`) set
+/// `Vdbe.expmask` + `smimask` when QPSG is off, and `sqlite3_clear_bindings`
+/// (run on `CachedStatement` drop) expires any statement with `expmask != 0`.
+pub(crate) fn configure_statement_cache(
+    connection: &rusqlite::Connection,
+    capacity: usize,
+) -> StorageResult<()> {
+    connection.set_prepared_statement_cache_capacity(capacity);
+    connection
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            true,
+        )
+        .storage()?;
+    Ok(())
+}
 
 /// Canonicalize a hex-encoded group id to lowercase ASCII at the storage boundary.
 ///
@@ -595,10 +679,28 @@ impl WeakSharedConnection {
 /// The next [`SharedConnectionInner::serial`].
 static NEXT_CONNECTION_SERIAL: AtomicU64 = AtomicU64::new(1);
 
+struct ReadOnlyConnection {
+    connection: CloseableConnection,
+    synced_device_labels_revision: AtomicU64,
+}
+
+#[derive(Default)]
+struct DeviceLabelsSnapshot {
+    revision: u64,
+    labels: Vec<(Vec<u8>, String)>,
+}
+
 struct SharedConnectionInner {
     timing: Mutex<Option<SqliteTimingObserver>>,
     timing_enabled: AtomicBool,
+    // FIELD DROP ORDER INVARIANT: `read_only` MUST precede `connection` so an
+    // implicit last-handle drop closes the WAL read-only companion (releasing
+    // its `-shm` read mark) before `connection` closes and marks `released`.
+    read_only: Option<ReadOnlyConnection>,
     connection: CloseableConnection,
+    device_labels: Mutex<DeviceLabelsSnapshot>,
+    device_labels_revision: AtomicU64,
+    next_device_labels_seq: AtomicU64,
     /// Set before the connection is taken so threads parked on
     /// [`SharedConnectionInner::transaction_released`] wake up and bail out
     /// rather than waiting for a transaction owner that will never run again.
@@ -614,6 +716,17 @@ struct SharedConnectionInner {
     /// Bumped before every write to `openmls_values` and on every rollback;
     /// see `StorageProvider::mls_write_generation`.
     openmls_writes: AtomicU64,
+    /// Bumped with `openmls_writes` on every write no single group's
+    /// OpenMLS rows own (rollbacks, restores, wipes, raw deletes): it moves
+    /// every group's `StorageProvider::mls_group_write_generation`.
+    openmls_global_invalidations: AtomicU64,
+    /// Writes to each group's OpenMLS rows, keyed by their `group_key`
+    /// column. An entry is never removed, so a count never repeats.
+    openmls_group_writes: Mutex<HashMap<Vec<u8>, u64>>,
+    /// Cached `(PRAGMA data_version, foreign_openmls_epoch)` so idle calls to
+    /// `mls_write_generation` / `past_peel_context_generation` avoid querying
+    /// `cgka_openmls_write_epoch` when no other connection has committed.
+    openmls_foreign_epoch_cache: Mutex<Option<(i64, u64)>>,
     /// A WAL truncate after a compaction or page reclaim found a reader on
     /// another connection and did not finish. Only changed with this
     /// connection locked, by the attempt it describes.
@@ -647,11 +760,25 @@ impl fmt::Debug for SharedConnection {
 
 impl SharedConnection {
     fn new(connection: rusqlite::Connection) -> Self {
+        Self::new_with_read_only(connection, None)
+    }
+
+    fn new_with_read_only(
+        connection: rusqlite::Connection,
+        read_only: Option<rusqlite::Connection>,
+    ) -> Self {
         Self {
             inner: Arc::new(SharedConnectionInner {
                 timing: Mutex::new(None),
                 timing_enabled: AtomicBool::new(false),
+                read_only: read_only.map(|ro| ReadOnlyConnection {
+                    connection: CloseableConnection::new_read_only(ro, CLOSED_DETAIL),
+                    synced_device_labels_revision: AtomicU64::new(0),
+                }),
                 connection: CloseableConnection::new(connection, CLOSED_DETAIL),
+                device_labels: Mutex::new(DeviceLabelsSnapshot::default()),
+                device_labels_revision: AtomicU64::new(0),
+                next_device_labels_seq: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
                 transaction_owner: Mutex::new(None),
                 transaction_unusable: Mutex::new(None),
@@ -660,6 +787,9 @@ impl SharedConnection {
                 transaction_waiters: std::sync::atomic::AtomicUsize::new(0),
                 post_commit: Mutex::new(Vec::new()),
                 openmls_writes: AtomicU64::new(0),
+                openmls_global_invalidations: AtomicU64::new(0),
+                openmls_group_writes: Mutex::new(HashMap::new()),
+                openmls_foreign_epoch_cache: Mutex::new(None),
                 wal_truncate_pending: AtomicBool::new(false),
                 serial: NEXT_CONNECTION_SERIAL.fetch_add(1, Ordering::Relaxed),
                 #[cfg(any(test, feature = "test-support"))]
@@ -719,6 +849,133 @@ impl SharedConnection {
         result
     }
 
+    /// Borrow the dedicated WAL read-only companion when present, without
+    /// waiting on the read-write mutex or another thread's write transaction.
+    ///
+    /// Same-thread callers inside an open transaction on the read-write
+    /// connection, in-memory stores, and `DELETE`-journal databases fall back to
+    /// [`Self::lock`] so uncommitted writes stay visible on the caller's thread.
+    pub(crate) fn lock_read_only(&self) -> StorageResult<ConnectionGuard<'_>> {
+        if let Some(err) = self.unusable_error() {
+            return Err(err);
+        }
+        if self.is_current_thread_transaction_owner() {
+            return self.lock();
+        }
+        let Some(ro) = &self.inner.read_only else {
+            return self.lock();
+        };
+        if ro.connection.is_closed() {
+            return if let Some(err) = self.unusable_error() {
+                Err(err)
+            } else {
+                self.lock()
+            };
+        }
+        let timing = self.start_timing();
+        let mut fell_back = false;
+        let result = match ro.connection.lock() {
+            Ok(guard) => {
+                if let Some(err) = self.unusable_error() {
+                    Err(err)
+                } else if ro.synced_device_labels_revision.load(Ordering::Acquire)
+                    != self.inner.device_labels_revision.load(Ordering::Acquire)
+                {
+                    match sync_ro_device_labels(ro, guard, &self.inner.device_labels) {
+                        Ok(guard) => Ok(guard),
+                        Err(_) if ro.connection.is_closed() && self.unusable_error().is_none() => {
+                            fell_back = true;
+                            self.lock()
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Ok(guard)
+                }
+            }
+            Err(StorageError::Closed(_)) if self.unusable_error().is_none() => {
+                fell_back = true;
+                self.lock()
+            }
+            Err(err) => Err(err),
+        };
+        if !fell_back && let Some((observer, started)) = timing {
+            observer(
+                SqliteTimingOperation::ConnectionWait,
+                started.elapsed(),
+                result.is_ok(),
+            );
+        }
+        result
+    }
+
+    pub(crate) fn next_device_labels_seq(&self) -> u64 {
+        self.inner
+            .next_device_labels_seq
+            .fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn publish_device_labels(&self, seq: u64, labels: Vec<(Vec<u8>, String)>) {
+        let Some(ro) = &self.inner.read_only else {
+            return;
+        };
+        let updated = {
+            let mut state = self
+                .inner
+                .device_labels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if seq > state.revision {
+                state.revision = seq;
+                state.labels = labels;
+                self.inner
+                    .device_labels_revision
+                    .store(seq, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        if updated && let Ok(Some(guard)) = ro.connection.try_lock() {
+            let _ = sync_ro_device_labels(ro, guard, &self.inner.device_labels);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn trace_v2_for_test(
+        &self,
+        mask: rusqlite::trace::TraceEventCodes,
+        callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
+    ) -> StorageResult<()> {
+        self.lock()?.trace_v2(mask, callback).storage()?;
+        if let Some(ro) = &self.inner.read_only {
+            ro.connection.lock()?.trace_v2(mask, callback).storage()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush_prepared_statement_cache_for_test(&self) -> StorageResult<()> {
+        self.lock()?.flush_prepared_statement_cache();
+        if let Some(ro) = &self.inner.read_only {
+            ro.connection.lock()?.flush_prepared_statement_cache();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_read_only_companion(&self) -> bool {
+        self.inner.read_only.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_read_only_for_test(&self) -> StorageResult<()> {
+        self.inner
+            .read_only
+            .as_ref()
+            .map_or(Ok(()), |ro| ro.connection.close())
+    }
+
     /// Whether [`Self::close`] has run (or is running) on this connection.
     pub(crate) fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
@@ -752,19 +1009,31 @@ impl SharedConnection {
     /// larger `-wal` behind costs the next open a replay, whereas leaving the
     /// connection open costs the host its process.
     pub(crate) fn close(&self) -> StorageResult<()> {
-        // Publish "closed" before taking the connection so anyone parked in
-        // `wait_for_transaction_slot` wakes to an error rather than a deadlock.
-        self.inner.closed.store(true, Ordering::Release);
-        self.wake_transaction_waiters();
-        self.inner.connection.close()
+        // Publish "closed" before taking either connection so anyone parked in
+        // `wait_for_transaction_slot` wakes to an error, in-progress
+        // compactions stop, and neither connection admits new operations.
+        self.begin_close();
+        // Close the read-only companion first (without checkpointing) so its
+        // `-shm` read mark is released before the read-write owner runs its
+        // closing `wal_checkpoint(TRUNCATE)`.
+        let ro_result = self
+            .inner
+            .read_only
+            .as_ref()
+            .map_or(Ok(()), |ro| ro.connection.close());
+        let rw_result = self.inner.connection.close();
+        ro_result.and(rw_result)
     }
 
     /// [`CloseableConnection::begin_close`] for this connection, also waking
     /// threads parked for its transaction slot.
     pub(crate) fn begin_close(&self) {
         self.inner.closed.store(true, Ordering::Release);
-        self.wake_transaction_waiters();
+        if let Some(ro) = &self.inner.read_only {
+            ro.connection.begin_close();
+        }
         self.inner.connection.begin_close();
+        self.wake_transaction_waiters();
     }
 
     /// A check a long statement's progress handler can poll: `true` once a
@@ -809,12 +1078,78 @@ impl SharedConnection {
 
     /// Record a write to the OpenMLS store while holding the connection lock,
     /// before mutation so a partial failure invalidates cached objects too.
+    /// Moves every group's generation: use it for a write that is not
+    /// confined to one group's OpenMLS rows (a rollback, a restore, a wipe).
     pub(crate) fn note_openmls_write(&self) {
+        self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .openmls_global_invalidations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// [`Self::note_openmls_write`] for a write confined to the OpenMLS rows
+    /// whose `group_key` column is `group_key`: it moves only that group's
+    /// generation (and the connection-wide one).
+    pub(crate) fn note_openmls_group_write(&self, group_key: &[u8]) {
+        self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
+        let mut writes = self
+            .inner
+            .openmls_group_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match writes.get_mut(group_key) {
+            Some(count) => *count = count.wrapping_add(1),
+            None => {
+                writes.insert(group_key.to_vec(), 1);
+            }
+        }
+    }
+
+    /// [`Self::note_openmls_write`] for a write that leaves every group's
+    /// loadable OpenMLS state as it was: a row no group owns (a KeyPackage,
+    /// a signature or encryption key pair, a PSK), or a retained snapshot
+    /// or checkpoint. Moves only the connection-wide generation.
+    pub(crate) fn note_openmls_write_keeping_group_state(&self) {
         self.inner.openmls_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn openmls_write_generation(&self) -> u64 {
         self.inner.openmls_writes.load(Ordering::Relaxed)
+    }
+
+    /// The writes that can have changed the group's loadable OpenMLS state
+    /// on this connection: its own writes plus every global invalidation.
+    /// Both only grow, so their wrapping sum moves whenever either does.
+    pub(crate) fn openmls_group_write_generation(&self, group_key: &[u8]) -> u64 {
+        let writes = self
+            .inner
+            .openmls_group_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let own = writes.get(group_key).copied().unwrap_or(0);
+        self.inner
+            .openmls_global_invalidations
+            .load(Ordering::Relaxed)
+            .wrapping_add(own)
+    }
+
+    pub(crate) fn cached_openmls_foreign_epoch(&self, data_version: i64) -> Option<u64> {
+        let cache = self
+            .inner
+            .openmls_foreign_epoch_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .filter(|(cached_version, _)| *cached_version == data_version)
+            .map(|(_, epoch)| epoch)
+    }
+
+    pub(crate) fn cache_openmls_foreign_epoch(&self, data_version: i64, epoch: u64) {
+        *self
+            .inner
+            .openmls_foreign_epoch_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((data_version, epoch));
     }
 
     /// Install or remove the test fault every snapshot restore runs first.
@@ -910,6 +1245,42 @@ impl SharedConnection {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         )
+    }
+
+    /// Run a read-only closure on [`Self::lock_read_only`].
+    pub(crate) fn with_read_only<T, E>(
+        &self,
+        read: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StorageError>,
+    {
+        let conn = self.lock_read_only()?;
+        read(&conn)
+    }
+
+    /// Compose pure UI reads on [`Self::lock_read_only`] under one deferred
+    /// WAL snapshot, falling back to [`Self::with_deferred_read`] for
+    /// same-thread transaction owners, in-memory stores, and `DELETE`-journal
+    /// databases.
+    pub(crate) fn with_deferred_read_only<T, E>(
+        &self,
+        read: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StorageError>,
+    {
+        let conn = self.lock_read_only()?;
+        let owned = if conn.is_autocommit() {
+            Some(conn.unchecked_transaction().storage()?)
+        } else {
+            None
+        };
+        let value = read(&conn)?;
+        if let Some(tx) = owned {
+            tx.commit().storage()?;
+        }
+        Ok(value)
     }
 
     /// Compose reads on one locked connection and one deferred snapshot. `lock`
@@ -1566,6 +1937,56 @@ pub(crate) fn open_account_in_memory(
     finish_account_open(connection, options, None)
 }
 
+fn sync_ro_device_labels<'a>(
+    ro: &ReadOnlyConnection,
+    guard: ConnectionGuard<'a>,
+    snapshot_slot: &Mutex<DeviceLabelsSnapshot>,
+) -> StorageResult<ConnectionGuard<'a>> {
+    let (target_revision, labels) = {
+        let snapshot = snapshot_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (snapshot.revision, snapshot.labels.clone())
+    };
+    if ro.synced_device_labels_revision.load(Ordering::Acquire) == target_revision {
+        return Ok(guard);
+    }
+    guard.pragma_update(None, "query_only", false).storage()?;
+    let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let tx = guard.unchecked_transaction().storage()?;
+        tx.execute_cached("DELETE FROM temp.device_labels", [])
+            .storage()?;
+        for (slot, label) in &labels {
+            tx.execute_cached(
+                "INSERT OR REPLACE INTO temp.device_labels (slot, label) VALUES (?1, ?2)",
+                rusqlite::params![slot.as_slice(), label],
+            )
+            .storage()?;
+        }
+        tx.commit().storage()
+    }));
+    let restored = guard.pragma_update(None, "query_only", true).storage();
+    if let Err(restore_err) = restored {
+        // Drop the guard before closing `ro.connection` so `close()` does not
+        // self-deadlock on the same slot mutex.
+        drop(guard);
+        let _ = ro.connection.close();
+        return match written {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(_) => Err(restore_err),
+        };
+    }
+    match written {
+        Ok(Ok(())) => {
+            ro.synced_device_labels_revision
+                .store(target_revision, Ordering::Release);
+            Ok(guard)
+        }
+        Ok(Err(err)) => Err(err),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// Create private database files before opening and observing the unpublished connection.
 pub(crate) fn open_account_encrypted(
     path: &Path,
@@ -1576,11 +1997,52 @@ pub(crate) fn open_account_encrypted(
     validate_cipher_compatibility(options.cipher_compatibility)?;
     ensure_private_db_files(path)?;
     let connection = rusqlite::Connection::open(path).storage()?;
-    open_account_unkeyed(connection, key, options, observer)
+    configure_and_key_sqlcipher(&connection, key, &options, observer)?;
+    let (connection, is_wal, migrations_applied, migration_duration) =
+        finish_account_open_parts(connection, options.clone(), observer)?;
+    let read_only = if options.journal_mode == SqliteJournalMode::Wal && is_wal {
+        Some(open_read_only_companion(path, key, &options)?)
+    } else {
+        None
+    };
+    Ok(OpenedAccount {
+        connection: SharedConnection::new_with_read_only(connection, read_only),
+        migrations_applied,
+        migration_duration,
+    })
+}
+
+/// Open the dedicated read-only WAL companion on an already-prepared file.
+///
+/// Must NEVER call `ensure_private_db_files` or touch the database/sidecars via
+/// `std::fs`: opening and closing an extra descriptor drops POSIX `fcntl` locks
+/// held by the live read-write connection.
+fn open_read_only_companion(
+    path: &Path,
+    key: &SqlCipherKey,
+    options: &SqliteStorageOptions,
+) -> StorageResult<rusqlite::Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let ro = rusqlite::Connection::open_with_flags(path, flags).storage()?;
+    configure_and_key_sqlcipher(&ro, key, options, None)?;
+    ro.pragma_update(None, "trusted_schema", options.trusted_schema)
+        .storage()?;
+    if options.temp_store_memory {
+        ro.pragma_update(None, "temp_store", "MEMORY").storage()?;
+    }
+    register_connection_functions(&ro)?;
+    configure_statement_cache(&ro, PREPARED_STATEMENT_CACHE_CAPACITY)?;
+    create_device_labels_table(&ro)?;
+    // Set `query_only = ON` after creating `temp.device_labels` because SQLite
+    // blocks even `TEMP` DDL while `query_only` is active.
+    ro.pragma_update(None, "query_only", true).storage()?;
+    Ok(ro)
 }
 
 /// Apply pre-key pragmas, key the connection, and pin `cipher_compatibility`,
 /// reporting each boundary before it can block.
+#[cfg(test)]
 pub(crate) fn open_account_unkeyed(
     connection: rusqlite::Connection,
     key: &SqlCipherKey,
@@ -1593,10 +2055,24 @@ pub(crate) fn open_account_unkeyed(
 
 /// Apply operational settings and all pending migrations before sharing a closeable connection.
 pub(crate) fn finish_account_open(
-    mut connection: rusqlite::Connection,
+    connection: rusqlite::Connection,
     options: SqliteStorageOptions,
     observer: Option<&dyn Fn(crate::StorageOpenProgress)>,
 ) -> StorageResult<OpenedAccount> {
+    let (connection, _is_wal, migrations_applied, migration_duration) =
+        finish_account_open_parts(connection, options, observer)?;
+    Ok(OpenedAccount {
+        connection: SharedConnection::new(connection),
+        migrations_applied,
+        migration_duration,
+    })
+}
+
+fn finish_account_open_parts(
+    mut connection: rusqlite::Connection,
+    options: SqliteStorageOptions,
+    observer: Option<&dyn Fn(crate::StorageOpenProgress)>,
+) -> StorageResult<(rusqlite::Connection, bool, usize, Duration)> {
     crate::base::open_progress::observe(
         observer,
         crate::StorageOpenProgress::Phase(crate::StorageOpenPhase::OperationalPragmas),
@@ -1618,19 +2094,31 @@ pub(crate) fn finish_account_open(
             .execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")
             .storage()?;
     }
-    apply_operational_pragmas(&connection, &options)?;
-    crate::base::text_search::register_search_functions(&connection).storage()?;
-    crate::base::agent_threads::register_agent_thread_functions(&connection).storage()?;
-    connection.set_prepared_statement_cache_capacity(PREPARED_STATEMENT_CACHE_CAPACITY);
+    let is_wal = apply_operational_pragmas(&connection, &options)?;
+    register_connection_functions(&connection)?;
+    configure_statement_cache(&connection, PREPARED_STATEMENT_CACHE_CAPACITY)?;
     let migration_started = std::time::Instant::now();
     let migrations_applied = migrations::run_all_observed(&mut connection, observer)?;
     let migration_duration = migration_started.elapsed();
     create_connection_tables(&connection)?;
-    Ok(OpenedAccount {
-        connection: SharedConnection::new(connection),
-        migrations_applied,
-        migration_duration,
-    })
+    Ok((connection, is_wal, migrations_applied, migration_duration))
+}
+
+fn register_connection_functions(connection: &rusqlite::Connection) -> StorageResult<()> {
+    crate::base::text_search::register_search_functions(connection).storage()?;
+    crate::base::agent_threads::register_agent_thread_functions(connection).storage()?;
+    crate::base::polls::register_poll_functions(connection).storage()
+}
+
+fn create_device_labels_table(connection: &rusqlite::Connection) -> StorageResult<()> {
+    connection
+        .execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS device_labels (
+                 slot BLOB PRIMARY KEY NOT NULL,
+                 label TEXT NOT NULL
+             ) WITHOUT ROWID;",
+        )
+        .storage()
 }
 
 /// Tables that live only as long as the connection: TEMP, so nothing is
@@ -1639,14 +2127,7 @@ pub(crate) fn finish_account_open(
 /// source against, by roster slot (mdk#2628 4.2d). The media cleanup count
 /// lives in `cross` because it watches app tables.
 fn create_connection_tables(connection: &rusqlite::Connection) -> StorageResult<()> {
-    connection
-        .execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS device_labels (
-                 slot BLOB PRIMARY KEY NOT NULL,
-                 label TEXT NOT NULL
-             ) WITHOUT ROWID;",
-        )
-        .storage()?;
+    create_device_labels_table(connection)?;
     crate::cross::media_cleanup::create_media_cleanup_epoch(connection)
 }
 
@@ -1748,7 +2229,7 @@ impl CloseableConnection {
 
 impl Drop for CloseableConnection {
     fn drop(&mut self) {
-        let connection = self
+        let mut connection = self
             .slot
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1757,6 +2238,11 @@ impl Drop for CloseableConnection {
             && !connection.is_autocommit()
         {
             (hooks.hookless_move)(HooklessMove::Rollback);
+        }
+        // Clear clientdata hooks before closing so SQLite does not destroy
+        // `rollback_hook` closure data ahead of `sqlite3RollbackAll`.
+        if let Some(connection) = connection.as_mut() {
+            clear_hooks_before_close(connection);
         }
         // Close before marking, so a closer that is waiting returns only once
         // the database file is closed, and a registration
@@ -1830,6 +2316,24 @@ fn apply_sqlcipher_key(
 #[cfg(any(test, feature = "test-support"))]
 static TEST_PROCESS_STORAGE_RELAXED: AtomicBool = AtomicBool::new(cfg!(test));
 
+/// Set to `"1"` or `"true"` in test processes to disable test-only storage
+/// relaxation (`relax_storage_for_test_process()` and `in_memory_for_test()`'s
+/// disabled `cipher_memory_security`), keeping production
+/// `cipher_memory_security=ON` and `synchronous=FULL` active across storage,
+/// session, and app suites.
+#[cfg(any(test, feature = "test-support"))]
+const STRICT_STORAGE_TEST_ENV: &str = "MDK_STRICT_STORAGE_DEFAULTS";
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn strict_storage_test_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(STRICT_STORAGE_TEST_ENV)
+            .ok()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    })
+}
+
 /// Skip SQLCipher's memory security and full fsync for every database this
 /// process opens from now on, whatever options the open passes. Test support
 /// only: call it before the process opens its first database, since SQLCipher
@@ -1858,7 +2362,7 @@ pub(crate) fn use_production_storage_for_test_process() {
 fn test_process_storage_relaxed() -> bool {
     #[cfg(any(test, feature = "test-support"))]
     {
-        TEST_PROCESS_STORAGE_RELAXED.load(Ordering::Acquire)
+        !strict_storage_test_enabled() && TEST_PROCESS_STORAGE_RELAXED.load(Ordering::Acquire)
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -1886,7 +2390,7 @@ pub(crate) fn apply_pre_key_pragmas(
 fn apply_operational_pragmas(
     connection: &rusqlite::Connection,
     options: &SqliteStorageOptions,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     connection
         .pragma_update(None, "foreign_keys", true)
         .storage()?;
@@ -1910,10 +2414,10 @@ fn apply_operational_pragmas(
         .pragma_update(None, "synchronous", synchronous.as_pragma())
         .storage()?;
     let journal_mode = format!("PRAGMA journal_mode = {}", options.journal_mode.as_pragma());
-    let _: String = connection
+    let actual_mode: String = connection
         .query_row(&journal_mode, [], |row| row.get(0))
         .storage()?;
-    Ok(())
+    Ok(actual_mode.eq_ignore_ascii_case("wal"))
 }
 
 /// SQLCipher hardening for connections opened *outside* the account-storage
@@ -2121,6 +2625,11 @@ mod tests {
                     .lock()?
                     .execute("UPDATE capture_test SET value=2", [])
                     .storage()?;
+                writer.put_group(&crate::base::test_support::sample_group(
+                    crate::base::test_support::gid(1),
+                    1,
+                    1,
+                ))?;
                 s.with_read_snapshot(|nested| -> StorageResult<()> {
                     assert_eq!(value(nested)?, 1);
                     assert_eq!(nested.mls_write_generation(), Some(generation));
@@ -3566,7 +4075,7 @@ mod tests {
                 latched.is_none(),
                 "{case}: a rollback SQLite already made must not latch the connection: {latched:?}"
             );
-            let conn = store.lock().unwrap();
+            let mut conn = store.lock().unwrap();
             conn.commit_hook(None::<fn() -> bool>).unwrap();
             conn.execute_batch("PRAGMA max_page_count = 1073741824")
                 .unwrap();
@@ -3791,17 +4300,20 @@ mod tests {
     #[cfg(unix)]
     const TAKEOVER_PROBE_PATH: &str = "MDK_STORAGE_TEST_TAKEOVER_PROBE_PATH";
     #[cfg(unix)]
+    const TAKEOVER_PROBE_EXPECT_FREE: &str = "MDK_STORAGE_TEST_TAKEOVER_EXPECT_FREE";
+    #[cfg(unix)]
     const TAKEOVER_PROBE_KEY: [u8; 32] = [0x5a; 32];
 
-    /// Child half of [`reopening_a_live_database_keeps_its_posix_locks`]: try
-    /// to take the database exclusively and write. Passes only when SQLite
-    /// refuses with `SQLITE_BUSY` because the parent still holds its locks.
+    /// Child half of [`reopening_a_live_database_keeps_its_posix_locks`] and
+    /// [`read_only_companion_releases_locks_and_truncates_wal_on_close`]: try
+    /// to take the database exclusively and write.
     #[test]
     #[cfg(unix)]
     fn exclusive_takeover_probe_child() {
         let Some(path) = std::env::var_os(TAKEOVER_PROBE_PATH) else {
             return;
         };
+        let expect_free = std::env::var_os(TAKEOVER_PROBE_EXPECT_FREE).is_some();
         let key = SqlCipherKey::raw(TAKEOVER_PROBE_KEY);
         let connection = rusqlite::Connection::open(path).unwrap();
         configure_and_key_sqlcipher(&connection, &key, &SqliteStorageOptions::default(), None)
@@ -3810,36 +4322,129 @@ mod tests {
         connection
             .pragma_update(None, "locking_mode", "EXCLUSIVE")
             .unwrap();
-        let error = connection
-            .execute_batch("CREATE TABLE takeover_probe (id INTEGER)")
-            .expect_err("a database another process holds open must refuse an exclusive writer");
-        assert_eq!(
-            error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::DatabaseBusy),
-            "{error}"
-        );
+        let result =
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS takeover_probe (id INTEGER)");
+        if expect_free {
+            result.expect("a closed database must allow an exclusive writer immediately");
+        } else {
+            let error = result.expect_err(
+                "a database another process holds open must refuse an exclusive writer",
+            );
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
-    fn assert_exclusive_takeover_refused(path: &Path, stage: &str) {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+    fn run_exclusive_takeover_probe(path: &Path, expect_free: bool, stage: &str) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "base::connection::tests::exclusive_takeover_probe_child",
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(TAKEOVER_PROBE_PATH, path)
-            .output()
-            .unwrap();
+            .env(TAKEOVER_PROBE_PATH, path);
+        if expect_free {
+            command.env(TAKEOVER_PROBE_EXPECT_FREE, "1");
+        }
+        let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
-            "{stage}: another process took the database exclusively while this process held \
-             it open:\n{stdout}\n{}",
+            "{stage}:\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(stdout.contains("1 passed"), "{stage}: the probe must run");
+    }
+
+    #[cfg(unix)]
+    fn assert_exclusive_takeover_refused(path: &Path, stage: &str) {
+        run_exclusive_takeover_probe(path, false, stage);
+    }
+
+    #[cfg(unix)]
+    fn assert_exclusive_takeover_allowed(path: &Path, stage: &str) {
+        run_exclusive_takeover_probe(path, true, stage);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn read_only_companion_releases_locks_and_truncates_wal_on_close() {
+        static CHECKPOINT_RO_STATE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        static CHECKED_INNER: Mutex<Option<std::sync::Weak<SharedConnectionInner>>> =
+            Mutex::new(None);
+        fn trace_rw_checkpoint(event: rusqlite::trace::TraceEvent<'_>) {
+            if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+                && sql.contains("wal_checkpoint")
+                && let Some(inner) = CHECKED_INNER
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+            {
+                let ro_released = inner
+                    .read_only
+                    .as_ref()
+                    .is_some_and(|ro| ro.connection.released.is_marked());
+                CHECKPOINT_RO_STATE.store(if ro_released { 1 } else { 2 }, Ordering::Release);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marmot-ro-close.sqlite");
+        let key = SqlCipherKey::raw(TAKEOVER_PROBE_KEY);
+        let store = SqliteAccountStorage::open_encrypted(&path, &key).unwrap();
+        assert!(store.connection.has_read_only_companion());
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE ro_close_probe (id INTEGER); INSERT INTO ro_close_probe VALUES (1);",
+            )
+            .unwrap();
+        let count: i64 = store
+            .connection
+            .with_read_only(|conn| {
+                conn.query_row("SELECT count(*) FROM ro_close_probe", [], |r| r.get(0))
+                    .storage()
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_exclusive_takeover_refused(&path, "while RW and RO WAL connections are open");
+
+        CHECKPOINT_RO_STATE.store(0, Ordering::Release);
+        *CHECKED_INNER.lock().unwrap() = Some(Arc::downgrade(&store.connection.inner));
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_rw_checkpoint),
+            )
+            .unwrap();
+
+        let close_result = store.close();
+        let _ = CHECKED_INNER.lock().unwrap().take();
+        close_result.unwrap();
+        assert_eq!(
+            CHECKPOINT_RO_STATE.load(Ordering::Acquire),
+            1,
+            "read-only companion must already be closed when RW runs its closing wal_checkpoint(TRUNCATE)"
+        );
+        let wal_len = std::fs::metadata(format!("{}-wal", path.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(
+            wal_len, 0,
+            "closing RO first must allow closing RW checkpoint to truncate WAL"
+        );
+        assert_exclusive_takeover_allowed(&path, "after store.close() released both connections");
     }
 
     /// On POSIX, closing any descriptor on a file drops every `fcntl` lock this
@@ -3918,11 +4523,13 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
 
         let _store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
             connection,
@@ -3940,11 +4547,14 @@ mod tests {
         let _guard = TRACE_TEST_LOCK.lock().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
         let dir = tempfile::tempdir().unwrap();
-        let connection = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection =
+            rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
 
         open_hardened_sqlcipher(
             &connection,
@@ -4409,6 +5019,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(RELAXED_STORAGE_CHILD, "1")
+                .env_remove(STRICT_STORAGE_TEST_ENV)
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4427,22 +5038,26 @@ mod tests {
         let key = SqlCipherKey::raw([0x42; 32]);
         let dir = tempfile::tempdir().unwrap();
         TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
-        let connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
         let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
             connection,
             &key,
             SqliteStorageOptions::default(),
         )
         .unwrap();
-        let hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
-        hardened.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(trace_sqlcipher_setup_event),
-        );
+        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        hardened
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
         open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
 
         let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
@@ -4458,6 +5073,85 @@ mod tests {
         let conn = store.lock().unwrap();
         assert_eq!(pragma_i64(&conn, "synchronous"), 1);
         assert_eq!(pragma_string(&conn, "cipher_memory_security"), "0");
+    }
+
+    const STRICT_STORAGE_CHILD: &str = "STORAGE_SQLITE_STRICT_STORAGE_CHILD";
+
+    /// When `MDK_STRICT_STORAGE_DEFAULTS=1` is set in a test process,
+    /// `relax_storage_for_test_process()` is ignored so SQLCipher memory
+    /// security and `synchronous=FULL` remain active.
+    #[test]
+    fn strict_storage_env_ignores_test_process_relaxation() {
+        if std::env::var_os(STRICT_STORAGE_CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "base::connection::tests::strict_storage_env_ignores_test_process_relaxation",
+                    "--nocapture",
+                ])
+                .env(STRICT_STORAGE_CHILD, "1")
+                .env(STRICT_STORAGE_TEST_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        relax_storage_for_test_process();
+        let mem = SqliteAccountStorage::in_memory_for_test().unwrap();
+        assert_eq!(
+            pragma_string(&mem.lock().unwrap(), "cipher_memory_security"),
+            "1"
+        );
+        drop(mem);
+        let key = SqlCipherKey::raw([0x42; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        TRACED_SQLCIPHER_SETUP.lock().unwrap().clear();
+        let mut connection = rusqlite::Connection::open(dir.path().join("marmot.sqlite")).unwrap();
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
+        let store = SqliteAccountStorage::from_unkeyed_encrypted_connection_with_options(
+            connection,
+            &key,
+            SqliteStorageOptions::default(),
+        )
+        .unwrap();
+        let mut hardened = rusqlite::Connection::open(dir.path().join("hardened.sqlite")).unwrap();
+        hardened
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(trace_sqlcipher_setup_event),
+            )
+            .unwrap();
+        open_hardened_sqlcipher(&hardened, &key, SqlCipherHardening::live_cache()).unwrap();
+
+        let statements = TRACED_SQLCIPHER_SETUP.lock().unwrap().clone();
+        assert_eq!(
+            statements.iter().filter(|step| **step == "key").count(),
+            2,
+            "{statements:?}"
+        );
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|step| **step == "cipher_memory_security")
+                .count(),
+            2,
+            "{statements:?}"
+        );
+        let conn = store.lock().unwrap();
+        assert_eq!(pragma_i64(&conn, "synchronous"), 2);
+        assert_eq!(pragma_string(&conn, "cipher_memory_security"), "1");
     }
 
     #[test]

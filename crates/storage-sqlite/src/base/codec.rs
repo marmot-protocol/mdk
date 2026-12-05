@@ -74,9 +74,19 @@ impl SensitiveBytes {
 
 impl Write for SensitiveBytes {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        for byte in bytes {
-            self.push(*byte);
+        let needed = self
+            .0
+            .len()
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("sensitive byte buffer capacity overflow"))?;
+        if needed > self.0.capacity() {
+            let capacity = needed.max(self.0.capacity().saturating_mul(2)).max(8);
+            let mut next = Zeroizing::new(Vec::with_capacity(capacity));
+            next.extend_from_slice(self.0.as_slice());
+            // Replacing, rather than Vec::reserve, wipes the old allocation.
+            self.0 = next;
         }
+        self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -370,6 +380,23 @@ pub(crate) fn unix_now_seconds_i64() -> i64 {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn sensitive_bulk_writes_preserve_bytes_across_growth_boundaries() {
+        let mut bytes = SensitiveBytes::with_capacity(3);
+        for chunk in [b"ab".as_slice(), b"c", b"defghijklmnop", b"", b"qrstuvwxyz"] {
+            assert_eq!(bytes.write(chunk).unwrap(), chunk.len());
+        }
+        assert_eq!(bytes.as_slice(), b"abcdefghijklmnopqrstuvwxyz");
+        let capacity = bytes.capacity();
+        bytes.write_all(b"!").unwrap();
+        assert_eq!(bytes.as_slice(), b"abcdefghijklmnopqrstuvwxyz!");
+        assert_eq!(
+            bytes.capacity(),
+            capacity,
+            "a fitting write must keep its allocation"
+        );
+    }
 
     struct ExpandsBetweenSerializationPasses(Cell<bool>);
 

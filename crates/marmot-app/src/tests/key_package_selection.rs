@@ -1529,6 +1529,10 @@ async fn direct_start_after_prewarm_reads_relay_lists() {
     app.close_storage().unwrap();
 }
 
+/// The outbox hop asks no relay discovery already asked in this lookup: a
+/// relay that answered need not be asked again, and one that stalled would
+/// hold the hop to its read deadline with no other relay to settle on
+/// (mdk#1813). A lookup whose discovery stalled stays unconfirmed either way.
 #[tokio::test(start_paused = true)]
 async fn lookup_reuses_answered_outbox() {
     let healthy = "wss://shared.example";
@@ -1585,17 +1589,6 @@ async fn lookup_reuses_answered_outbox() {
                 tokio::time::timeout(Duration::from_secs(5), entered.notified())
                     .await
                     .unwrap();
-                let (entered, pending_release) =
-                    fetcher.hold_fetches_for_kind(KIND_NIP65_RELAY_LIST);
-                let release = if listed_stalled {
-                    release.notify_one();
-                    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                        .await
-                        .unwrap();
-                    pending_release
-                } else {
-                    release
-                };
                 let early =
                     tokio::time::timeout(Duration::from_millis(100), packages_entered.notified())
                         .await;
@@ -1620,7 +1613,7 @@ async fn lookup_reuses_answered_outbox() {
                 .collect::<Vec<_>>();
             assert_eq!(
                 reads.len(),
-                if listed_stalled { 3 } else { 2 },
+                2,
                 "prewarmed={prewarmed}, listed_stalled={listed_stalled}: {reads:#?}"
             );
             assert_eq!(
@@ -1636,15 +1629,6 @@ async fn lookup_reuses_answered_outbox() {
                     .iter()
                     .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
             );
-            if listed_stalled {
-                assert_eq!(reads[1].endpoints, [TransportEndpoint(stalled.into())]);
-                assert!(
-                    reads[1]
-                        .queries
-                        .iter()
-                        .any(|query| query.kind == KIND_NIP65_RELAY_LIST)
-                );
-            }
             key_package_read(reads.last().unwrap());
         }
         app.close_storage().unwrap();
@@ -3905,65 +3889,6 @@ async fn incompatible_slot_is_skipped_for_create_and_invite() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publication_client_name_is_opt_in_and_signed_retries_keep_original_tags() {
-    let dir = tempfile::tempdir().unwrap();
-    let relay = Arc::new(ScriptedPushRelayClient::default());
-    let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(relay.clone());
-    let account = app.account_home().create_account("alice").unwrap();
-    let package = fresh_key_package_for_account(&app, &account, false).await;
-    let publication = KeyPackagePublication {
-        account_id: MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
-        key_package: package,
-        slot_id: "slot".into(),
-        created_at: Timestamp(unix_now_seconds()),
-        endpoints: vec![TransportEndpoint("wss://relay.example".into())],
-    };
-    let publisher = |app: &MarmotApp| AppKeyPackagePublisher {
-        app: app.clone(),
-        account_label: account.label.clone(),
-        signer: app.account_signer_for_summary(&account).unwrap(),
-    };
-    let original = publisher(&app)
-        .prepare_key_package(publication.clone())
-        .await
-        .unwrap();
-    let original_event: NostrTransportEvent = serde_json::from_slice(&original.bytes).unwrap();
-    assert_eq!(original_event.tag_value("client"), None);
-    app.config.key_package_client_name = Some("  whitenoise  ".into());
-    publisher(&app)
-        .publish_prepared_key_package(&publication, &original)
-        .await
-        .unwrap();
-    assert_eq!(
-        relay.published_events.lock().unwrap().last().unwrap(),
-        &original_event
-    );
-    let tagged = publisher(&app)
-        .prepare_key_package(publication.clone())
-        .await
-        .unwrap();
-    let tagged_event: NostrTransportEvent = serde_json::from_slice(&tagged.bytes).unwrap();
-    assert_eq!(tagged_event.tag_value("client"), Some("whitenoise"));
-    app.config.key_package_client_name = None;
-    publisher(&app)
-        .publish_prepared_key_package(&publication, &tagged)
-        .await
-        .unwrap();
-    assert_eq!(
-        relay.published_events.lock().unwrap().last().unwrap(),
-        &tagged_event
-    );
-    app.config.key_package_client_name = Some(" \t ".into());
-    let blank = publisher(&app)
-        .prepare_key_package(publication)
-        .await
-        .unwrap();
-    let blank: NostrTransportEvent = serde_json::from_slice(&blank.bytes).unwrap();
-    assert_eq!(blank.tag_value("client"), None);
-}
-
 /// MDK 0.8 published neither `app_components` nor a current account proof, so
 /// legacy detection must not depend on today's transport tags.
 fn mdk_0_8_publication(
@@ -4161,7 +4086,7 @@ async fn availability_obsolete_only() {
     let (_root, mut app, account, fetcher) = legacy_only_fixture().await;
     let now = unix_now_seconds();
     let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now));
-    app.directory_test_clock = Some(clock.clone());
+    app.inner_mut().directory_test_clock = Some(clock.clone());
     let owner = app
         .account_home()
         .create_account("availability-owner")

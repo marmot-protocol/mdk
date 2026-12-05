@@ -539,7 +539,7 @@ async fn outgoing_sends_ignore_the_budget_and_refuse_what_they_cannot_stage() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            let mut policy = crate::runtime::attachment_controls::default_policy(&app.config);
+            let mut policy = crate::runtime::attachment_controls::default_policy(&app.inner.config);
             match fault {
                 "quota"=>{policy.retained_bytes=1024;policy.transfer_limit=1024;},
                 "disk"=>policy.disk_reserve=(i64::MAX as u64)-4*512*1024*1024-1,
@@ -978,4 +978,189 @@ async fn an_undelivered_upload_only_result_is_released() {
     })
     .await
     .expect("the undelivered upload and its staged file are released");
+}
+
+/// Upload-only calls ignore token state, rejected tokens issue no PUT, and
+/// a failed upload leaves the token available for another attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_token_retries_respect_admission_before_blossom_put() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        "wss://relay.example",
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_blob_endpoints(true),
+    )
+    .with_test_relay_client(Arc::new(crate::tests::ScriptedPushRelayClient::default()));
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("token preflight", &[])
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let group_hex = hex::encode(group.as_slice());
+    drop(client);
+
+    let (url, puts, server) = upload_endpoint().await;
+    let source_dir = tempfile::tempdir().unwrap();
+    let file_path = source_dir.path().join("sample.bin");
+    std::fs::write(&file_path, [7u8; 4096]).unwrap();
+    let bytes_req = |server_url: &str, send: bool| crate::MediaUploadRequest {
+        attachments: vec![crate::MediaUploadAttachmentRequest {
+            file_name: "sample.bin".into(),
+            media_type: "application/octet-stream".into(),
+            plaintext: vec![7u8; 4096],
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send,
+        blossom_server: Some(server_url.to_owned()),
+        message_tags: Vec::new(),
+    };
+    let file_req = |server_url: &str, send: bool| crate::MediaFileUploadRequest {
+        attachments: vec![crate::MediaFileUploadAttachmentRequest {
+            source_path: file_path.to_string_lossy().into_owned(),
+            expected_size: Some(4096),
+            file_name: "sample.bin".into(),
+            media_type: "application/octet-stream".into(),
+            dim: None,
+            thumbhash: None,
+        }],
+        caption: None,
+        send,
+        blossom_server: Some(server_url.to_owned()),
+        message_tags: Vec::new(),
+    };
+
+    let runtime = crate::MarmotAppRuntime::new(app.clone());
+
+    // 1. First upload+send binds `used-token`.
+    let first = runtime
+        .upload_media_with_client_token("alice", &group, bytes_req(&url, true), "used-token".into())
+        .await
+        .unwrap();
+    assert!(first.1.is_some());
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // The same bytes can be retried from a file instead of memory.
+    let replay = runtime
+        .upload_media_files_with_client_token(
+            "alice",
+            &group,
+            file_req(&url, true),
+            Arc::new(crate::MediaFileTransferControl::default()),
+            "used-token".into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "file-backed retry must not issue another Blossom PUT"
+    );
+
+    // Upload-only (`send = false`) does not bind or check the token.
+    let (_, accepted) = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&url, false),
+            "used-token".into(),
+        )
+        .await
+        .unwrap();
+    assert!(accepted.is_none());
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // 2. A rejected submission token (`state == 3`) also fails fast with zero PUTs.
+    {
+        let storage = app.account_storage("alice").unwrap();
+        let app_storage = storage.app_storage();
+        app_storage
+            .insert_local_submission(&storage_sqlite::LocalSubmission {
+                group_id_hex: group_hex.clone(),
+                client_token: "rejected-token".into(),
+                message_id_hex: "cc".repeat(32),
+                request_hash: vec![1; 32],
+                payload_hash: vec![2; 32],
+                payload: Some(vec![3]),
+                request_json: Some("{}".into()),
+                state: 0,
+                outcome_json: None,
+                media_upload_receipt_json: None,
+            })
+            .unwrap();
+        app_storage
+            .finish_local_submission(&group_hex, "rejected-token", None)
+            .unwrap();
+    }
+    let err = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&url, true),
+            "rejected-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, AppError::InvalidAppMessagePayload(msg) if msg.contains("rejected submission")),
+        "expected rejected-token error, got: {err:?}"
+    );
+    assert_eq!(
+        puts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "rejected token must not issue a Blossom PUT"
+    );
+
+    // 3. A failed PUT leaves the token available for the next send.
+    let held_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held_url = format!("http://{}", held_listener.local_addr().unwrap());
+    let held_server = tokio::spawn(async move {
+        let (mut socket, _) = held_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    });
+
+    let first_err = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&held_url, true),
+            "inflight-token".into(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(first_err, AppError::BlobStore(_)),
+        "expected Blossom 500 failure, got: {first_err:?}"
+    );
+
+    let (_, accepted) = runtime
+        .upload_media_with_client_token(
+            "alice",
+            &group,
+            bytes_req(&url, true),
+            "inflight-token".into(),
+        )
+        .await
+        .unwrap();
+    assert!(accepted.is_some());
+    assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    runtime.shutdown_and_close().await.unwrap();
+    held_server.abort();
+    let _ = held_server.await;
+    server.abort();
+    let _ = server.await;
 }

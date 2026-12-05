@@ -33,7 +33,8 @@ fn save_state_rolls_back_all_tables_when_component_write_fails() {
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     };
     db.save_state(&original).unwrap();
     db.conn
@@ -59,7 +60,8 @@ fn save_state_rolls_back_all_tables_when_component_write_fails() {
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     };
 
     assert!(db.save_state(&updated).is_err());
@@ -98,7 +100,7 @@ fn load_state_keeps_the_retired_agent_text_stream_component_row() {
         label: "alice".to_owned(),
         seen_events: Vec::new(),
         last_transport_timestamp: Some(1_700_000_003),
-        groups: vec![group],
+        groups: vec![group].into(),
     };
 
     db.save_state(&state).unwrap();
@@ -136,7 +138,8 @@ fn save_state_does_not_rewrite_unchanged_group_rows() {
                 AppGroupAdminPolicyComponent::new(Vec::new()),
                 AppGroupMessageRetentionComponent::disabled(),
             ),
-        ],
+        ]
+        .into(),
     };
     db.save_state(&state).unwrap();
     db.conn
@@ -203,7 +206,8 @@ fn save_state_retains_only_recent_seen_events() {
             AppGroupImageInput::default(),
             AppGroupAdminPolicyComponent::new(Vec::new()),
             AppGroupMessageRetentionComponent::disabled(),
-        )],
+        )]
+        .into(),
     };
 
     db.save_state(&state).unwrap();
@@ -237,7 +241,7 @@ fn save_state_refreshes_reseen_event_recency() {
         label: "alice".to_owned(),
         seen_events: vec!["repeat".to_owned()],
         last_transport_timestamp: Some(1_700_000_005),
-        groups: Vec::new(),
+        groups: Vec::new().into(),
     };
 
     db.save_state(&state).unwrap();

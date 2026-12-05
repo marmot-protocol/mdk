@@ -174,7 +174,7 @@ async fn inventory_fixture() -> (
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),
         fetcher.clone(),
@@ -401,7 +401,7 @@ async fn sign_out_deletes_this_devices_slot_with_every_version_in_it() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),
         fetcher.clone(),
@@ -466,7 +466,7 @@ async fn wipe_deletes_no_key_package_this_device_did_not_publish() {
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),
         fetcher.clone(),
@@ -565,7 +565,7 @@ async fn runtime_inventory_fixture() -> (
     let relay = Arc::new(ScriptedPushRelayClient::default());
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),
         fetcher.clone(),
@@ -831,7 +831,7 @@ async fn local_inventory_reports_signed_pending_replacement() {
     relay.block_next_publish();
     let mut app =
         MarmotApp::with_relay(directory.path(), DIRECTORY).with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         relay.clone(),
         fetcher.clone(),

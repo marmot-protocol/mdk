@@ -235,7 +235,7 @@ if [[ "$MODE" != native ]]; then
   # The host dylib must keep its symbol table: uniffi-bindgen's library mode
   # reads the uniffi metadata through it. Strip only the Android target builds
   # below, never this host build.
-  RUSTFLAGS="" cargo build --locked --release --timings -p "$CRATE_NAME" ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
+  RUSTFLAGS="" cargo rustc --locked --release --timings -p "$CRATE_NAME" --lib --crate-type cdylib,staticlib,lib ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"}
 
   echo "==> Generating Kotlin bindings"
   RUSTFLAGS="" cargo run --locked --release --timings -p "$CRATE_NAME" --features "$BINDGEN_FEATURES" --bin uniffi-bindgen -- \
@@ -266,19 +266,11 @@ for abi in $ANDROID_ABIS; do
   target="$(abi_to_target "$abi")"
   echo "==> Building Android target $target ($abi)"
   configure_android_toolchain "$NDK_DIR" "$HOST_TAG" "$target"
-  # 16 KB alignment belongs on the final JNI link. `cargo rustc --lib` appends
-  # these flags after Cargo's selected rustflags source and does not replace
-  # build.rustflags or target rustflags. 32-bit ABIs keep `cargo build`.
+  # 16 KB alignment belongs on the final JNI link of the 64-bit ABIs. Extra
+  # `cargo rustc` flags after `--` are appended after Cargo's selected
+  # rustflags source and do not replace build.rustflags or target rustflags.
   (
-    cargo_cmd=()
-    case "$abi" in
-      arm64-v8a|x86_64)
-        cargo_cmd=(cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib)
-        ;;
-      *)
-        cargo_cmd=(cargo build --locked --release --timings -p "$CRATE_NAME" --target "$target")
-        ;;
-    esac
+    cargo_cmd=(cargo rustc --locked --release --timings -p "$CRATE_NAME" --target "$target" --lib --crate-type cdylib,staticlib,lib)
     if ((${#FEATURE_ARGS[@]})); then
       cargo_cmd+=("${FEATURE_ARGS[@]}")
     fi

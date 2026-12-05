@@ -180,8 +180,8 @@ jobs:
             observe-step \
             --name weekly-container-campaigns \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/weekly-container-campaigns.json" \
-            -- cargo nextest run -p convergence-campaign-runner --test container_runtime --locked \
-              --run-ignored ignored-only --no-tests fail
+            -- cargo nextest run -p convergence-campaign-runner --test campaign --locked \
+              --run-ignored ignored-only --no-tests fail -E 'test(/^container_runtime::/)'
 
       - name: Run release-hardening lane
         if: inputs.lane == 'release_hardening'

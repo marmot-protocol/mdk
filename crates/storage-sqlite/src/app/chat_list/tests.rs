@@ -325,11 +325,11 @@ fn preview_query_work() {
                 .refresh_chat_list_row(LOCAL, GROUP, &mentions_local)
                 .unwrap();
             {
-                let conn = store.lock().unwrap();
+                let mut conn = store.lock().unwrap();
                 conn.flush_prepared_statement_cache();
                 conn.trace_v2(
                     TraceEventCodes::SQLITE_TRACE_PROFILE,
-                    Some(|event| {
+                    Some(|event: TraceEvent<'_>| {
                         let TraceEvent::Profile(statement, _) = event else {
                             return;
                         };
@@ -346,7 +346,8 @@ fn preview_query_work() {
                             Ordering::Relaxed,
                         );
                     }),
-                );
+                )
+                .unwrap();
             }
             let row = store
                 .app_storage()
@@ -356,7 +357,8 @@ fn preview_query_work() {
             store
                 .lock()
                 .unwrap()
-                .trace_v2(TraceEventCodes::empty(), None);
+                .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
             assert_eq!(
                 row.last_message.unwrap().message_id_hex,
                 if direction == "pending-after" {
@@ -460,6 +462,38 @@ fn created_group_projection_and_chat_list_row_commit_atomically() {
         store.app_storage().chat_list_row(GROUP).unwrap(),
         Some(committed)
     );
+}
+
+#[test]
+fn first_row_keeps_preview() {
+    let store = SqliteAccountStorage::in_memory().unwrap().app_storage();
+    store
+        .record_app_event(&chat("history", REMOTE, 42, "Already received"))
+        .unwrap();
+    assert!(store.chat_list_row(GROUP).unwrap().is_none());
+
+    let row = store
+        .save_account_projection_delta_and_refresh_chat_list_row(
+            &StoredAccountState {
+                label: "alice".to_owned(),
+                groups: vec![group()],
+                ..Default::default()
+            },
+            256,
+            MAX_FUTURE_SKEW_SECS,
+            &[],
+            &[],
+            LOCAL,
+            GROUP,
+            &no_mentions,
+        )
+        .unwrap()
+        .expect("created chat-list row");
+
+    assert_eq!(row.last_message.as_ref().unwrap().message_id_hex, "history");
+    assert_eq!(row.activity_sort_at, 42);
+    assert_eq!(row.unread_count, 0);
+    assert_eq!(store.chat_list_row(GROUP).unwrap(), Some(row));
 }
 
 /// Operational mdk#1487 benchmark for the post-canonical app-local tail.
@@ -3173,6 +3207,7 @@ fn folder_pending_tracks_submission_handoff() {
         request_json: Some("{}".to_owned()),
         state: 0,
         outcome_json: None,
+        media_upload_receipt_json: None,
     })
     .unwrap();
     app.record_app_event(&event).unwrap();
@@ -3216,6 +3251,7 @@ fn folder_pending_tracks_folded_edits() {
         request_json: Some("{}".to_owned()),
         state: 0,
         outcome_json: None,
+        media_upload_receipt_json: None,
     })
     .unwrap();
     app.record_app_event(&edit).unwrap();

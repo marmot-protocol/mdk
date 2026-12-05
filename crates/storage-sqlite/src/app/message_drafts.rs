@@ -904,22 +904,27 @@ mod tests {
     ) -> T {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
         AFTER_DRAFT_ROWS_READ.set(Some(Box::new(write)));
-        reader.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_PROFILE,
-            Some(|event| {
-                if let TraceEvent::Profile(statement, _) = event
-                    && statement.sql().contains("FROM message_drafts")
-                    && let Some(write) = AFTER_DRAFT_ROWS_READ.take()
-                {
-                    write();
-                }
-            }),
-        );
+        reader
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Profile(statement, _) = event
+                        && statement.sql().contains("FROM message_drafts")
+                        && let Some(write) = AFTER_DRAFT_ROWS_READ.take()
+                    {
+                        write();
+                    }
+                }),
+            )
+            .unwrap();
         let value = read();
         reader
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         assert!(
             AFTER_DRAFT_ROWS_READ.with_borrow(Option::is_none),
             "the concurrent writer never ran"

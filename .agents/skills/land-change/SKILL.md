@@ -16,10 +16,11 @@ description: >-
 Your machine is the only place this change is built and tested before it
 reaches `master` for most changes. Team PR CI (`Required CI`) runs static checks:
 commit signatures, formatting, static contracts, `cargo-audit`, and commit
-trailers (advisory, except that a Rust crate change must record `just
-dependents-nextest`). Binding inputs also trigger C header and reference generation.
+trailers (enforcing `Local-Checks:`, `Local-Review:`, `Release-Impact:`, and
+`changelog.d/` consistency on every PR, plus `just dependents-nextest` on team
+fast PRs). Binding inputs also trigger C header and reference generation.
 There is no merge queue, and `master`
-requires only `Required CI`, any CODEOWNERS approvals, and a branch that is up
+requires only `Required CI`, signed commits, and a branch that is up
 to date with `master`. A ready PR that goes green can be merged a minute later
 with nothing else between it and `master`. Post-merge `Canary` (bare-metal
 Linux on `mdk-ci-1` plus hourly cross-platform `.github/workflows/canary.yml`)
@@ -49,8 +50,10 @@ you cannot tell which mode the user wants, ask once, now, in one line, and
 carry on building while you wait. Do not save the question for the end.
 
 Some stops apply in either mode: review that does not converge (step 3), a
-failure you cannot classify or a second flake (step 5), or a CODEOWNERS
-approval you cannot give yourself (step 7).
+failure you cannot classify or a second flake (step 5), or a blocking human
+review (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or any
+`CHANGES_REQUESTED` entry in `latestReviews`, since GitHub leaves
+`reviewDecision` empty under `required_approving_review_count: 0`, step 5).
 
 ## 0. Start from an issue
 
@@ -83,9 +86,12 @@ Before writing code, read review-local's
 the standard you build to, and the reviewers in step 3 judge the change
 against the same two files.
 
-Work on a new branch off `origin/master`, never on master itself. Sign every
-commit as you make it (master rejects unsigned ones), so nothing is rewritten
-after review.
+Work on a new branch off `origin/master` in your own checkout (ovnfs, or a
+git worktree from `wt` or `git worktree add` without it), never on master
+itself, and run `just prune-checkouts` first to clean up the checkouts of PRs
+that merged since (see the root `AGENTS.md`, Local disk hygiene). Sign
+every commit as you make it (master rejects unsigned ones), so nothing is
+rewritten after review.
 
 - **Design it twice.** Unless the change is trivial (a one-line fix, a
   rename), sketch two genuinely different approaches before coding: where
@@ -130,11 +136,17 @@ test features. A change to a lower crate breaks the crates above it, and a
 targeted run of your own crate never sees that. A runtime-crate change almost
 always reaches `marmot-app`, about 8 minutes on a warm build: run it once, on
 the commit you push, and use targeted `cargo nextest run -p <crate> -E
-'test(<area>)'` while you iterate. Run one at a time per machine; concurrent
-full suites saturate the CPU and timing-sensitive tests fail. When `wn-cli` is
-affected it then runs `wn-cli`'s CLI end-to-end suite on its own, as CI does.
-It leaves the simulator to the smoke below and the table rows. Record it in
-`Local-Checks:`; `Required CI` rejects a team PR that changes a crate without it.
+'test(<area>)'` while you iterate. Both `just dependents-nextest` and
+`just simulator-smoke` serialize automatically across worktrees on the same
+machine via `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock`
+(`MDK_VERIFY_LOCK=0` to opt out), because concurrent full suites saturate the
+CPU and timing-sensitive tests fail. Run every other check unlocked (see the
+Verification section of `AGENTS.md`) — never wrap lighter checks in a manual
+`flock` or chain extra commands inside the lock. When `wn-cli` is affected
+`just dependents-nextest` then runs `wn-cli`'s CLI end-to-end suite on its own,
+as CI does. It leaves the simulator to the smoke below and the table rows.
+Record it in `Local-Checks:`; `Required CI` rejects a team PR that changes a
+crate without it.
 
 Clippy runs twice because CI does: code used only by feature-gated tests is
 dead in the default build (#3826 broke `master` that way).
@@ -184,14 +196,20 @@ team PR skips; a row you skip is a failure you push to `master`.
 
 **A row you cannot run here.** Linux compiles neither Apple- nor Windows-only
 code, and an unlabelled team PR compiles nothing at all, so a row you skip
-locally is checked nowhere before merge. When a row needs an OS or tool your
-machine lacks (a Mac, Windows, the Android NDK, `clang` for WASM), the
-matching hosted job stands in for it, but only where that job builds the
-Cargo target (library, test, example) and features you changed: label the PR `ci:apple` for the Apple row and `ci:full` for
-any other, keep it a draft, and mark it ready only once that job passed on the
-current head (steps 4 and 5). When no hosted job builds the code, stop and ask
-the user for a machine that can run the row. Name each stand-in row and its
-job in the PR's Verification section and in the report. Saying you skipped a
+locally is checked nowhere before merge. Before falling back to a hosted job
+because a tool looks unset in your shell env, check whether the tool is
+already installed on the machine (for example `ANDROID_NDK_HOME`,
+`ANDROID_NDK_ROOT`, or `ANDROID_HOME/ndk` for `just android-check`, and `ODIN`
+or `~/.local/share/mdk-odin/odin` for `marmot-markdown` builds). When a row
+truly needs an OS or tool your machine lacks (a Mac, Windows, or an
+uninstalled Android NDK / WASM `clang`), the matching hosted job stands in for
+it, but only where that job builds the Cargo target (library, test, example)
+and features you changed: label the PR `ci:apple` for the Apple row and
+`ci:full` for any other, keep it a draft, and mark it ready only once that job
+passed on the current head (steps 4 and 5). Do not attach `ci:full` when every
+applicable step 2 row ran locally. When no hosted job builds the code, stop and
+ask the user for a machine that can run the row. Name each stand-in row and
+its job in the PR's Verification section and in the report. Saying you skipped a
 row does not cover it.
 
 An initial cohort-release PR follows the release exception in the root
@@ -273,9 +291,9 @@ less often, rebase onto `origin/master` before the final round.
 **Trailers.** Once both seats say `VERDICT: merge`, amend the signed tip
 commit message (`git commit --amend -S`, preserving `HEAD^{tree}`) to record
 `Local-Checks:` and `Local-Review:` while keeping the reviewed
-`Release-Impact:` unchanged, then verify with `just pr-trailers-check`. The
-CI trailer check is advisory apart from the `just dependents-nextest` record;
-for you all of it is required.
+`Release-Impact:` unchanged, then verify with `just pr-trailers-check`. `Required CI`
+enforces these trailers on every PR (with `just dependents-nextest` required
+on team fast PRs and advisory on `ci:full` / external PRs).
 
 ```text
 Local-Checks: <commands run locally>
@@ -324,7 +342,9 @@ later applies only to the next push or to "Re-run all jobs".
 The same list holds for every head a ready PR gets, including a fix or a
 rebase from step 5. When its readiness rests on a stand-in job, mark it draft
 again (`gh pr ready <pr> --undo`) before pushing the new head, and ready once
-the job passed on it.
+the job passed on it; if the PR previously carried `ci:full` only as a stand-in
+and every applicable step 2 row now runs locally on the current head, remove
+`ci:full` before pushing so the fast team `Required CI` gate runs instead.
 
 ## 5. Make it ready
 
@@ -333,7 +353,7 @@ checks pass, every stand-in job from step 2 passed on that head, it is up to
 date with `master`, and it has no conflicts. Read its state:
 
 ```sh
-gh pr view <pr> --json headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision
+gh pr view <pr> --json headRefOid,isDraft,mergeable,mergeStateStatus,reviewDecision,latestReviews
 gh pr checks <pr>
 ```
 
@@ -356,7 +376,7 @@ to step 6 or 7 only with `isDraft: false`. Then act on `mergeStateStatus`:
 | `UNSTABLE` | A non-required check failed | Classify it with the table below; ready once it is not yours |
 | `BEHIND` | Master moved; `master` requires an up-to-date branch | Rebase on `origin/master`. Clean rebase (step 3): rerun step 2 as sized there, push. Otherwise redo steps 2 and 3, push. Check again. After the third `BEHIND` in a row, stop and report instead of rebasing again |
 | `DIRTY` | Conflicts | Rebase and resolve, redo steps 2 and 3 (resolving a conflict is never a clean rebase), push, check again |
-| `BLOCKED` | Required checks pending or failing, or a required human review | Wait for checks (below). If only a human approval is missing (`reviewDecision: REVIEW_REQUIRED`), it is ready: step 6, in either mode |
+| `BLOCKED` | Required checks pending or failing, or a human review or branch/repository rule blocks merge (`reviewDecision: REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or any `CHANGES_REQUESTED` entry in `latestReviews`). Under `required_approving_review_count: 0`, GitHub leaves `reviewDecision` empty on `CHANGES_REQUESTED` as well as for auto-requested `CODEOWNERS` reviewers | Wait for checks (below). Stop for human review (step 6, in either mode) when `reviewDecision` is `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or when `latestReviews` contains any `state == "CHANGES_REQUESTED"`. If required checks are green and no blocking review exists while `mergeStateStatus` remains `BLOCKED`, inspect unresolved review threads, unsigned commits, base-branch rules, or pending non-required/rule checks (`gh pr view <pr> --json statusCheckRollup`, `gh pr checks <pr>`, and `gh api graphql -f query='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:50){nodes{isResolved}}}}}' -f owner=<owner> -f name=<repo> -F number=<pr>`) and stop and report the exact blocker rather than retrying or bypassing |
 | `UNKNOWN` | GitHub is still computing | Check again shortly |
 | `DRAFT` | A draft whose underlying state GitHub hides | Wait for checks (below), then handle it as a draft (above) |
 
@@ -377,8 +397,8 @@ Classify a failure by the job that failed, not by who opened the PR: a team
 PR labelled `ci:apple` or `ci:full` builds and tests Rust like an external
 one.
 
-**A static job** (`PR signatures`, `Classify CI changes`, `Rust format`,
-`Rust audit`: all an unlabelled team PR runs) compiles no Rust, so a failure
+**A static job** (`PR signatures`, `Classify CI changes`, `PR commit trailers`,
+`Rust format`, `Rust audit`: all an unlabelled team PR runs) compiles no Rust, so a failure
 is a signature, formatting, static-contract, trailer, or `cargo-audit`
 problem. Run the failing command locally (`cargo fmt --all --check`, the
 `just` gate the job names, `cargo --locked audit`), fix it, redo step 2 for
@@ -428,16 +448,17 @@ Stop here and tell the user, in a few lines:
 
 Nothing else: no finding lists, no round-by-round history, no diff tour.
 
-If the user later tells you to merge it, go to step 7.
+Keep your checkout until the PR merges; `just prune-checkouts` removes it
+afterwards. If the user later tells you to merge it, go to step 7.
 
 ## 7. Land mode: merge
 
 Merge only in land mode, and only the head that was verified and reviewed.
 
 1. Wait until `Required CI` is green on the head and every stand-in job from
-   step 2 passed on it (step 5). If a CODEOWNERS approval is
-   required and missing, stop and report as in step 6, naming the approval;
-   you cannot give it yourself.
+   step 2 passed on it (step 5). If `gh pr view` reports `reviewDecision` as
+   `REVIEW_REQUIRED` or `CHANGES_REQUESTED`, or `latestReviews` contains any
+   `state == "CHANGES_REQUESTED"`, stop and report as in step 6 (see the `BLOCKED` row above).
 2. Unless the PR carries the `tree-fix` or `revert` label, confirm `master`
    is not in Meltdown Mode right before merging (`Required CI` is a check-time
    gate and GitHub does not retroactively invalidate an older green check or
@@ -448,11 +469,16 @@ Merge only in land mode, and only the head that was verified and reviewed.
    ```
 
    Proceed only when `"state"` is `"green"`.
-3. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus`.
-   `headRefOid` must be the reviewed head, `isDraft` must be `false`, and
+3. Re-read `gh pr view <pr> --json headRefOid,isDraft,mergeStateStatus,reviewDecision,latestReviews`.
+   `headRefOid` must be the reviewed head, `isDraft` must be `false`, neither
+   `reviewDecision` (`REVIEW_REQUIRED` / `CHANGES_REQUESTED`) nor `latestReviews`
+   (`state == "CHANGES_REQUESTED"`) may indicate a blocking review, and
    `mergeStateStatus` must be
    `CLEAN` or `HAS_HOOKS`. `BEHIND` means another PR landed first: handle it
-   with the step 5 table, then start this list again.
+   with the step 5 table, then start this list again. If `mergeStateStatus` is
+   `BLOCKED` after required checks are green and no `CHANGES_REQUESTED` review
+   exists, follow the `BLOCKED` fallback in step 5 (inspect unresolved review
+   threads, unsigned commits, or branch/repository rules and stop to report).
 4. Squash-merge right away, pinned to that head; any wait between green and
    the merge is time for another PR to land first:
 
@@ -469,7 +495,9 @@ later, unreviewed commit could merge. Do not use `--admin`, and do not push
 to `master`.
 
 After the merge, confirm the squash commit on master (`gh pr view <pr> --json
-mergeCommit`), delete the branch and your worktree, and report the merged
+mergeCommit`), delete the branch, remove your checkout from outside it
+(`ovnfs rm --force <name>`, `wt remove -D <branch>`, or `git worktree remove
+<path>` and `git branch -D <branch>`), and report the merged
 commit in one line. Post-merge Canary and the Bisect Agent take it from
 there: you do not wait for Canary. With a list of issues, move to the next
 one.

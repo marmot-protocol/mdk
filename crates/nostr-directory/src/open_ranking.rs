@@ -180,7 +180,8 @@ async fn open_ranking_http_client(
         return Err("Open Ranking provider URL is unsafe".to_owned());
     }
     #[allow(clippy::disallowed_methods)]
-    let builder = reqwest::Client::builder();
+    let builder = reqwest::Client::builder()
+        .use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config());
     let mut builder = http_builder(builder)
         .map_err(str::to_owned)?
         .redirect(reqwest::redirect::Policy::none())
@@ -339,5 +340,70 @@ mod tests {
             accepted_retry_delay(&mut retries, 0).unwrap_err(),
             "Open Ranking request was never ready"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_ranking_client_hello_offers_x25519mlkem768_first() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use transport_nostr_adapter::tls::test_support::{
+            parse_client_hello_groups, read_client_hello_handshake,
+        };
+
+        static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+
+        fn test_proxy_http_builder(
+            builder: reqwest::ClientBuilder,
+        ) -> Result<reqwest::ClientBuilder, &'static str> {
+            let port = PROXY_PORT.load(Ordering::SeqCst);
+            let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+                .map_err(|_| "invalid test proxy")?;
+            Ok(builder.no_proxy().proxy(proxy))
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        PROXY_PORT.store(listener.local_addr().unwrap().port(), Ordering::SeqCst);
+
+        let url = Url::parse("https://1.1.1.1/search").unwrap();
+        let client = open_ranking_http_client(&url, test_proxy_http_builder)
+            .await
+            .unwrap();
+
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut connect_buf = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await.unwrap();
+                connect_buf.push(byte[0]);
+                if connect_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+                assert!(connect_buf.len() < 8192);
+            }
+            let connect_req = String::from_utf8(connect_buf).unwrap();
+            assert!(connect_req.starts_with("CONNECT 1.1.1.1:443 "));
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+
+            let handshake = read_client_hello_handshake(&mut stream).await;
+            drop(stream);
+            handshake
+        };
+
+        let (handshake, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept, client.get(url).send())
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+
+        let (key_share_groups, supported_groups) = parse_client_hello_groups(&handshake);
+        assert_eq!(key_share_groups, vec![0x11EC, 0x001D]);
+        assert_eq!(supported_groups.first().copied(), Some(0x11EC));
     }
 }

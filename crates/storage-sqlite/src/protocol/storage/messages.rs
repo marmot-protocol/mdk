@@ -100,12 +100,7 @@ impl SqliteAccountStorage {
                 .storage()?
                 .collect::<Result<Vec<_>, _>>()
                 .storage()?;
-            for id in &ids {
-                crate::cross::release::retire_transport_receipts(
-                    &conn,
-                    &MessageId::new(id.clone()),
-                )?;
-            }
+            crate::cross::release::retire_released_transport_receipts(&conn)?;
             // Every release above is retired, but only one that was stall
             // evidence arms its group's epoch gap: the engine judged the rest
             // (traffic that may predate this copy's Welcome, mdk#3536) unable
@@ -383,6 +378,37 @@ impl MessageStorage for SqliteAccountStorage {
             .storage()?
             .ok_or(StorageError::NotFound)?;
         decode_message_columns(columns)
+    }
+
+    fn get_messages(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(records);
+        }
+        let conn = self.lock()?;
+        // Stay below SQLite's variable limit even on conservative builds.
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut statement = conn
+                .prepare(&format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM cgka_messages WHERE id IN ({placeholders})"
+                ))
+                .storage()?;
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_slice())),
+                    message_columns,
+                )
+                .storage()?;
+            for row in rows {
+                let record = decode_message_columns(row.storage()?)?;
+                records.insert(record.id.clone(), record);
+            }
+        }
+        Ok(records)
     }
 
     fn delete_message(&self, id: &MessageId) -> StorageResult<()> {
@@ -2390,7 +2416,7 @@ mod tests {
         static PRUNE_SQL: Mutex<String> = Mutex::new(String::new());
         let store = SqliteAccountStorage::in_memory().unwrap();
         {
-            let conn = store.lock().unwrap();
+            let mut conn = store.lock().unwrap();
             // Sparse keys catch incorrect cutoffs based on MAX(rowid) - capacity.
             conn.execute(
                 "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ?1)
@@ -2401,7 +2427,7 @@ mod tests {
             .unwrap();
             conn.trace_v2(
                 TraceEventCodes::SQLITE_TRACE_PROFILE,
-                Some(|event| {
+                Some(|event: TraceEvent<'_>| {
                     let TraceEvent::Profile(statement, _) = event else {
                         return;
                     };
@@ -2412,13 +2438,15 @@ mod tests {
                         *PRUNE_SQL.lock().unwrap() = statement.sql().into_owned();
                     }
                 }),
-            );
+            )
+            .unwrap();
         }
         let id = mid(42);
         store.put_ingress_dedup_marker(&id).unwrap();
         store.put_ingress_dedup_marker(&id).unwrap();
-        let conn = store.lock().unwrap();
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        let mut conn = store.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         let bounds: (i64, i64) = conn
             .query_row(
                 "SELECT count(*), min(insert_order) FROM cgka_ingress_dedup",
@@ -2474,21 +2502,27 @@ mod tests {
         // Measure the statement production runs, captured from a real listing.
         static LISTING_SQL: Mutex<String> = Mutex::new(String::new());
         let store = SqliteAccountStorage::in_memory().unwrap();
-        store.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_PROFILE,
-            Some(|event| {
-                let TraceEvent::Profile(statement, _) = event else {
-                    return;
-                };
-                let sql = statement.sql();
-                if sql.starts_with("SELECT") && sql.contains("FROM pending_application_events") {
-                    *LISTING_SQL.lock().unwrap() = sql.into_owned();
-                }
-            }),
-        );
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(|event: TraceEvent<'_>| {
+                    let TraceEvent::Profile(statement, _) = event else {
+                        return;
+                    };
+                    let sql = statement.sql();
+                    if sql.starts_with("SELECT") && sql.contains("FROM pending_application_events")
+                    {
+                        *LISTING_SQL.lock().unwrap() = sql.into_owned();
+                    }
+                }),
+            )
+            .unwrap();
         assert!(store.list_pending_application_events().unwrap().is_empty());
-        let conn = store.lock().unwrap();
-        conn.trace_v2(TraceEventCodes::empty(), None);
+        let mut conn = store.lock().unwrap();
+        conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         let production_sql = LISTING_SQL.lock().unwrap().clone();
         assert!(!production_sql.is_empty());
 
@@ -3023,6 +3057,52 @@ mod tests {
                 !expected.is_empty()
             );
         }
+    }
+
+    /// Batching must cross the SQLite bind limit, return every requested
+    /// row once, and omit missing ids without turning them into errors.
+    #[test]
+    fn batched_messages_cross_chunks_and_omit_missing_ids() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SELECTS: AtomicUsize = AtomicUsize::new(0);
+        fn count(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(statement, _) = event
+                && statement.sql().contains("FROM cgka_messages WHERE id IN")
+            {
+                SELECTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        let mut ids = (0..1002u16)
+            .map(|id| MessageId::new(id.to_be_bytes().to_vec()))
+            .collect::<Vec<_>>();
+        let expected = [0, 499, 500, 999, 1000, 1001]
+            .into_iter()
+            .map(|at| {
+                let record = sample_message(ids[at].clone(), gid(1), 0);
+                store.put_message(&record).unwrap();
+                (record.id.clone(), record)
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        ids.push(ids[0].clone());
+        store
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+            .unwrap();
+        SELECTS.store(0, Ordering::Relaxed);
+        let actual = store.get_messages(&ids).unwrap();
+        assert_eq!(SELECTS.load(Ordering::Relaxed), 3);
+        assert_eq!(actual, expected);
+        assert!(store.get_messages(&[]).unwrap().is_empty());
+        assert_eq!(
+            SELECTS.load(Ordering::Relaxed),
+            3,
+            "empty batches issue no query"
+        );
+        store
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
     }
 
     #[test]

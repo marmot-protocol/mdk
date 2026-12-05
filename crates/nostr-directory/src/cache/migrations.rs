@@ -31,12 +31,18 @@ const MIGRATIONS: &[Migration] = &[
         name: "0004_follows_created_at",
         apply: version_4,
     },
+    Migration {
+        version: 5,
+        name: "0005_public_event_share_reference",
+        apply: version_5,
+    },
 ];
 
 const VERSION_1_SQL: &str = include_str!("v1.sql");
 const VERSION_2_SQL: &str = include_str!("v2.sql");
 const VERSION_3_SQL: &str = include_str!("v3.sql");
 const VERSION_4_SQL: &str = include_str!("v4.sql");
+const VERSION_5_SQL: &str = include_str!("v5.sql");
 
 /// Open the cache's independent migration domain without exposing stored values.
 pub(super) fn run_all(conn: &mut Connection) -> Result<(), DirectoryError> {
@@ -161,6 +167,11 @@ fn version_4(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
     Ok(())
 }
 
+fn version_5(tx: &Transaction<'_>) -> Result<(), DirectoryError> {
+    tx.execute_batch(VERSION_5_SQL)?;
+    Ok(())
+}
+
 /// IF NOT EXISTS can adopt an existing table without checking its shape. Use
 /// the frozen v1 DDL as the reference, including types, nullability, defaults,
 /// primary keys and index columns, before blessing an unversioned database.
@@ -228,6 +239,48 @@ fn shape(conn: &Connection, query: &str, name: &str) -> Result<Vec<ColumnShape>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_preserves_cached_public_event_previews() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn, &MIGRATIONS[..4]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO public_event_previews
+                 (cache_key, event_json, deleted_through, complete, bytes, fetched_at, touched_at)
+             VALUES ('note', '{}', NULL, 1, 262, 100, 200), ('deleted', NULL, 20, 1, 263, 50, 50);",
+        )
+        .unwrap();
+
+        run_all(&mut conn).unwrap();
+
+        let present: (String, bool, i64, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT event_json, complete, bytes, fetched_at, touched_at, share_reference
+             FROM public_event_previews WHERE cache_key = 'note'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(present, ("{}".into(), true, 262, 100, 200, None));
+        let deleted: (Option<String>, i64, Option<String>) = conn
+            .query_row(
+                "SELECT event_json, deleted_through, share_reference
+             FROM public_event_previews WHERE cache_key = 'deleted'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted, (None, 20, None));
+    }
 
     #[test]
     fn current_cache_migrations_do_not_contend_with_writer() {
@@ -369,7 +422,12 @@ mod tests {
             },
             Migration {
                 version: 5,
-                name: "0005_test",
+                name: MIGRATIONS[4].name,
+                apply: version_5,
+            },
+            Migration {
+                version: 6,
+                name: "0006_test",
                 apply: |tx| {
                     tx.execute_batch(
                         "CREATE TABLE rollback_probe (value INTEGER);
@@ -398,7 +456,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
     }
 }
 

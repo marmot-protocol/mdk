@@ -3,12 +3,23 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
+import io
+import json
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
 
+import dependents_nextest  # noqa: E402
 from dependents_nextest import TEST_FILTER, nextest_commands  # noqa: E402
 
 
@@ -118,6 +129,172 @@ class DependentsNextestTests(unittest.TestCase):
 
     def test_a_simulator_only_change_is_left_to_its_own_smoke(self):
         self.assertIsNone(nextest_command(["crates/cgka-conformance-simulator/src/lib.rs"], WORKSPACE, FEATURES))
+
+    def test_main_does_not_acquire_verify_lock_when_printing_or_empty(self):
+        events: list[str] = []
+
+        @contextmanager
+        def fake_lock(label: str):
+            events.append(f"lock:{label}")
+            yield
+
+        with (
+            mock.patch.dict(sys.modules, {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock)}),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["docs/x.md"]),
+            mock.patch("dependents_nextest.subprocess.run") as run_mock,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            run_mock.return_value = mock.Mock(stdout=json.dumps(WORKSPACE), returncode=0)
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 0)
+            self.assertEqual(events, [])
+            self.assertEqual(run_mock.call_count, 1)
+
+        with (
+            mock.patch.dict(sys.modules, {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock)}),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/transport-nostr/src/lib.rs"]),
+            mock.patch("dependents_nextest.subprocess.run") as run_mock,
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            run_mock.return_value = mock.Mock(stdout=json.dumps(WORKSPACE), returncode=0)
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master", "--print"]), 0)
+            self.assertEqual(events, [])
+            self.assertEqual(run_mock.call_count, 1)
+
+    def test_main_acquires_verify_lock_around_nextest_runs(self):
+        events: list[str] = []
+
+        @contextmanager
+        def fake_lock(label: str):
+            events.append(f"enter:{label}")
+            try:
+                yield
+            finally:
+                events.append(f"exit:{label}")
+
+        def fake_run_command(cmd, cwd=None, **_kwargs):
+            events.append("run:" + " ".join(cmd[:4]))
+            return 0, None
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-session/src/runtime.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(WORKSPACE), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(
+                dependents_nextest.main(["--base", "origin/master", "--features", ",".join(FEATURES)]),
+                0,
+            )
+
+        self.assertEqual(
+            events,
+            [
+                "enter:dependents-nextest",
+                "run:cargo nextest run --locked",
+                "run:cargo nextest run --locked",
+                "exit:dependents-nextest",
+            ],
+        )
+
+    def test_main_cancellation_stops_grandchild_and_skips_remaining_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_path = root / "verify.lock"
+            still_locked = root / "still-locked"
+            skipped = root / "skipped-second-command"
+
+            grandchild_code = (
+                "import fcntl, os, pathlib, signal, sys, time; "
+                "got_sig = False\n"
+                "def handler(_sig, _frame):\n"
+                "  global got_sig\n"
+                "  got_sig = True\n"
+                "signal.signal(signal.SIGTERM, handler)\n"
+                "sys.stdout.write(f'READY:{os.getpid()}\\n'); sys.stdout.flush()\n"
+                "while not got_sig:\n"
+                "  signal.pause()\n"
+                "time.sleep(0.15)\n"
+                "probe = os.open(sys.argv[2], os.O_RDWR)\n"
+                "try:\n"
+                "  fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "  pathlib.Path(sys.argv[1]).write_text('unlocked-early')\n"
+                "except BlockingIOError:\n"
+                "  pathlib.Path(sys.argv[1]).write_text('still-locked')\n"
+                "finally:\n"
+                "  os.close(probe)\n"
+            )
+            harness_code = (
+                "import sys\n"
+                "from unittest import mock\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import dependents_nextest\n"
+                "cmd1 = [\n"
+                "    'bash', '-euo', 'pipefail', '-c',\n"
+                "    '\"$1\" -c \"$2\" \"$3\" \"$4\"; true', '_',\n"
+                "    sys.executable, sys.argv[2], sys.argv[3], sys.argv[4],\n"
+                "]\n"
+                "cmd2 = [sys.executable, '-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(\"ran\")', sys.argv[5]]\n"
+                "with (\n"
+                "    mock.patch('dependents_nextest.subprocess.run', return_value=mock.Mock(stdout='{}', returncode=0)),\n"
+                "    mock.patch('dependents_nextest.git_changed_files', return_value=['crates/a/src/lib.rs']),\n"
+                "    mock.patch('dependents_nextest.nextest_commands', return_value=[cmd1, cmd2]),\n"
+                "):\n"
+                "    sys.exit(dependents_nextest.main(['--base', 'origin/master']))\n"
+            )
+
+            env = os.environ.copy()
+            env["MDK_VERIFY_LOCK_PATH"] = str(lock_path)
+            env.pop("MDK_VERIFY_LOCK", None)
+
+            with subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    harness_code,
+                    str(SCRIPT_DIR),
+                    grandchild_code,
+                    str(still_locked),
+                    str(lock_path),
+                    str(skipped),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None
+                    grandchild_pid = None
+                    for line in proc.stdout:
+                        if line.startswith("READY:"):
+                            grandchild_pid = int(line.split(":", 1)[1].strip())
+                            break
+                    self.assertIsNotNone(grandchild_pid)
+                    assert grandchild_pid is not None
+                    os.kill(proc.pid, signal.SIGTERM)
+                    _out, err = proc.communicate(timeout=10)
+                    self.assertNotEqual(proc.returncode, 0, err)
+                    self.assertEqual(still_locked.read_text(), "still-locked")
+                    self.assertFalse(skipped.exists())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(grandchild_pid, 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+            probe = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe, fcntl.LOCK_UN)
+            finally:
+                os.close(probe)
 
 
 if __name__ == "__main__":

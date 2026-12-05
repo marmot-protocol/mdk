@@ -357,10 +357,14 @@ fn failed_compaction_preserves_full_auto_vacuum_mode_under_write_contention() {
     // Acquire the competing write lock right as `VACUUM` begins (after any
     // preceding `PRAGMA auto_vacuum=INCREMENTAL` would already have committed
     // to a `FULL` database header on disk).
-    store.lock().unwrap().trace_v2(
-        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(lock_before_vacuum),
-    );
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(lock_before_vacuum),
+        )
+        .unwrap();
 
     let err = app.compact_database().unwrap_err();
     assert!(matches!(err, StorageError::Busy(_)), "{err:?}");
@@ -368,7 +372,11 @@ fn failed_compaction_preserves_full_auto_vacuum_mode_under_write_contention() {
     store
         .lock()
         .unwrap()
-        .trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, None);
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
     let blocker = BLOCKER.take().unwrap();
     blocker.execute_batch("ROLLBACK;").unwrap();
     drop(blocker);

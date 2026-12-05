@@ -107,7 +107,7 @@ pub use transport_nostr_adapter::{
 };
 
 pub const ACCOUNT_DELIVERY_BUFFER: usize = 1024;
-const DIRECTORY_EVENT_BUFFER: usize = 1024;
+const DIRECTORY_EVENT_BUFFER: usize = 4096;
 pub(crate) const DIRECTORY_RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const RELAY_PLANE_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const RELAY_PLANE_TASK_ABORT_WAIT: Duration = Duration::from_millis(250);
@@ -1764,7 +1764,10 @@ pub struct RelayPlaneHealth {
 impl MarmotRelayPlane {
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn runtime_default(subscription_rebuild_lookback: Duration) -> Self {
-        Self::from_sdk(Some(subscription_rebuild_lookback), false)
+        Self::from_sdk(
+            Some(subscription_rebuild_lookback),
+            RelaySafetyPolicy::default(),
+        )
     }
 
     /// Production runtime plane whose relay-safety chokepoint admits loopback
@@ -1776,12 +1779,25 @@ impl MarmotRelayPlane {
         subscription_rebuild_lookback: Duration,
         allow_loopback: bool,
     ) -> Self {
-        Self::from_sdk(Some(subscription_rebuild_lookback), allow_loopback)
+        Self::runtime_default_with_relay_safety(
+            subscription_rebuild_lookback,
+            RelaySafetyPolicy::with_allow_loopback(allow_loopback),
+        )
+    }
+
+    /// Production runtime plane enforcing an explicit [`RelaySafetyPolicy`].
+    ///
+    /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
+    pub fn runtime_default_with_relay_safety(
+        subscription_rebuild_lookback: Duration,
+        relay_safety: RelaySafetyPolicy,
+    ) -> Self {
+        Self::from_sdk(Some(subscription_rebuild_lookback), relay_safety)
     }
 
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn full_history() -> Self {
-        Self::from_sdk(None, false)
+        Self::from_sdk(None, RelaySafetyPolicy::default())
     }
 
     /// Full-history plane whose relay-safety chokepoint admits loopback
@@ -1790,12 +1806,19 @@ impl MarmotRelayPlane {
     ///
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn full_history_with_loopback(allow_loopback: bool) -> Self {
-        Self::from_sdk(None, allow_loopback)
+        Self::full_history_with_relay_safety(RelaySafetyPolicy::with_allow_loopback(allow_loopback))
+    }
+
+    /// Full-history plane enforcing an explicit [`RelaySafetyPolicy`].
+    ///
+    /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
+    pub fn full_history_with_relay_safety(relay_safety: RelaySafetyPolicy) -> Self {
+        Self::from_sdk(None, relay_safety)
     }
 
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
     pub fn with_subscription_rebuild_lookback(lookback: Duration) -> Self {
-        Self::from_sdk(Some(lookback), false)
+        Self::from_sdk(Some(lookback), RelaySafetyPolicy::default())
     }
 
     /// Call inside a Tokio runtime; see [`MarmotRelayPlane`].
@@ -1822,7 +1845,7 @@ impl MarmotRelayPlane {
             notifications,
             None,
             Arc::new(NostrSdkDirectoryRelayFetcher::standalone()),
-            allow_loopback,
+            RelaySafetyPolicy::with_allow_loopback(allow_loopback),
         )
     }
 
@@ -1842,11 +1865,14 @@ impl MarmotRelayPlane {
             notifications,
             None,
             directory_fetcher,
-            allow_loopback,
+            RelaySafetyPolicy::with_allow_loopback(allow_loopback),
         )
     }
 
-    fn from_sdk(subscription_rebuild_lookback: Option<Duration>, allow_loopback: bool) -> Self {
+    fn from_sdk(
+        subscription_rebuild_lookback: Option<Duration>,
+        relay_safety: RelaySafetyPolicy,
+    ) -> Self {
         let directory_client = directory::anonymous_directory_client();
         let relay_client = NostrSdkRelayClient::multi_account();
         let adapter = NostrTransportAdapter::new(Arc::new(relay_client.clone()));
@@ -1857,7 +1883,7 @@ impl MarmotRelayPlane {
             None,
             Some(directory_client.clone()),
             Arc::new(NostrSdkDirectoryRelayFetcher::standalone()),
-            allow_loopback,
+            relay_safety,
         )
     }
 
@@ -1868,7 +1894,7 @@ impl MarmotRelayPlane {
         injected_notifications: Option<Arc<dyn NostrRelayNotificationSource>>,
         directory_client: Option<NostrSdkClient>,
         directory_fetcher: Arc<dyn DirectoryRelayFetcher>,
-        allow_loopback: bool,
+        relay_safety: RelaySafetyPolicy,
     ) -> Self {
         let transport = Arc::new(RelayPlaneTransport {
             adapter,
@@ -1894,7 +1920,7 @@ impl MarmotRelayPlane {
         let this = Self {
             inner: Arc::new(MarmotRelayPlaneInner {
                 subscription_rebuild_lookback,
-                relay_safety: RelaySafetyPolicy::with_allow_loopback(allow_loopback),
+                relay_safety,
                 transport,
                 directory: DirectoryRelayPlane::new(directory_fetcher),
                 directory_subscription_sync: Mutex::new(()),
@@ -2564,13 +2590,42 @@ impl MarmotRelayPlane {
         endpoints: Vec<TransportEndpoint>,
         queries: Vec<DirectoryEventQuery>,
     ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, false)
+            .await
+    }
+
+    /// [`Self::fetch_directory_events_with_completion`] that stops waiting
+    /// for relays still reading a second after one finished with records
+    /// ([`DirectoryFetchRequest::settling`]). Only for reads whose caller
+    /// uses what an incomplete read returned: a read that settled proves no
+    /// absence, so a caller that needed one gets an incomplete answer.
+    #[doc(hidden)]
+    pub async fn fetch_directory_events_settling(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+    ) -> Result<DirectoryFetchOutcome, String> {
+        self.fetch_strict_directory_events(endpoints, queries, true)
+            .await
+    }
+
+    async fn fetch_strict_directory_events(
+        &self,
+        endpoints: Vec<TransportEndpoint>,
+        queries: Vec<DirectoryEventQuery>,
+        settle: bool,
+    ) -> Result<DirectoryFetchOutcome, String> {
         let endpoints = self
             .inner
             .relay_safety
             .sanitize_endpoints(endpoints, "directory fetch")?;
+        let mut request = DirectoryFetchRequest::new(endpoints, queries)?;
+        if settle {
+            request = request.settling();
+        }
         self.inner
             .directory
-            .fetch_events_with_completion(DirectoryFetchRequest::new(endpoints, queries)?)
+            .fetch_events_with_completion(request)
             .await
     }
 
@@ -4456,6 +4511,35 @@ impl MarmotRelayPlaneAccountAdapter {
             .await;
     }
 
+    /// Ensure `group_id`'s routes are subscribed on this active account
+    /// without retrying unrelated groups' dirty repacks or pending
+    /// unsubscribes (mdk#4012). When `group_id` is `None`, only confirms that
+    /// this account is active on the adapter.
+    #[doc(hidden)]
+    pub async fn ensure_group_subscribed(
+        &self,
+        group_id: Option<&cgka_traits::GroupId>,
+        group_subscriptions: Vec<TransportGroupSubscription>,
+        since: Option<Timestamp>,
+    ) -> Result<(), TransportAdapterError> {
+        let sync = self
+            .relay_plane
+            .inner
+            .relay_safety
+            .sanitize_group_sync(TransportGroupSync {
+                account_id: self.account_id.clone(),
+                group_subscriptions,
+                since,
+            })
+            .map_err(TransportAdapterError::Subscription)?;
+        self.relay_plane
+            .inner
+            .transport
+            .adapter
+            .ensure_account_group_subscribed(sync, group_id)
+            .await
+    }
+
     /// The account this adapter is bound to — the `MemberId` every subscription
     /// issued through it carries (activation and group sync reject any other
     /// id), and the key its registrations bucket under on the shared relay
@@ -5233,42 +5317,31 @@ impl TransportAdapter for MarmotRelayPlaneAccountAdapter {
         }
     }
 
-    fn event_size_class(
-        &self,
-        message: &cgka_traits::TransportMessage,
-    ) -> Option<cgka_traits::EventSizeClass> {
+    fn event_len(&self, message: &cgka_traits::TransportMessage) -> Option<usize> {
         let event = NostrTransportEvent::from_transport_message(message).ok()?;
-        Some(cgka_traits::EventSizeClass::of_bytes(event_json_bytes(
-            &event,
-        )))
+        Some(event_json_bytes(&event))
     }
 
-    async fn size_class_over_known_limits(
-        &self,
-        message: &cgka_traits::TransportMessage,
-        target: &cgka_traits::TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
-        // An unreadable payload is refused by `publish` itself.
-        let event = NostrTransportEvent::from_transport_message(message).ok()?;
-        self.size_class_over_event_len(event_json_bytes(&event), target)
-            .await
+    async fn warm_event_limits(&self, endpoints: &[TransportEndpoint]) {
+        let Some(limits) = self.event_limits.as_deref() else {
+            return;
+        };
+        // As for an event no known limit admits, so no lookup is skipped.
+        futures::future::join_all(
+            endpoints
+                .iter()
+                .map(|endpoint| limits.max_event_bytes(endpoint, usize::MAX)),
+        )
+        .await;
     }
 
-    async fn size_class_over_event_len(
-        &self,
-        event_len: usize,
-        target: &cgka_traits::TransportPublishTarget,
-    ) -> Option<cgka_traits::EventSizeClass> {
+    fn event_size_limits(&self) -> Arc<dyn cgka_traits::EventSizeLimits> {
         // Judge the endpoints `publish` can reach, by the rule it applies to
-        // each request, and refuse them by the limits it applies.
-        let endpoints = self
-            .relay_plane
-            .inner
-            .relay_safety
-            .reachable_publish_endpoints(target);
-        let (_, refused) =
-            refuse_over_known_limits(self.event_limits.as_deref(), &endpoints, event_len).await;
-        cgka_traits::EventSizeClass::from_rejected_targets(&endpoints, &refused)
+        // each request, and by the limits it applies.
+        Arc::new(known_limits::CachedEventLimits {
+            limits: self.event_limits.clone(),
+            relay_safety: self.relay_plane.inner.relay_safety.clone(),
+        })
     }
 }
 

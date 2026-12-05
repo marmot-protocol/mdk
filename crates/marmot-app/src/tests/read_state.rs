@@ -67,6 +67,277 @@ async fn an_application_message_keeps_the_group_entry_and_a_commit_replaces_it()
     assert!(!Arc::ptr_eq(&joined, &renamed));
 }
 
+/// Once the account worker closes its unit, a publish that finds nothing
+/// marked runs no SQLite statement at all, however often it is called
+/// (mdk#3805). A mark on one group rebuilds that group's entry alone: the
+/// account answers and every other entry carry over from the published
+/// version, and the publish reads none of the account answers' rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unmarked_publish_reads_nothing_and_a_marked_group_rebuilds_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    static STATEMENTS: AtomicUsize = AtomicUsize::new(0);
+    static ACCOUNT_READS: AtomicUsize = AtomicUsize::new(0);
+    fn trace(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+            STATEMENTS.fetch_add(1, AtomicOrdering::Relaxed);
+            if sql.contains("prepared_group_image") || sql.contains("history_import") {
+                ACCOUNT_READS.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays(
+        dir.path(),
+        vec![
+            "wss://relay-a.example".to_owned(),
+            "wss://relay-b.example".to_owned(),
+        ],
+    )
+    .with_test_relay_client(relay.clone());
+    let mut client = app.client("alice").await.unwrap();
+    let marked = client
+        .create_group("marked", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    let other = client
+        .create_group("other", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
+    client
+        .update_group_profile(&marked, Some("owed"), None)
+        .await
+        .unwrap();
+    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    let state = client.subscribe_read_state().unwrap();
+    // The worker's loop closes the unit and publishes what its last unit
+    // wrote; from then on only a mark, a mirror change, a moved memory input
+    // or a passed bound makes a publish read.
+    client.close_read_state_unit();
+    client.publish_read_state_without_oracle();
+    let published = Arc::clone(&state.borrow());
+    let traced = [
+        client.engine_storage.clone(),
+        app.account_storage("alice").unwrap(),
+    ];
+    let trace_all = |on: bool| {
+        for storage in &traced {
+            storage
+                .trace_queries_for_test(
+                    if on {
+                        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT
+                    } else {
+                        rusqlite::trace::TraceEventCodes::empty()
+                    },
+                    on.then_some(trace as fn(rusqlite::trace::TraceEvent<'_>)),
+                )
+                .unwrap();
+        }
+    };
+
+    trace_all(true);
+    let skipped = client.read_state_skipped_publishes();
+    for _ in 0..5 {
+        assert!(!client.publish_read_state_without_oracle());
+    }
+    trace_all(false);
+    assert_eq!(STATEMENTS.load(AtomicOrdering::Relaxed), 0);
+    assert_eq!(client.read_state_skipped_publishes(), skipped + 5);
+    assert!(Arc::ptr_eq(&published, &state.borrow()));
+
+    let session = client.runtime.session();
+    for fanout in session.outbound_fanouts_for_group(&marked).unwrap() {
+        session.delete_outbound_fanout(fanout.message_id()).unwrap();
+    }
+    client.mark_read_state_groups_dirty([&marked]);
+    trace_all(true);
+    assert!(client.publish_read_state_without_oracle());
+    trace_all(false);
+    let rebuilt = Arc::clone(&state.borrow());
+    assert!(rebuilt.version > published.version);
+    assert_eq!(rebuilt.group_commit_delivery(&marked).unwrap(), None);
+    assert!(!Arc::ptr_eq(
+        &published.groups[&marked],
+        &rebuilt.groups[&marked]
+    ));
+    assert!(Arc::ptr_eq(
+        &published.groups[&other],
+        &rebuilt.groups[&other]
+    ));
+    assert!(Arc::ptr_eq(&published.account, &rebuilt.account));
+    assert!(STATEMENTS.load(AtomicOrdering::Relaxed) > 0);
+    assert_eq!(ACCOUNT_READS.load(AtomicOrdering::Relaxed), 0);
+    // What the scoped publish built is what a full read finds.
+    crate::client::read_state::oracle::check(&client, &rebuilt, None, true);
+
+    // A mark on every answer reads the account answers' rows again, which
+    // the counter above would have seen.
+    client.mark_read_state_dirty();
+    trace_all(true);
+    client.publish_read_state_without_oracle();
+    trace_all(false);
+    assert!(ACCOUNT_READS.load(AtomicOrdering::Relaxed) > 0);
+}
+
+/// A client whose unit is closed, as the worker's loop leaves it, with a
+/// group whose fanout a relay still owes and the receiver of its versions.
+async fn closed_unit_client(
+    dir: &tempfile::TempDir,
+) -> (
+    MarmotApp,
+    crate::AppClient,
+    GroupId,
+    watch::Receiver<Arc<ReadState>>,
+) {
+    AccountHome::open(dir.path())
+        .create_account("alice")
+        .unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = MarmotApp::with_relays(
+        dir.path(),
+        vec![
+            "wss://relay-a.example".to_owned(),
+            "wss://relay-b.example".to_owned(),
+        ],
+    )
+    .with_test_relay_client(relay.clone());
+    let mut client = app.client("alice").await.unwrap();
+    let group = client
+        .create_group("closed unit", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+    relay.make_endpoints_unavailable(&["wss://relay-b.example"]);
+    client
+        .update_group_profile(&group, Some("owed"), None)
+        .await
+        .unwrap();
+    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
+    let state = client.subscribe_read_state().unwrap();
+    client.close_read_state_unit();
+    client.publish_read_state_without_oracle();
+    (app, client, group, state)
+}
+
+/// With the worker's unit closed, a failed read still heals with no mark
+/// (mdk#3805): a failed account answer rebuilds every answer at each
+/// publish, and an entry a failed read left not reusable is checked again
+/// at each publish, until each read succeeds. TEMP tables shadow the tables
+/// read, failing them without writing the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_read_heals_with_the_unit_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, client, group, state) = closed_unit_client(&dir).await;
+    let app_storage = app.account_storage("alice").unwrap().app_storage();
+
+    app_storage
+        .execute_batch_for_test(
+            "CREATE TEMP TABLE app_prepared_group_image_upload (shadow INTEGER)",
+        )
+        .unwrap();
+    client.mark_read_state_dirty();
+    client.publish_read_state_without_oracle();
+    assert!(state.borrow().account.prepared_group_images.is_err());
+    app_storage
+        .execute_batch_for_test("DROP TABLE temp.app_prepared_group_image_upload")
+        .unwrap();
+    client.publish_read_state_without_oracle();
+    assert!(state.borrow().account.prepared_group_images.is_ok());
+
+    // A counted write to the fanouts moves the group's generation, so its
+    // entry is rebuilt while the shadow fails the read.
+    client
+        .engine_storage
+        .execute_batch_for_test(
+            "CREATE TEMP TABLE cgka_outbound_fanout (shadow INTEGER);
+             UPDATE main.cgka_outbound_fanout SET record = record;",
+        )
+        .unwrap();
+    client.mark_read_state_groups_dirty([&group]);
+    client.publish_read_state_without_oracle();
+    assert!(state.borrow().group_commit_delivery(&group).is_err());
+    client
+        .engine_storage
+        .execute_batch_for_test("DROP TABLE temp.cgka_outbound_fanout")
+        .unwrap();
+    client.publish_read_state_without_oracle();
+    assert!(
+        state
+            .borrow()
+            .group_commit_delivery(&group)
+            .unwrap()
+            .is_some()
+    );
+    let skipped = client.read_state_skipped_publishes();
+    client.publish_read_state_without_oracle();
+    assert_eq!(
+        client.read_state_skipped_publishes(),
+        skipped + 1,
+        "settled again, a publish with no mark reads nothing"
+    );
+}
+
+/// A KeyPackage write moves the KeyPackage answers, so a build scoped to
+/// group entries rebuilds the account answers when the list's write count
+/// moved (mdk#3805).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_package_write_rebuilds_the_account_answers_of_a_scoped_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut client, group, state) = closed_unit_client(&dir).await;
+    client.publish_key_package().await.unwrap();
+    client.mark_read_state_dirty();
+    client.publish_read_state_without_oracle();
+    client.mark_read_state_groups_dirty([&group]);
+    client.publish_read_state_without_oracle();
+    assert!(
+        client.read_state_reused_key_packages(),
+        "a scoped build keeps a list no write moved"
+    );
+    assert_eq!(
+        state
+            .borrow()
+            .account
+            .durably_owned_key_packages
+            .as_ref()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    app.account_storage("alice")
+        .unwrap()
+        .app_storage()
+        .execute_batch_for_test(
+            "DELETE FROM openmls_values WHERE label = CAST('KeyPackage' AS BLOB)",
+        )
+        .unwrap();
+    client.mark_read_state_groups_dirty([&group]);
+    client.publish_read_state_without_oracle();
+    assert!(
+        !client.read_state_reused_key_packages(),
+        "a KeyPackage write reads the list again, with the account answers"
+    );
+    assert!(
+        state
+            .borrow()
+            .account
+            .durably_owned_key_packages
+            .as_ref()
+            .unwrap()
+            .is_empty(),
+        "the published account state must reflect the changed KeyPackage list"
+    );
+}
+
 /// Commit delivery reads only the group's outbound fanouts, so retiring the
 /// fanout of a commit a relay still owes is a write to nothing else the
 /// entry holds. The publish after it rebuilds the entry, and the oracle that
@@ -241,39 +512,6 @@ async fn a_bulk_delete_rebuilds_every_group_entry_it_touches() {
         assert!(!Arc::ptr_eq(&owed, &entry(&state, group).1));
         assert_eq!(state.borrow().group_commit_delivery(group).unwrap(), None);
     }
-}
-
-/// A failed account read can clear with no write to the database, so A
-/// rebuilds account answers at every publish instead of keeping a failure
-/// until something writes. Here a TEMP table on the app's connection shadows
-/// the prepared-uploads table, failing that read without writing the
-/// database, and then goes away.
-#[tokio::test]
-async fn a_failed_account_read_recovers_without_a_write() {
-    let dir = tempfile::tempdir().unwrap();
-    AccountHome::open(dir.path())
-        .create_account("alice")
-        .unwrap();
-    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
-        .with_test_relay_client(Arc::new(ScriptedPushRelayClient::default()));
-    let mut client = app.client("alice").await.unwrap();
-    client.start_read_state(read_state_channel().0, UploadsInFlight::default());
-    let state = client.subscribe_read_state().unwrap();
-    let storage = app.account_storage("alice").unwrap().app_storage();
-
-    storage
-        .execute_batch_for_test(
-            "CREATE TEMP TABLE app_prepared_group_image_upload (shadow INTEGER)",
-        )
-        .unwrap();
-    client.publish_read_state();
-    assert!(state.borrow().account.prepared_group_images.is_err());
-
-    storage
-        .execute_batch_for_test("DROP TABLE temp.app_prepared_group_image_upload")
-        .unwrap();
-    client.publish_read_state();
-    assert!(state.borrow().account.prepared_group_images.is_ok());
 }
 
 /// A Blossom server that takes one upload and answers it only once
@@ -909,7 +1147,7 @@ fn store_own_bundle_valid_from(app: &MarmotApp, template: &KeyPackage, not_befor
     else {
         panic!("expected a KeyPackage")
     };
-    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let template = template.validate(&crypto, ProtocolVersion::Mls10).unwrap();
     let leaf = template.leaf_node();
     MlsKeyPackage::builder()
@@ -1009,7 +1247,7 @@ async fn a_clock_moved_back_rebuilds_the_time_dependent_entry() {
         .unwrap();
     let clock = Arc::new(AtomicU64::new(1_200));
     let step_after_read = Arc::new(AtomicU64::new(0));
-    client.runtime = client.runtime.with_maintenance_sources(
+    *client.runtime = client.runtime.with_maintenance_sources(
         Arc::new(SetClock(Arc::clone(&clock), Arc::clone(&step_after_read))),
         Arc::new(marmot_session::SystemMonotonicClock::default()),
         Arc::new(marmot_session::OsEntropy),
@@ -1207,8 +1445,7 @@ async fn a_cleared_invite_counts_toward_co_members_from_the_save_that_writes_it(
         client
             .state
             .groups
-            .iter_mut()
-            .find(|record| record.group_id_hex == group_hex)
+            .get_hex_mut(&group_hex)
             .expect("the invite's record")
             .pending_confirmation = false;
         client.mark_group_projection_dirty(&group);
@@ -1859,7 +2096,7 @@ async fn a_live_reinvite_bounds_its_entry_and_an_expired_one_fails_as_an_exact_c
     else {
         panic!("expected a KeyPackage")
     };
-    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let parsed = parsed.validate(&crypto, ProtocolVersion::Mls10).unwrap();
     let leaf = parsed.leaf_node();
     let scratch = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();

@@ -7,6 +7,7 @@ pub(crate) mod codec;
 pub(crate) mod connection;
 pub(crate) mod migrations;
 pub(crate) mod open_progress;
+pub(crate) mod polls;
 #[cfg(test)]
 pub(crate) mod query_work_test_support;
 #[cfg(test)]

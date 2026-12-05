@@ -146,9 +146,10 @@ pub use app::recovery_staging::{
 };
 pub use app::recovery_units::{
     RecoveryAccountUsage, RecoveryParkedRoute, RecoveryRecheckPass, RecoveryRelayCaps,
-    RecoveryRelayHealth, RecoveryRouteRemainder, RecoverySpanRetirement, RecoveryUnit,
-    RecoveryUnitBreak, RecoveryUnitFence, RecoveryUnitOutcome, RecoveryUnitPark,
-    RecoveryUnitPolicy, RecoveryUnitSpan, RecoveryUnitState,
+    RecoveryRelayHealth, RecoveryRoutePacing, RecoveryRoutePacingUpdate, RecoveryRouteRemainder,
+    RecoveryRouteSchedule, RecoverySpanRetirement, RecoveryUnit, RecoveryUnitBreak,
+    RecoveryUnitFence, RecoveryUnitOutcome, RecoveryUnitPark, RecoveryUnitPolicy, RecoveryUnitSpan,
+    RecoveryUnitState,
 };
 pub use app::sibling_welcomes::{MAX_STASHED_SIBLING_WELCOMES, StashedSiblingWelcome};
 pub use app::sign_ins::{ObservedSignIn, SignInAnswer, SignInCheck, SignInRecord};

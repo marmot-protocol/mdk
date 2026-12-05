@@ -171,7 +171,8 @@ pub(super) fn deliver(
     group: &GroupId,
     event: &transport_nostr_peeler::NostrTransportEvent,
 ) {
-    app.relay_plane
+    app.inner
+        .relay_plane
         .route_account_delivery_for_test(cgka_traits::TransportDelivery {
             account_id: cgka_traits::MemberId::new(hex::decode(&account.account_id_hex).unwrap()),
             group_id_hint: Some(group.clone()),
@@ -362,6 +363,7 @@ async fn a_held_key_package_resolution_holds_every_command() {
 /// and answers only once released.
 struct HeldDocument {
     relay: String,
+    requested: Arc<std::sync::atomic::AtomicBool>,
     release: watch::Sender<bool>,
 }
 
@@ -370,10 +372,13 @@ impl HeldDocument {
         const DOCUMENT: &str = r#"{"limitation":{"max_message_length":2097152}}"#;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = format!("ws://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (release, released) = watch::channel(false);
+        let requests = requested.clone();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut released = released.clone();
+                let requests = requests.clone();
                 tokio::spawn(async move {
                     let mut head = Vec::new();
                     let mut buf = [0; 1024];
@@ -383,6 +388,7 @@ impl HeldDocument {
                             Ok(read) => head.extend_from_slice(&buf[..read]),
                         }
                     }
+                    requests.store(true, std::sync::atomic::Ordering::SeqCst);
                     if released.wait_for(|released| *released).await.is_err() {
                         return;
                     }
@@ -394,7 +400,15 @@ impl HeldDocument {
                 });
             }
         });
-        Self { relay, release }
+        Self {
+            relay,
+            requested,
+            release,
+        }
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn release(&self) {
@@ -416,20 +430,27 @@ async fn a_held_relay_document_in_an_invites_size_check_holds_every_command() {
         .create_account("alice")
         .unwrap();
     let relay = Arc::new(ScriptedPushRelayClient::default());
-    // The members run no worker, so no list of their own replaces the inbox
-    // Alice knows for each.
+    // Each member publishes its relay lists beside its KeyPackage, and Alice
+    // routes its Welcome by the inbox list she resolves with that KeyPackage.
+    // The invitee's names the held relay.
     let members_dir = tempfile::tempdir().unwrap();
     let members_app = MarmotApp::with_relay(members_dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
+    let invitee_dir = tempfile::tempdir().unwrap();
+    let invitee_app = MarmotApp::with_relay(invitee_dir.path(), &document.relay)
+        .with_test_relay_client(relay.clone());
     let mut members = Vec::new();
-    for label in ["bob", "carol", "dave", "erin"] {
-        let member = AccountHome::open(members_dir.path())
+    for (label, home, member_app) in [
+        ("bob", &members_dir, &members_app),
+        ("carol", &members_dir, &members_app),
+        ("dave", &members_dir, &members_app),
+        ("erin", &invitee_dir, &invitee_app),
+    ] {
+        let member = AccountHome::open(home.path())
             .create_account(label)
             .unwrap();
-        members_app
-            .client(label)
+        crate::tests::client_on_app_relay_plane(member_app, label)
             .await
-            .unwrap()
             .publish_key_package()
             .await
             .unwrap();
@@ -450,10 +471,6 @@ async fn a_held_relay_document_in_an_invites_size_check_holds_every_command() {
     )
     .with_test_relay_client(relay.clone());
     let (invitee, founders) = members.split_last().unwrap();
-    for member in founders {
-        crate::tests::remember_test_member_inbox(&app, member, "wss://relay.example");
-    }
-    crate::tests::remember_test_member_inbox(&app, invitee, &document.relay);
     let [large, other] = {
         let mut client = app.client("alice").await.unwrap();
         let founders: Vec<&str> = founders.iter().map(String::as_str).collect();
@@ -509,7 +526,7 @@ async fn a_held_relay_document_in_an_invites_size_check_holds_every_command() {
     });
     until(
         "the invite's size check reads the inbox relay's document",
-        || sample(&telemetry, RuntimeOp::RelayLimitLookup).in_flight == 1,
+        || document.requested() && sample(&telemetry, RuntimeOp::RelayLimitLookup).in_flight == 1,
     )
     .await;
     assert_eq!(

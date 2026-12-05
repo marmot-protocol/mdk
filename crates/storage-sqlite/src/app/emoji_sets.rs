@@ -223,8 +223,8 @@ impl SqliteAppStorage {
     }
 
     pub fn emoji_set(&self, coordinate: &str) -> StorageResult<Option<StoredEmojiSet>> {
-        let conn = self.lock()?;
-        emoji_set_tx(&conn, coordinate)
+        self.connection
+            .with_deferred_read_only(|conn| emoji_set_tx(conn, coordinate))
     }
 
     /// Discovered sets, newest first, or installed ones in install order.
@@ -236,7 +236,6 @@ impl SqliteAppStorage {
         search: Option<&str>,
         limit: usize,
     ) -> StorageResult<Vec<StoredEmojiSet>> {
-        let conn = self.lock()?;
         let limit = limit.clamp(1, MAX_EMOJI_SET_LISTING);
         let pattern = search
             .map(str::trim)
@@ -249,60 +248,63 @@ impl SqliteAppStorage {
                     .replace('_', "!_");
                 format!("%{escaped}%")
             });
-        let coordinates = {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT s.coordinate FROM app_emoji_sets s
-                     LEFT JOIN app_installed_emoji_sets i ON i.coordinate = s.coordinate
-                     WHERE (?1 = 0 OR i.coordinate IS NOT NULL)
-                       AND (i.coordinate IS NOT NULL
-                            OR EXISTS (SELECT 1 FROM app_emoji_set_entries e
-                                       WHERE e.set_coordinate = s.coordinate))
-                       AND (?2 IS NULL
-                            OR lower(COALESCE(s.title, '')) LIKE ?2 ESCAPE '!'
-                            OR lower(COALESCE(s.description, '')) LIKE ?2 ESCAPE '!'
-                            OR s.author_pubkey_hex LIKE ?2 ESCAPE '!'
-                            OR EXISTS (
-                                SELECT 1 FROM app_emoji_set_entries e
-                                WHERE e.set_coordinate = s.coordinate
-                                  AND lower(e.shortcode) LIKE ?2 ESCAPE '!'))
-                     ORDER BY CASE WHEN ?1 = 1 THEN i.position END ASC,
-                              s.created_at DESC, s.event_id_hex ASC
-                     LIMIT ?3",
+        self.connection.with_deferred_read_only(|conn| {
+            let coordinates = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT s.coordinate FROM app_emoji_sets s
+                         LEFT JOIN app_installed_emoji_sets i ON i.coordinate = s.coordinate
+                         WHERE (?1 = 0 OR i.coordinate IS NOT NULL)
+                           AND (i.coordinate IS NOT NULL
+                                OR EXISTS (SELECT 1 FROM app_emoji_set_entries e
+                                           WHERE e.set_coordinate = s.coordinate))
+                           AND (?2 IS NULL
+                                OR lower(COALESCE(s.title, '')) LIKE ?2 ESCAPE '!'
+                                OR lower(COALESCE(s.description, '')) LIKE ?2 ESCAPE '!'
+                                OR s.author_pubkey_hex LIKE ?2 ESCAPE '!'
+                                OR EXISTS (
+                                    SELECT 1 FROM app_emoji_set_entries e
+                                    WHERE e.set_coordinate = s.coordinate
+                                      AND lower(e.shortcode) LIKE ?2 ESCAPE '!'))
+                         ORDER BY CASE WHEN ?1 = 1 THEN i.position END ASC,
+                                  s.created_at DESC, s.event_id_hex ASC
+                         LIMIT ?3",
+                    )
+                    .storage()?;
+                stmt.query_map(
+                    params![
+                        i64::from(installed_only),
+                        pattern.as_deref(),
+                        usize_to_i64(limit)?
+                    ],
+                    |row| row.get::<_, String>(0),
                 )
-                .storage()?;
-            stmt.query_map(
-                params![
-                    i64::from(installed_only),
-                    pattern.as_deref(),
-                    usize_to_i64(limit)?
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?
-        };
-        coordinates
-            .into_iter()
-            .map(|coordinate| emoji_set_tx(&conn, &coordinate)?.ok_or(StorageError::NotFound))
-            .collect()
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?
+            };
+            coordinates
+                .into_iter()
+                .map(|coordinate| emoji_set_tx(conn, &coordinate)?.ok_or(StorageError::NotFound))
+                .collect()
+        })
     }
 
     /// Installed snapshots in install order.
     pub fn installed_emoji_sets(&self) -> StorageResult<Vec<StoredInstalledEmojiSet>> {
-        let conn = self.lock()?;
-        installed_sets_tx(&conn, None)
+        self.connection
+            .with_deferred_read_only(|conn| installed_sets_tx(conn, None))
     }
 
     pub fn installed_emoji_set(
         &self,
         coordinate: &str,
     ) -> StorageResult<Option<StoredInstalledEmojiSet>> {
-        let conn = self.lock()?;
-        Ok(installed_sets_tx(&conn, Some(coordinate))?
-            .into_iter()
-            .next())
+        self.connection.with_deferred_read_only(|conn| {
+            Ok(installed_sets_tx(conn, Some(coordinate))?
+                .into_iter()
+                .next())
+        })
     }
 
     /// Bytes held by every installed set except `coordinate`, which an
@@ -446,20 +448,21 @@ impl SqliteAppStorage {
 
     /// Every installed emoji, by set install order then the set's own order.
     pub fn installed_custom_emoji(&self) -> StorageResult<Vec<StoredInstalledEmojiRow>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT e.set_coordinate, s.title, s.author_pubkey_hex, e.shortcode,
-                        e.sha256, e.mime, e.width, e.height, e.frames, e.byte_len
-                 FROM app_installed_emoji e
-                 JOIN app_installed_emoji_sets s ON s.coordinate = e.set_coordinate
-                 ORDER BY s.position ASC, e.position ASC",
-            )
-            .storage()?;
-        stmt.query_map([], installed_row_from_row)
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()
+        self.connection.with_read_only(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.set_coordinate, s.title, s.author_pubkey_hex, e.shortcode,
+                            e.sha256, e.mime, e.width, e.height, e.frames, e.byte_len
+                     FROM app_installed_emoji e
+                     JOIN app_installed_emoji_sets s ON s.coordinate = e.set_coordinate
+                     ORDER BY s.position ASC, e.position ASC",
+                )
+                .storage()?;
+            stmt.query_map([], installed_row_from_row)
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()
+        })
     }
 
     /// One installed emoji's stored bytes, checked against its stored hash.

@@ -666,14 +666,15 @@ async fn invite_recovery_limits_safe_canonical_supplementary_endpoints() {
         )
         .await
         .unwrap();
-    app.config.directory_relay_urls = vec![
+    app.inner_mut().config.directory_relay_urls = vec![
         format!("{OUTBOX}/"),
         "ws://127.0.0.1:9876".into(),
         "not a relay".into(),
         DISCOVERY.into(),
         format!("{DISCOVERY}/"),
     ];
-    app.config
+    app.inner_mut()
+        .config
         .directory_relay_urls
         .extend((0..20).map(|i| format!("wss://extra-{i}.example")));
     fetcher.requests.lock().unwrap().clear();
@@ -861,7 +862,7 @@ async fn invite_recovery_runtime_ready_account_group_creation_uses_discovery_onl
     // runtime test retains the production account-opening deadline.
     for label in [accounts[0].label.as_str(), "creator"] {
         drop(
-            app.local_client_with_relay_plane(label, &app.relay_plane, None)
+            app.local_client_with_relay_plane(label, &app.inner.relay_plane, None)
                 .await
                 .unwrap(),
         );
@@ -1070,7 +1071,7 @@ async fn invite_recovery_incomplete_negative_without_new_routes_is_unknown() {
         )
         .await
         .unwrap();
-    app.config.directory_relay_urls = vec![OUTBOX.into()];
+    app.inner_mut().config.directory_relay_urls = vec![OUTBOX.into()];
     for events in fetcher.events_by_endpoint.lock().unwrap().values_mut() {
         events.retain(|e| e.kind != KIND_MARMOT_KEY_PACKAGE);
     }
@@ -1127,7 +1128,7 @@ async fn invite_recovery_candidate_budget_does_not_accept_an_unchecked_survivor(
         );
         routes.get_mut(OUTBOX).unwrap().extend(deletions);
     }
-    app.config.directory_relay_urls =
+    app.inner_mut().config.directory_relay_urls =
         vec![DISCOVERY.into(), "wss://second-discovery.example".into()];
     assert!(matches!(
         app.directory()
@@ -1266,8 +1267,8 @@ async fn assert_recovery_keeps_checked_candidate_across_clock_boundary(membershi
     let published = package(&fetcher, account);
     let now = published.created_at;
     let clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
-    app.directory_test_clock = Some(clock.clone());
-    let future_at = now + app.config.directory_max_future_skew.as_secs() + 1;
+    app.inner_mut().directory_test_clock = Some(clock.clone());
+    let future_at = now + app.inner.config.directory_max_future_skew.as_secs() + 1;
     let sign_candidate = |slot: &str, created_at: u64| {
         let mut tags = published.tags.clone();
         tags.iter_mut().find(|tag| tag[0] == "d").unwrap()[1] = slot.into();

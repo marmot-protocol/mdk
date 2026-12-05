@@ -234,7 +234,7 @@ mod live_notifications {
         let (_root, app, account, group) = fixture();
         let barrier = app.account_home().create_account("barrier").unwrap();
         let mut barrier_state = app.load_state("barrier").unwrap();
-        barrier_state.groups = app.groups("alice").unwrap();
+        barrier_state.groups = app.groups("alice").unwrap().into();
         app.save_state(&barrier_state).unwrap();
         let group_hex = hex::encode(group.as_slice());
         let runtime = app.runtime();
@@ -385,7 +385,7 @@ mod live_notifications {
             "eligible events must reach the real SQLite store"
         );
         let before = READS.load(Ordering::Relaxed);
-        let dispatches = app.notification_dispatches.load(Ordering::Relaxed);
+        let dispatches = app.inner.notification_dispatches.load(Ordering::Relaxed);
 
         for (id, kind) in [
             (3, cgka_traits::MARMOT_APP_EVENT_KIND_DELETE),
@@ -411,7 +411,7 @@ mod live_notifications {
             "rejected kinds must add no SQLite reads before the FIFO sentinel"
         );
         assert_eq!(
-            app.notification_dispatches.load(Ordering::Relaxed) - dispatches,
+            app.inner.notification_dispatches.load(Ordering::Relaxed) - dispatches,
             1,
             "only the eligible sentinel may dispatch blocking work"
         );
@@ -476,7 +476,7 @@ mod live_notifications {
         let (_root, app, account, group) = fixture();
         let barrier = app.account_home().create_account("barrier").unwrap();
         let mut state = app.load_state("barrier").unwrap();
-        state.groups = app.groups("alice").unwrap();
+        state.groups = app.groups("alice").unwrap().into();
         app.save_state(&state).unwrap();
         let runtime = app.runtime();
         let mut subscription = runtime.subscribe_notifications().unwrap();
@@ -515,7 +515,7 @@ mod live_notifications {
         let (_root, app, account, group) = fixture();
         let barrier = app.account_home().create_account("barrier").unwrap();
         let mut state = app.load_state("barrier").unwrap();
-        state.groups = app.groups("alice").unwrap();
+        state.groups = app.groups("alice").unwrap().into();
         app.save_state(&state).unwrap();
         let runtime = app.runtime();
         let mut subscription = runtime.subscribe_notifications().unwrap();
@@ -3914,6 +3914,67 @@ async fn a_ready_worker_completes_one_span_per_startup_stage() {
     runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn account_startup_observation_tracks_active_and_cancelled_opens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = MarmotApp::with_relays(dir.path(), vec![]);
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let runtime = MarmotAppRuntime::new(app.clone());
+    let (reached, proceed) = install_local_open_gate(&app, "alice");
+    let manager = runtime.accounts();
+    let reconcile = tokio::spawn(async move { manager.reconcile().await });
+
+    wait_for_test_signal(reached, "alice session open").await;
+
+    let active = startup_stage_snapshot(&runtime, RuntimeOp::AccountStartup);
+    assert_eq!(
+        (
+            active.started,
+            active.in_flight,
+            active.completed,
+            active.cancelled,
+        ),
+        (1, 1, 0, 0)
+    );
+
+    let shutdown = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.shutdown().await }
+    });
+    while !runtime.is_stopping() {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    proceed.send(()).expect("release alice open");
+
+    let result = reconcile.await.expect("reconcile task");
+    assert!(
+        matches!(
+            &result,
+            Err(AppError::BlockingTask(message)) if message.contains("runtime startup cancelled")
+        ),
+        "expected cancelled startup error, got {result:?}"
+    );
+    shutdown.await.expect("shutdown task");
+
+    let finished = startup_stage_snapshot(&runtime, RuntimeOp::AccountStartup);
+    assert_eq!(
+        (
+            finished.started,
+            finished.in_flight,
+            finished.completed,
+            finished.cancelled,
+            finished.successes,
+            finished.failures,
+        ),
+        (1, 0, 1, 1, 0, 0)
+    );
+}
+
 /// The phases every completed session maintenance run passes through, in
 /// order, inside its `worker_maintenance_due` span (mdk#2923). Since mdk#3265
 /// it runs on the worker's schedule, not inside a tick.
@@ -4403,11 +4464,11 @@ async fn another_accounts_wake_runs_no_pass_here() {
     assert!(count(RuntimeOp::WorkerMaintenance) > 0 && count(RuntimeOp::WorkerMaintenanceDue) > 0);
     assert!(before.0 > 0 && before.1 > 0, "both startup passes ran");
 
-    app.presentation_signals.wake_account("bob");
+    app.inner.presentation_signals.wake_account("bob");
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(passes(), before, "bob's wake runs no pass for alice");
 
-    app.presentation_signals.wake_account("alice");
+    app.inner.presentation_signals.wake_account("alice");
     tokio::time::sleep(Duration::from_millis(1)).await;
     let after = passes();
     assert!(
@@ -4791,6 +4852,53 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
         app_writes: delta(1),
         session_writes: delta(7),
     }
+}
+
+/// Continuous wakes on a higher-priority arm of the account worker's biased
+/// `select!` (here another account's `small_state_edited` wake on the shared
+/// `device_group_wakes` channel) must not starve due scheduled jobs
+/// (`ContentBackfill`, `SessionMaintenance`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sustained_higher_priority_wakes_do_not_starve_scheduled_jobs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = relayless_app_without_device_groups(dir.path());
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood_stop = stop.clone();
+    let flood_wakes = app.inner.device_group_wakes.clone();
+    let flood = tokio::spawn(async move {
+        while !flood_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            flood_wakes.small_state_edited("other");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let settled = timeout(Duration::from_secs(3), async {
+        while count(RuntimeOp::WorkerMaintenanceContentBackfill) == 0
+            || count(RuntimeOp::WorkerMaintenanceDue) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = flood.await;
+    runtime.shutdown().await;
+
+    assert!(
+        settled.is_ok(),
+        "scheduled jobs were starved by sustained higher-priority wakes \
+         (content_backfill={}, maintenance_due={})",
+        count(RuntimeOp::WorkerMaintenanceContentBackfill),
+        count(RuntimeOp::WorkerMaintenanceDue),
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6581,7 +6689,8 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     let tx_guard = runtime.accounts.worker_transactions.lock().await;
     app.drop_account_caches(&account.label);
     assert!(
-        !app.account_storages
+        !app.inner
+            .account_storages
             .lock()
             .unwrap()
             .contains_key(&account.label)
@@ -6605,7 +6714,8 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
     .await
     .expect("reset reaches lifecycle fences and waits on worker_transactions");
     assert!(
-        !app.account_storages
+        !app.inner
+            .account_storages
             .lock()
             .unwrap()
             .contains_key(&account.label),
@@ -6628,7 +6738,8 @@ async fn reset_incomplete_account_setup_does_not_repopulate_evicted_cache_during
         "expected UnknownAccount after concurrent removal, got {err:?}"
     );
     assert!(
-        !app.account_storages
+        !app.inner
+            .account_storages
             .lock()
             .unwrap()
             .contains_key(&account.label),
@@ -6761,7 +6872,7 @@ async fn broadcast_traffic_does_not_starve_block_list_refresh_or_mute_expiry() {
         )
         .unwrap();
     assert!(adopted, "block list update must be adopted");
-    app.block_list_updates.send_modify(|revision| {
+    app.inner.block_list_updates.send_modify(|revision| {
         *revision = revision.wrapping_add(1);
     });
     for i in 0..BURST {
@@ -6884,8 +6995,90 @@ async fn teardown_waits_for_in_flight_reconnect_open_before_evicting_caches() {
     // Fence behind the blocking pool to verify no late reopen repopulates caches.
     tokio::task::spawn_blocking(|| ()).await.unwrap();
     assert!(
-        !app.account_storages.lock().unwrap().contains_key("alice"),
+        !app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key("alice"),
         "abandoned reconnect open must not repopulate evicted account storage cache"
     );
+    runtime.shutdown_and_close().await.unwrap();
+}
+
+/// Subscription opens must participate in the account-open teardown fence so
+/// an account marked tearing down is rejected without repopulating evicted
+/// `account_storages` (mdk#3805).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriptions_refuse_tearing_down_account_without_caching_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = marmot_account::AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app =
+        MarmotApp::with_relay(dir.path(), "wss://relay.example").with_test_relay_client(relay);
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    app.drop_account_caches("alice");
+    assert!(
+        !app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key("alice")
+    );
+
+    runtime
+        .accounts
+        .set_account_tearing_down(&alice.account_id_hex, true);
+
+    let msg_err = match runtime
+        .subscribe_messages("alice", AppMessageQuery::default())
+        .await
+    {
+        Ok(_) => panic!("subscribe_messages must refuse an account tearing down"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            msg_err,
+            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+        ),
+        "expected UnknownAccount from subscribe_messages, got {msg_err:?}"
+    );
+    assert!(
+        !app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key("alice"),
+        "rejected subscribe_messages must not repopulate account_storages"
+    );
+
+    let timeline_err = match runtime
+        .subscribe_timeline_messages("alice", TimelineMessageQuery::default())
+        .await
+    {
+        Ok(_) => panic!("subscribe_timeline_messages must refuse an account tearing down"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            timeline_err,
+            AppError::AccountHome(AccountHomeError::UnknownAccount(_))
+        ),
+        "expected UnknownAccount from subscribe_timeline_messages, got {timeline_err:?}"
+    );
+    assert!(
+        !app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key("alice"),
+        "rejected subscribe_timeline_messages must not repopulate account_storages"
+    );
+
+    runtime
+        .accounts
+        .set_account_tearing_down(&alice.account_id_hex, false);
     runtime.shutdown_and_close().await.unwrap();
 }

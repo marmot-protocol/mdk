@@ -1,3 +1,7 @@
+# Guard internal and queue-carried enums (especially AccountWorkerCommand) against
+# oversized unboxed variants inflating async frames on 2-4 MiB thread stacks.
+enum-variant-size-threshold = 128
+
 # Every relay and HTTP client must follow the process SOCKS5 policy.
 # Build them through `crate::network_proxy` instead.
 #

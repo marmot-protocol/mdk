@@ -1,7 +1,7 @@
 ---
 title: "Current State — Implementations & Spec"
 created: 2026-04-19
-updated: 2026-11-30
+updated: 2026-12-04
 tags: [marmot, overview, current-state, implementations]
 status: overview
 ---
@@ -383,7 +383,7 @@ explicit recovery flow.
   adapter-local metrics, privacy-safe tracing, and redacted SDK relay-health summaries. The SDK owns reconnect/backoff,
   retry interval adjustment, jitter, and relay status mechanics. The session crate now has an in-memory relay
   integration harness that drives NIP-59 welcomes, `marmot.transport.nostr.routing.v1`-backed kind `445` group messages,
-  invite group evolution, insufficient acks, publish errors, subscription gating, duplicate delivery, reordered delivery,
+  invite group evolution, below-quorum Welcome publish reports, subscription gating, duplicate and reordered delivery,
   invite commit/welcome order variants, and terminal stale-epoch invite commits through the real session, adapter, and
   peeler stack. Production relay auth, relay safety policy, full KeyPackage metadata derivation through the transport
   layer, and account key-management wiring still need integration. The opt-in relay-telemetry export pipeline is built:

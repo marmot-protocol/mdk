@@ -17,15 +17,17 @@ pub(super) fn app_at(dir: &tempfile::TempDir, relay: Arc<ScriptedPushRelayClient
 
 /// Deliver actual signed publications through the app's normal inbound seam,
 /// and return what they told the host.
-pub(super) async fn deliver_new(
-    client: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
-    cursor: &mut usize,
-) -> SyncSummary {
-    let events = relay.published_events.lock().unwrap().clone();
-    let summary = deliver_events(client, &events[*cursor..]).await;
-    *cursor = events.len();
-    summary
+pub(super) fn deliver_new<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+    cursor: &'a mut usize,
+) -> impl std::future::Future<Output = SyncSummary> + 'a {
+    crate::client::boxed(move || async move {
+        let events = relay.published_events.lock().unwrap().clone();
+        let summary = deliver_events(client, &events[*cursor..]).await;
+        *cursor = events.len();
+        summary
+    })
 }
 
 /// Deliver `events`, in this order, as `deliver_new` does.
@@ -516,29 +518,31 @@ async fn late_competing_commit_cannot_restore_terminal_app_copy() {
 }
 
 /// Attach the real published KeyPackage event needed by the Welcome wrapper.
-pub(super) async fn published_key_package(
-    client: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
-) -> cgka_traits::KeyPackage {
-    let mut kp = client.publish_key_package().await.unwrap();
-    let account = client
-        .app
-        .account_home()
-        .account(&client.state.label)
-        .unwrap();
-    let event = relay
-        .published_events
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
-        .unwrap()
-        .clone();
-    kp.source = Some(cgka_traits::engine::KeyPackageSource {
-        event_id: MessageId::new(hex::decode(event.id).unwrap()),
-    });
-    kp
+pub(super) fn published_key_package<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+) -> impl std::future::Future<Output = cgka_traits::KeyPackage> + 'a {
+    crate::client::boxed(move || async move {
+        let mut kp = client.publish_key_package().await.unwrap();
+        let account = client
+            .app
+            .account_home()
+            .account(&client.state.label)
+            .unwrap();
+        let event = relay
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|event| event.kind == 30443 && event.pubkey == account.account_id_hex)
+            .unwrap()
+            .clone();
+        kp.source = Some(cgka_traits::engine::KeyPackageSource {
+            event_id: MessageId::new(hex::decode(event.id).unwrap()),
+        });
+        kp
+    })
 }
 
 /// Read the same stored membership and live authority inputs used by conversation capture.
@@ -1197,7 +1201,7 @@ async fn maintenance_counts_one_recovery_transition() {
         .create_account("alice")
         .unwrap();
     let mut app = app_at(&dir, Arc::new(ScriptedPushRelayClient::default()));
-    app.product_analytics = marmot_observability::test_product_collector();
+    app.inner_mut().product_analytics = marmot_observability::test_product_collector();
     let runtime = app.runtime();
     runtime.set_usage_diagnostics_consent(true).unwrap();
     let mut client = app.client("alice").await.unwrap();
@@ -1215,7 +1219,7 @@ async fn maintenance_counts_one_recovery_transition() {
         ..Default::default()
     };
     client.finish_maintenance_effects(&effects).await.unwrap();
-    let payloads = app.product_analytics.test_payloads();
+    let payloads = app.inner.product_analytics.test_payloads();
     let transitions: Vec<_> = payloads
         .iter()
         .filter(|event| {
@@ -1810,7 +1814,8 @@ async fn assert_managed_worker_retains_activity(late_checkpoint: bool) {
             wire: None,
         },
     };
-    app.relay_plane
+    app.inner
+        .relay_plane
         .route_account_delivery_for_test(delivery.clone());
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -1836,7 +1841,8 @@ async fn assert_managed_worker_retains_activity(late_checkpoint: bool) {
         .clone();
     let mut later_delivery = delivery;
     later_delivery.message = next_signed.to_transport_message().unwrap();
-    app.relay_plane
+    app.inner
+        .relay_plane
         .route_account_delivery_for_test(later_delivery);
     tokio::time::sleep(Duration::from_millis(300)).await;
     // A maintenance pass also reaches the activity, by replaying the

@@ -4,7 +4,7 @@ Property tests generate many small cases and check rules that should hold for al
 shrinks the input so the failing case is easier to read.
 
 General simulator properties live in `tests/proptest_invariants.rs`. The independent-reference differential property
-stays in `tests/independent_reference_model.rs` beside the bounded policy corpus and its model/production conversion
+stays in `tests/convergence_verification/independent_reference_model.rs` beside the bounded policy corpus and its model/production conversion
 helpers. Shared harness generators live in `src/proptest_support.rs`.
 
 ## Case Counts
@@ -75,22 +75,28 @@ helpers. Shared harness generators live in `src/proptest_support.rs`.
 - Why: capability negotiation should be predictable before a group is created and while deciding if a feature can be
   enabled later.
 
-### `prop_convergence_under_send_leave_sequence`
+### `prop_convergence_under_intent_sequence`
 
-- Generates: three-client groups plus app sends and self-remove leaves under FIFO delivery.
-- Checks: every still-live member converges on the same epoch, member-id set, group name, and app-payload multiset after the
-  sequence drains. The payload multiset combines each client's received remote payloads with its own accepted sends, since
-  senders never receive their own messages back.
-- Why: common user activity should converge across many generated histories, and epoch equality alone would stay green
-  under a membership or group-data branch fork.
+- Generates: four-client setups (three initial members plus a standby invitee) and mixed `HarnessIntent` schedules
+  (`Send`, `SelfUpdate`, `UpdateGroupProfile`, `PromoteAdmin`, `Invite`, `Remove`, and `Leave` across all client
+  indices `0..n_clients`) under FIFO delivery.
+- Checks: non-admin privileged intents fail with `NotGroupAdmin`; active-admin `Leave` fails with
+  `AdminCannotSelfRemove` unless a co-admin exists and steps down first; every live active member converges on the
+  exact epoch, sorted member-id roster, group name, and admin set; continuous founding members conserve published app
+  payloads; and post-convergence bidirectional app probes decrypt in every direction.
+- Why: full multi-operation user and admin lifecycles should converge cleanly without membership, admin, or profile
+  divergence.
 
 ### `prop_convergence_under_varied_delivery`
 
-- Generates: send/leave intent sequences plus a delivery profile: FIFO, reverse, or seeded random.
-- Checks: still-live members converge on the same epoch, member-id set, group name, and app-payload multiset under each
-  delivery policy.
-- Why: the same logical history should survive realistic relay ordering differences without diverging on membership,
-  group metadata, or delivered payloads.
+- Generates: four-client mixed `HarnessIntent` sequences (`Send`, `SelfUpdate`, `UpdateGroupProfile`, `PromoteAdmin`,
+  `Invite`, `Remove`, `Leave`) plus a delivery profile: FIFO, reverse, or seeded random.
+- Checks: after draining to quiescence, live active members converge on the same epoch, sorted member-id roster,
+  group name, and admin set, post-convergence bidirectional app probes decrypt in every direction under each delivery
+  policy, and continuous founding members conserve all published app payloads whenever the schedule authors zero
+  competing commits (`Send`-only or non-admin `Leave` schedules).
+- Why: the same multi-operation logical histories should survive realistic relay reordering without dropping app
+  messages or diverging on membership, admin policy, group metadata, or key-schedule state.
 
 ### `prop_stored_convergence_restart_equivalence`
 
@@ -242,7 +248,7 @@ misclassified as a no-pending failure.
 
 The generator is deterministic by family name, independent generator version, seed, and case index, plus a separately
 versioned workload profile when applicable. Existing semantic reduction minimizes a saved failing scenario after
-execution. `tests/stateful_generator.rs` independently replays the legal-action preconditions, checks the complete
+execution. `tests/simulator/stateful_generator.rs` independently replays the legal-action preconditions, checks the complete
 action vocabulary and a remove/re-invite interaction across adjacent cases, runs both profiles through the report path,
 and verifies that the input fixture was saved privately before execution. Removed identities return to the legal invite
 set; a re-added identity can self-update again during its new membership tenure.
@@ -255,7 +261,7 @@ committers, interleaved application/commit traffic, and administrator handoff wi
 blocks are cost-ordered at 10/16/20/32/50/64/100/128/200 members; metadata retains the 16/32/64/128 anchor and
 10/20/50/100/200 boundary distinction.
 
-`tests/large_group_family.rs` pins same-seed determinism, different-seed variation, prefix stability, family
+`tests/simulator/large_group_family.rs` pins same-seed determinism, different-seed variation, prefix stability, family
 registration, every size/admin regime, non-degenerate race arms, required action interactions, profile replay
 provenance, exact retained-join versus strict pending-work coverage, and bounded decryptability cohorts that preserve
 late-join/re-add and roster-tail representatives. The ordinary lane executes 10-member application-heavy and
@@ -274,7 +280,7 @@ the departed member. Every successful re-entry sends a uniquely labelled applica
 require exact canonical equivalence, survivor input closure, the precisely named retained join-commit exception for
 the re-added member, and active bidirectional decryptability.
 
-`tests/membership_reentry_family.rs` pins deterministic replay, seed variation, prefix stability, family registration,
+`tests/simulator/membership_reentry_family.rs` pins deterministic replay, seed variation, prefix stability, family registration,
 cycle counts, and every named interaction. All ten cases execute in the ordinary test lane. Case `7` specifically
 guards that a fresh re-invitation is refused non-terminally while a delayed older Welcome leaves the victim apparently
 active, then replays the byte-identical Welcome successfully after the victim processes the removal from its trusted
@@ -289,7 +295,7 @@ cost-ordered volume blocks contain 24/96/384/1,024 application messages and 4/8/
 natural and reverse history, reverse three-copy replay, natural two-copy incremental plus full repair, reverse two-copy
 restart after sync but before processing, and reverse three-copy competing commit waves.
 
-`tests/offline_catchup_family.rs` pins same-seed determinism, different-seed variation, prefix stability, registration,
+`tests/simulator/offline_catchup_family.rs` pins same-seed determinism, different-seed variation, prefix stability, registration,
 profile provenance (including exact distinct-committer and retained-copy counts), every volume/recovery arm,
 terminal-only reconnect, the pre-catch-up zero-delivery boundary, the post-catch-up exact-one boundary, full Bob payload
 multiplicity, exact canonical equivalence, no pending work, active decryptability, and encrypted file-backed
@@ -315,7 +321,7 @@ binds every restart action id to a matching durable `restarted` lifecycle event.
 
 ### Public app journey contracts
 
-The fixed inputs in `tests/public_app_families.rs` cover the four generator-version-4 public families (send/leave,
+The fixed inputs in `tests/app_runtime_journeys/public_app_families.rs` cover the four generator-version-4 public families (send/leave,
 membership re-entry, offline recovery and admin handoff) and the two generator-version-1 pressure companions below.
 Counts describe each test's loop, including repeated generation where replay equality is the assertion;
 they are not independent random samples.
@@ -328,7 +334,7 @@ they are not independent random samples.
 | Transition/checkpoint contract | All four families, seed 7, indices 0–5 | 24 cases. Require restart coverage, family-specific transition counts and a public checkpoint before subsequent traffic; admin grants must permit an edit and revocations must reject self-promotion before normal messaging. |
 | Strict socket canaries | Seed 7, index 0 for all four families, plus admin handoff indices 1–3 | Seven executions across five explicitly ignored tests; admin indices 0 and 2 cover one grant/revoke cycle, and indices 1 and 3 cover two cycles, in both restart variants. Each execution has a 360-second timeout and must complete with no expectation, invariant, weak-oracle or missing-behavior failures. |
 
-`tests/public_app_families.rs` covers deterministic replay, prefix stability, seeded workload variation and full
+`tests/app_runtime_journeys/public_app_families.rs` covers deterministic replay, prefix stability, seeded workload variation and full
 app capability preflight for send/leave, membership re-entry, offline recovery and admin handoff. The admin family
 requires a delegated profile edit between every grant and revocation, with reopen on both sides across the catalog.
 Version 4 also requires a precise unauthorized self-promotion refusal after each revoke, with no public-state
@@ -353,9 +359,13 @@ with loss, duplicate, profile, roster, admin and epoch mutation checks; registra
 
 ## Current Gaps
 
-- The shrinkable `HarnessIntent` strategy remains intentionally limited to send/leave. Invites and group-profile
-  updates are now generated by the canonical `chat-journey/v1` family, whose saved failures use semantic reduction
-  rather than proptest shrinking.
+- Under `prop_convergence_under_varied_delivery`, exact app-payload conservation is checked only on commit-free
+  schedules (`commits_authored == 0`) because losing-branch application output is legitimately invalidated when
+  competing commits race under reordered delivery.
+- `HarnessClient::tick` does not re-drive `LeaveRequest` maintenance, so a leaver whose `SelfRemove` loses a commit
+  race can stay on the canonical roster with `leave_in_progress == true` and is excluded from post-convergence
+  bidirectional decryptability probes; generated admin-leave sequences also exercise explicit admin step-down followed
+  by `leave` rather than `SendIntent::StepDownAndLeave`.
 - Partition behavior is covered by fixed scenarios and generated families. The property-test delivery profiles cover
   FIFO, reverse, and seeded random delivery.
 - File-backed restart and subprocess-kill coverage exercises close/reopen and crash recovery with an intact encrypted
@@ -366,7 +376,7 @@ with loss, duplicate, profile, roster, admin and epoch mutation checks; registra
 
 ## Seeded app generator and stimulus contracts
 
-`tests/app_generated_variance.rs` checks deterministic replay/prefix behavior, structural diversity
+`tests/app_runtime_journeys/app_generated_variance.rs` checks deterministic replay/prefix behavior, structural diversity
 across 128 seeds for each new app recovery family, population reachability, strict capability
 preflight, and rejection of missing/unexercised runtime stimuli. Diversity compares operation order
 without actors or payload text. The ignored process canary runs a seeded recovery schedule with real
@@ -375,7 +385,7 @@ restoration are independently exercised over real TCP in `src/relay_fault_proxy.
 
 ### Public large-group app coverage
 
-`tests/app_large_group.rs` checks all six 10/20/50-member bulk/staged arms at three seeds for
+`tests/simulator/app_large_group.rs` checks all six 10/20/50-member bulk/staged arms at three seeds for
 registration, deterministic JSON replay, prefix stability, app capability compatibility, offline-cohort
 size and full-population payload expectations. It bounds the number of generated steps so payload
 checks do not expand once per participant/message pair. The whole-history assertion requires IR v3.

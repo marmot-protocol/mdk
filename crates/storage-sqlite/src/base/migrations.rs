@@ -159,6 +159,9 @@ mod query_work_tests;
 #[path = "migrations/test_support.rs"]
 mod test_support;
 #[cfg(test)]
+#[path = "migrations/upgrade_era_fixtures_tests.rs"]
+mod upgrade_era_fixtures_tests;
+#[cfg(test)]
 #[path = "migrations/upgrade_v0_10_4_tests.rs"]
 mod upgrade_v0_10_4_tests;
 
@@ -454,6 +457,14 @@ mod migration_0232_epoch_gap_gen3;
 mod migration_0233_drop_gen2_recovery_tables;
 #[path = "migrations/0234_chat_list_unread_mentions.rs"]
 mod migration_0234_chat_list_unread_mentions;
+#[path = "migrations/0235_openmls_write_epoch.rs"]
+mod migration_0235_openmls_write_epoch;
+#[path = "migrations/0236_recovery_route_pacing.rs"]
+mod migration_0236_recovery_route_pacing;
+#[path = "migrations/0237_transport_fanout_schedule.rs"]
+mod migration_0237_transport_fanout_schedule;
+#[path = "migrations/0238_local_submission_media_receipt.rs"]
+mod migration_0238_local_submission_media_receipt;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1713,6 +1724,30 @@ const MIGRATIONS: &[Migration] = &[
         suspend_foreign_keys: &[],
         apply: migration_0234_chat_list_unread_mentions::apply,
     },
+    Migration {
+        version: 235,
+        name: "0235_openmls_write_epoch",
+        suspend_foreign_keys: &[],
+        apply: migration_0235_openmls_write_epoch::apply,
+    },
+    Migration {
+        version: 236,
+        name: "0236_recovery_route_pacing",
+        suspend_foreign_keys: &[],
+        apply: migration_0236_recovery_route_pacing::apply,
+    },
+    Migration {
+        version: 237,
+        name: "0237_transport_fanout_schedule",
+        suspend_foreign_keys: &[],
+        apply: migration_0237_transport_fanout_schedule::apply,
+    },
+    Migration {
+        version: 238,
+        name: "0238_local_submission_media_receipt",
+        suspend_foreign_keys: &[],
+        apply: migration_0238_local_submission_media_receipt::apply,
+    },
 ];
 
 /// Run migration 0204's deleted-failed-send settle and drop on an open database,
@@ -1785,17 +1820,31 @@ fn run_with_summary_observed(
     );
     ensure_migration_table(connection)?;
     ensure_ordered(migrations)?;
-    reconcile_legacy_migration_names(connection, migrations)?;
-    reject_unknown_future_migrations(connection, migrations)?;
-    record_empty_creation(connection)?;
+    let mut applied_versions = applied_versions(connection)?;
+    reconcile_legacy_migration_names(connection, migrations, &mut applied_versions)?;
+    reject_unknown_future_migrations(&applied_versions, migrations)?;
+    if applied_versions.is_empty() {
+        record_empty_creation(connection)?;
+    }
 
-    let mut applied = if use_baseline {
+    let attempted_baseline = use_baseline && applied_versions.is_empty();
+    let mut applied = if attempted_baseline {
         baseline::apply(connection, migrations, observer)?
     } else {
         0
     };
+    if attempted_baseline && applied == 0 {
+        // Another opener won the baseline race. Its ledger is authoritative;
+        // don't report its migrations as our own work or emit per-body progress.
+        applied_versions = self::applied_versions(connection)?;
+        reject_unknown_future_migrations(&applied_versions, migrations)?;
+    }
+    let baseline_applied = applied > 0;
     for migration in migrations {
-        match applied_name(connection, migration.version)? {
+        if baseline_applied && migration.version <= baseline::BASELINE_VERSION {
+            continue;
+        }
+        match applied_versions.get(&migration.version) {
             Some(name) if name == migration.name => continue,
             Some(name) => {
                 return Err(StorageError::Backend(format!(
@@ -1804,25 +1853,26 @@ fn run_with_summary_observed(
                 )));
             }
             None => {
-                crate::base::open_progress::observe(
-                    observer,
-                    crate::StorageOpenProgress::MigrationStarted(migration.version as u32),
-                );
-                let result = apply_migration(connection, migration);
-                crate::base::open_progress::observe(
-                    observer,
-                    crate::StorageOpenProgress::MigrationFinished {
-                        version: migration.version as u32,
-                        success: result.is_ok(),
-                    },
-                );
-                result?;
-                applied += 1;
+                applied += usize::from(apply_migration(connection, migration, observer)?);
             }
         }
     }
 
     Ok(applied)
+}
+
+fn applied_versions(
+    connection: &Connection,
+) -> StorageResult<std::collections::BTreeMap<i64, String>> {
+    connection
+        .prepare("SELECT version, name FROM cgka_schema_migrations")
+        .storage()?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .storage()?
+        .collect::<Result<_, _>>()
+        .storage()
 }
 
 fn ensure_migration_table(connection: &Connection) -> StorageResult<()> {
@@ -1896,22 +1946,13 @@ fn ensure_ordered(migrations: &[Migration]) -> StorageResult<()> {
 }
 
 fn reject_unknown_future_migrations(
-    connection: &Connection,
+    applied_versions: &std::collections::BTreeMap<i64, String>,
     migrations: &[Migration],
 ) -> StorageResult<()> {
     let latest_known = migrations.last().map(|m| m.version).unwrap_or(0);
-    let unknown: Option<i64> = connection
-        .query_row(
-            "SELECT version FROM cgka_schema_migrations
-             WHERE version > ?1
-             ORDER BY version DESC
-             LIMIT 1",
-            params![latest_known],
-            |row| row.get(0),
-        )
-        .optional()
-        .storage()?;
-    if let Some(version) = unknown {
+    if let Some((&version, _)) = applied_versions.last_key_value()
+        && version > latest_known
+    {
         return Err(StorageError::UnsupportedSchemaVersion {
             found: version,
             latest_supported: latest_known,
@@ -1923,6 +1964,7 @@ fn reject_unknown_future_migrations(
 fn reconcile_legacy_migration_names(
     connection: &mut Connection,
     migrations: &[Migration],
+    applied_versions: &mut std::collections::BTreeMap<i64, String>,
 ) -> StorageResult<()> {
     const LEGACY_CHAT_LIST_AVATAR_URL: &str = "0009_chat_list_avatar_url";
     const APP_EVENT_SOURCE_EPOCH: &str = "0009_app_event_source_epoch";
@@ -1934,7 +1976,7 @@ fn reconcile_legacy_migration_names(
         return Ok(());
     }
 
-    let Some(applied) = applied_name(connection, 9)? else {
+    let Some(applied) = applied_versions.get(&9) else {
         return Ok(());
     };
     if applied != LEGACY_CHAT_LIST_AVATAR_URL {
@@ -1954,7 +1996,9 @@ fn reconcile_legacy_migration_names(
         params![APP_EVENT_SOURCE_EPOCH, LEGACY_CHAT_LIST_AVATAR_URL],
     )
     .storage()?;
-    tx.commit().storage()
+    tx.commit().storage()?;
+    applied_versions.insert(9, APP_EVENT_SOURCE_EPOCH.to_owned());
+    Ok(())
 }
 
 fn add_column_if_missing(
@@ -2011,14 +2055,33 @@ fn record_applied(connection: &Connection, migration: &Migration) -> StorageResu
 }
 
 /// Honor each migration's declared connection-local FK scope before BEGIN and validate it before ledger commit.
-fn apply_migration(connection: &mut Connection, migration: &Migration) -> StorageResult<()> {
+fn apply_migration(
+    connection: &mut Connection,
+    migration: &Migration,
+    observer: Option<&dyn Fn(crate::StorageOpenProgress)>,
+) -> StorageResult<bool> {
     let mut mode =
         MigrationForeignKeys::new(connection, !migration.suspend_foreign_keys.is_empty())?;
+    let mut started = false;
     let result = (|| {
         let tx = mode
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .storage()?;
+        if let Some(name) = applied_name(&tx, migration.version)? {
+            if name == migration.name {
+                return tx.commit().storage().map(|()| false);
+            }
+            return Err(StorageError::Backend(format!(
+                "migration {} was applied as {name}, expected {}",
+                migration.version, migration.name
+            )));
+        }
+        started = true;
+        crate::base::open_progress::observe(
+            observer,
+            crate::StorageOpenProgress::MigrationStarted(migration.version as u32),
+        );
         (migration.apply)(&tx)?;
         for table in migration.suspend_foreign_keys {
             let violations: i64 = tx
@@ -2037,10 +2100,20 @@ fn apply_migration(connection: &mut Connection, migration: &Migration) -> Storag
         record_applied(&tx, migration)?;
         #[cfg(test)]
         migration_crash_pause(migration.version);
-        tx.commit().storage()
+        tx.commit().storage().map(|()| true)
     })();
     let restored = mode.restore();
-    result.and(restored)
+    let result = result.and_then(|applied| restored.map(|()| applied));
+    if started {
+        crate::base::open_progress::observe(
+            observer,
+            crate::StorageOpenProgress::MigrationFinished {
+                version: migration.version as u32,
+                success: result.is_ok(),
+            },
+        );
+    }
+    result
 }
 
 /// A panic or transaction error also restores the original connection setting.
@@ -2130,6 +2203,45 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    /// Reopening a current encrypted database inspects the ledger once and
+    /// reserves no write transaction (mdk#3807).
+    #[test]
+    fn current_database_reopen_reads_migration_ledger_once_without_write_transactions() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+        thread_local! { static WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) }; }
+        fn trace(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(statement, _) = event {
+                let sql = statement.sql();
+                let sql = sql.trim_start();
+                WORK.with(|work| {
+                    let (selects, writes) = work.get();
+                    work.set((
+                        selects + usize::from(sql.starts_with("SELECT")),
+                        writes + usize::from(sql.starts_with("BEGIN")),
+                    ));
+                });
+            }
+        }
+        crate::base::connection::use_production_storage_for_test_process();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("migration-reopen.sqlite");
+        let mut conn = keyed_connection(&path);
+        run_all(&mut conn).unwrap();
+        drop(conn);
+        let mut conn = keyed_connection(&path);
+        WORK.set((0, 0));
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
+        assert_eq!(run_all(&mut conn).unwrap(), 0);
+        conn.trace_v2(
+            TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
+        assert_eq!(WORK.get(), (1, 0), "SELECTs and BEGINs on current reopen");
+    }
+
     const CRASH_CHILD_ENV: &str = "MDK_STORAGE_TEST_CRASH_CHILD";
 
     const CRASH_DATABASE_ENV: &str = "MDK_STORAGE_TEST_CRASH_DATABASE";
@@ -2215,7 +2327,7 @@ mod tests {
                 Ok(())
             },
         };
-        run_with_wal_writer(&mut |c| apply_migration(c, &read_then_write));
+        run_with_wal_writer(&mut |c| apply_migration(c, &read_then_write, None).map(|_| ()));
     }
 
     /// A database records that it was created empty before its first migration
@@ -5049,7 +5161,7 @@ mod tests {
                 suspend_foreign_keys: migration.suspend_foreign_keys,
                 apply: walked_body_then_interrupted,
             };
-            let error = apply_migration(&mut conn, &interrupted).unwrap_err();
+            let error = apply_migration(&mut conn, &interrupted, None).unwrap_err();
             assert!(
                 matches!(&error, StorageError::Backend(message) if message == WALK_INTERRUPTION),
                 "{}: {error:?}",
@@ -5058,7 +5170,7 @@ mod tests {
             assert_eq!(schema_objects(&conn), before, "{}", migration.name);
             assert_eq!(applied_name(&conn, migration.version).unwrap(), None);
             assert!(foreign_keys(&conn), "{}", migration.name);
-            apply_migration(&mut conn, migration).unwrap();
+            apply_migration(&mut conn, migration, None).unwrap();
         }
         assert_eq!(
             applied_migrations_from_connection(&conn),

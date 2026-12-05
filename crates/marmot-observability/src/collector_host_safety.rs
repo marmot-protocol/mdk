@@ -95,19 +95,21 @@ impl PinnedCollector {
         request: Duration,
     ) -> Result<reqwest::Client, CollectorRequestError> {
         let http_builder = http_builder().ok_or(CollectorRequestError)?;
-        http_builder(builder)
-            .map_err(|_| CollectorRequestError)?
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect)
-            .timeout(request)
-            .resolve_to_addrs(
-                self.url.host_str().ok_or(CollectorRequestError)?,
-                &self.addrs,
-            )
-            // Keep the original URL for TLS trust/SNI and the HTTP Host header.
-            // Literal IP URLs dial that already-validated IP without DNS.
-            .build()
-            .map_err(|_| CollectorRequestError)
+        http_builder(
+            builder.use_preconfigured_tls(transport_nostr_adapter::tls::http1_client_config()),
+        )
+        .map_err(|_| CollectorRequestError)?
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect)
+        .timeout(request)
+        .resolve_to_addrs(
+            self.url.host_str().ok_or(CollectorRequestError)?,
+            &self.addrs,
+        )
+        // Keep the original URL for TLS trust/SNI and the HTTP Host header.
+        // Literal IP URLs dial that already-validated IP without DNS.
+        .build()
+        .map_err(|_| CollectorRequestError)
     }
 }
 

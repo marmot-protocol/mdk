@@ -96,7 +96,7 @@ pub use maintenance::{
     PendingKeyPackageReplacement, PeriodicMaintenancePolicy, PostJoinHistoryFetch,
     PostJoinHistoryFetchCompletion, PostJoinHistoryFetchOutcome, RetainedKeyPackagePrivateMaterial,
     SendMaintenanceDisposition, SignedPublicationArtifact, SystemWallClock,
-    TransportFanoutAttemptState, TransportFanoutTarget, WallClock,
+    TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget, WallClock,
 };
 pub use message::{
     MessageRecord, MessageState, OwnApplicationConvergenceStamp, OwnCommitConvergenceStamp,
@@ -125,15 +125,16 @@ pub use transport::{
     EncryptedPayload, Timestamp, TransportEnvelope, TransportMessage, TransportSource,
 };
 pub use transport_adapter::{
-    CommitRefusalCause, EventSizeClass, FanoutAcknowledgement, FanoutMlsState, FanoutPendingKind,
-    FanoutTargetStatus, OutboundApplicationMessage, OutboundFanout, OutboundFanoutOutcome,
-    OversizedArtifact, PublicationObservation, RefusedTarget, TransportAccountActivation,
-    TransportAdapter, TransportAdapterError, TransportDelivery, TransportDeliveryPlane,
-    TransportDeliverySource, TransportEndpoint, TransportEndpointAckKind, TransportEndpointFailure,
-    TransportEndpointFailureKind, TransportEndpointReceipt, TransportEndpointRejectionCategory,
-    TransportGroupSubscription, TransportGroupSync, TransportPublishFailure,
-    TransportPublishReport, TransportPublishRequest, TransportPublishTarget, TransportReadBack,
-    TransportWireMetadata, WelcomeSizeCheck, collapse_publish_failure_summaries,
+    CommitRefusalCause, EventSizeClass, EventSizeLimits, FanoutAcknowledgement, FanoutMlsState,
+    FanoutPendingKind, FanoutTargetStatus, OutboundApplicationMessage, OutboundFanout,
+    OutboundFanoutOutcome, OversizedArtifact, PublicationObservation, RefusedTarget,
+    TransportAccountActivation, TransportAdapter, TransportAdapterError, TransportDelivery,
+    TransportDeliveryPlane, TransportDeliverySource, TransportEndpoint, TransportEndpointAckKind,
+    TransportEndpointFailure, TransportEndpointFailureKind, TransportEndpointReceipt,
+    TransportEndpointRejectionCategory, TransportGroupSubscription, TransportGroupSync,
+    TransportPublishFailure, TransportPublishReport, TransportPublishRequest,
+    TransportPublishTarget, TransportReadBack, TransportWireMetadata, WelcomeSizeCheck,
+    collapse_publish_failure_summaries,
 };
 pub use types::{Backend, EpochId, GroupId, MemberId, MessageId};
 pub use welcome::PendingWelcome;

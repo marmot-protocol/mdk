@@ -76,6 +76,15 @@ A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNN
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_BREAK_AFTER_NO_PROGRESS
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_PROBE_BASE_SECS
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_PROBE_CAP_SECS
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_MAX_BROKEN_PROBES
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_SLOW_ROUTE_DEMOTE_STREAK
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_SLOW_ROUTE_BACKOFF_STREAK
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_SLOW_ROUTE_BACKOFF_BASE_SECS
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_ROUTE_MAX_QUANTA_PER_HOUR
+A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_ROUTE_MAX_EVENT_BYTES_PER_HOUR
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_UNREACHABLE_RETRY_SECS
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_COOLDOWN_AFTER_UNREACHABLE
 A19|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_COOLDOWN_BASE_SECS
@@ -99,6 +108,7 @@ A19|crates/transport-nostr-adapter/src/sweep/mod.rs|INTERRUPT_GRACE
 # A20 is the runner's comparison windows and re-check schedule.
 A20|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_RECHECK_INTERVAL_SECS
 A20|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_RECHECK_AFTER_COOLDOWN_SECS
+A20|crates/marmot-app/src/client/history_recovery/recovery_runner/policy.rs|RUNNER_RECHECK_COOLDOWN_SKEW_SECS
 A20|crates/transport-nostr-adapter/src/compare/mod.rs|COMPARE_SET_LIMIT
 A20|crates/transport-nostr-adapter/src/compare/mod.rs|COMPARE_IDS_PER_REQUEST
 # A21 bounds authenticated automatic Unrecoverable rejoin episodes and control admission.

@@ -1,8 +1,9 @@
 name: Flaky test leaderboard
 
 # Ranks the tests that failed an attempt in the last week of hosted Canary runs
-# (scripts/flake_report.py) and replaces the body of the one open
-# "Flaky test leaderboard" issue with it.
+# and of bare-metal Canary runs, which the Bisect Agent on mdk-ci-1 publishes to
+# the `flake-feed` branch (scripts/flake_report.py), and replaces the body of
+# the one open "Flaky test leaderboard" issue with it.
 #
 # GITHUB_TOKEN allows 1,000 API requests an hour, shared with every other
 # workflow in the repository, and each Canary run costs about 14. A run

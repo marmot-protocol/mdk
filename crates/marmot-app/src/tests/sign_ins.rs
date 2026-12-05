@@ -1163,6 +1163,67 @@ async fn a_live_key_package_brings_the_check_forward() {
     assert_eq!(phone.unrecognized_sign_ins().unwrap().len(), 1);
 }
 
+/// Live KeyPackages from other Nostr accounts must not wake account workers,
+/// and repeated publications for a tracked local account coalesce into one
+/// wake until its sign-in check consumes the nudge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_key_package_published_only_wakes_tracked_local_accounts_once_per_check() {
+    let account = Account::new(1, true);
+    let relay = &account.relay;
+    let mut phone = account.open(0).await;
+    published_key_package(&mut phone, relay).await;
+    phone.drive_sign_ins().await;
+
+    let mut wakes = account.apps[0].inner.device_group_wakes.subscribe();
+    let other_account = "ff".repeat(32);
+
+    nostr_directory::DirectoryResources::account_key_package_published(
+        &account.apps[0],
+        &other_account,
+    );
+    assert!(
+        matches!(
+            wakes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "untracked non-local KeyPackage publication must not broadcast a device-group wake"
+    );
+
+    nostr_directory::DirectoryResources::account_key_package_published(
+        &account.apps[0],
+        &account.alice_id,
+    );
+    nostr_directory::DirectoryResources::account_key_package_published(
+        &account.apps[0],
+        &account.alice_id,
+    );
+    assert_eq!(
+        wakes.try_recv().ok(),
+        Some(crate::client::worker_due::DeviceGroupWake::SignInNudged(
+            account.alice_id.clone()
+        ))
+    );
+    assert!(
+        matches!(
+            wakes.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "duplicate publication before the nudge is consumed must not emit another wake"
+    );
+
+    phone.drive_sign_ins().await;
+    nostr_directory::DirectoryResources::account_key_package_published(
+        &account.apps[0],
+        &account.alice_id,
+    );
+    assert_eq!(
+        wakes.try_recv().ok(),
+        Some(crate::client::worker_due::DeviceGroupWake::SignInNudged(
+            account.alice_id.clone()
+        ))
+    );
+}
+
 /// The deliveries published after `cursor`, with the Welcome rumors that name
 /// `own` first or last and the order otherwise kept. Advances `cursor`.
 async fn welcomes_ordered(

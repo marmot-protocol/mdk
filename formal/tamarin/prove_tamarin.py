@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -14,7 +15,25 @@ import sys
 MAX_ATTEMPTS = 2
 SUMMARY_MARKER = "summary of summaries:"
 SUMMARY_LINE_RE = re.compile("^" + re.escape(SUMMARY_MARKER), re.M)
+LEMMA_OUTCOME_RE = re.compile(r"^  (\w+) \((?:all-traces|exists-trace)\): (.+)$", re.M)
+DECLARED_LEMMA_RE = re.compile(r"^\s*lemma\s+(\w+)(?:\s*\[[^\]]+\])?\s*:", re.M)
 LOOP_CRASH_RE = re.compile(r"^tamarin-prover: <<loop>>$", re.M)
+
+
+def extract_declared_lemmas(model_path: Path) -> list[str]:
+    """Return declared lemma names in `model_path` after stripping comments."""
+    text = model_path.read_text()
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//.*", "", text)
+    return DECLARED_LEMMA_RE.findall(text)
+
+
+def find_model_path(command: list[str]) -> Path | None:
+    """Return the .spthy model path passed in `command`, if any."""
+    for arg in command[1:]:
+        if not arg.startswith("-") and arg.endswith(".spthy"):
+            return Path(arg)
+    return None
 
 
 def is_ghc_loop_crash(status: int | None, output: str) -> bool:
@@ -34,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
     if not command:
         print("usage: prove_tamarin.py -- <tamarin-command> [args...]", file=sys.stderr)
         return 2
+
+    model_path = find_model_path(command)
+    whole_theory_prove = "--prove" in command
 
     status = 0
     output = ""
@@ -68,7 +90,48 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(output)
         return 1
 
-    sys.stdout.write(output[match.start() :])
+    summary = output[match.start() :]
+    outcomes = LEMMA_OUTCOME_RE.findall(summary)
+    if not outcomes:
+        print("error: Tamarin summary contained no lemma outcomes")
+        sys.stdout.write(output)
+        return 1
+
+    if whole_theory_prove and model_path is not None:
+        if not model_path.is_file():
+            print(f"error: Tamarin model file not found: {model_path}")
+            return 1
+        declared_lemmas = extract_declared_lemmas(model_path)
+        if not declared_lemmas or len(declared_lemmas) != len(set(declared_lemmas)):
+            print(f"error: invalid or duplicate lemma declarations in {model_path}")
+            return 1
+        matched_names = [lemma for lemma, _ in outcomes]
+        if (
+            len(outcomes) != len(declared_lemmas)
+            or len(set(matched_names)) != len(matched_names)
+            or set(matched_names) != set(declared_lemmas)
+        ):
+            missing = [name for name in declared_lemmas if name not in matched_names]
+            unexpected = [name for name in matched_names if name not in declared_lemmas]
+            print(
+                "error: Tamarin summary lemma count/set mismatch "
+                f"(matched {len(outcomes)} outcomes for {len(declared_lemmas)} declared lemmas; "
+                f"missing={missing or 'none'}, unexpected={unexpected or 'none'})"
+            )
+            sys.stdout.write(summary)
+            return 1
+
+    unverified = [
+        f"{lemma} ({outcome})"
+        for lemma, outcome in outcomes
+        if not outcome.startswith("verified")
+    ]
+    if unverified:
+        print("error: Tamarin did not verify every lemma: " + ", ".join(unverified))
+        sys.stdout.write(summary)
+        return 1
+
+    sys.stdout.write(summary)
     return 0
 
 

@@ -36,8 +36,9 @@ impl SqliteAccountStorage {
     pub(crate) fn from_opened(opened: OpenedAccount) -> StorageResult<Self> {
         let notification_revision =
             crate::cross::handles::notification_counter(&*opened.connection.lock()?)?;
+        let openmls = SqliteOpenMlsStorage::new(opened.connection.clone())?;
+        crate::protocol::provider::install_openmls_write_epoch_tracker(&opened.connection)?;
         let group_writes = crate::cross::group_writes::install(&opened.connection)?;
-        let openmls = SqliteOpenMlsStorage::new(opened.connection.clone());
         Ok(Self {
             connection: opened.connection,
             notification_revision,
@@ -137,7 +138,7 @@ impl SqliteAccountStorage {
     #[cfg(any(test, feature = "test-support"))]
     pub fn in_memory_for_test() -> StorageResult<Self> {
         crate::cross::migrated_template::open(SqliteStorageOptions {
-            cipher_memory_security: false,
+            cipher_memory_security: crate::base::connection::strict_storage_test_enabled(),
             ..SqliteStorageOptions::default()
         })
         .and_then(Self::from_opened)
@@ -243,8 +244,7 @@ impl SqliteAccountStorage {
         mask: rusqlite::trace::TraceEventCodes,
         callback: Option<fn(rusqlite::trace::TraceEvent<'_>)>,
     ) -> StorageResult<()> {
-        self.lock()?.trace_v2(mask, callback);
-        Ok(())
+        self.connection.trace_v2_for_test(mask, callback)
     }
 
     pub(crate) fn lock(&self) -> StorageResult<ConnectionGuard<'_>> {

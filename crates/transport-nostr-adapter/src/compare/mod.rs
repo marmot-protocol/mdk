@@ -9,9 +9,13 @@
 //!   set lacks. A relay set that reaches the truncation limit
 //!   ([`COMPARE_SET_LIMIT`]) may hide more, so it proves nothing and the
 //!   window halves. A window starts with at most half that many local items.
-//! - A difference larger than what the call may still fetch narrows the window
-//!   before anything is fetched, so a window's whole difference is fetched in
-//!   one go.
+//! - A difference larger than what the call may still fetch narrows once
+//!   proportionally to fit the budget; if differences are clustered and still
+//!   exceed the budget, a small bounded timestamp probe fetches a sample of
+//!   the already-named ids to jump directly to a fitting prefix, bounded by a
+//!   hard narrowing cap so clustered ranges never binary-search thrash. If the
+//!   cap is reached before any events are certified, the call fetches a
+//!   bounded prefix of the already-returned ids directly, uncertified.
 //! - Once every id a window named is fetched, its events go to the caller's
 //!   [`CompareSink`] with the window certified: every event the relay holds in
 //!   it is now held locally or among those events.
@@ -26,6 +30,7 @@
 //! runner) passes the range still owed and what it holds there, and reads the
 //! [`CompareReport`].
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
@@ -49,6 +54,19 @@ pub const COMPARE_SET_LIMIT: usize = 16_384;
 
 /// Ids one fetch names when the relay publishes no NIP-11 cap.
 pub const COMPARE_IDS_PER_REQUEST: usize = 500;
+
+/// Hard per-call ceiling on narrowings caused by `missing.len() > events_left`
+/// so clustered or bursty histories cannot trigger a binary-search storm.
+const MAX_OVER_BUDGET_NARROWINGS: u32 = 4;
+
+/// Maximum ids fetched in one timestamp-guidance probe when an over-budget
+/// window persists after the first proportional narrow. Fits in one `fetch_ids`
+/// request while keeping >95% of a normal quantum budget available to certify
+/// the guided prefix.
+const PROBE_MAX_IDS: usize = 64;
+
+/// Maximum timestamp-guidance probes per call.
+const MAX_PROBES_PER_CALL: u32 = 2;
 
 /// One event the caller already holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -298,6 +316,15 @@ struct Comparison<'a, R: ?Sized, K: ?Sized> {
     bytes_left: u64,
     /// Event bytes read since the last batch reached the sink.
     pending_bytes: u64,
+    /// Valid, route-matching events fetched by timestamp-guidance probes and
+    /// not yet admitted to the sink. Included in `local` for subsequent
+    /// comparisons, merged into certified batches whose windows contain them,
+    /// and flushed uncertified on exit if any remain.
+    prefetched: Vec<Event>,
+    prefetched_ids: HashSet<EventId>,
+    prefetched_window: Option<SweepRange>,
+    /// Events admitted inside certified windows during this call.
+    certified_events: usize,
 }
 
 /// Run one comparison call: certify what it can of `request.range` on
@@ -326,8 +353,15 @@ where
         events_left: request.policy.max_events,
         bytes_left: request.policy.max_bytes,
         pending_bytes: 0,
+        prefetched: Vec::new(),
+        prefetched_ids: HashSet::new(),
+        prefetched_window: None,
+        certified_events: 0,
     };
-    let end = call.run().await;
+    let mut end = call.run().await;
+    if end != CompareEnd::SinkFailed {
+        end = call.flush_prefetched(end).await;
+    }
     // A fetch the deadline or a cancellation cut left what it read on the
     // relay's meter.
     call.read_bytes(0);
@@ -372,6 +406,12 @@ where
         let set_limit = self.request.policy.set_limit.max(1);
         let mut since = range.since;
         let mut width = range.until.saturating_sub(range.since).saturating_add(1);
+        let mut over_budget_narrowings: u32 = 0;
+        let mut probes: u32 = 0;
+        // Upper bound and remaining unfetched count from the last untruncated
+        // over-budget comparison, so we can stop cleanly after certifying >=50%
+        // of the budget without issuing one more doomed comparison.
+        let mut known_unfetched: Option<(u64, usize)> = None;
         loop {
             if since > range.until {
                 return CompareEnd::Finished;
@@ -389,11 +429,11 @@ where
                 since,
                 until: self.window_until(since, width),
             };
-            let local = self.local_in(window);
+            let local = self.local_for_window(window);
             let reply = match self
                 .ask(
                     self.relay
-                        .compare(self.request.route, window, local, set_limit + 1),
+                        .compare(self.request.route, window, &local, set_limit + 1),
                 )
                 .await
             {
@@ -425,37 +465,115 @@ where
             }
             missing.sort_unstable();
             missing.dedup();
+            if !self.prefetched_ids.is_empty() {
+                missing.retain(|id| !self.prefetched_ids.contains(id));
+            }
             if missing.len() > self.events_left {
-                if span > 1 {
-                    // Narrow to what the call can still fetch, at least by
-                    // half: differences need not be spread evenly.
-                    self.stats.narrowings += 1;
+                known_unfetched = Some((window.until, missing.len()));
+                // Already certified events and spent at least half the event
+                // budget: avoid Zeno-style tail narrowings chasing small
+                // remaining slices.
+                if self.certified_events > 0
+                    && self.events_left <= self.request.policy.max_events / 2
+                {
+                    return CompareEnd::BudgetSpent;
+                }
+                if span == 1 {
+                    // One second holds more than the call may still fetch. Only
+                    // a call that has certified no events yet takes part of it;
+                    // the next call no longer names what it took.
+                    if self.certified_events > 0 {
+                        return CompareEnd::BudgetSpent;
+                    }
+                    missing.truncate(self.events_left);
+                    self.stats.missing += missing.len() as u64;
+                    return self
+                        .fetch(window, missing, false)
+                        .await
+                        .unwrap_or(CompareEnd::BudgetSpent);
+                }
+                if over_budget_narrowings >= MAX_OVER_BUDGET_NARROWINGS {
+                    // Hard cap against binary-search thrashing: keep the
+                    // already-returned missing ids instead of narrowing again.
+                    if self.certified_events > 0 {
+                        return CompareEnd::BudgetSpent;
+                    }
+                    missing.truncate(self.events_left);
+                    self.stats.missing += missing.len() as u64;
+                    return self
+                        .fetch(window, missing, false)
+                        .await
+                        .unwrap_or(CompareEnd::BudgetSpent);
+                }
+                self.stats.narrowings += 1;
+                over_budget_narrowings += 1;
+                if over_budget_narrowings == 1 || span <= 4 {
+                    // First try a proportional narrow (fast path for roughly
+                    // uniform distributions and tiny spans, no extra fetch).
                     let fits = u128::from(span) * self.events_left as u128 / missing.len() as u128;
                     width = u64::try_from(fits).unwrap_or(u64::MAX).min(span / 2).max(1);
                     continue;
                 }
-                // One second holds more than the call may still fetch. Only a
-                // call that has fetched nothing yet takes part of it; the next
-                // call no longer names what it took.
-                if self.events_left < self.request.policy.max_events {
-                    return CompareEnd::BudgetSpent;
+                // Still over budget after proportional narrowing: missing
+                // events are clustered. Use timestamps from a small bounded
+                // probe (or already-prefetched events inside `window`) to jump
+                // directly to a fitting prefix.
+                let mut sample_times = self.prefetched_times_in(window);
+                let mut remaining_missing = missing.len();
+                if sample_times.is_empty() && probes < MAX_PROBES_PER_CALL && self.events_left >= 4
+                {
+                    let probe_len = (self.events_left / 4)
+                        .clamp(1, PROBE_MAX_IDS)
+                        .min(self.ids_per_request())
+                        .min((set_limit / 4).max(1))
+                        .min(missing.len());
+                    if let Err(end) = self.probe(window, &missing, probe_len).await {
+                        return end;
+                    }
+                    probes += 1;
+                    if let Some((_, left)) = &mut known_unfetched {
+                        *left = left.saturating_sub(probe_len);
+                    }
+                    if self.events_left == 0 || self.bytes_left == 0 {
+                        return CompareEnd::BudgetSpent;
+                    }
+                    remaining_missing = missing.len().saturating_sub(probe_len);
+                    sample_times = self.prefetched_times_in(window);
                 }
-                missing.truncate(self.events_left);
-                self.stats.missing += missing.len() as u64;
-                return self
-                    .fetch(window, missing, false)
-                    .await
-                    .unwrap_or(CompareEnd::BudgetSpent);
+                if !sample_times.is_empty() {
+                    let until =
+                        guided_until(window, &sample_times, remaining_missing, self.events_left);
+                    width = until - window.since + 1;
+                } else {
+                    let fits = u128::from(span) * self.events_left as u128 / missing.len() as u128;
+                    width = u64::try_from(fits).unwrap_or(u64::MAX).min(span / 2).max(1);
+                }
+                continue;
             }
-            self.stats.missing += missing.len() as u64;
-            let found = missing.len();
+            let fetched_unfetched = missing.len();
+            self.stats.missing += fetched_unfetched as u64;
             if let Some(end) = self.fetch(window, missing, true).await {
                 return end;
             }
+            if let Some((_, left)) = &mut known_unfetched {
+                *left = left.saturating_sub(fetched_unfetched);
+            }
+            let found = self
+                .certified
+                .last()
+                .map_or(0, |certified| certified.events as usize);
             let Some(next) = window.until.checked_add(1) else {
                 return CompareEnd::Finished;
             };
             since = next;
+            if since <= range.until
+                && self.certified_events > 0
+                && self.events_left <= self.request.policy.max_events / 2
+                && known_unfetched
+                    .is_some_and(|(until, left)| since <= until && left > self.events_left)
+            {
+                return CompareEnd::BudgetSpent;
+            }
             // Widen while the relay's sets and differences stay small.
             width = if found.saturating_mul(4) <= self.events_left
                 && relay_set.saturating_mul(4) < set_limit
@@ -489,6 +607,68 @@ where
         &local[first..end.max(first)]
     }
 
+    fn local_for_window(&self, window: SweepRange) -> Cow<'a, [LocalItem]> {
+        let base = self.local_in(window);
+        if self.prefetched.is_empty() {
+            return Cow::Borrowed(base);
+        }
+        let mut extra = self
+            .prefetched
+            .iter()
+            .filter_map(|event| {
+                let at = event.created_at.as_secs();
+                (window.since <= at && at <= window.until).then_some(LocalItem {
+                    created_at: at,
+                    id: event.id,
+                })
+            })
+            .peekable();
+        if extra.peek().is_none() {
+            return Cow::Borrowed(base);
+        }
+        let mut merged = Vec::with_capacity(base.len() + self.prefetched.len());
+        merged.extend_from_slice(base);
+        merged.extend(extra);
+        merged.sort_unstable();
+        merged.dedup();
+        Cow::Owned(merged)
+    }
+
+    fn prefetched_times_in(&self, window: SweepRange) -> Vec<u64> {
+        let mut times = self
+            .prefetched
+            .iter()
+            .filter_map(|event| {
+                let at = event.created_at.as_secs();
+                (window.since <= at && at <= window.until).then_some(at)
+            })
+            .collect::<Vec<_>>();
+        times.sort_unstable();
+        times
+    }
+
+    fn extract_prefetched_in(&mut self, window: SweepRange) -> Vec<Event> {
+        if self.prefetched.is_empty() {
+            return Vec::new();
+        }
+        let mut in_window = Vec::new();
+        let mut remaining = Vec::with_capacity(self.prefetched.len());
+        for event in std::mem::take(&mut self.prefetched) {
+            let at = event.created_at.as_secs();
+            if window.since <= at && at <= window.until {
+                self.prefetched_ids.remove(&event.id);
+                in_window.push(event);
+            } else {
+                remaining.push(event);
+            }
+        }
+        self.prefetched = remaining;
+        if self.prefetched.is_empty() {
+            self.prefetched_window = None;
+        }
+        in_window
+    }
+
     fn ids_per_request(&self) -> usize {
         self.caps
             .max_limit
@@ -496,15 +676,15 @@ where
             .max(1)
     }
 
-    /// Fetch `ids` from `window` and hand what came back to the sink: with the
-    /// window certified when `certify` and every id came back. `None` when the
-    /// window was certified; otherwise how the call ends.
-    async fn fetch(
+    /// Fetch `ids` in relay-cap chunks, filtering by `route` and `window`.
+    /// Returns all fetched events on completion, or the partial events plus
+    /// the terminal stop reason on any interruption, refusal, withheld id, or
+    /// byte-budget exhaustion.
+    async fn fetch_chunks(
         &mut self,
         window: SweepRange,
-        ids: Vec<EventId>,
-        certify: bool,
-    ) -> Option<CompareEnd> {
+        ids: &[EventId],
+    ) -> Result<Vec<Event>, (Vec<Event>, CompareEnd)> {
         let route = self.request.route;
         let per_request = self.ids_per_request();
         let mut events: Vec<Event> = Vec::with_capacity(ids.len());
@@ -513,7 +693,7 @@ where
             let chunk = &ids[start..(start + per_request).min(ids.len())];
             let reply = match self.ask(self.relay.fetch_ids(route, window, chunk)).await {
                 Ok(reply) => reply,
-                Err(interrupt) => return Some(self.stop(window, events, interrupt.into()).await),
+                Err(interrupt) => return Err((events, interrupt.into())),
             };
             self.stats.fetches += 1;
             let got = match reply {
@@ -522,17 +702,16 @@ where
                     self.read_bytes(0);
                     match self.refused(reason).await {
                         Refusal::Retry => continue,
-                        Refusal::Stop(end) => return Some(self.stop(window, events, end).await),
+                        Refusal::Stop(end) => return Err((events, end)),
                     }
                 }
                 IdsReply::Unreachable(kind) => {
                     self.read_bytes(0);
-                    let end = CompareEnd::Unreachable(kind);
-                    return Some(self.stop(window, events, end).await);
+                    return Err((events, CompareEnd::Unreachable(kind)));
                 }
                 IdsReply::Busy => {
                     self.read_bytes(0);
-                    return Some(self.stop(window, events, CompareEnd::LocalBusy).await);
+                    return Err((events, CompareEnd::LocalBusy));
                 }
             };
             self.answered();
@@ -555,25 +734,124 @@ where
             events.extend(kept);
             start += chunk.len();
             if short {
-                return Some(self.stop(window, events, CompareEnd::Withheld).await);
+                return Err((events, CompareEnd::Withheld));
             }
             if self.bytes_left == 0 && start < ids.len() {
-                return Some(self.stop(window, events, CompareEnd::BudgetSpent).await);
+                return Err((events, CompareEnd::BudgetSpent));
             }
         }
+        Ok(events)
+    }
+
+    /// Fetch a small strided sample of `missing` from `window` so their real
+    /// `created_at` timestamps can guide the next narrowing jump without
+    /// discarding or re-fetching any events.
+    async fn probe(
+        &mut self,
+        window: SweepRange,
+        missing: &[EventId],
+        probe_len: usize,
+    ) -> Result<(), CompareEnd> {
+        let probe_ids: Vec<EventId> = (0..probe_len)
+            .map(|index| missing[index * missing.len() / probe_len])
+            .collect();
+        self.stats.missing += probe_ids.len() as u64;
+        let fetched = match self.fetch_chunks(window, &probe_ids).await {
+            Ok(events) => events,
+            Err((events, end)) => {
+                return Err(self.stop_with_prefetched(window, events, end).await);
+            }
+        };
+        self.prefetched_window = Some(match self.prefetched_window {
+            Some(existing) => SweepRange {
+                since: existing.since.min(window.since),
+                until: existing.until.max(window.until),
+            },
+            None => window,
+        });
+        for event in fetched {
+            if self.prefetched_ids.insert(event.id) {
+                self.prefetched.push(event);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch `ids` from `window` and hand what came back to the sink: with the
+    /// window certified when `certify` and every id came back. `None` when the
+    /// window was certified; otherwise how the call ends.
+    async fn fetch(
+        &mut self,
+        window: SweepRange,
+        ids: Vec<EventId>,
+        certify: bool,
+    ) -> Option<CompareEnd> {
+        let mut events = match self.fetch_chunks(window, &ids).await {
+            Ok(events) => events,
+            Err((events, end)) => {
+                return Some(self.stop_with_prefetched(window, events, end).await);
+            }
+        };
         if !certify {
-            return Some(self.stop(window, events, CompareEnd::BudgetSpent).await);
+            return Some(
+                self.stop_with_prefetched(window, events, CompareEnd::BudgetSpent)
+                    .await,
+            );
+        }
+        let prefetched = self.extract_prefetched_in(window);
+        if !prefetched.is_empty() {
+            events.extend(prefetched);
+            events.sort_by_key(|event| event.id);
+            events.dedup_by_key(|event| event.id);
         }
         let count = u32::try_from(events.len()).unwrap_or(u32::MAX);
         if !self.admit(window, true, events).await {
             return Some(CompareEnd::SinkFailed);
         }
+        self.certified_events = self.certified_events.saturating_add(count as usize);
         self.certified.push(CertifiedWindow {
             since: window.since,
             until: window.until,
             events: count,
         });
         None
+    }
+
+    /// End the call inside `window`, merging any unadmitted probe events into
+    /// one uncertified batch under the bounding window.
+    async fn stop_with_prefetched(
+        &mut self,
+        window: SweepRange,
+        mut events: Vec<Event>,
+        end: CompareEnd,
+    ) -> CompareEnd {
+        let admit_window = if let Some(prefetched_window) = self.prefetched_window.take() {
+            SweepRange {
+                since: window.since.min(prefetched_window.since),
+                until: window.until.max(prefetched_window.until),
+            }
+        } else {
+            window
+        };
+        if !self.prefetched.is_empty() {
+            events.extend(std::mem::take(&mut self.prefetched));
+            self.prefetched_ids.clear();
+            events.sort_by_key(|event| event.id);
+            events.dedup_by_key(|event| event.id);
+        }
+        self.stop(admit_window, events, end).await
+    }
+
+    /// Flush any remaining unadmitted probe events before returning from
+    /// [`run_comparison`], always uncertified.
+    async fn flush_prefetched(&mut self, end: CompareEnd) -> CompareEnd {
+        if self.prefetched.is_empty() {
+            return end;
+        }
+        let window = self.prefetched_window.take().unwrap_or(self.request.range);
+        let events = std::mem::take(&mut self.prefetched);
+        self.prefetched_ids.clear();
+        self.stop(window, events, end).await
     }
 
     /// End the call inside `window`: what it fetched there still reaches the
@@ -686,6 +964,44 @@ where
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
+}
+
+/// Choose an inclusive upper bound strictly below `window.until`
+/// (`window.since <= until < window.until`) from sorted `sample_times` drawn
+/// from `window`'s missing events. Targets ~75% of `events_left` to absorb
+/// sampling variance so the narrowed window certifies on the next comparison.
+fn guided_until(
+    window: SweepRange,
+    sample_times: &[u64],
+    remaining_missing: usize,
+    events_left: usize,
+) -> u64 {
+    debug_assert!(window.until > window.since);
+    debug_assert!(!sample_times.is_empty());
+    let sample_len = sample_times.len();
+    let target = if remaining_missing == 0 {
+        sample_len
+    } else {
+        let num = (sample_len as u128)
+            .saturating_mul(events_left as u128)
+            .saturating_mul(3);
+        let den = (remaining_missing as u128).saturating_mul(4);
+        usize::try_from(num / den.max(1))
+            .unwrap_or(sample_len)
+            .min(sample_len)
+    };
+    let until = if target == 0 {
+        sample_times[0].saturating_sub(1).max(window.since)
+    } else {
+        let candidate = sample_times[target - 1];
+        let count_le = sample_times.partition_point(|&t| t <= candidate);
+        if count_le > target {
+            candidate.saturating_sub(1).max(window.since)
+        } else {
+            candidate
+        }
+    };
+    until.min(window.until - 1).max(window.since)
 }
 
 fn event_bytes(events: &[Event]) -> u64 {

@@ -952,16 +952,17 @@ async fn partial_relay_discovery_never_condemns_deletes_or_truncates_pointer() {
     entry.relay_lists.refresh();
     directory.save_directory_entry_for_test(&entry).unwrap();
 
-    devices.phone.app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
-        None,
-        devices.relay.clone(),
-        Arc::new(restore::PartialPointerView {
-            relay: devices.relay.clone(),
-            visible: false,
-            any_completed: true,
-        }),
-        false,
-    );
+    devices.phone.app.inner_mut().relay_plane =
+        MarmotRelayPlane::new_with_directory_fetcher_for_test(
+            None,
+            devices.relay.clone(),
+            Arc::new(restore::PartialPointerView {
+                relay: devices.relay.clone(),
+                visible: false,
+                any_completed: true,
+            }),
+            false,
+        );
 
     let published_before = pointers_published(&devices.relay);
     due_now(&devices.phone);
@@ -1088,8 +1089,8 @@ async fn failed_backup_discovery_honors_retry_backoff_with_due_condemned_blobs()
         }),
         false,
     );
-    devices.phone.app.relay_plane = failing_plane.clone();
-    devices.phone_app.relay_plane = failing_plane;
+    devices.phone.app.inner_mut().relay_plane = failing_plane.clone();
+    devices.phone_app.inner_mut().relay_plane = failing_plane;
 
     // Direct client check: after a failed discovery pass, the due condemned row
     // must not bypass retry backoff in prepare_backup_pass or history_dispatch_next_at.
@@ -1169,7 +1170,7 @@ async fn backup_pass_accepts_completed_noncanonical_fallback_relay_url() {
     entry.relay_lists.refresh();
     directory.save_directory_entry_for_test(&entry).unwrap();
 
-    devices.phone.app.config.directory_relay_urls =
+    devices.phone.app.inner_mut().config.directory_relay_urls =
         vec!["wss://BACKUP-FALLBACK.EXAMPLE:443".into()];
     assert_eq!(
         devices.phone.app.directory().directory_source_relays(&[]),

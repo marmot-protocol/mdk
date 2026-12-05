@@ -16,7 +16,8 @@ use marmot_observability::wiring::{self, ReceiptRevisions};
 impl MarmotApp {
     /// Opaque, revocable grant for direct diagnostic exporter integrations.
     pub fn usage_diagnostics_permit(&self) -> Result<DiagnosticsPermit, AppError> {
-        self.product_analytics
+        self.inner
+            .product_analytics
             .permit()
             .ok_or_else(|| ProductAnalyticsError::ConsentRequired.into())
     }
@@ -26,7 +27,7 @@ impl MarmotApp {
         let mut receipt = usage_diagnostics_settings_from_storage(&r);
         if receipt.decision == UsageDiagnosticsDecision::Granted
             && wiring::requires_acceptance(
-                &self.product_analytics,
+                &self.inner.product_analytics,
                 &ReceiptRevisions {
                     policy: r.policy_revision,
                     registry: r.registry_revision,
@@ -46,7 +47,7 @@ impl MarmotApp {
     }
 
     pub(crate) fn restore_usage_diagnostics(&self) -> Result<(), AppError> {
-        let consent = wiring::consent_change(&self.product_analytics);
+        let consent = wiring::consent_change(&self.inner.product_analytics);
         let restored = (|| {
             let receipt = self.usage_diagnostics_settings()?;
             let id = self
@@ -57,11 +58,11 @@ impl MarmotApp {
         })();
         match restored {
             Ok((receipt, id)) => {
-                wiring::set_receipt(&self.product_analytics, receipt, id);
+                wiring::set_receipt(&self.inner.product_analytics, receipt, id);
                 Ok(())
             }
             Err(error) => {
-                wiring::revoke_memory(&self.product_analytics);
+                wiring::revoke_memory(&self.inner.product_analytics);
                 consent.fail_closed();
                 Err(error)
             }
@@ -72,13 +73,13 @@ impl MarmotApp {
         &self,
         enabled: bool,
     ) -> Result<UsageDiagnosticsSettings, AppError> {
-        let consent = wiring::consent_change(&self.product_analytics);
-        let old_id = if enabled && self.product_analytics.permit().is_some() {
+        let consent = wiring::consent_change(&self.inner.product_analytics);
+        let old_id = if enabled && self.inner.product_analytics.permit().is_some() {
             self.telemetry_install_id().ok()
         } else {
             None
         };
-        wiring::revoke_memory(&self.product_analytics);
+        wiring::revoke_memory(&self.inner.product_analytics);
         // Fail closed until the complete durable write and receipt reload succeed.
         consent.fail_closed();
         let storage = self.shared_storage()?;
@@ -94,7 +95,7 @@ impl MarmotApp {
         let receipt = self.stored_usage_diagnostics_settings()?;
         consent.persisted();
         wiring::set_receipt(
-            &self.product_analytics,
+            &self.inner.product_analytics,
             receipt.clone(),
             id.unwrap_or_default(),
         );
@@ -175,7 +176,7 @@ mod tests {
             });
             assert!(marmot_observability::permit_valid(&permit));
             assert_eq!(runtime.stored_usage_diagnostics_settings().unwrap(), before);
-            assert!(!app.product_analytics.config_ready());
+            assert!(!app.inner.product_analytics.config_ready());
         }
     }
 }

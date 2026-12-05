@@ -1,7 +1,7 @@
 {
   "scenario_name": "concurrent-invite-fork-recovery/v1",
   "vector_version": "1",
-  "conformance_version": "0.21.0-dev",
+  "conformance_version": "0.22.0-dev",
   "seed": null,
   "scenario": {
     "name": "concurrent-invite-fork-recovery/v1",
@@ -98,6 +98,13 @@
           "alice",
           "bob"
         ]
+      },
+      {
+        "type": "observe_exact",
+        "clients": [
+          "alice",
+          "bob"
+        ]
       }
     ]
   },
@@ -140,6 +147,20 @@
     {
       "type": "convergence_decision",
       "selected_tip_epoch": 2
+    },
+    {
+      "type": "clients_exactly_equivalent",
+      "clients": [
+        "alice",
+        "bob"
+      ]
+    },
+    {
+      "type": "no_pending_work",
+      "clients": [
+        "alice",
+        "bob"
+      ]
     }
   ]
 }

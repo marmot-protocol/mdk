@@ -7,10 +7,10 @@
 //! so a crash after a slice was staged refetches nothing and a crash before
 //! refetches that one slice.
 //!
-//! Progress is newly covered seconds on the unit's own (route, relay), as the
-//! ledger reads before and after each staged slice. Coverage other writers
-//! recorded (live traffic, another route, another relay) is not this quantum's
-//! progress, so it resets nothing.
+//! Progress is newly covered seconds on the unit's own (route, relay), as
+//! reported by staging each slice. Coverage other writers recorded (live
+//! traffic, another route, another relay) is not this quantum's progress, so
+//! it resets nothing.
 //!
 //! Every event byte the relay sends is charged to the account's rolling hour,
 //! including full replies a halving discards, replies a budget cut short,
@@ -35,8 +35,9 @@ use cgka_traits::storage::StorageResult;
 use cgka_traits::transport_adapter::TransportEndpointRejectionCategory;
 use nostr::prelude::{Event, Kind};
 use storage_sqlite::{
-    RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryStagedSlice,
-    RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
+    RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryRoutePacingUpdate,
+    RecoveryStagedSlice, RecoveryUnit, RecoveryUnitOutcome, SqliteAppStorage,
+    TransportReconciliationRoute,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -91,6 +92,9 @@ pub(super) struct QuantumReport {
     pub(super) rate_limited: bool,
     /// Event bytes the relay returned that no staged slice charged.
     pub(super) unstaged_bytes: u64,
+    /// Total event bytes fetched across this quantum (staged + unstaged), used
+    /// for low-yield slow-route classification.
+    pub(super) fetched_bytes: u64,
     /// Seconds it newly covered on its own (route, relay).
     pub(super) newly_covered_seconds: u64,
     /// Seconds and events in the slices it proved: the route's rate.
@@ -242,6 +246,7 @@ struct StageSink<'a, H> {
     meter: &'a Meter,
     newly_covered_seconds: u64,
     staged_events: u64,
+    staged_bytes: u64,
     stop: Option<SinkStop>,
 }
 
@@ -281,10 +286,12 @@ impl<H: RunnerHost> SweepSink for StageSink<'_, H> {
             }
             // The transaction committed, bytes and events included.
             Some(Ok((None, staged))) => {
+                self.staged_bytes = self.staged_bytes.saturating_add(fetched_bytes);
                 self.staged_events = self.staged_events.saturating_add(staged);
                 SinkStop::StaleMark
             }
             Some(Ok((Some(newly), staged))) => {
+                self.staged_bytes = self.staged_bytes.saturating_add(fetched_bytes);
                 self.newly_covered_seconds = self.newly_covered_seconds.saturating_add(newly);
                 self.staged_events = self.staged_events.saturating_add(staged);
                 return Ok(());
@@ -310,7 +317,6 @@ fn stage(
     range: RecoveryCoverageRange,
     mark: RecoveryCoverageMark,
 ) -> StorageResult<(Option<u64>, u64)> {
-    let before = uncovered_seconds(turn.app, key, range)?;
     let staged = turn.app.stage_recovery_slice(
         &RecoveryStagedSlice {
             route: &key.route,
@@ -327,38 +333,7 @@ fn stage(
     if !staged.covered {
         return Ok((None, events));
     }
-    let after = uncovered_seconds(turn.app, key, range)?;
-    Ok((Some(before.saturating_sub(after)), events))
-}
-
-/// Seconds of `range` the ledger does not cover on the unit's relay.
-pub(super) fn uncovered_seconds(
-    app: &SqliteAppStorage,
-    key: &UnitKey,
-    range: RecoveryCoverageRange,
-) -> StorageResult<u64> {
-    let mut covered = app
-        .recovery_coverage_ranges(&key.route, &key.relay)?
-        .into_iter()
-        .map(|proved| {
-            (
-                proved.range.since_seconds.max(range.since_seconds),
-                proved.range.until_seconds.min(range.until_seconds),
-            )
-        })
-        .filter(|(since, until)| since <= until)
-        .collect::<Vec<_>>();
-    covered.sort_unstable();
-    let mut seconds = 0u64;
-    let mut next = range.since_seconds;
-    for (since, until) in covered {
-        let since = since.max(next);
-        if since <= until {
-            seconds = seconds.saturating_add(until - since + 1);
-            next = until.saturating_add(1);
-        }
-    }
-    Ok((range.until_seconds - range.since_seconds + 1).saturating_sub(seconds))
+    Ok((Some(staged.newly_covered_seconds), events))
 }
 
 /// Run the quantum: each planned range in turn, until one does not finish or
@@ -376,6 +351,7 @@ pub(super) async fn run<H: RunnerHost>(
         answers: 0,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes: 0,
         newly_covered_seconds: 0,
         proved_seconds: 0,
         proved_events: 0,
@@ -401,6 +377,7 @@ pub(super) async fn run<H: RunnerHost>(
         meter: &meter,
         newly_covered_seconds: 0,
         staged_events: 0,
+        staged_bytes: 0,
         stop: None,
     };
     for range in &plan.ranges {
@@ -448,9 +425,11 @@ pub(super) async fn run<H: RunnerHost>(
     report.events_fetched = meter.events.load(Ordering::Relaxed);
     report.events_staged = sink.staged_events;
     report.stop = sink.stop;
+    let staged_bytes = sink.staged_bytes;
     report.rate_limited = meter.rate_limited.into_inner();
     if !plan.best_effort {
         report.unstaged_bytes = meter.bytes.into_inner();
+        report.fetched_bytes = staged_bytes.saturating_add(report.unstaged_bytes);
     }
     report
 }
@@ -461,6 +440,9 @@ pub(super) struct BatchRouteStage {
     /// subranges; `None` when a valid event routed nowhere yet (`Unrouted`).
     pub(super) deliveries: Option<Vec<TransportDelivery>>,
     pub(super) covered: Vec<RecoveryCoverageRange>,
+    /// Share of the batched REQ's fetched wire bytes attributed to this route
+    /// from its demultiplexed events (shares sum to the exact batch total).
+    pub(super) fetched_bytes: u64,
     pub(super) proved_seconds: u64,
     pub(super) proved_events: u64,
     pub(super) events_fetched: u64,
@@ -468,33 +450,93 @@ pub(super) struct BatchRouteStage {
     pub(super) observed_cap: Option<u32>,
 }
 
+/// Split `total_bytes` across batched routes proportionally to their
+/// demultiplexed event-byte `weights` while preserving the exact single total
+/// (`shares.iter().sum() == total_bytes`). Routes with zero matched events get
+/// zero bytes whenever at least one peer contributed events.
+fn allocate_batch_bytes(total_bytes: u64, weights: &[u64]) -> Vec<u64> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    if total_bytes == 0 {
+        return vec![0; weights.len()];
+    }
+    let total_weight: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    if total_weight == 0 {
+        let count = weights.len() as u64;
+        let base = total_bytes / count;
+        let rem = (total_bytes % count) as usize;
+        return (0..weights.len())
+            .map(|idx| base + u64::from(idx < rem))
+            .collect();
+    }
+    let mut shares: Vec<u64> = weights
+        .iter()
+        .map(|&w| ((u128::from(total_bytes) * u128::from(w)) / total_weight) as u64)
+        .collect();
+    let assigned: u64 = shares.iter().copied().sum();
+    let remainder = total_bytes.saturating_sub(assigned);
+    if remainder > 0
+        && let Some((max_idx, _)) = weights
+            .iter()
+            .enumerate()
+            .max_by(|(li, lw), (ri, rw)| lw.cmp(rw).then_with(|| ri.cmp(li)))
+    {
+        shares[max_idx] = shares[max_idx].saturating_add(remainder);
+    }
+    shares
+}
+
+/// How a failed or saturated batched REQ should suppress future multi-`#h`
+/// batching during `BATCH_SATURATION_COOLDOWN_SECS`.
+pub(super) enum BatchSuppression {
+    None,
+    /// Relay rejected multi-`#h` filtering (for example, a non-rate-limit
+    /// `CLOSED`); suppress batching for the entire relay.
+    Relay,
+    /// Batched reply saturated or truncated; suppress batching only for the
+    /// listed route units (the contributors that filled the cap, or all batch
+    /// members when no route matched a returned event) so quiet groups on the
+    /// same relay keep batching. Because capped replies are newest-first, each
+    /// saturation suppresses at least one busy contributor, bounding repeated
+    /// capped batches across `K` busy routes to at most `K`.
+    Units(Vec<UnitKey>),
+}
+
 /// Outcome of attempting one multi-`#h` quiet sweep REQ for a batch of group
 /// routes on the same relay.
 pub(super) enum BatchExecution {
     /// The single batched REQ proved completeness (`received < cap`, `!more`).
+    /// `batch_bytes` is the exact single wire-byte total for the batch (equal
+    /// to the sum of per-route `fetched_bytes` shares).
     Proven {
+        batch_bytes: u64,
         routes: Vec<BatchRouteStage>,
-        fetched_bytes: u64,
     },
     /// The batched REQ was capped/saturated, closed, or unsupported: ZERO
     /// seconds were certified. Fall back cleanly to per-route sweep on primary
     /// and refund peers as `Unanswered`.
+    ///
+    /// `route_bytes` carries the per-route attributed shares of `batch_bytes`
+    /// when a capped/saturated reply returned events (empty when no events were
+    /// returned or the relay closed/skipped batching). `primary_batch_bytes` is
+    /// the primary route's attributed share for low-yield classification and
+    /// audit reporting.
     FallbackToPrimary {
         batch_bytes: u64,
+        primary_batch_bytes: u64,
+        route_bytes: Vec<(TransportReconciliationRoute, u64)>,
         batch_requests: u32,
         batch_answers: u32,
         batch_events: u64,
         rate_limited: bool,
         observed_cap: Option<u32>,
-        /// True when the relay saturated, returned `more`, or rejected the
-        /// batched filter with a non-rate-limit `CLOSED`, so the runner should
-        /// suppress further multi-`#h` batch attempts on this relay during a
-        /// bounded cooldown instead of repeating doomed batched REQs.
-        saturated: bool,
+        suppression: BatchSuppression,
     },
     /// The relay failed to answer (unreachable, busy, cancelled, or deadline):
-    /// settle primary with this end (charging `batch_bytes` once) and refund
-    /// peers as `Unanswered`.
+    /// settle primary with this end (charging `batch_bytes` once to the account
+    /// budget without blaming primary's route quota) and refund peers as
+    /// `Unanswered`.
     RelayFailed {
         end: SweepEnd,
         batch_bytes: u64,
@@ -536,12 +578,14 @@ pub(super) async fn run_batch<H: RunnerHost>(
     if !metered.supports_group_batch_slice() {
         return BatchExecution::FallbackToPrimary {
             batch_bytes: 0,
+            primary_batch_bytes: 0,
+            route_bytes: Vec::new(),
             batch_requests: 0,
             batch_answers: 0,
             batch_events: 0,
             rate_limited: false,
             observed_cap: None,
-            saturated: false,
+            suppression: BatchSuppression::None,
         };
     }
 
@@ -556,12 +600,14 @@ pub(super) async fn run_batch<H: RunnerHost>(
         let SweepRoute::Group { nostr_group_id } = entry.plan.route else {
             return BatchExecution::FallbackToPrimary {
                 batch_bytes: 0,
+                primary_batch_bytes: 0,
+                route_bytes: Vec::new(),
                 batch_requests: 0,
                 batch_answers: 0,
                 batch_events: 0,
                 rate_limited: false,
                 observed_cap: None,
-                saturated: false,
+                suppression: BatchSuppression::None,
             };
         };
         nostr_group_ids.push(nostr_group_id);
@@ -609,12 +655,14 @@ pub(super) async fn run_batch<H: RunnerHost>(
         None => {
             return BatchExecution::FallbackToPrimary {
                 batch_bytes: meter.bytes.into_inner(),
+                primary_batch_bytes: 0,
+                route_bytes: Vec::new(),
                 batch_requests: 0,
                 batch_answers: 0,
                 batch_events: 0,
                 rate_limited: false,
                 observed_cap: None,
-                saturated: false,
+                suppression: BatchSuppression::None,
             };
         }
         Some(SliceReply::Unreachable(kind)) => {
@@ -644,12 +692,14 @@ pub(super) async fn run_batch<H: RunnerHost>(
         Some(SliceReply::Closed(_)) => {
             return BatchExecution::FallbackToPrimary {
                 batch_bytes: meter.bytes.into_inner(),
+                primary_batch_bytes: 0,
+                route_bytes: Vec::new(),
                 batch_requests: 1,
                 batch_answers: 0,
                 batch_events: 0,
                 rate_limited: false,
                 observed_cap: None,
-                saturated: true,
+                suppression: BatchSuppression::Relay,
             };
         }
         Some(SliceReply::Answered {
@@ -662,14 +712,53 @@ pub(super) async fn run_batch<H: RunnerHost>(
     if slice_count_proof(caps, batch_observed_cap, received_u32, more).is_none() {
         // Capped / truncated / saturated / unproven: NEVER certify any second.
         let learned_cap = (!more && caps.max_limit.is_none()).then_some(received_u32);
+        let wanted: BTreeSet<[u8; 32]> = nostr_group_ids.iter().copied().collect();
+        let mut busy_groups: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut group_bytes: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        for event in &events {
+            let matching = matching_group_h_tags(event, &wanted);
+            if !matching.is_empty() {
+                let bytes = event_bytes(std::slice::from_ref(event));
+                for group_id in matching {
+                    busy_groups.insert(group_id);
+                    let entry = group_bytes.entry(group_id).or_default();
+                    *entry = entry.saturating_add(bytes);
+                }
+            }
+        }
+        let batch_bytes = meter.bytes.into_inner();
+        let raw_weights: Vec<u64> = nostr_group_ids
+            .iter()
+            .map(|id| group_bytes.get(id).copied().unwrap_or(0))
+            .collect();
+        let route_shares = allocate_batch_bytes(batch_bytes, &raw_weights);
+        let primary_batch_bytes = route_shares.first().copied().unwrap_or(0);
+        let route_bytes: Vec<(TransportReconciliationRoute, u64)> = entries
+            .iter()
+            .zip(route_shares)
+            .filter(|(_, bytes)| *bytes > 0)
+            .map(|(entry, bytes)| (entry.plan.key.route.clone(), bytes))
+            .collect();
+        let suppressed_units: Vec<UnitKey> = if busy_groups.is_empty() {
+            entries.iter().map(|entry| entry.plan.key.clone()).collect()
+        } else {
+            entries
+                .iter()
+                .zip(&nostr_group_ids)
+                .filter(|(_, group_id)| busy_groups.contains(*group_id))
+                .map(|(entry, _)| entry.plan.key.clone())
+                .collect()
+        };
         return BatchExecution::FallbackToPrimary {
-            batch_bytes: meter.bytes.into_inner(),
+            batch_bytes,
+            primary_batch_bytes,
+            route_bytes,
             batch_requests: 1,
             batch_answers: 1,
             batch_events: meter.events.into_inner(),
             rate_limited: meter.rate_limited.into_inner(),
             observed_cap: learned_cap,
-            saturated: true,
+            suppression: BatchSuppression::Units(suppressed_units),
         };
     }
 
@@ -698,6 +787,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         || received_u32 == 0;
 
     let mut routes = Vec::with_capacity(entries.len());
+    let mut raw_weights = Vec::with_capacity(entries.len());
     for (entry, group_id) in entries.iter().zip(nostr_group_ids) {
         let covered: Vec<RecoveryCoverageRange> = entry
             .plan
@@ -731,6 +821,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         matched.dedup_by_key(|event| event.id);
         let events_fetched = matched.len() as u64;
         let proved_events = events_fetched;
+        raw_weights.push(event_bytes(&matched));
 
         let deliveries = route_events(host, &entry.plan.key.relay, matched).await;
 
@@ -748,6 +839,7 @@ pub(super) async fn run_batch<H: RunnerHost>(
         routes.push(BatchRouteStage {
             deliveries,
             covered,
+            fetched_bytes: 0,
             proved_seconds,
             proved_events,
             events_fetched,
@@ -756,9 +848,17 @@ pub(super) async fn run_batch<H: RunnerHost>(
         });
     }
 
+    let batch_bytes = meter.bytes.into_inner();
+    for (route, bytes) in routes
+        .iter_mut()
+        .zip(allocate_batch_bytes(batch_bytes, &raw_weights))
+    {
+        route.fetched_bytes = bytes;
+    }
+
     BatchExecution::Proven {
+        batch_bytes,
         routes,
-        fetched_bytes: meter.bytes.into_inner(),
     }
 }
 
@@ -786,19 +886,32 @@ fn matching_group_h_tags(event: &Event, wanted: &BTreeSet<[u8; 32]>) -> Vec<[u8;
 
 /// Atomically stage and settle one route from a proven batched quiet sweep
 /// inside `SqliteAppStorage::with_transaction`.
+///
+/// When `bytes_already_charged` is `true`, the caller has already charged the
+/// batch's wire total and per-route shares via
+/// `SqliteAppStorage::charge_recovery_batch_bytes`, so `stage_recovery_slice`
+/// receives `fetched_bytes = 0` while `report.fetched_bytes` still carries this
+/// route's share for low-yield pacing and audit reporting.
 pub(super) fn stage_and_settle_batch_route(
     turn: &WorkerTurn<'_>,
     plan: &SweepPlan,
     staged_input: &BatchRouteStage,
-    fetched_bytes: u64,
+    bytes_already_charged: bool,
     policy: &RecoveryRunnerPolicy,
 ) -> StorageResult<(QuantumReport, RecoveryUnitOutcome, Option<RecoveryUnit>)> {
+    let fetched_bytes = staged_input.fetched_bytes;
+    let charge_bytes = if bytes_already_charged {
+        0
+    } else {
+        fetched_bytes
+    };
     let mut report = QuantumReport {
         end: SweepEnd::Finished,
         requests: 1,
         answers: 1,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes,
         newly_covered_seconds: 0,
         proved_seconds: staged_input.proved_seconds,
         proved_events: staged_input.proved_events,
@@ -812,16 +925,12 @@ pub(super) fn stage_and_settle_batch_route(
     let (outcome, unit) = turn.app.with_transaction(|| {
         match &staged_input.deliveries {
             Some(deliveries) => {
-                let mut before = 0u64;
-                for &range in &staged_input.covered {
-                    before = before.saturating_add(uncovered_seconds(turn.app, &plan.key, range)?);
-                }
                 let staged = turn.app.stage_recovery_slice(
                     &RecoveryStagedSlice {
                         route: &plan.key.route,
                         relay: &plan.key.relay,
                         events: deliveries,
-                        fetched_bytes,
+                        fetched_bytes: charge_bytes,
                         covered: &staged_input.covered,
                         proof: RecoveryCoverageProof::SweepSlice,
                         mark: plan.mark,
@@ -833,18 +942,13 @@ pub(super) fn stage_and_settle_batch_route(
                     report.stop = Some(SinkStop::StaleMark);
                     report.end = SweepEnd::SinkFailed;
                 } else {
-                    let mut after = 0u64;
-                    for &range in &staged_input.covered {
-                        after =
-                            after.saturating_add(uncovered_seconds(turn.app, &plan.key, range)?);
-                    }
-                    report.newly_covered_seconds = before.saturating_sub(after);
+                    report.newly_covered_seconds = staged.newly_covered_seconds;
                 }
             }
             None => {
                 report.stop = Some(SinkStop::Unrouted);
                 report.end = SweepEnd::SinkFailed;
-                report.unstaged_bytes = fetched_bytes;
+                report.unstaged_bytes = charge_bytes;
             }
         }
         settle(turn, plan, &report, policy)
@@ -901,6 +1005,37 @@ pub(super) fn classify(
     }
 }
 
+/// Classify a settled group-route debt quantum for durable per-route slow-group
+/// pacing (`Inbox` is exempt at the storage layer).
+fn classify_route_pacing(
+    outcome: RecoveryUnitOutcome,
+    report: &QuantumReport,
+    policy: &RecoveryRunnerPolicy,
+) -> RecoveryRoutePacingUpdate {
+    use RecoveryUnitOutcome as Outcome;
+    match outcome {
+        Outcome::Unreachable
+        | Outcome::RateLimited
+        | Outcome::Unanswered
+        | Outcome::LocalFailure
+        | Outcome::Refused => RecoveryRoutePacingUpdate::Unchanged,
+        Outcome::NoProgress => RecoveryRoutePacingUpdate::Slow,
+        Outcome::Advanced | Outcome::NothingOwed => {
+            let low_yield = report.fetched_bytes >= policy.slow_route_low_yield_bytes
+                && report.newly_covered_seconds < policy.slow_route_low_yield_max_new_seconds;
+            if low_yield {
+                RecoveryRoutePacingUpdate::Slow
+            } else if report.end == SweepEnd::DeadlineReached {
+                RecoveryRoutePacingUpdate::DemoteOnly
+            } else if report.end == SweepEnd::Finished {
+                RecoveryRoutePacingUpdate::Reset
+            } else {
+                RecoveryRoutePacingUpdate::Unchanged
+            }
+        }
+    }
+}
+
 /// Settle the quantum: charge the bytes no staged slice charged, apply its
 /// outcome to the unit's retry state, and record its slicing. Returns the
 /// outcome and the unit as it now stands. A best-effort relay keeps no retry
@@ -948,6 +1083,7 @@ pub(super) fn settle(
         SweepEnd::SaturatedSecond { second } if plan.compare.is_none() => Some(second),
         _ => None,
     };
+    let route_pacing = classify_route_pacing(outcome, report, policy);
     let unit = turn.app.with_transaction(|| {
         if report.unstaged_bytes > 0 {
             // A slice that proves nothing: the bytes alone.
@@ -964,11 +1100,12 @@ pub(super) fn settle(
                 turn.now,
             )?;
         }
-        turn.app.settle_recovery_unit_saturated(
+        turn.app.settle_recovery_unit_with_pacing(
             &key.route,
             &key.relay,
             outcome,
             saturated_second,
+            route_pacing,
             &policy.unit,
             turn.now,
         )
@@ -1016,5 +1153,171 @@ pub(super) fn end_label(end: SweepEnd) -> &'static str {
         SweepEnd::LocalBusy => "local_busy",
         SweepEnd::SinkFailed => "sink_failed",
         SweepEnd::StoreFailed => "store_failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    use storage_sqlite::{
+        CopyFloorReason, RecoveryCoverageSlice, SqliteAccountStorage, TransportReconciliationRoute,
+    };
+    use transport_nostr_adapter::sweep::SweepRange;
+
+    const RELAY: &str = "wss://a.example";
+    const NOW: u64 = 1_000_000;
+
+    fn range(since_seconds: u64, until_seconds: u64) -> RecoveryCoverageRange {
+        RecoveryCoverageRange {
+            since_seconds,
+            until_seconds,
+        }
+    }
+
+    #[test]
+    fn stage_and_batch_settle_use_staged_newly_covered_seconds_without_extra_coverage_scans() {
+        thread_local! {
+            static FULL_COVERAGE_SCANS: Cell<usize> = const { Cell::new(0) };
+        }
+        fn watch_full_scans(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.contains("FROM account_recovery_coverage")
+                && sql.contains("ORDER BY since_seconds, proof")
+            {
+                FULL_COVERAGE_SCANS.with(|count| count.set(count.get() + 1));
+            }
+        }
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let app = storage.app_storage();
+        let route_id = [0x11; 32];
+        let route = TransportReconciliationRoute::Group(route_id);
+        let key = UnitKey {
+            route: route.clone(),
+            relay: RELAY.to_owned(),
+        };
+        let noop_audit = |_: Option<&[u8]>, _: marmot_forensics::AuditEventKind| {};
+        let turn = WorkerTurn {
+            app: &app,
+            now: NOW,
+            audit: &noop_audit,
+        };
+        let mark = app.recovery_coverage_mark().unwrap();
+
+        FULL_COVERAGE_SCANS.with(|count| count.set(0));
+        storage
+            .trace_queries_for_test(TraceEventCodes::SQLITE_TRACE_STMT, Some(watch_full_scans))
+            .unwrap();
+
+        // Single-slice staging: fresh, partial overlap, repeat, and mid-fetch uncover.
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(100, 199), mark).unwrap(),
+            (Some(100), 0)
+        );
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(150, 249), mark).unwrap(),
+            (Some(50), 0)
+        );
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(100, 249), mark).unwrap(),
+            (Some(0), 0)
+        );
+
+        let pre_loss_mark = app.recovery_coverage_mark().unwrap();
+        app.uncover_recovery_coverage(std::slice::from_ref(&route), 350, CopyFloorReason::Loss)
+            .unwrap();
+        assert_eq!(
+            stage(&turn, &key, &[], 0, range(300, 399), pre_loss_mark).unwrap(),
+            (Some(50), 0)
+        );
+
+        // Batched route stage+settle with partial pre-existing LiveBoundary overlap.
+        app.widen_recovery_coverage_goals(
+            std::slice::from_ref(&route),
+            500,
+            CopyFloorReason::Clamp,
+        )
+        .unwrap();
+        app.record_recovery_coverage(
+            &[RecoveryCoverageSlice {
+                route: &route,
+                relay: RELAY,
+                since_seconds: 505,
+                until_seconds: 524,
+                proof: RecoveryCoverageProof::LiveBoundary,
+            }],
+            NOW,
+        )
+        .unwrap();
+        let batch_mark = app.recovery_coverage_mark().unwrap();
+        let policy = RecoveryRunnerPolicy::default();
+        let plan = SweepPlan {
+            key: key.clone(),
+            route: SweepRoute::Group {
+                nostr_group_id: route_id,
+            },
+            best_effort: false,
+            ranges: vec![
+                SweepRange {
+                    since: 500,
+                    until: 509,
+                },
+                SweepRange {
+                    since: 520,
+                    until: 529,
+                },
+            ],
+            caps: None,
+            delta: policy.sweep.initial_delta,
+            observed_cap: None,
+            mark: batch_mark,
+            compare: None,
+            prior: None,
+        };
+        let staged_input = BatchRouteStage {
+            deliveries: Some(Vec::new()),
+            covered: vec![range(500, 509), range(520, 529)],
+            fetched_bytes: 0,
+            proved_seconds: 20,
+            proved_events: 0,
+            events_fetched: 0,
+            delta: policy.sweep.initial_delta,
+            observed_cap: None,
+        };
+        app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
+            .unwrap();
+        let (report, outcome, _) =
+            stage_and_settle_batch_route(&turn, &plan, &staged_input, false, &policy).unwrap();
+        assert_eq!(report.newly_covered_seconds, 10);
+        assert_eq!(outcome, RecoveryUnitOutcome::Advanced);
+
+        // Re-running on already-covered ranges reports 0 newly covered seconds and NothingOwed.
+        app.begin_recovery_unit_attempt(&route, RELAY, None, NOW)
+            .unwrap();
+        let (repeat_report, repeat_outcome, _) =
+            stage_and_settle_batch_route(&turn, &plan, &staged_input, false, &policy).unwrap();
+        assert_eq!(repeat_report.newly_covered_seconds, 0);
+        assert_eq!(repeat_outcome, RecoveryUnitOutcome::NothingOwed);
+
+        storage
+            .trace_queries_for_test(TraceEventCodes::empty(), None)
+            .unwrap();
+        assert_eq!(
+            FULL_COVERAGE_SCANS.with(Cell::get),
+            0,
+            "quantum::stage and stage_and_settle_batch_route must not call recovery_coverage_ranges"
+        );
+    }
+
+    #[test]
+    fn allocate_batch_bytes_splits_proportionally_and_preserves_total() {
+        assert_eq!(allocate_batch_bytes(10_000, &[]), Vec::<u64>::new());
+        assert_eq!(allocate_batch_bytes(10_000, &[0, 4_000]), vec![0, 10_000]);
+        assert_eq!(allocate_batch_bytes(10, &[1, 2]), vec![3, 7]);
+        assert_eq!(allocate_batch_bytes(10, &[0, 0, 0]), vec![4, 3, 3]);
+        assert_eq!(allocate_batch_bytes(0, &[500, 500]), vec![0, 0]);
+        assert_eq!(allocate_batch_bytes(10, &[1, 1, 1]), vec![4, 3, 3]);
     }
 }

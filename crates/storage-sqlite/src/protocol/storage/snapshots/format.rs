@@ -13,14 +13,36 @@ const SNAPSHOT_VERSION: u16 = 2;
 const MAX_FIELD_LEN: usize = 1 << 30;
 const MAX_LIST_ITEMS: usize = 1 << 20;
 
+// Borrow captured state so checkpoint encoding copies each OpenMLS value only
+// into the final zeroizing envelope, never into an intermediate Snapshot.
+struct SnapshotRef<'a> {
+    group: &'a cgka_traits::group::Group,
+    messages: Option<&'a [OrderedMessage]>,
+    queued_outbound: Option<&'a [OrderedQueuedOutbound]>,
+    convergence_policy: Option<&'a [u8]>,
+    validated_tree_marker: Option<&'a [u8]>,
+    openmls_values: &'a [OpenMlsValueSnapshot],
+}
+
 pub(super) fn encode(snapshot: &Snapshot) -> StorageResult<SensitiveBytes> {
+    encode_ref(&SnapshotRef {
+        group: &snapshot.group,
+        messages: snapshot.messages.as_deref(),
+        queued_outbound: snapshot.queued_outbound.as_deref(),
+        convergence_policy: snapshot.convergence_policy.as_deref(),
+        validated_tree_marker: snapshot.validated_tree_marker.as_deref(),
+        openmls_values: &snapshot.openmls_values,
+    })
+}
+
+fn encode_ref(snapshot: &SnapshotRef<'_>) -> StorageResult<SensitiveBytes> {
     let prepared = PreparedSnapshot::new(snapshot)?;
     let encoded_len = snapshot_encoded_len(snapshot, &prepared)?;
     let mut encoder = Encoder::new(encoded_len);
     encoder.bytes(SNAPSHOT_MAGIC)?;
     encoder.u16(SNAPSHOT_VERSION)?;
     encoder.var(&prepared.group)?;
-    encoder.option_list(snapshot.messages.as_deref(), |message, index, encoder| {
+    encoder.option_list(snapshot.messages, |message, index, encoder| {
         encoder.u64(i64_to_u64(message.insert_order)?)?;
         encode_message(
             &message.record,
@@ -28,18 +50,15 @@ pub(super) fn encode(snapshot: &Snapshot) -> StorageResult<SensitiveBytes> {
             encoder,
         )
     })?;
-    encoder.option_list(
-        snapshot.queued_outbound.as_deref(),
-        |queued, index, encoder| {
-            encoder.u64(i64_to_u64(queued.insert_order)?)?;
-            encoder.var(prepared.queued[index].as_slice())
-        },
-    )?;
+    encoder.option_list(snapshot.queued_outbound, |queued, index, encoder| {
+        encoder.u64(i64_to_u64(queued.insert_order)?)?;
+        encoder.var(prepared.queued[index].as_slice())
+    })?;
     // Retired member-capability list: always an empty body.
     encoder.var(&[])?;
-    encoder.option_bytes(snapshot.convergence_policy.as_deref())?;
-    encoder.option_bytes(snapshot.validated_tree_marker.as_deref())?;
-    encoder.list(&snapshot.openmls_values, |value, _, encoder| {
+    encoder.option_bytes(snapshot.convergence_policy)?;
+    encoder.option_bytes(snapshot.validated_tree_marker)?;
+    encoder.list(snapshot.openmls_values, |value, _, encoder| {
         encoder.var(&value.label)?;
         encoder.var(&value.storage_key)?;
         encoder.var(&value.group_key)?;
@@ -114,22 +133,13 @@ pub(super) fn decode(bytes: &[u8]) -> StorageResult<Snapshot> {
 pub(super) fn encode_checkpoint(
     checkpoint: &GroupStateCheckpoint,
 ) -> StorageResult<SensitiveBytes> {
-    encode(&Snapshot {
-        group: checkpoint.group.clone(),
+    encode_ref(&SnapshotRef {
+        group: &checkpoint.group,
         messages: None,
         queued_outbound: None,
         convergence_policy: None,
-        validated_tree_marker: checkpoint.validated_tree_marker.clone(),
-        openmls_values: checkpoint
-            .openmls_values
-            .iter()
-            .map(|value| OpenMlsValueSnapshot {
-                label: value.label.clone(),
-                storage_key: value.storage_key.clone(),
-                group_key: value.group_key.clone(),
-                value: SensitiveBytes::new(value.value.as_slice().to_vec()),
-            })
-            .collect(),
+        validated_tree_marker: checkpoint.validated_tree_marker.as_deref(),
+        openmls_values: &checkpoint.openmls_values,
     })
 }
 
@@ -160,12 +170,11 @@ struct PreparedSnapshot {
 }
 
 impl PreparedSnapshot {
-    fn new(snapshot: &Snapshot) -> StorageResult<Self> {
+    fn new(snapshot: &SnapshotRef<'_>) -> StorageResult<Self> {
         Ok(Self {
             group: serialize(&snapshot.group)?,
             message_deferred: snapshot
                 .messages
-                .as_deref()
                 .unwrap_or_default()
                 .iter()
                 .map(|message| {
@@ -179,7 +188,6 @@ impl PreparedSnapshot {
                 .collect::<StorageResult<Vec<_>>>()?,
             queued: snapshot
                 .queued_outbound
-                .as_deref()
                 .unwrap_or_default()
                 .iter()
                 .map(|queued| serialize_sensitive(&queued.record))
@@ -203,7 +211,10 @@ fn encode_message(
 }
 
 // Compute the complete length without materializing secret-bearing output.
-fn snapshot_encoded_len(snapshot: &Snapshot, prepared: &PreparedSnapshot) -> StorageResult<usize> {
+fn snapshot_encoded_len(
+    snapshot: &SnapshotRef<'_>,
+    prepared: &PreparedSnapshot,
+) -> StorageResult<usize> {
     let mut len = SNAPSHOT_MAGIC.len() + 2 + var_len(prepared.group.len())?;
     len = checked_add(len, 1)?;
     if let Some(messages) = &snapshot.messages {
@@ -227,10 +238,10 @@ fn snapshot_encoded_len(snapshot: &Snapshot, prepared: &PreparedSnapshot) -> Sto
         len = checked_add(len, var_len(body)?)?;
     }
     len = checked_add(len, var_len(0)?)?;
-    len = checked_add(len, option_len(snapshot.convergence_policy.as_deref())?)?;
-    len = checked_add(len, option_len(snapshot.validated_tree_marker.as_deref())?)?;
+    len = checked_add(len, option_len(snapshot.convergence_policy)?)?;
+    len = checked_add(len, option_len(snapshot.validated_tree_marker)?)?;
     let mut openmls_body = 0;
-    for value in &snapshot.openmls_values {
+    for value in snapshot.openmls_values {
         for field_len in [
             value.label.len(),
             value.storage_key.len(),

@@ -296,7 +296,7 @@ impl AppClient {
         let mut at = |next: u64| due.at = Some(due.at.map_or(next, |at| at.min(next)));
         let account_id_hex = hex::encode(self.runtime.self_id().as_slice());
         if let Some(next) = self.sign_in_schedule.next_due_unix(
-            self.app.sign_in_nudges.peek(&account_id_hex),
+            self.app.inner.sign_in_nudges.peek(&account_id_hex),
             std::time::Instant::now(),
             crate::unix_now_seconds(),
         ) {

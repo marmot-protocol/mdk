@@ -151,7 +151,7 @@ pub(crate) fn retained_source_snapshot<S: cgka_traits::StorageProvider>(
 pub(crate) fn historical_source<S: cgka_traits::StorageProvider>(
     storage: &S,
     rewinds: &crate::snapshot_guard::Rewinds,
-    crypto: &openmls_rust_crypto::RustCrypto,
+    crypto: &crate::provider::EngineCrypto,
     entropy: &dyn EntropySource,
     request: &cgka_traits::app_event::PendingAppMessageAuthority,
     snapshot: &str,
@@ -373,7 +373,7 @@ mod tests {
             super::historical_source(
                 &storage,
                 &crate::snapshot_guard::Rewinds::default(),
-                &openmls_rust_crypto::RustCrypto::default(),
+                &crate::provider::new_crypto(),
                 &cgka_traits::OsEntropy,
                 &request,
                 "pruned-after-listing",

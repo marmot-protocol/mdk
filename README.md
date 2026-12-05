@@ -93,7 +93,7 @@ in a checkout of that run's commit so the source links work. Tagged C release bu
 references under `references/`. To generate both locally, install cbindgen 0.29.4 and run `just binding-docs-gate`.
 
 Each release ships a concise [release note](docs/release/) and a detailed [upgrade guide](docs/integration/README.md)
-with required changes, new defaults, and optional features. The latest is [0.19.0 → 0.20.0](docs/integration/0.20.0.md);
+with required changes, new defaults, and optional features. The latest is [0.20.0 → 0.21.0](docs/integration/0.21.0.md);
 read every intervening guide when skipping releases. Read docs at the tag matching your binaries — `master` may describe
 unreleased APIs.
 
@@ -156,6 +156,7 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`marmot-account`](crates/marmot-account/README.md) | Account homes, signing keys, secret storage |
 | | [`marmot-pairing`](crates/marmot-pairing/README.md) | Device pairing: the code both screens show before a new device links (unreleased) |
 | | [`marmot-app`](crates/marmot-app/README.md) | Multi-account app runtime, projections and host background controls used by every front end |
+| | [`marmot-app-tests`](crates/marmot-app/README.md#run-the-tests) | marmot-app's integration tests, kept in their own package so the library's unit tests compile alongside the library |
 | | [`nostr-directory`](crates/nostr-directory/README.md) | Directory of other people's public Nostr data: lookups, search, KeyPackage resolution |
 | | [`marmot-observability`](crates/marmot-observability/README.md) | Diagnostics exporters: relay telemetry, product analytics and its consent state, audit delivery |
 | | [`marmot-markdown`](crates/marmot-markdown/README.md) | Odin CommonMark + Nostr parser with a Rust AST bridge |
@@ -170,8 +171,10 @@ still land on the same epoch and group state. The engine — not relay order or 
 | | [`integrations/`](integrations/README.md) | Per-runtime plugins and terminal harnesses |
 | Verification | [`cgka-conformance-simulator`](crates/cgka-conformance-simulator/README.md) | Multi-client scenarios, vectors, chaos, property tests |
 | | [`convergence-campaign-runner`](crates/convergence-campaign-runner/README.md) | Distributed container/VM campaigns |
+| | [`marmot-fuzz`](fuzz/README.md) | Bounded parser fuzzing harnesses, synthetic corpora, and triage CLI |
 | | [`formal/tamarin`](formal/tamarin/README.md) | Tamarin models for convergence and lifecycle |
 | | [`formal/pairing`](formal/pairing/README.md) | Symbolic pairing authentication and Welcome binding |
+| Build | [`workspace-hack`](crates/workspace-hack/README.md) | Generated: one feature set per third-party dependency across every build |
 
 ## Development
 
@@ -197,12 +200,13 @@ From this checkout, enter the environment in [`flake.nix`](flake.nix):
 nix --extra-experimental-features 'nix-command flakes' develop
 ```
 
-The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-llvm-cov,
-cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
+The FHS shell provides Clang, pkg-config, nextest, cargo-audit, cargo-hakari,
+cargo-llvm-cov, cbindgen, valgrind, Python with uv, Tamarin, Java for TLC and rustup.
 It also includes the pinned Odin compiler for `marmot-markdown`.
 Rustup reads the toolchain and required components from
 [`rust-toolchain.toml`](rust-toolchain.toml). Cargo keeps its usual `target/`
-output directory.
+output directory; entering the shell deletes it once it passes 50 GB (set
+`MDK_TARGET_LIMIT_GB` to change the limit) unless a build or test is running from it.
 The packages are pinned by [`flake.lock`](flake.lock) and [`flake.nix`](flake.nix); no global `nix-ld`
 configuration is required.
 
@@ -228,8 +232,9 @@ just ci                      # full local parity with GitHub CI (slow)
 
 Team pull requests run a ~1-minute static gate (there is no merge queue):
 verified commit signatures, formatting, static/contract gates (the tracing audit
-among them), `cargo-audit`, and commit-trailer checks (advisory, except that a
-Rust crate change must record `just dependents-nextest`). External/fork
+among them), `cargo-audit`, and commit-trailer checks (enforcing `Local-Checks:`,
+`Local-Review:`, `Release-Impact:`, and `changelog.d/` consistency on every PR,
+plus `just dependents-nextest` on team fast PRs). External/fork
 pull requests, read-only org members, and `ci:full` / manual runs execute the
 full `ci.yml` matrix on GitHub-hosted runners: workspace clippy, WASM build,
 Android arm64-v8a cross-check, every workspace test with the `ci` nextest
@@ -284,6 +289,9 @@ just flake-report                                                   # rank tests
 just flake-stress <package> '<filter>' [count]                      # rerun a filter with no retries to prove a flake fix
 just dependents-nextest [base]                                      # test changed crates and every crate depending on them
 just test-timing-ratchet                                            # fail when test files gain sleeps or sub-second timeouts
+just workspace-hack                                                 # regenerate the workspace-hack after a dependency or feature change
+just prune-checkouts [--dry-run]                                    # remove merged ovnfs checkouts; clear merged worktrees' target/
+just target-size-guard [--dry-run]                                  # delete target/ once it passes 50 GB (the dev shell runs it)
 just pr-trailers-check                                              # validate Local-Checks, Local-Review, and Release-Impact trailers
 just bisect-agent-contract                                          # run unit and synthetic-repo tests for the revert-only Bisect Agent
 just rc-release-contract                                            # test 3-layer SemVer RC classifier, publisher, and promotion guards
@@ -306,6 +314,21 @@ Notes:
 - **WASM.** `just wasm-check` is a compile-only gate for `cgka-traits`, `cgka-engine`, and `transport-nostr-peeler` on
   `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`; set `CC_wasm32_unknown_unknown` to a Clang with a
   wasm32 backend if needed). It does not claim browser support for storage, the runtime, bindings, or the CLI.
+- **Debug info and incremental builds.** Dev and test builds keep only line tables (file:line backtraces) for workspace
+  crates, build dependencies at opt-level 1 without debug info, and skip incremental compilation, whose caches were
+  most of a local `target/`. Build with `CARGO_PROFILE_DEV_DEBUG=full` when you need locals in a debugger, and with
+  `CARGO_INCREMENTAL=1` for a tight edit-rebuild loop on one crate. The Nix shell also compresses linked line tables.
+- **Bindings libraries.** Test builds skip the bindings' staticlibs (and `marmot-c`'s cdylib); `marmot-uniffi` keeps
+  its cdylib for the Swift smokes. Packaging scripts request `cargo rustc --lib --crate-type cdylib,staticlib,lib`.
+- **Workspace-hack.** Every crate takes the generated [`workspace-hack`](crates/workspace-hack/README.md) as a
+  dev-dependency, so test builds of any subset of the workspace reuse the same third-party artifacts; library and
+  release builds of selected packages (`-p`) are unaffected (a `--workspace` build without tests compiles the hack
+  too; pass `--exclude workspace-hack` there). After changing a dependency or its features, run `just workspace-hack`
+  and commit the result; the `Rust audit` CI job fails otherwise.
+- **Integration tests.** A crate's test files are modules of a few multi-module harnesses (`tests/<harness>/main.rs`),
+  so each crate links its test stack a few times instead of once per file. Select a file with
+  `cargo nextest run -p <crate> --test <harness> -E 'test(/^<file>::/)'`. A file whose tests need a process to
+  themselves (a global allocator or tracing subscriber) or a dedicated CI lane stays a standalone `tests/<file>.rs`.
 - **Commits** must be cryptographically signed.
 
 ## Releases

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -13,7 +14,7 @@ import textwrap
 import unittest
 from unittest.mock import patch
 
-from verify_pairing import check
+from verify_pairing import check, mutations
 
 
 COUNTER_PREAMBLE = """\
@@ -198,6 +199,29 @@ class PairingVerifierLoopRetry(unittest.TestCase):
                 self.assertEqual(result["exit"], expected_exit)
                 self.assertEqual(result["attempts"], 1)
                 self.assertEqual(attempts, 1)
+
+
+class PairingModelAndMutationsContract(unittest.TestCase):
+    def test_pairing_model_mutations_and_readme_inventory_are_consistent(self):
+        pairing_dir = Path(__file__).resolve().parent
+        model_source = (pairing_dir / "device_pairing_v1.spthy").read_text()
+        readme_source = (pairing_dir / "README.md").read_text()
+
+        # Every declared lemma is uniquely named and documented in README.md.
+        lemmas = re.findall(r"^lemma\s+(\w+)(?:\s*\[[^\]]+\])?:", model_source, re.M)
+        self.assertTrue(lemmas)
+        self.assertEqual(len(lemmas), len(set(lemmas)))
+        readme_lemmas = re.findall(r"^\| `(pairing_\w+)` \|", readme_source, re.M)
+        self.assertEqual(len(readme_lemmas), len(set(readme_lemmas)))
+        self.assertEqual(set(readme_lemmas), set(lemmas))
+
+        # Every mutation in verify_pairing.py matches once, modifies the source, and targets a declared lemma.
+        controls = mutations(model_source)
+        self.assertTrue(controls)
+        for label, mutant, target_lemma in controls:
+            with self.subTest(label):
+                self.assertIn(target_lemma, lemmas)
+                self.assertNotEqual(mutant, model_source)
 
 
 if __name__ == "__main__":

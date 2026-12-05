@@ -13,7 +13,7 @@
 #   2. CI runs this binary in its own dedicated job (`.github/workflows/ci.yml`,
 #      job `cli-e2e`) instead of inside the partitioned unit matrix, so the
 #      subprocess fan-out never competes for cores with the fast unit tests.
-# The serial `marmot-app::relay_runtime` suite stays on its own
+# The serial `marmot-app-tests::relay_runtime` suite stays on its own
 # `cargo test --test-threads=1` job (PR #100) and is unaffected by this.
 
 [profile.default]
@@ -52,7 +52,7 @@ adapter-replay-bounds = { max-threads = 1 }
 engine-recovery = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'package(cgka-engine) & ((binary(crash_recovery_sqlite) & (test(recovery) | test(orphan_pending))) | (binary(invite_leave) & (test(recovery) | test(rejoin_))) | (binary(hydration_quarantine) & (test(=corrupt_fanout_is_isolated) | test(=corrupt_evolution_is_isolated))))'
+filter = 'package(cgka-engine) & ((binary(crash_recovery_sqlite) & (test(recovery) | test(orphan_pending))) | (binary(engine) & ((test(/^invite_leave::/) & (test(recovery) | test(rejoin_))) | test(=hydration_quarantine::corrupt_fanout_is_isolated) | test(=hydration_quarantine::corrupt_evolution_is_isolated))))'
 test-group = 'engine-recovery'
 
 [[profile.default.overrides]]
@@ -64,7 +64,7 @@ filter = 'package(marmot-app) & (test(tests::publication_progress::) | test(runt
 test-group = 'publication-progress'
 
 [[profile.default.overrides]]
-filter = 'package(transport-nostr-adapter) & binary(inbound_routing) & (test(=live_suffix_reuses_budget) | test(=oversized_replay_is_withheld))'
+filter = 'package(transport-nostr-adapter) & binary(=adapter) & (test(=inbound_routing::live_suffix_reuses_budget) | test(=inbound_routing::oversized_replay_is_withheld))'
 test-group = 'adapter-replay-bounds'
 
 [[profile.default.overrides]]
@@ -76,11 +76,11 @@ filter = 'package(cgka-conformance-simulator) & binary(process_orchestrator)'
 test-group = 'process-orchestrator'
 
 [[profile.default.overrides]]
-filter = 'package(cgka-conformance-simulator) & (binary(app_runtime_journeys) | binary(app_runtime_interaction_journeys))'
+filter = 'package(cgka-conformance-simulator) & binary(app_runtime_journeys)'
 test-group = 'app-runtime-journeys'
 
 [[profile.default.overrides]]
-filter = 'package(marmot-session) & binary(nostr_stack) & test(chaos::)'
+filter = 'package(marmot-session) & binary(=session) & test(/^nostr_stack::.*chaos::/)'
 test-group = 'session-chaos'
 
 # These cross-process recovery cases each launch several runtimes and local

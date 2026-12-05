@@ -24,6 +24,7 @@ from scripts.bisect_agent.classifier import (
     extract_bare_metal_signals,
     extract_hosted_signal,
     extract_hosted_signals,
+    is_infra_failure,
     match_known_flake_issue,
     nextest_command_for_test,
     parse_first_nextest_failure,
@@ -49,8 +50,8 @@ from scripts.bisect_agent.models import (
     save_state,
 )
 from scripts.bisect_agent.notify import ManualFreezeError, MarmotAlerter, Roster, TreeStateController
-from scripts.bisect_agent.reverter import attempt_clean_revert, bisect_culprit
-from scripts.check_pr_trailers import validate_range
+from scripts.bisect_agent.reverter import attempt_clean_revert, bisect_culprit, format_revert_message
+from scripts.check_pr_trailers import main as check_pr_trailers_main, validate_range
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -404,6 +405,70 @@ class ClassifierTests(unittest.TestCase):
             "    Compiling marmot-app v0.20.0\nerror: failed to write: No space left on device (os error 28)\n",
         )
         self.assertTrue(disk_full.infra_hint)
+
+    def test_infra_text_before_unittest_failure_summary_is_not_misclassified_as_infra(self):
+        # Passing tests earlier in the same unittest file can print simulated infra text
+        # within the last 80 lines; a subsequent unittest failure with a non-infra traceback
+        # must still be classified as a real failure, while a real infra error inside or
+        # after the failure block remains INFRA_ERROR.
+        non_infra_unittest_log = "\n".join(
+            [
+                "CI evidence write failed: No space left on device",
+                "......................E",
+                "=" * 70,
+                "ERROR: test_all_github_workflows_parse_as_valid_yaml_mappings (__main__.WorkflowYamlSyntaxTests)",
+                "-" * 70,
+                "Traceback (most recent call last):",
+                '  File "scripts/test_ci_workflow_policy.py", line 2243, in test_all_github_workflows_parse_as_valid_yaml_mappings',
+                "    _parse_workflow_yaml(workflows)",
+                "RuntimeError: workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH",
+                "",
+                "-" * 70,
+                "Ran 78 tests in 1.365s",
+                "",
+                "FAILED (errors=1)",
+                "error: recipe `ci-path-classifier-gate` failed on line 360 with exit code 1",
+            ]
+        )
+        signal = extract_bare_metal_signal(
+            {"state": "red", "sha": "a" * 40, "canary_sha": "b" * 40, "failed_step": "fast-ci"},
+            non_infra_unittest_log,
+        )
+        self.assertFalse(signal.infra_hint)
+        self.assertFalse(is_infra_failure(signal.log_excerpt))
+        self.assertEqual(
+            evaluate_command_result(1, non_infra_unittest_log, ("just", "fast-ci"))[0],
+            RunVerdict.FAIL,
+        )
+
+        # A real disk-full error inside the unittest traceback stays infra.
+        real_infra_unittest_log = "\n".join(
+            [
+                ".....E",
+                "=" * 70,
+                "ERROR: test_write_report (__main__.CiRunnerTests)",
+                "-" * 70,
+                "Traceback (most recent call last):",
+                '  File "scripts/test_ci_workflow_policy.py", line 100, in test_write_report',
+                "    path.write_text('x')",
+                "OSError: [Errno 28] No space left on device",
+                "",
+                "-" * 70,
+                "Ran 6 tests in 0.120s",
+                "",
+                "FAILED (errors=1)",
+            ]
+        )
+        real_infra_signal = extract_bare_metal_signal(
+            {"state": "red", "sha": "a" * 40, "canary_sha": "b" * 40, "failed_step": "fast-ci"},
+            real_infra_unittest_log,
+        )
+        self.assertTrue(real_infra_signal.infra_hint)
+        self.assertTrue(is_infra_failure(real_infra_signal.log_excerpt))
+        self.assertEqual(
+            evaluate_command_result(1, real_infra_unittest_log, ("just", "fast-ci"))[0],
+            RunVerdict.INCONCLUSIVE,
+        )
 
     def test_classification_buckets_missing_baseline_and_stress_rules(self):
         sig = FailureSignal(
@@ -1015,6 +1080,40 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                 )
             self.assertEqual(gh_infra.reruns, ["555:1"])
 
+    def test_bisect_revert_restoring_changelog_fragment_passes_strict_pr_trailers(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo, _ = _init_repo(tmp)
+            _commit_file(
+                repo,
+                "changelog.d/existing-change.md",
+                "### Fixed\n\n- Original fix.\n",
+                "c0: add user-facing fragment",
+            )
+            culprit = _commit_file(
+                repo,
+                "changelog.d/existing-change.md",
+                "### Breaking changes\n\n- Accidental edit.\n",
+                "c1: break fragment",
+            )
+            _git(repo, "checkout", "-b", f"revert/{culprit[:9]}")
+            _git(repo, "revert", "--no-commit", culprit)
+            msg = format_revert_message(
+                culprit,
+                "c1: break fragment",
+                checks_summary="just fast-ci",
+                run_url="https://github.com/marmot-protocol/mdk/actions/runs/200",
+            )
+            _git(repo, "commit", "-m", msg)
+            revert_head = _git(repo, "rev-parse", "HEAD")
+
+            for extra in ([], ["--advisory-dependents"]):
+                with self.subTest(extra=extra):
+                    code = check_pr_trailers_main(
+                        ["--root", str(repo), "--base", culprit, "--head", revert_head, *extra]
+                    )
+                    self.assertEqual(code, 0)
+
     def test_persist_before_notification_and_jobs_api_error_retry_recovery(self):
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -1388,6 +1487,41 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
                 [
                     {"number": 13, "title": "Flaky: connect", "body": ""},
                     {"number": 14, "title": "Flaky: `connect`", "body": ""},
+                ],
+            )
+        )
+        # A human-filed issue names the test path without its package (#3939, whose
+        # duplicate #4028 the agent opened), and its title opens with the short name.
+        self.assertEqual(
+            match_known_flake_issue(
+                "marmot-app::runtime::tests::wakes",
+                [{"number": 15, "title": "Flaky: second wake gets NoData", "body": "`runtime::tests::wakes` failed"}],
+            ),
+            15,
+        )
+        self.assertIsNone(
+            match_known_flake_issue(
+                "marmot-app::runtime::tests::wakes",
+                [{"number": 16, "title": "Flaky: retries", "body": "`other::runtime::tests::wakes` failed"}],
+            )
+        )
+        for title in ("Flaky: wakes gets NoData on the second wake", "Flaky: `wakes` gets NoData"):
+            self.assertEqual(
+                match_known_flake_issue("marmot-app::runtime::tests::wakes", [{"number": 17, "title": title, "body": ""}]),
+                17,
+                title,
+            )
+        for title in ("Flaky: wakes_twice gets NoData", "Flaky: rewakes gets NoData", "Flaky: other::wakes stalls"):
+            self.assertIsNone(
+                match_known_flake_issue("marmot-app::runtime::tests::wakes", [{"number": 18, "title": title, "body": ""}]),
+                title,
+            )
+        self.assertIsNone(
+            match_known_flake_issue(
+                "marmot-app::runtime::tests::wakes",
+                [
+                    {"number": 19, "title": "Flaky: wakes gets NoData", "body": ""},
+                    {"number": 20, "title": "Flaky: `wakes` times out", "body": ""},
                 ],
             )
         )
@@ -2891,6 +3025,190 @@ class SyntheticRepoBisectAndMeltdownTests(unittest.TestCase):
             self.assertFalse(out5.meltdown_triggered)
             self.assertEqual(tree5.read_remote_status(), "green")
             self.assertEqual(len(gh5.prs), 1)
+
+
+
+# ---------------------------------------------------------------------------
+# Alert-log outcomes, hosted Canary dispatch, and the bare-metal flake feed.
+# Kept apart from the classifier and matcher tests above.
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timezone  # noqa: E402
+
+from scripts.bisect_agent.flake_feed import publish_bare_metal_runs  # noqa: E402
+
+
+class AlertLogOutcomeTests(unittest.TestCase):
+    def _alerter(self, tmp: Path, *, wn_exit: int, log: Path) -> MarmotAlerter:
+        wn = tmp / f"wn-{wn_exit}"
+        wn.write_text(f"#!/bin/sh\nexit {wn_exit}\n", encoding="utf-8")
+        wn.chmod(0o755)
+        roster = Roster(engineering_group_id="eng-group", wn_bin=str(wn), alert_log_path=str(log))
+        return MarmotAlerter(roster, dry_run=False)
+
+    def test_the_alert_log_records_whether_delivery_was_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            log = tmp / "alerts.jsonl"
+            self.assertTrue(self._alerter(tmp, wn_exit=0, log=log).notify_engineering_group("delivered"))
+            self.assertFalse(self._alerter(tmp, wn_exit=1, log=log).notify_engineering_group("refused"))
+            records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([(r["message"], r["accepted"]) for r in records], [("delivered", True), ("refused", False)])
+
+    def test_an_unwritable_alert_log_does_not_block_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            blocker = tmp / "not-a-dir"
+            blocker.write_text("", encoding="utf-8")
+            alerter = self._alerter(tmp, wn_exit=0, log=blocker / "alerts.jsonl")
+            self.assertTrue(alerter.notify_engineering_group("delivered"))
+
+
+
+class DispatchStub:
+    """The two GitHub calls the hosted Canary dispatch makes."""
+
+    def __init__(self, runs: list[dict] | None) -> None:
+        self.runs = runs
+        self.dispatches: list[bool] = []
+
+    def workflow_runs(self, workflow: str, *, limit: int = 20):
+        return self.runs
+
+    def dispatch_canary(self, *, force: bool = True) -> bool:
+        self.dispatches.append(force)
+        return True
+
+
+class HostedCanaryDispatchTests(unittest.TestCase):
+    NOW = 1_800_000_000.0
+
+    def _controller(self, tmp: Path, runs: list[dict] | None, state: AgentState | None = None):
+        repo, _ = _init_repo(tmp)
+        master = _commit_file(repo, "a.txt", "a", "a")
+        _git(repo, "update-ref", "refs/remotes/origin/master", master)
+        github = DispatchStub(runs)
+        ctrl = BisectController(
+            repo=repo,
+            state=state or AgentState(),
+            github=github,
+            alerter=MarmotAlerter(Roster(), dry_run=True),
+            tree_state=TreeStateController(repo, dry_run=True),
+            dry_run=False,
+            now_fn=lambda: self.NOW,
+        )
+        return ctrl, github, master
+
+    def _run(self, sha: str, minutes_ago: float) -> dict:
+        created = datetime.fromtimestamp(self.NOW - minutes_ago * 60, timezone.utc)
+        return {"head_sha": sha, "created_at": created.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "completed"}
+
+    def test_dispatches_once_master_moves_past_a_run_over_an_hour_old(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ctrl, github, master = self._controller(Path(tmp_dir), [self._run("0" * 40, 61), self._run("1" * 40, 300)])
+            actions = ctrl.dispatch_hosted_canary_for_master()
+            self.assertEqual(actions, [{"source": "canary.yml", "sha": master[:9], "result": "dispatched"}])
+            # Not forced, so Canary still skips a commit it already verified.
+            self.assertEqual(github.dispatches, [False])
+            self.assertEqual(ctrl.state.last_canary_dispatch_at, self.NOW)
+            # Within the hour of its own dispatch it waits, whatever the run list says.
+            self.assertEqual(ctrl.dispatch_hosted_canary_for_master(), [])
+            self.assertEqual(github.dispatches, [False])
+
+    def test_waits_while_the_newest_run_covers_master_or_is_under_an_hour_old(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            for name, runs in (("covered", lambda sha: [self._run(sha, 600)]),
+                               ("recent", lambda sha: [self._run("0" * 40, 59)])):
+                ctrl, github, master = self._controller(tmp / name, None)
+                github.runs = runs(master)
+                self.assertEqual(ctrl.dispatch_hosted_canary_for_master(), [], name)
+                self.assertEqual(github.dispatches, [], name)
+
+    def test_leaves_a_frozen_hosted_canary_to_the_superseding_logic(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            incident = IncidentRecord(started_at=0.0, reason="red", run_url="", tip_sha="0" * 40, source="hosted_canary")
+            state = AgentState(tree_state="red", active_incidents={"hosted_canary": incident})
+            ctrl, github, _ = self._controller(Path(tmp_dir), [self._run("0" * 40, 600)], state)
+            self.assertEqual(ctrl.dispatch_hosted_canary_for_master(), [])
+            self.assertEqual(github.dispatches, [])
+
+    def test_the_last_dispatch_time_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "state.json"
+            save_state(path, AgentState(last_canary_dispatch_at=123.0))
+            self.assertEqual(load_state(path).last_canary_dispatch_at, 123.0)
+
+
+BARE_METAL_LOG = """\
+=== [09:22:07Z] STEP: workspace-nextest ===
+  TRY 1 FAIL [   3.676s] marmot-app runtime::writer_hold
+    thread 'runtime::writer_hold' (1) panicked at crates/marmot-app/src/writer_hold.rs:69:25:
+    held command never answered
+  TRY 2 FAIL [   3.676s] marmot-app runtime::writer_hold
+=== [09:26:49Z] FAIL: workspace-nextest ===
+"""
+
+
+class FlakeFeedTests(unittest.TestCase):
+    # 2026-12-05T12:00:00Z
+    NOW = 1_796_472_000.0
+
+    def _setup(self, tmp: Path) -> tuple[Path, Path, Path]:
+        repo, origin = _init_repo(tmp, with_bare_origin=True)
+        _commit_file(repo, "a.txt", "a", "a")
+        logs = tmp / "logs"
+        logs.mkdir()
+        for name in (
+            "canary-20261120T000000Z-aaaaaaaaa.log",  # older than the feed keeps
+            "canary-20261205T090000Z-bbbbbbbbb.log",
+            "canary-20261205T100000Z-ccccccccc.log",
+            "canary-20261205T110000Z-ddddddddd.log",  # still running
+        ):
+            (logs / name).write_text(BARE_METAL_LOG, encoding="utf-8")
+        status = tmp / "canary-status.json"
+        status.write_text(json.dumps({"state": "red", "log": str(logs / "canary-20261205T100000Z-ccccccccc.log")}))
+        assert origin is not None
+        return repo, origin, status
+
+    def _feed(self, origin: Path) -> dict:
+        return json.loads(_git(origin, "show", "flake-feed:bare-metal.json"))
+
+    def test_publishes_finished_runs_once_and_appends_later_ones(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            repo, origin, status = self._setup(tmp)
+            first = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            self.assertEqual(first, {"source": "flake_feed", "result": "published", "runs": 2})
+            runs = self._feed(origin)["runs"]
+            self.assertEqual([run["run_id"] for run in runs],
+                             ["canary-20261205T090000Z-bbbbbbbbb", "canary-20261205T100000Z-ccccccccc"])
+            self.assertEqual(runs[0]["created_at"], "2026-12-05T09:00:00Z")
+            self.assertEqual(runs[0]["outcomes"]["marmot-app\truntime::writer_hold"]["failed"], 2)
+            self.assertIsNone(publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False))
+            # A stale local copy fetches the branch and still finds nothing new to push.
+            _git(repo, "update-ref", "-d", "refs/remotes/origin/flake-feed")
+            self.assertIsNone(publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False))
+            self.assertEqual(_git(origin, "rev-list", "--count", "flake-feed"), "1")
+
+            status.write_text(json.dumps({"state": "green", "log": str(tmp / "logs" / "canary-20261205T110000Z-ddddddddd.log")}))
+            second = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            self.assertEqual(second, {"source": "flake_feed", "result": "published", "runs": 1})
+            self.assertEqual(len(self._feed(origin)["runs"]), 3)
+            self.assertEqual(_git(origin, "rev-list", "--count", "flake-feed"), "2")
+
+    def test_drops_runs_older_than_the_window_and_pushes_nothing_in_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            repo, origin, status = self._setup(tmp)
+            dry = publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=True, sign_commits=False)
+            self.assertEqual(dry, {"source": "flake_feed", "result": "dry_run", "runs": 2})
+            self.assertEqual(_git(origin, "branch", "--list", "flake-feed"), "")
+            publish_bare_metal_runs(repo, status, now=self.NOW, dry_run=False, sign_commits=False)
+            # Nine days on, every run is past the window: nothing new to publish.
+            self.assertIsNone(
+                publish_bare_metal_runs(repo, status, now=self.NOW + 9 * 86400, dry_run=False, sign_commits=False)
+            )
 
 
 if __name__ == "__main__":

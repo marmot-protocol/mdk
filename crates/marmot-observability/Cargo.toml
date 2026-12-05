@@ -37,7 +37,7 @@ tokio = { workspace = true, features = ["fs", "net", "io-util"] }
 tokio-util.workspace = true
 tracing.workspace = true
 transport-nostr.workspace = true
-transport-nostr-adapter.workspace = true
+transport-nostr-adapter = { workspace = true, features = ["sdk"] }
 url.workspace = true
 zeroize.workspace = true
 
@@ -47,3 +47,5 @@ nostr-relay-builder.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 transport-nostr = { workspace = true, features = ["test-support"] }
+transport-nostr-adapter = { workspace = true, features = ["test-support"] }
+workspace-hack.workspace = true

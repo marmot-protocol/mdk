@@ -18,6 +18,39 @@ test-policy-overrides = [
     "marmot-app/test-policy-overrides",
 ]
 
+# No entrypoint links a test binary of its own (`test = false`): the campaign
+# binary's unit tests run in the library's test binary (see lib.rs), the others
+# have none, and the integration tests run the built binaries.
+[[bin]]
+name = "cgka-conformance-app-inventory"
+path = "src/bin/cgka-conformance-app-inventory.rs"
+test = false
+
+[[bin]]
+name = "cgka-conformance-campaign"
+path = "src/bin/cgka-conformance-campaign.rs"
+test = false
+
+[[bin]]
+name = "cgka-policy-casegen"
+path = "src/bin/cgka-policy-casegen.rs"
+test = false
+
+[[bin]]
+name = "cgka-conformance-node"
+path = "src/bin/cgka-conformance-node.rs"
+test = false
+
+[[bin]]
+name = "cgka-conformance-process"
+path = "src/bin/cgka-conformance-process.rs"
+test = false
+
+[[bin]]
+name = "cgka-conformance-simulator-report"
+path = "src/bin/cgka-conformance-simulator-report.rs"
+test = false
+
 [dependencies]
 cgka-traits.workspace = true
 cgka-engine = { workspace = true, features = ["test-conformance-snapshot"] }
@@ -55,3 +88,4 @@ nostr-sdk.workspace = true
 tracing-subscriber.workspace = true
 rusqlite.workspace = true
 stateright.workspace = true
+workspace-hack.workspace = true

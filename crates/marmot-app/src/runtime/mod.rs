@@ -61,6 +61,7 @@ use nostr::prelude::PublicKey;
 use nostr_directory::DirectorySyncHandle;
 
 const MEDIA_COMMAND_QUEUE_LIMIT: usize = 8;
+const MEDIA_REPLAY_LIMIT: usize = 4;
 /// Attachment downloads in flight at once across every account of a runtime.
 pub(crate) const ATTACHMENT_TRANSFER_LIMIT: usize = 4;
 
@@ -482,6 +483,8 @@ pub struct RuntimeSharedServices {
     // Private bounded observations and weak per-account gate lookup. This
     // global mutex is never held during storage, engine, or network work.
     local_submission_queue: Arc<StdMutex<local_submission_queue::LocalSubmissionQueue>>,
+    media_submission_gates: Arc<StdMutex<local_submissions::MediaSubmissionGates>>,
+    media_replay_slots: Arc<Semaphore>,
     attachment_transfer: Arc<tokio::sync::Semaphore>,
     /// The largest attachment transfer limit any account admitted under.
     attachment_limit_bound: Arc<std::sync::atomic::AtomicU64>,
@@ -597,6 +600,8 @@ impl Default for RuntimeSharedServices {
             attachment_limit_bound: Default::default(),
             local_submission_wakeups: watch::channel(()).0,
             local_submission_queue: Arc::new(StdMutex::new(Default::default())),
+            media_submission_gates: Arc::new(StdMutex::new(Default::default())),
+            media_replay_slots: Arc::new(Semaphore::new(MEDIA_REPLAY_LIMIT)),
             attachment_updates: Default::default(),
             attachment_cancellations: watch::channel(()).0,
             backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
@@ -669,15 +674,15 @@ impl RuntimeSharedServices {
 
     fn for_app(app: &MarmotApp) -> Self {
         marmot_observability::wiring::telemetry_origin(
-            &app.product_analytics,
+            &app.inner.product_analytics,
             app.service_endpoints()
                 .relay_telemetry_otlp_endpoint
                 .as_deref(),
         );
         marmot_observability::wiring::silence(
-            &app.product_analytics,
-            app.config.usage_diagnostics_silent
-                || app.config.cursor_persistence == crate::CursorPersistence::Frozen,
+            &app.inner.product_analytics,
+            app.inner.config.usage_diagnostics_silent
+                || app.inner.config.cursor_persistence == crate::CursorPersistence::Frozen,
         );
         let lifecycle = RuntimeLifecycle::new();
         let audit_otlp_sender = Arc::new(StdMutex::new(None));
@@ -703,11 +708,13 @@ impl RuntimeSharedServices {
             attachment_updates: Default::default(),
             local_submission_wakeups: watch::channel(()).0,
             local_submission_queue: Arc::new(StdMutex::new(Default::default())),
+            media_submission_gates: Arc::new(StdMutex::new(Default::default())),
+            media_replay_slots: Arc::new(Semaphore::new(MEDIA_REPLAY_LIMIT)),
             attachment_cancellations: watch::channel(()).0,
             backup_background_conditions: watch::channel(BackupBackgroundConditions::default()).0,
             attachment_permissions: attachment_permission::Permissions::default(),
-            relay_plane: app.relay_plane.clone(),
-            observer: marmot_observability::Observer::sharing(&app.product_analytics),
+            relay_plane: app.inner.relay_plane.clone(),
+            observer: marmot_observability::Observer::sharing(&app.inner.product_analytics),
             product_worker: Arc::new(StdMutex::new(None)),
             diagnostics_executor: Arc::new(StdMutex::new(None)),
             lifecycle,
@@ -843,11 +850,11 @@ impl RuntimeSharedServices {
                 crate::RelayTelemetryExporter::new(&self.relay_plane, config, permit)
             {
                 let shutdown = self.lifecycle.subscribe_shutdown();
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 let handle = executor.spawn(
                     exporter.run_with_app_performance(shutdown, self.app_performance_telemetry()),
                 );
-                #[cfg(not(feature = "app-performance-telemetry"))]
+                #[cfg(not(any(test, feature = "app-performance-telemetry")))]
                 let handle = executor.spawn(exporter.run(shutdown));
                 *self
                     .relay_telemetry_exporter
@@ -2014,7 +2021,7 @@ impl MarmotAppRuntime {
     /// catch-up continue asynchronously after this method returns.
     pub async fn start(&self) -> Result<(), AppError> {
         self.shared.lifecycle().ensure_running()?;
-        attachment_controls::default_policy(&self.accounts.app.config)
+        attachment_controls::default_policy(&self.accounts.app.inner.config)
             .validate()
             .map_err(|_| {
                 AppError::InvalidEncryptedMedia("invalid attachment download policy".into())
@@ -4228,7 +4235,7 @@ impl MarmotAppRuntime {
         sender: Option<marmot_observability::AuditOtlpSender>,
     ) -> Result<(), AppError> {
         self.shared.lifecycle.ensure_running()?;
-        let _mutation = self.accounts.app.audit_export_lifecycle.mutate_all();
+        let _mutation = self.accounts.app.inner.audit_export_lifecycle.mutate_all();
         *self
             .shared
             .audit_otlp_sender
@@ -6025,10 +6032,10 @@ impl MarmotAppRuntime {
     }
 
     /// Fetch one referenced public event from relays when it is missing or
-    /// stale, then return its local state. An event-ID preview never refetches
-    /// once every relay answered the fetch that cached it; otherwise, and for
-    /// `naddr` previews, it refetches after 30 minutes. Repeat calls within
-    /// 30 seconds of a finished fetch return local state. A reference the
+    /// stale, then return its local state. An event-ID preview refetches after
+    /// 30 minutes if relay coverage was incomplete or the preview predates
+    /// relay hint retention. `naddr` previews also refetch after 30 minutes.
+    /// Repeat calls within 30 seconds of a finished fetch return local state. A reference the
     /// operational relays miss is looked up once more on the deployment's
     /// discovery indexers and the author's NIP-65 write relays.
     pub async fn resolve_public_event_preview(
@@ -7054,7 +7061,7 @@ impl MarmotAppRuntime {
         self.accounts
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::Runtime)
             .await;
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         self.shared
             .local_submission_queue
             .lock()
@@ -7091,6 +7098,7 @@ impl MarmotAppRuntime {
             if let Some(deadline) = self.shared.lifecycle().welcome_wave_deadline() {
                 self.accounts
                     .app
+                    .inner
                     .welcome_waves_in_flight
                     .ended_by(deadline)
                     .await;
@@ -7197,7 +7205,7 @@ impl MarmotAppRuntime {
         self.accounts
             .finish_nip46_adoptions(nip46::Nip46AdoptionScope::App)
             .await;
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         self.shared
             .local_submission_queue
             .lock()
@@ -7373,6 +7381,7 @@ async fn catch_up_account_commands_with_retry(
 impl MarmotApp {
     fn onboarding_transaction(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self
+            .inner
             .onboarding_transactions
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -7484,7 +7493,7 @@ impl AccountManager {
             accounts.remove(account_id_hex);
         }
         drop(accounts);
-        self.app.presentation_signals.catalog_changed();
+        self.app.inner.presentation_signals.catalog_changed();
     }
 
     fn account_is_tearing_down(&self, account_id_hex: &str) -> bool {
@@ -7700,6 +7709,7 @@ impl AccountManager {
         let ready = {
             let adoptions = self
                 .app
+                .inner
                 .nip46_adoptions
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7758,7 +7768,7 @@ impl AccountManager {
         {
             let _ = task.await;
         }
-        let audit_export = self.app.audit_export_lifecycle.clone();
+        let audit_export = self.app.inner.audit_export_lifecycle.clone();
         let account_id = account.account_id_hex.clone();
         let _audit_export_mutation =
             blocking_app_task(move || Ok(audit_export.mutate_account(&account_id))).await?;
@@ -7801,7 +7811,7 @@ impl AccountManager {
                     // Secret cleanup may fail after the live-directory rename.
                     // Cancel only a confirmed removal, including that case;
                     // pre-commit and ambiguous failures retain live-row timing.
-                    #[cfg(feature = "app-performance-telemetry")]
+                    #[cfg(any(test, feature = "app-performance-telemetry"))]
                     self.shared
                         .local_submission_queue
                         .lock()
@@ -7945,7 +7955,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .reset_incomplete_setup_preserving_credential(&account.label);
-                #[cfg(feature = "app-performance-telemetry")]
+                #[cfg(any(test, feature = "app-performance-telemetry"))]
                 if removed.is_ok()
                     || matches!(
                         self.app.account_home().account(&account.label),
@@ -8318,7 +8328,10 @@ impl AccountManager {
             .map_err(|_| {
                 AppError::BlockingTask("account worker cleanup still in progress".into())
             })?;
-        let written = write(&account)?;
+        // The write never stalls an async worker (mdk#3805), and still
+        // completes in the poll that returns it: a caller cannot be dropped
+        // between its commit and the events it then sends.
+        let written = run_blocking_in_place(|| write(&account))?;
         Ok(Some((account, written)))
     }
 
@@ -8327,7 +8340,7 @@ impl AccountManager {
         &self,
         target_account_id: Option<&str>,
     ) -> Result<WorkerReconcileReport, AppError> {
-        self.app.presentation_signals.catalog_changed();
+        self.app.inner.presentation_signals.catalog_changed();
         let started_at = PerformanceTimer::start();
         let result = async {
             self.shared.lifecycle().ensure_running()?;
@@ -8462,10 +8475,10 @@ impl AccountManager {
                         self.app.account_open_progress(&account.label),
                     );
                     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-                    #[cfg(feature = "app-performance-telemetry")]
+                    #[cfg(any(test, feature = "app-performance-telemetry"))]
                     let unit =
                         WorkerUnitGauge::recording(self.shared.observer.performance().clone());
-                    #[cfg(not(feature = "app-performance-telemetry"))]
+                    #[cfg(not(any(test, feature = "app-performance-telemetry")))]
                     let unit = WorkerUnitGauge::default();
                     let (commands, command_rx) = WorkerCommands::host_channel(8, unit.clone());
                     let tasks = account_worker::WorkerTaskScope::new();
@@ -8752,7 +8765,7 @@ impl AccountManager {
         path: &str,
     ) -> Result<AuditLogDeleteOutcome, AppError> {
         let (path, owner_account_id_hex) = self.app.resolve_audit_log_path(path)?;
-        let audit_export = self.app.audit_export_lifecycle.clone();
+        let audit_export = self.app.inner.audit_export_lifecycle.clone();
         let fence_owner = owner_account_id_hex.clone();
         let _audit_export_mutation = blocking_app_task(move || {
             Ok(match fence_owner.as_deref() {
@@ -8783,6 +8796,7 @@ impl AccountManager {
                 #[cfg(test)]
                 if queued {
                     self.app
+                        .inner
                         .audit_export_lifecycle
                         .notify_delete_queued_for_test();
                 }
@@ -8972,6 +8986,15 @@ impl AccountManager {
     ) -> Result<(WorkerCommands, OwnedSemaphorePermit), AppError> {
         self.shared.lifecycle().ensure_running()?;
         let account = self.resolve(account_ref)?;
+        self.media_worker_commands_for_account(account).await
+    }
+
+    async fn media_worker_commands_for_account(
+        &self,
+        account: AccountSummary,
+    ) -> Result<(WorkerCommands, OwnedSemaphorePermit), AppError> {
+        self.shared.lifecycle().ensure_running()?;
+        let account = self.resolve_original(&account)?;
         self.setup_records()
             .require_onboarding_complete_for(&account)?;
         let (lane, admission) = self.worker_commands_for_account(account).await?;
@@ -9252,7 +9275,7 @@ impl AccountManager {
                                 .app
                                 .account_home()
                                 .set_account_signed_out(&account.label, false)?;
-                            self.app.presentation_signals.catalog_changed();
+                            self.app.inner.presentation_signals.catalog_changed();
                         }
                         let publication =
                             self.publish_initial_key_package_for_account(&account).await;
@@ -9310,7 +9333,7 @@ impl AccountManager {
                         .app
                         .account_home()
                         .set_account_signed_out(&account.label, false)?;
-                    self.app.presentation_signals.catalog_changed();
+                    self.app.inner.presentation_signals.catalog_changed();
                 }
                 self.retry_and_reconcile_for_account(&account.account_id_hex)
                     .await?;
@@ -9326,7 +9349,7 @@ impl AccountManager {
                 })
             }
             .await;
-            self.app.presentation_signals.catalog_changed();
+            self.app.inner.presentation_signals.catalog_changed();
             result
         };
         observed
@@ -9448,7 +9471,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .add_external_signer_account(&public_key)?;
-                self.app.presentation_signals.catalog_changed();
+                self.app.inner.presentation_signals.catalog_changed();
                 let reactivating_existing = account.signed_out;
                 let mut binding = None;
                 let mut readiness = AccountSetupReadiness::Initializing;
@@ -9475,7 +9498,7 @@ impl AccountManager {
                                     .app
                                     .account_home()
                                     .set_account_signed_out(&account.label, false)?;
-                                self.app.presentation_signals.catalog_changed();
+                                self.app.inner.presentation_signals.catalog_changed();
                             }
                             self.app.account_home().set_account_setup_phase(
                                 &account.label,
@@ -9526,7 +9549,7 @@ impl AccountManager {
                                 .app
                                 .account_home()
                                 .set_account_signed_out(&account.label, false)?;
-                            self.app.presentation_signals.catalog_changed();
+                            self.app.inner.presentation_signals.catalog_changed();
                         }
                         self.retry_and_reconcile_for_account(&account.account_id_hex)
                             .await?;
@@ -9622,7 +9645,7 @@ impl AccountManager {
                 }
             }
             .await;
-            self.app.presentation_signals.catalog_changed();
+            self.app.inner.presentation_signals.catalog_changed();
             result
         };
         observed
@@ -9702,7 +9725,7 @@ impl AccountManager {
                     .app
                     .account_home()
                     .set_account_signed_out(&account.label, false)?;
-                self.app.presentation_signals.catalog_changed();
+                self.app.inner.presentation_signals.catalog_changed();
             }
             let key_package_bytes = if request.publish_initial_key_package {
                 Some(
@@ -10279,7 +10302,7 @@ impl AccountManager {
         generated: GeneratedIdentity<'_>,
     ) -> Result<(AccountSummary, Option<NostrAccountImport>), AppError> {
         let result = self.create_nostr_account_from_setup_inner(request, generated);
-        self.app.presentation_signals.catalog_changed();
+        self.app.inner.presentation_signals.catalog_changed();
         result
     }
 
@@ -10437,7 +10460,7 @@ impl AccountManager {
 
     pub async fn shutdown(&self) {
         self.shared.lifecycle().begin_shutdown();
-        #[cfg(feature = "app-performance-telemetry")]
+        #[cfg(any(test, feature = "app-performance-telemetry"))]
         self.shared
             .local_submission_queue
             .lock()
@@ -10623,6 +10646,20 @@ async fn account_worker_response_with_wait<T>(
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(AppError::TransportClosed),
         Err(_) => Err(AppError::AccountWorkerResponseTimedOut),
+    }
+}
+
+/// Run blocking storage work from async code without stalling a Tokio
+/// worker: on a multi-thread runtime its other tasks move to another thread
+/// first (`block_in_place`); a current-thread runtime has none to move, so the
+/// work runs inline, as it did before (mdk#3805). Unlike
+/// [`blocking_app_task`], it finishes inside the caller's poll.
+pub(crate) fn run_blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }
 

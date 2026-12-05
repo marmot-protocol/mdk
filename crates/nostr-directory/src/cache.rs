@@ -1165,16 +1165,20 @@ mod tests {
         let ids = (1..=1000)
             .map(|id| format!("{id:064x}"))
             .collect::<Vec<_>>();
-        cache.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let TraceEvent::Stmt(_, sql) = event
-                    && sql.starts_with("SELECT")
-                {
-                    SELECTS.set(SELECTS.get() + 1);
-                }
-            }),
-        );
+        cache
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("SELECT")
+                    {
+                        SELECTS.set(SELECTS.get() + 1);
+                    }
+                }),
+            )
+            .unwrap();
         for id in &ids {
             assert!(cache.entry(id).unwrap().is_some());
         }
@@ -1184,7 +1188,8 @@ mod tests {
         cache
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         cache
             .lock()
             .unwrap()
@@ -1427,6 +1432,7 @@ mod tests {
                     (2, "0002_public_event_previews".into()),
                     (3, "0003_follow_availability".into()),
                     (4, "0004_follows_created_at".into()),
+                    (5, "0005_public_event_share_reference".into()),
                 ]
             );
             let count: i64 = conn.query_row(
@@ -1440,7 +1446,7 @@ mod tests {
         cache.close().unwrap();
         let key = SqlCipherKey::new("test-key").unwrap();
         let cache = DirectoryCache::open(dir.path().join("directory.sqlite3"), &key).unwrap();
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 4);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
     }
 
     #[test]
@@ -1481,7 +1487,7 @@ mod tests {
             cache.search_graph_follows(&account_id(3)).unwrap(),
             Some(vec![account_id(4)])
         );
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 4);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
     }
 
     #[test]
@@ -1491,7 +1497,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO app_cache_schema_migrations VALUES (5, 'private-name', 0)",
+                "INSERT INTO app_cache_schema_migrations VALUES (6, 'private-name', 0)",
                 [],
             )
             .unwrap();
@@ -1502,15 +1508,15 @@ mod tests {
             DirectoryCache::open(path.clone(), &key),
             Err(DirectoryError::Storage(
                 cgka_traits::storage::StorageError::UnsupportedSchemaVersion {
-                    found: 5,
-                    latest_supported: 4
+                    found: 6,
+                    latest_supported: 5
                 }
             ))
         ));
         let conn = Connection::open(&path).unwrap();
         open_hardened_sqlcipher(&conn, &key, SqlCipherHardening::live_cache()).unwrap();
         conn.execute_batch(
-            "DELETE FROM app_cache_schema_migrations WHERE version = 5;
+            "DELETE FROM app_cache_schema_migrations WHERE version = 6;
             UPDATE app_cache_schema_migrations SET name = 'private-name'",
         )
         .unwrap();
@@ -1570,7 +1576,7 @@ mod tests {
         )
         .unwrap();
         migrations::run_all(&mut conn).unwrap();
-        assert_eq!(migration_rows(&conn).len(), 4);
+        assert_eq!(migration_rows(&conn).len(), 5);
         assert!(!DirectoryCache::table_exists_locked(&conn, "user_directory_records").unwrap());
     }
 
@@ -1862,6 +1868,6 @@ mod tests {
         assert_eq!(entry.follows, vec![bob]);
         assert_eq!(user_count, 1);
         assert!(!legacy_table_exists);
-        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 4);
+        assert_eq!(migration_rows(&cache.lock().unwrap()).len(), 5);
     }
 }

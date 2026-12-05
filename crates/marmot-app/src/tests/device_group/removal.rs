@@ -724,6 +724,7 @@ async fn a_failed_unlink_mark_still_stops_and_is_made_again() {
         .await
         .unwrap();
     laptop_app
+        .inner
         .test_fail_unlink_mark
         .store(true, Ordering::Relaxed);
     let published = published_count(&relay);
@@ -747,6 +748,7 @@ async fn a_failed_unlink_mark_still_stops_and_is_made_again() {
 
     drop(laptop);
     laptop_app
+        .inner
         .test_fail_unlink_mark
         .store(false, Ordering::Relaxed);
     let mut laptop = laptop_app.client("alice").await.unwrap();
@@ -888,6 +890,7 @@ async fn a_client_opened_after_an_unnoted_removal_is_stopped() {
     // Its mark fails as it applies the removal, and the process ends: the
     // engine holds the removal and nothing durable notes it.
     laptop_app
+        .inner
         .test_fail_unlink_mark
         .store(true, Ordering::Relaxed);
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
@@ -945,6 +948,7 @@ async fn an_app_publish_after_an_unnoted_removal_is_refused() {
     // Its mark fails as it applies the removal, and the process ends: the
     // engine holds the removal and nothing durable notes it.
     laptop_app
+        .inner
         .test_fail_unlink_mark
         .store(true, Ordering::Relaxed);
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
@@ -1059,6 +1063,7 @@ async fn a_removal_applied_before_a_restart_unlinks_before_catch_up() {
     // Its mark fails as it applies the removal, and the process ends: the
     // engine holds the removal and nothing durable notes it.
     laptop_app
+        .inner
         .test_fail_unlink_mark
         .store(true, Ordering::Relaxed);
     deliver_new(&mut laptop, &relay, &mut laptop_cursor).await;
@@ -1149,6 +1154,7 @@ async fn removal_arriving_live(fail_unlink_mark: bool) {
         .unwrap()
         .account_id_hex;
     laptop_app
+        .inner
         .test_fail_unlink_mark
         .store(fail_unlink_mark, Ordering::Relaxed);
 
@@ -1172,6 +1178,7 @@ async fn removal_arriving_live(fail_unlink_mark: bool) {
     // Separate apps share no live relay: route the removal in.
     for event in removal {
         laptop_app
+            .inner
             .relay_plane
             .handle_relay_event_for_test(NostrRelayEvent {
                 endpoint: TransportEndpoint("wss://relay.example".to_owned()),
@@ -1894,21 +1901,23 @@ async fn a_device_the_roster_stops_listing_is_cleaned_up_after_by_its_remembered
 /// Deliver what the relay has to `client` and advance its device group's
 /// convergence `passes` times. The device group is hidden, so convergence
 /// runs through the runtime.
-pub(in crate::tests) async fn converge_device_group(
-    client: &mut AppClient,
-    relay: &ScriptedPushRelayClient,
-    cursor: &mut usize,
-    group: &GroupId,
+pub(in crate::tests) fn converge_device_group<'a>(
+    client: &'a mut AppClient,
+    relay: &'a ScriptedPushRelayClient,
+    cursor: &'a mut usize,
+    group: &'a GroupId,
     passes: usize,
-) {
-    deliver_new(client, relay, cursor).await;
-    for _ in 0..passes {
-        let effects = client.runtime.advance_convergence(group).await.unwrap();
-        client
-            .observe_drained_session_events(&effects)
-            .await
-            .unwrap();
-    }
+) -> impl std::future::Future<Output = ()> + 'a {
+    crate::client::boxed(move || async move {
+        deliver_new(client, relay, cursor).await;
+        for _ in 0..passes {
+            let effects = client.runtime.advance_convergence(group).await.unwrap();
+            client
+                .observe_drained_session_events(&effects)
+                .await
+                .unwrap();
+        }
+    })
 }
 
 /// A failed link's undo can take the entry of a device the user decided to
@@ -2126,7 +2135,7 @@ fn key_package_tagged_by(
     else {
         panic!("expected a KeyPackage")
     };
-    let crypto = openmls_rust_crypto::RustCrypto::default();
+    let crypto = cgka_engine::provider::new_crypto();
     let template = template.validate(&crypto, ProtocolVersion::Mls10).unwrap();
     let leaf = template.leaf_node();
     let mut dictionary = leaf

@@ -399,11 +399,11 @@ async fn a_backup_restore_watch_wakes_once_the_status_reads_its_change() {
     });
     let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    app.relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = crate::MarmotRelayPlane::new_with_directory_fetcher_for_test(
         None,
         relay.clone(),
         fetcher.clone(),
-        app.config.allow_loopback_relay_endpoints,
+        app.inner.config.allow_loopback_relay_endpoints,
     );
     let runtime = crate::MarmotAppRuntime::new(app);
     runtime.reconcile_accounts().await.unwrap();
@@ -517,4 +517,421 @@ async fn a_backup_restore_watch_wakes_once_the_status_reads_its_change() {
         lags[lags.len() / 2],
         lags[lags.len() - 1]
     );
+}
+
+/// The live worker reads nothing for a turn that only wakes it, and a plain
+/// message from a peer rebuilds its read state with the account answers
+/// kept (mdk#3805): the publisher's counts, read from the lane with no turn
+/// of the worker, move as each says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_worker_skips_idle_wakes_and_keeps_account_answers_for_a_message() {
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, &url);
+    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.publish_key_package(&bob.label).await.unwrap();
+    let group = runtime
+        .create_group_with_options(
+            &alice.label,
+            "marked reads",
+            std::slice::from_ref(&bob.account_id_hex),
+            AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    timeout(SETTLE, async {
+        loop {
+            runtime.catch_up_accounts().await.unwrap();
+            if app
+                .group(&bob.label, &hex::encode(&group))
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob joins");
+    // Read from the lane's reader: asking the worker would be a turn, and so
+    // a publish, of its own.
+    let counts = runtime
+        .accounts()
+        .worker_lane(&alice.label)
+        .await
+        .unwrap()
+        .read_state
+        .counts();
+
+    // Wait for alice's in-flight Welcome wave and the new group's initial
+    // recovery-runner survey to settle into A, so neither lands concurrently
+    // with the idle wake or Bob's plain message under load.
+    runtime.drain_in_flight_work().await.unwrap();
+    {
+        let group_route = storage_sqlite::TransportReconciliationRoute::Group(
+            hex::decode(
+                &app.group(&alice.label, &hex::encode(&group))
+                    .unwrap()
+                    .expect("alice has the group")
+                    .nostr_routing
+                    .nostr_group_id_hex,
+            )
+            .unwrap()
+            .try_into()
+            .expect("32-byte nostr group id"),
+        );
+        let canonical_relay = transport_nostr::canonical_relay(&url);
+        let alice_storage = app.account_storage(&alice.label).unwrap();
+        timeout(
+            SETTLE,
+            counts.until(|counts| {
+                let storage = alice_storage.app_storage();
+                storage
+                    .recovery_coverage_goal(&group_route)
+                    .unwrap()
+                    .is_some()
+                    && !storage
+                        .recovery_coverage_ranges(&group_route, &canonical_relay)
+                        .unwrap()
+                        .is_empty()
+                    && counts.recovery_surveyed_idle()
+            }),
+        )
+        .await
+        .expect("alice's recovery runner settled the new group");
+    }
+
+    // A device-group wake for another account changes nothing here: once
+    // the worker is idle (its recovery runner, say, done with the new group),
+    // the publish after such a turn, which the worker tags, reads nothing.
+    // Only tagged turns count, so without the wakes this times out.
+    timeout(SETTLE, async {
+        loop {
+            let (skipped, read) = (counts.wake_skipped(), counts.wake_read());
+            app.inner
+                .device_group_wakes
+                .sign_in_nudged(&"ff".repeat(32));
+            counts
+                .until(|counts| counts.wake_skipped() > skipped || counts.wake_read() > read)
+                .await;
+            if counts.wake_skipped() > skipped {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("an idle wake publishes without reading");
+
+    // Bob's message reaches alice's worker: a group-scoped build, the
+    // account answers kept.
+    let (clean, full) = (counts.delivery_account_clean(), counts.delivery_full());
+    runtime
+        .send_message(&bob.label, &group, b"scoped".to_vec())
+        .await
+        .unwrap();
+    timeout(
+        SETTLE,
+        counts.until(|_| {
+            app.messages(&alice.label)
+                .unwrap()
+                .iter()
+                .any(|message| message.plaintext == "scoped")
+        }),
+    )
+    .await
+    .expect("alice receives the message");
+    // The delivery's own publishes keep the account answers (the turn's
+    // recheck lands at the loop top that follows it).
+    timeout(
+        SETTLE,
+        counts.until(|counts| {
+            counts.delivery_account_clean() > clean || counts.delivery_full() > full
+        }),
+    )
+    .await
+    .expect("the message's publish kept the account answers");
+    assert!(
+        counts.delivery_account_clean() > clean && counts.delivery_full() == full,
+        "the plain message delivery publish must keep account answers (clean {} -> {}, full {} -> {})",
+        clean,
+        counts.delivery_account_clean(),
+        full,
+        counts.delivery_full(),
+    );
+    runtime.shutdown().await;
+}
+
+/// Recovery runner turns scope read-state dirtying instead of opening a full
+/// read-state unit on every turn (mdk#3941): bookkeeping (`Bookkeeping`/`Begin`)
+/// and unchanged `Debt` turns skip without full rebuilds, `recovery_catching_up`
+/// and plain `Admit` turns use scoped builds with account answers kept, and a
+/// recovery-changing `Debt` turn (parking an epoch gap) updates `ReadState`
+/// cleanly through the scoped recovery path while live `read_state::oracle`
+/// checks every publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_turns_scope_read_state_dirtying_without_full_rebuilds() {
+    let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
+    let (_relay, url) = crate::tests::limited_relay::mock_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+    let app = MarmotApp::with_relay_and_config(
+        dir.path(),
+        url.clone(),
+        crate::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+    );
+    crate::tests::remember_test_member_inbox(&app, &bob.account_id_hex, &url);
+    let runtime = super::super::super::MarmotAppRuntime::new(app.clone());
+    runtime.reconcile_accounts().await.unwrap();
+    runtime.publish_key_package(&bob.label).await.unwrap();
+    let group = runtime
+        .create_group_with_options(
+            &alice.label,
+            "scoped runner turns",
+            std::slice::from_ref(&bob.account_id_hex),
+            AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    timeout(SETTLE, async {
+        loop {
+            runtime.catch_up_accounts().await.unwrap();
+            if app
+                .group(&bob.label, &hex::encode(&group))
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bob joins");
+
+    // Seed a plain message on the relay so Alice's recovery pass below sweeps,
+    // stages, and exercises `Admit` as well as `Debt`/`Begin`/`Bookkeeping`.
+    runtime
+        .send_message(&bob.label, &group, b"runner-scoped-plain".to_vec())
+        .await
+        .unwrap();
+    timeout(SETTLE, async {
+        loop {
+            if app
+                .messages(&alice.label)
+                .unwrap()
+                .iter()
+                .any(|message| message.plaintext == "runner-scoped-plain")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("alice receives initial message");
+
+    let counts = runtime
+        .accounts()
+        .worker_lane(&alice.label)
+        .await
+        .unwrap()
+        .read_state
+        .counts();
+    runtime.drain_in_flight_work().await.unwrap();
+    let group_route = storage_sqlite::TransportReconciliationRoute::Group(
+        hex::decode(
+            &app.group(&alice.label, &hex::encode(&group))
+                .unwrap()
+                .expect("alice has the group")
+                .nostr_routing
+                .nostr_group_id_hex,
+        )
+        .unwrap()
+        .try_into()
+        .expect("32-byte nostr group id"),
+    );
+    let canonical_relay = transport_nostr::canonical_relay(&url);
+    let alice_storage = app.account_storage(&alice.label).unwrap();
+    timeout(
+        SETTLE,
+        counts.until(|counts| {
+            let storage = alice_storage.app_storage();
+            storage
+                .recovery_coverage_goal(&group_route)
+                .unwrap()
+                .is_some()
+                && !storage
+                    .recovery_coverage_ranges(&group_route, &canonical_relay)
+                    .unwrap()
+                    .is_empty()
+                && counts.recovery_surveyed_idle()
+        }),
+    )
+    .await
+    .expect("alice's initial recovery survey settled");
+
+    let run_pass = || async {
+        let (respond, report) = oneshot::channel();
+        runtime
+            .accounts()
+            .worker_commands(&alice.label)
+            .await
+            .unwrap()
+            .send(AccountWorkerCommand::RecoveryRunnerPassForTest {
+                budget: Duration::from_secs(10),
+                respond,
+            })
+            .await
+            .unwrap();
+        timeout(SETTLE, report)
+            .await
+            .expect("runner pass completes")
+            .unwrap()
+            .expect("worker has a recovery runner")
+    };
+
+    // Part 1: Uncover the group route and run a real runner pass (`Debt` ->
+    // `Begin` -> `Bookkeeping` stage/settle -> `Debt` survey -> `catching_up`
+    // changes). Zero runner turns or `catching_up` events may trigger a
+    // `Scope::All` full rebuild, and bookkeeping/begin/unchanged debt turns
+    // skip without reading. (`catching_up` may either run a scoped build or
+    // coalesce `{route} -> {}` and skip cleanly, so Part 2 below tests the
+    // non-coalescing scoped recovery rebuild deterministically.)
+    let (full_before, skipped_before) = (counts.runner_turn_full(), counts.runner_turn_skipped());
+    alice_storage
+        .app_storage()
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&group_route),
+            crate::unix_now_seconds() - 3_600,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let report = run_pass().await;
+    assert!(
+        report.quanta >= 1,
+        "uncovered route must run at least one sweep quantum"
+    );
+    timeout(
+        SETTLE,
+        counts.until(|counts| {
+            let storage = alice_storage.app_storage();
+            storage.staged_recovery_total().unwrap().events == 0
+                && !storage
+                    .recovery_coverage_ranges(&group_route, &canonical_relay)
+                    .unwrap()
+                    .is_empty()
+                && counts.recovery_surveyed_idle()
+        }),
+    )
+    .await
+    .expect("runner pass settled back to idle");
+    assert_eq!(
+        counts.runner_turn_full(),
+        full_before,
+        "runner turns and catching_up must not trigger Scope::All rebuilds \
+         (runner_turn_full: {full_before} -> {}, runner_turn_skipped: {skipped_before} -> {})",
+        counts.runner_turn_full(),
+        counts.runner_turn_skipped(),
+    );
+    assert!(
+        counts.runner_turn_skipped() > skipped_before,
+        "bookkeeping/begin/unchanged debt turns must skip without reading \
+         (runner_turn_skipped: {skipped_before} -> {})",
+        counts.runner_turn_skipped(),
+    );
+
+    // Part 2: A `Debt` turn that exhausts and parks an epoch gap updates both
+    // `AccountRecoveryStatus` and `GroupRecoveryStatus` in `ReadState` through
+    // the scoped recovery path (zero runner-turn full rebuilds), and live
+    // `read_state::oracle` validates every publish.
+    assert!(
+        runtime
+            .account_recovery_status(&alice.label)
+            .await
+            .unwrap()
+            .notices
+            .is_empty(),
+        "no parked notice before the gap exhausts"
+    );
+    use cgka_traits::GroupStorage as _;
+    let epoch = alice_storage.get_group(&group).unwrap().epoch.0;
+    alice_storage
+        .app_storage()
+        .arm_epoch_backfill_intents(&[storage_sqlite::StoredEpochBackfillIntent {
+            group_id_hex: hex::encode(group.as_slice()),
+            stalled_epoch: epoch,
+        }])
+        .unwrap();
+    let break_after =
+        crate::client::history_recovery::recovery_runner::RecoveryRunnerPolicy::default()
+            .unit
+            .break_after_no_progress;
+    let visit_until = crate::unix_now_seconds();
+    alice_storage
+        .app_storage()
+        .execute_batch_for_test(&format!(
+            "UPDATE account_recovery_epoch_gaps
+             SET in_progress = 1, visits = {break_after}, visit_until_seconds = {visit_until},
+                 next_retry_at_seconds = 0, exhausted = 0, parked_at_ms = NULL;"
+        ))
+        .unwrap();
+    let (full_before_park, scoped_before_park) =
+        (counts.runner_turn_full(), counts.runner_turn_scoped());
+    let _ = run_pass().await;
+    timeout(SETTLE, async {
+        loop {
+            let account_status = runtime.account_recovery_status(&alice.label).await.unwrap();
+            let group_status = runtime
+                .group_recovery_status(&alice.label, &group)
+                .await
+                .unwrap();
+            if !account_status.notices.is_empty()
+                && group_status.history_may_be_incomplete
+                && !group_status.history_notice_ids.is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("parked epoch-gap notice must publish into ReadState");
+    assert_eq!(
+        counts.runner_turn_full(),
+        full_before_park,
+        "parking an epoch gap in a Debt turn must update ReadState via scoped recovery build, \
+         not Scope::All (runner_turn_full: {full_before_park} -> {}, runner_turn_scoped: {scoped_before_park} -> {})",
+        counts.runner_turn_full(),
+        counts.runner_turn_scoped(),
+    );
+    assert!(
+        counts.runner_turn_scoped() > scoped_before_park,
+        "parking an epoch gap must run a scoped recovery build (runner_turn_scoped: {scoped_before_park} -> {})",
+        counts.runner_turn_scoped(),
+    );
+    runtime.shutdown().await;
 }

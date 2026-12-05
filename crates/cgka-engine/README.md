@@ -29,6 +29,9 @@ See [device linking](../cli/README.md#device-linking).
   (`create_group`, `upgrade_group_capabilities`). Inbound `TransportMessage`s become typed `IngestOutcome`s and
   `GroupEvent`s.
 - Stages local group changes publish-before-apply: the caller publishes, then confirms or reports failure.
+- Reads sender Welcome states and deadlines with `stored_outbound_welcome_outcomes`, including for stored groups
+  that are not hydrated, and detached publication holds with `sent_welcome_publish_holds`. Both batch the retained
+  Welcome and origin-commit reads; publication holds still require a live group.
 - Stores inbound payloads as typed raw-transport or peeled-OpenMLS records so peel-deferred messages can be retried
   without polluting convergence replay.
 - Resolves same-epoch forks deterministically through stored-message distributed convergence.
@@ -242,8 +245,8 @@ dispositions.
 messages; at each size Bob makes five self-update commits and each is timed from Alice's ingest until her epoch matches:
 
 ```sh
-cargo test -p cgka-engine --release --test apply_history_cost -- --ignored --nocapture
-APPLY_AGE_COMMITS=6 cargo test -p cgka-engine --release --test apply_history_cost -- --ignored --nocapture
+cargo test -p cgka-engine --release --test engine apply_history_cost:: -- --ignored --nocapture
+APPLY_AGE_COMMITS=6 cargo test -p cgka-engine --release --test engine apply_history_cost:: -- --ignored --nocapture
 ```
 
 `APPLY_AGE_COMMITS=6` ages the history below the five-commit rewind horizon first, the common case for a long-lived

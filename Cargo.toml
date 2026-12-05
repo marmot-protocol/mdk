@@ -22,21 +22,24 @@ members = [
     "crates/marmot-pairing",
     "crates/marmot-observability",
     "crates/marmot-app",
+    "crates/marmot-app/tests",
     "crates/marmot-uniffi",
     "crates/marmot-uniffi-macros",
     "crates/marmot-c",
     "crates/cli",
+    "crates/workspace-hack",
     "integrations/terminal-harness",
     "integrations/claude/marmot",
     "integrations/codex/marmot",
     "integrations/opencode/marmot",
     "integrations/pi/marmot",
     "integrations/goose/marmot",
+    "fuzz",
 ]
 
 [workspace.package]
 edition = "2024"
-version = "0.21.0-dev"
+version = "0.22.0-dev"
 license = "MIT"
 publish = false
 
@@ -46,15 +49,18 @@ jsonschema = { version = "0.56.0", default-features = false }
 # OpenMLS family — exact-pinned to an upstream main commit. It carries the
 # draft-10 last-resort KeyPackage encoding (openmls#2133), the RustCrypto 0.14 /
 # HPKE 0.8 provider (openmls#2249 and #2261; fixes RUSTSEC-2026-0387 and
-# RUSTSEC-2026-0330/0331), and the 0.9.1/0.9.2 security fixes, none of which
+# RUSTSEC-2026-0330/0331), the 0.9.1/0.9.2 security fixes, ML-DSA stack
+# isolation (openmls#2339), explicit libcrux `sys_rng` (openmls#2340), and
+# `libcrux-ecdsa` 0.0.10 (openmls#2343; fixes RUSTSEC-2026-0625), none of which
 # any OpenMLS release has together yet.
 # Keep every companion crate on the same repository commit to prevent source skew.
 # Migration: once an upstream OpenMLS release contains all of them, replace all
-# four git entries together with that release series.
-openmls = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
-openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2" }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
-openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "6100df3fb1d8c3eeab53e349fcbd621f98c44fe2", features = ["extensions-draft"] }
+# five git entries together with that release series.
+openmls = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
+openmls_basic_credential = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1" }
+openmls_libcrux_crypto = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls.git", rev = "5cd48cd6de554068a024dac3f90316deae1cb0a1", features = ["extensions-draft"] }
 tls_codec = "~0.5"
 
 # async
@@ -102,8 +108,12 @@ openssl = { version = "0.10", features = ["vendored"] }
 bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
 async-wsocket = "0.17"
+tokio-happy-eyeballs = "0.1.0"
 tokio-socks = "0.5.2"
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+webpki-roots = "1"
+libcrux-ml-kem = { version = "0.0.11", default-features = false, features = ["mlkem768"] }
 zeroize = "1"
 # Recovery words for backups (mdk#2628 4.4): 12 BIP-39 English words. Already
 # in the lockfile through nostr's NIP-06 support.
@@ -118,7 +128,7 @@ nostr-relay-builder = "0.44"
 # reqwest/rustls stack, so the SDK's record-time histogram API is not needed.
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 prost = "0.14"
-rusqlite = { version = "0.40.1", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }
+rusqlite = { version = "0.41.0", default-features = false, features = ["bundled-sqlcipher-vendored-openssl", "cache", "trace"] }
 tempfile = "3"
 flate2 = "1"
 uuid = { version = "1", features = ["v4"] }
@@ -153,23 +163,43 @@ marmot-app = { path = "crates/marmot-app" }
 marmot-uniffi = { path = "crates/marmot-uniffi" }
 marmot-uniffi-macros = { path = "crates/marmot-uniffi-macros" }
 marmot-terminal-harness = { path = "integrations/terminal-harness" }
+# Generated feature unification (`just workspace-hack`, .config/hakari.toml).
+workspace-hack = { path = "crates/workspace-hack" }
 
 # hax-lib-macros 0.3.7 still declares the unmaintained proc-macro-error2
 # dependency under cfg(hax). Pin the upstream removal until the next hax
 # release contains it, then remove this patch and update the libcrux path.
 [patch.crates-io]
 hax-lib-macros = { git = "https://github.com/cryspen/hax.git", rev = "8f9cb576e58f6cc7e9ed249a7d4439b0f7ed0da7" }
-# libsqlite3-sys 0.38.2 still bundles SQLCipher 4.14.0, whose enhanced
-# memory-security allocator emits one WARN for every mlock failure. Pin the
-# merged 4.17.0 amalgamation until a crates.io release contains that lineage.
-libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "5ae7fdf83085c595fd54f977b3a56ccacabaf16b" }
+# libsqlite3-sys 0.39.1 on crates.io pins sqlcipher-src =419.0.6 (RUSTSEC-2026-0502 /
+# SQLite CVE-2026-119375). Pin the upstream 0.39.1 commit that bumps sqlcipher-src to
+# 420.0.0 (SQLCipher 4.20.0 / SQLite 3.54.1) until rusqlite/openmls advance to >=0.42.
+libsqlite3-sys = { git = "https://github.com/rusqlite/rusqlite.git", rev = "0f1ab7393ae5d62d44a94a5a5107c00b23d4ed58" }
 
-# Dev and test builds keep full debug info for workspace crates and skip it for
-# dependencies, trimming local compile time and target/ size. CI already builds
-# everything with CARGO_PROFILE_{DEV,TEST}_DEBUG=0, so CI artifacts are
-# unchanged. `test` inherits these overrides from `dev`.
+# Dev and test builds give workspace crates line tables only, so panics and
+# backtraces keep file:line. Full variable-level debug info cost a quarter of
+# a cold build's CPU; opt in for a debugger session with
+# CARGO_PROFILE_DEV_DEBUG=full (tests: CARGO_PROFILE_TEST_DEBUG=full).
+# Dependencies get no debug info. CI already builds everything with
+# CARGO_PROFILE_{DEV,TEST}_DEBUG=0, so CI artifacts are unchanged. `test`
+# inherits these settings from `dev`. The Nix dev shell also keeps the DWARF
+# out of linked binaries (`split-debuginfo`, set in flake.nix because
+# Windows' MSVC target accepts only `packed`).
+#
+# Incremental compilation is off: its caches were most of a local target/
+# (marmot-app's alone ran to gigabytes per feature set) while a cold build ran
+# faster without them. CARGO_INCREMENTAL=1 turns it back on for an edit-rebuild
+# loop on one crate.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# Dependencies get no debug info and basic optimization: their code is most of
+# every linked test binary and bindings library, and opt-level 1 shrinks it
+# (and runs tests faster) without lengthening the build.
 [profile.dev.package."*"]
 debug = false
+opt-level = 1
 
 # Build the bundled SQLCipher C code optimized in dev and test builds too. Every
 # test that opens a database replays the migrations, and at -O0 SQLite's own SQL

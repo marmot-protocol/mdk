@@ -34,14 +34,15 @@ pub struct ChatPresentationCheckpoint {
 }
 impl SqliteAppStorage {
     pub fn chat_presentation_checkpoint(&self) -> StorageResult<ChatPresentationCheckpoint> {
-        let conn = self.lock()?;
-        let (generation, bytes): (i64, Option<Vec<u8>>) = conn
-            .query_row(
-                "SELECT generation,state FROM chat_presentation_checkpoint WHERE id=1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .storage()?;
+        let (generation, bytes): (i64, Option<Vec<u8>>) =
+            self.connection.with_read_only(|conn| {
+                conn.query_row(
+                    "SELECT generation,state FROM chat_presentation_checkpoint WHERE id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .storage()
+            })?;
         let state = bytes
             .map(|bytes| {
                 serde_json::from_slice(&bytes)
@@ -173,15 +174,18 @@ impl SqliteAppStorage {
     /// Read at most one bounded page of groups needing legacy row initialization.
     /// A queued group may already have a chat row; initialization also handles upserts.
     pub fn pending_chat_presentation_rows(&self) -> StorageResult<Vec<String>> {
-        let conn = self.lock()?;
-        let mut q = conn.prepare_cached(
-            "SELECT group_id_hex FROM chat_presentation_row_work ORDER BY group_id_hex LIMIT ?1",
-        ).storage()?;
-        q.query_map([CHAT_PRESENTATION_BATCH_LIMIT as i64], |r| {
-            r.get::<_, String>(0)
+        self.connection.with_read_only(|conn| {
+            let mut q = conn
+                .prepare_cached(
+                    "SELECT group_id_hex FROM chat_presentation_row_work ORDER BY group_id_hex LIMIT ?1",
+                )
+                .storage()?;
+            q.query_map([CHAT_PRESENTATION_BATCH_LIMIT as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .storage()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .storage()
         })
-        .storage()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .storage()
     }
 }

@@ -190,7 +190,8 @@ impl MarmotAppRuntime {
         let account_ref = account_ref.to_owned();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let probe = std::sync::Arc::new(
-            app.startup_diagnostics
+            app.inner
+                .startup_diagnostics
                 .observe_pending_open(crate::NativeStartupStage::AttachmentTaskQueued),
         );
         let worker_probe = probe.clone();

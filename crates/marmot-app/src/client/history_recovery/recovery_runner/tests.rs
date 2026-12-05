@@ -32,7 +32,7 @@ use transport_nostr_adapter::sweep::{
     SliceReply, SweepEnd, SweepPolicy, SweepRange, SweepRelay, SweepRoute, UnreachableKind,
 };
 
-use super::admission::{Drained, LiveFence, Stalled, live_fences};
+use super::admission::{Admission, Drained, LiveFence, Stalled};
 use super::policy::{
     RUNNER_BACKOFF_BASE_SECS, RUNNER_PROBE_BASE_SECS, RUNNER_QUANTUM, RUNNER_RECHECK_INTERVAL_SECS,
     RUNNER_REQUEST_TIMEOUT, RUNNER_UNREACHABLE_RETRY_SECS,
@@ -87,11 +87,13 @@ fn required(route: &Route, relays: &[&str]) -> RunnerRoute {
     RunnerRoute {
         route: route.clone(),
         group_id: None,
+        local_epoch: None,
         required: relays.iter().map(|relay| (*relay).to_owned()).collect(),
         best_effort: Vec::new(),
         unrecoverable: false,
         window: false,
         goal_until: None,
+        welcome_floor: None,
     }
 }
 
@@ -185,7 +187,7 @@ impl Account {
     }
 
     /// The unit's last re-check pass finished at `at`, so none falls due for
-    /// six hours: for tests about debt alone. An idle runner still wakes for
+    /// 24 hours: for tests about debt alone. An idle runner still wakes for
     /// it then.
     fn rechecked(&self, route: &Route, relay: &str, at: u64) {
         let revision = self
@@ -282,6 +284,7 @@ struct Clock {
     base: u64,
     start: Instant,
     offset: Arc<AtomicU64>,
+    frozen: bool,
 }
 
 impl Clock {
@@ -293,11 +296,28 @@ impl Clock {
                 .as_secs(),
             start: Instant::now(),
             offset: Arc::new(AtomicU64::new(0)),
+            frozen: false,
+        }
+    }
+
+    /// A deterministic clock that advances only via [`Self::advance`], never
+    /// drifting with wall-clock elapsed seconds.
+    fn frozen(now: u64) -> Self {
+        Self {
+            base: now,
+            start: Instant::now(),
+            offset: Arc::new(AtomicU64::new(0)),
+            frozen: true,
         }
     }
 
     fn now(&self) -> u64 {
-        self.base + self.offset.load(Ordering::SeqCst) + self.start.elapsed().as_secs()
+        let elapsed = if self.frozen {
+            0
+        } else {
+            self.start.elapsed().as_secs()
+        };
+        self.base + self.offset.load(Ordering::SeqCst) + elapsed
     }
 
     fn advance(&self, seconds: u64) {
@@ -592,6 +612,8 @@ struct ModelRelay {
     extra_batch_events: Mutex<Vec<Event>>,
     /// Force `more: true` on the next batched reply.
     force_batch_more: AtomicBool,
+    /// Force a non-rate-limit `CLOSED` on batched replies while set.
+    force_batch_closed: AtomicBool,
 }
 
 impl ModelRelay {
@@ -624,6 +646,7 @@ impl ModelRelay {
             batch_queries: Mutex::new(Vec::new()),
             extra_batch_events: Mutex::new(Vec::new()),
             force_batch_more: AtomicBool::new(false),
+            force_batch_closed: AtomicBool::new(false),
         }
     }
 
@@ -834,6 +857,9 @@ impl ModelRelay {
                 query.since,
                 query.until,
             ));
+        }
+        if self.force_batch_closed.load(Ordering::SeqCst) {
+            return SliceReply::Closed(ClosedReason::from_message("unsupported: multi-#h filter"));
         }
         matching.extend(self.extra_batch_events.lock().unwrap().iter().cloned());
         matching.sort_by_key(|event| (std::cmp::Reverse(event.created_at), event.id));
@@ -1051,9 +1077,9 @@ struct TestHost {
     tails: TailSource,
     /// The live REQs' counts each debt turn reads.
     counts: Mutex<Vec<LiveCount>>,
-    /// Optional routes of groups with actual buffered live frames held behind
+    /// Routes of groups with actual buffered live frames held behind
     /// a fence (simulating `ReplayAdmissionStatus::held_frame_routes`).
-    held_frames: Mutex<Option<BTreeSet<Route>>>,
+    held_frames: Mutex<BTreeSet<Route>>,
     admitted: AdmittedLog,
     /// Events the engine keeps no trace of.
     no_trace: Mutex<BTreeSet<Vec<u8>>>,
@@ -1194,13 +1220,13 @@ impl TestHost {
         *self.counts.lock().unwrap() = counts;
     }
 
-    fn set_held_frames(&self, held_frames: Option<BTreeSet<Route>>) {
+    fn set_held_frames(&self, held_frames: BTreeSet<Route>) {
         *self.held_frames.lock().unwrap() = held_frames;
     }
 
     /// Each fenced group's release point, as one debt turn reads it.
     async fn fences(&self) -> Vec<(Vec<Route>, u64)> {
-        self.debt_turn(live_fences)
+        self.debt_turn(|_, admission| admission.live_fences())
             .await
             .unwrap()
             .unwrap()
@@ -1215,10 +1241,20 @@ impl TestHost {
     }
 
     async fn survey(&self, policy: RecoveryRunnerPolicy) -> Survey {
-        self.debt_turn(move |turn| survey(turn, &policy, &Stalled::default(), None))
-            .await
-            .unwrap()
-            .unwrap()
+        self.debt_turn(move |turn, admission| {
+            let given_up = admission.given_up_groups()?;
+            survey(
+                turn,
+                &policy,
+                &Stalled::default(),
+                admission,
+                &given_up,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     /// The pool's `relay` connects again (or for the first time).
@@ -1277,6 +1313,90 @@ impl TestHost {
         });
         *self.failing_fence.lock().unwrap() = Some(skip);
     }
+
+    async fn run_debt_turn<T, F>(&self, housekeeping: bool, turn: F) -> Option<StorageResult<T>>
+    where
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let now = self.clock.now();
+        if housekeeping {
+            let failing = {
+                let mut failing = self.failing_preparations.lock().unwrap();
+                match &mut *failing {
+                    (0, 0) => false,
+                    (0, turns) => {
+                        *turns -= 1;
+                        true
+                    }
+                    (skip, _) => {
+                        *skip -= 1;
+                        false
+                    }
+                }
+            };
+            let app = if failing {
+                &self.closed.get().expect("a closed database").app
+            } else {
+                &self.app
+            };
+            if let Err(error) = app.arm_due_recovery_probes(now, policy::RUNNER_MAX_BROKEN_PROBES) {
+                return Some(Err(error));
+            }
+        }
+        let tails: Box<dyn LiveTailRead> = match &self.client {
+            Some(client) => client.recovery_runner_live_tails(&self.app, now).await,
+            None => Box::new(self.tails.read()),
+        };
+        let answer = {
+            let routes = self.routes.lock().unwrap().clone();
+            let counts = self.counts.lock().unwrap().clone();
+            let held_frames = self.held_frames.lock().unwrap().clone();
+            let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
+            let debt = DebtTurn {
+                app: &self.app,
+                routes: &routes,
+                now,
+                tails: &*tails,
+                live_counts: &counts,
+                live_held_frames: &held_frames,
+                inbox: INBOX_KEY,
+                audit: &audit,
+                audits: self.audits.load(Ordering::SeqCst),
+                repair_until: None,
+            };
+            let mut admission = Admission::new(&debt);
+            turn(&debt, &mut admission)
+        };
+        let fence_fails = {
+            let mut failing = self.failing_fence.lock().unwrap();
+            match &mut *failing {
+                Some(0) => failing.take().is_some(),
+                Some(skip) => {
+                    *skip -= 1;
+                    false
+                }
+                None => false,
+            }
+        };
+        let answer = match answer {
+            Ok(_) if fence_fails => {
+                let closed = &self.closed.get().expect("a closed database").app;
+                Err(closed
+                    .arm_due_recovery_probes(now, policy::RUNNER_MAX_BROKEN_PROBES)
+                    .expect_err("a closed database fails"))
+            }
+            answer => answer,
+        };
+        self.debt_turns.fetch_add(1, Ordering::SeqCst);
+        self.clock
+            .advance(self.debt_turn_seconds.load(Ordering::SeqCst));
+        let latency = *self.debt_turn_latency.lock().unwrap();
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+        Some(answer)
+    }
 }
 
 #[async_trait]
@@ -1307,79 +1427,18 @@ impl RunnerHost for TestHost {
 
     async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
     where
-        F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        let now = self.clock.now();
-        let failing = {
-            let mut failing = self.failing_preparations.lock().unwrap();
-            match &mut *failing {
-                (0, 0) => false,
-                (0, turns) => {
-                    *turns -= 1;
-                    true
-                }
-                (skip, _) => {
-                    *skip -= 1;
-                    false
-                }
-            }
-        };
-        let app = if failing {
-            &self.closed.get().expect("a closed database").app
-        } else {
-            &self.app
-        };
-        if let Err(error) = app.arm_due_recovery_probes(now) {
-            return Some(Err(error));
-        }
-        let tails: Box<dyn LiveTailRead> = match &self.client {
-            Some(client) => client.recovery_runner_live_tails(&self.app, now).await,
-            None => Box::new(self.tails.read()),
-        };
-        let routes = self.routes.lock().unwrap().clone();
-        let counts = self.counts.lock().unwrap().clone();
-        let held_frames = self.held_frames.lock().unwrap().clone();
-        let audit = |group: Option<&[u8]>, kind| self.record_audit(group, kind);
-        let answer = turn(&DebtTurn {
-            app: &self.app,
-            routes: &routes,
-            now,
-            tails: &*tails,
-            live_counts: &counts,
-            live_held_frames: held_frames.as_ref(),
-            inbox: INBOX_KEY,
-            audit: &audit,
-            audits: self.audits.load(Ordering::SeqCst),
-        });
-        let fence_fails = {
-            let mut failing = self.failing_fence.lock().unwrap();
-            match &mut *failing {
-                Some(0) => failing.take().is_some(),
-                Some(skip) => {
-                    *skip -= 1;
-                    false
-                }
-                None => false,
-            }
-        };
-        let answer = match answer {
-            Ok(_) if fence_fails => {
-                let closed = &self.closed.get().expect("a closed database").app;
-                Err(closed
-                    .arm_due_recovery_probes(now)
-                    .expect_err("a closed database fails"))
-            }
-            answer => answer,
-        };
-        self.debt_turns.fetch_add(1, Ordering::SeqCst);
-        self.clock
-            .advance(self.debt_turn_seconds.load(Ordering::SeqCst));
-        let latency = *self.debt_turn_latency.lock().unwrap();
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
-        }
-        Some(answer)
+        self.run_debt_turn(true, turn).await
+    }
+
+    async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+    where
+        F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.run_debt_turn(false, turn).await
     }
 
     async fn relay_caps(&self, relay: &str) -> Option<RelayCaps> {
@@ -3228,6 +3287,8 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         first_until: owed_seconds.saturating_sub(1),
         last_served_at: None,
         due_at: 0,
+        route_demoted: false,
+        route_due_at: 0,
         relay_unreachable_streak: 0,
         relay_cooldown: None,
         relay_observed_cap: None,
@@ -3243,6 +3304,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         answers: 1,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes: 0,
         newly_covered_seconds: HOUR,
         proved_seconds: HOUR,
         proved_events: 0,
@@ -3267,7 +3329,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         rechecks: Vec::new(),
         paused_until: None,
         fenced: BTreeSet::new(),
-        held_frames: None,
+        held_frames: BTreeSet::new(),
         window: BTreeSet::new(),
         catching_up: BTreeSet::new(),
         probe_due: None,
@@ -3281,6 +3343,7 @@ fn recovery_runner_sizes_a_route_last_seen_empty_by_its_span() {
         &PriorityHints::default(),
         0,
         true,
+        &BTreeSet::new(),
         &BTreeSet::new(),
         1,
         1,
@@ -3866,9 +3929,23 @@ fn recovery_runner_policy_holds_the_starting_values() {
     assert_eq!(
         (
             policy.unit.probe_base_seconds,
-            policy.unit.probe_cap_seconds
+            policy.unit.probe_cap_seconds,
+            policy.unit.max_broken_probes,
         ),
-        (HOUR, 24 * HOUR)
+        (HOUR, 24 * HOUR, 10)
+    );
+    assert_eq!(
+        (
+            policy.unit.slow_route_demote_streak,
+            policy.unit.slow_route_backoff_streak,
+            policy.unit.slow_route_backoff_base_seconds,
+            policy.unit.slow_route_backoff_cap_seconds,
+            policy.slow_route_low_yield_bytes,
+            policy.slow_route_low_yield_max_new_seconds,
+            policy.unit.max_route_attempts_per_hour,
+            policy.unit.max_route_event_bytes_per_hour,
+        ),
+        (2, 4, 30, 30 * 60, 1024 * 1024, 60, 600, 128 * 1024 * 1024)
     );
     assert_eq!(
         (
@@ -3895,6 +3972,9 @@ fn recovery_runner_policy_holds_the_starting_values() {
     );
     assert_eq!(policy.admission_per_turn, 16);
     assert_eq!(policy.fences_per_unit, 8);
+    assert_eq!(policy.unit.recheck_interval_seconds, 24 * HOUR);
+    assert_eq!(policy.unit.recheck_after_cooldown_seconds, HOUR);
+    assert_eq!(policy.unit.recheck_cooldown_skew_seconds, 15 * 60);
     let holds = (1..=8)
         .map(|failures| policy.local_failure_backoff_seconds(failures))
         .collect::<Vec<_>>();
@@ -3976,7 +4056,11 @@ async fn recovery_runner_admits_nothing_newer_ahead_of_a_laggards_older_commit()
     assert!(!early.is_empty());
     assert!(early.iter().all(|(at, _)| *at <= reached));
 
-    run_until_idle(&mut runner, 20).await;
+    // B takes six healthy progressing 10-minute deadline-reached quanta to
+    // cover the full hour: progressing deadline quanta demote behind smaller
+    // groups without inserting sleep backoff, so the loop drains continuously
+    // with zero clock jumps.
+    while matches!(runner.step().await, Step::Ran(_) | Step::Raced) {}
     let behind = host.behind.lock().unwrap().clone();
     assert!(
         behind
@@ -4393,8 +4477,9 @@ async fn recovery_runner_fetches_only_held_groups_in_a_wake_collection_process()
         since,
         oldest_seen: Some(oldest),
     }]);
+    host.set_held_frames(BTreeSet::from([held.clone()]));
     let policy = RecoveryRunnerPolicy {
-        fetches_unasked: false,
+        wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
     };
     let (mut runner, _handle) = runner(&host, policy);
@@ -5242,6 +5327,8 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
         first_until: t0 - 1,
         last_served_at: None,
         due_at: 0,
+        route_demoted: false,
+        route_due_at: 0,
         relay_unreachable_streak: 0,
         relay_cooldown: None,
         relay_observed_cap: None,
@@ -5250,9 +5337,10 @@ async fn recovery_runner_suspends_an_unrecoverable_groups_route() {
     };
     let policy = test_policy();
     assert!(
-        host.debt_turn(move |turn| {
+        host.debt_turn(move |turn, admission| {
             select::begin_batch(
                 turn,
+                admission,
                 &candidate,
                 &[],
                 Some(caps(500, true)),
@@ -6084,6 +6172,98 @@ async fn recovery_runner_batch_saturated_reply_never_certifies_and_falls_back_pe
     assert!(open.is_empty());
 }
 
+/// When one busy group saturates a multi-`#h` batch reply, only the busy
+/// route(s) that contributed events are excluded from batching for the
+/// cooldown — quiet groups on the same relay keep batching together instead of
+/// falling back to 1-by-1 per-route sweeps. By contrast, a relay-level
+/// non-rate-limit `CLOSED` rejection still suppresses batching relay-wide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_saturation_excludes_only_busy_routes_so_quiet_groups_keep_batching()
+{
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let floor = t0 - HOUR;
+    let busy = group(1);
+    let quiet: Vec<Route> = (2..=9u8).map(group).collect();
+    // Only `busy` has events (5 >= cap 4), so the first batch saturates due
+    // solely to `busy`; all 8 quiet groups contribute 0 events.
+    let busy_events: Vec<Event> = (0..5u64)
+        .map(|i| event([1; 32], floor + 100 + i * 60))
+        .collect();
+    let relay = ModelRelay::new(RELAY, caps(4, false))
+        .with_events(busy_events)
+        .with_group_batching()
+        .build();
+    let mut routes = vec![required(&busy, &[RELAY])];
+    routes.extend(quiet.iter().map(|r| required(r, &[RELAY])));
+    let host = TestHost::new(&account, &clock, routes, &[&relay]);
+    account.goal(&busy, floor);
+    host.tails.stand(&busy, RELAY, t0);
+    for r in &quiet {
+        account.goal(r, floor);
+        host.tails.stand(r, RELAY, t0);
+    }
+
+    let (mut runner, _handle) = runner(&host, test_policy());
+
+    // Step 1: batch containing [busy, quiet...] saturates on `busy`'s events
+    // and falls back to per-route sweep for `busy`.
+    let step1 = ran(runner.step().await);
+    assert_eq!(step1.key.route, busy);
+    assert_eq!(step1.outcome, Outcome::Advanced);
+    assert_eq!(relay.batch_queries().len(), 1);
+    let per_route_after_busy = relay.queries().len();
+    assert!(per_route_after_busy >= 1);
+
+    // Step 2: the 8 quiet groups must still batch together into ONE multi-#h
+    // batch REQ rather than falling back to 8 individual per-route sweeps.
+    let step2 = ran(runner.step().await);
+    assert_eq!(step2.outcome, Outcome::Advanced);
+    assert_eq!(
+        relay.batch_queries().len(),
+        2,
+        "quiet groups on the same relay must continue batching after a busy group saturates"
+    );
+    assert_eq!(
+        relay.batch_queries()[1].nostr_group_ids.len(),
+        quiet.len(),
+        "all 8 quiet groups must ride in one batched REQ"
+    );
+    assert_eq!(
+        relay.queries().len(),
+        per_route_after_busy,
+        "quiet groups must settle via the batch with zero per-route fallback sweeps"
+    );
+    for r in &quiet {
+        assert!(account.debt(r, RELAY, t0 - 1).is_empty());
+    }
+
+    // Contrast: a relay-level non-rate-limit CLOSED on a batch suppresses
+    // batching for the whole relay until the cooldown expires.
+    clock.advance(60);
+    let t1 = clock.now();
+    for r in &quiet[..4] {
+        host.tails.stand(r, RELAY, t1);
+    }
+    relay.force_batch_closed.store(true, Ordering::SeqCst);
+    let batches_before_closed = relay.batch_queries().len();
+    let step_closed = ran(runner.step().await);
+    assert_eq!(step_closed.outcome, Outcome::Advanced);
+    assert_eq!(
+        relay.batch_queries().len(),
+        batches_before_closed + 1,
+        "first attempt observes relay CLOSED"
+    );
+    let remaining = run_until_idle(&mut runner, 6).await;
+    assert_eq!(remaining.len(), 3);
+    assert_eq!(
+        relay.batch_queries().len(),
+        batches_before_closed + 1,
+        "relay-level CLOSED must suppress batching across all routes on the relay"
+    );
+}
+
 /// An uncover or released receipt arriving while a batched quiet-sweep REQ is
 /// in flight (past its pre-I/O `mark`) NEVER falsely certifies the uncovered
 /// seconds, while unaffected seconds/routes settle cleanly.
@@ -6566,6 +6746,184 @@ async fn recovery_runner_batch_unreachable_increments_streak_once_and_refunds_pe
     }
 }
 
+/// If a route fails locally inside `BatchExecution::Proven`'s per-route
+/// `stage_and_settle_batch_route`, it must follow the same `OpenAttempts`
+/// contract as `settle_single_debt` and `run_recheck`: its attempt stays open
+/// (and keeps its rolling-hour charge until stop or next begin, certifying zero
+/// seconds) while sibling routes settle cleanly, clear `OpenAttempts`, and
+/// inherit the batch's `fetched_bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_runner_batch_partial_settle_fault_keeps_failing_route_open_and_settles_siblings()
+{
+    let route_hex = |byte: u8| hex::encode([byte; 32]);
+
+    // Phase 1: sibling route g2 fails on coverage write; g1 and g3 settle cleanly
+    // while g2 stays tracked in OpenAttempts and keeps its attempt charge until
+    // runner stop or retry.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        let floor = t0 - HOUR;
+        let (g1, g2, g3) = (group(1), group(2), group(3));
+        let ev1 = event([1; 32], floor + 120);
+        let ev2 = event([2; 32], floor + 240);
+        let expected_batch_bytes = (ev1.as_json().len() + ev2.as_json().len()) as u64;
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![ev1, ev2])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![
+                required(&g1, &[RELAY]),
+                required(&g2, &[RELAY]),
+                required(&g3, &[RELAY]),
+            ],
+            &[&relay],
+        );
+        for route in [&g1, &g2, &g3] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+        let faults = account.fault_connection();
+        faults
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_g2_coverage BEFORE INSERT ON account_recovery_coverage
+                 WHEN NEW.route_id = x'{}'
+                 BEGIN SELECT RAISE(ABORT, 'injected g2 coverage fault'); END;",
+                route_hex(2)
+            ))
+            .unwrap();
+
+        let (mut runner, _handle) = runner(&host, test_policy());
+        let open = runner.open_attempts();
+        let summary = ran(runner.step().await);
+
+        assert_eq!(summary.key.route, g1);
+        assert_eq!(summary.outcome, Outcome::Advanced);
+        assert_eq!(summary.quanta, 3);
+        assert_eq!(summary.advanced, 2);
+        assert_eq!(relay.batch_queries().len(), 1);
+        assert!(relay.queries().is_empty());
+        assert!(account.debt(&g1, RELAY, t0 - 1).is_empty());
+        assert!(account.debt(&g3, RELAY, t0 - 1).is_empty());
+        assert_eq!(
+            account.debt(&g2, RELAY, t0 - 1),
+            vec![range(floor, t0 - 1)],
+            "failing route g2 must certify zero seconds"
+        );
+        assert!(!open.contains(&unit_key(&g1, RELAY)));
+        assert!(!open.contains(&unit_key(&g3, RELAY)));
+        assert!(
+            open.contains(&unit_key(&g2, RELAY)),
+            "failed batch settle must keep g2 open in OpenAttempts like single-route settles"
+        );
+        let usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(
+            usage.attempts, 3,
+            "failed settle retains its rolling-hour attempt charge so repeated local faults still trip the breaker"
+        );
+        assert_eq!(
+            usage.event_bytes, expected_batch_bytes,
+            "batch fetched bytes must preserve the exact single total even when sibling g2 fails"
+        );
+
+        // Once the fault clears and local backoff elapses, g2's next begin
+        // replaces its open attempt and certifies cleanly.
+        faults
+            .execute_batch("DROP TRIGGER fail_g2_coverage;")
+            .unwrap();
+        clock.advance(test_policy().local_failure_backoff_seconds(1));
+        let retry = ran(runner.step().await);
+        assert_eq!(
+            (retry.key.route, retry.outcome),
+            (g2.clone(), Outcome::Advanced)
+        );
+        assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
+        assert!(open.is_empty());
+        assert_eq!(
+            account
+                .app
+                .recovery_account_usage(clock.now())
+                .unwrap()
+                .attempts,
+            4
+        );
+    }
+
+    // Phase 2: primary route g1 fails on coverage write; g1 stays open for
+    // stop-time refund while sibling g2 settles and inherits `remaining_bytes`.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        let floor = t0 - HOUR;
+        let (g1, g2) = (group(1), group(2));
+        let ev2 = event([2; 32], floor + 180);
+        let expected_batch_bytes = ev2.as_json().len() as u64;
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![ev2])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![required(&g1, &[RELAY]), required(&g2, &[RELAY])],
+            &[&relay],
+        );
+        for route in [&g1, &g2] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+        let faults = account.fault_connection();
+        faults
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_g1_coverage BEFORE INSERT ON account_recovery_coverage
+                 WHEN NEW.route_id = x'{}'
+                 BEGIN SELECT RAISE(ABORT, 'injected g1 coverage fault'); END;",
+                route_hex(1)
+            ))
+            .unwrap();
+
+        let (mut runner, _handle) = runner(&host, test_policy());
+        let open = runner.open_attempts();
+        let summary = ran(runner.step().await);
+
+        assert_eq!(summary.key.route, g1);
+        assert_eq!(summary.outcome, Outcome::LocalFailure);
+        assert_eq!(summary.quanta, 2);
+        assert_eq!(summary.advanced, 1);
+        assert_eq!(account.debt(&g1, RELAY, t0 - 1), vec![range(floor, t0 - 1)]);
+        assert!(account.debt(&g2, RELAY, t0 - 1).is_empty());
+        assert!(open.contains(&unit_key(&g1, RELAY)));
+        assert!(!open.contains(&unit_key(&g2, RELAY)));
+        let usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(usage.attempts, 2);
+        assert_eq!(
+            usage.event_bytes, expected_batch_bytes,
+            "batch fetched bytes must preserve the exact single total when primary g1 fails"
+        );
+
+        // Stop-time refund reclaims g1's open attempt once storage recovers.
+        faults
+            .execute_batch("DROP TRIGGER fail_g1_coverage;")
+            .unwrap();
+        open.refund(&account.app, &test_policy().unit, clock.now());
+        assert!(open.is_empty());
+        assert_eq!(
+            account
+                .app
+                .recovery_account_usage(clock.now())
+                .unwrap()
+                .attempts,
+            1,
+            "stop-time refund must reclaim g1's open attempt charge"
+        );
+    }
+}
+
 /// If a relay reconnect already armed a cooldown probe before a subsequent
 /// `ConnectivityRestored` signal arrives, `ConnectivityRestored` must preserve
 /// that armed-but-unspent probe grant instead of clearing it.
@@ -6749,7 +7107,9 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
 
         async fn debt_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
         where
-            F: FnOnce(&DebtTurn<'_>) -> StorageResult<T> + Send + 'static,
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
             T: Send + 'static,
         {
             let (tx, rx) = oneshot::channel();
@@ -6757,6 +7117,26 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
             self.turns
                 .send(Box::pin(async move {
                     if let Some(value) = inner.debt_turn(turn).await {
+                        let _ = tx.send(value);
+                    }
+                }))
+                .await
+                .ok()?;
+            rx.await.ok()
+        }
+
+        async fn begin_turn<T, F>(&self, turn: F) -> Option<StorageResult<T>>
+        where
+            F: for<'a> FnOnce(&DebtTurn<'a>, &mut Admission<'a>) -> StorageResult<T>
+                + Send
+                + 'static,
+            T: Send + 'static,
+        {
+            let (tx, rx) = oneshot::channel();
+            let inner = Arc::clone(&self.inner);
+            self.turns
+                .send(Box::pin(async move {
+                    if let Some(value) = inner.begin_turn(turn).await {
                         let _ = tx.send(value);
                     }
                 }))
@@ -6872,7 +7252,7 @@ async fn recovery_runner_concurrent_lanes_do_not_deadlock_on_bounded_turn_channe
     worker.abort();
 }
 
-/// In a wake-collection (`CursorPersistence::Frozen`, `fetches_unasked = false`)
+/// In a wake-collection (`CursorPersistence::Frozen`, `WakeScope::HeldFramesOnly`)
 /// process where a batched live REQ arms fences across many groups, the runner
 /// must fetch ONLY groups that actually have buffered live frames held behind
 /// a fence (plus any retained prior routes sharing that group's frontier),
@@ -6917,13 +7297,14 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
         oldest_seen: Some(oldest),
     }]);
     let policy = RecoveryRunnerPolicy {
-        fetches_unasked: false,
+        wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
     };
 
     // 1) When the adapter holds ZERO live frames behind the batched fence, a
-    // Frozen wake must issue zero recovery REQs.
-    host.set_held_frames(Some(BTreeSet::new()));
+    // Frozen wake must issue zero recovery REQs (default empty held_frames
+    // fails closed without falling back to `survey.fenced`).
+    host.set_held_frames(BTreeSet::new());
     let (mut runner, _handle) = runner(&host, policy);
     assert!(run_until_idle(&mut runner, 10).await.is_empty());
     assert_eq!(relay.requests(), 0);
@@ -6931,7 +7312,7 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
     // 2) Once group 1 actually has a buffered live frame held behind the fence,
     // ONLY group 1 (and its retained route sharing the group frontier) is
     // fetched; quiet groups g2 and g3 remain untouched.
-    host.set_held_frames(Some(BTreeSet::from([g1.clone()])));
+    host.set_held_frames(BTreeSet::from([g1.clone()]));
     let outcomes = run_until_idle(&mut runner, 20).await;
     assert!(!outcomes.is_empty());
     assert!(account.debt(&g1, RELAY, requested - 1).is_empty());
@@ -6946,7 +7327,7 @@ async fn recovery_runner_frozen_batched_live_req_fetches_only_groups_with_held_l
     );
 }
 
-/// A wake-collection (`CursorPersistence::Frozen`, `fetches_unasked = false`)
+/// A wake-collection (`CursorPersistence::Frozen`, `WakeScope::HeldFramesOnly`)
 /// process must not open or advance background epoch-gap visits during short
 /// notification wakes, while an explicit repair remains allowed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6975,10 +7356,10 @@ async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
         .unwrap();
 
     let policy = RecoveryRunnerPolicy {
-        fetches_unasked: false,
+        wake_scope: WakeScope::HeldFramesOnly,
         ..test_policy()
     };
-    host.set_held_frames(Some(BTreeSet::new()));
+    host.set_held_frames(BTreeSet::new());
     let (mut runner, _handle) = runner(&host, policy);
     assert!(run_until_idle(&mut runner, 10).await.is_empty());
     assert_eq!(
@@ -6991,7 +7372,7 @@ async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
     assert_eq!(gaps[0].visits, 0);
     assert!(!gaps[0].in_progress);
 
-    // Explicit full-history repair under Frozen (`fetches_unasked = false`)
+    // Explicit full-history repair under Frozen (`WakeScope::HeldFramesOnly`)
     // remains allowed and opens/advances the epoch-gap visit.
     let end = runner
         .repair(&PassBound::within(Duration::from_secs(60)))
@@ -7001,5 +7382,779 @@ async fn recovery_runner_frozen_skips_background_epoch_gap_visits() {
     assert!(
         gaps[0].visits >= 1,
         "explicit repair under Frozen must still advance epoch-gap visits"
+    );
+}
+
+/// A slow `DeadlineReached` group (even when `newly_covered_seconds > 0`)
+/// demotes behind healthy groups after 2 slow quanta, stays excluded from
+/// quiet-sweep batching, caps to at most 1 concurrent relay lane across 3
+/// relays while 2 healthy groups finish unhindered on the remaining lanes, and
+/// enters durable exponential backoff after 4 slow quanta; `Inbox` is exempt.
+#[tokio::test(start_paused = true)]
+async fn slow_deadline_group_demotes_behind_healthy_groups_and_caps_to_one_lane() {
+    const THIRD_RELAY: &str = "wss://c.example";
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let slow_route = group(1);
+    let healthy_1 = group(2);
+    let healthy_2 = group(3);
+    let slow_group_id = vec![1u8; 16];
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .with_group_batching()
+        .build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .with_group_batching()
+        .build();
+    let relay_c = ModelRelay::new(THIRD_RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .with_group_batching()
+        .build();
+
+    let mut slow_runner_route = required(&slow_route, &[RELAY, OTHER_RELAY, THIRD_RELAY]);
+    slow_runner_route.group_id = Some(slow_group_id.clone());
+
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![slow_runner_route.clone()],
+        &[&relay_a, &relay_b, &relay_c],
+    );
+    // `slow_route` owes 1 hour with fixed 60s slices: each 1s quantum proves
+    // two 400ms slices (`newly_covered_seconds == 120 > 0`, `Outcome::Advanced`)
+    // and then hits `SweepEnd::DeadlineReached` on the 3rd slice.
+    account.goal(&slow_route, t0 - HOUR);
+    for relay in [RELAY, OTHER_RELAY, THIRD_RELAY] {
+        host.tails.stand(&slow_route, relay, t0);
+    }
+
+    let mut policy = test_policy();
+    policy.quantum = Duration::from_secs(1);
+    policy.request_timeout = Duration::from_millis(800);
+    policy.max_concurrent_relay_lanes = 3;
+    policy.sweep.initial_delta = 60;
+    policy.sweep.max_delta = 60;
+
+    // 1. Two slow `DeadlineReached` quanta (both `Outcome::Advanced` with
+    //    `newly_covered_seconds > 0`) demote `slow_route` without starting
+    //    backoff yet.
+    let (mut owner, _handle) = runner(&host, policy);
+    for expected_streak in 1..=2 {
+        let ran_unit = ran(owner.step().await);
+        assert_eq!(ran_unit.key.route, slow_route);
+        assert_eq!(
+            ran_unit.outcome,
+            Outcome::Advanced,
+            "slow crawl still advances coverage before hitting deadline"
+        );
+        let sched = account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(sched.pacing.slow_streak, expected_streak);
+        assert_eq!(sched.pacing.backoff_step, 0);
+        assert_eq!(sched.pacing.next_attempt_at_seconds, 0);
+    }
+    assert!(
+        account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap()
+            .is_demoted(&policy.unit),
+        "2 consecutive slow DeadlineReached quanta must demote the route"
+    );
+
+    // 2. Healthy sibling groups strictly outrank the demoted group on a shared
+    //    relay AND the demoted group is excluded from quiet-sweep `batch_peers`.
+    account.goal(&healthy_1, t0 - 30);
+    account.goal(&healthy_2, t0 - 30);
+    host.tails.stand(&healthy_1, RELAY, t0);
+    host.tails.stand(&healthy_1, OTHER_RELAY, t0);
+    host.tails.stand(&healthy_2, RELAY, t0);
+    host.tails.stand(&healthy_2, THIRD_RELAY, t0);
+
+    let mut h1_route = required(&healthy_1, &[RELAY, OTHER_RELAY]);
+    h1_route.group_id = Some(vec![2u8; 16]);
+    let mut h2_route = required(&healthy_2, &[RELAY, THIRD_RELAY]);
+    h2_route.group_id = Some(vec![3u8; 16]);
+    *host.routes.lock().unwrap() = vec![
+        slow_runner_route.clone(),
+        h1_route.clone(),
+        h2_route.clone(),
+    ];
+
+    {
+        let surveyed = host.survey(policy).await;
+        let mut memory = select::Memory::default();
+        let PickMany::Units { units, .. } = select::pick_many(
+            surveyed,
+            &mut memory,
+            &PriorityHints::default(),
+            clock.now(),
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            1,
+            policy.max_quiet_sweep_batch_routes,
+        ) else {
+            panic!("expected eligible units");
+        };
+        assert_eq!(units.len(), 1);
+        assert_ne!(
+            units[0].primary.key.route, slow_route,
+            "healthy groups (class 3) must run ahead of demoted slow group (class 4)"
+        );
+        assert!(
+            units[0]
+                .batch_peers
+                .iter()
+                .all(|peer| peer.key.route != slow_route),
+            "demoted slow group must be excluded from quiet-sweep batch_peers"
+        );
+    }
+
+    // 3. Multi-lane 1-lane cap: with all 3 relays gated and ONLY `slow_route`
+    //    present, the spawned runner with `max_concurrent_relay_lanes = 3`
+    //    must hold at most 1 concurrent lane for the demoted group; then adding
+    //    the 2 healthy groups on the other 2 relays lets them finish unhindered
+    //    while `slow_route` remains held in lane 1.
+    *host.routes.lock().unwrap() = vec![slow_runner_route.clone()];
+    relay_a.gate.hold_from(0);
+    relay_b.gate.hold_from(0);
+    relay_c.gate.hold_from(0);
+
+    let credits = recovery_credits::private_recovery_credit_pool_for_test();
+    let mut lane_policy = policy;
+    lane_policy.quantum = Duration::from_secs(60);
+    lane_policy.request_timeout = Duration::from_secs(30);
+    let (bg_runner, bg_handle) =
+        RecoveryRunner::new(Arc::clone(&host), lane_policy, Arc::clone(&credits));
+    let bg_task = bg_runner.spawn();
+
+    for _ in 0..64 {
+        if relay_a.gate.waiting() + relay_b.gate.waiting() + relay_c.gate.waiting() >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        relay_a.gate.waiting() + relay_b.gate.waiting() + relay_c.gate.waiting(),
+        1,
+        "demoted slow group must be capped to at most 1 concurrent relay lane across 3 relays"
+    );
+    // `relay_c` is furthest behind (`position == t0 - HOUR`) because steps 1-2
+    // advanced `relay_a` and `relay_b`, so `relay_c` holds the single allowed lane.
+    assert_eq!(
+        relay_c.gate.waiting(),
+        1,
+        "furthest-behind relay should hold the demoted group's single lane"
+    );
+
+    // Open relays A and B and expose the 2 healthy groups there while relay C
+    // keeps `slow_route` pinned in lane 1: both healthy groups must finish.
+    let mut h1_a = required(&healthy_1, &[RELAY]);
+    h1_a.group_id = Some(vec![2u8; 16]);
+    let mut h2_b = required(&healthy_2, &[OTHER_RELAY]);
+    h2_b.group_id = Some(vec![3u8; 16]);
+    host.tails.stand(&healthy_2, OTHER_RELAY, t0);
+    *host.routes.lock().unwrap() = vec![slow_runner_route.clone(), h1_a, h2_b];
+    relay_a.gate.open();
+    relay_b.gate.open();
+    bg_handle.bump();
+
+    for _ in 0..64 {
+        if account.debt(&healthy_1, RELAY, t0 - 1).is_empty()
+            && account.debt(&healthy_2, OTHER_RELAY, t0 - 1).is_empty()
+        {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        relay_c.gate.waiting(),
+        1,
+        "slow group must still be held in its single lane on relay C"
+    );
+    assert!(
+        account.debt(&healthy_1, RELAY, t0 - 1).is_empty(),
+        "healthy group 1 must finish unhindered on relay A"
+    );
+    assert!(
+        account.debt(&healthy_2, OTHER_RELAY, t0 - 1).is_empty(),
+        "healthy group 2 must finish unhindered on relay B"
+    );
+
+    relay_c.gate.open();
+    bg_handle.shutdown();
+    bg_task.await.unwrap();
+
+    // 4a. Healthy progressing `DeadlineReached` quanta keep `slow_route`
+    //     demoted at streak >= 4 WITHOUT engaging sleep backoff, so a busy
+    //     group drains continuously when nothing else is waiting.
+    *host.routes.lock().unwrap() = vec![slow_runner_route.clone()];
+    account.app.rearm_all_recovery_units().unwrap();
+    let (mut owner2, _handle2) = runner(&host, policy);
+    for expected_streak in 1..=4 {
+        let ran_unit = ran(owner2.step().await);
+        assert_eq!(ran_unit.key.route, slow_route);
+        assert_eq!(ran_unit.outcome, Outcome::Advanced);
+        let sched = account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(sched.pacing.slow_streak, expected_streak);
+        assert_eq!(
+            sched.pacing.backoff_step, 0,
+            "progressing DeadlineReached quanta must demote without imposing sleep backoff"
+        );
+        assert_eq!(sched.pacing.next_attempt_at_seconds, 0);
+    }
+    assert!(
+        account
+            .app
+            .recovery_route_schedule(&slow_route, &policy.unit, clock.now())
+            .unwrap()
+            .is_demoted(&policy.unit)
+    );
+    // Step 5 runs immediately with zero sleep backoff while idle.
+    let step5 = ran(owner2.step().await);
+    assert_eq!(step5.key.route, slow_route);
+    assert_eq!(step5.outcome, Outcome::Advanced);
+
+    // 4b. True low-yield quanta (`fetched_bytes >= slow_route_low_yield_bytes`
+    //     with `< slow_route_low_yield_max_new_seconds` covered) engage
+    //     durable exponential route backoff once `slow_streak >= 4`, AND
+    //     opening the group's conversation window (`route.window = true`)
+    //     immediately bypasses that route backoff.
+    let low_yield_route = group(4);
+    let low_yield_relay = ModelRelay::new(RELAY, caps(500, false))
+        .reading_before_reply(2_048)
+        .build();
+    let low_yield_account = super::tests::account();
+    let low_yield_floor = t0 - 300;
+    low_yield_account.goal(&low_yield_route, low_yield_floor);
+    let mut low_yield_runner_route = required(&low_yield_route, &[RELAY]);
+    low_yield_runner_route.group_id = Some(vec![4u8; 16]);
+    let low_yield_host = TestHost::new(
+        &low_yield_account,
+        &clock,
+        vec![low_yield_runner_route.clone()],
+        &[&low_yield_relay],
+    );
+    low_yield_host.tails.stand(&low_yield_route, RELAY, t0);
+    let mut low_yield_policy = policy;
+    low_yield_policy.quantum = Duration::from_secs(10);
+    low_yield_policy.request_timeout = Duration::from_secs(5);
+    low_yield_policy.sweep.initial_delta = 30;
+    low_yield_policy.sweep.max_delta = 30;
+    low_yield_policy.slow_route_low_yield_bytes = 1_024;
+    low_yield_policy.slow_route_low_yield_max_new_seconds = 60;
+    low_yield_policy.unit.slow_route_backoff_streak = 4;
+    // Leave only 30s uncovered per run so each quantum covers 30s (< 60s) while
+    // reading >= 1_024 bytes -> low-yield `Slow`.
+    let (mut ly_runner, _ly_h) = runner(&low_yield_host, low_yield_policy);
+    for expected_streak in 1..=4 {
+        low_yield_account.live_boundary(&low_yield_route, RELAY, low_yield_floor, t0 - 31);
+        low_yield_account
+            .app
+            .uncover_recovery_coverage(
+                std::slice::from_ref(&low_yield_route),
+                t0 - 30,
+                storage_sqlite::CopyFloorReason::Loss,
+            )
+            .unwrap();
+        let ran_ly = ran(ly_runner.step().await);
+        assert_eq!(ran_ly.key.route, low_yield_route);
+        let sched = low_yield_account
+            .app
+            .recovery_route_schedule(&low_yield_route, &low_yield_policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(sched.pacing.slow_streak, expected_streak);
+        if expected_streak < 4 {
+            assert_eq!(sched.pacing.backoff_step, 0);
+        } else {
+            assert_eq!(sched.pacing.backoff_step, 1);
+            assert_eq!(
+                sched.pacing.next_attempt_at_seconds,
+                clock.now() + low_yield_policy.unit.slow_route_backoff_base_seconds
+            );
+        }
+    }
+    // Reopen debt while backed off: background runner idles until backoff expires.
+    low_yield_account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&low_yield_route),
+            t0 - 30,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let next_due = idle(ly_runner.step().await).expect("low-yield route backoff schedules wake");
+    assert_eq!(
+        next_due,
+        clock.now() + low_yield_policy.unit.slow_route_backoff_base_seconds
+    );
+
+    // Opening the conversation window (`window = true`) immediately bypasses
+    // the route backoff so the active chat never stalls.
+    let mut open_window_route = low_yield_runner_route.clone();
+    open_window_route.window = true;
+    *low_yield_host.routes.lock().unwrap() = vec![open_window_route];
+    let window_ran = ran(ly_runner.step().await);
+    assert_eq!(window_ran.key.route, low_yield_route);
+    assert_eq!(window_ran.outcome, Outcome::Advanced);
+    assert!(
+        low_yield_account
+            .debt(&low_yield_route, RELAY, t0 - 1)
+            .is_empty()
+    );
+
+    // 5. `Inbox` is exempt from slow-route demotion and backoff even after 4
+    //    `DeadlineReached` quanta.
+    let inbox = Route::Inbox;
+    let inbox_relay = ModelRelay::new(RELAY, caps(500, true))
+        .with_latency(Duration::from_millis(400))
+        .build();
+    let inbox_account = super::tests::account();
+    let inbox_host = TestHost::new(
+        &inbox_account,
+        &clock,
+        vec![required(&inbox, &[RELAY])],
+        &[&inbox_relay],
+    );
+    inbox_account
+        .app
+        .record_recovery_relay_caps(RELAY, Some(recovery_caps(caps(500, true))), t0)
+        .unwrap();
+    // Create 12 disjoint owed ranges separated by 1s covered gaps so each 1s
+    // quantum certifies two 400ms ranges and hits `DeadlineReached` on the 3rd.
+    let inbox_floor = t0 - 200;
+    inbox_account.goal(&inbox, inbox_floor);
+    for i in 0..12u64 {
+        let gap = inbox_floor + i * 10 + 5;
+        inbox_account.live_boundary(&inbox, RELAY, gap, gap);
+    }
+    inbox_host.tails.stand(&inbox, RELAY, t0);
+    let (mut inbox_runner, _h) = runner(&inbox_host, policy);
+    for _ in 0..4 {
+        let ran_unit = ran(inbox_runner.step().await);
+        assert_eq!(ran_unit.key.route, inbox);
+        assert_eq!(ran_unit.outcome, Outcome::Advanced);
+    }
+    assert_eq!(
+        inbox_account
+            .app
+            .recovery_route_schedule(&inbox, &policy.unit, clock.now())
+            .unwrap(),
+        storage_sqlite::RecoveryRouteSchedule::default(),
+        "Inbox must remain completely exempt from slow-route demotion and backoff"
+    );
+}
+
+/// A noisy group that exhausts its per-route hourly attempt or byte cap pauses
+/// only itself without tripping the account breaker, while healthy sibling
+/// groups continue advancing cleanly.
+#[tokio::test(start_paused = true)]
+async fn route_hourly_cap_pauses_only_noisy_group_never_account_breaker() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let noisy_attempts = group(1);
+    let healthy_a = group(2);
+    let noisy_bytes = group(3);
+    let healthy_b = group(4);
+
+    let relay_a = ModelRelay::new(RELAY, caps(500, false))
+        .with_latency(Duration::from_millis(400))
+        .build();
+    let relay_b = ModelRelay::new(OTHER_RELAY, caps(500, false))
+        .reading_before_reply(2_048)
+        .build();
+
+    let mut policy = test_policy();
+    policy.quantum = Duration::from_secs(1);
+    policy.request_timeout = Duration::from_millis(800);
+    policy.sweep.initial_delta = 60;
+    policy.sweep.max_delta = 60;
+    policy.unit.max_attempts_per_hour = 1_000;
+    policy.unit.max_event_bytes_per_hour = 100 * 1024 * 1024;
+    policy.unit.max_route_attempts_per_hour = 2;
+    policy.unit.max_route_event_bytes_per_hour = 2_048;
+    // Keep slow-route backoff streak high so this test isolates hourly caps.
+    policy.unit.slow_route_backoff_streak = 100;
+
+    // Part A: `noisy_attempts` hits `max_route_attempts_per_hour = 2` while
+    // `healthy_a` finishes its debt cleanly.
+    account.goal(&noisy_attempts, t0 - HOUR);
+    account.goal(&healthy_a, t0 - 30);
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&noisy_attempts, &[RELAY])],
+        &[&relay_a, &relay_b],
+    );
+    host.tails.stand(&noisy_attempts, RELAY, t0);
+    host.tails.stand(&healthy_a, RELAY, t0);
+
+    let (mut owner, _handle) = runner(&host, policy);
+    assert_eq!(ran(owner.step().await).key.route, noisy_attempts);
+    assert_eq!(ran(owner.step().await).key.route, noisy_attempts);
+
+    let sched = account
+        .app
+        .recovery_route_schedule(&noisy_attempts, &policy.unit, clock.now())
+        .unwrap();
+    assert!(
+        sched
+            .paused_until_seconds
+            .is_some_and(|until| until > clock.now()),
+        "noisy route must be paused at its per-route hourly attempts cap"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_account_paused_until(&policy.unit, clock.now())
+            .unwrap(),
+        None,
+        "per-route attempt cap must never trip the account-wide breaker"
+    );
+    assert!(
+        !account.debt(&noisy_attempts, RELAY, t0 - 1).is_empty(),
+        "noisy route still has remaining debt when paused"
+    );
+
+    // Expose `healthy_a`: runner skips paused `noisy_attempts` and drains `healthy_a`.
+    host.routes
+        .lock()
+        .unwrap()
+        .push(required(&healthy_a, &[RELAY]));
+    let ran_healthy = ran(owner.step().await);
+    assert_eq!(ran_healthy.key.route, healthy_a);
+    assert_eq!(ran_healthy.outcome, Outcome::Advanced);
+    assert!(account.debt(&healthy_a, RELAY, t0 - 1).is_empty());
+
+    // Part B: `noisy_bytes` hits `max_route_event_bytes_per_hour = 2_048` in
+    // one slice while `healthy_b` still advances on `OTHER_RELAY`.
+    account.goal(&noisy_bytes, t0 - 120);
+    account.goal(&healthy_b, t0 - 30);
+    host.tails.stand(&noisy_bytes, OTHER_RELAY, t0);
+    host.tails.stand(&healthy_b, RELAY, t0);
+    *host.routes.lock().unwrap() = vec![required(&noisy_bytes, &[OTHER_RELAY])];
+
+    let mut byte_policy = policy;
+    byte_policy.quantum = Duration::from_secs(10);
+    byte_policy.request_timeout = Duration::from_secs(5);
+    byte_policy.unit.max_route_attempts_per_hour = 100;
+    let (mut byte_runner, _h) = runner(&host, byte_policy);
+    assert_eq!(ran(byte_runner.step().await).key.route, noisy_bytes);
+    let byte_sched = account
+        .app
+        .recovery_route_schedule(&noisy_bytes, &byte_policy.unit, clock.now())
+        .unwrap();
+    assert!(
+        byte_sched
+            .paused_until_seconds
+            .is_some_and(|until| until > clock.now()),
+        "noisy_bytes must pause at its per-route hourly byte cap"
+    );
+    assert_eq!(
+        account
+            .app
+            .recovery_account_paused_until(&byte_policy.unit, clock.now())
+            .unwrap(),
+        None,
+        "per-route byte cap must never trip the account-wide breaker"
+    );
+
+    // Reopen debt on `noisy_bytes` and add `healthy_b`: `noisy_bytes` stays
+    // paused while `healthy_b` completes cleanly.
+    account
+        .app
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&noisy_bytes),
+            t0 - 120,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    *host.routes.lock().unwrap() = vec![
+        required(&noisy_bytes, &[OTHER_RELAY]),
+        required(&healthy_b, &[RELAY]),
+    ];
+    let ran_b = ran(byte_runner.step().await);
+    assert_eq!(ran_b.key.route, healthy_b);
+    assert_eq!(ran_b.outcome, Outcome::Advanced);
+    assert!(account.debt(&healthy_b, RELAY, t0 - 1).is_empty());
+    let paused_due = idle(byte_runner.step().await).expect("paused noisy_bytes schedules rolloff");
+    assert_eq!(paused_due, byte_sched.paused_until_seconds.unwrap());
+
+    // Opening `noisy_bytes`'s conversation window (`window = true`) bypasses
+    // its per-route hourly byte pause immediately so the user's open chat drains.
+    let mut open_noisy = required(&noisy_bytes, &[OTHER_RELAY]);
+    open_noisy.window = true;
+    *host.routes.lock().unwrap() = vec![open_noisy];
+    let ran_window = ran(byte_runner.step().await);
+    assert_eq!(ran_window.key.route, noisy_bytes);
+    assert_eq!(ran_window.outcome, Outcome::Advanced);
+    assert!(account.debt(&noisy_bytes, OTHER_RELAY, t0 - 1).is_empty());
+}
+
+/// Both proven and saturated (`FallbackToPrimary`) multi-`#h` quiet-sweep
+/// batches must split fetched wire bytes across routes proportionally to their
+/// demultiplexed events (preserving the exact single account total), so healthy
+/// primary route A neither spends its route byte quota nor gets classified
+/// low-yield for noisy peer B's events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_quiet_sweep_attributes_bytes_and_pacing_per_route() {
+    let make_peer_event = |id_byte: u8, at: u64| {
+        Event::new(
+            EventId::from_byte_array([id_byte; 32]),
+            *PUBKEY,
+            Timestamp::from_secs(at),
+            Kind::from(GROUP_MESSAGE_KIND),
+            [Tag::parse(["h", hex::encode([2u8; 32]).as_str()]).unwrap()],
+            "x".repeat(2_048),
+            Signature::from_byte_array([1; 64]),
+        )
+    };
+
+    // Phase 1: Proven multi-`#h` batch containing only peer B's large event.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        // 30s window (< 60s low-yield threshold) so peer B's large event triggers
+        // both its per-route byte cap and low-yield slow classification while
+        // primary A (0 events) remains untouched.
+        let floor = t0 - 30;
+        let healthy_primary = group(1);
+        let noisy_peer = group(2);
+
+        let peer_event = make_peer_event(0x42, floor + 10);
+        let peer_event_bytes = peer_event.as_json().len() as u64;
+
+        let relay = ModelRelay::new(RELAY, caps(500, false))
+            .with_events(vec![peer_event])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![
+                required(&healthy_primary, &[RELAY]),
+                required(&noisy_peer, &[RELAY]),
+            ],
+            &[&relay],
+        );
+        for route in [&healthy_primary, &noisy_peer] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+
+        let mut policy = test_policy();
+        policy.unit.max_route_event_bytes_per_hour = peer_event_bytes;
+        policy.unit.max_event_bytes_per_hour = peer_event_bytes * 100;
+        policy.slow_route_low_yield_bytes = peer_event_bytes;
+        policy.slow_route_low_yield_max_new_seconds = 60;
+
+        let (mut runner, _handle) = runner(&host, policy);
+        let summary = ran(runner.step().await);
+        assert_eq!(summary.key.route, healthy_primary);
+        assert_eq!(summary.quanta, 2);
+        assert_eq!(relay.batch_queries().len(), 1);
+        assert!(relay.queries().is_empty());
+
+        // Account receives the exact single batch total (no double charging).
+        let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(account_usage.event_bytes, peer_event_bytes);
+
+        // Healthy primary A (0 matched events) spends 0 route bytes and is neither
+        // paused nor marked slow.
+        let primary_sched = account
+            .app
+            .recovery_route_schedule(&healthy_primary, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(
+            primary_sched.paused_until_seconds, None,
+            "healthy primary A must not inherit noisy peer B's batched bytes"
+        );
+        assert_eq!(
+            primary_sched.pacing.slow_streak, 0,
+            "healthy primary A must not be classified low-yield for peer B's events"
+        );
+
+        // Noisy peer B receives all batched bytes -> pauses at its route byte cap
+        // AND increments `slow_streak` for low-yield `< 60s` coverage.
+        let peer_sched = account
+            .app
+            .recovery_route_schedule(&noisy_peer, &policy.unit, clock.now())
+            .unwrap();
+        assert!(
+            peer_sched
+                .paused_until_seconds
+                .is_some_and(|until| until > clock.now()),
+            "noisy peer B must be charged its demultiplexed batched bytes"
+        );
+        assert_eq!(
+            peer_sched.pacing.slow_streak, 1,
+            "noisy peer B must be classified low-yield from its own demultiplexed bytes"
+        );
+    }
+
+    // Phase 2: Saturated (`FallbackToPrimary`) multi-`#h` batch where noisy
+    // peer B fills the relay cap (`received == cap == 2`) and primary A falls
+    // back to a single-route sweep returning 0 events. Peer B must receive the
+    // saturated batch's route byte charge while primary A stays unpaused and
+    // non-slow, and the account records the exact single batch byte total.
+    {
+        let account = account();
+        let clock = Clock::new();
+        let t0 = clock.now();
+        let floor = t0 - 30;
+        let healthy_primary = group(1);
+        let noisy_peer = group(2);
+
+        let peer_ev1 = make_peer_event(0x51, floor + 10);
+        let peer_ev2 = make_peer_event(0x52, floor + 20);
+        let total_peer_bytes = (peer_ev1.as_json().len() + peer_ev2.as_json().len()) as u64;
+
+        let relay = ModelRelay::new(RELAY, caps(2, false))
+            .with_events(vec![peer_ev1, peer_ev2])
+            .with_group_batching()
+            .build();
+        let host = TestHost::new(
+            &account,
+            &clock,
+            vec![
+                required(&healthy_primary, &[RELAY]),
+                required(&noisy_peer, &[RELAY]),
+            ],
+            &[&relay],
+        );
+        for route in [&healthy_primary, &noisy_peer] {
+            account.goal(route, floor);
+            host.tails.stand(route, RELAY, t0);
+        }
+
+        let mut policy = test_policy();
+        policy.unit.max_route_event_bytes_per_hour = total_peer_bytes;
+        policy.unit.max_event_bytes_per_hour = total_peer_bytes * 100;
+        policy.slow_route_low_yield_bytes = total_peer_bytes;
+        policy.slow_route_low_yield_max_new_seconds = 60;
+
+        let (mut runner, _handle) = runner(&host, policy);
+        let summary = ran(runner.step().await);
+        assert_eq!(summary.key.route, healthy_primary);
+        assert_eq!(summary.outcome, Outcome::Advanced);
+        assert_eq!(relay.batch_queries().len(), 1);
+        assert_eq!(
+            relay.queries().len(),
+            1,
+            "saturated batch must fall back to a single-route sweep on primary A"
+        );
+        assert!(account.debt(&healthy_primary, RELAY, t0 - 1).is_empty());
+
+        let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+        assert_eq!(
+            account_usage.event_bytes, total_peer_bytes,
+            "saturated fallback batch must charge the exact single wire total to the account"
+        );
+        assert_eq!(
+            account
+                .app
+                .recovery_account_paused_until(&policy.unit, clock.now())
+                .unwrap(),
+            None
+        );
+
+        let primary_sched = account
+            .app
+            .recovery_route_schedule(&healthy_primary, &policy.unit, clock.now())
+            .unwrap();
+        assert_eq!(
+            primary_sched.paused_until_seconds, None,
+            "healthy primary A must not absorb noisy peer B's saturated batch bytes on fallback"
+        );
+        assert_eq!(
+            primary_sched.pacing.slow_streak, 0,
+            "healthy primary A must not be marked slow for noisy peer B's saturated batch"
+        );
+
+        let peer_sched = account
+            .app
+            .recovery_route_schedule(&noisy_peer, &policy.unit, clock.now())
+            .unwrap();
+        assert!(
+            peer_sched
+                .paused_until_seconds
+                .is_some_and(|until| until > clock.now()),
+            "noisy peer B must be charged its saturated batch bytes and pause at its route cap"
+        );
+    }
+}
+
+/// Explicit repair must clear route-level pacing and budget accumulated during
+/// its passes on EVERY post-rearm exit, including a transient storage failure
+/// reading the post-pass `repaired` verdict (`RepairEnd::Failed`), while
+/// keeping `account_recovery_budget` intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_clears_route_pacing_and_budget_even_on_verdict_failure() {
+    let account = account();
+    let clock = Clock::new();
+    let t0 = clock.now();
+    let route = group(1);
+    let relay = ModelRelay::new(RELAY, caps(500, false))
+        .reading_before_reply(2_048)
+        .build();
+    let host = TestHost::new(
+        &account,
+        &clock,
+        vec![required(&route, &[RELAY])],
+        &[&relay],
+    );
+    host.tails.stand(&route, RELAY, t0);
+
+    let mut policy = test_policy();
+    policy.unit.max_route_event_bytes_per_hour = 2_048;
+    policy.unit.max_event_bytes_per_hour = 2_048 * 100;
+
+    // Debt turns during `repair`:
+    // 0: `rearm`
+    // 1: Step 1 `admit`
+    // 2: Step 1 `survey` -> runs 1 quantum spending route attempts & bytes
+    // 3: Step 2 `admit`
+    // 4: Step 2 `survey` -> nothing owed left, ends `run_pass_within`
+    // 5: verdict `repaired(turn, requested)` -> inject transient storage error
+    host.fail_debt_preparations(5, 1);
+
+    let (mut runner, _handle) = runner(&host, policy);
+    let bound = PassBound {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+        stop: CancellationToken::new(),
+        repair_until: None,
+    };
+    let end = runner.repair(&bound).await;
+    assert!(
+        matches!(end, RepairEnd::Failed(_)),
+        "expected repair to exit via RepairEnd::Failed on transient verdict-read failure"
+    );
+    let account_usage = account.app.recovery_account_usage(clock.now()).unwrap();
+    assert!(
+        account_usage.attempts >= 1 && account_usage.event_bytes >= 2_048,
+        "repair pass must have run and retained its account-wide budget charge, got {account_usage:?}"
+    );
+    assert!(
+        account
+            .app
+            .recovery_route_schedules(&policy.unit, clock.now())
+            .unwrap()
+            .is_empty(),
+        "repair must clear per-route pacing and budget even when exiting via RepairEnd::Failed"
     );
 }

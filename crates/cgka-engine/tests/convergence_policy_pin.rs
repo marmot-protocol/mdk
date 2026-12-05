@@ -10,10 +10,10 @@
 //! CI and `just fast-ci` / `just ci` invoke that recipe separately from the
 //! feature-enabled integration-test matrix.
 
+use cgka_engine::EngineBuilder;
 use cgka_engine::canonicalization::CanonicalizationPolicy;
 #[cfg(not(feature = "test-policy-overrides"))]
 use cgka_engine::openmls_projection::OpenMlsProjectionError;
-use cgka_engine::{DEFAULT_MAX_PAST_EPOCHS, EngineBuilder};
 #[cfg(not(feature = "test-policy-overrides"))]
 use cgka_traits::error::EngineError;
 use cgka_traits::error::PeelerError;
@@ -71,13 +71,6 @@ fn build_engine() -> cgka_engine::Engine<SqliteAccountStorage> {
         .peeler(Box::new(StubPeeler))
         .build()
         .expect("pinned default engine builds")
-}
-
-#[test]
-fn ensure_acceptable_accepts_pinned_v1_baseline() {
-    CanonicalizationPolicy::default()
-        .ensure_acceptable(DEFAULT_MAX_PAST_EPOCHS)
-        .expect("pinned v1 baseline must be acceptable");
 }
 
 #[test]

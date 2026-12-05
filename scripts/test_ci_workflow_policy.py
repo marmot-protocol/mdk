@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -246,8 +248,15 @@ class PackagingPolicyTests(unittest.TestCase):
             "Cargo.lock",
             "integrations/hermes/marmot/**",
             "integrations/openclaw/marmot/**",
+            "docker-compose.yml",
+            "Dockerfile.hermes-marmot",
+            "Dockerfile.openclaw-marmot",
+            "scripts/hermes_marmot_container_entrypoint.sh",
+            "scripts/openclaw_marmot_container_entrypoint.sh",
         ):
             self.assertIn(f"- {expected_path}", pr_block)
+        self.assertIn("bash -n scripts/hermes_marmot_container_entrypoint.sh", wn_agent)
+        self.assertIn("bash -n scripts/openclaw_marmot_container_entrypoint.sh", wn_agent)
         for excluded_crate in ("crates/cgka-engine/**", "crates/marmot-app/**", "crates/storage-sqlite/**"):
             self.assertNotIn(excluded_crate, pr_block)
         self.assertIn(
@@ -387,6 +396,7 @@ class MergeGatePolicyTests(unittest.TestCase):
         passed = {
             "signatures": {"result": "success"},
             "changes": {"result": "success"},
+            "pr-trailers": {"result": "success"},
             "rust-format": {"result": "success"},
             "rust-audit": {"result": "success"},
             "ios-account-clippy": {"result": "success"},
@@ -415,6 +425,8 @@ class MergeGatePolicyTests(unittest.TestCase):
             ("pull_request", "fast", "true", "false", failed, False),
             ("pull_request", "fast", "true", "false", {**skipped, "signatures": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "changes": {"result": "skipped"}}, False),
+            ("pull_request", "fast", "true", "false", {**skipped, "pr-trailers": {"result": "skipped"}}, False),
+            ("pull_request", "fast", "true", "false", {**skipped, "pr-trailers": {"result": "failure"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-format": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-audit": {"result": "skipped"}}, False),
             ("pull_request", "fast", "true", "false", {**skipped, "rust-audit": {"result": "failure"}}, False),
@@ -474,7 +486,10 @@ class MergeGatePolicyTests(unittest.TestCase):
 
     def test_requires_selected_c_job(self):
         script = workflow_step("ci.yml", "Require every selected core CI job to succeed")
-        needs = {name: {"result": "success"} for name in ("signatures", "changes", "rust-format", "rust-audit")}
+        needs = {
+            name: {"result": "success"}
+            for name in ("signatures", "changes", "pr-trailers", "rust-format", "rust-audit")
+        }
         for selected, result, expected in (
             ("false", "skipped", True),
             ("true", "skipped", False),
@@ -1467,11 +1482,18 @@ class RunnerEvidenceTests(unittest.TestCase):
 
     def test_evidence_write_error_preserves_the_command_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
+            stdout_buf = io.BytesIO()
+            stdout = io.TextIOWrapper(stdout_buf, encoding="utf-8")
+            stderr = io.StringIO()
             with unittest.mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp}):
                 with unittest.mock.patch.object(Path, "write_bytes", side_effect=OSError("No space left on device")):
-                    code = ci_runner.run("full-disk", [sys.executable, "-c",
-                                                  "print('command failure evidence'); raise SystemExit(37)"])
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        code = ci_runner.run("full-disk", [sys.executable, "-c",
+                                                      "print('command failure evidence'); raise SystemExit(37)"])
+            stdout.flush()
             self.assertEqual(code, 37)
+            self.assertIn("command failure evidence", stdout_buf.getvalue().decode("utf-8"))
+            self.assertIn("CI evidence write failed: No space left on device", stderr.getvalue())
             outcome = json.loads(next((Path(tmp) / "mdk-ci-reports").glob("full-disk-*.json")).read_text())
             self.assertEqual(outcome["exit_code"], 37)
 
@@ -1644,18 +1666,26 @@ sha256sum() { shasum -a 256 "$@"; }
             self.assertFalse((Path(tmp) / "cargo-nextest-0.9.132").exists())
             self.assertFalse((Path(tmp) / "path").exists())
 
-    def test_pr_trailer_contract_and_advisory_step_resolve_pr_refs(self):
+    def test_pr_trailer_contract_and_enforced_step_resolve_pr_refs(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        changes = workflow.split("\n  changes:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
+        changes = workflow.split("\n  changes:\n", 1)[1].split("\n  pr-trailers:\n", 1)[0]
+        pr_trailers = workflow.split("\n  pr-trailers:\n", 1)[1].split("\n  rust-format:\n", 1)[0]
         rust_format = workflow.split("\n  rust-format:\n", 1)[1].split("\n  rust-audit:\n", 1)[0]
         self.assertIn("fetch-depth: 0", changes)
+        self.assertNotIn("PR commit trailers", changes)
+        self.assertIn("needs: changes", pr_trailers)
+        self.assertIn("if: needs.changes.outputs.ci_mode != 'warm'", pr_trailers)
+        self.assertIn("fetch-depth: 0", pr_trailers)
+        self.assertIn("if: github.event_name == 'pull_request'", pr_trailers)
         self.assertIn("run: python3 scripts/test_check_pr_trailers.py", rust_format)
 
         script = workflow_step("ci.yml", "PR commit trailers")
         self.assertIn('python3 scripts/check_pr_trailers.py "${args[@]}"', script)
-        # Team PRs (fast mode) must fail when a crate change skips `just dependents-nextest`,
-        # so the step may not swallow the script's exit status.
-        self.assertIn('if [[ "$CI_MODE" == fast ]]; then\n    args+=(--enforce-dependents)', script)
+        # Team PRs (fast mode) enforce `just dependents-nextest`, while full-CI runs
+        # downgrade only that check and enforce every trailer and changelog check on all PRs.
+        self.assertIn('if [[ "$CI_MODE" != fast ]]; then\n    args+=(--advisory-dependents)', script)
+        self.assertNotIn("--advisory ", script)
+        self.assertNotIn("--enforce-dependents", script)
         self.assertNotIn("|| echo", script)
         self.assertNotIn("${{", script)
 
@@ -1706,6 +1736,7 @@ sha256sum() { shasum -a 256 "$@"; }
                 cwd=repo,
                 env={
                     **os.environ,
+                    "GITHUB_ACTIONS": "true",
                     "EVENT_NAME": "pull_request",
                     "BASE_SHA": base_sha,
                     "HEAD_SHA": head_sha,
@@ -1731,18 +1762,66 @@ sha256sum() { shasum -a 256 "$@"; }
                 "Release-Impact: none\n",
             )
             crate_head = git("rev-parse", "HEAD")
-            for mode, expected in (("fast", 1), ("full", 0)):
+            for mode, expected, marker in (
+                ("fast", 1, "::error title=PR trailers::"),
+                ("full", 0, "::warning title=PR trailers::"),
+            ):
                 with self.subTest(mode=mode):
                     run = subprocess.run(
                         ["bash", "-c", script],
                         cwd=repo,
-                        env={**os.environ, "EVENT_NAME": "pull_request", "BASE_SHA": base_sha,
-                             "HEAD_SHA": crate_head, "CI_MODE": mode},
+                        env={**os.environ, "GITHUB_ACTIONS": "true", "EVENT_NAME": "pull_request",
+                             "BASE_SHA": base_sha, "HEAD_SHA": crate_head, "CI_MODE": mode},
                         capture_output=True,
                         text=True,
                     )
                     self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                    self.assertIn(marker, run.stdout)
                     self.assertIn("just dependents-nextest", run.stdout)
+
+            # Missing trailers or changelog/Release-Impact mismatches fail in both fast and full modes.
+            git("checkout", "-b", "missing-trailers-branch", base_sha)
+            (repo / "note.txt").write_text("bad\n")
+            git("add", "note.txt")
+            git("commit", "-m", "Missing trailers")
+            bad_head = git("rev-parse", "HEAD")
+            for mode in ("fast", "full"):
+                with self.subTest(case="missing-trailers", mode=mode):
+                    run = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=repo,
+                        env={**os.environ, "GITHUB_ACTIONS": "true", "EVENT_NAME": "pull_request",
+                             "BASE_SHA": base_sha, "HEAD_SHA": bad_head, "CI_MODE": mode},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn("::error title=PR trailers::", run.stdout)
+
+            git("checkout", "-b", "changelog-mismatch-branch", base_sha)
+            (repo / "changelog.d").mkdir(exist_ok=True)
+            (repo / "changelog.d/breaking.md").write_text("### Breaking changes\n\n- Break.\n")
+            git("add", "changelog.d/breaking.md")
+            git(
+                "commit", "-m",
+                "Breaking change\n\n"
+                "Local-Checks: docs-only\n"
+                "Local-Review: human\n"
+                "Release-Impact: patch\n",
+            )
+            mismatch_head = git("rev-parse", "HEAD")
+            for mode in ("fast", "full"):
+                with self.subTest(case="changelog-mismatch", mode=mode):
+                    run = subprocess.run(
+                        ["bash", "-c", script],
+                        cwd=repo,
+                        env={**os.environ, "GITHUB_ACTIONS": "true", "EVENT_NAME": "pull_request",
+                             "BASE_SHA": base_sha, "HEAD_SHA": mismatch_head, "CI_MODE": mode},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn("::error title=PR trailers::", run.stdout)
 
 
 class CanaryWorkflowPolicyTests(unittest.TestCase):
@@ -2147,6 +2226,314 @@ class CanaryWorkflowPolicyTests(unittest.TestCase):
                     env={**os.environ, "OVERALL": doc["overall"]},
                 )
                 self.assertEqual(gate.returncode == 0, gate_ok)
+
+
+def _workflow_job_blocks(rel_path: str) -> dict[str, str]:
+    workflow = (ROOT / rel_path).read_text()
+    jobs_section = workflow.split("\njobs:\n", 1)[1]
+    return {
+        block.split(":\n", 1)[0]: block
+        for block in re.split(r"(?m)^  (?=[a-z0-9-]+:$)", jobs_section)
+        if ":\n" in block
+    }
+
+
+class SanitizersNightlyPolicyTests(unittest.TestCase):
+    def test_sanitizers_nightly_is_scheduled_read_only_and_no_rust_cache(self) -> None:
+        workflow = (ROOT / ".github/workflows/sanitizers-nightly.yml").read_text()
+        trigger = workflow.split("\npermissions:\n", 1)[0]
+        self.assertIn("\n  schedule:\n", trigger)
+        self.assertIn("\n  workflow_dispatch:\n", trigger)
+        self.assertNotIn("pull_request:", trigger)
+        self.assertIn("permissions:\n  contents: read\n", workflow)
+        self.assertEqual(len(re.findall(r"(?m)^ +[a-z-]+: write$", workflow)), 0)
+        self.assertNotIn("secrets.", workflow)
+        # Deliberately omit Rust build caches here; ./.github/actions/setup-odin
+        # caches only the checksum-pinned Odin archive on master.
+        self.assertNotIn("Swatinem/rust-cache", workflow)
+        self.assertNotIn("actions/cache", workflow)
+        self.assertIn("./.github/actions/setup-odin", workflow)
+        self.assertIn("cargo-nextest@0.9.132", workflow)
+        self.assertIn("cargo-mutants@26.2.0", workflow)
+        self.assertIn('-- "${nextest_args[@]}"', workflow)
+
+        doc = _load_workflow_yaml(".github/workflows/sanitizers-nightly.yml")
+        self.assertEqual(doc["env"]["CARGO_INCREMENTAL"], "0")
+        mutants_job = doc["jobs"]["cargo-mutants"]
+        self.assertEqual(mutants_job["env"]["CARGO_INCREMENTAL"], "1")
+        targets = mutants_job["strategy"]["matrix"]["target"]
+        expected_files = {
+            "crates/cgka-engine/src/convergence.rs",
+            "crates/cgka-engine/src/roster_key_binding.rs",
+            "crates/cgka-engine/src/app_components.rs",
+            "crates/storage-sqlite/src/app/recovery_coverage.rs",
+            "crates/marmot-app/src/client/history_recovery/recovery_coverage.rs",
+        }
+        seen_labels: set[str] = set()
+        by_file: dict[str, list[dict[str, object]]] = {}
+        for entry in targets:
+            label = str(entry["label"])
+            self.assertNotIn(label, seen_labels, f"duplicate label {label}")
+            seen_labels.add(label)
+            rel_path = str(entry["file"])
+            self.assertTrue((ROOT / rel_path).is_file(), f"missing mutant target {rel_path}")
+            timeout = str(entry["timeout"])
+            self.assertTrue(timeout.isdigit() and int(timeout) > 0, f"invalid timeout {timeout!r}")
+            cargo_tokens = str(entry["cargo_args"]).split()
+            self.assertTrue(
+                any(tok == "--lib" or tok.startswith("--test=") for tok in cargo_tokens),
+                f"expected explicit target scope (--lib or --test=...) in {cargo_tokens}",
+            )
+            self.assertTrue(str(entry["nextest_filter"]).strip())
+            by_file.setdefault(rel_path, []).append(entry)
+
+        self.assertEqual(set(by_file), expected_files)
+        for rel_path, entries in by_file.items():
+            with self.subTest(file=rel_path):
+                shards = [entry.get("shard") for entry in entries]
+                if any(shard is not None for shard in shards):
+                    self.assertTrue(all(shard is not None for shard in shards))
+                    parsed = [tuple(map(int, str(shard).split("/"))) for shard in shards]
+                    totals = {total for _, total in parsed}
+                    self.assertEqual(totals, {len(entries)})
+                    self.assertEqual(sorted(idx for idx, _ in parsed), list(range(len(entries))))
+                configs = {
+                    (entry["crate"], entry["cargo_args"], entry["nextest_filter"], str(entry["timeout"]))
+                    for entry in entries
+                }
+                self.assertEqual(len(configs), 1, f"inconsistent shard config for {rel_path}")
+
+    def test_sanitizer_jobs_install_nightly_rust_src_and_llvm_tools_preview(self) -> None:
+        # `cargo +nightly` bypasses `rust-toolchain.toml`, so every nightly
+        # sanitizer job must install both `rust-src` (for `-Zbuild-std`) and
+        # `llvm-tools-preview` (for `marmot-markdown/build.rs` sysroot `llvm-nm`/`llvm-objcopy`).
+        blocks = _workflow_job_blocks(".github/workflows/sanitizers-nightly.yml")
+        nightly_jobs = sorted(
+            name for name, body in blocks.items() if re.search(r"(?m)^\s*cargo\s+\+nightly\b", body)
+        )
+        self.assertEqual(nightly_jobs, ["asan", "tsan"])
+        for job_name in nightly_jobs:
+            with self.subTest(job=job_name):
+                install_lines = [
+                    line.strip()
+                    for line in blocks[job_name].splitlines()
+                    if re.match(r"^rustup\s+toolchain\s+install\s+nightly\b", line.strip())
+                ]
+                self.assertEqual(len(install_lines), 1, f"expected one nightly install in {job_name}")
+                components: set[str] = set()
+                for match in re.finditer(r"(?:^|\s)(?:-c|--component)(?:=|\s+)(\S+)", install_lines[0]):
+                    components.update(match.group(1).split(","))
+                self.assertIn("rust-src", components)
+                self.assertIn("llvm-tools-preview", components)
+
+
+class StorageFidelityNightlyPolicyTests(unittest.TestCase):
+    def test_non_relaxed_sqlcipher_installs_pinned_odin(self) -> None:
+        # `marmot-app-tests` pulls in `marmot-markdown`, whose build script requires
+        # the checksum-pinned Odin toolchain (`./.github/actions/setup-odin`).
+        sqlcipher_job = _workflow_job_blocks(".github/workflows/storage-fidelity-nightly.yml")[
+            "non-relaxed-sqlcipher"
+        ]
+        self.assertIn("marmot-app-tests", sqlcipher_job)
+        odin_idx = sqlcipher_job.find("uses: ./.github/actions/setup-odin")
+        nextest_idx = sqlcipher_job.find("cargo nextest run")
+        self.assertNotEqual(
+            odin_idx,
+            -1,
+            "non-relaxed-sqlcipher must install pinned Odin via ./.github/actions/setup-odin",
+        )
+        self.assertNotEqual(nextest_idx, -1)
+        self.assertLess(
+            odin_idx,
+            nextest_idx,
+            "./.github/actions/setup-odin must run before cargo nextest run",
+        )
+
+
+def _load_workflow_yaml(rel_path: str) -> dict:
+    path = ROOT / rel_path
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        loaded = yaml.safe_load(path.read_text())
+    else:
+        ruby = shutil.which("ruby")
+        if ruby is None:
+            raise RuntimeError(
+                "workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH"
+            )
+        proc = subprocess.run(
+            [ruby, "-rjson", "-ryaml", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0])))", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        loaded = json.loads(proc.stdout)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{path}: expected top-level YAML mapping")
+    return loaded
+
+
+def _parse_workflow_yaml(paths: list[Path]) -> None:
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        for path in paths:
+            try:
+                loaded = yaml.safe_load(path.read_text())
+            except yaml.YAMLError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{path}: expected top-level YAML mapping")
+        return
+
+    ruby = shutil.which("ruby")
+    if ruby is None:
+        raise RuntimeError(
+            "workflow YAML validation requires either PyYAML (`yaml`) or `ruby` on PATH"
+        )
+    script = """
+require "yaml"
+abort("expected at least one path") if ARGV.empty?
+ARGV.each do |path|
+  count = 0
+  Psych.parse_stream(File.read(path)) do |doc|
+    count += 1
+    unless doc.is_a?(Psych::Nodes::Document) && doc.children.first.is_a?(Psych::Nodes::Mapping)
+      abort "#{path}: expected top-level YAML mapping"
+    end
+  end
+  abort "#{path}: empty YAML stream" if count == 0
+end
+"""
+    proc = subprocess.run(
+        [ruby, "-e", script, *(str(p) for p in paths)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise ValueError(detail)
+
+
+class WorkflowYamlSyntaxTests(unittest.TestCase):
+    def test_all_github_workflows_parse_as_valid_yaml_mappings(self) -> None:
+        workflows = sorted(
+            [
+                *(ROOT / ".github/workflows").glob("*.yml"),
+                *(ROOT / ".github/workflows").glob("*.yaml"),
+            ]
+        )
+        self.assertTrue(workflows, "expected workflow files under .github/workflows")
+        _parse_workflow_yaml(workflows)
+
+    def test_workflow_yaml_parser_rejects_misindented_step_inside_run_block(self) -> None:
+        bad_workflow = textwrap.dedent(
+            """\
+            name: broken
+            on: workflow_dispatch
+            jobs:
+              pack:
+                runs-on: ubuntu-latest
+                steps:
+                  - name: Build
+                    run: |
+                      set -euo pipefail
+                      echo "building"
+
+                  - name: Check OpenClaw container entrypoint syntax
+                    run: bash -n scripts/openclaw_marmot_container_entrypoint.sh
+                      cat > manifest.json <<EOF
+                      {
+                        "name": "openclaw-marmot-plugin"
+                      }
+                      EOF
+                      ( cd pkg && pnpm pack )
+            """
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.yml"
+            bad_path.write_text(bad_workflow)
+            with self.assertRaises(ValueError):
+                _parse_workflow_yaml([bad_path])
+
+    def test_workflow_yaml_parser_normalizes_pyyaml_error_to_value_error(self) -> None:
+        class FakeYAMLError(Exception):
+            pass
+
+        class FakeYamlModule:
+            YAMLError = FakeYAMLError
+
+            @staticmethod
+            def safe_load(_content: str) -> object:
+                raise FakeYAMLError("mapping values are not allowed here")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_path = Path(tmp) / "broken.yml"
+            bad_path.write_text("name: broken\n")
+            with unittest.mock.patch.dict(sys.modules, {"yaml": FakeYamlModule}):
+                with self.assertRaises(ValueError):
+                    _parse_workflow_yaml([bad_path])
+
+
+class FuzzNightlyWorkflowPolicyTests(unittest.TestCase):
+    def test_fuzz_nightly_workflow_enforces_least_privilege_bounds_and_no_secrets(self):
+        workflow = (ROOT / ".github/workflows/fuzz-nightly.yml").read_text()
+        self.assertNotIn("pull_request:", workflow)
+        self.assertIn("  schedule:", workflow)
+        self.assertIn("  workflow_dispatch:", workflow)
+        self.assertNotIn("secrets.", workflow)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotIn("write", workflow)
+        self.assertIn("timeout-minutes: 15", workflow)
+        self.assertIn("          save-if: false", workflow)
+        self.assertIn("          shared-key: rust-test", workflow)
+        self.assertIn("--jobs 2", workflow)
+        self.assertIn("retention-days: 7", workflow)
+        # Ensure dispatch inputs stay bound in env rather than interpolated in shell scripts,
+        # and reports/reproducers are staged and privacy-checked before entering $upload_root.
+        run_section = workflow.split("- name: Replay corpora and run bounded targets offline", 1)[1]
+        shell_body = run_section.split("run: |", 1)[1].split("\n      - name:", 1)[0]
+        run_net_isolated_block = shell_body.split("run_net_isolated() {", 1)[1].split("}\n", 1)[0]
+        self.assertIn("sudo -n unshare --net", run_net_isolated_block)
+        self.assertNotIn("${{", shell_body)
+        self.assertIn("target_max_seconds=60", shell_body)
+        self.assertIn("run_net_isolated timeout 20 ./target/debug/marmot-fuzz replay", shell_body)
+        self.assertIn(
+            'run_net_isolated timeout "$((target_max_seconds + 10))" ./target/debug/marmot-fuzz fuzz',
+            shell_body,
+        )
+        self.assertIn("run_net_isolated timeout 45 ./target/debug/marmot-fuzz minimize", shell_body)
+        isolated_cmds = set()
+        for raw_line in shell_body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = re.search(r"\./target/debug/marmot-fuzz\s+(replay|fuzz|minimize)\b", stripped)
+            if match:
+                self.assertRegex(
+                    stripped,
+                    r'^(?:if\s+)?run_net_isolated\s+timeout\s+(?:"[^"]+"|\S+)\s+\./target/debug/marmot-fuzz\s+(replay|fuzz|minimize)\b',
+                    f"expected network isolation wrapper on fuzz command: {stripped}",
+                )
+                isolated_cmds.add(match.group(1))
+        self.assertEqual(isolated_cmds, {"replay", "fuzz", "minimize"})
+        self.assertIn("--probe-timeout-seconds 10", shell_body)
+        self.assertIn("--max-evals 64", shell_body)
+        self.assertIn("--max-seconds 35", shell_body)
+        self.assertIn('"$artifact_root/staged/reports"', shell_body)
+        self.assertIn('"$artifact_root/staged/reproducers"', shell_body)
+        self.assertNotIn('--report-out "$upload_root', shell_body)
+        self.assertNotIn('--report-out "${upload_root}', shell_body)
+        self.assertNotIn('--output "$upload_root', shell_body)
+        self.assertNotIn('--output "${upload_root}', shell_body)
 
 
 if __name__ == "__main__":

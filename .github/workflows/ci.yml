@@ -2,12 +2,14 @@ name: CI
 
 # Team pull requests run a fast static gate:
 # verified commit signatures, formatting, static/contract gates, cargo-audit,
-# and commit-trailer checks (advisory except the `just dependents-nextest`
-# record). Changes to binding inputs also generate the C header and references.
+# and commit-trailer checks (enforcing Local-Checks, Local-Review,
+# Release-Impact, and changelog.d consistency on every PR, plus
+# `just dependents-nextest` on team fast PRs). Changes to binding inputs also
+# generate the C header and references.
 # External/fork pull requests, `ci:full`
 # pull requests, `workflow_dispatch`, and `workflow_call` runs execute the full
-# CI matrix (`.github/CODEOWNERS` protects `.github/` so fork PRs cannot edit
-# this workflow without owner review). Post-merge verification runs
+# CI matrix (`.github/CODEOWNERS` auto-requests owners for visibility on `.github/`
+# edits, without blocking merges while `require_code_owner_review` is off). Post-merge verification runs
 # continuously on `master` (advancing `canary`). Master pushes refresh Rust
 # caches only when a rust-cache input changes.
 #
@@ -71,8 +73,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   ANDROID_NDK_VERSION: 27.2.12479018
   # The workspace test jobs leave out the suites that have their own jobs:
-  # `wn-cli::cli` (cli-e2e) and `marmot-app::relay_runtime` (relay-runtime).
-  WORKSPACE_FILTER: not (package(marmot-app) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
+  # `wn-cli::cli` (cli-e2e) and `marmot-app-tests::relay_runtime` (relay-runtime).
+  WORKSPACE_FILTER: not (package(marmot-app-tests) & binary(relay_runtime)) and not (package(wn-cli) & binary(cli))
 
 jobs:
   archive-layout-experiment:
@@ -196,7 +198,7 @@ jobs:
       # with authoritative write, maintain, or admin repository permission
       # qualify for the fast static PR gate. External/fork PRs, read-only org
       # members, and unavailable permission checks all fail closed into full CI.
-      # `.github/CODEOWNERS` requires owner review for any change to `.github/`.
+      # `.github/CODEOWNERS` auto-requests owner visibility for any change to `.github/`.
       - name: Classify PR trust
         id: trust
         env:
@@ -319,21 +321,41 @@ jobs:
           path: ${{ runner.temp }}/c-abi.diff
           if-no-files-found: error
 
+  pr-trailers:
+    name: PR commit trailers
+    # Run separately from `changes` so draft `ci:apple` / `ci:full` stand-in PRs
+    # (opened before local review) and external PRs still receive test results
+    # while `Required CI` blocks merge until all trailers pass.
+    if: needs.changes.outputs.ci_mode != 'warm'
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
       - name: PR commit trailers
-        # Advisory, except on team PRs (fast mode, no compile here) a Rust crate
-        # change must record `just dependents-nextest` in `Local-Checks:`.
+        # Enforce Local-Checks, Local-Review, Release-Impact, and changelog
+        # consistency on every PR; require `just dependents-nextest` in
+        # Local-Checks on team fast PRs (where CI skips Rust tests), and keep
+        # it advisory on full-CI PRs (`ci:full` and external/fork PRs).
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CI_MODE: ${{ steps.mode.outputs.ci_mode }}
+          CI_MODE: ${{ needs.changes.outputs.ci_mode }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" && -n "$HEAD_SHA" ]]; then
-            # Never empty: bash 3.2 (macOS) rejects an empty "${array[@]}" under `set -u`.
-            args=(--advisory --base "$BASE_SHA" --head "$HEAD_SHA")
-            if [[ "$CI_MODE" == fast ]]; then
-              args+=(--enforce-dependents)
+            args=(--base "$BASE_SHA" --head "$HEAD_SHA")
+            if [[ "$CI_MODE" != fast ]]; then
+              args+=(--advisory-dependents)
             fi
             python3 scripts/check_pr_trailers.py "${args[@]}"
           fi
@@ -365,6 +387,11 @@ jobs:
 
       - name: Naming gate (retired legacy tokens)
         run: ./scripts/check_legacy_naming.sh
+
+      - name: Test hygiene
+        run: |
+          python3 scripts/check_test_hygiene.py
+          python3 -B scripts/test_check_test_hygiene.py
 
       - name: Tracing and direct-output source audit
         run: |
@@ -427,7 +454,10 @@ jobs:
           python3 scripts/test_classify_ci_changes.py
           python3 scripts/test_ci_workflow_policy.py
           python3 scripts/test_dependents_nextest.py
+          python3 scripts/test_with_verify_lock.py
           python3 scripts/test_flake_report.py
+          python3 scripts/test_target_size_guard.py
+          python3 scripts/test_prune_merged_checkouts.py
 
       - name: Test timing ratchet
         run: |
@@ -465,6 +495,19 @@ jobs:
         # Cargo consumes --locked before dispatching to cargo-audit; cargo-audit
         # itself does not accept --locked after the subcommand.
         run: cargo --locked audit
+
+      - name: Install cargo-hakari
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-hakari@0.9.39
+
+      - name: Workspace-hack is current
+        # Fails when a dependency or feature change was not followed by
+        # `just workspace-hack`, or a member does not take the workspace-hack
+        # as a dev-dependency; see .config/hakari.toml.
+        run: |
+          cargo hakari generate --diff
+          python3 scripts/check_workspace_hack_deps.py
 
   terminal-harness-installers:
     name: Terminal harness installer tests
@@ -1193,7 +1236,7 @@ jobs:
           cargo test -p marmot-app --features "$features" --lib backend_maintenance_collects --locked
           cargo test -p marmot-app --features "$features" --lib runtimes_from_one_app_share --locked
           cargo test -p marmot-app --features "$features" --lib observed_operations:: --locked
-          cargo test -p marmot-app --features "$features" --test relay_telemetry_otlp --locked
+          cargo test -p marmot-app-tests --features "$features" --test relay_telemetry_otlp --locked
           cargo test -p marmot-uniffi --features "$features" --lib --locked -- telemetry::tests \
             chat_list_row_matches_full_list_and_stays_independent_of_chat_count \
             existing_direct_conversation_lookup_is_keyed_and_independent_of_unrelated_chats \
@@ -1401,10 +1444,10 @@ jobs:
           shared-key: relay-runtime
 
       - name: Verify relay runtime shard coverage
-        run: bash scripts/check_ci_partitions.sh count:2 -p marmot-app --test relay_runtime --test startup_hydration --features test-policy-overrides --locked --profile ci -E 'binary(relay_runtime)'
+        run: bash scripts/check_ci_partitions.sh count:2 -p marmot-app-tests --test relay_runtime --test app --features test-policy-overrides --locked --profile ci -E 'binary(relay_runtime)'
 
       - name: Archive relay runtime tests
-        run: python3 scripts/ci_runner.py run relay-runtime-build -- cargo nextest archive -p marmot-app --test relay_runtime --test startup_hydration --features test-policy-overrides --locked --profile ci --archive-file tests.tar.zst
+        run: python3 scripts/ci_runner.py run relay-runtime-build -- cargo nextest archive -p marmot-app-tests --test relay_runtime --test app --features test-policy-overrides --locked --profile ci --archive-file tests.tar.zst
 
       - name: Verify and describe test archive
         run: python3 scripts/ci_runner.py manifest tests.tar.zst
@@ -1497,7 +1540,7 @@ jobs:
 
       - name: Run held peer-index upgrade lookup
         if: matrix.partition == 1
-        run: python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile default --retries 0 -E 'binary(startup_hydration) & test(=existing_direct_conversation_is_not_a_miss_while_upgrade_backfill_is_held)'
+        run: python3 scripts/ci_runner.py run relay-runtime -- cargo nextest run --cargo-metadata target/nextest/cargo-metadata.json --binaries-metadata target/nextest/binaries-metadata.json --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" --profile default --retries 0 -E 'binary(app) & test(=startup_hydration::existing_direct_conversation_is_not_a_miss_while_upgrade_backfill_is_held)'
 
       - name: Upload runner diagnostics
         if: always()
@@ -1636,7 +1679,7 @@ jobs:
           shared-key: simulator-tests
 
       - name: Verify simulator smoke shard coverage
-        run: bash scripts/check_ci_partitions.sh count:2 -p cgka-conformance-simulator --locked --profile ci -E "$(just --evaluate simulator-smoke-filter) and not binary(offline_catchup_regression)"
+        run: bash scripts/check_ci_partitions.sh count:2 -p cgka-conformance-simulator --locked --profile ci -E "$(just --evaluate simulator-smoke-filter) and not (binary(simulator) & test(/^offline_catchup_regression::/))"
 
       - name: Archive default-feature simulator tests
         run: python3 scripts/ci_runner.py run conformance-build -- cargo nextest archive -p cgka-conformance-simulator --locked --profile ci --archive-file simulator.tar.zst
@@ -1750,10 +1793,10 @@ jobs:
             case "$1" in
               smoke-*)
                 "${nextest[@]}" --profile ci --partition "count:${1#smoke-}/2" \
-                  -E "$(just --evaluate simulator-smoke-filter) and not binary(offline_catchup_regression)"
+                  -E "$(just --evaluate simulator-smoke-filter) and not (binary(simulator) & test(/^offline_catchup_regression::/))"
                 ;;
               offline-history)
-                "${nextest[@]}" --profile ci -E 'binary(=offline_catchup_regression)'
+                "${nextest[@]}" --profile ci -E 'binary(=simulator) & test(/^offline_catchup_regression::/)'
                 ;;
               process)
                 "${nextest[@]}" --profile ci \
@@ -1761,8 +1804,8 @@ jobs:
                 ;;
               models)
                 local status=0
-                for binary in route_assurance independent_reference_model lifecycle_model mutation_adequacy protocol_decision_gate semantic_reduction; do
-                  "${nextest[@]}" --profile ci -E "binary(=$binary)" || status=1
+                for module in route_assurance independent_reference_model lifecycle_model mutation_adequacy protocol_decision_gate semantic_reduction; do
+                  "${nextest[@]}" --profile ci -E "binary(=convergence_verification) & test(/^${module}::/)" || status=1
                 done
                 return "$status"
                 ;;
@@ -1836,7 +1879,7 @@ jobs:
         run: just convergence-lane-policy
 
       - name: Validate convergence failure-corpus lifecycle
-        run: python3 scripts/ci_runner.py run conformance-extras -- cargo nextest run -p convergence-campaign-runner --test failure_corpus --locked
+        run: python3 scripts/ci_runner.py run conformance-extras -- cargo nextest run -p convergence-campaign-runner --test campaign --locked -E 'test(/^failure_corpus::/)'
 
       - name: Run focused convergence regressions
         run: just focused-convergence-regressions
@@ -2110,6 +2153,7 @@ jobs:
     needs:
       - signatures
       - changes
+      - pr-trailers
       - rust-format
       - rust-audit
       - terminal-harness-installers
@@ -2141,7 +2185,7 @@ jobs:
       # A full run selects every job, so a skip there means a broken condition
       # rather than an unaffected lane. External/fork PRs and `ci:full` PRs must
       # be full runs; team PRs in fast mode must still pass signatures, changes,
-      # rust-format, and rust-audit.
+      # pr-trailers, rust-format, and rust-audit.
       - name: Require every selected core CI job to succeed
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -2172,6 +2216,7 @@ jobs:
               jq --exit-status --arg apple "$APPLE_OPT_IN" --arg c "${RUN_C:-false}" '
                 .signatures.result == "success"
                 and .changes.result == "success"
+                and .["pr-trailers"].result == "success"
                 and .["rust-format"].result == "success"
                 and .["rust-audit"].result == "success"
                 and ($c != "true" or .["c-smoke"].result == "success")

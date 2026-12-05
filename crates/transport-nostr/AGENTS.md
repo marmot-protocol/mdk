@@ -26,7 +26,7 @@ drop: storage imports loss by count, so a token's count must cover every drop un
 | `src/lib.rs` | `MarmotRelayPlane`: relay sessions, per-account delivery queues and publish clients, notification forwarding, native replay admission bridge, publish accounting, `nostr_builder()`. |
 | `src/delivery_spill.rs` | The plane's side of the durable overflow tail: when a full queue spills and how it reports the disposition. |
 | `src/directory.rs` | Directory fetches (plain, strict, public, inspection) and live directory subscriptions. |
-| `src/known_limits.rs` | `RelayEventLimits` and the one refusal of relays an event is over the known limit of, shared by the adapter's publish and `KnownLimitPublishClient`, which wraps every account publisher. |
+| `src/known_limits.rs` | `RelayEventLimits` and the one refusal of relays an event is over the known limit of, shared by the adapter's publish and `KnownLimitPublishClient`, which wraps every account publisher; `CachedEventLimits`, the adapter's I/O-free `event_size_limits` that a session's size checks read after `warm_event_limits` (mdk#3499). |
 | `src/read_back.rs` | `read_back`, a pending commit's exact-event read (mdk#2332), and its per-account, per-relay hourly cap. |
 | `src/safety.rs` | `RelaySafetyPolicy`: the host-safety chokepoint every relay endpoint passes before a connect. |
 | `src/telemetry.rs` | Relay telemetry snapshots and the export rollup. |
@@ -82,7 +82,9 @@ drop: storage imports loss by count, so a token's count must cover every drop un
   matching or not. Frames not yet read are bounded per relay request, not per query: a queue of the budget plus one
   frame, and the batch its collector is reading, so up to twice that. A public read past `max_events`, cut, or ending
   on `more` or `auth` is incomplete; a plain directory read cut by its byte budget or stopped at an unreadable frame fails, since
-  it cannot say it is partial and a record past the cut would read as absent.
+  it cannot say it is partial and a record past the cut would read as absent. A settling strict read
+  (`DirectoryFetchRequest::settling`, member KeyPackage lookups only) aborts the relays still reading
+  `DIRECTORY_SETTLE_GRACE` after one finished with records; it is incomplete and coalesces apart from a full read.
 - Recovery debt, retry selection and native input qualification belong to the app's recovery runner.
   Bridge the runner's fence plans and borrowed source guards; never fetch history of the plane's own or schedule quiet-period
   repair here. Import actual loss before cursor authorization and retain placement/spill locking through the owner's

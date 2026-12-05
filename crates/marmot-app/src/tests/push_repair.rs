@@ -147,7 +147,7 @@ async fn settle(devices: &mut [&mut Device]) {
     for device in devices.iter_mut() {
         device.can_fetch().await;
         device.client.push_announce_timing.repair_slot = Duration::ZERO;
-        device.client.push_repairs = Default::default();
+        *device.client.push_repairs = Default::default();
     }
 }
 

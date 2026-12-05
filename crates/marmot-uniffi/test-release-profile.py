@@ -548,7 +548,7 @@ class ReleaseProfileTests(unittest.TestCase):
             cwd=ROOT,
         )
         records = [json.loads(line) for line in log.read_text().splitlines() if line]
-        host = [row for row in records if row["argv"][:1] == ["build"] and "--target" not in row["argv"]]
+        host = [row for row in records if row["argv"][:1] == ["rustc"] and "--target" not in row["argv"]]
         android = [row for row in records if "--target" in row["argv"]]
         generate = [row for row in records if row["argv"][:1] == ["run"]]
         self.assertEqual(len(host), 1)
@@ -563,10 +563,13 @@ class ReleaseProfileTests(unittest.TestCase):
         self.assertEqual(len(generate), 1)
         self.assertNotIn("max-page-size", json.dumps(host[0]["target_rustflags"]))
         self.assertFalse(host[0]["rustflags"])
+        for row in host + android:
+            # Without `lib` in the set Cargo applies thin LTO and the shipped bytes change.
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib,staticlib,lib")
         for row in android:
+            self.assertEqual(row["argv"][0], "rustc")
             triple = row["argv"][row["argv"].index("--target") + 1]
             if triple in {"aarch64-linux-android", "x86_64-linux-android"}:
-                self.assertEqual(row["argv"][0], "rustc")
                 split = row["argv"].index("--")
                 self.assertEqual(row["argv"][split + 1:], [
                     "-C", "link-arg=-Wl,-z,max-page-size=16384",
@@ -574,7 +577,7 @@ class ReleaseProfileTests(unittest.TestCase):
                 ])
                 self.assertNotIn("max-page-size", json.dumps(row["target_rustflags"]))
             else:
-                self.assertEqual(row["argv"][0], "build")
+                self.assertNotIn("--", row["argv"])
                 self.assertNotIn("max-page-size", json.dumps(row))
                 self.assertFalse(row["rustflags"])
         self.assertTrue((crate / "output/android/kotlin/dev/ipf/marmotkit/marmot_uniffi.kt").is_file())
@@ -600,7 +603,7 @@ class ReleaseProfileTests(unittest.TestCase):
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
             "target_dir = Path(os.environ['CARGO_TARGET_DIR'])\n"
-            "if args and args[0] == 'build' and '--target' not in args:\n"
+            "if args and args[0] == 'rustc' and '--target' not in args:\n"
             "    out = target_dir / 'release' / 'libmarmot_uniffi.so'\n"
             "    out.parent.mkdir(parents=True, exist_ok=True)\n"
             "    out.write_bytes(b'library')\n"
@@ -696,7 +699,7 @@ class ReleaseProfileTests(unittest.TestCase):
             "    handle.write(json.dumps(entry) + '\\n')\n"
             "args = sys.argv[1:]\n"
             "target_dir = Path(os.environ['CARGO_TARGET_DIR'])\n"
-            "if args and args[0] == 'build':\n"
+            "if args and args[0] == 'rustc':\n"
             "    triple = args[args.index('--target') + 1] if '--target' in args else None\n"
             "    if triple:\n"
             "        out = target_dir / triple / 'release' / 'libmarmot_uniffi.a'\n"
@@ -723,7 +726,7 @@ class ReleaseProfileTests(unittest.TestCase):
         env["PRODUCT_ANALYTICS_EXPORT"] = "1"
         subprocess.run([str(HERE / script)], check=True, env=env, cwd=ROOT)
         records = [json.loads(line) for line in log.read_text().splitlines() if line]
-        builds = [row for row in records if row["argv"][:1] == ["build"]]
+        builds = [row for row in records if row["argv"][:1] == ["rustc"]]
         generate = [row for row in records if row["argv"][:1] == ["run"]]
         self.assertGreaterEqual(len(builds), 1 + len(extras["targets"]))
         for row in records:
@@ -733,6 +736,9 @@ class ReleaseProfileTests(unittest.TestCase):
             self.assertNotIn("CARGO_PROFILE_RELEASE_STRIP=symbols", " ".join(row["argv"]))
         target_builds = [row for row in builds if "--target" in row["argv"]]
         self.assertEqual(len(target_builds), len(extras["targets"]))
+        for row in builds:
+            # Without `lib` in the set Cargo applies thin LTO, which rejects -C embed-bitcode=no.
+            self.assertEqual(row["argv"][row["argv"].index("--crate-type") + 1], "cdylib,staticlib,lib")
         for row in target_builds:
             triple = row["argv"][row["argv"].index("--target") + 1]
             if triple == "aarch64-apple-ios":

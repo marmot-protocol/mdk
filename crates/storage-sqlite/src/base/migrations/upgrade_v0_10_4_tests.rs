@@ -224,6 +224,8 @@ fn v0_10_4_account_upgrades_without_losing_state_or_raising_notices() {
         // Nothing v0.10.4 held becomes recovery debt or a notice.
         for table in [
             "account_recovery_epoch_gaps",
+            "account_recovery_route_budget",
+            "account_recovery_route_pacing",
             "account_delivery_loss_evidence",
             "account_delivery_spill",
         ] {

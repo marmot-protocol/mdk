@@ -182,15 +182,17 @@ command matrix beside durable evidence.
 
 - **`src/reference_convergence.rs`** — Production-independent selector/canonicalizer oracle; no production engine
   imports.
-- **`src/lifecycle_model.rs`** — Stateright mirror of `formal/liveness/ConvergenceLifecycle.tla`; transitions carry
-  stable action ids projectable into Scenario IR.
-- **`src/mutation_adequacy.rs`** — Single-rule semantic mutants, simulator-only. Production code is never compiled with
-  a mutation feature. `tests/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`.
+- **`src/lifecycle_model.rs`** — Stateright mirror of the core pre-parking base subset (`self_updates_remaining: 3`, freeze/settle, crash/restart, resource failure, pending admin, losing-joiner repair) of `formal/liveness/ConvergenceLifecycle.tla` (which owns the extended bounded temporal specification); transitions carry stable action ids projectable into Scenario IR.
+- **`src/mutation_adequacy.rs`** — Surviving single-rule semantic sentinels calling real `cgka_engine::convergence`,
+  `EngineHarnessSubject`, or Stateright `LifecycleModel`. Production code is never compiled with a mutation feature.
+  `tests/convergence_verification/mutation_adequacy.rs` drift-checks `MUTATION_MATRIX.md`. (A standalone scheduled
+  sanitizers/`cargo-mutants` workflow is defined in `.github/workflows/sanitizers-nightly.yml` and not yet cited as
+  active assurance evidence.)
 - **`src/route_assurance.rs`** — Ownership for every production convergence decision route plus reopenable claim
   records. Source-marker and `CONVERGENCE_ROUTE_MATRIX.md` drift tests force review when a route changes. Records
   evidence only; never participates in selection.
 - **`src/policy_contract.rs`** — Machine-readable convergence-policy classification (conformance metadata, not wire
-  format). `tests/protocol_decision_gate.rs` pins it against `PROTOCOL_DECISIONS.md`.
+  format). `tests/convergence_verification/protocol_decision_gate.rs` pins it against `PROTOCOL_DECISIONS.md`.
 - **`src/policy_cases.rs`** — `PolicyCase` DTOs and selection-reasoning helpers for the cases shared with Tamarin.
 - **`src/policy_sweep.rs`** — Feature-gated one-variable sweeps; prohibit production auto-tuning.
 - **Re-exports** — `cgka_engine::{canonicalization, convergence, openmls_projection}` are re-exported for tests: the
@@ -241,7 +243,7 @@ scenario does this after the initial Welcome joins).
 ## How to add a new scripted scenario
 
 1. Prefer a `ScenarioSpec` when the case should become portable or reportable.
-2. For narrow engine-harness behavior, add a test fn in `tests/canonical_scenarios.rs`.
+2. For narrow engine-harness behavior, add a test fn in `tests/simulator/canonical_scenarios.rs`.
 3. Build N clients with `ClientBuilder::new(pad32(b"alice")).registry(registry()).attach(&bus)` only when the test needs
    lower-level harness control. The label bytes seed deterministic Nostr keys; use `client.member_id()` when a scenario
    needs the actual engine member id.
@@ -296,9 +298,9 @@ relay sync.
 Keep these aligned with [`README.md`](README.md), [`SCENARIOS.md`](SCENARIOS.md), and
 [`PROPERTY_TESTS.md`](PROPERTY_TESTS.md) when filling a gap.
 
-- **`HarnessIntent` does not generate Invite / UpgradeCapabilities / UpdateGroupProfile.** It stays the small
-  shrinkable send/leave strategy. `chat-journey/v1` generates legal invites and profile changes as canonical IR and
-  relies on saved-input semantic reduction; upgrade lifecycle remains separate.
+- **`HarnessIntent` does not generate `UpgradeCapabilities`.** It now covers `Send`, `SelfUpdate`,
+  `UpdateGroupProfile`, `PromoteAdmin`, `Invite`, `Remove`, and `Leave` across all client indices (`0..n_clients`);
+  upgrade lifecycle remains separate in `prop_upgrade_confirm_or_fail_round_trip`.
 - **Partition policy is scripted, not strategy-driven.** Proptest drives FIFO / Reverse / SeededRandom only.
 - **Storage-loss families are future work.** Generated coverage is broad but not exhaustive.
 - **Welcome-joined members retain their own join commit** as a permanently deferred transport input. Latecomer arms
@@ -318,7 +320,7 @@ Keep these aligned with [`README.md`](README.md), [`SCENARIOS.md`](SCENARIOS.md)
   `--strict-oracle`. The multi-process subject is: `process_subject_descriptor` does not advertise
   `SubjectCapability::VirtualTime`, so preflight rejects `AdvanceTime` as `unsupported_subject_capability`, and
   `node_protocol` has no clock surface to move. Node deadlines would run on real elapsed time — fine for settling slack,
-  wrong for landing on a boundary. Keep such scenarios in `tests/canonical_scenarios.rs` until the node protocol grows
+  wrong for landing on a boundary. Keep such scenarios in `tests/simulator/canonical_scenarios.rs` until the node protocol grows
   a virtual clock the process subject can honestly advertise.
 - **Failure minimization is conservative.** No domain-specific shrinker yet; complete state-digest fingerprints remain
   diagnostic evidence.
@@ -359,6 +361,6 @@ Add the narrowest gate that covers the change:
   `just convergence-verification-ci`.
 - Adversarial catalog, policy sweeps, or `test-policy-overrides` behavior: `just adversarial-reliability-ci`.
 - Family generators: the family's test file plus a strict file-backed report or campaign canary on a fresh `--out`.
-- Policy cases: `cargo test -p cgka-conformance-simulator --test generated_policy_cases --test policy_case_tamarin_drift`.
+- Policy cases: `cargo nextest run -p cgka-conformance-simulator --test simulator -E 'test(/^generated_policy_cases::/) | test(/^policy_case_tamarin_drift::/)'`.
 - Convergence policy/resource/scheduler constants: `just convergence-ledger-gate`.
 - Process/app adapters: the explicit ignored tests and commands named in [`tests/AGENTS.md`](tests/AGENTS.md).

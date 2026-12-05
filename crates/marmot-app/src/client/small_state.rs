@@ -252,12 +252,7 @@ impl AppClient {
     fn apply_sibling_archives(&mut self, archives: Vec<(String, bool)>) -> Vec<String> {
         let mut previous = Vec::new();
         for (group_id_hex, archived) in archives {
-            let Some(group) = self
-                .state
-                .groups
-                .iter_mut()
-                .find(|group| group.group_id_hex == group_id_hex)
-            else {
+            let Some(group) = self.state.groups.get_hex_mut(&group_id_hex) else {
                 // The next pass tries again.
                 tracing::warn!(
                     target: TRACE_TARGET,
@@ -277,12 +272,7 @@ impl AppClient {
         }
         if let Err(error) = self.save_state_with_pending_local_group_deletion_frontier_clears() {
             for (group_id_hex, archived) in &previous {
-                if let Some(group) = self
-                    .state
-                    .groups
-                    .iter_mut()
-                    .find(|group| group.group_id_hex == *group_id_hex)
-                {
+                if let Some(group) = self.state.groups.get_hex_mut(group_id_hex) {
                     group.archived = *archived;
                 }
             }

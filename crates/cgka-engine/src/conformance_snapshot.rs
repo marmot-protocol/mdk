@@ -16,7 +16,6 @@ use cgka_traits::message::{MessageRecord, MessageState, StoredMessagePayload};
 use cgka_traits::storage::{StorageError, StorageProvider};
 use cgka_traits::types::{EpochId, GroupId};
 use openmls::prelude::ProtocolVersion;
-use openmls::treesync::Node;
 use openmls_traits::storage::{CURRENT_VERSION, StorageProvider as OpenMlsStorageProvider};
 use openmls_traits::types::VerifiableCiphersuite;
 use serde::{Deserialize, Serialize};
@@ -357,17 +356,12 @@ pub(crate) fn capture_group_snapshot<S: StorageProvider>(
     let exporter_commitment_sha256 = hex::encode(commitment.finalize());
     drop(exporter_secret);
 
-    let nodes = crate::app_components::ratchet_tree_nodes(mls_group.export_ratchet_tree())?;
     let mut leaves = Vec::new();
-    for (node_index, node) in nodes.into_iter().enumerate() {
-        let Some(Node::LeafNode(leaf)) = node else {
-            continue;
-        };
-        let leaf_index = u32::try_from(node_index / 2)
-            .map_err(|_| EngineError::Backend("conformance leaf index overflow".into()))?;
-        let account_identity = crate::identity::validated_member_id_of_leaf(&leaf)?;
+    for (leaf_index, leaf) in crate::app_components::group_tree_leaves(&mls_group) {
+        let leaf_index = leaf_index.u32();
+        let account_identity = crate::identity::validated_member_id_of_leaf(leaf)?;
         let capabilities = leaf.capabilities();
-        let mut app_components = crate::app_components::app_components_of_leaf(&leaf)?
+        let mut app_components = crate::app_components::app_components_of_leaf(leaf)?
             .ids
             .into_iter()
             .collect::<Vec<_>>();

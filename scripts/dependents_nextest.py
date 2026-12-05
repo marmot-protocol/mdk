@@ -3,7 +3,7 @@
 
 Team PRs compile nothing in CI, so this is the local stand-in for the Canary's
 workspace tests, scoped to what the change can break. It uses the Canary's
-feature set and runs `marmot-app`'s `relay_runtime` suite too. When `wn-cli` is
+feature set and runs `marmot-app-tests`' `relay_runtime` suite too. When `wn-cli` is
 affected it then runs `wn-cli`'s subprocess-heavy `cli` binary on its own, as
 CI's `CLI e2e` job does. It leaves out `cgka-conformance-simulator` (the
 land-change smoke and `just simulator-smoke` cover it).
@@ -132,11 +132,21 @@ def main(argv: list[str] | None = None) -> int:
     if not commands:
         print(f"dependents-nextest: no testable crate changed since {args.base}")
         return 0
+    if args.print:
+        for command in commands:
+            print("dependents-nextest: " + " ".join(command), flush=True)
+        return 0
+    # Lazy import keeps isolated check_pr_trailers tests independent of with_verify_lock.py.
+    from with_verify_lock import acquire_verify_lock, run_command
+
     failed = False
-    for command in commands:
-        print("dependents-nextest: " + " ".join(command), flush=True)
-        if not args.print:
-            failed |= subprocess.run(command, cwd=ROOT).returncode != 0
+    with acquire_verify_lock("dependents-nextest"):
+        for command in commands:
+            print("dependents-nextest: " + " ".join(command), flush=True)
+            rc, cancelled = run_command(command, cwd=ROOT)
+            if cancelled is not None:
+                return rc
+            failed |= rc != 0
     return 1 if failed else 0
 
 

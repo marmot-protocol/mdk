@@ -1,5 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 struct Scheduler {
@@ -225,6 +227,57 @@ async fn batches_preserve_first_trigger_and_label_automatic_retries() {
     worker.await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn schedule_keeps_one_live_worker_and_coalesces_into_its_single_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = MarmotApp::with_relay(tmp.path(), "wss://relay.example");
+    let uploader = AuditLogTrackerUploader::new(
+        app.clone(),
+        Arc::new(StdMutex::new(None)),
+        RuntimeLifecycle::new(),
+        AuditRetentionWorker::new(app),
+    );
+    let worker = || {
+        let worker = uploader.worker.lock().unwrap();
+        let worker = worker.as_ref().expect("schedule starts a worker");
+        (worker.handle.id(), worker.commands.capacity())
+    };
+
+    // The worker has not run yet, so the first trigger takes the only queue
+    // slot. Later triggers coalesce instead of queueing or starting a worker.
+    uploader.schedule("first");
+    let (first, free) = worker();
+    assert_eq!(free, 0, "one trigger fills the queue");
+    for _ in 0..50 {
+        uploader.schedule("coalesced");
+    }
+    assert_eq!(worker(), (first, 0));
+
+    // The worker takes the queued trigger; nothing else was queued behind it.
+    tokio::task::yield_now().await;
+    assert_eq!(worker(), (first, APP_RUNTIME_AUDIT_TRACKER_QUEUE));
+    uploader.schedule("joins window");
+    assert_eq!(worker().0, first, "a live worker is reused");
+
+    let handle_finished = || {
+        let worker = uploader.worker.lock().unwrap();
+        worker.as_ref().unwrap().handle.is_finished()
+    };
+    uploader
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .handle
+        .abort();
+    while !handle_finished() {
+        tokio::task::yield_now().await;
+    }
+    uploader.schedule("after exit");
+    assert_ne!(worker().0, first, "a finished worker is replaced");
+}
+
 const V5_DEST: &str = "audit-status-test";
 
 /// A runtime holding the root lease, with one real recorder row for "alice"
@@ -265,48 +318,55 @@ fn v5_sender(endpoint: &str, token: &str) -> AuditOtlpSender {
     AuditOtlpSender::for_loopback_dev(V5_DEST, endpoint, token).unwrap()
 }
 
+async fn accept_v5_request(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let mut bytes = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        bytes.extend_from_slice(&buf[..n]);
+        let Some(end) = bytes.windows(4).position(|x| x == b"\r\n\r\n") else {
+            continue;
+        };
+        let length: usize = String::from_utf8_lossy(&bytes[..end])
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .and_then(|value| value.trim().parse().ok())
+            })
+            .unwrap();
+        if bytes.len() >= end + 4 + length {
+            return stream;
+        }
+    }
+}
+
+async fn answer_v5_request(mut stream: TcpStream, status: u16) {
+    let reply = format!(
+        "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+    );
+    stream.write_all(reply.as_bytes()).await.unwrap();
+}
+
 /// An OTLP receiver answering requests with `statuses` in order (the last one
 /// repeats), reporting each request on the returned channel.
 async fn v5_receiver(statuses: Vec<u16>) -> (String, mpsc::UnboundedReceiver<u16>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
     let (requests, observed) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut statuses = VecDeque::from(statuses);
         loop {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut buf = [0; 4096];
-            loop {
-                let n = stream.read(&mut buf).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&buf[..n]);
-                let Some(end) = bytes.windows(4).position(|x| x == b"\r\n\r\n") else {
-                    continue;
-                };
-                let length: usize = String::from_utf8_lossy(&bytes[..end])
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .and_then(|value| value.trim().parse().ok())
-                    })
-                    .unwrap();
-                if bytes.len() >= end + 4 + length {
-                    break;
-                }
-            }
+            let stream = accept_v5_request(&listener).await;
             let status = if statuses.len() > 1 {
                 statuses.pop_front().unwrap()
             } else {
                 statuses[0]
             };
             requests.send(status).unwrap();
-            let reply = format!(
-                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-            );
-            stream.write_all(reply.as_bytes()).await.unwrap();
+            answer_v5_request(stream, status).await;
         }
     });
     (endpoint, observed)
@@ -338,6 +398,84 @@ fn alice_status(runtime: &crate::MarmotAppRuntime) -> crate::AuditDeliveryStatus
     let status = statuses.pop().unwrap();
     assert_eq!(status.account_ref, "alice");
     status
+}
+
+#[tokio::test(start_paused = true)]
+async fn schedule_coalesces_activity_while_the_uploader_is_in_flight() {
+    const IO_BOUND: Duration = Duration::from_secs(5);
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, runtime) = v5_runtime(tmp.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/logs", listener.local_addr().unwrap());
+    runtime
+        .set_audit_otlp_sender(Some(v5_sender(&endpoint, "token")))
+        .unwrap();
+    let uploader = runtime.shared.audit_log_tracker_uploader.as_ref().unwrap();
+    let window = Duration::from_secs(5);
+    uploader.set_batch_window_for_test(window);
+
+    uploader.schedule("send_message");
+    let (worker_id, commands) = {
+        let worker = uploader.worker.lock().unwrap();
+        let worker = worker.as_ref().unwrap();
+        (worker.handle.id(), worker.commands.clone())
+    };
+    tokio::time::sleep(window).await;
+    // Let socket and disk I/O run without Tokio auto-advancing the HTTP timeout.
+    tokio::time::resume();
+    let first = tokio::time::timeout(IO_BOUND, accept_v5_request(&listener))
+        .await
+        .expect("the first scheduled pass must reach the receiver");
+
+    tokio::time::pause();
+    let other = uploader.clone();
+    for trigger in [
+        "inbound_event",
+        "send_message",
+        "convergence",
+        "inbound_event",
+    ] {
+        other.schedule(trigger);
+    }
+    tokio::time::advance(2 * window).await;
+    assert_eq!(
+        uploader
+            .worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .handle
+            .id(),
+        worker_id,
+        "activity must reuse the worker with the open request"
+    );
+    assert_eq!(
+        commands.max_capacity() - commands.capacity(),
+        1,
+        "only one trigger can wait behind the open request"
+    );
+
+    tokio::time::resume();
+    answer_v5_request(first, 200).await;
+    drop(
+        tokio::time::timeout(IO_BOUND, commands.reserve())
+            .await
+            .expect("the worker must take the queued trigger after delivery")
+            .unwrap(),
+    );
+    assert!(alice_status(&runtime).last_success_at_ms.is_some());
+
+    // Record after the first pass drains so only the follow-up can send this row.
+    tokio::time::pause();
+    record_v5_row(&app);
+    tokio::time::advance(window).await;
+    tokio::time::resume();
+    let follow_up = tokio::time::timeout(IO_BOUND, accept_v5_request(&listener))
+        .await
+        .expect("the queued trigger must deliver new rows without more activity");
+    answer_v5_request(follow_up, 200).await;
+    runtime.shutdown_and_close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

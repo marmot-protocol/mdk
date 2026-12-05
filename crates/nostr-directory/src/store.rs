@@ -19,9 +19,9 @@ use super::ids::{
     normalize_account_ids, npub_for_account_id, npub_for_account_id_lossy, parse_account_id_hex,
 };
 use super::published_records::{
-    AccountRelayListStatus, DirectoryFreshness, FetchedKeyPackage, evidence_allows_key_package,
-    key_package_from_record, merge_relay_list_status, push_unique_strings,
-    relay_list_state_from_event,
+    AccountRelayListStatus, DirectoryFreshness, FetchedKeyPackage, cache_watermarks_allow,
+    evidence_allows_key_package, key_package_from_record, merge_relay_list_status,
+    network_package_allows, push_unique_strings, relay_list_state_from_event,
 };
 use super::records::{
     DirectoryKeyPackage, FetchedFollowList, KIND_NOSTR_CONTACT_LIST, KIND_NOSTR_METADATA,
@@ -36,6 +36,28 @@ use super::{Directory, DirectoryCache};
 enum DeletionEvidenceScope {
     KeyPackageQuery,
     ScopedTarget,
+}
+
+type JournalEntries = (
+    Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
+    Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
+);
+
+fn record_selected_package(
+    shared: &SqliteSharedStorage,
+    fetched: &FetchedKeyPackage,
+    observed_at: u64,
+) -> Result<(), DirectoryError> {
+    shared.put_public_key_package_replacement(
+        &storage_sqlite::PublicKeyPackageReplacementRecord {
+            account_id_hex: fetched.account_id_hex.clone(),
+            key_package_id: fetched.key_package_id.clone(),
+            event_id_hex: fetched.key_package_event_id.clone(),
+            event_created_at: fetched.created_at,
+            observed_at,
+        },
+    )?;
+    Ok(())
 }
 
 fn deletion_barriers(
@@ -117,12 +139,48 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         records: &[RelayEventRecord],
     ) -> Result<(), DirectoryError> {
-        self.journal_key_package_records_with_scope(
+        self.journal_evidence([Self::key_package_journal_entries(
             account_id_hex,
             records,
             DeletionEvidenceScope::KeyPackageQuery,
-        )
+            self.directory_freshness(),
+        )])
         .await
+    }
+
+    pub(super) async fn journal_key_package_reply<'a>(
+        &self,
+        authors: impl Clone + Iterator<Item = (&'a str, &'a [RelayEventRecord])>,
+    ) -> Result<(), DirectoryError> {
+        let freshness = self.directory_freshness();
+        // A future event may become eligible while an earlier author is
+        // writing. Keep per-author clock checks for such replies; otherwise
+        // use the same cutoff for the whole reply, even if the clock steps.
+        if authors
+            .clone()
+            .flat_map(|(_, records)| records)
+            .any(|record| {
+                matches!(record.event.kind, KIND_MARMOT_KEY_PACKAGE | 5)
+                    && !freshness.accepts(record)
+            })
+        {
+            for (account, records) in authors {
+                self.journal_key_package_records(account, records).await?;
+            }
+            return Ok(());
+        }
+        let evidence = authors
+            .map(|(account, records)| {
+                Self::key_package_journal_entries(
+                    account,
+                    records,
+                    DeletionEvidenceScope::KeyPackageQuery,
+                    freshness,
+                )
+            })
+            .filter(|(replacements, barriers)| !replacements.is_empty() || !barriers.is_empty())
+            .collect::<Vec<_>>();
+        self.journal_evidence(evidence).await
     }
 
     pub(super) async fn journal_scoped_deletion_records(
@@ -130,28 +188,33 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         records: &[RelayEventRecord],
     ) -> Result<(), DirectoryError> {
-        self.journal_key_package_records_with_scope(
+        self.journal_evidence([Self::key_package_journal_entries(
             account_id_hex,
             records,
             DeletionEvidenceScope::ScopedTarget,
-        )
+            self.directory_freshness(),
+        )])
         .await
     }
 
-    async fn journal_key_package_records_with_scope(
+    async fn journal_evidence(
         &self,
-        account_id_hex: &str,
-        records: &[RelayEventRecord],
-        evidence_scope: DeletionEvidenceScope,
+        evidence: impl AsRef<[JournalEntries]> + Send + 'static,
     ) -> Result<(), DirectoryError> {
-        let (replacements, barriers) =
-            self.key_package_journal_entries(account_id_hex, records, evidence_scope);
-        if replacements.is_empty() && barriers.is_empty() {
+        if evidence
+            .as_ref()
+            .iter()
+            .all(|(replacements, barriers)| replacements.is_empty() && barriers.is_empty())
+        {
             return Ok(());
         }
         let directory = self.clone();
         blocking_directory_task(move || {
-            directory.put_key_package_journal_entries(replacements, barriers)
+            directory
+                .resources
+                .shared_storage()?
+                .put_key_package_evidence(evidence.as_ref())?;
+            Ok(())
         })
         .await
     }
@@ -164,51 +227,28 @@ impl<R: DirectoryResources> Directory<R> {
         account_id_hex: &str,
         records: &[RelayEventRecord],
     ) -> Result<PublicKeyPackageEvidenceSnapshot, DirectoryError> {
-        let (replacements, barriers) = self.key_package_journal_entries(
+        let (replacements, barriers) = Self::key_package_journal_entries(
             account_id_hex,
             records,
             DeletionEvidenceScope::KeyPackageQuery,
+            self.directory_freshness(),
         );
         let directory = self.clone();
         let account = account_id_hex.to_owned();
         blocking_directory_task(move || {
-            directory.put_key_package_journal_entries(replacements, barriers)?;
-            Ok(directory
-                .resources
-                .shared_storage()?
-                .key_package_evidence_snapshot(&account)?)
+            let shared = directory.resources.shared_storage()?;
+            shared.put_key_package_evidence(&[(replacements, barriers)])?;
+            Ok(shared.key_package_evidence_snapshot(&account)?)
         })
         .await
     }
 
-    fn put_key_package_journal_entries(
-        &self,
-        replacements: Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
-        barriers: Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
-    ) -> Result<(), DirectoryError> {
-        if replacements.is_empty() && barriers.is_empty() {
-            return Ok(());
-        }
-        let shared = self.resources.shared_storage()?;
-        for replacement in replacements {
-            shared.put_public_key_package_replacement(&replacement)?;
-        }
-        for barrier in barriers {
-            shared.put_public_key_package_barrier(&barrier)?;
-        }
-        Ok(())
-    }
-
     fn key_package_journal_entries(
-        &self,
         account_id_hex: &str,
         records: &[RelayEventRecord],
         evidence_scope: DeletionEvidenceScope,
-    ) -> (
-        Vec<storage_sqlite::PublicKeyPackageReplacementRecord>,
-        Vec<storage_sqlite::PublicKeyPackageBarrierRecord>,
-    ) {
-        let freshness = self.directory_freshness();
+        freshness: DirectoryFreshness,
+    ) -> JournalEntries {
         let replacements = records
             .iter()
             .filter(|record| {
@@ -360,19 +400,75 @@ impl<R: DirectoryResources> Directory<R> {
         replace_cross_slot: bool,
     ) -> Result<(), DirectoryError> {
         let freshness = self.directory_freshness();
-        self.resources
-            .shared_storage()?
-            .put_public_key_package_replacement(
-                &storage_sqlite::PublicKeyPackageReplacementRecord {
-                    account_id_hex: fetched.account_id_hex.clone(),
-                    key_package_id: fetched.key_package_id.clone(),
-                    event_id_hex: fetched.key_package_event_id.clone(),
-                    event_created_at: fetched.created_at,
-                    observed_at: freshness.now,
-                },
-            )?;
-        self.update_directory_entry_with_options(
+        record_selected_package(&self.resources.shared_storage()?, fetched, freshness.now)?;
+        self.project_key_package(
             &fetched.account_id_hex,
+            &fetched.relay_lists,
+            replace_cross_slot,
+            freshness,
+            |_, evidence| {
+                Ok(evidence_allows_key_package(
+                    evidence,
+                    Some(&fetched.key_package_id),
+                    &fetched.key_package_event_id,
+                    fetched.created_at,
+                    freshness,
+                )
+                .then_some(fetched))
+            },
+        )
+    }
+
+    pub(super) fn project_member_key_packages(
+        &self,
+        account_id_hex: &str,
+        relay_lists: &AccountRelayListStatus,
+        packages: &mut Vec<FetchedKeyPackage>,
+    ) -> Result<(), DirectoryError> {
+        let freshness = self.directory_freshness();
+        self.project_key_package(
+            account_id_hex,
+            relay_lists,
+            true,
+            freshness,
+            move |shared, evidence| {
+                packages.retain(|fetched| network_package_allows(evidence, fetched));
+                let Some(fetched) = packages.first() else {
+                    return Ok(None);
+                };
+                // Preserve positive evidence when the bounded journal lacks
+                // the selected publication. Later silence cannot prove absence.
+                if !evidence.replacements.iter().any(|entry| {
+                    entry.key_package_id == fetched.key_package_id
+                        && entry.event_id_hex == fetched.key_package_event_id
+                        && entry.event_created_at == fetched.created_at
+                }) {
+                    record_selected_package(shared, fetched, freshness.now)?;
+                }
+                Ok(cache_watermarks_allow(
+                    evidence,
+                    &fetched.key_package_event_id,
+                    fetched.created_at,
+                    freshness,
+                )
+                .then_some(fetched))
+            },
+        )
+    }
+
+    fn project_key_package<'a>(
+        &self,
+        account_id_hex: &str,
+        relay_lists: &AccountRelayListStatus,
+        replace_cross_slot: bool,
+        freshness: DirectoryFreshness,
+        select: impl FnOnce(
+            &SqliteSharedStorage,
+            &PublicKeyPackageEvidenceSnapshot,
+        ) -> Result<Option<&'a FetchedKeyPackage>, DirectoryError>,
+    ) -> Result<(), DirectoryError> {
+        self.update_directory_entry_with_options(
+            account_id_hex,
             "directory",
             true,
             true,
@@ -382,8 +478,10 @@ impl<R: DirectoryResources> Directory<R> {
                 };
                 let evidence = shared.key_package_evidence_snapshot(&entry.account_id_hex)?;
                 let merged_relays =
-                    merge_relay_list_status(entry.relay_lists.clone(), fetched.relay_lists.clone());
-                let mut mutated = merged_relays != entry.relay_lists;
+                    merge_relay_list_status(entry.relay_lists.clone(), relay_lists.clone());
+                // A selector also owns the relay-list update. Check that the
+                // cache copies agree even if the merged entry is unchanged.
+                let mut mutated = replace_cross_slot || merged_relays != entry.relay_lists;
                 entry.relay_lists = merged_relays;
 
                 // Drop any cached KeyPackage that the shared journal now fences
@@ -401,17 +499,9 @@ impl<R: DirectoryResources> Directory<R> {
                     mutated = true;
                 }
 
-                // Never admit a KeyPackage that the journal already fences
-                // (including older same-slot replays and higher-id same-second ties).
-                if !evidence_allows_key_package(
-                    &evidence,
-                    Some(fetched.key_package_id.as_str()),
-                    &fetched.key_package_event_id,
-                    fetched.created_at,
-                    freshness,
-                ) {
+                let Some(fetched) = select(shared, &evidence)? else {
                     return Ok(mutated);
-                }
+                };
 
                 match entry.key_package.as_mut() {
                     Some(cached)
@@ -818,6 +908,12 @@ impl<R: DirectoryResources> Directory<R> {
         Ok(())
     }
 
+    pub(crate) fn ingest_directory_relay_events(&self, records: Vec<RelayEventRecord>) {
+        for record in records {
+            let _ = self.ingest_directory_relay_event(record);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn save_directory_entry(
         &self,
@@ -894,6 +990,7 @@ impl<R: DirectoryResources> Directory<R> {
             key_package: None,
         };
         let mut changed = false;
+        let mut created_new_user = false;
         let result: Result<(), DirectoryError> = (|| {
             let _lane = self
                 .state
@@ -914,6 +1011,7 @@ impl<R: DirectoryResources> Directory<R> {
                 })
                 .transpose()?;
             let mut current = select_newer_directory_entry(cached_entry, shared_entry);
+            created_new_user = current.is_none();
             let mut proposed = match current.clone() {
                 Some(existing) => Some(existing),
                 None if create_missing => {
@@ -978,7 +1076,7 @@ impl<R: DirectoryResources> Directory<R> {
         // the shared row changed but a later account-cache write failed.
         if changed {
             self.resources.directory_entry_changed(&account_id_hex);
-            if result.is_ok() {
+            if result.is_ok() && created_new_user {
                 self.request_directory_sync_rebuild();
             }
         }

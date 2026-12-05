@@ -106,6 +106,7 @@ impl Fixture {
     fn signal(&self) {
         let _ = self
             .app
+            .inner
             .presentation_signals
             .updates
             .send(PresentationInvalidation {
@@ -228,7 +229,12 @@ async fn first_window_prepares_only_selected_rows_and_never_opens_legacy_list() 
     assert!(sub.snapshot.has_more_after);
     assert_eq!(f.runtime.events.receiver_count(), before + 1);
     assert!(
-        f.app.chat_list_projection_warmed.lock().unwrap().is_empty(),
+        f.app
+            .inner
+            .chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .is_empty(),
         "bounded path must not warm a legacy full list"
     );
     assert!(matches!(
@@ -490,6 +496,7 @@ async fn lag_and_cancelled_receiver_recover_without_new_events() {
     for _ in 0..1000 {
         let _ = f
             .app
+            .inner
             .presentation_signals
             .updates
             .send(PresentationInvalidation {
@@ -719,24 +726,45 @@ async fn account_deactivation_closes_idle_window_even_with_surviving_command_han
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn initial_subscription_is_attached_before_a_concurrent_storage_commit() {
-    use cgka_traits::storage::{StorageError, StorageProvider};
+    type PauseGate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+    static GATE: std::sync::Mutex<Option<PauseGate>> = std::sync::Mutex::new(None);
+    struct ClearTrace<'a>(&'a SqliteAccountStorage);
+    impl Drop for ClearTrace<'_> {
+        fn drop(&mut self) {
+            let _ = GATE.lock().unwrap().take();
+            let _ = self
+                .0
+                .trace_queries_for_test(rusqlite::trace::TraceEventCodes::empty(), None);
+        }
+    }
+    fn pause_after_window_read(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Profile(statement, _) = event else {
+            return;
+        };
+        let sql = statement.sql();
+        if !sql.trim_start().starts_with("SELECT") || !sql.contains("chat_list_rows") {
+            return;
+        }
+        let Some((entered_tx, release_rx)) = GATE.lock().unwrap().take() else {
+            return;
+        };
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }
+
     let f = Fixture::new(20);
-    let (held_tx, held_rx) = oneshot::channel();
+    // Declare `clear_trace` before `release_tx` so panics drop `release_tx` first and unblock RO.
+    let clear_trace = ClearTrace(&f.store);
+    let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let store = f.store.clone();
-    let account = f.account_id.clone();
-    let writer = std::thread::spawn(move || {
-        store
-            .with_transaction(|s| -> Result<(), StorageError> {
-                held_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                s.app_storage()
-                    .set_chat_manually_unread(&account, "0000", true, &|_, _| false)?;
-                Ok(())
-            })
-            .unwrap();
-    });
-    held_rx.await.unwrap();
+    *GATE.lock().unwrap() = Some((entered_tx, release_rx));
+    f.store
+        .trace_queries_for_test(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(pause_after_window_read),
+        )
+        .unwrap();
+
     let before = f.runtime.events.receiver_count();
     let runtime = f.runtime.clone();
     let opening = tokio::spawn(async move {
@@ -744,21 +772,41 @@ async fn initial_subscription_is_attached_before_a_concurrent_storage_commit() {
             .open_chat_list_window("alice", ChatListView::Unread, Some(10))
             .await
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.runtime.events.receiver_count() == before {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.runtime.events.receiver_count(),
+        before + 1,
+        "subscription receivers must attach before the initial read"
+    );
     assert!(
         !opening.is_finished(),
-        "first read must still be waiting for the writer"
+        "initial read must still be paused inside storage"
     );
+    // Commit and broadcast concurrently while the WAL RO snapshot read is paused.
+    let runtime_for_write = f.runtime.clone();
+    let write = tokio::task::spawn_blocking(move || {
+        runtime_for_write
+            .set_chat_manually_unread("alice", "0000", true)
+            .unwrap();
+    });
+    match tokio::time::timeout(Duration::from_secs(5), write).await {
+        Ok(join_res) => join_res.unwrap(),
+        Err(_) => {
+            let _ = release_tx.send(());
+            panic!("concurrent write blocked behind paused initial UI read");
+        }
+    }
     release_tx.send(()).unwrap();
-    writer.join().unwrap();
     let mut sub = opening.await.unwrap().unwrap();
-    assert_eq!(ids(&sub.snapshot), ["0000"]);
+    drop(clear_trace);
+    assert!(
+        ids(&sub.snapshot).is_empty(),
+        "paused RO read must observe the pre-commit snapshot"
+    );
+    assert_eq!(ids(&next(&mut sub).await), ["0000"]);
     f.store
         .app_storage()
         .set_chat_manually_unread(&f.account_id, "0001", true, &|_, _| false)
@@ -938,6 +986,7 @@ async fn preview_sender_profile_commits_refresh_at_unchanged_selected_revision()
     shared.put_public_directory_user(&record).unwrap();
     let _ = f
         .app
+        .inner
         .presentation_signals
         .profile_updates
         .send(sender.to_uppercase());
@@ -1013,7 +1062,14 @@ async fn initial_open_repairs_multiple_base_batches_without_a_worker_or_full_lis
         f.store.app_storage().chat_presentation("0014").unwrap(),
         ChatPresentationRead::Pending
     ));
-    assert!(f.app.chat_list_projection_warmed.lock().unwrap().is_empty());
+    assert!(
+        f.app
+            .inner
+            .chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -1064,6 +1120,7 @@ async fn lost_reset_signal_closes_window_even_when_the_durable_epoch_is_unchange
     for i in 0..100 {
         let _ = f
             .app
+            .inner
             .presentation_signals
             .account_resets
             .send(format!("other-{i}"));
@@ -1111,7 +1168,14 @@ async fn group_source_changes_refresh_selected_display_without_legacy_rebuild() 
         matches!(&w.rows[0].presentation.title, PresentationText::Literal(name) if name == "Renamed group")
     })
     .await;
-    assert!(f.app.chat_list_projection_warmed.lock().unwrap().is_empty());
+    assert!(
+        f.app
+            .inner
+            .chat_list_projection_warmed
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
     f.runtime.shutdown_and_close().await.unwrap();
 }
 
@@ -1208,6 +1272,7 @@ async fn declined_invitation_rejoins_through_real_client_flow_and_restores_chats
     // Direct AppClient use has no runtime event relay; notify the already-open
     // windows after the real engine and worker projection path has committed.
     let _ = app
+        .inner
         .presentation_signals
         .updates
         .send(PresentationInvalidation {
@@ -1309,7 +1374,7 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
         .await
         .unwrap();
     let reference = requested[0].reference.clone().unwrap();
-    let mut signals = f.app.presentation_signals.avatars.subscribe();
+    let mut signals = f.app.inner.presentation_signals.avatars.subscribe();
     for _ in 0..3 {
         f.runtime
             .request_avatar_assets("alice", vec![asset.target.clone()])
@@ -1344,7 +1409,12 @@ async fn avatar_batches_are_local_bounded_and_update_attached_windows_after_lag(
         .unwrap();
     // A paused consumer loses individual notifications, then converges from storage.
     for _ in 0..100 {
-        let _ = f.app.presentation_signals.avatars.send("alice".into());
+        let _ = f
+            .app
+            .inner
+            .presentation_signals
+            .avatars
+            .send("alice".into());
     }
     let update = next(&mut sub).await;
     assert!(update.rows.iter().any(|r| {
@@ -1586,14 +1656,15 @@ async fn chat_list_draft_acceptance_rollback_and_lag_use_authoritative_store() {
     );
     // Saturate the draft channel without relying on another external message to wake it.
     for _ in 0..2048 {
-        let _ = f
-            .app
-            .presentation_signals
-            .drafts
-            .send(crate::drafts::MessageDraftInvalidation {
-                account_label: "alice".into(),
-                group_id_hex: "0000".into(),
-            });
+        let _ =
+            f.app
+                .inner
+                .presentation_signals
+                .drafts
+                .send(crate::drafts::MessageDraftInvalidation {
+                    account_label: "alice".into(),
+                    group_id_hex: "0000".into(),
+                });
     }
     f.app
         .save_message_draft("alice", "0000", "after lag", None, vec![])

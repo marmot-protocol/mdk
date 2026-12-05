@@ -212,7 +212,7 @@ First copy the [verified installer helper](../../README.md#verified-installer-he
 into this shell. Then select the release documented here:
 
 ```sh
-base_url="https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.20.0"
+base_url="https://github.com/marmot-protocol/mdk/releases/download/wn-agent-v0.21.0"
 ```
 
 Run this example in the same shell where `install_verified` was defined.
@@ -441,13 +441,18 @@ the same peer-linking path as a release install.
 
 
 A Compose profile builds a container with `wn-agent`, OpenClaw, this plugin, and
-`qrencode`. It starts `wn-agent` with `MARMOT_AGENT_DEV_ALLOW_ANY_INVITES=1`
-and `MARMOT_AGENT_DEBUG_CONTROLS=1` so the first invite from an authenticated
-phone lands without pre-seeding an allowlist (use an explicit allowlist and
-omit both development options for a real deployment).
+`qrencode`. Both the image and Compose service keep `wn-agent` in fail-closed
+`allowlist` invite mode with debug controls disabled by default (`wn-agent`
+refuses `--dev-allow-any-invites` and `--debug-controls` against public relays).
+Pass `MARMOT_WELCOMER_ALLOWLIST` (inviter npub or 64-char hex account id) to seed
+`wn-agent bootstrap --allow-welcomer`, plus `MARMOT_ALLOWED_USERS` (64-char hex
+sender ids) for inbound sender authorization (or optionally set
+`MARMOT_INVITE_POLICY` to override the `allowlist` invite default).
 
 ```sh
 export OPENAI_API_KEY=...        # or ANTHROPIC_API_KEY / OPENROUTER_API_KEY / ...
+export MARMOT_WELCOMER_ALLOWLIST=npub1...
+export MARMOT_ALLOWED_USERS=<64-char-hex-account-id>
 just openclaw-phone-test-up
 just openclaw-phone-test-bootstrap   # prints the agent npub/nprofile + QR
 just openclaw-phone-test-logs
@@ -695,18 +700,21 @@ validated by running the local `openclaw-gateway` harness (below).
 
 ## Local gateway harness
 
-`just openclaw-gateway-up` brings up a fully local stack — the in-repo
-`nostr-rs-relay` + `wn-agent` (with `--dev-allow-any-invites` and
-`--debug-controls`) + a real OpenClaw gateway with this plugin installed — with
-no public relays and no phone required. This is the harness for wiring and
-validating the inbound path above: inject an inbound message over the
-`wn-agent` control socket (`debug_inject_inbound`), then observe the
-agent turn and the reply.
+`just openclaw-gateway-up` brings up a fully offline local stack — `wn-agent`
+running with `--no-default-relays` and `--debug-controls` + a real OpenClaw
+gateway with this plugin installed — with no public relays, no `nostr-rs-relay`,
+and no phone required. This is the harness for wiring and validating the
+inbound path above: auto-bootstrap is skipped in offline mode, `MARMOT_ACCOUNT_ID_HEX`
+defaults to `11...11`, `MARMOT_GROUP_ACTIVATION` defaults to `always` so ordinary
+injected messages activate without a real group lookup, and you pass
+`MARMOT_ALLOWED_USERS` for the injected sender, inject an inbound message over
+the `wn-agent` control socket (`debug_inject_inbound`), and observe the agent
+turn and recorded durable reply (`debug_recorded_finals`).
 
 ```sh
 export OPENAI_API_KEY=...           # or another provider key the gateway uses
+export MARMOT_ALLOWED_USERS=<64-char-hex-sender-id>
 just openclaw-gateway-up
-just openclaw-gateway-bootstrap     # prints the agent npub/nprofile
 just openclaw-gateway-logs
 just openclaw-gateway-down          # or openclaw-gateway-reset to wipe data
 ```

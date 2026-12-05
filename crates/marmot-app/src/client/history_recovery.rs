@@ -25,6 +25,22 @@ pub(crate) struct HistoryRecovery {
     state: HistoryRecoveryState,
 }
 
+/// Cached settlement state and group metadata for one routed group copy
+/// (mdk#2660 row 11, #3941).
+///
+/// Reused by `settle_recovery_rejoins` when both `committed_generation` and
+/// `carried` match, and by `recovery_runner_routes_at` when
+/// `committed_generation` matches, so steady-state debt and begin turns
+/// perform zero `engine_storage.get_group` reads.
+pub(crate) struct SettledRecoveryCopy {
+    pub(crate) install_epoch: u64,
+    pub(crate) local_epoch: u64,
+    pub(crate) committed_generation: u64,
+    pub(crate) welcome_created_at: Option<u64>,
+    pub(crate) unrecoverable: bool,
+    pub(crate) carried: super::CarriedRoutes,
+}
+
 /// The ledger side's state. Outside this subtree it is reachable only while
 /// building a client, before any [`HistoryRecovery`] holds it, or through the
 /// test-only [`HistoryRecovery::test_state`].
@@ -65,14 +81,19 @@ pub(crate) struct HistoryRecoveryState {
     /// The retention floor the recovery runner's debt turns last pruned the
     /// ledger to in this process, if any did.
     pub(crate) runner_pruned_floor: Option<u64>,
-    /// Each group's local copy (its install epoch) the recovery runner's debt
-    /// turns settled in this process, with the relays its routes carried then
-    /// (mdk#2660 row 11), so a turn reads the durable copy only for a group
-    /// whose copy or carried relays changed since. At most one entry per group
-    /// with a current route: each settle drops the rest, and forgetting a
-    /// group drops its entry. A missing entry costs one durable read.
-    pub(crate) settled_recovery_copies:
-        std::collections::HashMap<Vec<u8>, (u64, super::CarriedRoutes)>,
+    /// Each group's settled local copy (its install epoch, committed storage
+    /// write generation, Welcome timestamp, unrecoverable flag, and carried
+    /// route-relays) as last settled by the recovery runner's debt turns
+    /// (mdk#2660 row 11). While the group's committed write generation and
+    /// carried relays match, `settle_recovery_rejoins` skips both
+    /// `engine_storage.get_group` and `app.recovery_copy`; while the committed
+    /// write generation matches, `recovery_runner_routes_at` reuses
+    /// `welcome_created_at` and `unrecoverable` without reading
+    /// `engine_storage.get_group`. At most one entry per group with a current
+    /// route: each settle drops the rest, forgetting a group drops its entry,
+    /// and a cache miss removes any stale entry before fallible work so errors
+    /// retry on the next turn.
+    pub(crate) settled_recovery_copies: std::collections::HashMap<Vec<u8>, SettledRecoveryCopy>,
     /// A debt turn settled a changed copy, which raises or clears a rejoin
     /// notice, since the account worker last published account-level
     /// changes. The runner's survey may not change with it (a group already

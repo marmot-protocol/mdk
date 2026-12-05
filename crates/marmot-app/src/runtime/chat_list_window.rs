@@ -224,16 +224,30 @@ impl MarmotAppRuntime {
         let profiles = self
             .accounts
             .app
+            .inner
             .presentation_signals
             .profile_updates
             .subscribe();
-        let presentation = self.accounts.app.presentation_signals.updates.subscribe();
-        let avatars = self.accounts.app.presentation_signals.avatars.subscribe();
+        let presentation = self
+            .accounts
+            .app
+            .inner
+            .presentation_signals
+            .updates
+            .subscribe();
+        let avatars = self
+            .accounts
+            .app
+            .inner
+            .presentation_signals
+            .avatars
+            .subscribe();
         let drafts = self.accounts.app.subscribe_message_draft_changes();
         let mut stopping = self.shared.lifecycle().subscribe_shutdown();
         let mut resets = self
             .accounts
             .app
+            .inner
             .presentation_signals
             .account_resets
             .subscribe();
@@ -381,7 +395,7 @@ impl Reader {
             }
             let read = || storage.app_storage().read_chat_list_window(query.clone());
             let mut result =
-                match read().inspect_err(|_| app.presentation_signals.wake_account(&label)) {
+                match read().inspect_err(|_| app.inner.presentation_signals.wake_account(&label)) {
                     Ok(result) => result,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -392,9 +406,10 @@ impl Reader {
                     &account_id,
                     &result.pending_presentations,
                 );
-                app.presentation_signals.wake_account(&label);
+                app.inner.presentation_signals.wake_account(&label);
                 // Notify other windows even when a later selection failed.
                 let _ = app
+                    .inner
                     .presentation_signals
                     .updates
                     .send(PresentationInvalidation {

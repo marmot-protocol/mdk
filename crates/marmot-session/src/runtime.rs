@@ -63,13 +63,14 @@ use crate::key_package::{
 };
 use crate::routing::{
     StaticTransportRouting, TransportRoutingPolicy, publish_target_group_id, publish_target_kind,
-    publish_target_relay_urls,
+    publish_target_relay_urls, size_check_endpoints,
 };
 use crate::session::{
     AccountDeviceSession, CanonicalGroupMembership, CreateGroupEffects, DetachedWelcomeHolds,
     GroupAuthorityView, HydrationProgress, IngestEffects, KeyPackageMetadata,
     KeyPackageRequirements, PublishWork, QueuedIntentRef, SessionConfig, SessionEffects,
     SessionError, SessionOpenTimings, SessionResult, WelcomeHold, WelcomeWithdrawal,
+    key_package_recipients,
 };
 use crate::time::{
     EntropySource, MonotonicClock, OsEntropy, SystemMonotonicClock, SystemWallClock, WallClock,
@@ -84,7 +85,7 @@ pub use fanout_tails::{CompletedOutboundFanoutTail, PreparedOutboundFanoutTail};
 use fanout_tails::{
     DetachedFanoutTarget, DetachedPublishFuture, FanoutStep, OutboundPublishFuture,
     SizeCheckFuture, apply_outbound_fanout_target_result, drain_ready_sending_now,
-    poll_fanout_steps,
+    poll_fanout_steps, spawn_detached_publish,
 };
 mod maintenance_due;
 pub use maintenance_due::MaintenanceDue;
@@ -3233,6 +3234,7 @@ where
     ) -> AccountResult<AccountDeviceEffects> {
         use sha2::{Digest, Sha256};
 
+        let _reads = self.session.maintenance_read_scope();
         self.session.refresh_welcome_holds();
         self.sweep_expired_key_package_private_material()?;
         self.reconcile_confirmed_own_leaf_rotations(&[]);
@@ -3362,17 +3364,18 @@ where
         output.absorb_account_effects(expired);
 
         // Old groups have no enrollment row and are intentionally excluded.
-        let active_obligations = self.session.maintenance_obligations()?;
-        for group_id in if self.maintenance_paused {
+        let mut active_obligations = self.session.maintenance_obligations()?;
+        let live_groups = if self.maintenance_paused {
             Vec::new()
         } else {
             self.session.live_group_ids()?
-        } {
-            if self.pending_leaf_reconciliations.contains_key(&group_id) {
+        };
+        for group_id in &live_groups {
+            if self.pending_leaf_reconciliations.contains_key(group_id) {
                 continue;
             }
             let Some(Some(mut state)) =
-                skips_group_this_tick(self.session.group_maintenance(&group_id))?
+                skips_group_this_tick(self.session.group_maintenance(group_id))?
             else {
                 continue;
             };
@@ -3380,7 +3383,7 @@ where
                 continue;
             }
             let has_active = active_obligations.iter().any(|obligation| {
-                obligation.group_id == group_id
+                obligation.group_id == *group_id
                     && !matches!(
                         obligation.phase,
                         MaintenancePhase::Complete | MaintenancePhase::Failed
@@ -3392,7 +3395,7 @@ where
             if state.next_periodic_rotation_at.is_none() {
                 let baseline = Self::periodic_baseline(&state, &active_obligations, None, now);
                 state.next_periodic_rotation_at =
-                    Some(self.fresh_periodic_deadline(&group_id, baseline)?);
+                    Some(self.fresh_periodic_deadline(group_id, baseline)?);
                 self.session.put_group_maintenance(&state)?;
             }
             if state
@@ -3422,7 +3425,7 @@ where
                     eose_deadline_at: None,
                     grace_until: None,
                     quiet_since: Some(now),
-                    own_leaf_baseline_hash: Some(self.session.own_leaf_hash(&group_id)?),
+                    own_leaf_baseline_hash: Some(self.session.own_leaf_hash(group_id)?),
                     sampled_jitter_ms: self.entropy.sample_inclusive(0, 15 * 60 * 1_000),
                     not_before: None,
                     attempt_count: 0,
@@ -3430,16 +3433,18 @@ where
                     last_failure_code: None,
                 };
                 self.persist_maintenance_obligation(&obligation)?;
+                active_obligations.push(obligation);
                 self.maintenance_quiet_monotonic
                     .insert(id, self.monotonic_clock.elapsed());
             }
         }
 
         if !self.maintenance_paused {
-            self.schedule_leaf_refreshes(now)?;
+            self.schedule_leaf_refreshes(now, &live_groups, &mut active_obligations)?;
         }
 
-        let mut obligations = self.session.maintenance_obligations()?;
+        let mut obligations = active_obligations;
+        let mut delivery_rows = None;
         obligations.sort_by_key(|obligation| {
             let priority = match obligation.trigger {
                 MaintenanceTrigger::Manual => 0u8,
@@ -3658,6 +3663,7 @@ where
                                 .unwrap_or_else(|e| e.into_inner())
                                 .self_update_attempts += 1;
                             let started = self.monotonic_clock.elapsed();
+                            delivery_rows = None;
                             let resumed = boxed(|| {
                                 self.resume_outbound_fanouts_for_group(Some(&obligation.group_id))
                             })
@@ -3721,6 +3727,7 @@ where
                                 .unwrap_or_else(|e| e.into_inner())
                                 .self_update_attempts += 1;
                             let started = self.monotonic_clock.elapsed();
+                            delivery_rows = None;
                             let retried = boxed(|| self.publish_session_effects(retry)).await;
                             self.note_maintenance_duration(
                                 started,
@@ -3806,8 +3813,11 @@ where
             // Each owed or refused commit holds on its own `since`: an old
             // refusal must not let a self-update build at once on a commit
             // that confirmed a minute ago and is still owed (mdk#2333).
+            if delivery_rows.is_none() {
+                delivery_rows = Some(self.group_maintenance_rows()?);
+            }
             if self
-                .undelivered_commits_in(&obligation.group_id, None)?
+                .undelivered_commits_in(&obligation.group_id, delivery_rows.as_ref())?
                 .0
                 .iter()
                 .any(|commit| {
@@ -3827,6 +3837,9 @@ where
                 .unwrap_or_else(|e| e.into_inner())
                 .self_update_attempts += 1;
             let started = self.monotonic_clock.elapsed();
+            // Publication can confirm/retire fanouts, evolutions and refusals.
+            // Later obligations must see those writes in this same pass.
+            delivery_rows = None;
             let sent = boxed(|| {
                 self.send(SendIntent::SelfUpdate {
                     group_id: group_id.clone(),
@@ -3901,19 +3914,22 @@ where
     ///
     /// This pass only schedules. A group whose state cannot be read is skipped
     /// for this tick; it never stops maintenance for the rest of the account.
-    fn schedule_leaf_refreshes(&mut self, now: Timestamp) -> AccountResult<()> {
-        let active_obligations = self.session.maintenance_obligations()?;
-        let live_groups = self.session.live_group_ids()?;
+    fn schedule_leaf_refreshes(
+        &mut self,
+        now: Timestamp,
+        live_groups: &[GroupId],
+        active_obligations: &mut Vec<MaintenanceObligation>,
+    ) -> AccountResult<()> {
         self.account_devices_activation_due
             .retain(|group_id, _| live_groups.contains(group_id));
         for group_id in live_groups {
-            if self.pending_leaf_reconciliations.contains_key(&group_id) {
+            if self.pending_leaf_reconciliations.contains_key(group_id) {
                 continue;
             }
             let elapsed = self.monotonic_clock.elapsed();
             let recheck = self
                 .component_migration_checked_at
-                .get(&group_id)
+                .get(group_id)
                 .is_none_or(|checked| {
                     elapsed.saturating_sub(*checked) >= COMPONENT_MIGRATION_RECHECK
                 });
@@ -3922,11 +3938,11 @@ where
                     .insert(group_id.clone(), elapsed);
             }
             let scheduled = if recheck {
-                self.schedule_leaf_refresh(&group_id, now, &active_obligations)
+                self.schedule_leaf_refresh(group_id, now, active_obligations)
             } else {
                 Ok(())
             }
-            .and_then(|()| self.schedule_account_devices_activation(&group_id, now, recheck));
+            .and_then(|()| self.schedule_account_devices_activation(group_id, now, recheck));
             if let Err(error) = scheduled {
                 tracing::warn!(
                     target: TRACE_TARGET,
@@ -3945,7 +3961,7 @@ where
         &mut self,
         group_id: &GroupId,
         now: Timestamp,
-        active_obligations: &[MaintenanceObligation],
+        active_obligations: &mut Vec<MaintenanceObligation>,
     ) -> AccountResult<()> {
         use sha2::{Digest, Sha256};
 
@@ -3993,6 +4009,7 @@ where
                     last_failure_code: None,
                 };
                 self.persist_maintenance_obligation(&obligation)?;
+                active_obligations.push(obligation);
                 self.maintenance_quiet_monotonic.insert(id, elapsed);
             }
         }
@@ -4222,16 +4239,21 @@ where
 
     /// A founder's Welcome that fits none of the relays its publish would
     /// reach refuses the create before anything is written, with
-    /// `EngineError::EventTooLarge` (mdk#2334).
+    /// `EngineError::EventTooLarge` (mdk#2334). Those relays' limits are
+    /// warmed first, so the check inside the create waits on nothing
+    /// (mdk#3499).
     pub async fn prepare_create_group_with_optional_app_components_and_audit_context(
         &mut self,
         request: CreateGroupRequest,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        self.warm_size_check_limits(None, &key_package_recipients(&request.members))
+            .await;
         let sealer = Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
-            adapter: &self.adapter,
+            limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
         };
@@ -4258,9 +4280,12 @@ where
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         context: AuditEventContext,
     ) -> AccountResult<CreateGroupEffects> {
+        self.warm_size_check_limits(None, &key_package_recipients(&request.members))
+            .await;
         let sealer = Arc::clone(&self.session.sealer);
+        let limits = self.adapter.event_size_limits();
         let welcome_sizes = WelcomeSizes {
-            adapter: &self.adapter,
+            limits: limits.as_ref(),
             routing: &self.routing,
             sealer: sealer.as_ref(),
         };
@@ -4316,6 +4341,7 @@ where
     }
 
     pub async fn send(&mut self, intent: SendIntent) -> AccountResult<AccountDeviceEffects> {
+        self.warm_invite_size_limits(&intent).await;
         let disposition_group = match &intent {
             SendIntent::AppMessage { group_id, .. } => Some(group_id.clone()),
             _ => None,
@@ -4367,6 +4393,7 @@ where
         context: AuditEventContext,
         origin: SendOrigin,
     ) -> AccountResult<AccountDeviceEffects> {
+        self.warm_invite_size_limits(&intent).await;
         let disposition_group = match &intent {
             SendIntent::AppMessage { group_id, .. } => Some(group_id.clone()),
             _ => None,
@@ -4452,12 +4479,13 @@ where
         // Only an invite: other commits that carry Welcomes (recovery, own
         // devices) keep their own handling of a Welcome that cannot be sent.
         let invite = matches!(intent, SendIntent::Invite { .. });
+        self.warm_invite_size_limits(&intent).await;
         let session_effects = self.send_session_intent(intent, context, origin).await?;
         let prepared = self.classify_prepared_session_send(session_effects).await?;
         let PreparedSessionSend::Commit(commit) = prepared else {
             return Ok(prepared);
         };
-        if invite && let Some((message_id, refusal)) = self.oversized_invite(&commit).await {
+        if invite && let Some((message_id, refusal)) = self.oversized_invite(&commit) {
             // This invite will never get a fanout. Retain its sealed ids for
             // the refusal audit, then retire the rows with the commit.
             if let Some(seals) = self.prepared_welcome_seals.remove(&commit.pending) {
@@ -4483,7 +4511,7 @@ where
     /// The commit's id and the oversized artifact when an invite must be
     /// refused before its commit is published (mdk#2334); see
     /// [`Self::oversized_invite_events`].
-    async fn oversized_invite(
+    fn oversized_invite(
         &self,
         prepared: &PreparedSessionCommit,
     ) -> Option<(cgka_traits::MessageId, InviteRefusal)> {
@@ -4499,9 +4527,7 @@ where
                 }
                 _ => None,
             })?;
-        let refusal = self
-            .oversized_invite_events(commit, &prepared.welcomes)
-            .await?;
+        let refusal = self.oversized_invite_events(commit, &prepared.welcomes)?;
         Some((commit.id.clone(), refusal))
     }
 
@@ -4509,42 +4535,66 @@ where
     /// relays' known limits, or a Welcome fits none of its invitee's inbox
     /// relays'. A relay with no known limit fits; one the adapter would never
     /// send to does not count. A direct invite and a queued one the drain
-    /// prepared are both judged here, before the commit is published.
-    ///
-    /// The future is boxed in this plain function so a caller's poll frame
-    /// holds only the box; see [`refuse_too_large`].
-    #[inline(never)]
+    /// prepared are both judged here, before the commit is published, by the
+    /// limits warmed before the command (mdk#3499).
     fn oversized_invite_events(
         &self,
         commit: &TransportMessage,
         welcomes: &[TransportMessage],
-    ) -> Pin<Box<impl Future<Output = Option<InviteRefusal>>>> {
-        Box::pin(async move {
-            // A commit or Welcome without a route fails when it is published.
-            let target = self.routing.publish_target(commit).ok()?;
-            let adapter = &self.adapter;
-            if let Some(size_class) = adapter.size_class_over_known_limits(commit, &target).await {
-                return Some(InviteRefusal::from(OversizedEvent {
-                    artifact: OversizedArtifact::Commit,
-                    size_class,
-                }));
-            }
-            // The same check a founding create runs on its Welcomes.
-            let welcome_sizes = WelcomeSizes {
-                adapter,
-                routing: &self.routing,
-                sealer: self.session.sealer.as_ref(),
-            };
-            let oversized_welcomes = welcome_sizes.oversized_welcomes(welcomes).await;
-            let (_, size_class) = oversized_welcomes.first()?.clone();
-            Some(InviteRefusal {
-                oversized: OversizedEvent {
-                    artifact: OversizedArtifact::Welcome,
-                    size_class,
-                },
-                oversized_welcomes: oversized_welcomes.into_iter().collect(),
+    ) -> Option<InviteRefusal> {
+        // A commit or Welcome without a route fails when it is published.
+        let target = self.routing.publish_target(commit).ok()?;
+        let limits = self.adapter.event_size_limits();
+        // An event the adapter cannot measure is judged by its publish.
+        let size_class = |message: &TransportMessage, target: &TransportPublishTarget| {
+            limits.size_class_over(self.adapter.event_len(message)?, target)
+        };
+        if let Some(size_class) = size_class(commit, &target) {
+            return Some(InviteRefusal::from(OversizedEvent {
+                artifact: OversizedArtifact::Commit,
+                size_class,
+            }));
+        }
+        let oversized_welcomes: Vec<_> = welcomes
+            .iter()
+            .filter_map(|welcome| {
+                let target = self.routing.publish_target(welcome).ok()?;
+                Some((welcome.id.clone(), size_class(welcome, &target)?))
             })
+            .collect();
+        let (_, size_class) = oversized_welcomes.first()?.clone();
+        Some(InviteRefusal {
+            oversized: OversizedEvent {
+                artifact: OversizedArtifact::Welcome,
+                size_class,
+            },
+            oversized_welcomes: oversized_welcomes.into_iter().collect(),
         })
+    }
+
+    /// Warm the event limits a size check of `recipients`' Welcomes, and of
+    /// the commit to `group_id` that adds them, reads (mdk#3499). Awaited
+    /// before the command, so the check inside it waits on nothing. A failed
+    /// lookup leaves its limit unknown, which admits the event.
+    async fn warm_size_check_limits(&self, group_id: Option<&GroupId>, recipients: &[MemberId]) {
+        let endpoints = size_check_endpoints(&self.routing, group_id, recipients);
+        if !endpoints.is_empty() {
+            self.adapter.warm_event_limits(&endpoints).await;
+        }
+    }
+
+    /// [`Self::warm_size_check_limits`] for an invite; no other intent is
+    /// checked for size.
+    async fn warm_invite_size_limits(&self, intent: &SendIntent) {
+        if let SendIntent::Invite {
+            group_id,
+            key_packages,
+            ..
+        } = intent
+        {
+            self.warm_size_check_limits(Some(group_id), &key_package_recipients(key_packages))
+                .await;
+        }
     }
 
     /// Split a prepared send into its commit and its sealed Welcomes. Bind
@@ -4808,6 +4858,9 @@ where
         // before the targeted lookup so this same scheduled pass can resume
         // those exact frozen bytes instead of waiting for another wake.
         let _ = self.session.ensure_group_hydrated(group_id)?;
+        // A queued invite this pass drains is checked for size.
+        let invitees = self.session.queued_invitees(group_id)?;
+        self.warm_size_check_limits(Some(group_id), &invitees).await;
         // Retry the group's already-frozen transport events before producing
         // any newer convergence work. This preserves send order and ensures a
         // scheduled outbound wake actually drives the exact retained bytes.
@@ -5219,7 +5272,7 @@ where
     pub fn group_maintenance_rows(&self) -> AccountResult<GroupMaintenanceRows> {
         let mut rows = GroupMaintenanceRows::default();
         let mut names_an_evolution = false;
-        for fanout in self.session.transport_fanouts()? {
+        for fanout in self.session.group_transport_fanouts()? {
             names_an_evolution |= fanout.evolution_id.is_some();
             if let Some(group_id) = fanout.group_id.clone() {
                 rows.fanouts.entry(group_id).or_default().push(fanout);
@@ -5727,15 +5780,26 @@ where
         &self,
         published_messages: &[PublishedApplicationMessage],
     ) -> AccountResult<()> {
+        // A transport adapter may replace the published id, so it need not
+        // equal the frozen fanout's primary key. Index the publications, then
+        // visit each group's F fanouts once for its M acknowledgements.
+        let mut groups = Vec::new();
+        let mut publications: HashMap<_, HashSet<_>> = HashMap::new();
         for published in published_messages {
-            let fanouts = self
-                .session
-                .outbound_fanouts_for_group(&published.group_id)?;
-            for fanout in fanouts {
+            if !publications.contains_key(&published.group_id) {
+                groups.push(&published.group_id);
+            }
+            publications
+                .entry(&published.group_id)
+                .or_default()
+                .insert((published.app_event_id.as_str(), &published.message_id));
+        }
+        for group_id in groups {
+            let publications = &publications[group_id];
+            for fanout in self.session.outbound_fanouts_for_group(group_id)? {
                 let outcome = fanout.outcome();
                 let matches_publication = fanout.application_message().is_some_and(|application| {
-                    application.app_event_id == published.app_event_id
-                        && outcome.message_id == published.message_id
+                    publications.contains(&(application.app_event_id.as_str(), &outcome.message_id))
                 });
                 if matches_publication
                     && outcome.accepted_targets > 0
@@ -6656,7 +6720,7 @@ where
         // is, before its commit is published: one whose commit or Welcome
         // fits none of its relays is retired unsent (mdk#2334).
         if self.session.pending_is_queued_invite(pending)?
-            && let Some(refusal) = self.oversized_invite_events(&commit, &welcomes).await
+            && let Some(refusal) = self.oversized_invite_events(&commit, &welcomes)
         {
             self.note_sealing_commit(pending);
             self.queued_seal_refusals.insert(
@@ -7771,7 +7835,9 @@ where
                 detached_sending = sending
                     .into_iter()
                     .filter_map(|(index, future)| {
-                        future.into_detached().map(|detached| (index, detached))
+                        future
+                            .into_detached()
+                            .map(|detached| (index, spawn_detached_publish(detached)))
                     })
                     .collect();
             } else {
@@ -8439,12 +8505,17 @@ where
             DurableTransportFanout {
                 id: message_id.clone(),
                 group_id: target_group_id.clone(),
-                evolution_id: self
-                    .session
-                    .group_evolutions()?
-                    .into_iter()
-                    .find(|evolution| evolution.signed_message_id.as_ref() == Some(&message_id))
-                    .map(|evolution| evolution.id),
+                // Welcomes are never group evolutions. In particular a
+                // founding Welcome must not scan every group's journal.
+                evolution_id: if matches!(message.envelope, TransportEnvelope::Welcome { .. }) {
+                    None
+                } else {
+                    self.session
+                        .group_evolutions()?
+                        .into_iter()
+                        .find(|evolution| evolution.signed_message_id.as_ref() == Some(&message_id))
+                        .map(|evolution| evolution.id)
+                },
                 exact_message: message.clone(),
                 target: target.clone(),
                 targets: target
@@ -9676,72 +9747,27 @@ fn transport_retry_delay_ms(target: &TransportFanoutTarget, now_ms: u64) -> Opti
     }))
 }
 
-/// The failure of an invite refused before its commit was published because
-/// an artifact of it fits none of its relays' known limits (mdk#2334).
-/// Welcomes judged against the relays their publish would reach: each by the
-/// target the routing policy resolves for it, and the adapter's own endpoint
-/// rule for that target (mdk#2334).
-struct WelcomeSizes<'a, A, R> {
-    adapter: &'a A,
+/// A founding create's Welcomes judged against the relays their publish
+/// would reach: each by the inbox target the routing policy resolves for its
+/// recipient, and the adapter's endpoint rule and cached limits for that
+/// target (mdk#2334, mdk#3499).
+struct WelcomeSizes<'a, R> {
+    limits: &'a dyn cgka_traits::EventSizeLimits,
     routing: &'a R,
     sealer: &'a dyn InboxSealer,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
-#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-impl<A, R> WelcomeSizeCheck for WelcomeSizes<'_, A, R>
-where
-    A: TransportAdapter,
-    R: TransportRoutingPolicy,
-{
-    async fn oversized_welcome(
+impl<R: TransportRoutingPolicy> WelcomeSizeCheck for WelcomeSizes<'_, R> {
+    fn oversized_welcome(
         &self,
         welcomes: &[OutboundWelcome],
     ) -> Option<cgka_traits::EventSizeClass> {
-        for welcome in welcomes {
+        welcomes.iter().find_map(|welcome| {
             // A Welcome without a route fails when it is published.
-            let Ok(target) = self.routing.inbox_target(&welcome.recipient) else {
-                continue;
-            };
-            let event_len = self.sealer.sealed_welcome_len(welcome);
-            if let Some(size_class) = self
-                .adapter
-                .size_class_over_event_len(event_len, &target)
-                .await
-            {
-                return Some(size_class);
-            }
-        }
-        None
-    }
-}
-
-impl<A, R> WelcomeSizes<'_, A, R>
-where
-    A: TransportAdapter,
-    R: TransportRoutingPolicy,
-{
-    /// Each of `welcomes` that fits none of its inbox relays' known limits,
-    /// with its size class, in order.
-    async fn oversized_welcomes(
-        &self,
-        welcomes: &[TransportMessage],
-    ) -> Vec<(cgka_traits::MessageId, cgka_traits::EventSizeClass)> {
-        // A Welcome without a route fails when it is published.
-        let checks = welcomes.iter().filter_map(|welcome| {
-            let target = self.routing.publish_target(welcome).ok()?;
-            Some(async move {
-                self.adapter
-                    .size_class_over_known_limits(welcome, &target)
-                    .await
-                    .map(|size_class| (welcome.id.clone(), size_class))
-            })
-        });
-        futures::future::join_all(checks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+            let target = self.routing.inbox_target(&welcome.recipient).ok()?;
+            self.limits
+                .size_class_over(self.sealer.sealed_welcome_len(welcome), &target)
+        })
     }
 }
 
@@ -10415,6 +10441,8 @@ fn v5_failed_endpoint_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("runtime/query_work_tests.rs");
 
     #[test]
     fn audit_failure_projection_keeps_cumulative_uncertainty() {

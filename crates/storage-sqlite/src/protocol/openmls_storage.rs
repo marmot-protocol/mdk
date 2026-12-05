@@ -12,11 +12,25 @@ use zeroize::Zeroizing;
 #[derive(Clone, Debug)]
 pub struct SqliteOpenMlsStorage {
     pub(crate) connection: SharedConnection,
+    legacy_rows: std::sync::Arc<std::sync::Mutex<Option<value_store::LegacyRows>>>,
+    legacy_refresh_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    legacy_changes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SqliteOpenMlsStorage {
-    pub(crate) fn new(connection: SharedConnection) -> Self {
-        Self { connection }
+    pub(crate) fn new(connection: SharedConnection) -> StorageResult<Self> {
+        let legacy_changes = value_store::install_legacy_tracking(&*connection.lock()?)
+            .map_err(crate::base::codec::map_sqlite_error)?;
+        let storage = Self {
+            connection,
+            legacy_rows: Default::default(),
+            legacy_changes,
+            legacy_refresh_pending: Default::default(),
+        };
+        storage
+            .has_legacy_rows(&*storage.connection.lock()?)
+            .map_err(crate::base::codec::map_sqlite_error)?;
+        Ok(storage)
     }
 
     pub(crate) fn group_key<GroupId: Serialize>(

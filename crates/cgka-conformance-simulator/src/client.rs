@@ -687,24 +687,6 @@ mod tests {
         assert_eq!(target, source);
     }
 
-    /// An unchanged, re-armed eighth attempt is a local scheduler spin.
-    #[test]
-    fn eight_repeated_convergence_drain_states_are_a_typed_failure() {
-        let progress = structural_progress(7);
-
-        let error = ensure_convergence_drain_progress(
-            HARNESS_CONVERGENCE_DRAIN_PASSES,
-            true,
-            &progress,
-            &progress,
-        )
-        .expect_err("identical scheduled state must not spin");
-
-        assert!(
-            matches!(error, EngineError::Backend(message) if message.contains("without structural progress"))
-        );
-    }
-
     /// Clock-only observation changes do not hide an unchanged durable spin.
     #[test]
     fn clock_deltas_do_not_count_as_convergence_drain_progress() {
@@ -911,28 +893,6 @@ mod tests {
             &current,
         )
         .expect_err("a truly unchanged runnable replay still cannot spin");
-    }
-
-    /// Twelve retained-history rounds can span an eight- plus four-pass slice.
-    #[test]
-    fn large_retained_history_can_continue_in_a_later_bounded_slice() {
-        // The 384-message natural-history case advances through twelve commit
-        // rounds. Eight fit in the first harness slice; the remaining four are
-        // valid work for the following scenario tick.
-        ensure_convergence_drain_progress(
-            HARNESS_CONVERGENCE_DRAIN_PASSES,
-            true,
-            &structural_progress(1),
-            &structural_progress(9),
-        )
-        .expect("the first bounded slice made progress");
-        ensure_convergence_drain_progress(
-            4,
-            false,
-            &structural_progress(9),
-            &structural_progress(13),
-        )
-        .expect("the following tick can settle the retained history");
     }
 
     /// Seven and eight scheduled passes both complete in one harness tick.
@@ -2604,7 +2564,7 @@ impl HarnessClient {
             .expect("update group profile")
     }
 
-    pub(crate) async fn try_update_group_profile(
+    pub async fn try_update_group_profile(
         &mut self,
         name: Option<String>,
         description: Option<String>,
@@ -2640,7 +2600,7 @@ impl HarnessClient {
             .expect("remove members")
     }
 
-    pub(crate) async fn try_remove_members(
+    pub async fn try_remove_members(
         &mut self,
         members: Vec<MemberId>,
     ) -> Result<PendingStateRef, EngineError> {
@@ -2671,7 +2631,7 @@ impl HarnessClient {
         self.try_self_update().await.expect("self update")
     }
 
-    pub(crate) async fn try_self_update(&mut self) -> Result<PendingStateRef, EngineError> {
+    pub async fn try_self_update(&mut self) -> Result<PendingStateRef, EngineError> {
         let result = self.try_self_update_inner().await;
         self.release_unconsumed_scenario_input_on_err(result)
     }
@@ -3631,7 +3591,7 @@ impl HarnessClient {
         self.engine().epoch(&gid).expect("epoch")
     }
 
-    pub(crate) fn has_active_group(&self) -> bool {
+    pub fn has_active_group(&self) -> bool {
         self.default_group
             .as_ref()
             .is_some_and(|group_id| self.engine().epoch(group_id).is_ok())

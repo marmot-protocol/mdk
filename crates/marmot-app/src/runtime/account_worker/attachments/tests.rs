@@ -688,17 +688,17 @@ async fn download_without_engine_and_retain(
         CREATE TRIGGER fail_outgoing_promotion BEFORE INSERT ON retained_attachment_bytes WHEN EXISTS(SELECT 1 FROM attachment_acquisition q WHERE q.token=NEW.token AND q.message_id_hex='{}') BEGIN SELECT RAISE(ABORT,'generated promotion fault'); END;", "55".repeat(32))).unwrap();
         connection
     });
-    let policy = client.app.config.attachment_acquisition.take();
+    let policy = client.app.inner_mut().config.attachment_acquisition.take();
     schedule(&client, &shared, &http, &mut admission).unwrap();
     assert!(!admission.is_waiting(), "disabled automatic work");
-    client.app.config.attachment_acquisition = policy;
-    client.app.config.cursor_persistence = crate::CursorPersistence::Frozen;
+    client.app.inner_mut().config.attachment_acquisition = policy;
+    client.app.inner_mut().config.cursor_persistence = crate::CursorPersistence::Frozen;
     schedule(&client, &shared, &http, &mut admission).unwrap();
     assert!(
         !admission.is_waiting(),
         "short-lived frozen runtimes skip acquisition"
     );
-    client.app.config.cursor_persistence = crate::CursorPersistence::Advance;
+    client.app.inner_mut().config.cursor_persistence = crate::CursorPersistence::Advance;
     schedule(&client, &shared, &http, &mut admission).unwrap();
     assert_eq!(
         admission.is_waiting(),
@@ -708,7 +708,7 @@ async fn download_without_engine_and_retain(
     if explicit {
         // Pure explicit work must retain native retry behavior in HostManaged,
         // even though it passes through the same worker as automatic demand.
-        client.app.config.attachment_acquisition_mode =
+        client.app.inner_mut().config.attachment_acquisition_mode =
             crate::AttachmentAcquisitionMode::HostManaged;
         let now = crate::unix_now_seconds();
         let asset = if direction == "sent" {
@@ -731,7 +731,7 @@ async fn download_without_engine_and_retain(
             .explicitly_retry_attachment(&asset, now)
             .unwrap();
         let mut policy =
-            super::super::super::attachment_controls::default_policy(&client.app.config);
+            super::super::super::attachment_controls::default_policy(&client.app.inner.config);
         policy.automatic = false;
         // Enough quota for the default admission reservation, but not the
         // explicit 512 MiB ceiling. A tiny explicit file must still finish.
@@ -1119,8 +1119,7 @@ fn attachment_explicit_retry_derives_an_uncached_source_epoch_key() {
         client
             .state
             .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == group_hex)
+            .get_hex_mut(&group_hex)
             .unwrap()
             .encrypted_media
             .default_blob_endpoints = vec![crate::AppBlobEndpoint {
@@ -1397,6 +1396,7 @@ async fn attachment_worker_disk_pause_does_not_consume_attempts() {
         .remove(0);
     client
         .app
+        .inner_mut()
         .config
         .attachment_acquisition
         .as_mut()
@@ -1433,7 +1433,7 @@ async fn attachment_worker_disk_pause_does_not_consume_attempts() {
     );
     // Its target is what admission needs, so it is released exactly when the
     // device can fund it: once the reserve comes back within reach.
-    let policy = super::super::super::attachment_controls::default_policy(&client.app.config);
+    let policy = super::super::super::attachment_controls::default_policy(&client.app.inner.config);
     let target: i64 = retention_fault_connection(&client.app)
         .query_row(
             "SELECT storage_blocked_headroom FROM attachment_acquisition WHERE state=4",
@@ -1444,6 +1444,7 @@ async fn attachment_worker_disk_pause_does_not_consume_attempts() {
     assert_eq!(target as u64, admission_need(policy.transfer_limit, None));
     client
         .app
+        .inner_mut()
         .config
         .attachment_acquisition
         .as_mut()
@@ -1565,7 +1566,8 @@ async fn attachment_host_managed_requires_demand_and_fences_permission_generatio
             .await,
         Err(AppError::AttachmentModeRequired)
     ));
-    client.app.config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::HostManaged;
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
     let runtime = client.app.runtime();
     let group = GroupId::new(vec![0xab; 16]);
     let (http, _completions) = context();
@@ -3240,7 +3242,8 @@ async fn reordering_queued_work_wakes_the_worker_only_when_the_order_changes() {
             moderation_grant: false,
         })
         .unwrap();
-    client.app.config.attachment_acquisition_mode = crate::AttachmentAcquisitionMode::HostManaged;
+    client.app.inner_mut().config.attachment_acquisition_mode =
+        crate::AttachmentAcquisitionMode::HostManaged;
     let runtime = client.app.runtime();
     let group = GroupId::new(vec![0xab; 16]);
     let generation = runtime
@@ -3268,7 +3271,7 @@ async fn reordering_queued_work_wakes_the_worker_only_when_the_order_changes() {
                 .newly_queued
         );
     }
-    let mut work = client.app.presentation_signals.subscribe_work();
+    let mut work = client.app.inner.presentation_signals.subscribe_work();
     work.mark_unchanged();
     let updates = runtime.shared.attachment_updates.subscribe();
     let moved = runtime
@@ -3361,7 +3364,7 @@ fn teardown_waits_for_in_flight_blocking_housekeeping_tasks_to_drain() {
             )
             .unwrap();
         }
-        app.presentation_signals.wake_account("alice");
+        app.inner.presentation_signals.wake_account("alice");
         // Confirm deterministically that `upload_promotion` was actually
         // spawned and is queued behind `blocker` on the blocking pool.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -3412,12 +3415,20 @@ fn teardown_waits_for_in_flight_blocking_housekeeping_tasks_to_drain() {
         );
         // No SQLite handle may have been reopened after cache eviction.
         assert!(
-            !app.account_storages.lock().unwrap().contains_key("alice"),
+            !app.inner
+                .account_storages
+                .lock()
+                .unwrap()
+                .contains_key("alice"),
             "deactivated account must not have a reopened storage handle"
         );
         accounts.remove_account("alice").await.unwrap();
         assert!(
-            !app.account_storages.lock().unwrap().contains_key("alice"),
+            !app.inner
+                .account_storages
+                .lock()
+                .unwrap()
+                .contains_key("alice"),
             "removed account must not have a reopened storage handle"
         );
         runtime.shutdown_and_close().await.unwrap();
@@ -3560,7 +3571,13 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         }
         // Evict caches while staging is queued behind `blocker`.
         app.drop_account_caches("alice");
-        assert!(!app.account_storages.lock().unwrap().contains_key("alice"));
+        assert!(
+            !app.inner
+                .account_storages
+                .lock()
+                .unwrap()
+                .contains_key("alice")
+        );
 
         let draining = tokio::spawn({
             let tasks = tasks.clone();
@@ -3583,7 +3600,11 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
         // Fence behind the blocking pool to observe any untracked task's side effects.
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            !app.account_storages.lock().unwrap().contains_key("alice"),
+            !app.inner
+                .account_storages
+                .lock()
+                .unwrap()
+                .contains_key("alice"),
             "upload staging descendant must not repopulate evicted account storage cache"
         );
 
@@ -3598,11 +3619,21 @@ fn upload_staging_and_release_drain_without_reopening_storage() {
             .unwrap();
         drop(staging);
         app.drop_account_caches("alice");
-        assert!(!app.account_storages.lock().unwrap().contains_key("alice"));
+        assert!(
+            !app.inner
+                .account_storages
+                .lock()
+                .unwrap()
+                .contains_key("alice")
+        );
         drop(uploads);
         tokio::task::spawn_blocking(|| ()).await.unwrap();
         assert!(
-            !app.account_storages.lock().unwrap().contains_key("alice"),
+            !app.inner
+                .account_storages
+                .lock()
+                .unwrap()
+                .contains_key("alice"),
             "OutgoingUploads::drop must not reopen evicted account storage by label"
         );
 
@@ -3765,7 +3796,13 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
     .expect("staging reserves and begins processing bytes");
 
     app.drop_account_caches("alice");
-    assert!(!app.account_storages.lock().unwrap().contains_key("alice"));
+    assert!(
+        !app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key("alice")
+    );
 
     // End the scope while blocking staging holds an active reservation.
     tokio::time::timeout(Duration::from_secs(10), tasks.end())
@@ -3776,7 +3813,11 @@ async fn upload_staging_cancellation_after_reservation_releases_before_scope_end
     // blocking fence — the reservation must already be released and caches
     // must remain evicted.
     assert!(
-        !app.account_storages.lock().unwrap().contains_key("alice"),
+        !app.inner
+            .account_storages
+            .lock()
+            .unwrap()
+            .contains_key("alice"),
         "post-cancellation upload release must not reopen evicted account storage"
     );
     let remaining_uploads = verify_storage

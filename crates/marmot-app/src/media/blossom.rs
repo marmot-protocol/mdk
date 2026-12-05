@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -116,10 +116,193 @@ impl MediaOrigin {
     }
 }
 
+/// One origin's vetted address set and how long it holds. The connection
+/// pool is the transport's shared client, which reaches these addresses
+/// through its [`VettedMediaResolver`].
 struct CachedMediaClient {
     client: reqwest::Client,
     pin: Option<(String, Vec<SocketAddr>)>,
     expires_at: Instant,
+}
+
+/// The address sets a transport vetted, by lowercase domain, which its
+/// shared clients' resolver serves (mdk#3805).
+type VettedPins = Arc<StdMutex<HashMap<String, Vec<SocketAddr>>>>;
+
+/// The dial-safety resolver behind every shared media client (mdk#3805):
+/// it answers a name with the address set the transport vetted for it, or
+/// resolves the name itself when none is held, and vets every address it
+/// returns under its own loopback policy before reqwest may dial it, so the
+/// connection goes only to a vetted address (no rebind window). Loopback is
+/// admitted only for a loopback name (`localhost` or a loopback literal) on a
+/// client built for the explicit dev flag. It never answers with an empty
+/// set: under a SOCKS proxy that would fall back to proxy-side DNS. Literal
+/// IP hosts skip DNS on a direct connection, so the transport vets them
+/// before it hands a client out.
+struct VettedMediaResolver {
+    pins: VettedPins,
+    allow_loopback: bool,
+    /// Resolves a name no pin holds: the transport's own resolver, so an
+    /// injected one answers every lookup its clients make.
+    resolver: DnsResolver,
+}
+
+#[derive(Debug)]
+struct UnsafeMediaAddress(String);
+
+impl std::fmt::Display for UnsafeMediaAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unsafe media host address: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnsafeMediaAddress {}
+
+impl reqwest::dns::Resolve for VettedMediaResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        // A SOCKS connection resolves IP literals here too, bracketed for IPv6.
+        let literal = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&host)
+            .parse::<IpAddr>()
+            .ok();
+        let loopback_name = match literal {
+            Some(ip) => ip.is_loopback(),
+            None => is_loopback_host(Host::Domain(&host)),
+        };
+        let allow_loopback = self.allow_loopback && loopback_name;
+        let pinned = self
+            .pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&host)
+            .cloned();
+        let resolver = self.resolver.clone();
+        Box::pin(async move {
+            let addrs = match (pinned, literal) {
+                (Some(addrs), _) => addrs,
+                (None, Some(ip)) => vec![SocketAddr::new(ip, 0)],
+                (None, None) => resolver(host, 0)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .map(|addr| SocketAddr::new(addr.ip(), 0))
+                    .collect(),
+            };
+            if addrs.is_empty() {
+                return Err("media host DNS lookup returned no addresses".into());
+            }
+            for addr in &addrs {
+                reject_non_public_ip(addr.ip(), allow_loopback)
+                    .map_err(|err| UnsafeMediaAddress(err.to_string()))?;
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// How a set of shared media clients holds connections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaPooling {
+    /// One account transport's pools: keep-alive connections and TLS
+    /// sessions are reused within the transport, never across transports.
+    Transport,
+    /// No account owns the fetch: nothing outlives a request, neither an
+    /// idle connection nor a TLS session ticket, so two callers' fetches
+    /// can never be linked by a shared connection.
+    Unpooled,
+}
+
+fn dedup_addrs_preserving_order(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = HashSet::new();
+    addrs
+        .into_iter()
+        .filter(|addr| seen.insert(*addr))
+        .collect()
+}
+
+/// The shared media clients of one transport (or of the account-less
+/// profile-image fetch): one client per timeout profile and loopback policy,
+/// built once, each dialing only through a [`VettedMediaResolver`] over the
+/// same vetted address sets (mdk#3805). Rebuilding a client per request or
+/// redirect re-parsed the TLS roots and dropped every pooled connection.
+struct SharedMediaClients {
+    pins: VettedPins,
+    clients: StdMutex<HashMap<(Option<Duration>, bool), reqwest::Client>>,
+    resolver: DnsResolver,
+    pooling: MediaPooling,
+    /// The clients built, and so connection pools, for tests.
+    #[cfg(test)]
+    built: std::sync::atomic::AtomicUsize,
+}
+
+impl SharedMediaClients {
+    fn new(resolver: DnsResolver, pooling: MediaPooling) -> Self {
+        Self {
+            pins: VettedPins::default(),
+            clients: StdMutex::new(HashMap::new()),
+            resolver,
+            pooling,
+            #[cfg(test)]
+            built: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Hold `pin` as the vetted address set its domain's connections use.
+    /// Ports are dropped: a pin names addresses, and the request's URL names
+    /// the port, so a set vetted for one port never sends another URL of the
+    /// same host to it.
+    fn pin(&self, pin: Option<&(String, Vec<SocketAddr>)>) {
+        let Some((domain, addrs)) = pin else {
+            return;
+        };
+        let addrs =
+            dedup_addrs_preserving_order(addrs.iter().map(|addr| SocketAddr::new(addr.ip(), 0)));
+        let mut pins = self
+            .pins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !pins.contains_key(domain)
+            && pins.len() >= BLOSSOM_ORIGIN_CACHE_LIMIT
+            && let Some(evicted) = pins.keys().next().cloned()
+        {
+            // An evicted domain is pinned again by its next client handout,
+            // and resolved and vetted by the resolver meanwhile.
+            pins.remove(&evicted);
+        }
+        pins.insert(domain.clone(), addrs);
+    }
+
+    /// The shared client for `read_timeout` and `allow_loopback`, and
+    /// whether this call built it.
+    fn client(
+        &self,
+        read_timeout: Option<Duration>,
+        allow_loopback: bool,
+    ) -> Result<(reqwest::Client, bool), AppError> {
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(client) = clients.get(&(read_timeout, allow_loopback)) {
+            return Ok((client.clone(), false));
+        }
+        let client = build_shared_media_http_client(
+            VettedMediaResolver {
+                pins: self.pins.clone(),
+                allow_loopback,
+                resolver: self.resolver.clone(),
+            },
+            read_timeout,
+            self.pooling,
+        )?;
+        clients.insert((read_timeout, allow_loopback), client.clone());
+        #[cfg(test)]
+        self.built.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((client, true))
+    }
 }
 
 struct MediaOriginSlot {
@@ -130,15 +313,17 @@ struct MediaOriginSlot {
 struct BlossomHttpTransportInner {
     origins: StdMutex<HashMap<MediaOrigin, MediaOriginSlot>>,
     resolver: DnsResolver,
-    #[cfg(test)]
-    pools_built: std::sync::atomic::AtomicUsize,
+    /// This transport's connection pools: never shared with another
+    /// transport, so one account's transfers never share another's
+    /// connections.
+    clients: SharedMediaClients,
 }
 
 /// Per-account HTTP setup shared by compatible Blossom transfers.
 ///
-/// Every cached client is bound to one exact origin and one vetted address set.
-/// Expiry repeats DNS resolution and vetting. An unchanged address set keeps
-/// its connection pool; a changed set creates a new pinned client.
+/// Every origin holds one vetted address set. Expiry repeats DNS resolution
+/// and vetting; the transport's shared client then dials the newly vetted
+/// set, keeping its connection pool (mdk#3805).
 #[derive(Clone)]
 pub(crate) struct BlossomHttpTransport {
     inner: Arc<BlossomHttpTransportInner>,
@@ -199,9 +384,8 @@ impl BlossomHttpTransport {
         Self {
             inner: Arc::new(BlossomHttpTransportInner {
                 origins: StdMutex::new(HashMap::new()),
+                clients: SharedMediaClients::new(resolver.clone(), MediaPooling::Transport),
                 resolver,
-                #[cfg(test)]
-                pools_built: std::sync::atomic::AtomicUsize::new(0),
             }),
             allow_loopback_http,
             address_lease,
@@ -323,6 +507,9 @@ impl BlossomHttpTransport {
         if let Some(cached) = generation.as_ref()
             && cached.expires_at > now
         {
+            // The pin table is bounded apart from the origins: put back a
+            // pin evicted since, so the client dials this vetted set.
+            self.inner.clients.pin(cached.pin.as_ref());
             return Ok(cached.client.clone());
         }
 
@@ -331,26 +518,24 @@ impl BlossomHttpTransport {
             && url.host().map(is_loopback_host).unwrap_or(false);
         let mut pin = resolve_media_host_with(url, allow_loopback, &self.inner.resolver).await?;
         if let Some((_, addresses)) = &mut pin {
-            addresses.sort_unstable();
-            addresses.dedup();
+            *addresses = dedup_addrs_preserving_order(std::mem::take(addresses));
         }
         let expires_at = Instant::now() + self.address_lease;
         if let Some(cached) = generation.as_mut()
             && cached.pin == pin
         {
             cached.expires_at = expires_at;
+            self.inner.clients.pin(cached.pin.as_ref());
             return Ok(cached.client.clone());
         }
-        let client = match self.kind {
-            MediaHttpKind::Download => {
-                build_pinned_media_blob_download_client(pin.clone(), self.read_timeout)?
-            }
-            MediaHttpKind::Upload => build_pinned_media_upload_client(pin.clone())?,
+        let read_timeout = match self.kind {
+            MediaHttpKind::Download => Some(self.read_timeout),
+            MediaHttpKind::Upload => None,
         };
-        #[cfg(test)]
-        self.inner
-            .pools_built
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Vetted before the client is handed out, so the pooled client dials
+        // only this set for the domain from here on.
+        self.inner.clients.pin(pin.as_ref());
+        let (client, _built) = self.inner.clients.client(read_timeout, allow_loopback)?;
         *generation = Some(CachedMediaClient {
             client: client.clone(),
             pin,
@@ -360,14 +545,15 @@ impl BlossomHttpTransport {
     }
 
     #[cfg(test)]
-    /// Count the pinned clients, and so connection pools, this transport built.
+    /// Count the shared clients, and so connection pools, this transport built.
     ///
     /// hyper hands a finished HTTP/1 connection back to its pool from a spawned
     /// task, so a request sent right after a response can dial a second socket
     /// through the same pool. Accepted-socket counts cannot prove pool reuse.
     pub(super) fn pools_built(&self) -> usize {
         self.inner
-            .pools_built
+            .clients
+            .built
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -1296,8 +1482,30 @@ pub(super) async fn fetch_blossom_blob_bounded_classified(
     .await
 }
 
+/// Fetch a profile picture for no account: through clients that keep no
+/// connection or TLS session between fetches (mdk#3805).
 pub(crate) async fn fetch_profile_image(url: &str, max_bytes: u64) -> Result<Vec<u8>, AppError> {
-    profile_operation_timeout(fetch_profile_image_impl(url, max_bytes)).await
+    profile_operation_timeout(fetch_profile_image_impl(
+        url,
+        max_bytes,
+        &UNPOOLED_PROFILE_MEDIA_HTTP,
+    ))
+    .await
+}
+
+/// Fetch an account's profile picture through that account's transport, so
+/// its connections and TLS sessions are never another account's (mdk#3805).
+pub(crate) async fn fetch_profile_image_with_transport(
+    url: &str,
+    max_bytes: u64,
+    transport: &BlossomHttpTransport,
+) -> Result<Vec<u8>, AppError> {
+    profile_operation_timeout(fetch_profile_image_impl(
+        url,
+        max_bytes,
+        &transport.inner.clients,
+    ))
+    .await
 }
 
 #[cfg(test)]
@@ -1349,7 +1557,11 @@ async fn profile_operation_timeout<T>(
         .map_err(|_| AppError::BlobStore("request timed out".into()))?
 }
 
-async fn fetch_profile_image_impl(url: &str, max_bytes: u64) -> Result<Vec<u8>, AppError> {
+async fn fetch_profile_image_impl(
+    url: &str,
+    max_bytes: u64,
+    clients: &SharedMediaClients,
+) -> Result<Vec<u8>, AppError> {
     let current = parse_profile_image_fetch_url(url).map_err(AppError::UnsafeMediaFetch)?;
     fetch_http_with_bounded_redirects(
         current,
@@ -1357,7 +1569,7 @@ async fn fetch_profile_image_impl(url: &str, max_bytes: u64) -> Result<Vec<u8>, 
         tokio::time::Instant::now() + MEDIA_HTTP_TOTAL_TIMEOUT,
         None,
         None,
-        move |url| async move { media_http_client_for_profile(&url).await },
+        move |url| async move { media_http_client_for_profile(&url, clients).await },
         move |current, location| {
             parse_profile_image_redirect_url(current, location).map_err(AppError::UnsafeMediaFetch)
         },
@@ -1784,13 +1996,28 @@ fn validated_media_domain_pin(
     Ok((domain.to_ascii_lowercase(), addrs.to_vec()))
 }
 
-async fn media_http_client_for_profile(url: &Url) -> Result<reqwest::Client, AppError> {
-    let pin = resolve_media_host_for_profile(url).await?;
-    build_pinned_media_http_client(pin)
+/// The account-less profile-image fetch's clients: built once (the TLS
+/// roots are parsed once), but they pool no connection and resume no TLS
+/// session, so nothing links one caller's fetch to another's (mdk#3805).
+static UNPOOLED_PROFILE_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
+    std::sync::LazyLock::new(|| {
+        SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+    });
+
+/// A client for one profile-image hop out of `clients`, `url`'s host vetted
+/// (public addresses only) and pinned first.
+async fn media_http_client_for_profile(
+    url: &Url,
+    clients: &SharedMediaClients,
+) -> Result<reqwest::Client, AppError> {
+    let pin = resolve_media_host_for_profile(url, &clients.resolver).await?;
+    clients.pin(pin.as_ref());
+    Ok(clients.client(Some(MEDIA_HTTP_READ_TIMEOUT), false)?.0)
 }
 
 async fn resolve_media_host_for_profile(
     url: &Url,
+    resolver: &DnsResolver,
 ) -> Result<Option<(String, Vec<SocketAddr>)>, AppError> {
     match url
         .host()
@@ -1800,10 +2027,7 @@ async fn resolve_media_host_for_profile(
             let port = url.port_or_known_default().ok_or_else(|| {
                 AppError::UnsafeMediaFetch("profile image URL is missing a fetch port".into())
             })?;
-            let addrs = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|_| AppError::BlobStore("media host DNS lookup failed".into()))?
-                .collect::<Vec<_>>();
+            let addrs = resolver(domain.to_owned(), port).await?;
             if addrs.is_empty() {
                 return Err(AppError::BlobStore(
                     "media host DNS lookup returned no addresses".into(),
@@ -1881,8 +2105,18 @@ async fn media_http_client_for_url(
     url: &Url,
     allow_loopback_http: bool,
 ) -> Result<reqwest::Client, AppError> {
+    static TEST_MEDIA_HTTP: std::sync::LazyLock<SharedMediaClients> =
+        std::sync::LazyLock::new(|| {
+            SharedMediaClients::new(system_dns_resolver(), MediaPooling::Unpooled)
+        });
     let pin = resolve_pinned_media_host_for_url(url, allow_loopback_http).await?;
-    build_pinned_media_http_client(pin)
+    let allow_loopback = url.scheme() == "http"
+        && allow_loopback_http
+        && url.host().map(is_loopback_host).unwrap_or(false);
+    TEST_MEDIA_HTTP.pin(pin.as_ref());
+    Ok(TEST_MEDIA_HTTP
+        .client(Some(MEDIA_HTTP_READ_TIMEOUT), allow_loopback)?
+        .0)
 }
 
 #[cfg(test)]
@@ -1898,40 +2132,32 @@ async fn resolve_pinned_media_host_for_url(
     resolve_media_host_with(url, allow_loopback, &system_dns_resolver()).await
 }
 
-// `build_pinned_media_http_client_from_builder` applies the process proxy policy.
+// `media_http_builder` applies the process proxy policy and PQ-capable HTTP/1.1 TLS.
 #[allow(clippy::disallowed_methods)]
-fn build_pinned_media_http_client(
-    pin: Option<(String, Vec<SocketAddr>)>,
-) -> Result<reqwest::Client, AppError> {
-    build_pinned_media_http_client_from_builder(
-        reqwest::Client::builder(),
-        pin,
-        Some(MEDIA_HTTP_READ_TIMEOUT),
-    )
-}
-
-// `build_pinned_media_http_client_from_builder` applies the process proxy policy.
-#[allow(clippy::disallowed_methods)]
-fn build_pinned_media_blob_download_client(
-    pin: Option<(String, Vec<SocketAddr>)>,
-    read_timeout: Duration,
-) -> Result<reqwest::Client, AppError> {
-    build_pinned_media_http_client_from_builder(reqwest::Client::builder(), pin, Some(read_timeout))
-}
-
-// `build_pinned_media_http_client_from_builder` applies the process proxy policy.
-#[allow(clippy::disallowed_methods)]
-fn build_pinned_media_upload_client(
-    pin: Option<(String, Vec<SocketAddr>)>,
-) -> Result<reqwest::Client, AppError> {
-    build_pinned_media_http_client_from_builder(reqwest::Client::builder(), pin, None)
-}
-
-fn build_pinned_media_http_client_from_builder(
-    builder: reqwest::ClientBuilder,
-    pin: Option<(String, Vec<SocketAddr>)>,
+fn build_shared_media_http_client(
+    resolver: VettedMediaResolver,
     read_timeout: Option<Duration>,
+    pooling: MediaPooling,
 ) -> Result<reqwest::Client, AppError> {
+    let mut builder = media_http_builder(reqwest::Client::builder(), read_timeout)?
+        .dns_resolver(Arc::new(resolver));
+    if pooling == MediaPooling::Unpooled {
+        builder = builder
+            .pool_max_idle_per_host(0)
+            .use_preconfigured_tls(transport_nostr_adapter::tls::http1_unresumed_client_config());
+    }
+    builder
+        .build()
+        .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
+}
+
+/// Every media client's policy: the process proxy, no redirects (each hop
+/// is validated and dialed by the caller), connect and total timeouts, the
+/// read timeout of its profile, and no transparent decompression.
+fn media_http_builder(
+    builder: reqwest::ClientBuilder,
+    read_timeout: Option<Duration>,
+) -> Result<reqwest::ClientBuilder, AppError> {
     let mut builder = crate::network_proxy::http_builder(builder)
         .map_err(crate::network_proxy::config_error)?
         .redirect(reqwest::redirect::Policy::none())
@@ -1944,12 +2170,7 @@ fn build_pinned_media_http_client_from_builder(
     if let Some(read_timeout) = read_timeout {
         builder = builder.read_timeout(read_timeout);
     }
-    if let Some((domain, addrs)) = pin {
-        builder = builder.resolve_to_addrs(&domain, &addrs);
-    }
-    builder
-        .build()
-        .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
+    Ok(builder)
 }
 
 #[cfg(test)]
@@ -1960,11 +2181,33 @@ pub(super) fn build_pinned_media_http_client_with_proxy_for_test(
 ) -> Result<reqwest::Client, AppError> {
     let proxy = reqwest::Proxy::all(proxy_url)
         .map_err(|_| AppError::BlobStore("failed to configure test HTTP proxy".into()))?;
-    build_pinned_media_http_client_from_builder(
+    let mut pins_map = HashMap::new();
+    if let Some((domain, addrs)) = pin {
+        pins_map.insert(
+            domain.to_ascii_lowercase(),
+            dedup_addrs_preserving_order(
+                addrs.into_iter().map(|addr| SocketAddr::new(addr.ip(), 0)),
+            ),
+        );
+    }
+    let resolver = VettedMediaResolver {
+        pins: Arc::new(StdMutex::new(pins_map)),
+        allow_loopback: true,
+        resolver: Arc::new(|_, _| {
+            Box::pin(async {
+                Err(AppError::BlobStore(
+                    "unexpected fallback DNS lookup in pinned media test".into(),
+                ))
+            })
+        }),
+    };
+    media_http_builder(
         reqwest::Client::builder().proxy(proxy),
-        pin,
         Some(MEDIA_HTTP_READ_TIMEOUT),
-    )
+    )?
+    .dns_resolver(Arc::new(resolver))
+    .build()
+    .map_err(|_| AppError::BlobStore("failed to build HTTP client".into()))
 }
 
 async fn resolve_media_host_with(
@@ -2311,6 +2554,340 @@ mod endpoint_tests {
                 ),
                 "upload, synthesized fetch and deletion must stay under the configured server base",
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+    use reqwest::dns::Resolve as _;
+
+    async fn resolve(
+        resolver: &VettedMediaResolver,
+        name: &str,
+    ) -> Result<Vec<SocketAddr>, String> {
+        let name = name.parse::<reqwest::dns::Name>().unwrap();
+        resolver
+            .resolve(name)
+            .await
+            .map(Iterator::collect)
+            .map_err(|error| error.to_string())
+    }
+
+    fn unreachable_resolver() -> DnsResolver {
+        Arc::new(|_, _| Box::pin(async { panic!("every name here is pinned or a literal") }))
+    }
+
+    /// A resolver answering `ip` for any name at the asked port, counting
+    /// its lookups.
+    fn counting_resolver(
+        ip: &'static str,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> DnsResolver {
+        Arc::new(move |_, port| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(vec![format!("{ip}:{port}").parse().unwrap()]) })
+        })
+    }
+
+    fn transport(resolver: DnsResolver) -> BlossomHttpTransport {
+        BlossomHttpTransport::for_test_with_resolver(
+            false,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            resolver,
+        )
+    }
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
+    /// A pin holds addresses, not ports: preparing a host on 443 and on
+    /// 8443 leaves one port-free set, so a default-port request is never
+    /// sent to 8443. A name with no pin goes to the transport's own resolver
+    /// and comes back port-free too.
+    #[tokio::test]
+    async fn a_pin_holds_no_port_and_a_miss_asks_the_transport_resolver() {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = transport(counting_resolver("1.1.1.1", lookups.clone()));
+        let hash = "ab".repeat(32);
+        transport
+            .client_for_url(&url(&format!("https://media.example/{hash}")))
+            .await
+            .unwrap();
+        transport
+            .client_for_url(&url(&format!("https://media.example:8443/{hash}")))
+            .await
+            .unwrap();
+        let resolver = VettedMediaResolver {
+            pins: transport.inner.clients.pins.clone(),
+            allow_loopback: false,
+            resolver: transport.inner.resolver.clone(),
+        };
+        let unpinned: SocketAddr = "1.1.1.1:0".parse().unwrap();
+        assert_eq!(
+            resolve(&resolver, "media.example").await,
+            Ok(vec![unpinned])
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            resolve(&resolver, "other.example").await,
+            Ok(vec![unpinned])
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// The pin table is bounded apart from the origins, so a pin can go
+    /// while its origin's client is still leased: handing that client out
+    /// again puts the pin back, without a new lookup.
+    #[tokio::test]
+    async fn a_leased_client_restores_its_evicted_pin() {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = transport(counting_resolver("1.1.1.1", lookups.clone()));
+        let media = url(&format!("https://media.example/{}", "ab".repeat(32)));
+        transport.client_for_url(&media).await.unwrap();
+        for index in 0..BLOSSOM_ORIGIN_CACHE_LIMIT {
+            transport.inner.clients.pin(Some(&(
+                format!("filler-{index}.example"),
+                vec!["1.1.1.1:443".parse().unwrap()],
+            )));
+        }
+        transport
+            .inner
+            .clients
+            .pins
+            .lock()
+            .unwrap()
+            .remove("media.example");
+        transport.client_for_url(&media).await.unwrap();
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            transport
+                .inner
+                .clients
+                .pins
+                .lock()
+                .unwrap()
+                .get("media.example"),
+            Some(&vec!["1.1.1.1:0".parse().unwrap()])
+        );
+        assert!(transport.inner.clients.pins.lock().unwrap().len() <= BLOSSOM_ORIGIN_CACHE_LIMIT);
+    }
+
+    /// An account's avatar picture loads through that account's transport:
+    /// its resolver answers, its pool serves, and another account's
+    /// transport is never touched, so two accounts share no connection or
+    /// TLS session.
+    #[tokio::test]
+    async fn two_accounts_avatar_fetches_use_their_own_transports() {
+        let (alice_lookups, bob_lookups) = (
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let alice = transport(counting_resolver("1.1.1.1", alice_lookups.clone()));
+        let bob = transport(counting_resolver("1.1.1.1", bob_lookups.clone()));
+        let picture = url("https://pictures.example/avatar.png");
+        for _ in 0..2 {
+            media_http_client_for_profile(&picture, &alice.inner.clients)
+                .await
+                .unwrap();
+        }
+        assert_eq!(alice.pools_built(), 1);
+        assert_eq!(bob.pools_built(), 0);
+        media_http_client_for_profile(&picture, &bob.inner.clients)
+            .await
+            .unwrap();
+        assert_eq!(bob.pools_built(), 1);
+        assert_eq!(alice_lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(bob_lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // The avatar path itself asks the account's transport: a picture
+        // host its resolver puts on a private address is refused by policy,
+        // with no other transport consulted.
+        let private_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let private = transport(counting_resolver("10.0.0.5", private_lookups.clone()));
+        let selected = storage_sqlite::SelectedAvatar::RemoteImage {
+            url: "https://pictures.example/avatar.png".into(),
+            cache_key: "test".into(),
+        };
+        let error = crate::media::avatar::fetch(&selected, None, &private)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::UnsafeMediaFetch(_)), "{error:?}");
+        assert_eq!(private_lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(alice_lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The shared clients' resolver dials only vetted addresses (mdk#3805):
+    /// a pinned set is vetted again under the client's own policy, loopback
+    /// passes only for a loopback name on a client built for the dev flag, and
+    /// a bracketed IPv6 literal (as a SOCKS connection names it) is vetted
+    /// rather than looked up.
+    #[tokio::test]
+    async fn the_media_resolver_vets_every_address_it_answers() {
+        let pins = VettedPins::default();
+        let strict = VettedMediaResolver {
+            pins: pins.clone(),
+            allow_loopback: false,
+            resolver: unreachable_resolver(),
+        };
+        let dev = VettedMediaResolver {
+            pins: pins.clone(),
+            allow_loopback: true,
+            resolver: unreachable_resolver(),
+        };
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.5:443".parse().unwrap();
+        {
+            let mut pins = pins.lock().unwrap();
+            pins.insert("media.example".into(), vec![public]);
+            pins.insert("private.example".into(), vec![public, private]);
+            pins.insert("rebound.example".into(), vec![loopback]);
+            pins.insert("localhost".into(), vec![loopback]);
+        }
+
+        assert_eq!(resolve(&strict, "media.example").await, Ok(vec![public]));
+        assert_eq!(resolve(&strict, "MEDIA.example").await, Ok(vec![public]));
+        assert!(resolve(&strict, "private.example").await.is_err());
+        assert!(resolve(&dev, "private.example").await.is_err());
+        assert!(resolve(&dev, "rebound.example").await.is_err());
+        assert!(resolve(&strict, "localhost").await.is_err());
+        assert_eq!(resolve(&dev, "localhost").await, Ok(vec![loopback]));
+        assert!(resolve(&strict, "[::1]").await.is_err());
+        assert_eq!(
+            resolve(&dev, "[::1]").await,
+            Ok(vec!["[::1]:0".parse().unwrap()])
+        );
+        assert!(resolve(&dev, "10.1.2.3").await.is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn vetted_media_resolver_sends_vetted_ip_through_socks5_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut greeting = [0u8; 2];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting[0], 5);
+            let mut methods = vec![0u8; greeting[1] as usize];
+            stream.read_exact(&mut methods).await.unwrap();
+            assert!(methods.contains(&0));
+            stream.write_all(&[5, 0]).await.unwrap();
+
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header[..3], &[5, 1, 0]);
+            assert_eq!(
+                header[3], 1,
+                "SOCKS5 must receive the vetted IPv4 address, not a hostname"
+            );
+            let mut ipv4 = [0u8; 4];
+            stream.read_exact(&mut ipv4).await.unwrap();
+            assert_eq!(ipv4, [1, 1, 1, 1]);
+            assert_eq!(stream.read_u16().await.unwrap(), 8080);
+            stream
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+
+            let mut bytes = Vec::new();
+            loop {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&buf[..n]);
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let headers = String::from_utf8(bytes).unwrap().to_lowercase();
+            assert!(headers.contains("host: media.example:8080\r\n"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let mut pins_map = HashMap::new();
+        pins_map.insert(
+            "media.example".to_owned(),
+            vec!["1.1.1.1:0".parse().unwrap()],
+        );
+        let resolver = VettedMediaResolver {
+            pins: Arc::new(StdMutex::new(pins_map)),
+            allow_loopback: false,
+            resolver: unreachable_resolver(),
+        };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("socks5://{proxy_addr}")).unwrap())
+            .dns_resolver(Arc::new(resolver))
+            .build()
+            .unwrap();
+        let response = client
+            .get("http://media.example:8080/blob")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "ok");
+        server.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use transport_nostr_adapter::tls::test_support::{
+        parse_client_hello_groups, read_client_hello_handshake,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blossom_pooled_and_unpooled_clients_offer_x25519mlkem768_first() {
+        for pooling in [MediaPooling::Transport, MediaPooling::Unpooled] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let mut pins = HashMap::new();
+            pins.insert("localhost".to_owned(), vec!["127.0.0.1:0".parse().unwrap()]);
+            let resolver = VettedMediaResolver {
+                pins: Arc::new(StdMutex::new(pins)),
+                allow_loopback: true,
+                resolver: Arc::new(|_, _| {
+                    Box::pin(async { panic!("localhost is pinned for this test") })
+                }),
+            };
+            let client =
+                build_shared_media_http_client(resolver, Some(MEDIA_HTTP_READ_TIMEOUT), pooling)
+                    .unwrap();
+
+            let accept = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let handshake = read_client_hello_handshake(&mut stream).await;
+                drop(stream);
+                handshake
+            };
+
+            let url = format!("https://localhost:{port}/blob");
+            let (handshake, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(accept, client.get(url).send())
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+
+            let (key_share_groups, supported_groups) = parse_client_hello_groups(&handshake);
+            assert_eq!(key_share_groups, vec![0x11EC, 0x001D]);
+            assert_eq!(supported_groups.first().copied(), Some(0x11EC));
         }
     }
 }

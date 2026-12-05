@@ -5,7 +5,9 @@
 //! event is sent to it as before.
 //!
 //! The advertised limit is read only for events over 64 KiB, the smallest
-//! event limit relays use, so ordinary traffic never waits on a document.
+//! event limit relays use, so ordinary traffic never waits on a document. A
+//! size check reads only the documents already cached, which a warm-up
+//! before its command fetched (mdk#3499).
 
 use std::collections::HashMap;
 
@@ -30,14 +32,14 @@ const _: () =
 pub(crate) struct AppRelayEventLimits {
     configured: HashMap<RelayUrl, usize>,
     caps: RelayCapsCache,
-    allow_loopback: bool,
+    relay_safety: transport_nostr::RelaySafetyPolicy,
 }
 
 impl AppRelayEventLimits {
     pub(crate) fn new(
         limits: &[RelayEventLimit],
         caps: RelayCapsCache,
-        allow_loopback: bool,
+        relay_safety: transport_nostr::RelaySafetyPolicy,
     ) -> Self {
         let mut configured = HashMap::new();
         for limit in limits {
@@ -53,8 +55,14 @@ impl AppRelayEventLimits {
         Self {
             configured,
             caps,
-            allow_loopback,
+            relay_safety,
         }
+    }
+
+    fn configured_limit(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        RelayUrl::parse(endpoint.as_str().trim())
+            .ok()
+            .and_then(|relay| self.configured.get(&relay).copied())
     }
 }
 
@@ -65,25 +73,30 @@ impl RelayEventLimits for AppRelayEventLimits {
         endpoint: &TransportEndpoint,
         event_bytes: usize,
     ) -> Option<usize> {
-        let configured = RelayUrl::parse(endpoint.as_str().trim())
-            .ok()
-            .and_then(|relay| self.configured.get(&relay).copied());
+        let configured = self.configured_limit(endpoint);
         if event_bytes <= ADVERTISED_LIMIT_CHECK_ABOVE_BYTES {
             return configured;
         }
-        // The lookup a size check on the account worker waits for, which a
-        // later step-3 PR moves to a lane.
+        // The lookup a publish or a size check's warm-up on the account
+        // worker waits for, which a later step-3 PR moves to a lane.
         let lookup = crate::runtime::observe_on_account_worker(
             crate::RuntimePerformanceOperation::RelayLimitLookup,
         );
         let advertised = self
             .caps
-            .max_message_length(endpoint.as_str(), self.allow_loopback)
+            .max_message_length_with_policy(endpoint.as_str(), &self.relay_safety)
             .await;
         if let Some(lookup) = lookup {
             lookup.finish(marmot_observability::Outcome::Success);
         }
         effective_limit(configured, advertised)
+    }
+
+    fn cached_max_event_bytes(&self, endpoint: &TransportEndpoint) -> Option<usize> {
+        let advertised = self
+            .caps
+            .cached_max_message_length_with_policy(endpoint.as_str(), &self.relay_safety);
+        effective_limit(self.configured_limit(endpoint), advertised)
     }
 }
 
@@ -112,7 +125,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             RelayCapsCache::default(),
-            false,
+            transport_nostr::RelaySafetyPolicy::default(),
         )
     }
 

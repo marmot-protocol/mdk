@@ -11,14 +11,14 @@
 //! swept, by un-covering its second so the history is fetched again. Rows are
 //! encoded like spill rows, in the account's encrypted database.
 //!
-//! Only the recovery runner stages, and nothing starts it yet. Route ids,
-//! relay URLs and event ids are account-private and must never be logged.
+//! Only the recovery runner stages fetched slices here. Route ids, relay URLs
+//! and event ids are account-private and must never be logged.
 #[cfg(test)]
 mod tests;
 
 use crate::app::recovery_coverage::{
     RecoveryCoverageMark, RecoveryCoverageProof, RecoveryCoverageRange, RecoveryCoverageSlice,
-    integer, invalid, record_coverage_since_tx, route_from, uncover_second_tx,
+    integer, invalid, record_coverage_since_tx, route_from, subtract, uncover_second_tx, union,
 };
 use crate::app::recovery_units::charge_event_bytes_tx;
 use crate::app::transport::delivery_spill::{EncodedDelivery, already_seen};
@@ -29,7 +29,7 @@ use crate::{
 };
 use cgka_traits::TransportDelivery;
 use cgka_traits::storage::StorageResult;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 
 /// Artifact-local version of the `metadata` encoding, as for spill rows.
@@ -61,6 +61,10 @@ pub struct RecoveryStaged {
     /// longer reaches the fetch's start: the events stay staged, and the
     /// range is fetched again.
     pub covered: bool,
+    /// Seconds in `slice.covered` that were not yet covered on `(route, relay)`
+    /// before this transaction and are now covered by it (zero when `covered`
+    /// is `false` or `slice.covered` is empty).
+    pub newly_covered_seconds: u64,
 }
 
 /// One staged event. Not `Debug`: it carries the route, relay and event.
@@ -106,6 +110,53 @@ fn second_in_sorted_ranges(ranges: &[RecoveryCoverageRange], second: u64) -> boo
         .is_some_and(|range| range.since_seconds <= second && second <= range.until_seconds)
 }
 
+fn covered_in_window_tx(
+    conn: &Connection,
+    kind: i64,
+    id: &[u8],
+    relay: &str,
+    min_since: u64,
+    max_until: u64,
+) -> StorageResult<Vec<RecoveryCoverageRange>> {
+    let Ok(min_since_i64) = i64::try_from(min_since) else {
+        return Ok(Vec::new());
+    };
+    let max_until_i64 = i64::try_from(max_until).unwrap_or(i64::MAX);
+    let rows = conn
+        .prepare_cached(
+            "SELECT since_seconds, until_seconds FROM account_recovery_coverage
+             WHERE route_kind = ?1 AND route_id = ?2 AND relay = ?3
+               AND since_seconds <= ?5 AND until_seconds >= ?4",
+        )
+        .storage()?
+        .query_map(
+            params![kind, id, relay, min_since_i64, max_until_i64],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .storage()?
+        .collect::<Result<Vec<_>, _>>()
+        .storage()?;
+    let mut ranges = Vec::with_capacity(rows.len());
+    for (since, until) in rows {
+        ranges.push(RecoveryCoverageRange {
+            since_seconds: i64_to_u64(since)?,
+            until_seconds: i64_to_u64(until)?,
+        });
+    }
+    Ok(union(ranges))
+}
+
+fn uncovered_seconds_in(
+    requested: &[RecoveryCoverageRange],
+    covered: &[RecoveryCoverageRange],
+) -> u64 {
+    requested
+        .iter()
+        .flat_map(|range| subtract(*range, covered))
+        .map(|gap| (gap.until_seconds - gap.since_seconds).saturating_add(1))
+        .fold(0u64, u64::saturating_add)
+}
+
 impl SqliteAppStorage {
     /// Stage a proven slice: its unseen events and its coverage, written
     /// through the subtracting write, in one transaction.
@@ -127,7 +178,13 @@ impl SqliteAppStorage {
         covered_ranges: &[RecoveryCoverageRange],
         now_seconds: u64,
     ) -> StorageResult<(RecoveryStaged, usize)> {
-        if slice.proof == RecoveryCoverageProof::LiveBoundary || slice.relay.is_empty() {
+        if slice.proof == RecoveryCoverageProof::LiveBoundary
+            || slice.relay.is_empty()
+            || slice
+                .covered
+                .iter()
+                .any(|range| range.since_seconds > range.until_seconds)
+        {
             return Err(invalid());
         }
         let encoded = slice
@@ -151,6 +208,11 @@ impl SqliteAppStorage {
                 proof: slice.proof,
             })
             .collect::<Vec<_>>();
+        let requested = union(slice.covered.to_vec());
+        let bounds = requested
+            .first()
+            .zip(requested.last())
+            .map(|(first, last)| (first.since_seconds, last.until_seconds));
         let (kind, id) = slice.route.storage_key();
         self.connection.with_transaction(|| {
             let conn = self.lock()?;
@@ -185,9 +247,32 @@ impl SqliteAppStorage {
                     staged_in_covered += inserted;
                 }
             }
-            charge_event_bytes_tx(&conn, slice.fetched_bytes, now_seconds)?;
+            charge_event_bytes_tx(&conn, slice.route, slice.fetched_bytes, now_seconds)?;
+            let uncovered_before = match bounds {
+                Some((min_since, max_until)) => {
+                    let before =
+                        covered_in_window_tx(&conn, kind, id, slice.relay, min_since, max_until)?;
+                    uncovered_seconds_in(&requested, &before)
+                }
+                None => 0,
+            };
             let covered = record_coverage_since_tx(&conn, &slices, now_seconds, slice.mark)?;
-            Ok((RecoveryStaged { staged, covered }, staged_in_covered))
+            let newly_covered_seconds = match bounds {
+                Some((min_since, max_until)) if covered && uncovered_before > 0 => {
+                    let after =
+                        covered_in_window_tx(&conn, kind, id, slice.relay, min_since, max_until)?;
+                    uncovered_before.saturating_sub(uncovered_seconds_in(&requested, &after))
+                }
+                _ => 0,
+            };
+            Ok((
+                RecoveryStaged {
+                    staged,
+                    covered,
+                    newly_covered_seconds,
+                },
+                staged_in_covered,
+            ))
         })
     }
 

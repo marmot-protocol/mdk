@@ -188,7 +188,158 @@ impl Serialize for SerializedList {
     }
 }
 
+/// Install outside any engine transaction, when the handle is constructed:
+/// otherwise a rollback could discard the triggers but keep a negative cache.
+/// Counting rolled-back changes is conservative: it causes a rescan, never a
+/// false absence after snapshot restoration or a raw SQL import.
+pub(super) fn install_legacy_tracking(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let changes = Arc::new(AtomicU64::new(0));
+    let observed = changes.clone();
+    conn.create_scalar_function(
+        "mdk_openmls_legacy_changed",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        },
+    )?;
+    // Only insertion of a legacy key can invalidate a proved absence.
+    // Deletion (including a REPLACE) cannot introduce one. A rollback cannot
+    // restore legacy rows behind a negative result: negatives are cached only
+    // outside transactions, and a rolled-back insertion still moves `changes`.
+    let legacy_key = format!(
+        "NEW.provider_version = {CURRENT_VERSION} AND substr(NEW.storage_key, 1, {}) <> x'{}'",
+        super::labels::VALUE_STORAGE_KEY_V1.len(),
+        hex::encode(super::labels::VALUE_STORAGE_KEY_V1),
+    );
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER mdk_openmls_legacy_insert AFTER INSERT ON main.openmls_values
+         WHEN {legacy_key} BEGIN SELECT mdk_openmls_legacy_changed(); END;
+         CREATE TEMP TRIGGER mdk_openmls_legacy_update AFTER UPDATE ON main.openmls_values
+         WHEN {legacy_key} BEGIN SELECT mdk_openmls_legacy_changed(); END;"
+    ))?;
+    Ok(changes)
+}
+
+const LEGACY_ROWS_SQL: &str = "SELECT
+    EXISTS(SELECT 1 FROM openmls_values WHERE provider_version = ?1 AND storage_key < ?2)
+    OR EXISTS(SELECT 1 FROM openmls_values WHERE provider_version = ?1 AND storage_key >= ?3)";
+
+/// Only an absence observed outside a transaction is cached. The TEMP
+/// triggers catch every local legacy-key import (including rolled-back writes),
+/// without invalidating on unrelated app writes. data_version catches commits
+/// through other connections. Never cache absence observed after
+/// deleting legacy rows inside a transaction that its caller might roll back.
+#[derive(Debug)]
+pub(super) struct LegacyRows {
+    data_version: i64,
+    changes: u64,
+}
+
+// Captured by the callback so discarded rollback/savepoint callbacks also
+// release the registration slot, without running a refresh.
+struct PendingLegacyRefresh(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for PendingLegacyRefresh {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl SqliteOpenMlsStorage {
+    /// Record a write before making it. A row with a `group_key` belongs to
+    /// that group's loadable state alone, so only its generation moves; a row
+    /// without one (a KeyPackage, a key pair, a PSK) is never part of what
+    /// `MlsGroup::load` reads, so no group's generation moves.
+    fn note_write(&self, group_key: Option<&[u8]>) {
+        match group_key {
+            Some(group_key) => self.connection.note_openmls_group_write(group_key),
+            None => self.connection.note_openmls_write_keeping_group_state(),
+        }
+    }
+
+    pub(super) fn has_legacy_rows(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        let data_version =
+            conn.query_row_cached("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?;
+        let mut cached = self.legacy_rows.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.as_ref().is_some_and(|state| {
+            state.data_version == data_version
+                && state.changes
+                    == self
+                        .legacy_changes
+                        .load(std::sync::atomic::Ordering::Relaxed)
+        }) {
+            return Ok(false);
+        }
+        *cached = None;
+        let prefix = super::labels::VALUE_STORAGE_KEY_V1;
+        let mut successor = prefix.to_vec();
+        *successor.last_mut().expect("nonempty storage key prefix") += 1;
+        let legacy = conn.query_row_cached(
+            LEGACY_ROWS_SQL,
+            params![CURRENT_VERSION, prefix, successor],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !legacy && conn.is_autocommit() {
+            *cached = Some(LegacyRows {
+                data_version,
+                changes: self
+                    .legacy_changes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            });
+        }
+        drop(cached);
+        if !legacy
+            && !conn.is_autocommit()
+            && self.connection.is_current_thread_transaction_owner()
+            && !self
+                .legacy_refresh_pending
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let pending = PendingLegacyRefresh(self.legacy_refresh_pending.clone());
+            let store = self.clone();
+            self.connection.after_commit(move || {
+                let _pending = pending;
+                // A failed refresh stays unknown.
+                let unknown = store
+                    .legacy_rows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none();
+                if unknown && let Ok(conn) = store.lock() {
+                    let _ = store.has_legacy_rows(&conn);
+                }
+            });
+        }
+        Ok(legacy)
+    }
+
+    // A clean result inside an owned transaction becomes cacheable after its
+    // commit. Recheck outside the transaction so no rollback can restore rows.
+    fn cache_committed_absence(
+        &self,
+        conn: &rusqlite::Connection,
+        had_legacy: bool,
+    ) -> rusqlite::Result<()> {
+        if !had_legacy
+            && self
+                .legacy_rows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            self.has_legacy_rows(conn)?;
+        }
+        Ok(())
+    }
+
     fn write_serialized_value(
         &self,
         label: OpenMlsValueLabel,
@@ -200,12 +351,13 @@ impl SqliteOpenMlsStorage {
         let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            let has_legacy = self.has_legacy_rows(&conn)?;
+            self.note_write(group_key.as_deref());
             write_value_on_connection(
                 &conn,
                 label,
                 storage_key.as_slice(),
-                legacy_storage_key.as_slice(),
+                has_legacy.then_some(legacy_storage_key.as_slice()),
                 group_key.as_deref(),
                 value.as_slice(),
             )?;
@@ -217,16 +369,18 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                let has_legacy = self.has_legacy_rows(&tx)?;
+                self.note_write(group_key.as_deref());
                 write_value_on_connection(
                     &tx,
                     label,
                     storage_key.as_slice(),
-                    legacy_storage_key.as_slice(),
+                    has_legacy.then_some(legacy_storage_key.as_slice()),
                     group_key.as_deref(),
                     value.as_slice(),
                 )?;
                 tx.commit()?;
+                let _ = self.cache_committed_absence(&conn, has_legacy);
                 Ok(())
             })
         }
@@ -292,12 +446,13 @@ impl SqliteOpenMlsStorage {
             // and let the owning transaction handle retry/rollback. Retrying a
             // single statement inside someone else's transaction would corrupt it.
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            let has_legacy = self.has_legacy_rows(&conn)?;
+            self.note_write(group_key.as_deref());
             append_entity_on_connection(
                 &conn,
                 label,
                 storage_key,
-                legacy_storage_key,
+                has_legacy.then_some(legacy_storage_key.as_slice()),
                 group_key.as_deref(),
                 value,
             )?;
@@ -308,16 +463,18 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                let has_legacy = self.has_legacy_rows(&tx)?;
+                self.note_write(group_key.as_deref());
                 append_entity_on_connection(
                     &tx,
                     label,
                     storage_key.clone(),
-                    legacy_storage_key.clone(),
+                    has_legacy.then_some(legacy_storage_key.as_slice()),
                     group_key.as_deref(),
                     value,
                 )?;
                 tx.commit()?;
+                let _ = self.cache_committed_absence(&conn, has_legacy);
                 Ok(())
             })
         }
@@ -339,12 +496,13 @@ impl SqliteOpenMlsStorage {
         if self.connection.is_current_thread_transaction_owner() {
             // Inside a broader engine-owned OpenMLS transaction: see append_entity.
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            let has_legacy = self.has_legacy_rows(&conn)?;
+            self.note_write(group_key.as_deref());
             remove_entity_on_connection(
                 &conn,
                 label,
                 storage_key,
-                legacy_storage_key,
+                has_legacy.then_some(legacy_storage_key.as_slice()),
                 group_key.as_deref(),
                 &encoded,
             )?;
@@ -353,16 +511,18 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                let has_legacy = self.has_legacy_rows(&tx)?;
+                self.note_write(group_key.as_deref());
                 remove_entity_on_connection(
                     &tx,
                     label,
                     storage_key.clone(),
-                    legacy_storage_key.clone(),
+                    has_legacy.then_some(legacy_storage_key.as_slice()),
                     group_key.as_deref(),
                     &encoded,
                 )?;
                 tx.commit()?;
+                let _ = self.cache_committed_absence(&conn, has_legacy);
                 Ok(())
             })
         }
@@ -378,7 +538,10 @@ impl SqliteOpenMlsStorage {
         let conn = self.lock()?;
         let value = match read_value_on_connection(&conn, &storage_key, label)? {
             Some(value) => Some(value),
-            None => read_value_on_connection(&conn, &legacy_storage_key, label)?,
+            None if self.has_legacy_rows(&conn)? => {
+                read_value_on_connection(&conn, &legacy_storage_key, label)?
+            }
+            None => None,
         };
         value
             .map(|value| SerializedList::deserialize(label, value.as_slice()))
@@ -403,7 +566,10 @@ impl SqliteOpenMlsStorage {
         let conn = self.lock()?;
         let value = match read_value_on_connection(&conn, &storage_key, label)? {
             Some(value) => Some(value),
-            None => read_value_on_connection(&conn, &legacy_storage_key, label)?,
+            None if self.has_legacy_rows(&conn)? => {
+                read_value_on_connection(&conn, &legacy_storage_key, label)?
+            }
+            None => None,
         };
         value.map(|value| decode(value.as_slice())).transpose()
     }
@@ -441,13 +607,27 @@ impl SqliteOpenMlsStorage {
         label: OpenMlsValueLabel,
         key: Vec<u8>,
     ) -> Result<(), SqliteOpenMlsStorageError> {
+        self.delete_value_in(label, key, None)
+    }
+
+    /// [`Self::delete_value`] for a row written with `group_key`, so only
+    /// that group's generation moves.
+    pub(in crate::protocol::openmls_storage) fn delete_value_in(
+        &self,
+        label: OpenMlsValueLabel,
+        key: Vec<u8>,
+        group_key: Option<&[u8]>,
+    ) -> Result<(), SqliteOpenMlsStorageError> {
         let storage_key = build_key(label.as_bytes(), key.clone());
         let legacy_storage_key = build_key_legacy(label.as_bytes(), key);
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            let has_legacy = self.has_legacy_rows(&conn)?;
+            self.note_write(group_key);
             delete_value_on_connection(&conn, storage_key.as_slice())?;
-            delete_value_on_connection(&conn, legacy_storage_key.as_slice())?;
+            if has_legacy {
+                delete_value_on_connection(&conn, legacy_storage_key.as_slice())?;
+            }
             Ok(())
         } else {
             // Own a fresh transaction so the new-format row and legacy row are
@@ -456,10 +636,14 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                let has_legacy = self.has_legacy_rows(&tx)?;
+                self.note_write(group_key);
                 delete_value_on_connection(&tx, storage_key.as_slice())?;
-                delete_value_on_connection(&tx, legacy_storage_key.as_slice())?;
+                if has_legacy {
+                    delete_value_on_connection(&tx, legacy_storage_key.as_slice())?;
+                }
                 tx.commit()?;
+                let _ = self.cache_committed_absence(&conn, has_legacy);
                 Ok(())
             })
         }
@@ -472,7 +656,8 @@ impl SqliteOpenMlsStorage {
         label: OpenMlsValueLabel,
         group_id: &GroupId,
     ) -> Result<(), SqliteOpenMlsStorageError> {
-        self.delete_value(label, Self::group_key(group_id)?)
+        let group_key = Self::group_key(group_id)?;
+        self.delete_value_in(label, group_key.clone(), Some(&group_key))
     }
 
     pub(in crate::protocol::openmls_storage) fn delete_group_labels<
@@ -493,7 +678,7 @@ impl SqliteOpenMlsStorage {
         // of starting a nested SQLite transaction.
         if self.connection.is_current_thread_transaction_owner() {
             let conn = self.lock()?;
-            self.connection.note_openmls_write();
+            self.connection.note_openmls_group_write(&group_key);
             delete_group_labels_on_connection(&conn, group_key.as_slice(), labels)?;
             Ok(())
         } else {
@@ -502,7 +687,7 @@ impl SqliteOpenMlsStorage {
             retry_on_busy(|| {
                 let mut conn = self.lock()?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                self.connection.note_openmls_write();
+                self.connection.note_openmls_group_write(&group_key);
                 delete_group_labels_on_connection(&tx, group_key.as_slice(), labels)?;
                 tx.commit()?;
                 Ok(())
@@ -531,7 +716,7 @@ fn write_value_on_connection(
     conn: &rusqlite::Connection,
     label: OpenMlsValueLabel,
     storage_key: &[u8],
-    legacy_storage_key: &[u8],
+    legacy_storage_key: Option<&[u8]>,
     group_key: Option<&[u8]>,
     value: &[u8],
 ) -> Result<(), SqliteOpenMlsStorageError> {
@@ -547,7 +732,10 @@ fn write_value_on_connection(
             value
         ],
     )?;
-    delete_value_on_connection(conn, legacy_storage_key)
+    if let Some(key) = legacy_storage_key {
+        delete_value_on_connection(conn, key)?;
+    }
+    Ok(())
 }
 
 fn list_values_on_connection(
@@ -563,12 +751,16 @@ fn list_values_on_connection(
 fn list_values_with_legacy_fallback_on_connection(
     conn: &rusqlite::Connection,
     storage_key: &[u8],
-    legacy_storage_key: &[u8],
+    legacy_storage_key: Option<&[u8]>,
     label: OpenMlsValueLabel,
 ) -> Result<SerializedList, SqliteOpenMlsStorageError> {
     if let Some(values) = list_values_on_connection(conn, storage_key, label)? {
         Ok(values)
-    } else if let Some(values) = list_values_on_connection(conn, legacy_storage_key, label)? {
+    } else if let Some(values) = legacy_storage_key
+        .map(|key| list_values_on_connection(conn, key, label))
+        .transpose()?
+        .flatten()
+    {
         Ok(values)
     } else {
         Ok(match label.sensitivity() {
@@ -605,38 +797,44 @@ fn append_entity_on_connection<T: Entity<CURRENT_VERSION>>(
     conn: &rusqlite::Connection,
     label: OpenMlsValueLabel,
     storage_key: Vec<u8>,
-    legacy_storage_key: Vec<u8>,
+    legacy_storage_key: Option<&[u8]>,
     group_key: Option<&[u8]>,
     value: &T,
 ) -> Result<(), SqliteOpenMlsStorageError> {
     let mut list = list_values_with_legacy_fallback_on_connection(
         conn,
         storage_key.as_slice(),
-        legacy_storage_key.as_slice(),
+        legacy_storage_key,
         label,
     )?;
     list.push(label, value)?;
     write_list_on_connection(conn, label, storage_key.as_slice(), group_key, &list)?;
-    delete_value_on_connection(conn, legacy_storage_key.as_slice())
+    if let Some(key) = legacy_storage_key {
+        delete_value_on_connection(conn, key)?;
+    }
+    Ok(())
 }
 
 fn remove_entity_on_connection(
     conn: &rusqlite::Connection,
     label: OpenMlsValueLabel,
     storage_key: Vec<u8>,
-    legacy_storage_key: Vec<u8>,
+    legacy_storage_key: Option<&[u8]>,
     group_key: Option<&[u8]>,
     encoded: &[SerializedBuffer],
 ) -> Result<(), SqliteOpenMlsStorageError> {
     let mut list = list_values_with_legacy_fallback_on_connection(
         conn,
         storage_key.as_slice(),
-        legacy_storage_key.as_slice(),
+        legacy_storage_key,
         label,
     )?;
     list.remove_matching(encoded);
     write_list_on_connection(conn, label, storage_key.as_slice(), group_key, &list)?;
-    delete_value_on_connection(conn, legacy_storage_key.as_slice())
+    if let Some(key) = legacy_storage_key {
+        delete_value_on_connection(conn, key)?;
+    }
+    Ok(())
 }
 
 fn delete_value_on_connection(
@@ -673,6 +871,306 @@ mod tests {
     use crate::protocol::storage::write_contention::{Release, SharedDatabase};
     use openmls_traits::storage::Entity;
     use serde::{Deserialize, Serialize};
+
+    /// Clean stores issue one current-key lookup on a miss and no legacy
+    /// cleanup DELETE on a write. Raw imports invalidate the negative cache,
+    /// and deleting the last legacy row in a rolled-back transaction cannot
+    /// strand it (mdk#3807).
+    #[test]
+    fn clean_openmls_rows_skip_legacy_probes_without_stranding_imports_or_rollbacks() {
+        use cgka_traits::storage::{StorageError, StorageProvider};
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+        thread_local! { static WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) }; }
+        fn trace(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(stmt, _) = event {
+                let sql = stmt.sql();
+                if sql.contains("openmls_values") {
+                    WORK.with(|work| {
+                        let (selects, deletes) = work.get();
+                        work.set((
+                            selects + usize::from(sql.starts_with("SELECT")),
+                            deletes + usize::from(sql.starts_with("DELETE")),
+                        ));
+                    });
+                }
+            }
+        }
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let mls = &store.openmls;
+        let label = OpenMlsValueLabel::test_public(b"LegacyValue");
+        assert_eq!(
+            mls.read_json::<u8>(label, b"missing".to_vec()).unwrap(),
+            None
+        );
+        WORK.set((0, 0));
+        mls.lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute("UPDATE cgka_schema_migrations SET name = name", [])
+            .unwrap();
+        mls.write_entity(label, b"current".to_vec(), None, &TestEntity(1))
+            .unwrap();
+        assert_eq!(
+            mls.read_json::<u8>(label, b"missing".to_vec()).unwrap(),
+            None
+        );
+        mls.lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
+        assert_eq!(WORK.get(), (1, 0), "current-key SELECTs and legacy DELETEs");
+
+        let key = b"imported".to_vec();
+        let legacy = build_key_legacy(label.as_bytes(), key.clone());
+        insert_raw_row(mls, label, &legacy, b"7".to_vec());
+        assert_eq!(mls.read_json::<u8>(label, key.clone()).unwrap(), Some(7));
+        let rolled_back = store.with_transaction(|_| {
+            mls.delete_value(label, key.clone()).unwrap();
+            assert_eq!(mls.read_json::<u8>(label, key.clone()).unwrap(), None);
+            Err::<(), _>(StorageError::Backend("injected legacy rollback".into()))
+        });
+        assert!(
+            matches!(rolled_back, Err(StorageError::Backend(message)) if message == "injected legacy rollback")
+        );
+        assert_eq!(mls.read_json::<u8>(label, key.clone()).unwrap(), Some(7));
+        mls.write_entity(label, key.clone(), None, &TestEntity(8))
+            .unwrap();
+        assert_eq!(row_count(mls, &legacy), 0);
+        assert_eq!(mls.read_json::<u8>(label, key).unwrap(), Some(8));
+        let db = SharedDatabase::new();
+        let reader = db.open();
+        let writer = db.open();
+        assert_eq!(
+            reader
+                .openmls
+                .read_json::<u8>(label, b"external".to_vec())
+                .unwrap(),
+            None
+        );
+        let external_key = build_key_legacy(label.as_bytes(), b"external".to_vec());
+        insert_raw_row(&writer.openmls, label, &external_key, b"9".to_vec());
+        assert_eq!(
+            reader
+                .openmls
+                .read_json::<u8>(label, b"external".to_vec())
+                .unwrap(),
+            Some(9)
+        );
+        // A commit on the writer invalidates the reader's data_version. The
+        // owner's commit must refill its clean absence cache, so later misses
+        // don't repeat the range probe.
+        writer
+            .openmls
+            .delete_value(label, b"external".to_vec())
+            .unwrap();
+        reader
+            .with_transaction(|_| {
+                assert_eq!(
+                    reader
+                        .openmls
+                        .read_json::<u8>(label, b"absent".to_vec())
+                        .unwrap(),
+                    None
+                );
+                Ok::<_, StorageError>(())
+            })
+            .unwrap();
+        WORK.set((0, 0));
+        reader
+            .lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                reader
+                    .openmls
+                    .read_json::<u8>(label, b"absent".to_vec())
+                    .unwrap(),
+                None
+            );
+        }
+        reader
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
+        assert_eq!(
+            WORK.get(),
+            (2, 0),
+            "owner commit must prime the absence cache"
+        );
+    }
+
+    #[test]
+    fn committed_append_survives_failed_cache_refresh() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        thread_local! { static PROBE: Cell<bool> = const { Cell::new(false) }; }
+        fn trace(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(stmt, _) = event {
+                PROBE.set(stmt.sql() == "PRAGMA data_version");
+            }
+        }
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let mls = &store.openmls;
+        // Force a cold probe in the append's transaction, then interrupt SQL
+        // only after COMMIT. The durable append must still report success.
+        *mls.legacy_rows.lock().unwrap() = None;
+        let commits = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = mls.lock().unwrap();
+            conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+                .unwrap();
+            let observed = commits.clone();
+            conn.commit_hook(Some(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                false
+            }))
+            .unwrap();
+            let committed = commits.clone();
+            let failed = failures.clone();
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    if committed.load(Ordering::Relaxed) > 0 && PROBE.get() {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            )
+            .unwrap();
+        }
+        let label = OpenMlsValueLabel::test_public(b"RefreshList");
+        let result = mls.append_entity(label, b"list".to_vec(), None, &TestEntity(7));
+        {
+            let mut conn = mls.lock().unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap();
+            conn.commit_hook(None::<fn() -> bool>).unwrap();
+        }
+        assert!(
+            failures.load(Ordering::Relaxed) > 0,
+            "post-commit SQL must fail"
+        );
+        assert_eq!(commits.load(Ordering::Relaxed), 1);
+        result.unwrap();
+        assert_eq!(
+            mls.read_list::<TestEntity>(label, b"list".to_vec())
+                .unwrap(),
+            vec![TestEntity(7)]
+        );
+    }
+
+    #[test]
+    fn cold_transaction_keeps_one_refresh_and_releases_it_on_rollback() {
+        use cgka_traits::storage::{StorageError, StorageProvider};
+        use std::sync::{Arc, atomic::Ordering};
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let mls = &store.openmls;
+        let label = OpenMlsValueLabel::test_public(b"ColdMiss");
+        for rollback in [false, true] {
+            *mls.legacy_rows.lock().unwrap() = None;
+            let result = store.with_transaction(|_| {
+                // A failed savepoint drops its callback and frees the slot.
+                let result: Result<(), StorageError> = mls.connection.with_savepoint(|| {
+                    mls.read_json::<u8>(label, b"missing".to_vec()).unwrap();
+                    assert!(mls.legacy_refresh_pending.load(Ordering::Relaxed));
+                    Err(StorageError::Backend("savepoint rollback".into()))
+                });
+                assert!(
+                    matches!(result, Err(StorageError::Backend(s)) if s == "savepoint rollback")
+                );
+                assert!(!mls.legacy_refresh_pending.load(Ordering::Relaxed));
+                for _ in 0..100 {
+                    assert_eq!(
+                        mls.read_json::<u8>(label, b"missing".to_vec()).unwrap(),
+                        None
+                    );
+                    // One store clone and one drop guard, regardless of misses.
+                    assert_eq!(Arc::strong_count(&mls.legacy_refresh_pending), 3);
+                }
+                if rollback {
+                    Err(StorageError::Backend("owner rollback".into()))
+                } else {
+                    Ok(())
+                }
+            });
+            if rollback {
+                assert!(matches!(result, Err(StorageError::Backend(s)) if s == "owner rollback"));
+            } else {
+                result.unwrap();
+            }
+            assert!(!mls.legacy_refresh_pending.load(Ordering::Relaxed));
+            assert_eq!(Arc::strong_count(&mls.legacy_refresh_pending), 1);
+            assert_eq!(mls.legacy_rows.lock().unwrap().is_some(), !rollback);
+        }
+    }
+
+    #[test]
+    fn legacy_key_presence_uses_primary_key_range_seeks() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        let conn = store.lock().unwrap();
+        let prefix = super::super::labels::VALUE_STORAGE_KEY_V1;
+        let mut successor = prefix.to_vec();
+        *successor.last_mut().unwrap() += 1;
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LEGACY_ROWS_SQL}"))
+            .unwrap()
+            .query_map(params![CURRENT_VERSION, prefix, &successor], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let lookups: Vec<_> = plan
+            .iter()
+            .filter(|line| line.contains("openmls_values"))
+            .collect();
+        assert_eq!(lookups.len(), 2, "{plan:?}");
+        assert!(
+            lookups
+                .iter()
+                .all(|line| line.starts_with("SEARCH ") && line.contains("storage_key")),
+            "{plan:?}"
+        );
+        assert!(
+            !lookups.iter().any(|line| line.starts_with("SCAN ")),
+            "{plan:?}"
+        );
+        for (key, legacy) in [
+            (&prefix[..prefix.len() - 1], true),
+            (prefix, false),
+            (successor.as_slice(), true),
+        ] {
+            conn.execute("INSERT INTO openmls_values(provider_version, label, storage_key, value) VALUES(?1, x'00', ?2, x'00')", params![CURRENT_VERSION, key]).unwrap();
+            assert_eq!(
+                store.openmls.has_legacy_rows(&conn).unwrap(),
+                legacy,
+                "{key:?}"
+            );
+            conn.execute("DELETE FROM openmls_values", []).unwrap();
+        }
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct TestEntity(u8);

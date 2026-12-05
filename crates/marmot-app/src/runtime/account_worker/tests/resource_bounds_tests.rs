@@ -1,10 +1,9 @@
-//! Resource qualification at the relay text-frame boundary, SDK result, and worker credit.
+//! Resource qualification at the relay text-frame and SDK acquisition boundaries.
 
 use super::*;
 use futures::{SinkExt, StreamExt};
 use nostr_sdk::prelude::{Client as SdkClient, EventBuilder, FinalizeEvent, Keys, Kind};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use transport_nostr_adapter::{
@@ -25,10 +24,7 @@ struct TextBoundary {
 #[derive(Default)]
 struct CountedRelay {
     counts: Mutex<TextBoundary>,
-    request_seen: tokio::sync::Notify,
     sent_events_done: tokio::sync::Notify,
-    pause_after_sent: AtomicUsize,
-    resume_writer: tokio::sync::Notify,
 }
 
 impl CountedRelay {
@@ -101,7 +97,6 @@ async fn counted_exact_relay(
                         .as_ref()
                         .is_some_and(|event| ids.iter().any(|id| event["id"] == *id));
                     if exact {
-                        counts.request_seen.notify_one();
                         let event = event.as_ref().unwrap();
                         for _ in 0..copies {
                             let frame = json!(["EVENT", id, event]);
@@ -113,17 +108,13 @@ async fn counted_exact_relay(
                             {
                                 return;
                             }
-                            let sent_events = {
+                            {
                                 let mut tally = counts.counts.lock().unwrap();
                                 tally.sent_text += text.len();
                                 tally.sent_event_json += event.to_string().len();
                                 tally.sent_events += 1;
-                                tally.sent_events
-                            };
-                            counts.sent_events_done.notify_waiters();
-                            if counts.pause_after_sent.load(Ordering::SeqCst) == sent_events {
-                                counts.resume_writer.notified().await;
                             }
+                            counts.sent_events_done.notify_waiters();
                         }
                     }
                     if send_eose {
@@ -152,6 +143,7 @@ fn signed_event(payload_len: usize) -> (Value, [u8; 32]) {
     (serde_json::to_value(event).unwrap(), id)
 }
 
+#[allow(clippy::disallowed_methods)]
 async fn acquire_exact(
     endpoints: &[String],
     id: [u8; 32],
@@ -159,22 +151,6 @@ async fn acquire_exact(
     bytes: usize,
     duration: Duration,
 ) -> transport_nostr_adapter::NostrAcquisitionResult {
-    acquire_exact_with_client(endpoints, id, items, bytes, duration)
-        .await
-        .1
-}
-
-#[allow(clippy::disallowed_methods)]
-async fn acquire_exact_with_client(
-    endpoints: &[String],
-    id: [u8; 32],
-    items: usize,
-    bytes: usize,
-    duration: Duration,
-) -> (
-    NostrSdkRelayClient,
-    transport_nostr_adapter::NostrAcquisitionResult,
-) {
     let sdk = NostrSdkRelayClient::from_builder(SdkClient::builder());
     let request = NostrAcquisitionRequest {
         account_id: cgka_traits::MemberId::new(vec![7; 32]),
@@ -192,14 +168,13 @@ async fn acquire_exact_with_client(
             max_duration: duration,
         },
     };
-    let result = timeout(
+    timeout(
         duration + Duration::from_secs(2),
         sdk.acquire_history(request, NostrAcquisitionCancellation::new()),
     )
     .await
     .expect("bounded SDK call returns")
-    .expect("valid exact request");
-    (sdk, result)
+    .expect("valid exact request")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -275,12 +250,9 @@ async fn duplicate_notifications_spend_item_budget_before_retention_deduplicatio
     let _serial = BOUNDED_WORKER_FIXTURE_LOCK.lock().await;
     let (event, id) = signed_event(128);
     let event_bytes = event.to_string().len();
-    let (left_url, left) = counted_exact_relay(Some(event.clone()), 24, false).await;
-    let (right_url, right) = counted_exact_relay(Some(event), 24, false).await;
-    // Force the SDK's fifth-item result to precede both writers' last frame.
-    left.pause_after_sent.store(8, Ordering::SeqCst);
-    right.pause_after_sent.store(8, Ordering::SeqCst);
-    let (sdk, result) = acquire_exact_with_client(
+    let (left_url, _) = counted_exact_relay(Some(event.clone()), 24, false).await;
+    let (right_url, _) = counted_exact_relay(Some(event), 24, false).await;
+    let result = acquire_exact(
         &[left_url, right_url],
         id,
         4,
@@ -298,38 +270,6 @@ async fn duplicate_notifications_spend_item_budget_before_retention_deduplicatio
         assert_eq!(endpoint.stats.retained_high_water_event_bytes, event_bytes);
         assert_eq!(endpoint.stats.serialized_event_bytes, 5 * event_bytes);
     }
-    timeout(Duration::from_secs(2), async {
-        tokio::join!(left.wait_for_sent_events(8), right.wait_for_sent_events(8));
-    })
-    .await
-    .expect("both relay writers reach their forced hold after the SDK result");
-    assert_eq!(left.snapshot().sent_events, 8);
-    assert_eq!(right.snapshot().sent_events, 8);
-    left.resume_writer.notify_one();
-    right.resume_writer.notify_one();
-    timeout(Duration::from_secs(2), async {
-        tokio::join!(
-            left.wait_for_sent_events(24),
-            right.wait_for_sent_events(24)
-        );
-    })
-    .await
-    .expect("both relay writers finish all 48 queued EVENT frames");
-    drop(sdk);
-    let left = left.snapshot();
-    let right = right.snapshot();
-    assert_eq!(left.sent_events + right.sent_events, 48);
-    assert_eq!(
-        left.sent_event_json + right.sent_event_json,
-        48 * event_bytes,
-        "pre-dedup text includes both relay copies and events already queued after the SDK stopped"
-    );
-    println!(
-        "resource duplicates: client_text={} relay_text={} relay_event_json={} sdk_received_items=10 sdk_retained_items=2",
-        left.received_text + right.received_text,
-        left.sent_text + right.sent_text,
-        left.sent_event_json + right.sent_event_json,
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

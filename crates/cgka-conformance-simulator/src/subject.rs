@@ -2552,6 +2552,7 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
         EngineError::Backend(_)
         | EngineError::Storage(_)
         | EngineError::QueuedOutboundAtCapacity { .. } => SubjectFailureCategory::Resource,
+        EngineError::WelcomeRatchetTreeUnavailable => SubjectFailureCategory::Environment,
         EngineError::InvalidTransition(_)
         | EngineError::Other(_)
         | EngineError::Peeler(_)
@@ -2661,6 +2662,7 @@ fn observe_engine_error(error: &EngineError) -> String {
         // verdict: `audit_helpers::engine_error_kind` names it the same way.
         EngineError::Serialize(_) => "serialize",
         EngineError::InvalidWelcome => "invalid_welcome",
+        EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
         EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
         EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
         EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
@@ -2898,52 +2900,11 @@ mod tests {
         assert!(!error.message.contains("converge buffered group"));
     }
 
-    #[test]
-    fn serialization_failures_report_an_encoding_fault_not_an_admin_policy_refusal() {
-        // `EngineError::Serialize` covers every decode failure the engine can
-        // reach — MLS payloads, trailing bytes, oversize lengths — and only a
-        // fraction of them ever touch an admin policy. Labelling all of them
-        // `invalid_admin_policy` reported a policy refusal for a wire fault,
-        // the inverse of the mislabelling #1523 fixed one layer down.
-        // `serialize` is the name `audit_helpers::engine_error_kind` already
-        // gives this verdict, so the two classifiers stay greppable together.
-        let (category, code) =
-            classify_engine_error(&EngineError::Serialize("malformed internal state".into()));
-        assert_eq!(category, SubjectFailureCategory::Protocol);
-        assert_eq!(code, "serialize");
-    }
-
-    #[test]
-    fn invalid_key_package_capabilities_are_an_expected_refusal() {
-        let error = EngineError::InvalidKeyPackageCapabilities {
-            member: cgka_traits::MemberId::new(vec![0xBB; 32]),
-        };
-        let (category, code) = classify_engine_error(&error);
-        assert_eq!(category, SubjectFailureCategory::ExpectedRefusal);
-        assert_eq!(code, "invalid_key_package_capabilities");
-        assert_eq!(code, error.privacy_safe_kind());
-    }
-
-    #[test]
-    fn an_admin_key_without_a_member_leaf_names_the_orphaned_member() {
-        // admin-policy-v1.md "Validation" refusals used to arrive as
-        // `EngineError::Other`, which this classifier can only call `other`.
-        // The engine now names the orphaned admin key, so the refusal carries
-        // its own verdict instead of the unclassified bucket's.
-        let (category, code) = classify_engine_error(&EngineError::UnknownMember {
-            group_id: cgka_traits::GroupId::new(vec![0xA5; 32]),
-            member: cgka_traits::MemberId::new(vec![0x11; 32]),
-        });
-        assert_eq!(category, SubjectFailureCategory::ExpectedRefusal);
-        assert_eq!(code, "unknown_member");
-    }
-
     #[tokio::test]
     async fn admin_policy_naming_a_non_member_surfaces_unknown_member() {
-        // The classification-table pin above cannot see the harness funnel,
-        // and no vector can: `ScenarioErrorObservation` carries no category
-        // field, so `ExpectedRefusal` is only assertable here. On master this
-        // refusal surfaced as `Protocol`/`other`.
+        // The classification table cannot see the harness funnel, and vectors
+        // carry no category. An admin key with no member leaf used to surface
+        // as `Protocol`/`other` instead of `ExpectedRefusal`/`unknown_member`.
         let labels = vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
         let mut subject = EngineHarnessSubject::new(
             &labels,
@@ -4785,11 +4746,37 @@ mod tests {
                 SubjectFailureCategory::ExpectedRefusal,
                 "missing_welcome_key_package",
             ),
+            // A decode failure is a wire fault, not an admin-policy refusal.
+            // Treating it as `invalid_admin_policy` inverted the mislabelling
+            // #1523 fixed in the engine, where a policy refusal wore a wire
+            // fault's label.
+            (
+                EngineError::Serialize("malformed internal state".into()),
+                SubjectFailureCategory::Protocol,
+                "serialize",
+            ),
+            (
+                EngineError::InvalidKeyPackageCapabilities {
+                    member: cgka_traits::MemberId::new(vec![0xBB; 32]),
+                },
+                SubjectFailureCategory::ExpectedRefusal,
+                "invalid_key_package_capabilities",
+            ),
+            (
+                EngineError::UnknownMember {
+                    group_id: cgka_traits::GroupId::new(vec![0xA5; 32]),
+                    member: cgka_traits::MemberId::new(vec![0x11; 32]),
+                },
+                SubjectFailureCategory::ExpectedRefusal,
+                "unknown_member",
+            ),
         ];
         for (error, category, code) in cases {
+            let privacy_safe_kind = error.privacy_safe_kind();
             let mapped = subject_engine_error(error);
             assert_eq!(mapped.category, category);
             assert_eq!(mapped.code, code);
+            assert_eq!(mapped.code, privacy_safe_kind);
             assert_eq!(mapped.message, format!("engine operation failed ({code})"));
             assert!(
                 !mapped

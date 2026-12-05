@@ -167,7 +167,7 @@ async fn a_refused_inbox_park_stays_quiet_across_recovery_and_reopen() {
     let client = crate::tests::client_on_app_relay_plane(&app, "alice").await;
     assert!(client.history_notices().unwrap().is_empty());
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     app.close_storage().unwrap();
     drop(storage);
     drop(app);
@@ -246,7 +246,7 @@ async fn a_refused_inbox_park_stays_quiet_across_recovery_and_reopen() {
     assert!(client.history_notices().unwrap().is_empty());
 
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     app.close_storage().unwrap();
 }
 
@@ -273,21 +273,23 @@ async fn restart_goal_survey(client: &mut AppClient) -> super::super::select::Su
     let host = runner.host.clone();
     let surveyed = tokio::spawn(async move {
         let result = host
-            .debt_turn(move |turn| {
+            .debt_turn(move |turn, _admission| {
                 let turn = super::super::DebtTurn {
                     live_counts: &counts,
                     ..*turn
                 };
+                let mut admission = super::super::Admission::new(&turn);
                 assert!(
-                    super::super::admission::live_fences(&turn)
-                        .unwrap()
-                        .is_empty(),
+                    admission.live_fences().unwrap().is_empty(),
                     "restart debt and an empty live count never fence"
                 );
+                let given_up = admission.given_up_groups()?;
                 super::super::select::survey(
                     &turn,
                     &RecoveryRunnerPolicy::default(),
                     &super::super::admission::Stalled::default(),
+                    &mut admission,
+                    &given_up,
                     None,
                 )
             })
@@ -308,7 +310,7 @@ async fn debt_turn_fences(client: &mut AppClient) -> Vec<u64> {
     } = client.build_recovery_runner().await;
     let host = runner.host.clone();
     let fenced = tokio::spawn(async move {
-        host.debt_turn(super::super::admission::live_fences)
+        host.debt_turn(|_turn, admission| admission.live_fences())
             .await
             .expect("the debt turn was served")
             .expect("the fences were read")
@@ -336,6 +338,217 @@ async fn a_debt_turn_parks_a_capture_older_than_the_retention_window() {
     only_the_aged_capture_parked(&fixture, &route, aged);
 }
 
+/// Per-lane `begin_turn` skips account-level housekeeping (such as retention
+/// pruning) while still refreshing live-frame fences after a successful turn so
+/// NIP-11 caps changes that rearm broken units OR clear `saturated_second` on
+/// active units immediately restore live fences before yielding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_begin_turn_skips_housekeeping_while_refreshing_live_fences() {
+    // Part 1: `begin_turn` exposes current routes while skipping retention
+    // pruning housekeeping; a full `debt_turn` then prunes and releases fences.
+    {
+        let (mut fixture, route, aged) = aged_capture().await;
+        let AccountRunner {
+            runner, mut turns, ..
+        } = fixture.client.build_recovery_runner().await;
+        let host = runner.host.clone();
+        let route_check = route.clone();
+        let begun = tokio::spawn(async move {
+            host.begin_turn(move |turn, _admission| {
+                Ok(turn.routes.iter().any(|entry| entry.route == route_check))
+            })
+            .await
+            .expect("begin_turn was served")
+            .expect("begin_turn succeeded")
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        assert!(
+            begun.await.unwrap(),
+            "begin_turn must expose current routes"
+        );
+        assert!(
+            fixture
+                .storage
+                .app_storage()
+                .recovery_coverage_remainders()
+                .unwrap()
+                .is_empty(),
+            "begin_turn must not run retention pruning housekeeping"
+        );
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .contains(&route),
+            "begin_turn must still push live fences for active persisted debt"
+        );
+
+        assert_eq!(
+            debt_turn_fences(&mut fixture.client).await,
+            Vec::<u64>::new()
+        );
+        only_the_aged_capture_parked(&fixture, &route, aged);
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .is_empty(),
+            "debt_turn must clear live fences after housekeeping prunes the aged capture"
+        );
+    }
+
+    // Part 2: drive real `select::begin_batch` inside `begin_turn` with changed
+    // NIP-11 caps on an active saturated unit (zero broken units). Clearing
+    // `saturated_second` puts the unit back on the group's frontier and
+    // `begin_turn` must immediately re-arm the live fence.
+    {
+        use crate::client::history_recovery::recovery_coverage::scenario_tests::fixture_on;
+        let mut fixture = fixture_on(
+            vec!["wss://a.example".into()],
+            None,
+            Some(Duration::from_secs(120)),
+        )
+        .await;
+        let ledger = fixture.storage.app_storage();
+        let route = group_routes(&fixture.client).pop().unwrap();
+        let relay = transport_nostr::canonical_relay("wss://a.example");
+        // Settle initial route/copy housekeeping once before measuring the
+        // unit's actual first owed second so the subsequent `debt_turn` does
+        // not widen `goal_since` earlier than `saturated_second`.
+        let _ = debt_turn_fences(&mut fixture.client).await;
+        let now = unix_now_seconds();
+        ledger
+            .widen_recovery_coverage_goals(
+                std::slice::from_ref(&route),
+                now - 3600,
+                storage_sqlite::CopyFloorReason::Clamp,
+            )
+            .unwrap();
+        let first_owed = ledger
+            .recovery_unit_debt(&route, &relay, now)
+            .unwrap()
+            .first()
+            .expect("route has uncovered debt")
+            .since_seconds;
+        let owed = storage_sqlite::RecoveryCoverageRange {
+            since_seconds: first_owed,
+            until_seconds: now - 60,
+        };
+        ledger
+            .set_recovery_unit_fences(&route, &relay, &[owed])
+            .unwrap();
+        let old_caps = storage_sqlite::RecoveryRelayCaps {
+            max_limit: Some(100),
+            negentropy: false,
+        };
+        ledger
+            .record_recovery_relay_caps(&relay, Some(old_caps), now)
+            .unwrap();
+        let policy = RecoveryRunnerPolicy::default();
+        ledger
+            .begin_recovery_unit_attempt(&route, &relay, Some(old_caps), now)
+            .unwrap();
+        ledger
+            .settle_recovery_unit_saturated(
+                &route,
+                &relay,
+                storage_sqlite::RecoveryUnitOutcome::NoProgress,
+                Some(owed.since_seconds),
+                &policy.unit,
+                now,
+            )
+            .unwrap();
+        let before = ledger.recovery_unit(&route, &relay).unwrap().unwrap();
+        assert_eq!(before.state, storage_sqlite::RecoveryUnitState::Active);
+        assert_eq!(before.saturated_second, Some(owed.since_seconds));
+
+        // While saturated at its first owed second, `debt_turn` releases the fence.
+        assert_eq!(
+            debt_turn_fences(&mut fixture.client).await,
+            Vec::<u64>::new()
+        );
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .is_empty(),
+            "saturated unit must release its live fence before caps change"
+        );
+
+        // Drive real `select::begin_batch` inside `begin_turn` with updated
+        // caps (`max_limit: 500`, zero broken units on the relay).
+        let AccountRunner {
+            runner, mut turns, ..
+        } = fixture.client.build_recovery_runner().await;
+        let host = runner.host.clone();
+        let candidate = super::super::select::Candidate {
+            key: super::super::UnitKey {
+                route: route.clone(),
+                relay: relay.clone(),
+            },
+            group_id: None,
+            best_effort: false,
+            fetch_until: Some(now),
+            owed_seconds: owed.until_seconds - owed.since_seconds + 1,
+            position: owed.since_seconds,
+            first_until: owed.until_seconds,
+            last_served_at: None,
+            due_at: 0,
+            route_demoted: false,
+            route_due_at: 0,
+            relay_unreachable_streak: 0,
+            relay_cooldown: None,
+            relay_observed_cap: None,
+            blocked: false,
+            recheck: false,
+        };
+        let new_caps = transport_nostr_adapter::sweep::RelayCaps {
+            max_limit: Some(500),
+            negentropy: false,
+        };
+        let begun = tokio::spawn(async move {
+            host.begin_turn(move |turn, admission| {
+                super::super::select::begin_batch(
+                    turn,
+                    admission,
+                    &candidate,
+                    &[],
+                    Some(new_caps),
+                    false,
+                    &policy,
+                    None,
+                )
+            })
+            .await
+            .expect("begin_turn was served")
+            .expect("begin_batch succeeded")
+        });
+        turns.recv().await.unwrap().serve(&mut fixture.client).await;
+        let _ = begun.await.unwrap();
+
+        let after = ledger.recovery_unit(&route, &relay).unwrap().unwrap();
+        assert_eq!(
+            after.saturated_second, None,
+            "updated NIP-11 caps must clear saturation on the active unit"
+        );
+        assert!(
+            fixture
+                .client
+                .recovery_runner_live_counts()
+                .await
+                .held
+                .contains(&route),
+            "begin_turn must immediately restore the live fence when caps clear saturation"
+        );
+    }
+}
+
 /// A debt turn whose prune failed read no debt, so it is not a turn the
 /// retry may prune behind: the retry prunes to the open's floor, and only the
 /// aged capture parks, not the seconds the inbox's goal has slid by since the
@@ -355,7 +568,7 @@ async fn a_failed_prune_leaves_its_retry_the_floor_it_read() {
         runner, mut turns, ..
     } = fixture.client.build_recovery_runner().await;
     let host = runner.host.clone();
-    let failed = tokio::spawn(async move { host.debt_turn(|_| Ok(())).await });
+    let failed = tokio::spawn(async move { host.debt_turn(|_, _| Ok(())).await });
     turns.recv().await.unwrap().serve(&mut fixture.client).await;
     assert!(
         matches!(failed.await.unwrap(), Some(Err(_))),
@@ -480,7 +693,8 @@ async fn cursor_reopen_owes_restart_gap(fail_open_write: bool) {
     assert_eq!(ledger.recovery_coverage_goal(&route.route).unwrap(), None);
     assert!(client.state.last_transport_timestamp.is_some());
     assert!(
-        app.relay_plane
+        app.inner
+            .relay_plane
             .subscription_rebuild_since(app.load_state("alice").unwrap().last_transport_timestamp)
             .is_some(),
         "the persisted cursor must select the production incremental REQ path"
@@ -499,7 +713,7 @@ async fn cursor_reopen_owes_restart_gap(fail_open_write: bool) {
     // Open on the existing plane, without network maintenance: the goal must
     // exist before transport activation or any epoch-gap demand can supply it.
     let mut reopened = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     assert!(reopened.state.last_transport_timestamp.is_some());
@@ -747,7 +961,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
     client.publish_key_package().await.unwrap();
     client.sync().await.unwrap();
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
     let group = alice
         .create_group_with_options(
@@ -831,7 +1045,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
             .any(|item| item.event_id == event_id)
     );
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     faults
         .execute_batch("DROP TRIGGER crash_before_inventory; DROP TRIGGER crash_before_settle;")
         .unwrap();
@@ -862,7 +1076,7 @@ async fn a_crash_before_the_inventory_write_readmits_the_held_message() {
         );
     }
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
 }
 
 /// Bob's app over `dir` on `url`, as one `wn` process opens it.
@@ -881,7 +1095,7 @@ async fn one_shot_sync(dir: &std::path::Path, url: &str) -> crate::SyncSummary {
     assert!(client.has_in_place_recovery_runner());
     let summary = client.sync().await.unwrap();
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
     summary
 }
 
@@ -907,7 +1121,7 @@ async fn one_shot_syncs_read_what_their_pass_released() {
     client.publish_key_package().await.unwrap();
     client.sync().await.unwrap();
     drop(client);
-    app.relay_plane.shutdown().await;
+    app.inner.relay_plane.shutdown().await;
 
     let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
     let group = alice
@@ -1068,11 +1282,14 @@ async fn failed_route_goal_writes(failed_steps: usize) {
     let survey = serve_goal_future(
         &mut client,
         &mut account.turns,
-        host.debt_turn(|turn| {
+        host.debt_turn(|turn, admission| {
+            let given_up = admission.given_up_groups()?;
             super::super::select::survey(
                 turn,
                 &RecoveryRunnerPolicy::default(),
                 &super::super::admission::Stalled::default(),
+                admission,
+                &given_up,
                 None,
             )
         }),
@@ -1136,7 +1353,7 @@ async fn unreadable_welcome_metadata_never_widens_the_goal() {
     let result = serve_goal_future(
         &mut client,
         &mut account.turns,
-        host.debt_turn(move |turn| turn.app.recovery_coverage_goal(&read_route)),
+        host.debt_turn(move |turn, _| turn.app.recovery_coverage_goal(&read_route)),
     )
     .await
     .unwrap();
@@ -1155,7 +1372,7 @@ async fn unreadable_welcome_metadata_never_widens_the_goal() {
     let goal = serve_goal_future(
         &mut client,
         &mut account.turns,
-        host.debt_turn(move |turn| turn.app.recovery_coverage_goal(&route)),
+        host.debt_turn(move |turn, _| turn.app.recovery_coverage_goal(&route)),
     )
     .await
     .unwrap()
@@ -1843,13 +2060,14 @@ async fn no_route_changes_are_kept_before_the_runner_is_built() {
         .unwrap()
         .operation
         .expect("eligible fixture members");
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
     drop(client);
     let local = app
-        .local_client_with_relay_plane("alice", &app.relay_plane, None)
+        .local_client_with_relay_plane("alice", &app.inner.relay_plane, None)
         .await
         .unwrap();
     assert!(!local.has_in_place_recovery_runner());
@@ -2077,7 +2295,7 @@ async fn a_run_of_turns_never_starves_a_repairs_cancel() {
                         let _ = done.send(());
                     })
                 }),
-                ingests: false,
+                kind: super::RunnerTurnKind::Bookkeeping,
             };
             if sender.send(turn).await.is_err() || served.await.is_err() {
                 return None;
@@ -2305,7 +2523,8 @@ async fn an_upgraded_accounts_old_loss_converts_before_the_runner_covers_it() {
         None,
         "nothing is owed before the open imports the loss"
     );
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
@@ -2423,7 +2642,8 @@ async fn an_upgraded_accounts_certified_epoch_gap_is_visited_only_while_its_grou
              BEGIN INSERT INTO test_gap_visits VALUES (NEW.id); END;",
         )
         .unwrap();
-    app.relay_plane
+    app.inner
+        .relay_plane
         .deactivate_account_context(client.adapter.account_id())
         .await
         .unwrap();
@@ -2602,6 +2822,277 @@ async fn connectivity_restored_wakes_idle_recovery_runner() {
         .await;
 
     runner.stop(&mut client).await;
+}
+
+/// Staged admission coalesces `refresh_group_routes` and `save_state` across a
+/// batch of plain messages into one checkpoint instead of one per event, while
+/// flushing immediately on structural (`routes_dirty`) events and preserving
+/// staged rows for retry if the batch-end save fails (mdk#3941).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admit_staged_coalesces_plain_checkpoints_and_recovers_from_flush_failure() {
+    use nostr_relay_builder::prelude::{Event as RelayEvent, WritePolicy};
+
+    #[derive(Clone, Debug, Default)]
+    struct CaptureWrites(Arc<std::sync::Mutex<Vec<RelayEvent>>>);
+
+    impl WritePolicy for CaptureWrites {
+        fn admit_event<'a>(
+            &'a self,
+            event: &'a RelayEvent,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxedFuture<'a, PolicyResult> {
+            self.0.lock().unwrap().push(event.clone());
+            Box::pin(async { PolicyResult::Accept })
+        }
+    }
+
+    let captured = CaptureWrites::default();
+    let (_relay, url) = published_relay::relay_publishing_with(
+        RelayBuilder::default().write_policy(captured.clone()),
+        Some(500),
+    )
+    .await;
+    let bob_dir = tempfile::tempdir().unwrap();
+    let bob = crate::AccountHome::open(bob_dir.path())
+        .create_account("bob")
+        .unwrap();
+    let app = process_app(bob_dir.path(), &url);
+    let mut client = app.client("bob").await.unwrap();
+    client.publish_key_package().await.unwrap();
+    client.sync().await.unwrap();
+    drop(client);
+    app.inner.relay_plane.shutdown().await;
+
+    let (_alice_dir, _alice_app, mut alice) = direct_client_on(url.clone()).await;
+    let group = alice
+        .create_group_with_options(
+            "coalesce-admit",
+            &[bob.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    let joined = one_shot_sync(bob_dir.path(), &url).await;
+    assert_eq!(joined.joined_groups, std::slice::from_ref(&group));
+
+    // Part 1: 5 plain messages admitted in one staged batch coalesce into 1
+    // checkpoint save instead of 5.
+    for index in 0..5 {
+        alice
+            .send(&group, format!("plain-{index}").as_bytes())
+            .await
+            .unwrap();
+    }
+    let route = alice
+        .recovery_runner_routes()
+        .into_iter()
+        .find(|candidate| candidate.group_id.as_deref() == Some(group.as_slice()))
+        .unwrap()
+        .route;
+    let app = process_app(bob_dir.path(), &url);
+    let mut client = app.client("bob").await.unwrap();
+    let storage = app.account_storage("bob").unwrap().app_storage();
+    cover_inbox(&client, &storage);
+    // Uncover AFTER `app.client("bob")` opened so `LiveCoverage` sees the
+    // uncover mark advance and deterministically breaks the live tail for
+    // `route`, guaranteeing all 5 messages are swept and admitted in one batch.
+    storage
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            unix_now_seconds() - HOUR,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let telemetry = marmot_observability::PerformanceRecorder::default();
+    client.runtime_telemetry = Some(telemetry.clone());
+    let checkpoints = || {
+        telemetry
+            .snapshot()
+            .runtime_operations
+            .into_iter()
+            .find(|op| op.operation == crate::RuntimePerformanceOperation::ProjectionCheckpoint)
+            .map_or(0, |op| op.completed)
+    };
+    let before = checkpoints();
+    client.run_recovery_runner_pass().await.unwrap();
+    let plain_checkpoints = checkpoints() - before;
+    let plain_texts = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .map(|message| message.plaintext)
+        .collect::<Vec<_>>();
+    for index in 0..5 {
+        assert!(
+            plain_texts
+                .iter()
+                .any(|text| text == &format!("plain-{index}")),
+            "missing projected message plain-{index} (got {plain_texts:?}, checkpoints={plain_checkpoints})"
+        );
+    }
+    assert_eq!(
+        plain_checkpoints, 1,
+        "a 5-message plain staged admission batch must coalesce into 1 checkpoint save, got {plain_checkpoints}"
+    );
+    assert_eq!(
+        storage.staged_recovery_total().unwrap().events,
+        0,
+        "all 5 staged rows must settle once their coalesced seen-events commit"
+    );
+
+    // Part 2: mixed single `admit_staged` batch [plain, plain, structural
+    // Welcome (`routes_dirty == true`), plain] flushes immediately on the
+    // structural Welcome and once more at batch end (2 checkpoints total, not
+    // 4), installs the new group's route, and projects every message.
+    client.publish_key_package().await.unwrap();
+    captured.0.lock().unwrap().clear();
+    alice.send(&group, b"mixed-before-0").await.unwrap();
+    alice.send(&group, b"mixed-before-1").await.unwrap();
+    let group2 = alice
+        .create_group_with_options(
+            "joined-mid-batch",
+            &[bob.account_id_hex.as_str()],
+            crate::AppCreateGroupOptions {
+                relays: Some(vec![url.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .operation
+        .expect("eligible fixture members");
+    alice.send(&group, b"mixed-after-0").await.unwrap();
+    let raw_events = captured.0.lock().unwrap().clone();
+    let AccountRunner {
+        runner, mut turns, ..
+    } = client.build_recovery_runner().await;
+    let host = runner.host.clone();
+    let mut mixed_deliveries = Vec::new();
+    for event in raw_events {
+        let kind = event.kind.as_u16();
+        if kind != 445 && kind != 1059 {
+            continue;
+        }
+        let event: nostr::prelude::Event =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        if let Some(deliveries) = host.deliveries(&url, event).await {
+            mixed_deliveries.extend(deliveries);
+        }
+    }
+    assert_eq!(
+        mixed_deliveries.len(),
+        4,
+        "expected [plain, plain, welcome, plain] deliveries"
+    );
+    let before = checkpoints();
+    let admit_task = tokio::spawn(async move { host.admit_staged(mixed_deliveries).await });
+    turns.recv().await.unwrap().serve(&mut client).await;
+    let outcomes = admit_task
+        .await
+        .unwrap()
+        .expect("admit_staged returned outcomes");
+    let mixed_checkpoints = checkpoints() - before;
+    assert_eq!(
+        outcomes,
+        vec![Ok(super::super::admission::Admitted::Kept); 4]
+    );
+    let mixed_texts = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .map(|message| message.plaintext)
+        .collect::<Vec<_>>();
+    for expected in ["mixed-before-0", "mixed-before-1", "mixed-after-0"] {
+        assert!(
+            mixed_texts.iter().any(|text| text == expected),
+            "missing projected message {expected}"
+        );
+    }
+    assert_eq!(
+        mixed_checkpoints, 2,
+        "mixed batch [2 plain, 1 Welcome, 1 plain] must run 2 checkpoints (Welcome + batch end), got {mixed_checkpoints}"
+    );
+    assert_eq!(
+        app.group("bob", &hex::encode(group2.as_slice()))
+            .unwrap()
+            .expect("joined group record saved")
+            .profile
+            .name,
+        "joined-mid-batch"
+    );
+    assert!(
+        client
+            .routing
+            .snapshot()
+            .group_routes
+            .iter()
+            .any(|entry| entry.group_id == group2),
+        "mid-batch Welcome must refresh group routes immediately"
+    );
+
+    // Part 3: a transient save failure at the end of a deferred plain batch
+    // keeps staged rows in `account_recovery_staged` and commits their pending
+    // `seen_events` cleanly on the retry pass (even though `seen_events_index`
+    // already saw them in memory as `AlreadyHeld`).
+    alice.send(&group, b"retry-flush-0").await.unwrap();
+    alice.send(&group, b"retry-flush-1").await.unwrap();
+    storage
+        .uncover_recovery_coverage(
+            std::slice::from_ref(&route),
+            unix_now_seconds() - HOUR,
+            storage_sqlite::CopyFloorReason::Loss,
+        )
+        .unwrap();
+    let faults = fault_connection(&client);
+    faults
+        .execute_batch(
+            "CREATE TRIGGER fail_batch_seen_save BEFORE INSERT ON seen_events
+             BEGIN SELECT RAISE(FAIL, 'injected batch flush failure'); END;",
+        )
+        .unwrap();
+    let _ = client.run_recovery_runner_pass().await;
+    assert_eq!(
+        storage.staged_recovery_total().unwrap().events,
+        2,
+        "failed batch flush must keep both unsaved rows staged"
+    );
+    assert!(
+        client.has_pending_recovered_batch_save(),
+        "failed batch flush must leave pending seen_events unsaved in memory"
+    );
+    faults
+        .execute_batch("DROP TRIGGER fail_batch_seen_save;")
+        .unwrap();
+    // Reset the runner's in-memory failure backoff (`paused_until`) while
+    // keeping the same `AppClient` (with its in-memory `seen_events_index` and
+    // unsaved `pending_seen_event_count`) so the retry exercises `AlreadyHeld`
+    // flushing the deferred checkpoint.
+    client.seat_in_place().await;
+    client.run_recovery_runner_pass().await.unwrap();
+    assert!(
+        !client.has_pending_recovered_batch_save(),
+        "retry pass must clear pending batch save state"
+    );
+    assert_eq!(
+        storage.staged_recovery_total().unwrap().events,
+        0,
+        "retry pass must flush pending seen_events and settle both staged rows"
+    );
+    let retry_texts = app
+        .messages("bob")
+        .unwrap()
+        .into_iter()
+        .map(|message| message.plaintext)
+        .collect::<Vec<_>>();
+    assert!(retry_texts.iter().any(|text| text == "retry-flush-0"));
+    assert!(retry_texts.iter().any(|text| text == "retry-flush-1"));
+    drop(client);
+    app.inner.relay_plane.shutdown().await;
 }
 
 /// Sleep into the next wall-clock second. The ledger's clock is wall-clock

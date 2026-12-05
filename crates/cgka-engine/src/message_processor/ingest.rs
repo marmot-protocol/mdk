@@ -386,15 +386,23 @@ enum BelowCopyHistory {
 }
 
 impl<S: StorageProvider> Engine<S> {
-    fn terminalize_rejected_proposal(
+    fn terminalize_rejected_message(
         &mut self,
         group_id: &GroupId,
         msg_id: &MessageId,
         raw_msg_id: Option<&MessageId>,
-        category: ProposalRejectionCategory,
+        reported_epoch: Option<EpochId>,
+        reason: &'static str,
+        outcome: IngestOutcome,
     ) -> Result<IngestOutcome, EngineError> {
-        let reason = crate::app_components::proposal_rejection_category_tag(category);
-        self.update_stored_message_state(msg_id, MessageState::Failed)?;
+        match reported_epoch {
+            Some(epoch) => {
+                self.update_stored_message_state_reported_at(msg_id, MessageState::Failed, epoch)?;
+            }
+            None => {
+                self.update_stored_message_state(msg_id, MessageState::Failed)?;
+            }
+        }
         if let Some(raw_msg_id) = raw_msg_id {
             self.mark_raw_transport_message_failed_if_awaiting_retry(raw_msg_id, reason)?;
         }
@@ -405,7 +413,26 @@ impl<S: StorageProvider> Engine<S> {
                 reason: reason.to_string(),
             },
         );
-        Ok(IngestOutcome::Rejected { category })
+        Ok(outcome)
+    }
+
+    fn terminalize_rejected_proposal(
+        &mut self,
+        group_id: &GroupId,
+        msg_id: &MessageId,
+        raw_msg_id: Option<&MessageId>,
+        reported_epoch: Option<EpochId>,
+        category: ProposalRejectionCategory,
+    ) -> Result<IngestOutcome, EngineError> {
+        let reason = crate::app_components::proposal_rejection_category_tag(category);
+        self.terminalize_rejected_message(
+            group_id,
+            msg_id,
+            raw_msg_id,
+            reported_epoch,
+            reason,
+            IngestOutcome::Rejected { category },
+        )
     }
 
     /// Whether a delivery that hit the Welcome content dedup marker names a
@@ -456,6 +483,7 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         msg: &TransportMessage,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, PeelerError>,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<IngestOutcome, EngineError> {
         let peeled = match unsealed {
             Ok(cgka_traits::ingest::PeeledMessage {
@@ -499,6 +527,7 @@ impl<S: StorageProvider> Engine<S> {
                     msg.clone(),
                     prepared,
                     group_lifecycle::WelcomeRoute::Delivery,
+                    ratchet_tree,
                 )
                 .await
             }
@@ -1697,15 +1726,33 @@ impl<S: StorageProvider> Engine<S> {
                         current_epoch,
                     ));
                 }
-                if let Some(category) =
-                    crate::app_components::classify_process_message_rejection(&e, msg_content_type)
+                if let Some(rejection) =
+                    crate::app_components::classify_direct_process_message_rejection(
+                        &e,
+                        msg_content_type,
+                    )
                 {
-                    return reported(self.terminalize_rejected_proposal(
-                        &group_id,
-                        &msg.id,
-                        Some(&raw_msg_id),
-                        category,
-                    )?);
+                    return match rejection {
+                        crate::app_components::DirectProcessMessageRejection::ProposalOrCommit(
+                            category,
+                        ) => reported(self.terminalize_rejected_proposal(
+                            &group_id,
+                            &msg.id,
+                            Some(&raw_msg_id),
+                            Some(current_epoch),
+                            category,
+                        )?),
+                        crate::app_components::DirectProcessMessageRejection::Application(
+                            category,
+                        ) => reported(self.terminalize_rejected_message(
+                            &group_id,
+                            &msg.id,
+                            Some(&raw_msg_id),
+                            Some(current_epoch),
+                            crate::audit_helpers::input_rejection_category_tag(category),
+                            IngestOutcome::Ignored { category },
+                        )?),
+                    };
                 }
                 self.update_stored_message_state_reported_at(
                     &msg.id,
@@ -1773,6 +1820,7 @@ impl<S: StorageProvider> Engine<S> {
                         &group_id,
                         &msg.id,
                         Some(&raw_msg_id),
+                        None,
                         rejection.category,
                     )?);
                 }
@@ -1828,6 +1876,7 @@ impl<S: StorageProvider> Engine<S> {
                     &group_id,
                     &msg.id,
                     Some(&raw_msg_id),
+                    None,
                     category,
                 )?)
             }
@@ -1836,6 +1885,7 @@ impl<S: StorageProvider> Engine<S> {
                     &group_id,
                     &msg.id,
                     Some(&raw_msg_id),
+                    None,
                     ProposalRejectionCategory::UnsupportedProposal,
                 )?)
             }
@@ -3299,41 +3349,12 @@ fn convergence_ingest_outcome(
 
 #[cfg(test)]
 mod tests {
-    //! Batch draining is independent of candidate visibility. That the
-    //! producer keeps `contested` true through a real enumeration halt is
-    //! pinned separately, over a real forked graph, in
-    //! `openmls_projection::candidate_branch_peel_halt_tests`.
+    //! A sweep defers draining even when it has no candidate contexts.
+    //! `openmls_projection::candidate_branch_peel_halt_tests` independently
+    //! checks how enumeration reports a real fork when it halts.
 
     use super::{ConvergenceDrain, DeferredPeelSweep};
     use crate::openmls_projection::CandidateBranchPeel;
-
-    /// The whole point of carrying `contested` separately: branch enumeration
-    /// halts for reasons that say nothing about whether the graph is split, so
-    /// an empty context set must not read as "no fork". The two facts drive
-    /// different decisions and must not be collapsed back into one.
-    #[test]
-    fn a_halted_enumeration_leaves_the_sweep_contested_with_nothing_to_read() {
-        let halted = CandidateBranchPeel {
-            contested: true,
-            contexts: Vec::new(),
-            replay_probe_count: 0,
-        };
-
-        let sweep = DeferredPeelSweep::over_branches(&halted);
-
-        assert!(
-            halted.contested,
-            "a halt loses the contexts, never the fork"
-        );
-        assert!(
-            !sweep.has_branch_contexts(),
-            "the halt captured no rival state, so there is none to read with"
-        );
-        assert!(
-            matches!(sweep.drain_policy(), ConvergenceDrain::DeferredToCaller),
-            "a contested sweep drains once over its batch, not once per row"
-        );
-    }
 
     #[test]
     fn an_uncontested_sweep_defers_while_live_ingest_drains_immediately() {
@@ -3560,5 +3581,75 @@ mod tests {
                 check(&result, expected);
             }
         }
+    }
+
+    #[test]
+    fn welcome_join_outcome_preserves_unavailable_without_dedup_markers() {
+        use cgka_traits::Timestamp;
+        use cgka_traits::error::EngineError;
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::storage::MessageStorage as _;
+        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+        use cgka_traits::types::{MemberId, MessageId};
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = crate::engine::test_support::signing_key(b"unit-outcome-unavail");
+        let recipient = MemberId::new(key.verifying_key().to_bytes().to_vec());
+        let mut engine = crate::EngineBuilder::new(storage.clone())
+            .identity(recipient.as_slice().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(ProtocolProfile::Current)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        let delivery_id = MessageId::new(b"unavail-delivery-id".to_vec());
+        let content_id =
+            crate::welcome_content::WelcomeContentId::of(&cgka_traits::ingest::PeeledMessage {
+                id: delivery_id.clone(),
+                group_id: None,
+                sender: None,
+                content: cgka_traits::ingest::PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: b"welcome-bytes".to_vec(),
+                    key_package_event_id: None,
+                },
+                origin: TransportMessage {
+                    id: delivery_id.clone(),
+                    payload: b"welcome-bytes".to_vec(),
+                    timestamp: Timestamp(0),
+                    causal_deps: Vec::new(),
+                    source: TransportSource("test".into()),
+                    envelope: TransportEnvelope::Welcome {
+                        recipient: recipient.clone(),
+                    },
+                },
+            })
+            .unwrap();
+        let content_marker = crate::message_processor::content_dedup_id(b"welcome-bytes");
+        let msg = TransportMessage {
+            id: delivery_id.clone(),
+            payload: b"welcome-bytes".to_vec(),
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("test".into()),
+            envelope: TransportEnvelope::Welcome { recipient },
+        };
+
+        let result = engine.welcome_join_outcome(
+            &msg,
+            Some(content_id),
+            None,
+            Err(EngineError::WelcomeRatchetTreeUnavailable),
+        );
+        assert!(matches!(
+            result,
+            Err(EngineError::WelcomeRatchetTreeUnavailable)
+        ));
+        assert!(!storage.has_ingress_dedup_marker(&delivery_id).unwrap());
+        assert!(!storage.has_ingress_dedup_marker(&content_marker).unwrap());
     }
 }

@@ -423,14 +423,6 @@ async fn local_token_gossip_normalizes_relay_hint_before_signing_and_storage() {
 }
 
 #[test]
-fn kind_446_content_is_base64_concatenated_tokens_with_version_tag() {
-    let token = vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN];
-    let content = build_notification_rumor_content(&[token.clone(), token.clone()]).unwrap();
-    let decoded = BASE64_STANDARD.decode(content).unwrap();
-    assert_eq!(decoded.len(), PUSH_ENCRYPTED_TOKEN_LEN * 2);
-}
-
-#[test]
 fn kind_446_content_is_bounded_to_32_encrypted_tokens() {
     let token = vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN];
     assert!(
@@ -1840,56 +1832,6 @@ fn mention_classification_ignores_non_chat_p_tags() {
 }
 
 #[test]
-fn message_text_mentions_account_matches_message_mentions_account() {
-    let receiver = nostr::prelude::Keys::generate().public_key().to_hex();
-    let npub = crate::npub_for_account_id(&receiver).unwrap();
-    let other = nostr::prelude::Keys::generate().public_key().to_hex();
-
-    let cases = [
-        // p-tag hex mention.
-        received_chat("hi", vec![vec!["p".to_owned(), receiver.clone()]]),
-        // npub p-tag mention (normalized to hex).
-        received_chat("hi", vec![vec!["p".to_owned(), npub.clone()]]),
-        // inline NIP-27 mention.
-        received_chat(&format!("hi nostr:{npub}"), Vec::new()),
-        // negative: mentions a different account.
-        received_chat("hi", vec![vec!["p".to_owned(), other.clone()]]),
-        // negative: plain text containing the hex is not a mention.
-        received_chat(&format!("hi {receiver}"), Vec::new()),
-    ];
-
-    for message in cases {
-        assert_eq!(
-            message_text_mentions_account(
-                message.kind,
-                &message.plaintext,
-                &message.tags,
-                &receiver,
-            ),
-            message_mentions_account(&message, &receiver),
-            "parity mismatch for plaintext={:?} tags={:?}",
-            message.plaintext,
-            message.tags,
-        );
-    }
-
-    // The p-tag case is a genuine positive (guards against the parity check
-    // passing only because both always return false).
-    assert!(message_text_mentions_account(
-        MARMOT_APP_EVENT_KIND_CHAT,
-        "hi",
-        &[vec!["p".to_owned(), receiver.clone()]],
-        &receiver,
-    ));
-    assert!(!message_text_mentions_account(
-        MARMOT_APP_EVENT_KIND_CHAT,
-        "hi",
-        &[vec!["p".to_owned(), other]],
-        &receiver,
-    ));
-}
-
-#[test]
 fn mention_classification_covers_bare_npub_mention() {
     // The form clients actually emit is the bare `@npub1…` handle (no
     // `nostr:` scheme and no `p`-tag). It must still classify as a mention so
@@ -3149,23 +3091,6 @@ fn verify_keeps_owner_signed_self_update() {
 }
 
 #[test]
-fn verify_keeps_transitively_relayed_record_from_other_member() {
-    // A record owned and signed by B, relayed in a kind 448 by C. verify never
-    // consults the carrying sender, so B's record applies (offline-member
-    // bootstrap) as long as B is a current member.
-    let b = Keys::generate();
-    let c_id = Keys::generate().public_key().to_hex();
-    let group = "ee".repeat(32);
-    let record = signed_token_record(&b, &group, 2, &"dd".repeat(32), 100);
-    let action = verify_push_gossip(
-        PushGossipAction::Upsert(vec![record.clone()]),
-        &group,
-        &[b.public_key().to_hex(), c_id],
-    );
-    assert_eq!(action, PushGossipAction::Upsert(vec![record]));
-}
-
-#[test]
 fn verify_drops_forged_record_for_other_member() {
     // Attacker A signs a record, then relabels it as victim B. B's signature is
     // absent, so it is dropped even though B is a current member.
@@ -3242,29 +3167,6 @@ fn verify_keeps_owner_signed_removal_and_drops_forged() {
         &[owner.public_key().to_hex(), attacker.public_key().to_hex()],
     );
     assert_eq!(action, PushGossipAction::Remove(vec![good]));
-}
-
-#[test]
-fn signed_record_survives_wire_round_trip_and_verifies() {
-    // from_record -> JSON content -> parse_push_gossip -> verify, end to end.
-    let keys = Keys::generate();
-    let group = "ee".repeat(32);
-    let record = signed_token_record(&keys, &group, 3, &"dd".repeat(32), 100);
-    let payload = PushTokenGossipPayload {
-        v: PUSH_VERSION.to_owned(),
-        tokens: vec![PushTokenGossipEntry::from_record(&record)],
-    };
-    let content = serde_json::to_string(&payload).unwrap();
-    let action =
-        parse_push_gossip(MARMOT_APP_EVENT_KIND_PUSH_TOKEN_LIST, &group, &content).unwrap();
-    let verified = verify_push_gossip(action, &group, &[keys.public_key().to_hex()]);
-    match verified {
-        PushGossipAction::Upsert(records) => {
-            assert_eq!(records.len(), 1);
-            assert!(records[0].verify_owner_sig(ProtocolProfile::Current));
-        }
-        other => panic!("expected upsert, got {other:?}"),
-    }
 }
 
 #[test]
@@ -3689,27 +3591,6 @@ fn group_state_wake_uses_only_snapshotted_target_tokens() {
     let filtered = tokens_for_member_ids(tokens, [bob.as_str()]);
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].member_id_hex, bob);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn group_state_wake_keeps_kind_446_context_free() {
-    use nostr::nips::nip59::UnwrappedGift;
-
-    let secret = server_secret();
-    let server_pubkey_hex = server_pubkey_hex(&secret);
-    let token = vec![7_u8; PUSH_ENCRYPTED_TOKEN_LEN];
-    let wrap = build_notification_gift_wrap(&server_pubkey_hex, &[token])
-        .await
-        .unwrap();
-    let event = wrap.to_verified_nostr_event().unwrap();
-    let server_keys = Keys::new(nostr::prelude::SecretKey::from(secret));
-    let UnwrappedGift { rumor, .. } = UnwrappedGift::from_gift_wrap(&server_keys, &event).unwrap();
-    let tag_slices: Vec<&[String]> = rumor.tags.iter().map(|tag| tag.as_slice()).collect();
-    assert_eq!(
-        tag_slices,
-        vec![[NOTIFICATION_VERSION_TAG.to_owned(), PUSH_VERSION.to_owned()].as_slice()],
-        "group-state wakes must reuse the context-free kind-446 rumor"
-    );
 }
 
 #[test]

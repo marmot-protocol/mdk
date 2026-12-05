@@ -3,7 +3,7 @@
 ## Large offline catch-up regression
 
 `public_app_1024_message_backlog_recovers_completely` in
-[`tests/app_runtime_journeys.rs`](tests/app_runtime_journeys.rs) is the original maintained public regression.
+[`tests/app_runtime_journeys/main.rs`](tests/app_runtime_journeys/main.rs) is the original maintained public regression.
 `public_app_1024_message_backlog_with_extra_epochs_recovers_completely` adds two public profile updates while
 the recipient is offline, before the same workload. This variant reproduced retry-budget release followed by
 blocked app redelivery in #1721; it requires the same complete recovery contract. Each run records its extra
@@ -34,15 +34,17 @@ cutoff because production time-bounded slices guarantee no minimum message throu
 every participant's exact payload multiset, then fresh bidirectional messaging and recipient restart persistence.
 These latter checks strengthen the earlier private diagnostic driver and run only after full recovery.
 
-The test remains ignored in ordinary crate runs because it is slow. The dedicated **Public app 1024-message
-recovery** job in `.github/workflows/ci.yml` builds once, then selects each journey with `--exact` in its own timed
-step, in release mode without test-policy overrides. The second runs even if the first fails. The job
-uses the same conformance path classifier, and participates in **Required CI**. It uploads source provenance,
-expanded synthetic input and public observations, excluding participant databases and keys. It asserts successful
-recovery, not a particular failure count. A run that skips this job is not recovery evidence.
+The test remains ignored in ordinary crate runs because it is slow. It runs nightly in the dedicated
+`public-app-catchup` job in `.github/workflows/simulator-nightly.yml` (invoked daily by
+`.github/workflows/rc-releases.yml` and on demand via `workflow_dispatch`), NOT in
+`.github/workflows/ci.yml` / **Required CI**. That nightly job builds once, then selects each journey
+with `--exact` in its own timed step, in release mode without test-policy overrides. The second runs even if the
+first fails. It uploads source provenance, expanded synthetic input and public observations, excluding participant
+databases and keys. It asserts successful recovery, not a particular failure count. A run that skips this job
+is not recovery evidence.
 
 Set `MDK_BACKLOG_TRACE=1` to include aggregate engine preparation, retry-slice and transport-release diagnostics
-on stderr. The required recovery job enables this to distinguish slow preparation with zero attempts from
+on stderr. The nightly `public-app-catchup` job enables this to distinguish slow preparation with zero attempts from
 retry progress or resource release. Preparation and per-slice traces use debug level, enabled by this test flag,
 so idle sweeps do not add production INFO traffic. These traces contain counts, durations and fixed outcome labels; participant
 databases and keys remain excluded from uploaded evidence.
@@ -307,7 +309,7 @@ and call the original scenario covered.
 
 ## Interaction journeys
 
-`tests/app_runtime_interaction_journeys.rs` uses the same harness and evidence layout and covers interactions the
+`tests/app_runtime_journeys/app_runtime_interaction_journeys.rs` uses the same harness and evidence layout and covers interactions the
 serialized generated families cannot express. `AppRuntimeHarness::race_mutations` issues several public commands from
 different participants at the same instant, so each device commits against its own current epoch; a rejected command
 may already have reached the relay, so only accepted publications are correlated strictly in that case.
@@ -319,10 +321,9 @@ may already have reached the relay, so only accepted publications are correlated
 | `08_concurrent_admin_profile_edits_are_never_lost` | Two admins save name and description at the same instant; members settle on one state in which both edits are present, because the losing commit's edit is re-issued when the winner left its field untouched (#1734; measured on the settled projection, not on the commands' return values); fresh traffic and reopen persistence hold; dropped accepted edits are recorded |
 | `09_concurrent_invite_and_rename_converge` | An invite races a rename; founders settle with at least one edit present; an invitee the founders admitted sends and receives; an excluded invitee's device state is recorded as `no_projection` or `stranded` |
 | `09_strict_concurrent_invite_and_rename_are_never_lost` (opt-in) | Choose the larger-identity inviter so the invitation loses; require automatic fresh invitation, explicit recipient rejoin, offer and acceptance persistence across reopen, canonical roster/name, and fresh bidirectional messaging |
-| `10_member_removed_while_offline_learns_removal` | A closed device is removed; on reconnect it learns the removal from relay history, never decrypts post-removal traffic, keeps its exact pre-removal history across reopen, and its sends are refused as `group_removed` |
 | `11_manual_self_update_advances_every_member` (ignored with production timing) | A manual SelfUpdate advances every member; ordinary test-policy builds zero maintenance windows, while production timing requires an explicit run |
-| `12_leave_with_several_remaining_members_converges` | David leaves a four-member group; within three minutes the survivors apply it, settle, exchange decryptable traffic in every direction, and persist across reopen; the leaver keeps exactly its pre-departure history and nothing it sends afterwards reaches them |
-| `12_strict_leave_is_applied_by_survivors_promptly` | Ordinary 30-second regression: the worker arms the pending SelfRemove deadline and survivors promptly apply a voluntary departure |
+| `12_strict_leave_is_applied_by_survivors_promptly` | David leaves a four-member group; within 30 seconds the survivors apply it without an unrelated commit or timer. They settle, exchange decryptable traffic in every direction, and persist across reopen; the leaver keeps exactly its pre-departure history and nothing it sends afterwards reaches them |
+| `13_offline_removal_then_rejoin_preserves_history` | A closed device is removed; on reconnect it learns the removal from relay history, never decrypts post-removal traffic, keeps its exact pre-removal history across reopen, and its sends are refused as `group_removed`. It later rejoins on a fresh invitation without gaining the messages sent during its absence |
 
 On 2026-09-06 the four default race, group, and removal journeys passed locally in debug mode in about 80 seconds
 total, the default leave journey passed in about two minutes, and the strict variants failed only on the documented
@@ -338,12 +339,12 @@ inconclusive evidence. Required coverage of invitation recovery is the determini
 Run the default journeys the way the conformance CI job does, or serially with retained evidence:
 
 ```sh
-cargo nextest run -p cgka-conformance-simulator --locked --profile ci --test app_runtime_interaction_journeys
+cargo nextest run -p cgka-conformance-simulator --locked --profile ci --test app_runtime_journeys -E 'test(/^app_runtime_interaction_journeys::/)'
 ```
 
 ```sh
 MDK_APP_JOURNEY_ARTIFACTS="$PWD/target/app-interaction-evidence" \
-cargo test --release --locked -p cgka-conformance-simulator --test app_runtime_interaction_journeys -- \
+cargo test --release --locked -p cgka-conformance-simulator --test app_runtime_journeys app_runtime_interaction_journeys:: -- \
   --test-threads=1 --nocapture
 ```
 
@@ -370,7 +371,7 @@ Journey 08 now requires both edits in the settled state. The loser publishes its
 convergence pass, about 1.1 s after the supersession, so members can agree on the winner-only state for longer than
 the harness's 1 s quiet window; the journey settles again while a missing accepted edit's latest notice is `Reissued`,
 inside the same 60 s budget. `crates/marmot-app/tests/relay_runtime.rs` races two admins
-on a real relay for the re-issued and the conflict outcome, and `crates/cgka-engine/tests/distributed_convergence.rs`
+on a real relay for the re-issued and the conflict outcome, and `crates/cgka-engine/tests/engine/distributed_convergence.rs`
 pins the field rule, the bounded re-issue, and the horizon garbage collection.
 
 ### Fixed scheduling gap: wake the runtime for a peer's voluntary leave (#1736)
@@ -438,11 +439,15 @@ unsupported actions, incomplete oracle coverage, environment/setup failures and 
 the inputs to remove private engine assertions; those cases remain explicit gaps until a deliberate public companion
 exists. Cross-route restart cases already have such a companion family.
 
-The first inventory contains 408 cases at seeds 7, 42 and 17001. Thirty-six pass action preflight, all from
-`cross-route-restart-permutations/v1`; 372 require unsupported controls or observations. All other sampled families
-require exact engine observations, often alongside virtual time, private transport faults, or internal progress
-checks. This is a coverage gap, not 372 failed product executions. The inventory is bounded by the case counts in the
-tool; it is not an exhaustive enumeration of every arm in every family.
+The first inventory covered the 12 engine-era families (408 sampled cases across seeds 7, 42, and 17001), where
+36 passed action preflight (all from `cross-route-restart-permutations/v1`) and 372 (91.2%) were attrited at
+capability preflight on `AppRuntimeHarness` because they require exact engine observations, virtual time, private
+transport faults, or internal progress checks. Across the current 25-family inventory (`cgka-conformance-app-inventory`
+at those same three seeds, 606 sampled cases total: 408 across the 12 engine-era families plus 198 across the 13
+`public-app-*` families), 234 of 606 cases pass capability preflight while 372 remain preflight-attrited. This is a
+capability preflight gap (not 372 failed product executions), and capability preflight compatibility alone is not a
+runtime pass. The inventory is bounded by the case counts in the tool; it is not an exhaustive enumeration of every arm
+in every family.
 
 ### Maintained acceptance tests
 
@@ -507,9 +512,9 @@ Run the ordinary generator/capability checks, then the explicit real-socket cana
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families -- --test-threads=1
+  --test app_runtime_journeys public_app_families:: -- --test-threads=1
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families -- --ignored --test-threads=1
+  --test app_runtime_journeys public_app_families:: -- --ignored --test-threads=1
 ```
 
 For broader execution, build the campaign binary, run one file-backed case per family as a canary, and then widen
@@ -522,7 +527,8 @@ CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo run --release --locked -p cgk
 ```
 
 The input preserves the logical workload, assertions, family version and seed. It does not preserve cryptographic
-randomness or socket scheduling. The separate 1,024-message regression remains its own required gate.
+randomness or socket scheduling. The separate 1,024-message regression remains a nightly gate in
+`.github/workflows/simulator-nightly.yml` (`public-app-catchup`), not **Required CI**.
 
 
 ### First generated execution results (2026-09-06, before recovery fixes)
@@ -611,7 +617,7 @@ messaging by the revoked administrator. Its explicit strict canary is:
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families public_admin_handoff_strict_canary -- --ignored --exact
+  --test app_runtime_journeys public_app_families::public_admin_handoff_strict_canary -- --ignored --exact
 ```
 
 The default contract tests include this family in replay, seed variation, prefix and capability checks. The socket
@@ -660,9 +666,9 @@ The first two explicit canaries are:
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families public_admin_churn_strict_canary -- --ignored --exact
+  --test app_runtime_journeys public_app_families::public_admin_churn_strict_canary -- --ignored --exact
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false cargo test --release --locked -p cgka-conformance-simulator \
-  --test public_app_families public_late_join_strict_canary -- --ignored --exact
+  --test app_runtime_journeys public_app_families::public_late_join_strict_canary -- --ignored --exact
 ```
 
 For the full six-case catalogs, use the isolated campaign runner with `--storage file --case-timeout-secs 900`
@@ -821,8 +827,8 @@ The real runtime may finish recovery before that reopen; this pins an operation 
 count. Every participant must retain the exact expected payload multiset, agree on the expected public roster,
 admin set and profile, exchange fresh traffic, and preserve Bob's complete timeline through another reopen.
 
-`public_app_13_offline_removal_then_rejoin_preserves_history` extends the removed-while-offline contract through
-fresh invitation and admission after both sides reopen. It checks that the removed device learns its eviction,
+`public_app_13_offline_removal_then_rejoin_preserves_history` exercises offline removal followed by a fresh
+invitation and admission after both sides reopen. It checks that the removed device learns its eviction,
 refuses sends for `group_removed`, retains its original history and never gains messages sent during exclusion,
 including after rejoin, bidirectional traffic and another reopen.
 

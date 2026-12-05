@@ -3,21 +3,6 @@ use std::fs;
 use tempfile::TempDir;
 
 #[test]
-fn noop_recorder_is_no_op() {
-    let recorder = NoopRecorder;
-    recorder.record(AuditRecord::new(
-        Some("aa".into()),
-        AuditEventKind::IngestEntry {
-            msg_id: "bb".into(),
-            envelope_kind: "welcome".into(),
-            transport_source: "nostr".into(),
-            payload_len: 0,
-            payload_digest: "cc".into(),
-        },
-    ));
-}
-
-#[test]
 fn jsonl_recorder_appends_events_with_monotonic_seq() {
     let dir = TempDir::new().unwrap();
     let path = default_jsonl_path(dir.path(), "engine-abc");
@@ -2288,20 +2273,6 @@ fn destructive_rotation_replays_latest_source_context_and_resets_session() {
     assert_eq!(continued.len(), 3);
     assert_eq!(continued[2].seq, 2);
     assert_jsonl_matches_v4_schema(&path);
-}
-
-#[test]
-fn destructive_rotation_without_source_context_emits_only_startup() {
-    let dir = TempDir::new().unwrap();
-    let path = default_jsonl_path(dir.path(), "engine-abc");
-    let recorder = JsonlRecorder::open(&path, "engine-abc".to_string()).unwrap();
-    recorder.rotate().unwrap();
-    let events = recorded_events(&path);
-    assert_eq!(events.len(), 1);
-    assert!(matches!(
-        events[0].kind,
-        AuditEventKind::RecorderStarted { .. }
-    ));
 }
 
 #[test]

@@ -16,7 +16,7 @@ use crate::engine::{GroupEvent, SendIntent};
 use crate::group::Group;
 use crate::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
-    MaintenanceObligation, PeriodicMaintenancePolicy,
+    MaintenanceObligation, PeriodicMaintenancePolicy, TransportFanoutSchedule,
 };
 use crate::message::{DeferredMessageMetadata, MessageRecord, MessageState};
 use crate::transport_adapter::OutboundFanout;
@@ -408,6 +408,27 @@ pub enum OpenMlsContentFilter {
 pub trait MessageStorage {
     fn put_message(&self, record: &MessageRecord) -> StorageResult<()>;
     fn get_message(&self, id: &MessageId) -> StorageResult<MessageRecord>;
+
+    /// Read a batch by id, omitting missing rows. The result has no ordering
+    /// contract; duplicate requested ids appear once. Other storage errors
+    /// propagate, as they do for `get_message`.
+    fn get_messages(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, MessageRecord>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            match self.get_message(id) {
+                Ok(record) => {
+                    records.insert(id.clone(), record);
+                }
+                Err(StorageError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(records)
+    }
+
     fn delete_message(&self, id: &MessageId) -> StorageResult<()>;
 
     /// Release retained transport bytes without a terminal deduplication verdict.
@@ -825,6 +846,23 @@ pub trait OutboundFanoutStorage {
     fn outbound_fanout(&self, message_id: &MessageId) -> StorageResult<Option<OutboundFanout>>;
 
     fn list_outbound_fanouts(&self) -> StorageResult<Vec<OutboundFanout>>;
+
+    /// Fanouts carrying an application event, in staging order. Event-id hex
+    /// comparison is case insensitive, as decoding it to bytes would be.
+    fn outbound_fanouts_for_app_event(
+        &self,
+        app_event_id: &str,
+    ) -> StorageResult<Vec<OutboundFanout>> {
+        Ok(self
+            .list_outbound_fanouts()?
+            .into_iter()
+            .filter(|fanout| {
+                fanout.application_message().is_some_and(|application| {
+                    application.app_event_id.eq_ignore_ascii_case(app_event_id)
+                })
+            })
+            .collect())
+    }
 
     /// Read fanouts for one MLS group in original staging order.
     ///
@@ -1420,7 +1458,43 @@ pub trait MaintenanceStorage {
 
     fn put_transport_fanout(&self, record: &DurableTransportFanout) -> StorageResult<()>;
     fn transport_fanout(&self, id: &MessageId) -> StorageResult<Option<DurableTransportFanout>>;
+
+    /// Read only the requested transport retry records, keyed by id. Missing
+    /// ids are omitted and duplicate ids appear once; other read errors
+    /// propagate. An empty request performs no reads.
+    fn transport_fanouts_by_ids(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, DurableTransportFanout>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self.transport_fanout(id)? {
+                records.insert(id.clone(), record);
+            }
+        }
+        Ok(records)
+    }
+
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>>;
+
+    /// The fanouts that belong to a group, in [`Self::list_transport_fanouts`]
+    /// order. A Welcome's fanout belongs to none.
+    fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
+        let mut fanouts = self.list_transport_fanouts()?;
+        fanouts.retain(|fanout| fanout.group_id.is_some());
+        Ok(fanouts)
+    }
+
+    /// Every fanout's [`DurableTransportFanout::schedule`], in
+    /// [`Self::list_transport_fanouts`] order.
+    fn list_transport_fanout_schedules(&self) -> StorageResult<Vec<TransportFanoutSchedule>> {
+        Ok(self
+            .list_transport_fanouts()?
+            .iter()
+            .map(DurableTransportFanout::schedule)
+            .collect())
+    }
+
     fn delete_transport_fanout(&self, id: &MessageId) -> StorageResult<()>;
 
     fn periodic_maintenance_policy(&self) -> StorageResult<PeriodicMaintenancePolicy>;
@@ -1565,6 +1639,18 @@ pub trait StorageProvider:
     /// outlive the state it was loaded from.
     fn mls_write_generation(&self) -> Option<u64> {
         None
+    }
+
+    /// [`Self::mls_write_generation`] narrowed to what `group_id`'s loaded
+    /// `MlsGroup` depends on: the engine reuses a cached group only while
+    /// this value is unchanged. A tracking backend must change it on every
+    /// write to the OpenMLS rows `MlsGroup::load` reads for the group, every
+    /// transaction rollback, every snapshot restore, and every commit made by
+    /// other connections or processes. Writes to other groups' rows, or to
+    /// rows no group owns, may leave it unchanged. The default answers the
+    /// whole store's generation, which is always correct.
+    fn mls_group_write_generation(&self, _group_id: &GroupId) -> Option<u64> {
+        self.mls_write_generation()
     }
 
     /// Where `group_id`'s durable answer inputs stand, when the backend

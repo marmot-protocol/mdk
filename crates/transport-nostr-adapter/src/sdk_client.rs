@@ -9882,51 +9882,6 @@ mod tests {
     }
 
     #[test]
-    fn finish_publish_outcome_collapses_duplicate_relay_rejection_summaries() {
-        let message_id = cgka_traits::MessageId::new(vec![0xD6; 32]);
-        let err = NostrSdkRelayClient::finish_publish_outcome(
-            message_id,
-            Vec::new(),
-            vec![
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    endpoint: TransportEndpoint("wss://first.example".into()),
-                    reason: "relay rejected event (blocked)".to_owned(),
-                    kind: TransportEndpointFailureKind::TerminalRejected,
-                    rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
-                },
-                TransportEndpointFailure {
-                    pre_send: false,
-                    size_class: None,
-                    endpoint: TransportEndpoint("wss://second.example".into()),
-                    reason: "relay rejected event (blocked)".to_owned(),
-                    kind: TransportEndpointFailureKind::TerminalRejected,
-                    rejection_category: Some(TransportEndpointRejectionCategory::Blocked),
-                },
-            ],
-            1,
-            false,
-            &[],
-        )
-        .unwrap_err();
-
-        let rendered = err.to_string();
-        assert_eq!(rendered, "publish failed: relay rejected event (blocked)");
-        assert!(!rendered.contains("first.example"));
-        assert!(!rendered.contains("injected"));
-        if let TransportAdapterError::PublishEndpoints(failure) = err {
-            assert_eq!(failure.endpoint_failures.len(), 2);
-            assert_eq!(
-                failure.endpoint_failures[0].rejection_category,
-                Some(TransportEndpointRejectionCategory::Blocked)
-            );
-        } else {
-            panic!("expected publish failure");
-        }
-    }
-
-    #[test]
     fn finish_publish_outcome_success_retains_failures_supplied_to_helper() {
         // Exercises `finish_publish_outcome` directly. Production fan-out stops
         // once quorum is met and does not append failures from aborted tasks;

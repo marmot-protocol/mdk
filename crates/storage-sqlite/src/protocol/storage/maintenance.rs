@@ -3,7 +3,7 @@ use crate::base::connection::retry_on_busy;
 use crate::{SqliteAccountStorage, SqliteResultExt, deserialize, serialize};
 use cgka_traits::maintenance::{
     DurableGroupEvolution, DurableTransportFanout, GroupMaintenanceState, KeyPackageLifecycleState,
-    MaintenanceObligation, PeriodicMaintenancePolicy,
+    MaintenanceObligation, PeriodicMaintenancePolicy, TransportFanoutSchedule,
 };
 use cgka_traits::storage::{MaintenanceStorage, StorageError, StorageResult};
 use cgka_traits::types::{GroupId, MessageId};
@@ -106,21 +106,89 @@ impl MaintenanceStorage for SqliteAccountStorage {
     }
 
     fn put_transport_fanout(&self, record: &DurableTransportFanout) -> StorageResult<()> {
-        write_ordered_record(
-            self,
-            "cgka_transport_fanout",
-            &record.id,
-            record.group_id.as_ref(),
-            record,
-        )
+        // The schedule column repeats the record without its exact event, so
+        // `list_transport_fanout_schedules` never decodes retained payloads.
+        let serialized = serialize(record)?;
+        let schedule = serialize(&record.schedule())?;
+        write(self, || {
+            self.lock()?
+                .execute_cached(
+                    "INSERT INTO cgka_transport_fanout (id, group_id, insert_order, record, schedule)
+                     VALUES (
+                        ?1,
+                        ?2,
+                        (SELECT COALESCE(MAX(insert_order), 0) + 1 FROM cgka_transport_fanout),
+                        ?3,
+                        ?4
+                     )
+                     ON CONFLICT(id) DO UPDATE SET
+                        group_id = excluded.group_id,
+                        record = excluded.record,
+                        schedule = excluded.schedule",
+                    params![
+                        record.id.as_slice(),
+                        record.group_id.as_ref().map(GroupId::as_slice),
+                        serialized,
+                        schedule
+                    ],
+                )
+                .storage()?;
+            Ok(())
+        })
     }
 
     fn transport_fanout(&self, id: &MessageId) -> StorageResult<Option<DurableTransportFanout>> {
         read_id_record(self, "cgka_transport_fanout", id)
     }
 
+    fn transport_fanouts_by_ids(
+        &self,
+        ids: &[MessageId],
+    ) -> StorageResult<std::collections::HashMap<MessageId, DurableTransportFanout>> {
+        let mut records = std::collections::HashMap::with_capacity(ids.len());
+        if ids.is_empty() {
+            return Ok(records);
+        }
+        let conn = self.lock()?;
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            // Varying IN-list lengths must not evict cached hot queries.
+            let mut statement = conn
+                .prepare(&format!(
+                    "SELECT id, record FROM cgka_transport_fanout WHERE id IN ({placeholders})"
+                ))
+                .storage()?;
+            let rows = statement
+                .query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|id| id.as_slice())),
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                )
+                .storage()?;
+            for row in rows {
+                let (id, record) = row.storage()?;
+                records.insert(MessageId::new(id), deserialize(&record)?);
+            }
+        }
+        Ok(records)
+    }
+
     fn list_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
         list_ordered_records(self, "cgka_transport_fanout")
+    }
+
+    fn list_group_transport_fanouts(&self) -> StorageResult<Vec<DurableTransportFanout>> {
+        list_ordered_column(
+            self,
+            "SELECT record FROM cgka_transport_fanout
+             WHERE group_id IS NOT NULL ORDER BY insert_order",
+        )
+    }
+
+    fn list_transport_fanout_schedules(&self) -> StorageResult<Vec<TransportFanoutSchedule>> {
+        list_ordered_column(
+            self,
+            "SELECT schedule FROM cgka_transport_fanout ORDER BY insert_order",
+        )
     }
 
     fn delete_transport_fanout(&self, id: &MessageId) -> StorageResult<()> {
@@ -321,9 +389,19 @@ fn list_ordered_records<T: serde::de::DeserializeOwned>(
     store: &SqliteAccountStorage,
     table: &str,
 ) -> StorageResult<Vec<T>> {
-    let sql = format!("SELECT record FROM {table} ORDER BY insert_order");
+    list_ordered_column(
+        store,
+        &format!("SELECT record FROM {table} ORDER BY insert_order"),
+    )
+}
+
+/// Decode the one JSON column `sql` selects, row by row.
+fn list_ordered_column<T: serde::de::DeserializeOwned>(
+    store: &SqliteAccountStorage,
+    sql: &str,
+) -> StorageResult<Vec<T>> {
     let connection = store.lock()?;
-    let mut statement = connection.prepare_cached(&sql).storage()?;
+    let mut statement = connection.prepare_cached(sql).storage()?;
     let records = statement
         .query_map([], |row| row.get::<_, Vec<u8>>(0))
         .storage()?
@@ -560,6 +638,105 @@ mod tests {
         store.delete_group(&gid(1)).unwrap();
         assert_eq!(store.group_maintenance(&gid(1)).unwrap(), None);
         assert!(store.list_maintenance_obligations().unwrap().is_empty());
+    }
+
+    /// The group listing leaves out fanouts that belong to no group (a
+    /// Welcome's), and the schedule listing gives every fanout's retry facts
+    /// as last written, both in the full listing's order (mdk#3952).
+    #[test]
+    fn group_and_schedule_listings_follow_the_stored_fanouts() {
+        use cgka_traits::maintenance::{
+            TransportFanoutAttemptState, TransportFanoutSchedule, TransportFanoutTarget,
+        };
+        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+        use cgka_traits::types::MemberId;
+        use cgka_traits::{TransportEndpoint, TransportPublishTarget};
+
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        let endpoint = TransportEndpoint("wss://relay.example".into());
+        let target = |state, attempt_count| TransportFanoutTarget {
+            endpoint: endpoint.clone(),
+            state,
+            attempt_count,
+            last_attempt_at: Some(Timestamp(20)),
+            failure_code: None,
+        };
+        let fanout = |id: MessageId, group_id: Option<GroupId>| {
+            let recipient = MemberId::new(vec![7; 32]);
+            let (envelope, publish_target) = match &group_id {
+                Some(group_id) => (
+                    TransportEnvelope::GroupMessage {
+                        transport_group_id: vec![3; 32],
+                    },
+                    TransportPublishTarget::Group {
+                        group_id: group_id.clone(),
+                        transport_group_id: vec![3; 32],
+                        endpoints: vec![endpoint.clone()],
+                    },
+                ),
+                None => (
+                    TransportEnvelope::Welcome {
+                        recipient: recipient.clone(),
+                    },
+                    TransportPublishTarget::Inbox {
+                        recipient,
+                        endpoints: vec![endpoint.clone()],
+                    },
+                ),
+            };
+            DurableTransportFanout {
+                id: id.clone(),
+                group_id,
+                evolution_id: None,
+                exact_message: TransportMessage {
+                    id,
+                    payload: vec![9; 1_024],
+                    timestamp: Timestamp(10),
+                    causal_deps: Vec::new(),
+                    source: TransportSource("nostr".into()),
+                    envelope,
+                },
+                target: publish_target,
+                targets: vec![target(TransportFanoutAttemptState::Unattempted, 0)],
+                required_acks: 1,
+                evolution_confirmed: false,
+                possible_exposure: false,
+                created_at: Timestamp(10),
+                bounded_until: Some(Timestamp(100)),
+            }
+        };
+        let mut welcome = fanout(mid(1), None);
+        let message = fanout(mid(2), Some(gid(1)));
+        store.put_transport_fanout(&welcome).unwrap();
+        store.put_transport_fanout(&message).unwrap();
+        welcome.targets = vec![target(TransportFanoutAttemptState::AttemptedFailed, 1)];
+        welcome.bounded_until = Some(Timestamp(200));
+        store.put_transport_fanout(&welcome).unwrap();
+
+        assert_eq!(
+            store.list_group_transport_fanouts().unwrap(),
+            vec![message.clone()]
+        );
+        assert_eq!(
+            store.list_transport_fanout_schedules().unwrap(),
+            vec![
+                TransportFanoutSchedule {
+                    id: mid(1),
+                    evolution_id: None,
+                    evolution_confirmed: false,
+                    targets: vec![target(TransportFanoutAttemptState::AttemptedFailed, 1)],
+                    bounded_until: Some(Timestamp(200)),
+                },
+                TransportFanoutSchedule {
+                    id: mid(2),
+                    evolution_id: None,
+                    evolution_confirmed: false,
+                    targets: vec![target(TransportFanoutAttemptState::Unattempted, 0)],
+                    bounded_until: Some(Timestamp(100)),
+                },
+            ]
+        );
     }
 
     #[test]

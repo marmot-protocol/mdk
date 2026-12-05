@@ -1734,25 +1734,6 @@ mod tests {
     }
 
     #[test]
-    fn storage_busy_crosses_ffi_as_typed_variant_via_engine() {
-        // Send path: storage Busy wrapped in EngineError, wrapped in AppError
-        // through the account/engine error chain (the real `do_send` shape).
-        let app_err = AppError::Account(AccountError::Engine(EngineError::Storage(
-            StorageError::Busy("database is locked".to_string()),
-        )));
-        let ffi: MarmotKitError = app_err.into();
-        match ffi {
-            MarmotKitError::StorageBusy { details } => {
-                assert!(
-                    details.contains("busy"),
-                    "typed StorageBusy should carry the storage detail, got: {details}"
-                );
-            }
-            other => panic!("expected StorageBusy, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn storage_busy_crosses_ffi_as_typed_variant_directly() {
         // A transient storage Busy can also surface directly at the app layer
         // (AppError::Storage) without an EngineError wrapper.
@@ -1769,13 +1750,6 @@ mod tests {
         let app_err = AppError::Storage(StorageError::Capacity("no room".to_string()));
         assert!(matches!(
             MarmotKitError::from(app_err),
-            MarmotKitError::StorageFull { .. }
-        ));
-        let engine_err = AppError::Account(AccountError::Engine(EngineError::Storage(
-            StorageError::Capacity("no room".to_string()),
-        )));
-        assert!(matches!(
-            MarmotKitError::from(engine_err),
             MarmotKitError::StorageFull { .. }
         ));
     }
@@ -2047,6 +2021,15 @@ mod tests {
             .filter_map(|row| {
                 let ffi = MarmotKitError::from(&row.error);
                 let variant = variant_name(&ffi);
+                // #484: the engine path must keep the storage detail as well
+                // as distinguishing retryable contention from other errors.
+                if let MarmotKitError::StorageBusy { details } = &ffi {
+                    assert!(
+                        details.contains("busy"),
+                        "{}: typed StorageBusy lost the storage detail: {details}",
+                        row.name
+                    );
+                }
                 (variant != row.expected.marmotkit).then(|| {
                     format!(
                         "{}: {variant}, expected {}",

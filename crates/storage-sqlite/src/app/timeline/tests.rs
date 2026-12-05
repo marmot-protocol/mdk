@@ -31,11 +31,11 @@ fn modifier_lookup_bounds() {
         Ok::<_, cgka_traits::StorageError>(())
     })
     .unwrap();
-    let conn = store.lock().unwrap();
+    let mut conn = store.lock().unwrap();
     conn.flush_prepared_statement_cache();
     conn.trace_v2(
         TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
+        Some(|event: TraceEvent<'_>| {
             if let TraceEvent::Profile(stmt, _) = event
                 && stmt.sql().contains("FROM message_modifier_edges AS edges")
             {
@@ -43,7 +43,8 @@ fn modifier_lookup_bounds() {
                 LOOKUPS.fetch_add(1, Ordering::Relaxed);
             }
         }),
-    );
+    )
+    .unwrap();
     for target in ["missing", "history-0"] {
         for kind in [
             MARMOT_APP_EVENT_KIND_REACTION,
@@ -63,7 +64,8 @@ fn modifier_lookup_bounds() {
             }
         }
     }
-    conn.trace_v2(TraceEventCodes::empty(), None);
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     assert_eq!(LOOKUPS.load(Ordering::Relaxed), 6);
 }
 
@@ -79,28 +81,32 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     static POLL_VOTES: AtomicUsize = AtomicUsize::new(0);
     static REPREPARES: AtomicUsize = AtomicUsize::new(0);
     let store = SqliteAccountStorage::in_memory().unwrap();
-    store.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
-            if let TraceEvent::Profile(stmt, _) = event
-                && stmt.sql().contains("FROM message_modifier_edges AS edges")
-            {
-                let sql = stmt.sql();
-                let counter = if sql.contains("voter_rank") {
-                    &POLL_VOTES
-                } else if sql.contains("edges.target_message_id_hex IN") {
-                    &DELETED_REACTIONS
-                } else {
-                    &TARGETED
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-                REPREPARES.fetch_add(
-                    stmt.get_status(rusqlite::StatementStatus::RePrepare) as usize,
-                    Ordering::Relaxed,
-                );
-            }
-        }),
-    );
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Profile(stmt, _) = event
+                    && stmt.sql().contains("FROM message_modifier_edges AS edges")
+                {
+                    let sql = stmt.sql();
+                    let counter = if sql.contains("voter_rank") {
+                        &POLL_VOTES
+                    } else if sql.contains("edges.target_message_id_hex IN") {
+                        &DELETED_REACTIONS
+                    } else {
+                        &TARGETED
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    REPREPARES.fetch_add(
+                        stmt.get_status(rusqlite::StatementStatus::RePrepare) as usize,
+                        Ordering::Relaxed,
+                    );
+                }
+            }),
+        )
+        .unwrap();
     let app = store.app_storage();
     for index in 0..3u64 {
         let at = 100 * (index + 1);
@@ -126,12 +132,79 @@ fn modifier_lookups_reuse_their_compiled_statements() {
     store
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
 
     assert!(TARGETED.load(Ordering::Relaxed) > 3);
     assert!(DELETED_REACTIONS.load(Ordering::Relaxed) > 3);
     assert!(POLL_VOTES.load(Ordering::Relaxed) > 3);
     assert_eq!(REPREPARES.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn poll_vote_pages_preserve_active_and_cached_statements() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    for index in 0..3u64 {
+        let at = 100 * (index + 1);
+        let poll_id = format!("{:064x}", 16 * index + 4);
+        app.record_app_event(&poll(&poll_id, "alice", at + 3))
+            .unwrap();
+        app.record_app_event(&poll_response(
+            &format!("{:064x}", 16 * index + 5),
+            "bob",
+            &poll_id,
+            at + 4,
+            "0",
+            "received",
+        ))
+        .unwrap();
+    }
+    {
+        let conn = store.lock().unwrap();
+        let mut unrelated = conn
+            .prepare_cached("SELECT count(*) FROM app_events")
+            .unwrap();
+        let before: i64 = unrelated.query_row([], |row| row.get(0)).unwrap();
+        let mut active = conn.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
+        let mut active_rows = active.query([]).unwrap();
+        assert_eq!(
+            active_rows
+                .next()
+                .unwrap()
+                .unwrap()
+                .get::<_, i64>(0)
+                .unwrap(),
+            1
+        );
+        for index in 0..3u64 {
+            let poll_id = format!("{:064x}", 16 * index + 4);
+            let message = visible_timeline_record(&conn, &"11".repeat(32), &poll_id)
+                .unwrap()
+                .unwrap();
+            let page = poll_votes_page(&conn, &message, None, 2).unwrap();
+            assert_eq!(page.votes.len(), 1);
+            assert_eq!(page.votes[0].voter, "bob");
+            assert_eq!(page.votes[0].voted_at, 100 * (index + 1) + 4);
+        }
+        assert_eq!(
+            active_rows
+                .next()
+                .unwrap()
+                .unwrap()
+                .get::<_, i64>(0)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            unrelated.query_row([], |row| row.get::<_, i64>(0)).unwrap(),
+            before
+        );
+        assert_eq!(
+            unrelated.get_status(rusqlite::StatementStatus::RePrepare),
+            0
+        );
+    }
 }
 
 fn no_mentions(_plaintext: &str, _tags: &[Vec<String>]) -> bool {
@@ -587,6 +660,28 @@ fn poll_votes_page_by_vote_time_then_voter_with_an_exclusive_cursor() {
             ))
             .unwrap();
     }
+
+    // A damaged newer response retains its edge but must fall back to the
+    // previous valid vote before pagination, just as the tally does.
+    let damaged_id = "36".repeat(32);
+    store
+        .record_app_event(&poll_response(
+            &damaged_id,
+            "bob",
+            &poll_id,
+            180,
+            "1",
+            "received",
+        ))
+        .unwrap();
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE app_events SET tags_json = '{' WHERE group_id_hex = ?1 AND message_id_hex = ?2",
+            params![&group, &damaged_id],
+        )
+        .unwrap();
 
     let mut after = None;
     let mut pages = Vec::new();

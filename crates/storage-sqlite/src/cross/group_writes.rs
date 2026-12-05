@@ -60,6 +60,7 @@
 use crate::SqliteResultExt;
 use crate::app::account_projection::GROUP_STANDING_COLUMNS;
 use crate::base::codec::message_state_to_i64;
+use crate::base::connection::CachedSql;
 use crate::base::connection::{
     ConnectionHooks, HooklessMove, SharedConnection, WeakSharedConnection,
 };
@@ -453,7 +454,8 @@ impl GroupWriteCounter {
                 Err(_) => {}
             }
         }
-        let Ok(data_version) = own.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        let Ok(data_version) =
+            own.query_row_cached("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
         else {
             return;
         };
@@ -589,7 +591,7 @@ fn note_named(scope: i64, kind: i64, key: ValueRef<'_>) -> Option<Note> {
 /// once per connection, after migrations.
 pub(crate) fn install(connection: &SharedConnection) -> StorageResult<GroupWriteCounter> {
     let counter = {
-        let conn = connection.lock()?;
+        let mut conn = connection.lock()?;
         let counter =
             GroupWriteCounter::for_file(crate::cross::handles::database_file(&conn)?, connection);
         lock(&counter.connection.pending).applied_changes = conn.total_changes();

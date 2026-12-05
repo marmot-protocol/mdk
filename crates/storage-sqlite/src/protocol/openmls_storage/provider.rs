@@ -511,10 +511,10 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
             self.remove_entity(
                 PROPOSAL_QUEUE_REFS_LABEL,
                 group_key.clone(),
-                Some(group_key),
+                Some(group_key.clone()),
                 proposal_ref,
             )?;
-            self.delete_value(QUEUED_PROPOSAL_LABEL, proposal_key)
+            self.delete_value_in(QUEUED_PROPOSAL_LABEL, proposal_key, Some(&group_key))
         })
     }
 
@@ -635,12 +635,13 @@ impl StorageProvider<CURRENT_VERSION> for SqliteOpenMlsStorage {
     ) -> Result<(), Self::Error> {
         let current_key = epoch_key_pairs_id(group_id, epoch, leaf_index)?;
         let legacy_key = epoch_key_pairs_id_legacy(group_id, epoch, leaf_index)?;
+        let group_key = Self::group_key(group_id)?;
         // Delete both encodings atomically so a failure or crash between them
         // cannot leave a stale legacy-key row behind that a later read would
         // resurrect (see #158 read fallback).
         self.connection.with_transaction(|| {
-            self.delete_value(EPOCH_KEY_PAIRS_LABEL, current_key)?;
-            self.delete_value(EPOCH_KEY_PAIRS_LABEL, legacy_key)
+            self.delete_value_in(EPOCH_KEY_PAIRS_LABEL, current_key, Some(&group_key))?;
+            self.delete_value_in(EPOCH_KEY_PAIRS_LABEL, legacy_key, Some(&group_key))
         })
     }
 

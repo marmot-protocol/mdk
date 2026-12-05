@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::provider::EngineOpenMlsProvider;
+use crate::provider::{EngineCrypto, EngineOpenMlsProvider, new_crypto};
 use crate::roster_tag_keys::RosterTagSighting;
 use crate::snapshot_guard::{RewindSite, Rewinds};
 use cgka_traits::app_event::AppMessageRetentionDecision;
@@ -27,7 +27,6 @@ use openmls::prelude::{
     BasicCredential, ContentType, MlsMessageBodyIn, MlsMessageIn, ProcessedMessage,
     ProcessedMessageContent, Proposal, ProtocolMessage, Sender, WireFormat,
 };
-use openmls_rust_crypto::RustCrypto;
 use openmls_traits::OpenMlsProvider;
 use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as _, Serialize as TlsSerialize};
@@ -586,7 +585,7 @@ pub(crate) fn own_commit_post_merge_epoch_authenticator(merged: &MlsGroup) -> St
 /// authenticated references.
 pub(crate) fn mark_consumed_proposal_records_processed<S: StorageProvider>(
     storage: &S,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     mls_group: &mut MlsGroup,
     group_id: &GroupId,
     source_epoch: EpochId,
@@ -1192,7 +1191,6 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
         let observations = replay.observations;
         let mut fork_epoch: Option<u64> = None;
         let mut tip_epoch: Option<u64> = None;
-        let mut tip_digest: Option<[u8; 32]> = None;
         let mut commit_message_ids = Vec::new();
         let mut consumed_proposal_refs = Vec::new();
         let mut tip_priority = None;
@@ -1217,12 +1215,14 @@ fn materialize_openmls_candidate_paths_budgeted<S: StorageProvider>(
             tip_committer = Some(committer.clone());
             commit_message_ids.push(message_id.clone());
             consumed_proposal_refs.extend(commit_consumed_proposal_refs.iter().cloned());
-            tip_digest = path
-                .messages
-                .iter()
-                .find(|message| hex::encode(message.id.as_slice()) == *message_id)
-                .map(|message| message_digest(&message.payload));
         }
+        // Only the last commit's message is the tip; find it once.
+        let tip_digest = commit_message_ids.last().and_then(|tip_id| {
+            path.messages
+                .iter()
+                .find(|message| hex::encode(message.id.as_slice()) == *tip_id)
+                .map(|message| message_digest(&message.payload))
+        });
 
         let Some(fork_epoch) = fork_epoch else {
             return Err(OpenMlsProjectionError::CandidatePathDidNotCommit(
@@ -1649,7 +1649,7 @@ pub(crate) fn engine_projection_error(error: EngineError) -> OpenMlsProjectionEr
 pub(crate) fn missing_anchor_is_proven_local_history_with_anchored_epochs<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group: &cgka_traits::group::Group,
     epoch: u64,
     anchored_epochs: &BTreeSet<u64>,
@@ -1921,7 +1921,7 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
             .map(|(commit, _)| commit.source_epoch)
             .min();
         let mut proven_missing_anchor_epochs: BTreeMap<u64, bool> = BTreeMap::new();
-        let mut crypto: Option<RustCrypto> = None;
+        let mut crypto: Option<EngineCrypto> = None;
 
         for (commit, own_stamp) in candidate_commits {
             if unresolved_commit_state(commit.state)
@@ -1935,7 +1935,7 @@ fn seed_stored_openmls_graph_inputs<S: StorageProvider>(
                 {
                     Some(proven) => proven,
                     None => {
-                        let crypto = crypto.get_or_insert_with(RustCrypto::default);
+                        let crypto = crypto.get_or_insert_with(new_crypto);
                         // Propagate storage/rewind faults intentionally so a
                         // transient backend failure retries under pass backoff
                         // rather than misclassifying a genuine anchor gap as
@@ -2889,7 +2889,7 @@ fn capture_candidate_tip_context<S: StorageProvider>(
             _ => Ok(None),
         };
     }
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
     // Reads the candidate tip this rewind window just replayed (see clippy.toml).
@@ -3011,7 +3011,7 @@ fn build_stored_openmls_candidate_paths_reference<S: StorageProvider>(
                     group_id,
                     messages.clone(),
                     &digests,
-                    &pending_proposals,
+                    &PendingReplayMessages::new(&pending_proposals)?,
                     own_commits,
                     budget,
                     profile_policy,
@@ -3253,7 +3253,7 @@ fn probe_candidate_path<S: StorageProvider>(
     group_id: &GroupId,
     messages: Vec<TransportMessage>,
     digests: &[[u8; 32]],
-    pending_proposals: &[TransportMessage],
+    pending: &PendingReplayMessages,
     own_commits: &PrevalidatedOwnCommits,
     budget: &mut ReplayBudget,
     profile_policy: ReplayProfilePolicy,
@@ -3263,7 +3263,7 @@ fn probe_candidate_path<S: StorageProvider>(
         branch_id: branch_id_for_path_digests(digests),
         messages,
     };
-    let replay_paths = candidate_paths_with_pending_replay_messages(&[path], pending_proposals)?;
+    let replay_paths = [pending.fold_into(&path)?];
     match materialize_openmls_candidate_paths_budgeted(
         storage,
         rewinds,
@@ -3465,7 +3465,7 @@ fn late_application_source_metadata<S: StorageProvider>(
     if late_epochs.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let mut sources = BTreeMap::new();
     for epoch in late_epochs {
         let source =
@@ -3503,7 +3503,7 @@ fn enrich_late_observations_in_active_window<S: StorageProvider>(
     let snapshots = storage
         .list_group_snapshots(group_id)
         .map_err(|error| OpenMlsProjectionError::Snapshot(format!("{error:?}")))?;
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let mut sources = BTreeMap::new();
     for epoch in late_epochs {
         let Some(snapshot_name) = snapshots
@@ -4096,7 +4096,7 @@ fn update_group_record_from_replay<S: StorageProvider>(
     // app-component state. Mirror those into the Marmot record so
     // `feature_status` / `members()` / display name / admin checks all see
     // the post-canonical truth.
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_gid = openmls::group::GroupId::from_slice(group_id.as_slice());
     let mut disbanded = false;
@@ -4282,139 +4282,163 @@ fn candidate_paths_with_pending_replay_messages(
     candidate_paths: &[OpenMlsCandidatePath],
     pending_messages: &[TransportMessage],
 ) -> Result<Vec<OpenMlsCandidatePath>, OpenMlsProjectionError> {
-    let mut proposals_by_epoch: BTreeMap<u64, Vec<TransportMessage>> = BTreeMap::new();
-    let mut applications_by_epoch: BTreeMap<u64, Vec<TransportMessage>> = BTreeMap::new();
-    for message in pending_messages {
-        let projection = project_mls_message(&message.payload)?;
-        match projection.kind {
-            OpenMlsContentKind::Proposal => {
-                let source_epoch = projection.source_epoch.ok_or(
-                    OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                )?;
-                proposals_by_epoch
-                    .entry(source_epoch)
-                    .or_default()
-                    .push(message.clone());
-            }
-            OpenMlsContentKind::Application => {
-                let source_epoch = projection.source_epoch.ok_or(
-                    OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                )?;
-                applications_by_epoch
-                    .entry(source_epoch)
-                    .or_default()
-                    .push(message.clone());
-            }
-            OpenMlsContentKind::Commit
-            | OpenMlsContentKind::Welcome
-            | OpenMlsContentKind::Other => {}
-        }
-    }
-    for proposals in proposals_by_epoch.values_mut() {
-        proposals.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
-    }
-    for applications in applications_by_epoch.values_mut() {
-        applications.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
-    }
-
+    let pending = PendingReplayMessages::new(pending_messages)?;
     candidate_paths
         .iter()
-        .map(
-            |path| -> Result<OpenMlsCandidatePath, OpenMlsProjectionError> {
-                let mut seen = BTreeSet::new();
-                let mut messages = Vec::new();
-                let mut final_epoch = None;
-                let projected_messages = path
-                    .messages
-                    .iter()
-                    .map(|message| Ok((message, project_mls_message(&message.payload)?)))
-                    .collect::<Result<Vec<_>, OpenMlsProjectionError>>()?;
-                let first_commit_epoch = projected_messages
-                    .iter()
-                    .find(|(_, projection)| projection.kind == OpenMlsContentKind::Commit)
-                    .map(|(_, projection)| {
-                        projection.source_epoch.ok_or(
-                            OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                        )
-                    })
-                    .transpose()?;
-                // A late application from common pre-fork history can be
-                // older than every commit in the candidate path. Probe it
-                // against the retained base state, before the first commit;
-                // that state owns the widest past-epoch decryption window.
-                // The observation is shared by every candidate and therefore
-                // cannot bias selection toward either fork.
-                if let Some(first_commit_epoch) = first_commit_epoch {
-                    for applications in applications_by_epoch
-                        .range(..first_commit_epoch)
-                        .map(|(_, applications)| applications)
-                    {
-                        for application in applications {
-                            if seen.insert(hex::encode(application.id.as_slice())) {
-                                messages.push(application.clone());
-                            }
-                        }
+        .map(|path| pending.fold_into(path))
+        .collect()
+}
+
+/// Pending proposals and applications grouped by source epoch, ready to fold
+/// into any number of candidate paths. Built once per message set so a
+/// search that probes many paths projects each pending message once.
+struct PendingReplayMessages {
+    proposals_by_epoch: BTreeMap<u64, Vec<TransportMessage>>,
+    applications_by_epoch: BTreeMap<u64, Vec<TransportMessage>>,
+}
+
+impl PendingReplayMessages {
+    fn new(pending_messages: &[TransportMessage]) -> Result<Self, OpenMlsProjectionError> {
+        let mut proposals_by_epoch: BTreeMap<u64, Vec<TransportMessage>> = BTreeMap::new();
+        let mut applications_by_epoch: BTreeMap<u64, Vec<TransportMessage>> = BTreeMap::new();
+        for message in pending_messages {
+            let projection = project_mls_message(&message.payload)?;
+            match projection.kind {
+                OpenMlsContentKind::Proposal => {
+                    let source_epoch = projection.source_epoch.ok_or(
+                        OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
+                    )?;
+                    proposals_by_epoch
+                        .entry(source_epoch)
+                        .or_default()
+                        .push(message.clone());
+                }
+                OpenMlsContentKind::Application => {
+                    let source_epoch = projection.source_epoch.ok_or(
+                        OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
+                    )?;
+                    applications_by_epoch
+                        .entry(source_epoch)
+                        .or_default()
+                        .push(message.clone());
+                }
+                OpenMlsContentKind::Commit
+                | OpenMlsContentKind::Welcome
+                | OpenMlsContentKind::Other => {}
+            }
+        }
+        for proposals in proposals_by_epoch.values_mut() {
+            proposals.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
+        }
+        for applications in applications_by_epoch.values_mut() {
+            applications.sort_by(|a, b| a.id.as_slice().cmp(b.id.as_slice()));
+        }
+        Ok(Self {
+            proposals_by_epoch,
+            applications_by_epoch,
+        })
+    }
+
+    /// `path` with every pending message it should replay folded in.
+    fn fold_into(
+        &self,
+        path: &OpenMlsCandidatePath,
+    ) -> Result<OpenMlsCandidatePath, OpenMlsProjectionError> {
+        let mut seen = BTreeSet::new();
+        let mut messages = Vec::new();
+        let mut final_epoch = None;
+        let projected_messages = path
+            .messages
+            .iter()
+            .map(|message| Ok((message, project_mls_message(&message.payload)?)))
+            .collect::<Result<Vec<_>, OpenMlsProjectionError>>()?;
+        let first_commit_epoch = projected_messages
+            .iter()
+            .find(|(_, projection)| projection.kind == OpenMlsContentKind::Commit)
+            .map(|(_, projection)| {
+                projection
+                    .source_epoch
+                    .ok_or(OpenMlsProjectionError::UnsupportedMessageKind(
+                        projection.kind,
+                    ))
+            })
+            .transpose()?;
+        // A late application from common pre-fork history can be
+        // older than every commit in the candidate path. Probe it
+        // against the retained base state, before the first commit;
+        // that state owns the widest past-epoch decryption window.
+        // The observation is shared by every candidate and therefore
+        // cannot bias selection toward either fork.
+        if let Some(first_commit_epoch) = first_commit_epoch {
+            for applications in self
+                .applications_by_epoch
+                .range(..first_commit_epoch)
+                .map(|(_, applications)| applications)
+            {
+                for application in applications {
+                    if seen.insert(hex::encode(application.id.as_slice())) {
+                        messages.push(application.clone());
                     }
                 }
-                for (message, projection) in projected_messages {
-                    if projection.kind == OpenMlsContentKind::Commit {
-                        let source_epoch = projection.source_epoch.ok_or(
-                            OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
-                        )?;
-                        if let Some(proposals) = proposals_by_epoch.get(&source_epoch) {
-                            for proposal in proposals {
-                                if seen.insert(hex::encode(proposal.id.as_slice())) {
-                                    messages.push(proposal.clone());
-                                }
-                            }
-                        }
-                        // Authenticate applications while the candidate still
-                        // owns their source-epoch state. Their branch-specific
-                        // observations are retained for witness scoring and the
-                        // eventual post-selection disposition; delivery itself
-                        // still happens only during canonical apply.
-                        if let Some(applications) = applications_by_epoch.get(&source_epoch) {
-                            for application in applications {
-                                if seen.insert(hex::encode(application.id.as_slice())) {
-                                    messages.push(application.clone());
-                                }
-                            }
-                        }
-                        final_epoch = Some(source_epoch.saturating_add(1));
-                    }
-                    if seen.insert(hex::encode(message.id.as_slice())) {
-                        messages.push(message.clone());
-                    }
-                }
-                // Proposals created at the path tip are still live evidence even
-                // when no commit consumes them yet. Older proposals were either
-                // folded immediately before their epoch's commit or are stale;
-                // future proposals belong to a later path (#963).
-                if let Some(final_epoch) = final_epoch
-                    && let Some(proposals) = proposals_by_epoch.get(&final_epoch)
-                {
+            }
+        }
+        for (message, projection) in projected_messages {
+            if projection.kind == OpenMlsContentKind::Commit {
+                let source_epoch = projection.source_epoch.ok_or(
+                    OpenMlsProjectionError::UnsupportedMessageKind(projection.kind),
+                )?;
+                if let Some(proposals) = self.proposals_by_epoch.get(&source_epoch) {
                     for proposal in proposals {
                         if seen.insert(hex::encode(proposal.id.as_slice())) {
                             messages.push(proposal.clone());
                         }
                     }
                 }
-                if let Some(final_epoch) = final_epoch
-                    && let Some(applications) = applications_by_epoch.get(&final_epoch)
-                {
+                // Authenticate applications while the candidate still
+                // owns their source-epoch state. Their branch-specific
+                // observations are retained for witness scoring and the
+                // eventual post-selection disposition; delivery itself
+                // still happens only during canonical apply.
+                if let Some(applications) = self.applications_by_epoch.get(&source_epoch) {
                     for application in applications {
                         if seen.insert(hex::encode(application.id.as_slice())) {
                             messages.push(application.clone());
                         }
                     }
                 }
-                Ok(OpenMlsCandidatePath {
-                    branch_id: path.branch_id.clone(),
-                    messages,
-                })
-            },
-        )
-        .collect()
+                final_epoch = Some(source_epoch.saturating_add(1));
+            }
+            if seen.insert(hex::encode(message.id.as_slice())) {
+                messages.push(message.clone());
+            }
+        }
+        // Proposals created at the path tip are still live evidence even
+        // when no commit consumes them yet. Older proposals were either
+        // folded immediately before their epoch's commit or are stale;
+        // future proposals belong to a later path (#963).
+        if let Some(final_epoch) = final_epoch
+            && let Some(proposals) = self.proposals_by_epoch.get(&final_epoch)
+        {
+            for proposal in proposals {
+                if seen.insert(hex::encode(proposal.id.as_slice())) {
+                    messages.push(proposal.clone());
+                }
+            }
+        }
+        if let Some(final_epoch) = final_epoch
+            && let Some(applications) = self.applications_by_epoch.get(&final_epoch)
+        {
+            for application in applications {
+                if seen.insert(hex::encode(application.id.as_slice())) {
+                    messages.push(application.clone());
+                }
+            }
+        }
+        Ok(OpenMlsCandidatePath {
+            branch_id: path.branch_id.clone(),
+            messages,
+        })
+    }
 }
 
 fn proposal_id_by_ref(candidates: &[OpenMlsMaterializedCandidate]) -> BTreeMap<String, String> {
@@ -4592,7 +4616,7 @@ fn process_openmls_messages_inner<S: StorageProvider>(
             .map_err(|e| OpenMlsProjectionError::Storage(format!("{e:?}")))?
             .protocol_profile
             == ProtocolProfile::Legacy;
-    let crypto = RustCrypto::default();
+    let crypto = new_crypto();
     let provider = EngineOpenMlsProvider::<S>::new(&crypto, storage.mls_storage());
     let mls_group_id = openmls::group::GroupId::from_slice(group_id.as_slice());
     let mut mls_group = MlsGroup::load(provider.storage(), &mls_group_id)
@@ -5476,7 +5500,7 @@ pub(crate) fn retained_anchor_epoch_from_snapshot_name(name: &str) -> Option<u64
 pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     epoch: EpochId,
     site: RewindSite,
@@ -5504,7 +5528,7 @@ pub(crate) fn with_retained_anchor_group<S: StorageProvider, T>(
 
 fn read_retained_anchor_group<S: StorageProvider, T>(
     storage: &S,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     snapshot_name: &str,
     epoch: EpochId,
@@ -5562,7 +5586,7 @@ fn read_retained_anchor_application_source_fields<S: StorageProvider>(
 pub(crate) fn retained_anchor_application_source<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     epoch: EpochId,
 ) -> Result<Option<RetainedAnchorApplicationSource>, EngineError> {
@@ -5587,7 +5611,7 @@ pub(crate) fn retained_anchor_application_source<S: StorageProvider>(
 pub(crate) fn retained_anchor_media_secret<S: StorageProvider>(
     storage: &S,
     rewinds: &Rewinds,
-    crypto: &RustCrypto,
+    crypto: &EngineCrypto,
     group_id: &GroupId,
     epoch: EpochId,
 ) -> Result<Option<cgka_traits::SecretBytes>, EngineError> {
@@ -5815,9 +5839,7 @@ mod unresolved_commit_state_tests {
 /// These fixtures build a real forked graph out of real OpenMLS commits and
 /// drive the helper into each halt for real, because the property under test is
 /// exactly the one a hand-built [`CandidateBranchPeel`] cannot show: that the
-/// verdict survives losing the contexts. How the sweep reads the two fields
-/// apart is pinned separately, over constructed values, in
-/// `message_processor::ingest`.
+/// verdict survives losing the contexts.
 #[cfg(test)]
 // Tests read stored records directly (see clippy.toml).
 #[allow(clippy::disallowed_methods)]

@@ -1599,7 +1599,7 @@ fn options() -> OnboardingOptions {
 fn runtime(path: &std::path::Path, network: Arc<Network>) -> MarmotAppRuntime {
     let mut app = MarmotApp::with_relay(path, "wss://default.example")
         .with_test_relay_client(network.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         network.clone(),
         network,
@@ -9242,7 +9242,7 @@ fn generated_setup_runtime(
         AccountHome::open_with_secret_store(path, secrets),
     )
     .with_test_relay_client(network.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         Some(Duration::from_secs(120)),
         network.clone(),
         network,
@@ -10526,13 +10526,13 @@ mod product_analytics {
         let (collector, _) = marmot_observability::configured();
         let mut app = MarmotApp::with_relay(dir.path(), "wss://default.example")
             .with_test_relay_client(network.clone());
-        app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+        app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
             Some(Duration::from_secs(120)),
             network.clone(),
             network.clone(),
             false,
         );
-        app.product_analytics = collector.clone().into();
+        app.inner_mut().product_analytics = collector.clone().into();
         let runtime = MarmotAppRuntime::new(app);
         let keys = nostr::prelude::Keys::generate();
         let id = keys.public_key().to_hex();
@@ -12647,11 +12647,16 @@ async fn auto_create_missing_inbox_list_rechecks_after_delayed_external_signer_a
             .unwrap();
         let run_rt = runtime.clone();
         let run_id = id.clone();
-        let task =
+        let mut task =
             tokio::spawn(async move { run_rt.account_setup().run_onboarding(&run_id).await });
-        timeout(Duration::from_secs(2), started.notified())
-            .await
-            .expect("external signer should be called for kind-10050");
+        // Wait for the signer however long onboarding's lookups take on a
+        // loaded machine, but fail at once if the run ends without it (mdk#3991).
+        tokio::select! {
+            () = started.notified() => {}
+            result = &mut task => {
+                panic!("onboarding returned before calling the external signer: {result:?}")
+            }
+        }
         // Another device publishes an inbox list while signing is in flight.
         let concurrent = signed(
             &keys,

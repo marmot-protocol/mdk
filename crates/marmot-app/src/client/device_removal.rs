@@ -121,7 +121,8 @@ impl AppClient {
         }
         let slot =
             device_slot(slot_id_hex).map_err(|_| AppError::DeviceGroupRefused("unknown_device"))?;
-        self.sync_runtime_groups_for_send("remove_linked_device")
+        let device_group = self.trusted_device_group().ok().flatten();
+        self.sync_runtime_groups_for_send("remove_linked_device", device_group.as_ref())
             .await?;
         let Some((group_id, roster)) = self.trusted_device_roster()? else {
             return Err(AppError::DeviceGroupRefused("no_device_group"));

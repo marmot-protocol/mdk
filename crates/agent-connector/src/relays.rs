@@ -16,7 +16,7 @@ use agent_control::{
 use cgka_traits::TransportEndpoint;
 use marmot_app::{AccountRelayListState, AccountRelayListStatus};
 
-use crate::validation::{endpoint, normalize_hex, validate_relay_url};
+use crate::validation::{endpoint, normalize_hex, validate_dev_relay_urls, validate_relay_url};
 use crate::{AgentConnector, ConnectorError};
 
 /// One control-plane relay-list edit, resolved from the wire request.
@@ -64,6 +64,9 @@ impl AgentConnector {
             ));
         }
         let url = validate_relay_url(&edit.url, self.allow_loopback_relays)?;
+        if edit.add && self.dev_or_debug_controls_enabled() {
+            validate_dev_relay_urls(std::iter::once(url.as_str()), self.allow_loopback_relays)?;
+        }
         // Serialize edits per account: two control requests that read the same
         // snapshot would otherwise each publish a merge of it, and the loser's
         // entry would vanish even though both answered success.

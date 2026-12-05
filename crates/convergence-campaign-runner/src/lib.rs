@@ -90,3 +90,21 @@ pub fn verify_manifest_inputs(
     }
     Ok(scenario)
 }
+
+// The binaries' unit tests run in this library's test binary, so they need no test
+// harness of their own (`test = false` in Cargo.toml); `extern crate self` lets
+// their `convergence_campaign_runner::` paths resolve here.
+#[cfg(test)]
+extern crate self as convergence_campaign_runner;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "main.rs"]
+mod distributed_campaign_bin;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "bin/cgka-conformance-node.rs"]
+mod node_bin;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "bin/cgka-conformance-relay.rs"]
+mod relay_bin;

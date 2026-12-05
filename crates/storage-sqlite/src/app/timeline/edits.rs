@@ -300,7 +300,7 @@ impl SqliteAppStorage {
                 "edit history limit must be 1..=100".into(),
             ));
         }
-        self.connection.with_deferred_read(|conn| {
+        self.connection.with_deferred_read_only(|conn| {
             // Honor the same block/deletion boundary as visible timeline reads.
             let visible: bool = conn
                 .query_row_cached(

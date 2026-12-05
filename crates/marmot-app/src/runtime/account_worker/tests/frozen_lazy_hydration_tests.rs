@@ -113,7 +113,7 @@ async fn setup_three_groups_for_alice_and_bob() -> ThreeGroupFixture {
             .unwrap()
             .operation
             .expect("eligible fixture member");
-        cursor = deliver_new_events_to_plane(&relay, cursor, &alice_app.relay_plane).await;
+        cursor = deliver_new_events_to_plane(&relay, cursor, &alice_app.inner.relay_plane).await;
         alice.sync().await.unwrap();
         alice.accept_group_invite(&group).unwrap();
         group_ids.push(group);
@@ -122,7 +122,7 @@ async fn setup_three_groups_for_alice_and_bob() -> ThreeGroupFixture {
     // Deliver one initial message in Group A while Advance is active so Alice
     // has a non-None durable transport cursor before reopening Frozen.
     bob.send(&group_ids[0], b"baseline message").await.unwrap();
-    let _ = deliver_new_events_to_plane(&relay, cursor, &alice_app.relay_plane).await;
+    let _ = deliver_new_events_to_plane(&relay, cursor, &alice_app.inner.relay_plane).await;
     alice.sync().await.unwrap();
 
     let cursor_before = alice_app
@@ -222,7 +222,8 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
     // 2) Push #1 for Group A hydrates ONLY Group A and returns its notification.
     let cursor = fx.relay.published_events.lock().unwrap().len();
     fx.bob.send(&fx.group_a, b"hello in group A").await.unwrap();
-    let cursor = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.relay_plane).await;
+    let cursor =
+        deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
 
     let wake1 = frozen_runtime
         .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
@@ -265,7 +266,8 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
         .send(&fx.group_a, b"second push in group A")
         .await
         .unwrap();
-    let _cursor = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.relay_plane).await;
+    let _cursor =
+        deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
 
     let wake2 = frozen_runtime
         .collect_notifications_after_wake(1_200, NotificationWakeSource::ApnsNse)
@@ -300,6 +302,7 @@ async fn frozen_runtime_hydrates_only_pushed_group_and_preserves_cursor_and_noti
     // 4) Unknown-group event does not hydrate unrelated groups B and C.
     let unknown_event = signed_unknown_group_event(fx.cursor_before.unwrap_or(1_700_000_000) + 60);
     let _ = frozen_app
+        .inner
         .relay_plane
         .handle_relay_event_for_test(NostrRelayEvent {
             endpoint: TransportEndpoint(RELAY_URL.to_owned()),
@@ -415,7 +418,7 @@ async fn frozen_direct_client_unknown_group_and_welcome_do_not_hydrate_unrelated
         .unwrap()
         .operation
         .expect("eligible fixture member");
-    let _ = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.relay_plane).await;
+    let _ = deliver_new_events_to_plane(&fx.relay, cursor, &frozen_app.inner.relay_plane).await;
     alice.sync().await.unwrap();
 
     let group_d_hex = hex::encode(group_d.as_slice());

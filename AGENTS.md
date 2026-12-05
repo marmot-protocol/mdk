@@ -48,6 +48,7 @@ before adding behavior or bindings.
 | CLI / daemon surface | `crates/cli/AGENTS.md` |
 | Multi-client harness / vectors | `crates/cgka-conformance-simulator/AGENTS.md` (`src/`, `tests/`, `vectors/` have their own) |
 | Container/VM convergence campaigns | `crates/convergence-campaign-runner/AGENTS.md` |
+| Bounded parser fuzzing harnesses & corpora | `fuzz/AGENTS.md` |
 | Architecture docs | `docs/AGENTS.md` and `docs/marmot-architecture/AGENTS.md` |
 | Formal model | `formal/tamarin/AGENTS.md` |
 | Formal verification method, proof coverage, and model-to-code correspondence | `.agents/skills/formal-verification/SKILL.md` |
@@ -58,6 +59,21 @@ before adding behavior or bindings.
 | Writing, reviewing, or pruning tests | `.agents/skills/test-audit/SKILL.md` |
 | Landing a change (verify, review, PR, squash-merge) | `.agents/skills/land-change/SKILL.md` |
 | Writing a PR description | `.agents/skills/gh-create-pr/SKILL.md` |
+
+## Local disk hygiene
+
+Build output is the one thing on a shared machine that grows without bound, so clean up after yourself:
+
+- Work in a separate checkout per task: an ovnfs checkout when ovnfs is installed, otherwise a git worktree
+  (`wt switch --create <branch>` with [worktrunk](https://worktrunk.dev), or `git worktree add -b <branch> <path>`).
+  Once its PR merges, remove it: `ovnfs rm --force <name>`, `wt remove -D <branch>`, or `git worktree remove <path>`
+  then `git branch -D <branch>` (squash merges leave the branch commits unreachable, hence the forced deletion).
+  Agents usually stop at a green PR before it merges, so start every task by running `just prune-checkouts`. For
+  this repository's checkouts whose PR merged at their current head and that hold no other work, it removes an ovnfs
+  checkout, and deletes a worktree's `target/` and prints the command that removes the rest.
+- The dev shell (`flake.nix`) deletes `target/` (or `CARGO_TARGET_DIR`) on entry once it passes 50 GB
+  (`MDK_TARGET_LIMIT_GB`); a running build or test keeps it. Reaching the limit means something built far more
+  variants than it needed: find out what instead of raising the limit.
 
 ## Landing changes
 
@@ -74,16 +90,17 @@ no merge queue. The shipping flow is:
 2. **Fast team PR gate (`Required CI`):** Open a short PR (`.agents/skills/gh-create-pr`). Team PRs (same-repo branch
    by an author with `write`, `maintain`, or `admin` permission) run a ~1-minute static gate with zero Rust compile:
    verified commit signatures, `cargo fmt --all --check`, all static/contract gates, `cargo --locked audit`, and
-   commit-trailer checks (advisory, except that a Rust crate change must record `just dependents-nextest` in
-   `Local-Checks:`). External/fork PRs, read-only org members, and `ci:full` PRs fail closed into the full
+   commit-trailer checks (enforcing `Local-Checks:`, `Local-Review:`, `Release-Impact:`, and `changelog.d/` consistency
+   on every PR, plus `just dependents-nextest` in `Local-Checks:` on team fast PRs). External/fork PRs, read-only org members, and `ci:full` PRs fail closed into the full
    `ci.yml` matrix on GitHub-hosted runners; `ci:apple` adds both macOS jobs (`ios-account-clippy`,
    `marmotkit-native-host`) to a team PR regardless of changed paths. When Meltdown Mode sets the `tree-state` branch
    (`state.json` = `"red"`), `Required CI` fails at check time unless labelled `tree-fix` or `revert` (PRs whose
    `Required CI` already passed before the freeze are not retroactively invalidated by GitHub, so step 3 /
    `land-change` Step 7 also checks `origin/tree-state:state.json` before merging, and PRs blocked during a freeze
    need `Re-run all jobs` once `tree-state` returns to `"green"`).
-3. **Squash-merge (only when told to land):** `master` requires `Required CI`, any `CODEOWNERS` approvals, and a branch
-   up to date with `master`, so a ready PR can merge a minute after it opens: finish step 1 before opening it.
+3. **Squash-merge (only when told to land):** `master` requires `Required CI`, signed commits, and a branch up to date
+   with `master` (`.github/CODEOWNERS` notifies owners only; wait only when `reviewDecision` is `REVIEW_REQUIRED` or
+   `CHANGES_REQUESTED`). A ready PR can merge a minute after it opens: finish step 1 before opening it.
    Agents stop at a green PR unless the user told them to land it (`.agents/skills/land-change`). Unless labelled
    `tree-fix` or `revert`, confirm `origin/tree-state:state.json` is `"green"` right before merging, confirm
    `headRefOid` matches the reviewed head, and run `gh pr merge <pr> --squash --match-head-commit <sha>`; never
@@ -171,7 +188,8 @@ Local verification proves your change before merge, and post-merge `Canary` runs
 the full suite. Keep local runs scoped to your change: several agents usually build on the same machine, so
 workspace-wide builds and suites run locally only when a rule below calls for one. On team pull requests, `Required CI`
 runs static checks: verified commit signatures, `cargo fmt --check`, contract gates, `cargo audit`, and commit trailers
-(advisory except the `just dependents-nextest` record). Changes to bindings or their generators also generate the C
+(enforcing `Local-Checks:`, `Local-Review:`, `Release-Impact:`, and `changelog.d/` consistency on every PR, plus
+`just dependents-nextest` on team fast PRs). Changes to bindings or their generators also generate the C
 header and both API references for review. External/fork pull requests and PRs labelled `ci:full` run
 the full `ci.yml` matrix on GitHub-hosted runners; `ci:apple` adds both macOS jobs on a team PR regardless of changed
 paths. Master pushes only refresh CI's Rust caches, and only when a dependency or toolchain input changes.
@@ -187,9 +205,14 @@ just dependents-nextest                                                        #
 
 - `just dependents-nextest` runs the full suites of every crate you changed and of every crate that depends on one,
   with the Canary's test features, so a change to a lower crate cannot break `marmot-session` or `marmot-app` unseen.
-  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, one at a time per machine,
-  and record it in `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Also run any
-  feature-gated suite the nearest `AGENTS.md` Verification section names.
+  When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, and record it in
+  `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Both `just dependents-nextest` and
+  `just simulator-smoke` serialize automatically across worktrees on the same machine via
+  `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock` (`MDK_VERIFY_LOCK=0` disables it).
+  Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,
+  `just android-check`, `just flake-stress`, targeted nextest filters, and `review-local`) unlocked — never wrap them in
+  a manual `flock` or chain extra commands under the verify lock, or concurrent sessions on shared machines will stall.
+  Also run any feature-gated suite the nearest `AGENTS.md` Verification section names.
 - Stress every test you added or edited, alone and without retries: `just flake-stress <crate> 'test(=<name>)' 5`.
 - Run the `just` gates the nearest `AGENTS.md` names for the files you touched. Outside crates:
   `.github/workflows/` and CI scripts → `just ci-path-classifier-gate`; installers and install docs →
@@ -203,7 +226,9 @@ Widen only for these changes:
   `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`. It compiles every dependent and the
   feature-gated test targets (`test-crash-hooks`, `test-policy-overrides`) that default builds skip.
 - Shared build inputs (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `Justfile`, `vendor/`) or
-  `.github/workflows/`: `just fast-ci` once.
+  `.github/workflows/`: `just fast-ci` once. After adding, removing, or changing the features of a dependency, run
+  `just workspace-hack` first and commit what it changes (`crates/workspace-hack`, see `.config/hakari.toml`); a new
+  crate takes `workspace-hack.workspace = true` under `[dev-dependencies]`.
 - Convergence, delivery, branch-selection, or multi-client behavior: `just simulator-smoke` (the Canary smoke
   selection).
 - Formal model: `just tamarin`.

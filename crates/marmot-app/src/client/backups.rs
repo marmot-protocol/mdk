@@ -153,7 +153,7 @@ impl AppClient {
                 .map(|&at| u32::try_from(at + 1).expect("a word position fits"))
                 .collect(),
         };
-        self.pending_recovery_words = Some(pending);
+        self.pending_recovery_words = Some(Box::new(pending));
         Ok(shown)
     }
 
@@ -188,7 +188,8 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("recovery_words_mismatch"));
         }
         let public_key = self.runtime.recovery_public_key(&pending.entropy)?;
-        self.sync_runtime_groups_for_send("confirm_recovery_words")
+        let device_group = self.trusted_device_group().ok().flatten();
+        self.sync_runtime_groups_for_send("confirm_recovery_words", device_group.as_ref())
             .await?;
         // A creation whose trust write failed still claims the account, and
         // the roster it founded already carries the kept key: settle it
@@ -228,7 +229,8 @@ impl AppClient {
         if !self.app.device_groups_enabled() {
             return Err(AppError::DeviceGroupRefused("roster_unsupported"));
         }
-        self.sync_runtime_groups_for_send("turn_off_backups")
+        let device_group = self.trusted_device_group().ok().flatten();
+        self.sync_runtime_groups_for_send("turn_off_backups", device_group.as_ref())
             .await?;
         // As in `confirm_recovery_words`.
         self.reconcile_device_groups()?;

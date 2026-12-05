@@ -1,0 +1,380 @@
+# Nightly read-only sanitizer and mutation suite. Deliberately avoids Rust
+# build caching here; `./.github/actions/setup-odin` caches only the
+# checksum-pinned Odin release archive on `master`.
+name: Sanitizers and Mutants Nightly
+
+on:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sanitizers-nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  asan:
+    name: AddressSanitizer (core storage and C FFI crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Odin
+        uses: ./.github/actions/setup-odin
+
+      - name: Install nightly Rust toolchain with rust-src and llvm-tools-preview
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
+          rustup +nightly --version
+          cargo +nightly --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Run AddressSanitizer core crate suites
+        timeout-minutes: 60
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          cargo +nightly nextest run \
+            -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --locked \
+            -p fs-private \
+            -p media-store \
+            -p marmot-account \
+            -p storage-sqlite \
+            -p marmot-c
+
+      - name: Run AddressSanitizer marmot-app teardown suite
+        timeout-minutes: 20
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          cargo +nightly nextest run \
+            -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --locked \
+            -p marmot-app \
+            --lib \
+            -E 'test(/teardown|shutdown|terminal_close|storage_close/)'
+
+  tsan:
+    name: ThreadSanitizer (core storage and C FFI crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Odin
+        uses: ./.github/actions/setup-odin
+
+      - name: Install nightly Rust toolchain with rust-src and llvm-tools-preview
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component rust-src,llvm-tools-preview
+          rustup +nightly --version
+          cargo +nightly --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Run ThreadSanitizer core crate suites
+        timeout-minutes: 60
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          cargo +nightly nextest run \
+            -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --locked \
+            -p fs-private \
+            -p media-store \
+            -p marmot-account \
+            -p storage-sqlite \
+            -p marmot-c
+
+      - name: Run ThreadSanitizer marmot-app teardown suite
+        timeout-minutes: 20
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          cargo +nightly nextest run \
+            -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --locked \
+            -p marmot-app \
+            --lib \
+            -E 'test(/teardown|shutdown|terminal_close|storage_close/)'
+
+  cargo-mutants:
+    name: Targeted cargo-mutants (${{ matrix.target.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - label: "cgka-engine/convergence.rs"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/convergence.rs
+            cargo_args: "--lib"
+            timeout: "60"
+            nextest_filter: "test(/^convergence::/) | test(/canonicalization/)"
+          - label: "cgka-engine/roster_key_binding.rs"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/roster_key_binding.rs
+            cargo_args: "--lib --test=engine"
+            timeout: "60"
+            nextest_filter: "test(/^roster_key_binding::/) | test(/^app_components::/) | test(/account_devices::device_roster|account_devices::roster_tag_keys|device_roster_key_binding/)"
+          - label: "storage-sqlite/recovery_coverage.rs (shard 0/4)"
+            crate: storage-sqlite
+            file: crates/storage-sqlite/src/app/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "60"
+            shard: "0/4"
+            nextest_filter: "test(/^app::recovery_(coverage|copies|epoch_gap|units|staging)::/) | test(/^app::account_recovery::/)"
+          - label: "storage-sqlite/recovery_coverage.rs (shard 1/4)"
+            crate: storage-sqlite
+            file: crates/storage-sqlite/src/app/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "60"
+            shard: "1/4"
+            nextest_filter: "test(/^app::recovery_(coverage|copies|epoch_gap|units|staging)::/) | test(/^app::account_recovery::/)"
+          - label: "storage-sqlite/recovery_coverage.rs (shard 2/4)"
+            crate: storage-sqlite
+            file: crates/storage-sqlite/src/app/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "60"
+            shard: "2/4"
+            nextest_filter: "test(/^app::recovery_(coverage|copies|epoch_gap|units|staging)::/) | test(/^app::account_recovery::/)"
+          - label: "storage-sqlite/recovery_coverage.rs (shard 3/4)"
+            crate: storage-sqlite
+            file: crates/storage-sqlite/src/app/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "60"
+            shard: "3/4"
+            nextest_filter: "test(/^app::recovery_(coverage|copies|epoch_gap|units|staging)::/) | test(/^app::account_recovery::/)"
+          - label: "cgka-engine/app_components.rs (shard 0/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "0/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 1/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "1/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 2/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "2/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 3/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "3/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 4/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "4/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 5/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "5/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 6/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "6/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 7/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "7/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 8/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "8/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "cgka-engine/app_components.rs (shard 9/10)"
+            crate: cgka-engine
+            file: crates/cgka-engine/src/app_components.rs
+            cargo_args: "--lib --test=engine --features=test-policy-overrides"
+            timeout: "90"
+            shard: "9/10"
+            nextest_filter: "test(/^app_components::/) | test(/^mip03_guards::/) | test(/^update_group_data::/) | test(/^capabilities::/) | test(/^account_devices::([^:]+|(device_roster|activation|creation)::[^:]+)$/) | (test(/^group_creation::/) and not test(/write_failure|replay|encrypted|failed_legacy_founding|restart|reopen|size_check|dormant_member/)) | test(=distributed_convergence::convergence_rejects_remove_that_leaves_orphan_admin_key) | test(=distributed_convergence::convergence_accepts_remove_when_admin_policy_drops_removed_admin) | test(=distributed_convergence::openmls_rejects_remove_commit_dropping_app_data_dictionary_at_construction) | test(=invite_leave::remove_co_admin_couples_admin_policy_update_in_same_commit) | test(=invite_leave::join_rejects_welcome_authored_by_existing_non_admin) | test(=invite_leave::join_rejects_welcome_whose_admin_set_lists_a_phantom_admin) | test(=invite_leave::historical_legacy_group_enables_lifecycle_after_authentic_leaf_refresh) | test(=invite_leave::non_admin_cannot_remove_members) | test(=invite_leave::non_admin_cannot_invite_members) | test(=publish_lifecycle::own_disband_roster_comes_from_the_tree_it_ends_not_the_record)"
+          - label: "marmot-app/recovery_coverage.rs (shard 0/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "0/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 1/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "1/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 2/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "2/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 3/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "3/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 4/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "4/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 5/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "5/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 6/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "6/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 7/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "7/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 8/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "8/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+          - label: "marmot-app/recovery_coverage.rs (shard 9/10)"
+            crate: marmot-app
+            file: crates/marmot-app/src/client/history_recovery/recovery_coverage.rs
+            cargo_args: "--lib"
+            timeout: "120"
+            shard: "9/10"
+            nextest_filter: "test(/^client::history_recovery::recovery_coverage::/) | test(/^client::device_inactivity::/) | test(/^client::history_recovery::history_notices::ledger_tests::/) | test(=client::history_recovery::recovery_runner::host::tests::new_epoch_gap_reopens_covered_history_once_and_atomically) | test(=client::history_recovery::recovery_runner::host::tests::a_failed_prune_leaves_its_retry_the_floor_it_read) | test(=client::history_recovery::recovery_runner::host::tests::a_retention_prune_records_the_remainder_it_parks) | test(=client::history_recovery::recovery_runner::host::tests::a_relay_dropped_from_its_route_retires_once_confirmed) | test(=client::history_recovery::recovery_runner::host::tests::a_new_current_route_gets_a_standing_goal_before_the_runner_selects_it) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::settled_recovery_copies_cache_avoids_steady_state_group_reads_and_invalidates_on_change_or_error) | test(=client::history_recovery::recovery_runner::host::tests::rejoin::a_relay_added_after_a_rejoin_owes_only_the_new_copys_span) | test(=client::history_recovery::recovery_runner::host::tests::a_debt_turn_parks_a_capture_older_than_the_retention_window) | test(=client::history_recovery::recovery_runner::host::tests::unreadable_welcome_metadata_never_widens_the_goal) | test(=client::history_recovery::recovery_runner::host::tests::runner_loss_handoff_restores_the_guard_after_reclaim_failure)"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Odin
+        uses: ./.github/actions/setup-odin
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-nextest@0.9.132
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@b18fb392e1a1b90971f7c7572c92790fa54f23d5
+        with:
+          tool: cargo-mutants@26.2.0
+
+      - name: Run cargo-mutants on ${{ matrix.target.label }}
+        timeout-minutes: 45
+        env:
+          TARGET_CRATE: ${{ matrix.target.crate }}
+          TARGET_FILE: ${{ matrix.target.file }}
+          CARGO_ARGS: ${{ matrix.target.cargo_args }}
+          NEXTEST_FILTER: ${{ matrix.target.nextest_filter }}
+          MUTANT_TIMEOUT: ${{ matrix.target.timeout }}
+          SHARD: ${{ matrix.target.shard }}
+        run: |
+          set -euo pipefail
+          read -ra cargo_args <<< "$CARGO_ARGS"
+          mutants_args=(
+            --test-tool=nextest
+            --package "$TARGET_CRATE"
+            --file "$TARGET_FILE"
+            --timeout "$MUTANT_TIMEOUT"
+            --cargo-arg=--locked
+          )
+          for arg in "${cargo_args[@]}"; do
+            mutants_args+=(--cargo-arg="$arg")
+          done
+          if [ -n "${SHARD:-}" ]; then
+            mutants_args+=(--shard "$SHARD")
+          fi
+          nextest_args=(-E "$NEXTEST_FILTER")
+          cargo mutants "${mutants_args[@]}" -- "${nextest_args[@]}"

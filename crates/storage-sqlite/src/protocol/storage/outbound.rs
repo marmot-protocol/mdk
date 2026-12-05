@@ -381,6 +381,24 @@ impl OutboundFanoutStorage for SqliteAccountStorage {
         records.iter().map(|record| deserialize(record)).collect()
     }
 
+    fn outbound_fanouts_for_app_event(
+        &self,
+        app_event_id: &str,
+    ) -> StorageResult<Vec<OutboundFanout>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT record FROM cgka_outbound_fanout
+             WHERE lower(json_extract(CAST(record AS TEXT), '$.application_message.app_event_id')) = lower(?1)
+             ORDER BY insert_order"
+        ).storage()?;
+        let records = stmt
+            .query_map(params![app_event_id], |row| row.get::<_, Vec<u8>>(0))
+            .storage()?
+            .collect::<Result<Vec<_>, _>>()
+            .storage()?;
+        records.iter().map(|record| deserialize(record)).collect()
+    }
+
     fn list_outbound_fanouts_for_group(
         &self,
         group_id: &GroupId,
@@ -580,6 +598,55 @@ mod tests {
             }
             assert_eq!(store.outbound_fanout(&mid(19)).unwrap(), None);
         }
+    }
+
+    /// The SQL predicate must follow the serialized fanout layout and keep
+    /// case-insensitive carrier identity without loading unrelated commits.
+    #[test]
+    fn application_event_fanout_lookup_matches_case_and_ignores_commits() {
+        let store = SqliteAccountStorage::in_memory().unwrap();
+        store.put_group(&sample_group(gid(1), 0, 0)).unwrap();
+        for (id, app_event_id) in [
+            (1, Some("aAbB")),
+            (2, None),
+            (3, Some("other")),
+            (4, Some("AABB")),
+        ] {
+            let mut fanout = sample_fanout(id);
+            if let Some(app_event_id) = app_event_id {
+                fanout
+                    .set_application_message(OutboundApplicationMessage {
+                        authority: None,
+                        group_id: gid(1),
+                        app_event_id: app_event_id.into(),
+                        source_epoch: EpochId(0),
+                        retention: AppMessageRetentionDecision::new(100, 30),
+                    })
+                    .unwrap();
+                let json: serde_json::Value =
+                    serde_json::from_slice(&crate::serialize(&fanout).unwrap()).unwrap();
+                assert_eq!(json["application_message"]["app_event_id"], app_event_id);
+            }
+            store.put_outbound_fanout(&fanout).unwrap();
+        }
+        let found = store.outbound_fanouts_for_app_event("aaBB").unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|fanout| fanout.message_id().clone())
+                .collect::<Vec<_>>(),
+            vec![mid(1), mid(4)]
+        );
+        assert!(
+            store
+                .outbound_fanouts_for_app_event("missing")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.outbound_fanouts_for_app_event("other").unwrap()[0].message_id(),
+            &mid(3)
+        );
     }
 
     #[test]

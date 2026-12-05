@@ -89,10 +89,10 @@ impl MarmotAppRuntime {
                 .collect::<Result<Vec<_>, AppError>>();
             // Even a later-item failure must publish already committed demand.
             if requested {
-                app.presentation_signals.wake_account(&account.label);
+                app.inner.presentation_signals.wake_account(&account.label);
             }
             if changed {
-                let _ = app.presentation_signals.avatars.send(account.label);
+                let _ = app.inner.presentation_signals.avatars.send(account.label);
             }
             result
         });
@@ -169,8 +169,8 @@ impl MarmotAppRuntime {
                 Ok(reads)
             })();
             if repaired {
-                app.presentation_signals.wake_account(&account.label);
-                let _ = app.presentation_signals.avatars.send(account.label);
+                app.inner.presentation_signals.wake_account(&account.label);
+                let _ = app.inner.presentation_signals.avatars.send(account.label);
             }
             outcome
         });
@@ -196,7 +196,7 @@ impl MarmotAppRuntime {
             app.account_storage(&account.label)?
                 .app_storage()
                 .clear_avatar_cache()?;
-            let _ = app.presentation_signals.avatars.send(account.label);
+            let _ = app.inner.presentation_signals.avatars.send(account.label);
             Ok(())
         });
         tokio::select! {

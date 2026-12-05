@@ -1303,24 +1303,43 @@ impl BoundUnixListener {
 #[cfg(unix)]
 static SOCKET_BIND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// FNV-1a 32-bit hash of raw socket filename bytes for compact staging dirs.
+#[cfg(unix)]
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5_u32;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 /// The staging directory `bind_unix_listener_private` binds through for
 /// `final_path`. Exposed so callers and tests can assert staging cleanup
 /// without re-deriving the (otherwise private) naming scheme.
 #[cfg(unix)]
 pub fn socket_staging_dir(final_path: &Path) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+
     let parent = match final_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     let name = final_path.file_name().unwrap_or_default();
-    // Keyed by pid and target name so concurrent binds across processes or for
-    // different sockets never share staging state; same-process concurrency is
+    // Keyed by hex pid and a hash of raw filename bytes so concurrent binds
+    // across processes or for different sockets stay distinct without duplicating
+    // long socket filenames inside `sun_path`; same-process concurrency is
     // serialized by `SOCKET_BIND_LOCK`.
     parent.join(format!(
-        ".sock.{}.{}",
+        ".s.{:x}.{:08x}",
         std::process::id(),
-        name.to_string_lossy()
+        fnv1a_32(name.as_bytes())
     ))
+}
+
+#[cfg(unix)]
+fn socket_staging_path(final_path: &Path) -> std::path::PathBuf {
+    socket_staging_dir(final_path).join("s")
 }
 
 /// Check the final and staging addresses before creating or removing artifacts.
@@ -1329,7 +1348,7 @@ pub fn socket_staging_dir(final_path: &Path) -> std::path::PathBuf {
 pub fn validate_private_unix_socket_path(final_path: &Path) -> io::Result<()> {
     use std::os::unix::net::SocketAddr;
 
-    let staged = socket_staging_dir(final_path).join(final_path.file_name().unwrap_or_default());
+    let staged = socket_staging_path(final_path);
     SocketAddr::from_pathname(final_path)
         .and_then(|_| SocketAddr::from_pathname(staged))
         .map(|_| ())
@@ -1347,8 +1366,8 @@ pub fn validate_private_unix_socket_path(final_path: &Path) -> io::Result<()> {
 /// (failing with `AddrInUse` if `final_path` already exists, matching plain
 /// `bind` semantics so callers keep their stale-socket recovery).
 ///
-/// The staging directory name stays short (`.sock.<pid>.<name>`) to respect
-/// `sun_path` length limits.
+/// The staging path stays compact (`.s.<pid>.<hash>/s`) to respect `sun_path`
+/// length limits.
 #[cfg(unix)]
 pub fn bind_unix_listener_private(
     final_path: &Path,
@@ -1367,7 +1386,7 @@ pub fn bind_unix_listener_private_tracked(
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::PermissionsExt;
 
-    let name = final_path.file_name().ok_or_else(|| {
+    let _name = final_path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "socket path has no file name")
     })?;
     validate_private_unix_socket_path(final_path)?;
@@ -1389,7 +1408,7 @@ pub fn bind_unix_listener_private_tracked(
     builder.mode(PRIVATE_DIR_MODE);
     builder.create(&staging_dir)?;
 
-    let staged_socket = staging_dir.join(name);
+    let staged_socket = socket_staging_path(final_path);
     let outcome: io::Result<_> = (|| {
         let listener = std::os::unix::net::UnixListener::bind(&staged_socket)?;
         std::fs::set_permissions(&staged_socket, std::fs::Permissions::from_mode(mode))?;
@@ -1440,11 +1459,7 @@ mod tests {
             })
             .last()
             .unwrap();
-        let probe_len = socket_staging_dir(&probe)
-            .join("s")
-            .as_os_str()
-            .as_bytes()
-            .len();
+        let probe_len = socket_staging_path(&probe).as_os_str().as_bytes().len();
         let parent_len = 1 + limit - probe_len;
         let socket = root.path().join("x".repeat(parent_len)).join("s");
         std::fs::create_dir(socket.parent().unwrap()).unwrap();
@@ -1458,11 +1473,7 @@ mod tests {
         let error = validate_private_unix_socket_path(&too_long).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(
-            socket_staging_dir(&too_long)
-                .join("s")
-                .as_os_str()
-                .as_bytes()
-                .len(),
+            socket_staging_path(&too_long).as_os_str().as_bytes().len(),
             limit + 1
         );
         assert!(too_long.as_os_str().as_bytes().len() <= limit);
@@ -1484,6 +1495,35 @@ mod tests {
         // Same character count, larger encoded byte length.
         let multibyte = root.path().join("é".repeat(parent_len)).join("s");
         assert!(validate_private_unix_socket_path(&multibyte).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_unix_listener_private_fits_under_long_parent_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixStream;
+
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root_len = root.path().as_os_str().as_bytes().len();
+        let parent = if root_len < 74 {
+            let dir = root.path().join("x".repeat(74 - root_len - 1));
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        } else {
+            root.path().to_path_buf()
+        };
+        assert_eq!(parent.as_os_str().as_bytes().len(), 74);
+
+        for socket_name in ["wn-agent.sock", "usage-diagnostics.sock"] {
+            let socket = parent.join(socket_name);
+            let listener = bind_unix_listener_private(&socket, 0o600).unwrap();
+            let client = UnixStream::connect(&socket).unwrap();
+            assert!(listener.accept().is_ok());
+            drop(client);
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            assert!(!socket_staging_dir(&socket).exists());
+        }
     }
 
     #[test]

@@ -43,10 +43,31 @@ SAFETY = (
     "INVARIANT NoVisitAfterTerminal\n"
     "INVARIANT BoundedUnitFailures\n"
     "INVARIANT OpenAttemptImpliesActiveAndLive\n"
+    "INVARIANT NoExhaustedParkWithoutFullNonRetiredWindow\n"
+    "INVARIANT StrictNoExhaustedParkWithCooldownRelay\n"
 )
 
 cases = [
     ("positive", model, fair_cfg, "Model checking completed. No error has been found.", False, 0),
+    (
+        "rejoin-floor-positive",
+        model,
+        (
+            "SPECIFICATION Spec\n"
+            "CONSTANT FairRun = TRUE\n"
+            "CONSTANT RelaysEventuallyRespond = TRUE\n"
+            "CONSTANT RejoinFloor = TRUE\n"
+            "CONSTANT TrackWitnesses = FALSE\n"
+            f"{SAFETY}"
+            "PROPERTY GapEventuallyResolvesOrParks\n"
+            "PROPERTY UnitsEventuallySettleAfterVisit\n"
+            "PROPERTY OpenAttemptsEventuallySettleOrCrash\n"
+            "PROPERTY CrashEventuallyRecovers\n"
+        ),
+        "Model checking completed. No error has been found.",
+        False,
+        0,
+    ),
     ("unfair", model, unfair_cfg, "Temporal properties were violated.", True, 13),
     # Persistent-outage check: under local scheduling fairness alone
     # (RelaysEventuallyRespond = FALSE), safety invariants, open-attempt
@@ -60,9 +81,12 @@ cases = [
             "SPECIFICATION Spec\n"
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = FALSE\n"
+            "CONSTANT RejoinFloor = FALSE\n"
+            "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY OpenAttemptsEventuallySettleOrCrash\n"
             "PROPERTY CrashEventuallyRecovers\n"
+            "PROPERTY DeadSiblingDoesNotWedgeAnsweredFinalVisit\n"
         ),
         "Model checking completed. No error has been found.",
         False,
@@ -75,6 +99,8 @@ cases = [
             "SPECIFICATION Spec\n"
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = FALSE\n"
+            "CONSTANT RejoinFloor = FALSE\n"
+            "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY GapEventuallyResolvesOrParks\n"
         ),
@@ -89,6 +115,8 @@ cases = [
             "SPECIFICATION Spec\n"
             "CONSTANT FairRun = TRUE\n"
             "CONSTANT RelaysEventuallyRespond = FALSE\n"
+            "CONSTANT RejoinFloor = FALSE\n"
+            "CONSTANT TrackWitnesses = FALSE\n"
             f"{SAFETY}"
             "PROPERTY UnitsEventuallySettleAfterVisit\n"
         ),
@@ -108,44 +136,51 @@ safety_mutations = [
         "          /\\ covered' = covered",
         "          /\\ unitState' = [unitState EXCEPT ![r] =\n"
         "                IF nextFail >= MaxUnitAttempts THEN \"Broken\" ELSE \"Cooldown\"]\n"
-        "          /\\ covered' = [covered EXCEPT ![r] = TRUE]",
+        "          /\\ covered' = [covered EXCEPT ![r][attemptBand[r]] = TRUE]",
         "NoFalseCertification",
+        False,
     ),
     (
         "refused-sweep-certifies",
         "    /\\ unitState' = [unitState EXCEPT ![r] = \"Broken\"]\n"
         "    /\\ covered' = covered",
         "    /\\ unitState' = [unitState EXCEPT ![r] = \"Broken\"]\n"
-        "    /\\ covered' = [covered EXCEPT ![r] = TRUE]",
+        "    /\\ covered' = [covered EXCEPT ![r][attemptBand[r]] = TRUE]",
         "NoFalseCertification",
+        False,
     ),
     (
         "unreachable-sweep-certifies",
         "    /\\ unitState' = [unitState EXCEPT ![r] = \"Cooldown\"]\n"
         "    /\\ covered' = covered",
         "    /\\ unitState' = [unitState EXCEPT ![r] = \"Cooldown\"]\n"
-        "    /\\ covered' = [covered EXCEPT ![r] = TRUE]",
+        "    /\\ covered' = [covered EXCEPT ![r][attemptBand[r]] = TRUE]",
         "NoFalseCertification",
+        False,
     ),
     (
         "stale-sweep-ignores-uncover",
-        "       ELSE /\\ covered' = covered\n"
-        "            /\\ provedAtGen' = provedAtGen\n"
-        "            /\\ stagedReady' = stagedReady\n"
-        "            /\\ sawStaleSweepBlockedByUncover' = TRUE",
-        "       ELSE /\\ covered' = [covered EXCEPT ![r] = TRUE]\n"
-        "            /\\ provedAtGen' = provedAtGen\n"
-        "            /\\ stagedReady' = stagedReady\n"
-        "            /\\ sawStaleSweepBlockedByUncover' = TRUE",
+        "             ELSE /\\ covered' = covered\n"
+        "                  /\\ provedAtGen' = provedAtGen\n"
+        "                  /\\ stagedReady' = stagedReady\n"
+        "                  /\\ sawStaleSweepBlockedByUncover' =\n"
+        "                        (sawStaleSweepBlockedByUncover \\/ TrackWitnesses)",
+        "             ELSE /\\ covered' = [covered EXCEPT ![r][b] = TRUE]\n"
+        "                  /\\ provedAtGen' = provedAtGen\n"
+        "                  /\\ stagedReady' = stagedReady\n"
+        "                  /\\ sawStaleSweepBlockedByUncover' =\n"
+        "                        (sawStaleSweepBlockedByUncover \\/ TrackWitnesses)",
         "NoFalseCertification",
+        False,
     ),
     (
         "unanswered-sweep-certifies",
         "    /\\ unansweredOccurred' = TRUE\n"
         "    /\\ covered' = covered",
         "    /\\ unansweredOccurred' = TRUE\n"
-        "    /\\ covered' = [covered EXCEPT ![r] = TRUE]",
+        "    /\\ covered' = [covered EXCEPT ![r][attemptBand[r]] = TRUE]",
         "NoFalseCertification",
+        False,
     ),
     (
         "parked-gap-revisits",
@@ -160,6 +195,7 @@ safety_mutations = [
         "    /\\ ~gapBackoff\n"
         "    /\\ gapVisits <= MaxGapVisits",
         "NoVisitAfterTerminal",
+        False,
     ),
     (
         "unlimited-unit-retries",
@@ -167,14 +203,47 @@ safety_mutations = [
         "                IF nextFail >= MaxUnitAttempts THEN \"Broken\" ELSE \"Cooldown\"]",
         "          /\\ unitState' = [unitState EXCEPT ![r] = \"Cooldown\"]",
         "BoundedUnitFailures",
+        False,
+    ),
+    (
+        "visit-2-fails-to-widen-deep",
+        "BandsForVisit(v) ==\n"
+        "    IF v <= 1 \\/ RejoinFloor THEN {\"recent\"} ELSE {\"recent\", \"deep\"}",
+        "BandsForVisit(v) ==\n"
+        "    {\"recent\"}",
+        "NoExhaustedParkWithoutFullNonRetiredWindow",
+        False,
+    ),
+    (
+        "partial-band-certifies-visit",
+        "VisitWindowCovered(r) == \\A b \\in CurrentVisitBands : covered[r][b]",
+        "VisitWindowCovered(r) == \\E b \\in CurrentVisitBands : covered[r][b]",
+        "NoExhaustedParkWithoutFullNonRetiredWindow",
+        False,
+    ),
+    (
+        "rejoin-floor-certifies-deep",
+        "SweepableBands == NonRetiredBands",
+        "SweepableBands == Bands",
+        "NoFalseCertification",
+        True,
+    ),
+    (
+        "final-visit-ignores-cooldown-sibling",
+        "WaitForSiblings == IsFinalVisit /\\ ~finalWaitExpired",
+        "WaitForSiblings == FALSE",
+        "StrictNoExhaustedParkWithCooldownRelay",
+        False,
     ),
 ]
-for name, old, new, prop in safety_mutations:
+for name, old, new, prop, rejoin_floor in safety_mutations:
     assert model.count(old) == 1, (name, model.count(old))
     config = (
         "SPECIFICATION Spec\n"
         "CONSTANT FairRun = FALSE\n"
         "CONSTANT RelaysEventuallyRespond = FALSE\n"
+        f"CONSTANT RejoinFloor = {'TRUE' if rejoin_floor else 'FALSE'}\n"
+        "CONSTANT TrackWitnesses = FALSE\n"
         f"INVARIANT {prop}\n"
     )
     cases.append(
@@ -193,29 +262,54 @@ for name, old, new, prop in safety_mutations:
 liveness_mutations = [
     (
         "all-stopped-wedges-visit",
-        "VisitCanFinish == ~stagedReady /\\ AllFrontierReady /\\ (Answered \\/ ~AnyPursuedUncovered)",
-        "VisitCanFinish == ~stagedReady /\\ AllFrontierReady /\\ Answered",
+        "VisitCanFinish ==\n"
+        "    /\\ ~stagedReady\n"
+        "    /\\ AllFrontierReady\n"
+        "    /\\ (~AnyPursuedUncovered \\/ (Answered /\\ ~WaitForSiblings))",
+        "VisitCanFinish ==\n"
+        "    /\\ ~stagedReady\n"
+        "    /\\ AllFrontierReady\n"
+        "    /\\ (Answered /\\ (~AnyPursuedUncovered \\/ ~WaitForSiblings))",
         "GapEventuallyResolvesOrParks",
+        True,
+    ),
+    (
+        "unbounded-final-visit-wait-wedges-dead-relay",
+        "FinalVisitWaitExpires ==\n"
+        "    /\\ Live\n"
+        "    /\\ gapState = \"Visiting\"\n"
+        "    /\\ IsFinalVisit\n"
+        "    /\\ ~finalWaitExpired\n"
+        "    /\\ finalWaitExpired' = TRUE",
+        "FinalVisitWaitExpires ==\n"
+        "    /\\ FALSE\n"
+        "    /\\ finalWaitExpired' = TRUE",
+        "DeadSiblingDoesNotWedgeAnsweredFinalVisit",
+        False,
     ),
     (
         "no-cooldown-expiry-liveness",
         "        /\\ WF_vars(CooldownExpires(r))",
         "        /\\ TRUE",
         "UnitsEventuallySettleAfterVisit",
+        True,
     ),
     (
         "no-crash-recovery-liveness",
         "    /\\ WF_vars(Restart)",
         "    /\\ TRUE",
         "CrashEventuallyRecovers",
+        True,
     ),
 ]
-for name, old, new, prop in liveness_mutations:
+for name, old, new, prop, relays_respond in liveness_mutations:
     assert model.count(old) == 1, (name, model.count(old))
     config = (
         "SPECIFICATION Spec\n"
         "CONSTANT FairRun = TRUE\n"
-        "CONSTANT RelaysEventuallyRespond = TRUE\n"
+        f"CONSTANT RelaysEventuallyRespond = {'TRUE' if relays_respond else 'FALSE'}\n"
+        "CONSTANT RejoinFloor = FALSE\n"
+        "CONSTANT TrackWitnesses = FALSE\n"
         f"{SAFETY}"
         f"PROPERTY {prop}\n"
     )
@@ -231,13 +325,19 @@ for name, old, new, prop in liveness_mutations:
     )
 
 # Reachability witnesses (negated invariants that MUST be violated with exit 12,
-# proving key Gen-3 inbound recovery paths are genuinely reachable).
-for name, prop in [
-    ("progressive-uncover-resolve", "NoProgressiveUncoverResolve"),
-    ("all-stopped-park", "NoAllStoppedPark"),
-    ("stale-sweep-blocked-by-uncover", "NoStaleSweepBlockedByUncover"),
-    ("crash-during-visit-recovery", "NoCrashDuringVisitRecovery"),
-    ("refusal-parks-immediately", "NoRefusalPark"),
+# proving key Gen-3 inbound recovery paths are genuinely reachable, including
+# that non-final visits still advance while a sibling relay is in Cooldown and
+# that an answered final visit parks after the bounded wait expires).
+for name, prop, rejoin_floor in [
+    ("progressive-uncover-resolve", "NoProgressiveUncoverResolve", False),
+    ("all-stopped-park", "NoAllStoppedPark", False),
+    ("stale-sweep-blocked-by-uncover", "NoStaleSweepBlockedByUncover", False),
+    ("crash-during-visit-recovery", "NoCrashDuringVisitRecovery", False),
+    ("refusal-parks-immediately", "NoRefusalPark", False),
+    ("deep-band-widen-and-park", "NoDeepBandWidenPark", False),
+    ("rejoin-floor-clamps-deep", "NoRejoinFloorPark", True),
+    ("non-final-visit-advances-with-cooldown-sibling", "NoNonFinalCooldownAdvance", False),
+    ("final-visit-parks-after-dead-sibling-wait-expires", "NoFinalWaitExpiredPark", False),
 ]:
     cases.append(
         (
@@ -247,6 +347,8 @@ for name, prop in [
                 "SPECIFICATION Spec\n"
                 "CONSTANT FairRun = FALSE\n"
                 "CONSTANT RelaysEventuallyRespond = FALSE\n"
+                f"CONSTANT RejoinFloor = {'TRUE' if rejoin_floor else 'FALSE'}\n"
+                "CONSTANT TrackWitnesses = TRUE\n"
                 f"INVARIANT {prop}\n"
             ),
             f"Invariant {prop} is violated.",

@@ -28,7 +28,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   moved public types so `crate::runtime::Item` and the `marmot_app::...` paths stay stable.
 - Keep account setup's state out of `AccountManager` (mdk#2782). Setup's in-memory state is `SetupState`, whose
   fields are private to `runtime/onboarding/`; setup's code runs on `AccountSetup` (that state paired with an
-  `AccountManager`, both borrowed: an owned manager clone is 3 KB and, nested under every reconcile, overflowed the
+  `AccountManager`, both borrowed: an owned manager clone was ~3 KB before `MarmotApp` became `Arc`-backed (now <600 B) and, nested under every reconcile, overflowed the
   debug tokio worker stack in the CLI daemon test; spawned tasks capture the owned pair and borrow it inside), and
   generated setup's procedures stay `MarmotAppRuntime` methods in that module tree. Hosts reach onboarding through
   `MarmotAppRuntime::account_setup()`; `AccountManager` exposes no onboarding methods.
@@ -581,7 +581,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   attempt it after that, and cancel it as `LinkFailed`. The existing device's confirmation names `own_signature_key`,
   its leaf key in the device group, and the new device records it with the link (`record_confirmed_device_link`).
   Ending the new device's wait (cancel, a withdrawn link, timeout) withdraws the engine's expectation first and keeps
-  the wait until that succeeds, retrying on each drive. Record each link in `device_links` before its commit, so a
+  the wait until that succeeds, retrying on each drive. Cancelling a Welcome wait (live or surviving post-restart)
+  persists `<account_dir>/.device-link-cancel.json` (`0o600`, atomic rename) before withdrawal and reconciles it on
+  every open (eager, deferred, and `Frozen`), `end_welcome_waits`, and Welcome `ingest_delivery` without rolling back
+  an already-admitted join. Record each link in `device_links` before its commit, so a
   crash cannot lose it. The new device records a `device_group_joins` row before it trusts the group it joined, nudges
   its first commit there (`set_device_tag_key`) on each drive rather than waiting for maintenance, and drops the row
   once that commit landed. Removed from the device group, it forgets its copy (`forget_group_local`). The roster the
@@ -784,6 +787,12 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   from MLS into `AppGroupRecord::unknown_components`, so a group that requires it keeps it in its record.
 - Keep encrypted-media DTOs, exporter labels, and Blossom upload/download helpers in the `src/media/` module
   (`blossom.rs`, `crypto.rs`, `group_image.rs`, `host_safety.rs`, `avatar.rs` for downloaded avatar admission).
+  Blossom HTTP clients are shared per transport and timeout profile (`SharedMediaClients`) and dial only through
+  `VettedMediaResolver`, which serves the transport's vetted, port-free address sets (its own resolver answers a
+  miss) and vets every address it returns; IP-literal hosts are vetted before a client is handed out. An account's
+  avatar and profile pictures load through its own transport; the account-less `download_profile_image` uses clients
+  that pool no connection and resume no TLS session. Never build a reqwest client per request or redirect, and never
+  share one account transport's clients with another (mdk#3805).
   `media/attachment_resume.rs` adapts attempt-fenced checkpoints (metadata rows in storage, ciphertext in the media
   store's `.wire` files) to the shared safe HTTP path, and admits disk use through `media_store::DiskPolicy` built
   from the configured reserve. Checkpoint reads, writes and clears go through the media store's checkpoint API with
@@ -926,7 +935,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   un-cover mark before each look at the adapter and write through `record_recovery_coverage_since`; a route that
   loss imported since the last look may have reached never proves again on a generation that carries it, and loss
   that names no routes reaches every route (`LiveCoverage`); the log is read again after the look so loss imported
-  during it gives no tail; the adapter is looked at again after the write, and a
+  during it gives no tail; when slices are written, the adapter is looked at again after the write, and a
   generation it no longer reports streaming with the same count gives none either. Past the request an open,
   healthy REQ vouches only provisionally: `LiveTails`, held in memory and never written to the ledger, because nothing
   proves when an open REQ stopped delivering. A tail starts at the count's `live_from`, which for a REQ the relay pool
@@ -946,7 +955,10 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   the window. Read that hint from durable group metadata, not the hydration-gated live accessor: runtime opens defer
   MLS hydration, and an overly early goal cannot narrow later. Propagate metadata read errors instead of treating
   them as a missing hint; validate all standing floors before widening goals. That time is only a hint: never use it to retire,
-  un-cover or drop debt by itself. The one exception is a rejoin (a replacement install, mdk#2660 row 11): it decides
+  un-cover or drop debt by itself. Periodic NIP-77 re-checks (`recheck::survey`/`owed`/`begin`) also honor it as a
+  non-retiring scheduling floor (`RunnerRoute::welcome_floor`, bypassed by explicit repair when `DebtTurn::repair_until`
+  is set) without retiring anything below it so `EpochGap`, loss, and clock-skewed post-Welcome commits remain
+  recoverable. The one exception is a rejoin (a replacement install, mdk#2660 row 11): it decides
   the retirement, and the copy's standing floor only bounds it (`settle_recovery_rejoins`). It logs aggregate counts only.
 - Keep the recovery runner in `src/client/history_recovery/recovery_runner.rs` and its `admission`, `select`, `quantum`, `compare`,
   `recheck`, `epoch_gap`, `repair`, `policy`, `tails` and `host` modules (mdk#2660 phase 4). It owns every history
@@ -1005,12 +1017,13 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   A comparison or re-check quantum settles through the same table: its end maps to a sweep end (`compare::verdict`).
   A re-check settles the relay and the account budget but never its unit's retry state, records pass progress only
   under the pass revision it began on (a request that makes the pass due mid-quantum wins), never un-covers, clamps to
-  a rejoined route's copy floor (excluding `BeforeThisCopy` retired spans), and coalesces contiguous covered and
+  a rejoined route's copy floor (excluding `BeforeThisCopy` retired spans) and, outside explicit repair, to a
+  Welcome-joined route's non-retiring `welcome_floor`, and coalesces contiguous covered and
   non-`BeforeThisCopy` retired spans into minimal comparison ranges while keeping late-finding attribution exact inside
-  staging; it runs only when no debt unit is eligible, on required relays whose recorded caps show NIP-77. Storage makes a relay's
-  re-checks due in the same write that ends a cooldown longer than an hour; do not split that into a second write.
+  staging; it runs every 24 h after initial catch-up/baseline seeding or the last full pass, only when no debt unit is eligible, on required relays whose recorded caps show NIP-77 (fresh debt units and newly observed `LiveBoundary`-only units seed a one-shot baseline completion timestamp outside explicit repair, rejoin replacement copies keep `NULL` so the new copy gets a full pass, `repair::rearm` ensures missing required rows before `rearm_all_recovery_units`, and `select::begin_batch` ensures `NULL` for routes joining mid-repair so explicit repair always re-checks every required unit). Storage makes a relay's
+  re-checks due from `cooldown_since - recheck_cooldown_skew_seconds` (15 min) in the same write that ends a cooldown longer than an hour while preserving `recheck_completed_at_seconds` so repeated scoped outage passes never postpone the 24 h full pass (promoting already-overdue units directly to a full pass, and preserving older in-progress positions and already-due full passes); do not split that into a second write. Each `debt_turn` and `begin_turn` reuses one `Admission` instance across epoch-gap checks, fence updates, staging reads, survey/planning, and trailing `live_fences`, invalidating only the affected caches when a turn actually mutates debt, fences, or staged rows.
   Each bounded admission batch checks due epoch-gap visits inside its existing planning turn when unasked work is
-  allowed (`RecoveryRunnerPolicy::allows_unasked`: always in `CursorPersistence::Advance`, and in
+  allowed (`RecoveryRunnerPolicy::effective_wake_scope` == `WakeScope::AllDebt`: always in `CursorPersistence::Advance`, and in
   `CursorPersistence::Frozen` only during an explicit repair). Merely pending
   gap work adds no worker round trip; ready history continues draining within the caller's existing bound.
   Opening a visit yields to ordinary debt selection so unrelated staging cannot postpone its fetch. Updated
@@ -1043,10 +1056,13 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   admits and answers fences, skips background epoch-gap visits, and fetches only for every route of a group that
   currently has a buffered live frame held behind a fence in the adapter (`ReplayAdmissionStatus::held_frame_routes`,
   waking on `fence_held_generation` changes as well as `fence_ticket` changes; quiet groups sharing an armed batched
-  live REQ fence wait for `Advance`), or for an explicit full-history repair (`fetches_unasked`). The runner reads live counts through its
+  live REQ fence wait for `Advance`), or for an explicit full-history repair (`WakeScope::HeldFramesOnly`, never falling back to `survey.fenced`). The runner reads live counts through its
   own `LiveCount`, never the coverage recorder's facts. `recovery_runner_live_state` (and `recovery_runner_live_counts`
   for standalone callers) maps the admitted counts into it with the adapter's fence ticket and held routes; the host
-  answers `fence_live_frames` with that ticket after a successful debt turn.
+  answers `fence_live_frames` with that ticket after every successful `debt_turn` and `begin_turn` (per-lane
+  `begin_batch` and `recheck::begin` use `begin_turn` to skip redundant account-level housekeeping — any route change
+  or rejoin arriving between survey and begin settles on the next survey turn — while still pushing live fences so
+  caps-change rearming and saturation clears never leave an unfenced window).
   Runner-owned startup completes fallible conversion and `enable_live_fences` before any native input or REQ.
   The adapter fetches no history of its own; ordinary ordered ingress and count facts stay. Worker startup/reconnect and direct seating
   repeat this guard. Failed preparation leaves the runner absent and the existing paced subscription-refresh retry
@@ -1073,9 +1089,28 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   coverage ledger raises no notice: neither a broken unit's park nor a route's remainder is evidence that messages
   are missing (decided with Jeff, 2026-11-13; mdk#3308). Keep `HistoryNoticeCause::UnprovenHistory` for
   compatibility, never emitted. A broken unit probes quietly instead: every debt turn first arms the probes whose
-  time passed (`arm_due_recovery_probes`, in each host's `debt_turn`), a failed probe re-parks under the same
-  revision on a doubling interval (`RUNNER_PROBE_BASE_SECS` to `RUNNER_PROBE_CAP_SECS`), and the survey's
-  `probe_due` wakes an idle runner for the next one. `ledger_route_tag` stays for the runner's audit rows.
+  time passed (`arm_due_recovery_probes(now, max_broken_probes)`, in each host's `debt_turn`), a failed probe (`NoProgress`,
+  `Refused`, `Unreachable`, or `RateLimited`, while `Unanswered`/`LocalFailure` preserve the probe grant) re-parks under the same
+  revision on a doubling interval (`RUNNER_PROBE_BASE_SECS` to `RUNNER_PROBE_CAP_SECS`) for at most `RUNNER_MAX_BROKEN_PROBES` (10)
+  failed probes before going quiescent until fresh loss, explicit repair, or retention pruning clears its last
+  `PARKED_SPAN`, and the survey's `probe_due` wakes an idle runner only for uncapped, non-quiesced probes.
+  Durable per-route slow-group pacing and rolling-hour budgets (`account_recovery_route_pacing`, `account_recovery_route_budget`,
+  migration 0236; `Inbox`, open conversation windows `route.window`, and explicit `repair_full_history` exempt, with repair clearing
+  route pacing/budget on every post-rearm exit) isolate noisy or slow-crawling groups (pacing aggregates per route across its relays):
+  progressing `DeadlineReached` debt quanta and progressing incomplete high-byte/deadline re-check quanta (`DemoteOnly`) increment
+  `slow_streak` to demote background routes to class 4 behind healthy class 3, exclude them from quiet-sweep `batch_peers`, and cap
+  each demoted group via `InFlightLanes` to at most 1 concurrent relay lane after `RUNNER_SLOW_ROUTE_DEMOTE_STREAK = 2` without
+  imposing sleep backoff; `NoProgress`, non-moving re-check, or low-yield (`>= 1 MiB && < 60 s`) debt quanta (`Slow`) additionally
+  start exponential backoff (`30 s -> 30 m`) after `RUNNER_SLOW_ROUTE_BACKOFF_STREAK = 4`; proven and saturated (`FallbackToPrimary`)
+  quiet-sweep batches charge their single account total and per-route demultiplexed shares once via `charge_recovery_batch_bytes`
+  (preserving the single account total even across partial sibling storage faults, and attributing saturated batch bytes to busy
+  contributors instead of primary A); and per-route hourly caps (`600` quanta / `128 MiB`) pause only the offending group route
+  without tripping the account breaker. Parked (`exhausted = 1` / `parked_at_ms IS NOT NULL`) and
+  user-dismissed (`retired = 1`) `EpochGap` groups whose `local_epoch <= stalled_epoch` are quiesced on `#h` routes
+  outside explicit repair (`given_up_groups`: zero periodic/post-cooldown NIP-77 rechecks, zero background `#h` sweeps,
+  excluded from `catching_up` and `live_fences` so `Inbox` replacement Welcomes and live `#h` Commits remain unfenced;
+  explicit `repair_full_history` unparks `exhausted = 1`, and advancing `local_epoch > stalled_epoch` automatically
+  resumes `#h` recovery). `ledger_route_tag` stays for the runner's audit rows.
   An Unrecoverable group's routes are suspended (`RunnerRoute.unrecoverable`, read from the engine's group record
   each debt turn): never scheduled, charged, broken or probed, left out of admission so what they staged is given
   back as an unlisted route's is. A
@@ -1278,7 +1313,7 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   transaction and publish it from the worker at one of two points. Received and other summarized updates go out
   through the operation's summary once the operation returns. A local send publishes its own projection earlier,
   from the in-command `on_local_projection` callback, right after its record call has committed. A host may close
-  storage the moment it shows an update. `tests/group_activity_reactions.rs` closes right after a live
+  storage the moment it shows an update. `tests/app/group_activity_reactions.rs` closes right after a live
   reaction and reads the store before any runtime starts (mdk#2345). Tests that wait on a live timeline must match the
   exact expected state: a timeline also carries its own account's changes, so "any reaction" can match a stale one.
 - Keep legacy message-format promotion after account readiness and bounded to
@@ -1338,7 +1373,31 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
   `answer_off_quiescent` or `send_from_published`; a unit that holds the client publishes A before it starts
   (`publish_before_unit`), and what it answers meanwhile comes from that version.
   `read_state_tests::every_reply_and_event_leaves_the_worker_through_a_named_exit` fails on a new raw send.
-  Every account answer is rebuilt at every publish except the owned-KeyPackage list and the recovery answer (R9).
+  A publish reads only what is marked (mdk#3805). The worker loop closes its unit and publishes at the top of each
+  turn, and also flushes pending marks via `publish_pending_read_state()` before native admission and before
+  `read_state_deadline`/`select!` so pre-select marks do not spill into plain deliveries or pure wakes (skipping when
+  only `dirty.recovery` is set and the kept recovery read still holds). Every pre-select step and select arm that may
+  write opens a unit first (`open_read_state_unit`, which marks every answer and keeps the marks through the unit's own
+  publishes), with two narrower paths: input admission and recovery runner turns (`RunnerTurnKind`, mdk#3941). Input
+  marks narrower: a delivery or admitted native input marks a recheck (`mark_read_state_recheck`), a batch of
+  application messages for mirrored groups marks their groups, and any other batch opens the unit
+  (`note_effects_for_read_state`). Runner turns mark per kind (`serve_runner_turn`): `Bookkeeping` and `Begin` leave
+  the unit closed and mark nothing, relying on the invariant that they write only runner-ledger tables (staging, unit
+  attempts, relay caps, settle deletes) that no `ReadState` answer reads — any new writer there must preserve that or
+  widen its mark; `Debt` (and `recovery_catching_up.changed()`) sets `dirty.recovery` via `mark_read_state_recovery()`;
+  `Admit` marks through `note_effects_for_read_state` + `mark_read_state_recheck` (opening a full unit on structural
+  effects or errors). A publish with nothing marked, no moved memory input (`MemoryInputs`), no group-mirror change
+  (`GroupMirror`'s change log), both clocks inside the published window (a clock set back counts) and every kept answer
+  settled reads nothing. A recovery-only mark (`dirty.recovery`), group-only mark, or recheck keeps the non-recovery
+  account answers unless the KeyPackage list no longer holds; when only the recovery read moved, every scoped build
+  refreshes `read_recovery()` in place and rebuilds only the group entries whose history notices changed, instead of
+  falling back to a full rebuild. A failed account answer rebuilds every answer at each publish and a non-reusable
+  entry is checked at each publish, until each settles. Any other new arm or step that may write opens the unit; only a
+  pure wake (or a runner-ledger-only `Bookkeeping`/`Begin` turn) may leave it closed. Broadcast a written summary
+  through `emit_window` (one publish, then each event reads nothing). Any client no worker loop drives keeps its unit
+  open, so its publishes rebuild as before. Writers of the KeyPackage inputs off the worker stay fenced from it
+  (below), which is what lets an unmarked publish skip the KeyPackage write count.
+  A full build rebuilds every account answer except the owned-KeyPackage list and the recovery answer (R9).
   Those two and each group entry are reused only while the typed validity built with them holds, and reuse checks
   nothing else. A group entry (`EntryValidity`) holds while its change generation, mirror record and maintenance
   pause are unchanged, the clock is inside its commit-delivery window (from the reading that answer was computed at
@@ -1529,11 +1588,15 @@ Implement shared behavior here, following [MDK's host boundary](../../docs/marmo
 - `media-benchmarks`: internal surface for the media transport benchmarks.
 - `test-support`: makes `AppClient` and `MarmotApp::client` public for tests that drive a directly owned client
   (mdk#2782), exposes `error_kind_table` and `worker_fences` to the host crates' tests and turns on
-  `marmot-observability/test-support` (the diagnostics test fixtures and hooks). Enable it only as a dev-dependency. This crate's own dev-dependency on
-  itself turns it on, so `-p marmot-app` test runs build every integration test. Hosts reach accounts through
+  `marmot-observability/test-support` (the diagnostics test fixtures and hooks). Enable it only as a dev-dependency. The
+  integration tests in `tests/` form their own package, `marmot-app-tests` (`tests/Cargo.toml`), which turns it on; do
+  not add a self dev-dependency here, because it makes the unit-test build wait for the whole library build. Unit tests
+  reach the same items through `cfg(any(test, feature = "test-support"))` (and `any(test, feature =
+  "app-performance-telemetry")`). Integration tests gate on the linked library's features with
+  `cfg(marmot_app_feature = "...")`, never on `cfg(feature = ...)`. Hosts reach accounts through
   `MarmotAppRuntime`; `wn sync` runs its one pass through `MarmotApp::sync_account`, whose outer error is the open and
   whose inner `SyncFailure` is the pass. `AppClient` methods only tests call carry
-  `#[cfg_attr(not(feature = "test-support"), allow(dead_code))]`; delete a method no build calls.
+  `#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]`; delete a method no build calls.
 
 Background condition ownership extends `the_runtime_writes_a_due_backup`: durable pre-prepare ledger state proves
 closed/default admission, held real PUT proves current-pass settlement after false, and same-runtime worker replacement retains
@@ -1554,13 +1617,13 @@ than replaying those matrices here.
 ## Verification
 
 ```sh
-cargo test -p marmot-app
+cargo test -p marmot-app -p marmot-app-tests
 # Partial-summary cases on the production default, including live ingress:
-cargo nextest run -p marmot-app --test partial_sync_summary --features test-support,test-policy-overrides
+cargo nextest run -p marmot-app-tests --test app -E 'test(/^partial_sync_summary::/)' --features test-policy-overrides
 # Accelerated recovery/retry scenarios (also enabled by workspace CI):
-cargo test -p marmot-app --features test-policy-overrides
+cargo test -p marmot-app -p marmot-app-tests --features test-policy-overrides
 # Opt-in OTLP exporter wire encoding and push (heavy deps behind a feature):
-cargo test -p marmot-app --features otlp-export
+cargo test -p marmot-app -p marmot-app-tests --features otlp-export
 ```
 
 Tests that require shortened production policy intervals must use
@@ -1578,7 +1641,8 @@ runtime), otherwise `flavor = "current_thread"`, `run_composed_app_runtime_test_
 A debug build gives every future an async body awaits inline its own slot in that body's poll frame, so a test or
 shared fixture with many large awaits can hold megabytes of the 4 MiB test thread stack. Await those through
 `crate::client::boxed`, and have a shared async fixture return a boxed future, as `src/tests/device_pairing.rs` does;
-never raise `RUST_MIN_STACK` instead.
+never raise `RUST_MIN_STACK` instead. `clippy.toml` enforces `enum-variant-size-threshold = 128` via crate-level
+`#![deny(clippy::large_enum_variant)]`, and `src/tests/stack_headroom.rs` guards key struct and debug future sizes.
 When a multi-thread test waits for an effect, wait for the state it expects rather than the next event: other
 tasks run between your steps, and window subscriptions keep only the latest snapshot. `Notify::notify_waiters` reaches
 only waiters already registered, so a fixture signal either uses `notify_one`'s permit or the waiter `enable()`s its

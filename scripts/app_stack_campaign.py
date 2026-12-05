@@ -43,8 +43,8 @@ def selected_families(args):
 
 
 TEST_BINARIES = (
-    "app_runtime_adapter", "app_runtime_journeys",
-    "app_runtime_interaction_journeys", "public_app_families", "app_generated_variance", "process_orchestrator",
+    "app_runtime_journeys",
+    "process_orchestrator",
 )
 LEGACY_CONTROL_PACKAGES = ("cgka-engine", PACKAGE)
 # These tests exercise the app adapter together with its independent retained
@@ -54,11 +54,11 @@ APP_ROUTE_TESTS = {
 }
 CANARY_TESTS = {
     "public_app_01_bidirectional_messaging",
-    "public_app_13_offline_removal_then_rejoin_preserves_history",
-    "public_app_14_two_groups_recover_without_starving_live_traffic",
-    "public_backlog_recovery_restart_strict_canary",
+    "app_runtime_interaction_journeys::public_app_13_offline_removal_then_rejoin_preserves_history",
+    "app_runtime_interaction_journeys::public_app_14_two_groups_recover_without_starving_live_traffic",
+    "public_app_families::public_backlog_recovery_restart_strict_canary",
 }
-RACE_DIAGNOSTIC = "public_app_09_strict_concurrent_invite_and_rename_are_never_lost"
+RACE_DIAGNOSTIC = "app_runtime_interaction_journeys::public_app_09_strict_concurrent_invite_and_rename_are_never_lost"
 ACTIVE = {}
 STOPPING = False
 
@@ -308,7 +308,10 @@ def execute(task, root, env, deadline=None):
     scratch.mkdir(mode=0o700)
     task_env = dict(env, MDK_APP_JOURNEY_ARTIFACTS=str(directory / "journeys"), TMPDIR=str(scratch))
     task_env["MDK_APP_PROCESS_NODE"] = str(root / "bin" / "cgka-conformance-node")
-    if task.get("binary") == "app_generated_variance":
+    if (
+        task.get("binary") == "app_runtime_journeys"
+        and str(task.get("test", "")).startswith("app_generated_variance::")
+    ):
         task_env["MDK_SCENARIO_NODE_BIN"] = str(root / "bin" / "cgka-conformance-node")
     if task["kind"] == "generated":
         command += ["--out", str(directory / "cases")]
@@ -358,7 +361,7 @@ def execution_batches(tasks, jobs):
     # Match nextest's exclusive reservation for the timing-sensitive app route.
     def needs_exclusive(task):
         return (task.get("binary") == "process_orchestrator"
-                or task.get("test") == "seeded_recovery_schedule_survives_real_process_kills")
+                or task.get("test") == "app_generated_variance::seeded_recovery_schedule_survives_real_process_kills")
     ordinary = [task for task in tasks if not needs_exclusive(task)]
     exclusive = [task for task in tasks if needs_exclusive(task)]
     return [(ordinary, jobs)] + [([task], 1) for task in exclusive]

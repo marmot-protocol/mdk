@@ -331,6 +331,32 @@ pub struct DurableTransportFanout {
     pub bounded_until: Option<Timestamp>,
 }
 
+impl DurableTransportFanout {
+    /// What scheduling this fanout's retries reads.
+    pub fn schedule(&self) -> TransportFanoutSchedule {
+        TransportFanoutSchedule {
+            id: self.id.clone(),
+            evolution_id: self.evolution_id.clone(),
+            evolution_confirmed: self.evolution_confirmed,
+            targets: self.targets.clone(),
+            bounded_until: self.bounded_until,
+        }
+    }
+}
+
+/// The fields of a [`DurableTransportFanout`] that say when its retries are
+/// due, without the exact event. A retained Welcome's event is tens of
+/// kilobytes, so the account worker reads these instead whenever it asks
+/// when maintenance is next due (mdk#3952).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportFanoutSchedule {
+    pub id: MessageId,
+    pub evolution_id: Option<MessageId>,
+    pub evolution_confirmed: bool,
+    pub targets: Vec<TransportFanoutTarget>,
+    pub bounded_until: Option<Timestamp>,
+}
+
 /// The relays that refused one of this device's confirmed commits (mdk#2333).
 ///
 /// A refusal does not heal, so it outlives the commit's frozen fanout: every

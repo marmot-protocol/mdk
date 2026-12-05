@@ -1,0 +1,36 @@
+# `cargo hakari` keeps `crates/workspace-hack` enabling the union of the
+# third-party features the workspace needs. Without it, each
+# `cargo test -p <crate>` selection resolves its own feature set for shared
+# dependencies (tokio, nostr, rand, serde, ...), and every distinct set rebuilds
+# those dependencies and every workspace crate above them.
+#
+# Members take the workspace-hack as a dev-dependency, not a normal one, so only
+# builds that include tests (cargo test, nextest, clippy --all-targets) are
+# unified. Library and release builds of selected packages (`-p`), and so every
+# shipped artifact, keep their own feature sets: the union includes test-only
+# features such as tokio's `test-util`. A `--workspace` build compiles the hack
+# as a member; pass `--exclude workspace-hack` when that matters.
+# `cargo hakari manage-deps` would add normal dependencies, so
+# `scripts/check_workspace_hack_deps.py` checks the dev-dependency lines instead.
+#
+# After changing dependencies or this file, run `just workspace-hack`.
+# Options: https://docs.rs/cargo-hakari/latest/cargo_hakari/config
+
+hakari-package = "workspace-hack"
+dep-format-version = "4"
+workspace-hack-line-style = "workspace-dotted"
+
+# The v2 and v3 resolvers are identical from hakari's perspective.
+resolver = "2"
+
+# Developer platforms. Features common to all of them land in the generic
+# section; the rest under the matching target table.
+platforms = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+
+# Unify only crates built for both host and target. No member builds the
+# workspace-hack for the host, so replicating every target dependency onto the
+# host would only add builds.
+unify-target-host = "unify-if-both"

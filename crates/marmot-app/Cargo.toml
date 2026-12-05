@@ -4,6 +4,13 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 publish.workspace = true
+# Integration tests live in the `marmot-app-tests` package (tests/Cargo.toml),
+# which turns on `test-support`. A self dev-dependency here would make the
+# unit-test build wait for the whole library build, putting both of this
+# crate's longest compiles end to end on every cold build's critical path.
+autotests = false
+# Not a native library: carries build.rs's feature metadata to marmot-app-tests.
+links = "marmot_app_features"
 
 [features]
 default = []
@@ -22,7 +29,7 @@ media-benchmarks = []
 # client; the lower-stack error table that host crates check their
 # classifiers against; and the diagnostics test fixtures and hooks. Hosts
 # reach accounts through `MarmotAppRuntime`. Enable only as a dev-dependency.
-test-support = ["marmot-observability/test-support"]
+test-support = ["marmot-observability/test-support", "transport-nostr/test-support"]
 
 [dependencies]
 async-trait.workspace = true
@@ -72,11 +79,10 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# This crate's own tests exercise `AppClient` and app performance telemetry.
-marmot-app = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
 # Production code names no engine item; tests reach into the engine directly.
 cgka-engine.workspace = true
 transport-nostr = { workspace = true, features = ["test-support"] }
+transport-nostr-adapter = { workspace = true, features = ["test-support"] }
 marmot-session = { workspace = true, features = ["test-support"] }
 criterion.workspace = true
 fs4.workspace = true
@@ -86,7 +92,9 @@ storage-sqlite = { workspace = true, features = ["test-support"] }
 tokio-tungstenite.workspace = true
 keyring-core.workspace = true
 marmot-forensics.workspace = true
-marmot-observability = { workspace = true, features = ["test-support"] }
+# Unit tests compile `cfg(any(test, feature = ...))` code for `test-support`
+# and `app-performance-telemetry`; this enables the matching observability side.
+marmot-observability = { workspace = true, features = ["test-support", "app-performance-telemetry"] }
 nostr-relay-builder.workspace = true
 openmls.workspace = true
 openmls_basic_credential.workspace = true
@@ -97,6 +105,7 @@ prost.workspace = true
 tls_codec.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+workspace-hack.workspace = true
 
 [[bench]]
 name = "media_download_backlog"

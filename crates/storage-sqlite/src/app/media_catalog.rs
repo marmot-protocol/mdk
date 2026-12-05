@@ -10,6 +10,7 @@
 //! [`commit_existing_in`] and [`commit_ready_in`] for new targets so every
 //! use shares those rules.
 
+use crate::base::connection::CachedSql;
 use cgka_traits::storage::{StorageError, StorageResult};
 use media_store::{
     CatalogError, CatalogResult, Category, ExistingOutcome, FileId, FilePresence, FileState,
@@ -120,7 +121,7 @@ impl MediaCatalog for SqliteMediaCatalog {
     fn insert_pending(&self, file: &NewFile) -> CatalogResult<()> {
         self.run(|conn| {
             let now = u64_to_i64(file.created_at)?;
-            conn.execute(
+            conn.execute_cached(
                 "INSERT INTO media_files(id,file_key,state,category,byte_len,plaintext_digest,created_at,last_used_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
                 params![
@@ -141,7 +142,7 @@ impl MediaCatalog for SqliteMediaCatalog {
     fn abandon_pending(&self, id: FileId) -> CatalogResult<bool> {
         self.run(|conn| {
             Ok(conn
-                .execute(
+                .execute_cached(
                     "DELETE FROM media_files WHERE id=?1 AND state=?2",
                     params![id.as_bytes().as_slice(), STATE_PENDING],
                 )
@@ -161,7 +162,7 @@ impl MediaCatalog for SqliteMediaCatalog {
     fn abandon_unowned_staged(&self, id: FileId) -> CatalogResult<bool> {
         self.run(|conn| {
             Ok(conn
-                .execute(
+                .execute_cached(
                     "DELETE FROM media_files WHERE id=?1 AND state=?2
                      AND NOT EXISTS(SELECT 1 FROM outgoing_attachment_uploads WHERE file_id=?1)
                      AND NOT EXISTS(SELECT 1 FROM message_draft_attachments WHERE file_id=?1)",
@@ -175,7 +176,7 @@ impl MediaCatalog for SqliteMediaCatalog {
     fn file_state(&self, id: FileId) -> CatalogResult<Option<FileState>> {
         self.run(|conn| {
             Ok(conn
-                .query_row(
+                .query_row_cached(
                     "SELECT state FROM media_files WHERE id=?1",
                     [id.as_bytes().as_slice()],
                     |row| row.get::<_, i64>(0),
@@ -192,7 +193,7 @@ impl MediaCatalog for SqliteMediaCatalog {
 
     fn wire_partial_received(&self, id: FileId) -> CatalogResult<Option<u64>> {
         self.run(|conn| {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT received FROM attachment_partial WHERE wire_file_id=?1",
                 [id.as_bytes().as_slice()],
                 |row| crate::app::chat_presentation::nonnegative(row, 0),
@@ -207,7 +208,7 @@ impl MediaCatalog for SqliteMediaCatalog {
             let after = after.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let mut statement = conn
-                .prepare("SELECT id,state FROM media_files WHERE id>?1 ORDER BY id LIMIT ?2")
+                .prepare_cached("SELECT id,state FROM media_files WHERE id>?1 ORDER BY id LIMIT ?2")
                 .storage()?;
             let rows = statement
                 .query_map(params![after, limit], |row| {
@@ -227,7 +228,7 @@ impl MediaCatalog for SqliteMediaCatalog {
 /// The key and length of `id` when its row is in `state`.
 fn file_in_state(conn: &Connection, id: FileId, state: i64) -> StorageResult<Option<ReadyFile>> {
     let row: Option<(Zeroizing<Vec<u8>>, i64)> = conn
-        .query_row(
+        .query_row_cached(
             "SELECT file_key,byte_len FROM media_files WHERE id=?1 AND state=?2",
             params![id.as_bytes().as_slice(), state],
             |row| Ok((Zeroizing::new(row.get(0)?), row.get(1)?)),
@@ -245,7 +246,7 @@ fn file_in_state(conn: &Connection, id: FileId, state: i64) -> StorageResult<Opt
 
 pub(crate) fn mark_lost_in(conn: &Connection, id: FileId) -> StorageResult<bool> {
     Ok(conn
-        .execute(
+        .execute_cached(
             "UPDATE media_files SET state=?2,file_key=zeroblob(32) WHERE id=?1 AND state IN (?3,?4)",
             params![id.as_bytes().as_slice(), STATE_LOST, STATE_READY, STATE_STAGED],
         )
@@ -261,7 +262,7 @@ fn ready_twin(
     except: Option<FileId>,
 ) -> StorageResult<Option<(FileId, u64)>> {
     let except = except.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
-    conn.query_row(
+    conn.query_row_cached(
         "SELECT id,byte_len FROM media_files WHERE category=?1 AND plaintext_digest=?2 AND state=?3 AND id<>?4",
         params![category_sql(category), digest.as_slice(), STATE_READY, except],
         |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
@@ -287,7 +288,7 @@ fn check_presence(present: Presence<'_>, id: FileId, byte_len: u64) -> StorageRe
 /// first, so the old file's last-reference trigger still fires.
 pub(crate) fn attach_slot(conn: &Connection, token: &[u8], id: FileId) -> StorageResult<()> {
     let current: Option<Vec<u8>> = conn
-        .query_row(
+        .query_row_cached(
             "SELECT file_id FROM media_file_refs WHERE token=?1",
             [token],
             |row| row.get(0),
@@ -297,9 +298,9 @@ pub(crate) fn attach_slot(conn: &Connection, token: &[u8], id: FileId) -> Storag
     if current.as_deref() == Some(id.as_bytes().as_slice()) {
         return Ok(());
     }
-    conn.execute("DELETE FROM media_file_refs WHERE token=?1", [token])
+    conn.execute_cached("DELETE FROM media_file_refs WHERE token=?1", [token])
         .storage()?;
-    conn.execute(
+    conn.execute_cached(
         "INSERT INTO media_file_refs(token,file_id) VALUES(?1,?2)",
         params![token, id.as_bytes().as_slice()],
     )
@@ -343,7 +344,7 @@ pub(crate) fn commit_ready_in(
     attach: &dyn Fn(&Connection, FileId) -> StorageResult<()>,
 ) -> StorageResult<ReadyOutcome> {
     let pending: bool = conn
-        .query_row(
+        .query_row_cached(
             "SELECT EXISTS(SELECT 1 FROM media_files WHERE id=?1 AND state=?2)",
             params![id.as_bytes().as_slice(), STATE_PENDING],
             |row| row.get(0),
@@ -354,7 +355,7 @@ pub(crate) fn commit_ready_in(
     }
     if let Some((twin, byte_len)) = ready_twin(conn, category, digest, Some(id))? {
         if check_presence(present, twin, byte_len)? == FilePresence::Present {
-            conn.execute(
+            conn.execute_cached(
                 "DELETE FROM media_files WHERE id=?1",
                 [id.as_bytes().as_slice()],
             )
@@ -364,7 +365,7 @@ pub(crate) fn commit_ready_in(
         }
         mark_lost_in(conn, twin)?;
     }
-    conn.execute(
+    conn.execute_cached(
         "UPDATE media_files SET state=?2 WHERE id=?1",
         params![id.as_bytes().as_slice(), STATE_READY],
     )
@@ -386,7 +387,7 @@ impl SlotPublication {
     }
 
     fn slot_gone(&self, conn: &Connection) -> StorageResult<bool> {
-        conn.query_row(
+        conn.query_row_cached(
             "SELECT NOT EXISTS(SELECT 1 FROM attachment_acquisition WHERE token=?1)",
             [&self.token],
             |row| row.get(0),

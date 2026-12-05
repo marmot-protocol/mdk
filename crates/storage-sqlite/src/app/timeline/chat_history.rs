@@ -553,6 +553,13 @@ impl SqliteAppStorage {
                 )
                 .storage()?;
             }
+            drop(conn);
+            let seq = self.connection.next_device_labels_seq();
+            let shared = self.connection.clone();
+            let snapshot: Vec<(Vec<u8>, String)> = wanted.into_iter().collect();
+            self.connection.after_commit(move || {
+                shared.publish_device_labels(seq, snapshot);
+            });
             Ok(())
         })
     }
@@ -561,41 +568,42 @@ impl SqliteAppStorage {
     /// came from. Of two sources importing in the same second, which nothing
     /// orders, the greater slot is named.
     pub fn latest_history_imports(&self) -> StorageResult<Vec<LatestHistoryImport>> {
-        let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT latest.group_id_hex, latest.source_slot, label.label, latest.imported_at
-                 FROM (SELECT group_id_hex, source_slot, imported_at,
-                              ROW_NUMBER() OVER (PARTITION BY group_id_hex
-                                                 ORDER BY imported_at DESC, source_slot DESC)
-                                  AS rank
-                       FROM app_event_imports WHERE source_slot IS NOT NULL) latest
-                 LEFT JOIN temp.device_labels label ON label.slot = latest.source_slot
-                 WHERE latest.rank = 1
-                 ORDER BY latest.group_id_hex",
-            )
-            .storage()?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .storage()?
-            .collect::<Result<Vec<_>, _>>()
-            .storage()?;
-        rows.into_iter()
-            .map(|(group_id_hex, slot, label, imported_at)| {
-                Ok(LatestHistoryImport {
-                    group_id_hex,
-                    source: HistoryImportSource::new(&slot, label),
-                    imported_at: i64_to_u64(imported_at)?,
+        self.connection.with_read_only(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT latest.group_id_hex, latest.source_slot, label.label, latest.imported_at
+                     FROM (SELECT group_id_hex, source_slot, imported_at,
+                                  ROW_NUMBER() OVER (PARTITION BY group_id_hex
+                                                     ORDER BY imported_at DESC, source_slot DESC)
+                                      AS rank
+                           FROM app_event_imports WHERE source_slot IS NOT NULL) latest
+                     LEFT JOIN temp.device_labels label ON label.slot = latest.source_slot
+                     WHERE latest.rank = 1
+                     ORDER BY latest.group_id_hex",
+                )
+                .storage()?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
                 })
-            })
-            .collect()
+                .storage()?
+                .collect::<Result<Vec<_>, _>>()
+                .storage()?;
+            rows.into_iter()
+                .map(|(group_id_hex, slot, label, imported_at)| {
+                    Ok(LatestHistoryImport {
+                        group_id_hex,
+                        source: HistoryImportSource::new(&slot, label),
+                        imported_at: i64_to_u64(imported_at)?,
+                    })
+                })
+                .collect()
+        })
     }
 
     /// Legacy sibling-only source query. None for live rows or a backup

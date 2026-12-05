@@ -14,6 +14,7 @@ fn cached_diagnostic_runtime() -> (tempfile::TempDir, std::sync::Arc<MarmotAppRu
     app.account_storage(&account.label).unwrap();
     app.set_startup_diagnostics_enabled(true);
     let first = app
+        .inner
         .startup_diagnostics
         .observe(crate::NativeStartupStage::MigrationApply);
     first.progress(crate::NativeStartupStage::MigrationApply, Some(105), 1);
@@ -47,7 +48,7 @@ async fn blocked_attachment_policy_reads_use_one_scope_each() {
     const READS: usize = 8;
     let (_dir, runtime, account) = cached_diagnostic_runtime();
     let before = runtime.accounts.app.startup_diagnostics_snapshot();
-    let held = runtime.accounts.app.account_storages.lock().unwrap();
+    let held = runtime.accounts.app.inner.account_storages.lock().unwrap();
     let reads: Vec<_> = (0..READS)
         .map(|_| {
             let runtime = runtime.clone();

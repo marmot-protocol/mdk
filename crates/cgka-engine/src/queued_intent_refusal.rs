@@ -96,6 +96,7 @@ fn reports_the_device(error: &EngineError) -> bool {
         | EngineError::GroupUnrecoverableRepairRequired { .. }
         | EngineError::ForkedEpoch { .. }
         | EngineError::QueuedOutboundAtCapacity { .. }
+        | EngineError::WelcomeRatchetTreeUnavailable
         | EngineError::UnknownPending => true,
         EngineError::NotAMember { .. }
         | EngineError::NotGroupAdmin { .. }

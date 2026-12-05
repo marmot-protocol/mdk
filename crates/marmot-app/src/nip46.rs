@@ -14,11 +14,12 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, Weak, mpsc as sync_mpsc},
+    future::Future,
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use transport_nostr::RelaySafetyPolicy;
 use transport_nostr_adapter::network_proxy;
 use transport_nostr_peeler::{MarmotNostrSigner, MarmotSignerError, SignerFuture};
@@ -235,7 +236,7 @@ struct Command {
     operation: Operation,
     deadline: Instant,
     cancellation: watch::Receiver<bool>,
-    reply: sync_mpsc::SyncSender<Result<Reply>>,
+    reply: oneshot::Sender<Result<Reply>>,
 }
 enum Operation {
     Listen,
@@ -258,7 +259,7 @@ enum BindingCleanup<'a> {
 #[derive(Debug, PartialEq)]
 enum Reply {
     Text(String),
-    Signed(Event),
+    Signed(Box<Event>),
     Complete,
 }
 
@@ -272,7 +273,7 @@ impl Reply {
 
     fn into_event(self) -> Result<Event> {
         match self {
-            Self::Signed(event) => Ok(event),
+            Self::Signed(event) => Ok(*event),
             _ => Err(Nip46Error::Invalid),
         }
     }
@@ -291,12 +292,51 @@ impl Drop for PendingCall {
     }
 }
 
-fn wait_response(response: sync_mpsc::Receiver<Result<Reply>>, timeout: Duration) -> Result<Reply> {
-    match response.recv_timeout(timeout + Duration::from_secs(1)) {
-        Ok(result) => result,
-        Err(sync_mpsc::RecvTimeoutError::Timeout) => Err(Nip46Error::Timeout),
-        Err(sync_mpsc::RecvTimeoutError::Disconnected) => Err(Nip46Error::Unavailable),
+/// Await the transport's reply on the caller's task: the transport actor
+/// answers every command by its deadline, and the extra second only covers
+/// an actor that stopped without answering (mdk#3805).
+async fn wait_response(
+    response: oneshot::Receiver<Result<Reply>>,
+    timeout: Duration,
+) -> Result<Reply> {
+    match tokio::time::timeout(timeout + Duration::from_secs(1), response).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(Nip46Error::Unavailable),
+        Err(_) => Err(Nip46Error::Timeout),
     }
+}
+
+/// Wait for `future` from synchronous code (the engine's account-identity
+/// proof callback and the blocking host entry points) without stalling a
+/// Tokio worker (mdk#3805). On a multi-thread runtime the wait runs under
+/// `block_in_place`, which hands this worker's queued tasks to another
+/// thread first. A current-thread runtime cannot hand its only thread over,
+/// and code outside any runtime has no timer, so both wait on a thread of
+/// their own with a timer-only runtime; the transport actor runs on its own
+/// thread either way, so neither can deadlock it.
+fn wait_blocking<F>(future: F) -> Result<Reply>
+where
+    F: Future<Output = Result<Reply>> + Send,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(|| handle.block_on(future));
+    }
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .name("nip46-wait".into())
+            .spawn_scoped(scope, move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .map_err(|_| Nip46Error::Unavailable)?
+                    .block_on(future)
+            })
+            .map_err(|_| Nip46Error::Unavailable)?
+            .join()
+            .unwrap_or(Err(Nip46Error::Unavailable))
+    })
 }
 
 #[derive(Serialize)]
@@ -403,8 +443,7 @@ impl Nip46Session {
             return Err(Nip46Error::Invalid);
         }
         let config: Config = serde_json::from_str(config_json).map_err(|_| Nip46Error::Invalid)?;
-        let relay_policy =
-            RelaySafetyPolicy::with_allow_loopback(app.config.allow_loopback_relay_endpoints);
+        let relay_policy = app.inner.config.relay_safety_policy();
         let data = protocol::parse_config(config, &relay_policy)?;
         let client_public_key = data
             .keys
@@ -412,7 +451,7 @@ impl Nip46Session {
             .ok_or(Nip46Error::LoggedOut)?
             .public_key();
         {
-            let sessions = lock(&app.nip46_sessions);
+            let sessions = lock(&app.inner.nip46_sessions);
             if sessions
                 .values()
                 .any(|session| session.client_public_key().ok() == Some(client_public_key))
@@ -429,10 +468,10 @@ impl Nip46Session {
         let proxy = network_proxy::socks5_proxy().map_err(|_| Nip46Error::ProxyConfig)?;
         let shared = Arc::new(Shared {
             data: Mutex::new(data),
-            owner: Arc::downgrade(&app.nip46_owner),
-            sessions: Arc::downgrade(&app.nip46_sessions),
-            signers: Arc::downgrade(&app.external_signers),
-            home: app.account_home.clone(),
+            owner: Arc::downgrade(&app.inner.nip46_owner),
+            sessions: Arc::downgrade(&app.inner.nip46_sessions),
+            signers: Arc::downgrade(&app.inner.external_signers),
+            home: app.inner.account_home.clone(),
             relay_policy,
         });
         let (commands, receiver) = mpsc::channel(MAX_PENDING);
@@ -442,12 +481,12 @@ impl Nip46Session {
             shared: shared.clone(),
             commands,
             control,
-            close_registry: app.close_registry.clone(),
+            close_registry: app.inner.close_registry.clone(),
             close_key: close_key.clone(),
         });
         let session = Self { core };
         let closer = Arc::downgrade(&session.core);
-        app.close_registry.register(close_key, move || {
+        app.inner.close_registry.register(close_key, move || {
             if let Some(core) = closer.upgrade() {
                 core.stop(Nip46State::Cancelled, Nip46Error::Cancelled);
             }
@@ -479,10 +518,12 @@ impl Nip46Session {
                 .begin_storage_open("remote signer")
                 .map_err(|_| Nip46Error::Unavailable)?;
             let account = app
+                .inner
                 .account_home
                 .account(&record.user_public_key)
                 .map_err(|_| Nip46Error::Storage)?;
             let (stored_keys, stored_record) = app
+                .inner
                 .account_home
                 .load_nip46_session(&account.label)
                 .map_err(|_| Nip46Error::Storage)?
@@ -492,8 +533,7 @@ impl Nip46Session {
             }
             account
         };
-        let relay_policy =
-            RelaySafetyPolicy::with_allow_loopback(app.config.allow_loopback_relay_endpoints);
+        let relay_policy = app.inner.config.relay_safety_policy();
         let mut data = protocol::restore_data(keys, record, &relay_policy)?;
         data.account = Some(account.label);
         Self::spawn(app, data, relay_policy)
@@ -502,7 +542,7 @@ impl Nip46Session {
         self.core
             .shared
             .owner
-            .ptr_eq(&Arc::downgrade(&app.nip46_owner))
+            .ptr_eq(&Arc::downgrade(&app.inner.nip46_owner))
     }
     pub(crate) fn same_session(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.core, &other.core)
@@ -833,10 +873,10 @@ impl Nip46Session {
         &self,
         operation: Operation,
         timeout: Duration,
-    ) -> Result<(sync_mpsc::Receiver<Result<Reply>>, PendingCall)> {
+    ) -> Result<(oneshot::Receiver<Result<Reply>>, PendingCall)> {
         let id = random_nonce();
         let (cancellation, cancelled) = watch::channel(false);
-        let (reply, response) = sync_mpsc::sync_channel(1);
+        let (reply, response) = oneshot::channel();
         {
             let mut data = lock(&self.core.shared.data);
             Shared::check(&data, data.status.generation)?;
@@ -882,14 +922,11 @@ impl Nip46Session {
         ))
     }
     fn call(&self, operation: Operation, timeout: Duration) -> Result<Reply> {
-        let (response, _pending) = self.start_call(operation, timeout)?;
-        wait_response(response, timeout)
+        wait_blocking(self.call_async(operation, timeout))
     }
     async fn call_async(&self, operation: Operation, timeout: Duration) -> Result<Reply> {
         let (response, _pending) = self.start_call(operation, timeout)?;
-        tokio::task::spawn_blocking(move || wait_response(response, timeout))
-            .await
-            .map_err(|_| Nip46Error::Unavailable)?
+        wait_response(response, timeout).await
     }
     fn sign_operation(&self, unsigned: UnsignedEvent) -> Result<Operation> {
         if unsigned.pubkey != self.public_key()? {

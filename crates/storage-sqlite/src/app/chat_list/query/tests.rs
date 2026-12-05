@@ -1151,10 +1151,19 @@ fn filtered_queries_walk_the_page_index_with_keyed_lookups() {
                 "{view:?}: {line}\n{plan}"
             );
         }
+        for table in [
+            "cgka_leave_requests",
+            "cgka_disband_candidates",
+            "cgka_disband_requests",
+        ] {
+            assert!(
+                plan.lines()
+                    .any(|line| line.starts_with(&format!("SEARCH {table} "))
+                        && line.contains("group_id=?")),
+                "{view:?} missing primary-key lookup for {table}:\n{plan}"
+            );
+        }
         for lookup in [
-            "idx_leave_requests_hex",
-            "idx_disband_candidates_hex",
-            "idx_disband_requests_hex",
             "SEARCH draft USING INDEX",
             "SEARCH pending USING INDEX",
             "SEARCH mute USING INDEX",

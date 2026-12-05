@@ -748,3 +748,71 @@ async fn live_session_isolation() {
     recovered.shutdown();
     relay.shutdown();
 }
+
+#[test]
+fn loopback_only_policy_rejects_public_nip46_relays_on_new_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let loopback_only_app = MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![],
+        crate::MarmotAppConfig::default()
+            .with_allow_loopback_relay_endpoints(true)
+            .with_loopback_only_relay_endpoints(true),
+    );
+    let offline_app = MarmotApp::with_relays_and_config(
+        dir.path(),
+        vec![],
+        crate::MarmotAppConfig::default().with_loopback_only_relay_endpoints(true),
+    );
+
+    assert!(matches!(
+        Nip46Session::new(&loopback_only_app, r#"{"relays":["wss://relay.example"]}"#),
+        Err(Nip46Error::Invalid)
+    ));
+    let remote = keys(2);
+    let public_bunker = serde_json::json!({
+        "uri": format!("bunker://{}?relay=wss://relay.example", remote.public_key())
+    })
+    .to_string();
+    assert!(matches!(
+        Nip46Session::new(&loopback_only_app, &public_bunker),
+        Err(Nip46Error::Invalid)
+    ));
+
+    let local_session =
+        Nip46Session::new(&loopback_only_app, r#"{"relays":["ws://127.0.0.1:7777"]}"#)
+            .expect("loopback-only with allow_loopback accepts literal loopback relay");
+    local_session.cancel();
+
+    assert!(matches!(
+        Nip46Session::new(&offline_app, r#"{"relays":["ws://127.0.0.1:7777"]}"#),
+        Err(Nip46Error::Invalid)
+    ));
+
+    let user = keys(4);
+    let client_keys = keys(5);
+    let account = loopback_only_app
+        .account_home()
+        .add_external_signer_account(&user.public_key().to_hex())
+        .unwrap();
+    let permissions = Nip46Session::permissions();
+    let record = Nip46SessionRecord {
+        version: 1,
+        user_public_key: account.account_id_hex.clone(),
+        remote_signer_public_key: remote.public_key().to_hex(),
+        client_public_key: client_keys.public_key().to_hex(),
+        relays: vec!["wss://relay.example".into()],
+        name: "Public Signer".into(),
+        permission_version: permissions.version,
+        permissions: permissions.grants,
+    };
+    loopback_only_app
+        .account_home()
+        .store_nip46_session(&account.label, &client_keys, &record)
+        .unwrap();
+
+    assert!(matches!(
+        Nip46Session::restore(&loopback_only_app, client_keys, record),
+        Err(Nip46Error::Invalid)
+    ));
+}

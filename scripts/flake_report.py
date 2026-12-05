@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Rank flaky tests from the JUnit reports that hosted Canary CI runs upload.
+"""Rank flaky tests from hosted and bare-metal Canary runs.
 
 Every test job wraps nextest in scripts/ci_runner.py, which writes a JUnit
 report into the job's `ci-runner-<job>-<index>-<attempt>` artifact. GitHub
 keeps those artifacts for seven days. This script lists recent `canary.yml`
-scheduled runs by default (override `--workflow` and `--event` for historical
-`ci.yml` `merge_group` runs), downloads only the test jobs' artifacts, and
+scheduled and dispatched runs by default (override `--workflow` and `--event`
+for historical `ci.yml` `merge_group` runs), downloads only the test jobs' artifacts, and
 keeps a compact per-run summary in a local cache, so a rerun fetches only runs
 it has not seen. Cached summaries outlive the artifacts, so a longer window
 works from the cache.
@@ -15,7 +15,13 @@ fewer than `--reserve` calls remain, then reports the leaderboard from what it
 has, with a note saying the data is partial. A run is cached only once all of
 its reports are in, so a run cut off midway is fetched again next time.
 
-Only test names, panic locations and the panic message line leave a report.
+The bare-metal Canary on `mdk-ci-1` uploads no reports. The Bisect Agent there
+parses each finished run's log with `bare_metal_run` and keeps the last eight
+days of runs in `bare-metal.json` on the `flake-feed` branch, which this
+script reads (`--bare-metal-feed`). Each row says which Canary saw it.
+
+Only test names, panic locations and the panic message line leave a report or
+a bare-metal log.
 """
 
 from __future__ import annotations
@@ -41,6 +47,10 @@ from pathlib import Path
 
 CACHE_VERSION = 3
 DEFAULT_REPO = "marmot-protocol/mdk"
+DEFAULT_EVENTS = "schedule,workflow_dispatch"
+HOSTED, BARE_METAL = "hosted", "bare metal"
+FEED_BRANCH = "flake-feed"
+FEED_PATH = "bare-metal.json"
 DEFAULT_JOBS = ("rust-test", "cli-e2e", "relay-runtime", "relay-e2e", "conformance", "conformance-extras")
 # A testcase with one of these failed every attempt; nextest adds a
 # rerunFailure for each retry after the first failure.
@@ -52,6 +62,25 @@ CANCELLED = re.compile(r"\((SIGTERM|SIGINT|SIGHUP)\)")
 PANIC = re.compile(r"panicked at (\S+?:\d+:\d+):?\s*$")
 RATE_LIMITED = re.compile(r"rate limit|HTTP 429|abuse detection", re.IGNORECASE)
 SERVER_ERROR = re.compile(r"HTTP 5\d\d")
+# Bare-metal Canary logs hold nextest's human-readable output between the
+# canary script's `=== [time] STEP|PASS|FAIL: <step> ===` lines.
+CANARY_STEP = re.compile(r"^=== \[[^\]]*\] (STEP|PASS|FAIL): ")
+# A result line, in the grammar `bisect_agent/classifier.py` documents for the pinned
+# cargo-nextest: long or short status, optional stress counters and progress.
+NEXTEST_RESULT = re.compile(
+    r"^\s*(?:\[\s*\d+(?:/\d+)?\s*\]\s+)?(?:TRY\s+\d+\s+)?"
+    r"(PASS|LEAK|FAIL|XFAIL|TIMEOUT|TMT|ABORT|ABRT|LEAK-FAIL|LKFL|EXECFAIL|SIG[A-Z0-9]+)"
+    r"\s+\[[^\]]*\]\s+(?:\[\s*\d+(?:/\d+)?\s*\]\s+)?(?:\([^)]*\)\s+)?(\S+)\s+(\S+)\s*$")
+# Any nextest event line, which ends the output printed under a failed attempt.
+NEXTEST_EVENT = re.compile(r"^\s*(?:\[\s*\d+(?:/\d+)?\s*\]\s+)?(?:TRY \d+ |RETRY \d+/\d+ )?[A-Z][A-Z-]*(?: \d+/\d+)? \[")
+NEXTEST_START = re.compile(r"^\s*Starting \d+ tests? across ")
+# The recap after `Summary` repeats the result lines already counted.
+NEXTEST_SUMMARY = re.compile(r"^\s*Summary \[")
+NEXTEST_PASSED = {"PASS", "LEAK"}
+NEXTEST_CANCELLED = {"SIGTERM", "SIGINT", "SIGHUP"}
+MAX_FAILURE_OUTPUT_LINES = 400
+# A run that fails more tests than this is broken, not flaky.
+MAX_RUN_OUTCOMES = 100
 RETRY_DELAYS = (2.0, 10.0)
 MAX_REPORT_BYTES = 256 * 1024 * 1024
 MAX_MESSAGE_CHARS = 240
@@ -61,6 +90,7 @@ MAX_SAMPLES = 5
 STRESS_FEATURES = {
     "cgka-engine": "test-policy-overrides,test-crash-hooks",
     "marmot-app": "test-policy-overrides",
+    "marmot-app-tests": "test-policy-overrides",
     "marmot-session": "test-policy-overrides",
     "wn-cli": "test-policy-overrides",
 }
@@ -99,6 +129,10 @@ def failure_sample(element: ET.Element) -> list[str]:
     a signal) yields only nextest's failure type, never output.
     """
     lines = (element.text or element.get("message") or "").splitlines()
+    return panic_sample(lines, element.get("type") or "test failure")
+
+
+def panic_sample(lines: list[str], fallback: str) -> list[str]:
     for index, line in enumerate(lines):
         match = PANIC.search(line)
         if match is None:
@@ -107,7 +141,7 @@ def failure_sample(element: ET.Element) -> list[str]:
         if message.startswith("note: run with `RUST_BACKTRACE"):
             message = ""
         return [match.group(1), message[:MAX_MESSAGE_CHARS]]
-    return ["", (element.get("type") or "test failure")[:MAX_MESSAGE_CHARS]]
+    return ["", fallback[:MAX_MESSAGE_CHARS]]
 
 
 def parse_report(data: bytes) -> tuple[list[str], dict[str, Outcome]]:
@@ -147,6 +181,64 @@ def parse_report(data: bytes) -> tuple[list[str], dict[str, Outcome]]:
     return seen, outcomes
 
 
+def bare_metal_run(run_id: str, created_at: str, log: str) -> dict:
+    """Summarize one bare-metal Canary log as the `flake-feed` branch keeps it.
+
+    Counts nextest's live result lines; a test that passed in any attempt
+    flaked, one that never did failed every attempt. `complete` says every
+    canary step passed, so the run ran every test; the leaderboard counts such a
+    run as seen for every test, since the log keeps no per-test record it could
+    publish compactly.
+    """
+    lines = log.splitlines()
+    attempts: dict[str, list[list[str]]] = {}
+    passed: set[str] = set()
+    steps = {"STEP": 0, "PASS": 0, "FAIL": 0}
+    in_recap = False
+    for index, line in enumerate(lines):
+        step = CANARY_STEP.match(line)
+        if step is not None:
+            steps[step.group(1)] += 1
+            in_recap = False
+            continue
+        if NEXTEST_START.match(line):
+            in_recap = False
+            continue
+        if NEXTEST_SUMMARY.match(line):
+            in_recap = True
+            continue
+        result = NEXTEST_RESULT.match(line)
+        if result is None or in_recap:
+            continue
+        status, binary_id, name = result.groups()
+        test = f"{binary_id}\t{name}"
+        if status in NEXTEST_PASSED:
+            passed.add(test)
+            continue
+        if status in NEXTEST_CANCELLED:
+            continue
+        output = []
+        for follow in lines[index + 1:index + 1 + MAX_FAILURE_OUTPUT_LINES]:
+            if NEXTEST_EVENT.match(follow) or CANARY_STEP.match(follow):
+                break
+            output.append(follow)
+        attempts.setdefault(test, []).append(panic_sample(output, status))
+    outcomes = {}
+    for test, samples in sorted(attempts.items())[:MAX_RUN_OUTCOMES]:
+        binary_id, _, name = test.partition("\t")
+        outcome = Outcome(binary_id, name)
+        for sample in samples:
+            if test in passed:
+                outcome.flaky += 1
+            else:
+                outcome.failed += 1
+            outcome.add_sample(sample)
+        outcomes[test] = {"classname": outcome.classname, "name": outcome.name, "flaky": outcome.flaky,
+                          "failed": outcome.failed, "samples": outcome.samples}
+    complete = steps["STEP"] > 0 and steps["PASS"] == steps["STEP"] and not steps["FAIL"]
+    return {"run_id": run_id, "created_at": created_at, "complete": complete, "outcomes": outcomes}
+
+
 class GitHub:
     """The few GitHub API calls this report needs, made through `gh`."""
 
@@ -154,8 +246,10 @@ class GitHub:
         self.repo = repo
         self.gh = gh
 
-    def _call(self, path: str, params: dict[str, str] | None = None) -> bytes:
+    def _call(self, path: str, params: dict[str, str] | None = None, accept: str | None = None) -> bytes:
         command = [self.gh, "api", "-X", "GET", path]
+        if accept:
+            command += ["-H", f"Accept: {accept}"]
         for key, value in (params or {}).items():
             command += ["-f", f"{key}={value}"]
         for delay in (*RETRY_DELAYS, None):
@@ -188,21 +282,26 @@ class GitHub:
     def runs(self, workflow: str, event: str, since: dt.datetime) -> tuple[list[dict], str | None]:
         """Return the runs created since `since`, newest first, and why the list is short, if it is.
 
-        GitHub serves at most 1,000 runs for one query. A rate limit hit after
-        the first page keeps the pages already listed.
+        `event` is one event or a comma-separated list; GitHub filters on one
+        event, so a list is filtered here. GitHub serves at most 1,000 runs for
+        one query. A rate limit hit after the first page keeps the pages already
+        listed.
         """
+        events = event.split(",")
+        params = {"created": f">={since.strftime('%Y-%m-%dT%H:%M:%SZ')}", "per_page": "100"}
+        if len(events) == 1:
+            params["event"] = event
         runs: list[dict] = []
         for page in range(1, 11):
             try:
-                body = self._json(f"repos/{self.repo}/actions/workflows/{workflow}/runs", {
-                    "event": event, "created": f">={since.strftime('%Y-%m-%dT%H:%M:%SZ')}",
-                    "per_page": "100", "page": str(page)})
+                body = self._json(f"repos/{self.repo}/actions/workflows/{workflow}/runs",
+                                  {**params, "page": str(page)})
             except RateLimited:
                 if not runs:
                     raise
                 return runs, "the API rate limit was reached"
             batch = body.get("workflow_runs", [])
-            runs += batch
+            runs += batch if len(events) == 1 else [run for run in batch if run.get("event") in events]
             if len(batch) < 100:
                 return runs, None
         return runs, "GitHub lists at most 1,000" if int(body.get("total_count", len(runs))) > len(runs) else None
@@ -220,6 +319,9 @@ class GitHub:
 
     def artifact_zip(self, artifact_id: int) -> bytes:
         return self._call(f"repos/{self.repo}/actions/artifacts/{artifact_id}/zip")
+
+    def file(self, path: str, ref: str) -> bytes:
+        return self._call(f"repos/{self.repo}/contents/{path}", {"ref": ref}, accept="application/vnd.github.raw+json")
 
 
 def empty_summary(run: dict) -> dict:
@@ -428,24 +530,50 @@ def collect(args: argparse.Namespace, since: dt.datetime, github: GitHub | None)
                                     "until the rerun finishes.")
     collection.summaries = [summary for summary in cache.all()
                             if parse_time(summary["created_at"]) >= since and summary["run_id"] not in missing]
+    if args.bare_metal_feed:
+        if github is None:
+            collection.notes.append("Bare-metal Canary runs are left out when the report runs offline.")
+        else:
+            collection.summaries += bare_metal_summaries(github, args.bare_metal_feed, since, collection.notes)
     return collection
 
 
-def partition_leaderboard(summaries: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Split observed failures into flaky tests (passed on retry) and pure hard failures.
+def bare_metal_summaries(github: GitHub, branch: str, since: dt.datetime, notes: list[str]) -> list[dict]:
+    """The bare-metal Canary runs on `branch` created since `since`, as run summaries."""
+    try:
+        feed = json.loads(github.file(FEED_PATH, branch))
+        runs = [run for run in feed["runs"] if parse_time(run["created_at"]) >= since]
+        summaries = [{"source": BARE_METAL, "run_id": str(run["run_id"]), "created_at": run["created_at"],
+                      "complete": run["complete"] is True, "outcomes": dict(run["outcomes"]),
+                      "reports": 1, "malformed": 0, "expired": 0} for run in runs]
+    except (RateLimited, GhError, ValueError, TypeError, KeyError, AttributeError) as error:
+        print(f"flake_report: bare-metal feed: {error!r}", file=sys.stderr)
+        notes.append(f"The bare-metal Canary feed (`{branch}` branch) could not be read, so this report "
+                     "has hosted runs only.")
+        return []
+    return summaries
 
-    Only tests with `flaky_attempts > 0` belong on the flaky test leaderboard so
-    deterministic regressions and `--retries 0` hard failures never pollute it.
+
+def partition_leaderboard(summaries: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split observed failures into intermittent tests and hard failures.
+
+    A test is intermittent when a retry passed after a failed attempt, or when
+    it failed every attempt in two runs with a run between them where it
+    passed. A deterministic regression fails in one unbroken stretch of runs,
+    and `--retries 0` jobs never retry, so both stay under Hard failures.
+    Hosted and bare-metal runs count apart: a test seen failing on both has a
+    row for each.
     """
-    rows: dict[str, dict] = {}
+    rows: dict[tuple[str, str], dict] = {}
     for summary in summaries:
+        source = summary.get("source", HOSTED)
         for test, outcome in summary["outcomes"].items():
             classname = outcome["classname"]
-            row = rows.setdefault(test, {
+            row = rows.setdefault((source, test), {
                 "test": outcome["name"], "package": classname.partition("::")[0],
-                "binary_id": classname, "flaky_attempts": 0, "failed_attempts": 0, "runs_seen": 0,
-                "failing_runs": [], "first_seen": created_date(summary), "last_seen": created_date(summary),
-                "samples": []})
+                "binary_id": classname, "source": source, "flaky_attempts": 0, "failed_attempts": 0,
+                "runs_seen": 0, "failing_runs": [], "first_seen": created_date(summary),
+                "last_seen": created_date(summary), "samples": []})
             row["flaky_attempts"] += outcome["flaky"]
             row["failed_attempts"] += outcome["failed"]
             row["failing_runs"].append(summary["run_id"])
@@ -455,11 +583,28 @@ def partition_leaderboard(summaries: list[dict]) -> tuple[list[dict], list[dict]
                 sample = {"location": location, "message": message}
                 if sample not in row["samples"] and len(row["samples"]) < MAX_SAMPLES:
                     row["samples"].append(sample)
+    # Per row, (created_at, failed every attempt) for each run that ran the test.
+    history: dict[tuple[str, str], list[tuple[dt.datetime, bool]]] = {key: [] for key in rows}
     for summary in summaries:
-        for test in rows.keys() & set(summary["tests"]):
-            rows[test]["runs_seen"] += 1
-    for row in rows.values():
+        source = summary.get("source", HOSTED)
+        # A bare-metal run records no tests that passed; one whose every step passed ran them all.
+        tests = set(summary["tests"]) if "tests" in summary else None
+        for (row_source, test), row in rows.items():
+            if row_source != source:
+                continue
+            outcome = summary["outcomes"].get(test)
+            ran = test in tests if tests is not None else summary.get("complete") is True
+            if outcome is None and not ran:
+                continue
+            row["runs_seen"] += 1
+            failed_every_attempt = outcome is not None and outcome["flaky"] == 0
+            history[(row_source, test)].append((parse_time(summary["created_at"]), failed_every_attempt))
+    for key, row in rows.items():
         row["failing_runs"] = sorted(set(row["failing_runs"]))
+        runs = [failed for _, failed in sorted(history[key])]
+        hard = [index for index, failed in enumerate(runs) if failed]
+        row["intermittent"] = row["flaky_attempts"] > 0 or (
+            len(hard) > 1 and not all(runs[hard[0]:hard[-1] + 1]))
         # nextest names a unit-test binary after its package and an
         # integration binary `<package>::<target>`, as the JUnit classname does.
         features = STRESS_FEATURES.get(row["package"])
@@ -467,12 +612,13 @@ def partition_leaderboard(summaries: list[dict]) -> tuple[list[dict], list[dict]
                          f"'binary_id({row['binary_id']}) & test(={row['test']})'"
                          + (f" 40 --features {features}" if features else ""))
     flaky_rows = sorted(
-        (row for row in rows.values() if row["flaky_attempts"] > 0),
-        key=lambda row: (-row["flaky_attempts"], -row["failed_attempts"], row["binary_id"], row["test"]),
+        (row for row in rows.values() if row["intermittent"]),
+        key=lambda row: (-row["flaky_attempts"], -row["failed_attempts"], row["binary_id"], row["test"],
+                         row["source"]),
     )
     failed_rows = sorted(
-        (row for row in rows.values() if row["flaky_attempts"] == 0 and row["failed_attempts"] > 0),
-        key=lambda row: (-row["failed_attempts"], row["binary_id"], row["test"]),
+        (row for row in rows.values() if not row["intermittent"]),
+        key=lambda row: (-row["failed_attempts"], row["binary_id"], row["test"], row["source"]),
     )
     return flaky_rows, failed_rows
 
@@ -502,13 +648,17 @@ def render_markdown(report: dict, top: int, samples: int, failed_top: int | None
         "# Flaky test leaderboard",
         "",
         f"Generated {report['generated_at']} from {runs['with_reports']} `{report.get('event', 'schedule')}` "
-        f"`{report['workflow']}` runs with test reports, created since {report['since']}. "
+        f"`{report['workflow']}` runs with test reports and {runs.get('bare_metal', 0)} bare-metal Canary runs, "
+        f"created since {report['since']}. "
         f"{len(rows)} flaky tests ({flaky_summary}); "
         f"{len(failed_rows)} non-flaky tests failed every attempt ({pure_failed} attempts, separated below).",
         "",
-        "Counts are failed attempts. Only tests with at least one failed-then-passed retry appear in the "
-        "flaky leaderboard; deterministic failures and `--retries 0` jobs (such as `relay-runtime`) are "
-        "listed separately under Hard failures. Runs seen counts the runs whose reports include the test.",
+        "Counts are failed attempts. A test is flaky when a retry passed after a failed attempt, or when it "
+        "failed every attempt in two runs with a passing run between them. Other tests that failed every "
+        "attempt, such as deterministic regressions and `--retries 0` jobs (such as `relay-runtime`), are "
+        "listed separately under Hard failures. Source says which Canary ran the test: hosted (`canary.yml`) "
+        "or bare metal (`mdk-ci-1`); a test that failed on both has a row for each. Runs seen counts the hosted "
+        "runs whose reports include the test, or the bare-metal runs that passed every step or failed the test.",
     ]
     if runs["malformed_reports"]:
         lines += ["", f"{runs['malformed_reports']} report files could not be parsed and are left out."]
@@ -517,18 +667,20 @@ def render_markdown(report: dict, top: int, samples: int, failed_top: int | None
     if not rows:
         lines += ["", "No test passed on retry after failing in this window."]
     else:
-        lines += ["", "| # | Test | Package (binary) | Flaky | Failed | Runs seen | First seen | Last seen |",
-                  "| ---: | --- | --- | ---: | ---: | ---: | --- | --- |"]
+        lines += ["", "| # | Test | Package (binary) | Flaky | Failed | Runs seen | First seen | Last seen | Source |",
+                  "| ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- |"]
         for rank, row in enumerate(rows[:top], 1):
             lines.append(f"| {rank} | {code(row['test'])} | {code(row['binary_id'])} | {row['flaky_attempts']} | "
-                         f"{row['failed_attempts']} | {row['runs_seen']} | {row['first_seen']} | {row['last_seen']} |")
+                         f"{row['failed_attempts']} | {row['runs_seen']} | {row['first_seen']} | {row['last_seen']} | "
+                         f"{row.get('source', HOSTED)} |")
         if len(rows) > top:
             more = len(rows) - top
-            lines += ["", f"{more} more flaky {'test' if more == 1 else 'tests'} failed and passed on retry."]
+            lines += ["", f"{more} more flaky {'test is' if more == 1 else 'tests are'} not shown."]
         if samples:
             lines += ["", "## Failure samples"]
             for rank, row in enumerate(rows[:samples], 1):
-                lines += ["", f"{rank}. {code(row['test'])}", "", f"   {code(row['stress'])}", ""]
+                lines += ["", f"{rank}. {code(row['test'])} ({row.get('source', HOSTED)})", "",
+                          f"   {code(row['stress'])}", ""]
                 for sample in row["samples"]:
                     where = code(sample["location"]) + ": " if sample["location"] else ""
                     lines.append(f"   - {where}{code(sample['message'])}" if sample["message"] else f"   - {where}")
@@ -537,12 +689,13 @@ def render_markdown(report: dict, top: int, samples: int, failed_top: int | None
             "",
             "## Hard failures (failed every attempt)",
             "",
-            "| # | Test | Package (binary) | Failed | Runs seen | First seen | Last seen |",
-            "| ---: | --- | --- | ---: | ---: | --- | --- |",
+            "| # | Test | Package (binary) | Failed | Runs seen | First seen | Last seen | Source |",
+            "| ---: | --- | --- | ---: | ---: | --- | --- | --- |",
         ]
         for rank, row in enumerate(failed_rows[:failed_top], 1):
             lines.append(f"| {rank} | {code(row['test'])} | {code(row['binary_id'])} | {row['failed_attempts']} | "
-                         f"{row['runs_seen']} | {row['first_seen']} | {row['last_seen']} |")
+                         f"{row['runs_seen']} | {row['first_seen']} | {row['last_seen']} | "
+                         f"{row.get('source', HOSTED)} |")
         if len(failed_rows) > failed_top:
             more = len(failed_rows) - failed_top
             lines += ["", f"{more} more non-flaky {'test' if more == 1 else 'tests'} failed every attempt."]
@@ -567,6 +720,7 @@ def fit_markdown(report: dict, top: int, samples: int, max_chars: int) -> str:
 
 def build_report(args: argparse.Namespace, since: dt.datetime, collection: Collection) -> dict:
     summaries = collection.summaries
+    hosted = [s for s in summaries if s.get("source", HOSTED) == HOSTED]
     expired = [s for s in summaries if s["expired"]]
     if expired:
         collection.notes.append(
@@ -577,7 +731,8 @@ def build_report(args: argparse.Namespace, since: dt.datetime, collection: Colle
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "repo": args.repo, "workflow": args.workflow, "event": args.event,
         "since": since.strftime("%Y-%m-%d %H:%M UTC"),
-        "runs": {"cached": len(summaries), "with_reports": sum(1 for s in summaries if s["reports"]),
+        "runs": {"cached": len(hosted), "with_reports": sum(1 for s in hosted if s["reports"]),
+                 "bare_metal": len(summaries) - len(hosted),
                  "listed": collection.listed, "fetched": collection.fetched,
                  "unfetched": collection.unfetched, "in_progress": collection.in_progress,
                  "malformed_reports": sum(s["malformed"] for s in summaries),
@@ -599,7 +754,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--workflow", default="canary.yml")
-    parser.add_argument("--event", default="schedule")
+    parser.add_argument("--event", default=DEFAULT_EVENTS,
+                        help=f"comma-separated run events to rank (default: {DEFAULT_EVENTS})")
+    parser.add_argument("--bare-metal-feed", default=FEED_BRANCH, metavar="BRANCH",
+                        help=f"branch holding bare-metal Canary runs; empty leaves them out (default: {FEED_BRANCH})")
     parser.add_argument("--days", type=float, default=7.0,
                         help="window of runs to report; CI keeps the artifacts for 7 days (default: 7)")
     parser.add_argument("--jobs", type=lambda value: [job for job in value.split(",") if job],

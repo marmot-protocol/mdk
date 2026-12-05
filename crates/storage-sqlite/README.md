@@ -78,7 +78,9 @@ only in this crate's own tests or with the `test-support` feature, and do nothin
 - After a test process calls `relax_storage_for_test_process()`, every database it opens skips
   `cipher_memory_security` and uses `synchronous=NORMAL`. `marmot-app`'s constructors call it in its unit tests, and
   this crate's own unit tests start that way. The tests that pin the production settings never call it, and here they
-  call `use_production_storage_for_test_process()` first.
+  call `use_production_storage_for_test_process()` first. Setting `MDK_STRICT_STORAGE_DEFAULTS=1` (or `true`) in a
+  test process disables test-process relaxation and keeps `cipher_memory_security=ON` and `synchronous=FULL` active
+  (including in `in_memory_for_test()`).
 
 Long-lived connections are closeable so a host can release file locks before suspending; closing is terminal and
 surviving clones return `StorageError::Closed`.
@@ -258,8 +260,9 @@ outbound, and app-projection rows, which the engine validates separately. The fi
 is never logged or persisted. It lets resumable reconstruction ignore unrelated writes through another app connection;
 the `mls_write_generation` contract for cached `MlsGroup` objects is unchanged.
 
-**Historical peel contexts.** `past_peel_context_generation` combines the local mutation counter with SQLite's
-external-commit data version. MLS, snapshot, checkpoint and rollback mutations advance the counter under the
+**Historical peel contexts.** `past_peel_context_generation` combines the local mutation counter with the foreign
+protocol-write epoch from `cgka_openmls_write_epoch` (cached by `PRAGMA data_version`, so sibling app-table writes do
+not invalidate cached MLS groups or peel contexts). MLS, snapshot, checkpoint and rollback mutations advance the counter under the
 acquired connection/transaction boundary, before changing rows. A blocked writer cannot preannounce a generation
 that another operation might mistake for completed work. The engine captures a missing historical context in one
 short exclusive transaction and restores live state before releasing it or awaiting transport decryption.

@@ -11,6 +11,7 @@ from .models import Bucket, ClassificationResult, FailureSignal, RunVerdict
 STRESS_FEATURES: dict[str, str] = {
     "cgka-engine": "test-policy-overrides,test-crash-hooks",
     "marmot-app": "test-policy-overrides",
+    "marmot-app-tests": "test-policy-overrides",
     "marmot-session": "test-policy-overrides",
     "wn-cli": "test-policy-overrides",
 }
@@ -57,6 +58,12 @@ NEXTEST_PASS_RE = re.compile(
     re.MULTILINE,
 )
 
+# Python `unittest` failure summary markers (`=` * 70 followed by `ERROR:`/`FAIL:`
+# and a terminal `FAILED (...)` line). Used to scope infra-pattern matching away
+# from stdout/stderr emitted by earlier passing tests in the same unittest run.
+UNITTEST_FAILURE_BLOCK_RE = re.compile(r"^={70}\n(?:ERROR|FAIL): ", re.MULTILINE)
+UNITTEST_FAILED_SUMMARY_RE = re.compile(r"^FAILED \(", re.MULTILINE)
+
 # Hosted job names that require macOS or Windows and cannot be reproduced on Linux mdk-ci-1.
 NON_LINUX_JOB_MARKERS: tuple[str, ...] = (
     "iOS keychain",
@@ -93,6 +100,7 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
     # Rust format
     "Check formatting": ("just", "fmt-check"),
     "Naming gate (retired legacy tokens)": ("just", "naming-gate"),
+    "Test hygiene": ("just", "test-hygiene-gate"),
     "Tracing and direct-output source audit": ("just", "tracing-audit"),
     "C binding command-surface parity gate": ("just", "c-parity-gate"),
     "Generate UniFFI method reference and test the generator": ("just", "uniffi-docs-gate"),
@@ -112,6 +120,7 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
         "cargo-audit-policy-gate",
         "ci-path-classifier-gate",
         "flake-report-contract",
+        "checkout-hygiene-contract",
     ),
     "Test timing ratchet": ("just", "test-timing-ratchet"),
     # Rust audit
@@ -193,8 +202,10 @@ HOSTED_STEP_COMMANDS: dict[str, tuple[str, ...]] = {
         "-p",
         "convergence-campaign-runner",
         "--test",
-        "failure_corpus",
+        "campaign",
         "--locked",
+        "-E",
+        "test(/^failure_corpus::/)",
     ),
     "Run focused convergence regressions": ("just", "focused-convergence-regressions"),
     "Run simulator doctests": ("cargo", "test", "-p", "cgka-conformance-simulator", "--doc", "--locked"),
@@ -302,14 +313,20 @@ def is_infra_failure(log_excerpt: str, conclusion: str = "failure") -> bool:
 
     Never classifies output containing an actual nextest `FAIL` line as an infra error
     (network/relay tests legitimately print strings like `Connection reset by peer` or
-    `HTTP 502` when asserting error handling).
+    `HTTP 502` when asserting error handling). When a Python `unittest` failure summary
+    is present, matches infra patterns only from the failure block onward so passing
+    tests' simulated error output earlier in the run cannot mask a later failure.
     """
     cleaned = normalize_log_text(log_excerpt)
     if NEXTEST_FAIL_RE.search(cleaned):
         return False
     if conclusion in {"timed_out", "cancelled", "startup_failure"}:
         return True
-    return any(pattern.search(cleaned) for pattern in INFRA_PATTERNS)
+    scan_text = cleaned
+    unittest_failure = UNITTEST_FAILURE_BLOCK_RE.search(cleaned)
+    if unittest_failure and UNITTEST_FAILED_SUMMARY_RE.search(cleaned, unittest_failure.end()):
+        scan_text = cleaned[unittest_failure.start():]
+    return any(pattern.search(scan_text) for pattern in INFRA_PATTERNS)
 
 
 def is_non_linux_job(job_name: str) -> bool:
@@ -633,14 +650,17 @@ def _contains_exact_test_token(text: str, token: str) -> bool:
     return pattern.search(text) is not None
 
 
-def _legacy_flaky_title_subject(title: str) -> str:
-    """Return the stripped test subject from a `Flaky: <subject>` title, or empty string."""
+def _legacy_flaky_title_name(title: str) -> str:
+    """Return the test name a `Flaky: <name> [description]` title opens with, or empty string.
+
+    The name may be in backticks. A subject opening with a path (`a::b`) or a
+    hyphenated word names no short test name.
+    """
     if not title.lower().startswith("flaky:"):
         return ""
     subject = title.split(":", 1)[1].strip()
-    if len(subject) >= 2 and subject[0] == "`" and subject[-1] == "`":
-        subject = subject[1:-1].strip()
-    return subject
+    name = re.match(r"`?([A-Za-z0-9_]+)(?![A-Za-z0-9_:/-])", subject)
+    return name.group(1) if name else ""
 
 
 def match_known_flake_issue(
@@ -651,9 +671,10 @@ def match_known_flake_issue(
     without substring false positives.
 
     Pass 1 matches a complete test identifier (boundary-delimited) in `title` or `body`
-    (supporting both `pkg::bin::test` and nextest/JUnit `pkg::bin test` forms).
-    Pass 2 falls back to legacy `Flaky: <short_name>` titles ONLY when the stripped title
-    subject equals the exact short name unambiguously (a single matching legacy issue).
+    (supporting `pkg::bin::test`, nextest/JUnit `pkg::bin test`, and the path without
+    its package, `bin::test`, which human-filed issues use).
+    Pass 2 falls back to human `Flaky: <short_name> [description]` titles ONLY when the
+    title opens with the exact short name unambiguously (a single matching issue).
     """
     if not failed_test:
         return None
@@ -664,6 +685,9 @@ def match_known_flake_issue(
     if "::" in failed_test:
         prefix, leaf = failed_test.rsplit("::", 1)
         full_tokens.append(f"{prefix} {leaf}")
+        _package, path = failed_test.split("::", 1)
+        if "::" in path:
+            full_tokens.append(path)
     else:
         leaf = failed_test
 
@@ -679,8 +703,7 @@ def match_known_flake_issue(
             continue
         if any(_contains_exact_test_token(title, tok) or _contains_exact_test_token(body, tok) for tok in full_tokens):
             return number
-        subject = _legacy_flaky_title_subject(title)
-        if subject and "::" not in subject and " " not in subject and subject == leaf:
+        if leaf and _legacy_flaky_title_name(title) == leaf:
             legacy_matches.append(number)
 
     if len(legacy_matches) == 1:

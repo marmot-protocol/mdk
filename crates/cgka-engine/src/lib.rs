@@ -50,7 +50,6 @@ pub mod conformance_snapshot;
 pub mod convergence;
 pub mod convergence_clock;
 pub(crate) mod convergence_input;
-mod deadline;
 mod device_roster_departures;
 pub mod device_tag;
 pub mod disband;
@@ -92,6 +91,7 @@ pub mod update_group_data;
 pub mod upgrade;
 mod welcome_content;
 mod welcome_deadline;
+mod welcome_split;
 pub mod wire_format;
 
 pub use convergence_clock::{
@@ -105,7 +105,9 @@ pub use engine_metrics::{
     EngineMetrics, EngineMetricsSnapshot, HistogramBucket, HistogramSnapshot,
 };
 pub use feature_registry::FeatureRegistry;
-pub use key_package::{KeyPackageMetadata, KeyPackageRetirementReport, key_package_metadata};
+pub use key_package::{
+    KeyPackageMetadata, KeyPackageRetirementReport, key_package_member_id, key_package_metadata,
+};
 pub use publish::RollbackPass;
 pub use wire_format::{
     DEFAULT_MAX_PAST_EPOCHS, PURE_PLAINTEXT_WIRE_FORMAT_POLICY, WIRE_FORMAT_POLICY_REVIEW_REQUIRED,

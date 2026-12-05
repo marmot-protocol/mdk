@@ -3,10 +3,13 @@
 //! (`run_comparison`).
 //!
 //! A group's debt unit compares instead of sweeping when its relay's caps
-//! show NIP-77 and the account already holds events in the owed ranges, from
-//! the inventory's floor on ([`plan_debt`]). Otherwise a sweep is cheaper:
-//! with nothing held, every id the relay names is fetched anyway. The inbox's
-//! debt ([`plan_inbox`]) and a re-check ([`super::recheck`]) always compare.
+//! show NIP-77 and the account already holds events in the owed ranges
+//! ([`plan_debt`]). Below the inventory's floor the held set is incomplete,
+//! so a comparison there may fetch already-seen events older than the floor,
+//! while still skipping everything held above it. Otherwise a sweep is
+//! cheaper: with nothing held, every id the relay names is fetched anyway.
+//! The inbox's debt ([`plan_inbox`]) and a re-check ([`super::recheck`])
+//! always compare.
 //!
 //! Each window the comparison certifies is staged with its events and covered
 //! through the quantum's mark, as a sweep slice is. What a cut window fetched
@@ -38,7 +41,7 @@ use transport_nostr_adapter::sweep::{
     ClosedReason, RelayCaps, SweepEnd, SweepRange, SweepRoute, SweepSinkError, UnreachableKind,
 };
 
-use super::quantum::{QuantumReport, SinkStop, route_events, uncovered_seconds};
+use super::quantum::{QuantumReport, SinkStop, route_events};
 use super::{RecoveryRunnerPolicy, RunnerHost, UnitKey, WorkerTurn};
 
 /// What one comparison quantum compares. Not `Debug`: it carries its unit.
@@ -80,8 +83,10 @@ pub(super) struct CompareFacts {
 }
 
 /// A debt unit's comparison plan, when it should compare: its relay's caps
-/// as last recorded show NIP-77, the owed ranges start at or after the
-/// inventory's floor, and the account holds events in them. `None` sweeps.
+/// as last recorded show NIP-77 and the account holds events in the owed
+/// ranges. Below the inventory's floor the held set is incomplete, so
+/// pre-floor events are fetched and admitted idempotently while everything
+/// held above the floor is skipped via NIP-77. `None` sweeps.
 pub(super) fn plan_debt(
     app: &SqliteAppStorage,
     key: &UnitKey,
@@ -96,9 +101,6 @@ pub(super) fn plan_debt(
     };
     let inventory =
         app.transport_reconciliation_inventory_in_range(&key.route, now, first.since, last.until)?;
-    if first.since < inventory.since {
-        return Ok(None);
-    }
     let local = local_items(app, &key.route, &inventory.items, first.since, last.until)?;
     let held = local.iter().any(|item| {
         ranges
@@ -385,9 +387,6 @@ fn stage(
     proof: RecoveryCoverageProof,
     mark: RecoveryCoverageMark,
 ) -> StorageResult<Staged> {
-    let before = covered
-        .map(|range| uncovered_seconds(turn.app, key, range))
-        .transpose()?;
     let (staged, late) = turn.app.stage_recovery_slice_counting_covered(
         &RecoveryStagedSlice {
             route: &key.route,
@@ -401,23 +400,15 @@ fn stage(
         covered_ranges,
         turn.now,
     )?;
-    let (Some(range), Some(before)) = (covered, before) else {
-        return Ok(Staged {
-            newly: Some(0),
-            events: staged.staged as u64,
-            late: late as u64,
-        });
+    let newly = if covered.is_none() {
+        Some(0)
+    } else if staged.covered {
+        Some(staged.newly_covered_seconds)
+    } else {
+        None
     };
-    if !staged.covered {
-        return Ok(Staged {
-            newly: None,
-            events: staged.staged as u64,
-            late: late as u64,
-        });
-    }
-    let after = uncovered_seconds(turn.app, key, range)?;
     Ok(Staged {
-        newly: Some(before.saturating_sub(after)),
+        newly,
         events: staged.staged as u64,
         late: late as u64,
     })
@@ -438,6 +429,7 @@ pub(super) async fn run<H: RunnerHost>(
         answers: 0,
         rate_limited: false,
         unstaged_bytes: 0,
+        fetched_bytes: 0,
         newly_covered_seconds: 0,
         proved_seconds: 0,
         proved_events: 0,
@@ -539,6 +531,7 @@ pub(super) async fn run<H: RunnerHost>(
     facts.late = sink.late;
     if !plan.best_effort {
         report.unstaged_bytes = sink.unstaged_bytes;
+        report.fetched_bytes = sink.staged_bytes.saturating_add(sink.unstaged_bytes);
     }
     (report, facts)
 }

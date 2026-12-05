@@ -22,6 +22,6 @@ Verified against the adopted Marmot protocol at commit
    non-interference rule must be reclassified and versioned as protocol policy.
 
 The machine-readable classification is `policy_contract::CONSTANT_DECISIONS`.
-`tests/protocol_decision_gate.rs` pins all v1 values, covers every constant-ledger
+`tests/convergence_verification/protocol_decision_gate.rs` pins all v1 values, covers every constant-ledger
 ID exactly once, and varies pass partition, wake delay, and temporary resource
 failure over one closed input set.

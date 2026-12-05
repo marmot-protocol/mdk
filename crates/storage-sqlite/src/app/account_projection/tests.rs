@@ -46,19 +46,24 @@ fn keyed_group_read_is_bounded() {
     let store = SqliteAccountStorage::in_memory().unwrap();
     let app = store.app_storage();
     let statements = || {
-        store.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let TraceEvent::Stmt(statement, _) = event {
-                    READS.with_borrow_mut(|reads| reads.push(statement.sql().into_owned()));
-                }
-            }),
-        );
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(statement, _) = event {
+                        READS.with_borrow_mut(|reads| reads.push(statement.sql().into_owned()));
+                    }
+                }),
+            )
+            .unwrap();
         app.account_groups(Some("aa")).unwrap();
         store
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         READS.with_borrow_mut(std::mem::take)
     };
     let mut target = group("aa", "");
@@ -684,21 +689,27 @@ fn pending_confirmation_group_invites_uses_the_partial_covering_index() {
             const { std::cell::RefCell::new(Vec::new()) };
     }
     let store = SqliteAccountStorage::in_memory().unwrap();
-    store.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(|event| {
-            if let TraceEvent::Stmt(statement, _) = event {
-                STATEMENTS
-                    .with_borrow_mut(|statements| statements.push(statement.sql().into_owned()));
-            }
-        }),
-    );
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(statement, _) = event {
+                    STATEMENTS.with_borrow_mut(|statements| {
+                        statements.push(statement.sql().into_owned())
+                    });
+                }
+            }),
+        )
+        .unwrap();
     store
         .app_storage()
         .pending_confirmation_group_invites()
         .unwrap();
-    let conn = store.lock().unwrap();
-    conn.trace_v2(TraceEventCodes::empty(), None);
+    let mut conn = store.lock().unwrap();
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     let statements = STATEMENTS.with_borrow_mut(std::mem::take);
     let [production_sql] = statements.as_slice() else {
         panic!("the invite read runs one statement, got {statements:?}");
@@ -4358,25 +4369,30 @@ fn retried_past_a_held_write_lock<T>(
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     HOLDER.set(Some(holder));
     BEGINS.set(0);
-    store.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(|event| {
-            if let TraceEvent::Stmt(statement, _) = event
-                && statement.sql().starts_with("BEGIN")
-            {
-                BEGINS.set(BEGINS.get() + 1);
-                if BEGINS.get() == 2 {
-                    let holder = HOLDER.take().expect("the lock is still held");
-                    holder.execute_batch("COMMIT").unwrap();
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(statement, _) = event
+                    && statement.sql().starts_with("BEGIN")
+                {
+                    BEGINS.set(BEGINS.get() + 1);
+                    if BEGINS.get() == 2 {
+                        let holder = HOLDER.take().expect("the lock is still held");
+                        holder.execute_batch("COMMIT").unwrap();
+                    }
                 }
-            }
-        }),
-    );
+            }),
+        )
+        .unwrap();
     let value = op();
     store
         .lock()
         .unwrap()
-        .trace_v2(TraceEventCodes::empty(), None);
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     assert_eq!(BEGINS.get(), 2, "one failed attempt, then one retry");
     assert!(HOLDER.take().is_none());
     value
@@ -5261,17 +5277,21 @@ fn seen_event_prune_query_work() {
 
     static PRUNE_SQL: Mutex<String> = Mutex::new(String::new());
     let store = SqliteAccountStorage::in_memory().unwrap();
-    store.lock().unwrap().trace_v2(
-        TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
-            let TraceEvent::Profile(statement, _) = event else {
-                return;
-            };
-            if statement.sql().starts_with("DELETE FROM seen_events") {
-                *PRUNE_SQL.lock().unwrap() = statement.sql().into_owned();
-            }
-        }),
-    );
+    store
+        .lock()
+        .unwrap()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(|event: TraceEvent<'_>| {
+                let TraceEvent::Profile(statement, _) = event else {
+                    return;
+                };
+                if statement.sql().starts_with("DELETE FROM seen_events") {
+                    *PRUNE_SQL.lock().unwrap() = statement.sql().into_owned();
+                }
+            }),
+        )
+        .unwrap();
     store
         .app_storage()
         .save_account_projection_state(
@@ -5283,8 +5303,9 @@ fn seen_event_prune_query_work() {
             MAX_FUTURE_SKEW_SECS,
         )
         .unwrap();
-    let conn = store.lock().unwrap();
-    conn.trace_v2(TraceEventCodes::empty(), None);
+    let mut conn = store.lock().unwrap();
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     let production_sql = PRUNE_SQL.lock().unwrap().clone();
     assert!(!production_sql.is_empty());
     // Compare the old schema/query with the migrated schema and actual API SQL.

@@ -131,7 +131,7 @@ pub(crate) async fn route_less_invite() -> RouteLessInvite {
     ]);
     let mut app = MarmotApp::with_relay(dir.path(), "wss://relay.example")
         .with_test_relay_client(relay.clone());
-    app.relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
+    app.inner_mut().relay_plane = MarmotRelayPlane::new_with_directory_fetcher_for_test(
         None,
         relay.clone(),
         fetcher.clone(),
@@ -142,7 +142,7 @@ pub(crate) async fn route_less_invite() -> RouteLessInvite {
     relay.make_endpoints_unavailable(&[BOB_INBOX]);
     let mut alice = app.client("alice").await.unwrap();
     let clock = Arc::new(TestClock(AtomicU64::new(now)));
-    alice.runtime = alice.runtime.with_maintenance_sources(
+    *alice.runtime = alice.runtime.with_maintenance_sources(
         clock.clone(),
         Arc::new(marmot_session::SystemMonotonicClock::default()),
         Arc::new(marmot_session::OsEntropy),

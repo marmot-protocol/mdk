@@ -3469,7 +3469,7 @@ C binding for [captured ordinary-media admission](../marmot-uniffi/LOCAL-SENDS.m
 
 ### `marmot_cached_public_event_previews`
 
-Blocking, network-free read of cached public event previews: one row per reference (at most 16, else `MARMOT_STATUS_INVALID_PUBLIC_EVENT_REFERENCES`) in request order, echoing each reference. `event_json` is non-NULL only for `Present`. Call off the UI thread and free the list with `marmot_public_event_preview_list_free`.
+Blocking, network-free read of cached public event previews: one row per reference (at most 16, else `MARMOT_STATUS_INVALID_PUBLIC_EVENT_REFERENCES`) in request order, echoing each reference. `event_json` is non-NULL only for `Present`; `share_reference`, when non-NULL, is a `nostr:` URI with public relay hints to copy instead of the authored reference. Call off the UI thread and free the list with `marmot_public_event_preview_list_free`.
 
 [Shared method and API guidance](../marmot-uniffi/API-GUIDE.md#marmotcached_public_event_previews)
 

@@ -649,6 +649,14 @@ fn retention_floor(now: u64) -> u64 {
     now.saturating_sub(TRANSPORT_RECONCILIATION_RETENTION_SECS)
 }
 
+/// Non-retiring Welcome scheduling floor at `now`: `history_floor(welcome)`
+/// when `welcome <= now`, or `None` when absent or future-skewed.
+fn welcome_floor_at(welcome_created_at: Option<u64>, now: u64) -> Option<u64> {
+    welcome_created_at
+        .filter(|&welcome| welcome <= now)
+        .map(|welcome| crate::history_floor(welcome).0)
+}
+
 /// How far the retention floor moves before the recovery runner's debt turns
 /// prune the ledger again: history that leaves the window ages out within
 /// about this long, and no turn but the first in this span pays for a prune.
@@ -786,7 +794,7 @@ impl AppClient {
 
     fn current_coverage_routes(&self) -> Vec<CurrentRoute> {
         let routing = self.routing.snapshot();
-        let operated = &self.app.config.deployment.recovery_operated_relays;
+        let operated = &self.app.inner.config.deployment.recovery_operated_relays;
         let current =
             |route, group_id, endpoints: &[cgka_traits::TransportEndpoint], goal_until| {
                 let admitted = self.adapter.recovery_admitted_endpoints(endpoints);
@@ -812,26 +820,93 @@ impl AppClient {
             .collect()
     }
 
+    /// Cached `(unrecoverable, welcome_created_at)` for `group_id`. Reuses
+    /// `settled_recovery_copies` when `engine_storage.group_write_generation`
+    /// reports an unchanged `committed` generation (zero `get_group` SQLite
+    /// reads in steady state), and falls back to `engine_storage.get_group`
+    /// only on cache miss or generation mismatch, propagating non-`NotFound`
+    /// metadata read errors.
+    fn group_route_metadata(
+        &self,
+        group_id: &[u8],
+    ) -> StorageResult<(bool, Option<u64>, Option<u64>)> {
+        let gid = cgka_traits::GroupId::new(group_id.to_vec());
+        if let Some(committed_generation) = self
+            .engine_storage
+            .group_write_generation(&gid)
+            .map(|generation| generation.committed)
+            && let Some(settled) = self
+                .history_recovery
+                .state
+                .settled_recovery_copies
+                .get(group_id)
+            && settled.committed_generation == committed_generation
+        {
+            return Ok((
+                settled.unrecoverable,
+                settled.welcome_created_at,
+                Some(settled.local_epoch),
+            ));
+        }
+        match self.engine_storage.get_group(&gid) {
+            Ok(group) => Ok((
+                group.unrecoverable,
+                group.local_copy_welcome_created_at.map(|ts| ts.0),
+                Some(group.epoch.0),
+            )),
+            Err(StorageError::NotFound) => Ok((false, None, None)),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The account's current routes as its recovery runner reads them, once
     /// per debt turn (mdk#2660 phase 4).
+    #[cfg(test)]
     pub(crate) fn recovery_runner_routes(&self) -> Vec<super::recovery_runner::RunnerRoute> {
+        self.recovery_runner_routes_at(unix_now_seconds())
+            .expect("test group metadata should be readable")
+    }
+
+    /// The account's current routes as its recovery runner reads them at `now`.
+    /// Reuses `settled_recovery_copies` when a group's committed write
+    /// generation has not moved so steady-state debt and begin turns perform
+    /// zero `engine_storage.get_group` reads.
+    pub(crate) fn recovery_runner_routes_at(
+        &self,
+        now: u64,
+    ) -> StorageResult<Vec<super::recovery_runner::RunnerRoute>> {
         let windows = self.open_conversation_groups();
+        let mut metadata_cache: HashMap<Vec<u8>, (bool, Option<u64>, Option<u64>)> = HashMap::new();
         self.current_coverage_routes()
             .into_iter()
-            .map(|current| super::recovery_runner::RunnerRoute {
-                unrecoverable: current
-                    .group_id
-                    .as_deref()
-                    .is_some_and(|group_id| self.group_unrecoverable(group_id)),
-                window: current
-                    .group_id
-                    .as_ref()
-                    .is_some_and(|group_id| windows.contains(group_id)),
-                route: current.route,
-                group_id: current.group_id,
-                required: current.required,
-                best_effort: current.best_effort,
-                goal_until: current.goal_until,
+            .map(|current| {
+                let (unrecoverable, welcome_created_at, local_epoch) =
+                    match current.group_id.as_deref() {
+                        Some(group_id) => {
+                            if let Some(&cached) = metadata_cache.get(group_id) {
+                                cached
+                            } else {
+                                let metadata = self.group_route_metadata(group_id)?;
+                                metadata_cache.insert(group_id.to_vec(), metadata);
+                                metadata
+                            }
+                        }
+                        None => (false, None, None),
+                    };
+                Ok(super::recovery_runner::RunnerRoute {
+                    unrecoverable,
+                    window: current
+                        .group_id
+                        .as_ref()
+                        .is_some_and(|group_id| windows.contains(group_id)),
+                    route: current.route,
+                    group_id: current.group_id,
+                    local_epoch,
+                    required: current.required,
+                    best_effort: current.best_effort,
+                    goal_until: current.goal_until,
+                    welcome_floor: welcome_floor_at(welcome_created_at, now),
+                })
             })
             .collect()
     }
@@ -976,60 +1051,92 @@ impl AppClient {
                     (current.route.clone(), relays)
                 })
                 .collect::<Vec<_>>();
-            let group = match self
+            let gid = cgka_traits::GroupId::new(group_id.to_vec());
+            let committed_generation = self
                 .engine_storage
-                .get_group(&cgka_traits::GroupId::new(group_id.to_vec()))
-            {
-                Ok(group) => group,
-                Err(StorageError::NotFound) => continue,
-                Err(error) => return Err(error),
-            };
-            let install = group.local_copy_install_epoch.0;
-            if group.is_terminal()
-                || self
+                .group_write_generation(&gid)
+                .map(|generation| generation.committed);
+            if let Some(committed_generation) = committed_generation
+                && self
                     .history_recovery
                     .state
                     .settled_recovery_copies
                     .get(group_id)
-                    .is_some_and(|settled| settled.0 == install && settled.1 == carried)
+                    .is_some_and(|settled| {
+                        settled.committed_generation == committed_generation
+                            && settled.carried == carried
+                    })
             {
                 continue;
             }
-            match app.recovery_copy(group_id)? {
-                Some(RecoveryCopy::Settled(settled)) if settled == install => {
-                    let relays = app.retire_before_recovery_copy(group_id, &carried)?;
-                    if relays > 0 {
-                        tracing::info!(target: TARGET, method = "settle_recovery_rejoins",
-                            relays,
-                            "rejoined group's history before its copy retired on a later relay");
-                    }
-                }
-                Some(RecoveryCopy::Unknown) => app.record_recovery_copy(group_id, install)?,
-                _ if group.unrecoverable => continue,
-                _ if group.join_epoch.0 == 0 && install > 0 => {
-                    let floor = self.standing_floor(routes[0], now)?;
-                    if app.settle_recovery_rejoin(&RecoveryRejoin {
-                        group_id,
-                        install_epoch: install,
-                        routes: &carried,
-                        floor_seconds: floor,
-                        now_seconds: now,
-                    })? {
-                        self.history_recovery.state.recovery_copy_settled = true;
-                        tracing::info!(target: TARGET, method = "settle_recovery_rejoins",
-                            routes = carried.len(),
-                            "rejoined group's history before its new copy retired");
-                    }
-                }
-                _ => {
-                    app.record_recovery_copy(group_id, install)?;
-                    self.history_recovery.state.recovery_copy_settled = true;
-                }
-            }
-            self.history_recovery
+            // Drop any stale entry before fallible work so a read or write
+            // failure retries on the next turn instead of serving stale state.
+            let previous = self
+                .history_recovery
                 .state
                 .settled_recovery_copies
-                .insert(group_id.to_vec(), (install, carried));
+                .remove(group_id);
+            let group = match self.engine_storage.get_group(&gid) {
+                Ok(group) => group,
+                Err(StorageError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if group.is_terminal() {
+                continue;
+            }
+            let install = group.local_copy_install_epoch.0;
+            let welcome_created_at = group.local_copy_welcome_created_at.map(|ts| ts.0);
+            let already_settled = previous.is_some_and(|settled| {
+                settled.install_epoch == install && settled.carried == carried
+            });
+            if !already_settled {
+                match app.recovery_copy(group_id)? {
+                    Some(RecoveryCopy::Settled(settled)) if settled == install => {
+                        let relays = app.retire_before_recovery_copy(group_id, &carried)?;
+                        if relays > 0 {
+                            tracing::info!(target: TARGET, method = "settle_recovery_rejoins",
+                                relays,
+                                "rejoined group's history before its copy retired on a later relay");
+                        }
+                    }
+                    Some(RecoveryCopy::Unknown) => app.record_recovery_copy(group_id, install)?,
+                    _ if group.unrecoverable => continue,
+                    _ if group.join_epoch.0 == 0 && install > 0 => {
+                        let floor = welcome_floor_at(welcome_created_at, now)
+                            .unwrap_or(0)
+                            .max(retention_floor(now));
+                        if app.settle_recovery_rejoin(&RecoveryRejoin {
+                            group_id,
+                            install_epoch: install,
+                            routes: &carried,
+                            floor_seconds: floor,
+                            now_seconds: now,
+                        })? {
+                            self.history_recovery.state.recovery_copy_settled = true;
+                            tracing::info!(target: TARGET, method = "settle_recovery_rejoins",
+                                routes = carried.len(),
+                                "rejoined group's history before its new copy retired");
+                        }
+                    }
+                    _ => {
+                        app.record_recovery_copy(group_id, install)?;
+                        self.history_recovery.state.recovery_copy_settled = true;
+                    }
+                }
+            }
+            if let Some(committed_generation) = committed_generation {
+                self.history_recovery.state.settled_recovery_copies.insert(
+                    group_id.to_vec(),
+                    super::SettledRecoveryCopy {
+                        install_epoch: install,
+                        local_epoch: group.epoch.0,
+                        committed_generation,
+                        welcome_created_at,
+                        unrecoverable: group.unrecoverable,
+                        carried,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -1154,9 +1261,8 @@ impl AppClient {
             },
             None => None,
         };
-        Ok(welcome
-            .filter(|welcome| welcome.0 <= now)
-            .map_or(0, |welcome| crate::history_floor(welcome.0).0)
+        Ok(welcome_floor_at(welcome.map(|welcome| welcome.0), now)
+            .unwrap_or(0)
             .max(retention_floor(now)))
     }
 
@@ -1289,59 +1395,95 @@ impl AppClient {
                 })
             })
             .collect::<Vec<_>>();
-        match app.record_recovery_coverage_since(&slices, now, mark) {
-            Ok(true) => {
-                for (fact, _, routes) in &durable {
+        let facts = if slices.is_empty() {
+            // No SQLite coverage write is needed, so skip the write transaction
+            // and the second adapter observation. Keep the cheap post-read
+            // un-cover check (no adapter lock) so loss imported during the
+            // first observation still breaks affected tails and withholds
+            // marking affected `durable` entries as settled.
+            let lost = match app.recovery_coverage_lost_since(mark) {
+                Ok(lost) => lost,
+                Err(error) => {
+                    log_failure("record_native_coverage", &error.into());
+                    return Some(live_read);
+                }
+            };
+            live.break_reached(&present, lost.as_deref());
+            if self.delivery_loss_blocks_cursor() {
+                return Some(live_read);
+            }
+            for (fact, _, routes) in &durable {
+                let unsettled = routes
+                    .iter()
+                    .filter(|route| !live.route_broken(&fact.key, route))
+                    .map(|route| (*route).clone())
+                    .collect::<Vec<_>>();
+                if !unsettled.is_empty() {
                     live.settled
                         .entry(fact.key.clone())
                         .or_default()
-                        .extend(routes.iter().map(|route| (*route).clone()));
+                        .extend(unsettled);
                 }
             }
-            Ok(false) => {
-                tracing::debug!(target: TARGET, method = "record_native_coverage",
-                    slices = slices.len(), "un-cover log no longer reaches the observation's mark");
+            facts
+                .into_iter()
+                .filter(|fact| !fact.ended)
+                .collect::<Vec<_>>()
+        } else {
+            match app.record_recovery_coverage_since(&slices, now, mark) {
+                Ok(true) => {
+                    for (fact, _, routes) in &durable {
+                        live.settled
+                            .entry(fact.key.clone())
+                            .or_default()
+                            .extend(routes.iter().map(|route| (*route).clone()));
+                    }
+                }
+                Ok(false) => {
+                    tracing::debug!(target: TARGET, method = "record_native_coverage",
+                        slices = slices.len(), "un-cover log no longer reaches the observation's mark");
+                    return Some(live_read);
+                }
+                Err(error) => {
+                    log_failure("record_native_coverage", &error.into());
+                    return Some(live_read);
+                }
+            }
+            // Loss imported while the adapter was read may have reached routes
+            // of a generation this observation saw: the write left their seconds
+            // out, and they get no tail either.
+            match app.recovery_coverage_lost_since(mark) {
+                Ok(lost) => live.break_reached(&present, lost.as_deref()),
+                Err(error) => {
+                    log_failure("record_native_coverage", &error.into());
+                    return Some(live_read);
+                }
+            }
+            // The adapter may also have ended a generation while the ledger was
+            // written (a `CLOSED` or reconnect it processed meanwhile): a tail
+            // stands only on a generation it still reports streaming, with the
+            // count this observation saw. Reuse this observation's `LiveCountRead`
+            // so `host.rs` does not acquire the adapter lock a third time.
+            let (input_placed, streaming, fresh_read) = {
+                let observation = self.adapter.replay_admission().await;
+                let (input_placed, streaming, _) =
+                    observe_live_counts(&observation, self.app.vouches_for_relay_replies());
+                let fresh_read = live_count_read(&observation, &streaming);
+                (input_placed, streaming, fresh_read)
+            };
+            live_read = fresh_read;
+            if !input_placed || self.delivery_loss_blocks_cursor() {
                 return Some(live_read);
             }
-            Err(error) => {
-                log_failure("record_native_coverage", &error.into());
-                return Some(live_read);
-            }
-        }
-        // Loss imported while the adapter was read may have reached routes
-        // of a generation this observation saw: the write left their seconds
-        // out, and they get no tail either.
-        match app.recovery_coverage_lost_since(mark) {
-            Ok(lost) => live.break_reached(&present, lost.as_deref()),
-            Err(error) => {
-                log_failure("record_native_coverage", &error.into());
-                return Some(live_read);
-            }
-        }
-        // The adapter may also have ended a generation while the ledger was
-        // written (a `CLOSED` or reconnect it processed meanwhile): a tail
-        // stands only on a generation it still reports streaming, with the
-        // count this observation saw. Reuse this observation's `LiveCountRead`
-        // so `host.rs` does not acquire the adapter lock a third time.
-        let (input_placed, streaming, fresh_read) = {
-            let observation = self.adapter.replay_admission().await;
-            let (input_placed, streaming, _) =
-                observe_live_counts(&observation, self.app.vouches_for_relay_replies());
-            let fresh_read = live_count_read(&observation, &streaming);
-            (input_placed, streaming, fresh_read)
+            facts
+                .into_iter()
+                .filter(|fact| {
+                    streaming
+                        .iter()
+                        .any(|now| now.key == fact.key && now.count == fact.count && !now.ended)
+                })
+                .collect::<Vec<_>>()
         };
-        live_read = fresh_read;
-        if !input_placed || self.delivery_loss_blocks_cursor() {
-            return Some(live_read);
-        }
-        let facts = facts
-            .into_iter()
-            .filter(|fact| {
-                streaming
-                    .iter()
-                    .any(|now| now.key == fact.key && now.count == fact.count && !now.ended)
-            })
-            .collect::<Vec<_>>();
         // One read for every route: a turn otherwise looks once per route
         // and relay.
         let released = match app

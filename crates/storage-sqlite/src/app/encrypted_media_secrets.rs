@@ -1228,10 +1228,14 @@ mod tests {
         let app = store.app_storage();
 
         TRACED_SQLS.with_borrow_mut(Vec::clear);
-        store.lock().unwrap().trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(record_queries),
-        );
+        store
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(record_queries),
+            )
+            .unwrap();
         app.remember_encrypted_media_epoch_secret(
             "AABB",
             GROUP_ENCRYPTED_MEDIA_V1_COMPONENT_ID,
@@ -1254,7 +1258,11 @@ mod tests {
         store
             .lock()
             .unwrap()
-            .trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, None);
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
 
         let sqls = TRACED_SQLS.take();
         assert!(!sqls.is_empty());

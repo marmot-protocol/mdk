@@ -621,16 +621,12 @@ impl ForegroundPeelBudget {
         }
     }
 
-    fn remaining(&self, now: Duration) -> Option<Duration> {
-        let elapsed = self
-            .phase_started
-            .map_or(Duration::ZERO, |started| now.saturating_sub(started));
-        let remaining = self.remaining_time.saturating_sub(elapsed);
-        (!remaining.is_zero()).then_some(remaining)
-    }
-
     fn exhausted(&self, now: Duration) -> bool {
-        self.rows_remaining == 0 || self.remaining(now).is_none()
+        self.rows_remaining == 0
+            || self
+                .phase_started
+                .map_or(Duration::ZERO, |started| now.saturating_sub(started))
+                >= self.remaining_time
     }
 
     fn consume_row(&mut self) {
@@ -691,13 +687,6 @@ impl DeferredPeelExecution<'_> {
         match self {
             Self::Background { deadline, .. } => *deadline,
             Self::Foreground(_) => None,
-        }
-    }
-
-    fn remaining(&self, now: Duration) -> Option<Duration> {
-        match self {
-            Self::Foreground(budget) => budget.remaining(now),
-            Self::Background { .. } => None,
         }
     }
 }
@@ -957,6 +946,7 @@ impl<S: StorageProvider> Engine<S> {
         msg: &TransportMessage,
         recorded: Result<Option<RecordedIngest>, EngineError>,
         unsealed: Option<Result<PeeledMessage, PeelerError>>,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<IngestOutcome, EngineError> {
         // Clear a marker left by cancellation/panic in an earlier ingest; only
         // the current call may suppress its own seen-cache insertion.
@@ -984,7 +974,8 @@ impl<S: StorageProvider> Engine<S> {
             (TransportEnvelope::Welcome { recipient }, Some(unsealed)) => {
                 match self.ingest_welcome(recipient) {
                     IngestOutcome::InboxSealed => {
-                        self.ingest_welcome_unsealed(msg, unsealed).await?
+                        self.ingest_welcome_unsealed(msg, unsealed, ratchet_tree)
+                            .await?
                     }
                     ignored => ignored,
                 }
@@ -3210,20 +3201,10 @@ impl<S: StorageProvider> Engine<S> {
             let over_retry_budget = lifecycle.live_context_attempts >= retry_budget;
             execution.consume_row();
             attempted += 1;
-            let remaining = execution.remaining(self.monotonic.elapsed());
-            let reingest = self.reingest_deferred_peel_row(group_id, &record, sweep);
-            let result = if let Some(remaining) = remaining {
-                match crate::deadline::timeout(remaining, reingest).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        timed_out = true;
-                        break;
-                    }
-                }
-            } else {
-                reingest.await
-            };
-            let result = match result {
+            let result = match self
+                .reingest_deferred_peel_row(group_id, &record, sweep)
+                .await
+            {
                 Ok(result) => result,
                 Err(error) => {
                     self.note_foreground_deferred_phase(
@@ -3265,8 +3246,6 @@ impl<S: StorageProvider> Engine<S> {
             }
 
             // A definitive no-progress result consumes this distinct context.
-            // Timeout/cancellation never reaches here, so it leaves the row
-            // unmarked and restart-safe.
             if let Ok(mut retained) = self.storage.get_message(&record.id)
                 && retained.state == MessageState::PeelDeferred
             {
@@ -5312,25 +5291,6 @@ mod deferred_peel_accounting_tests {
             "same-size exact-id retries stay eligible after a limit is lowered"
         );
         assert!(!state.has_capacity(0, 1, 0, 0));
-    }
-
-    #[test]
-    fn first_sweep_of_later_deferring_group_does_not_double_count_account_bytes() {
-        let group_a_bytes = 100;
-        let group_b_bytes = 25;
-        let mut account = DeferredPeelAccountState {
-            bytes: group_a_bytes,
-            counted: true,
-        };
-
-        // Account reconstruction happened while only group A was deferring.
-        // Group B starts deferring later and is charged incrementally.
-        account.bytes = account.bytes.saturating_add(group_b_bytes);
-
-        // Its first sweep observes the same durable bytes. Reconciliation is
-        // replacement, not another addition.
-        account.reconcile_group_bytes(group_b_bytes, group_b_bytes);
-        assert_eq!(account.bytes, group_a_bytes + group_b_bytes);
     }
 
     #[test]

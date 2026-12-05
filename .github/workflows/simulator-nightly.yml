@@ -150,9 +150,9 @@ jobs:
             observe-step \
             --name selected-container-campaigns \
             --output "$CGKA_LANE_EVIDENCE_DIR/steps/selected-container-campaigns.json" \
-            -- cargo nextest run -p convergence-campaign-runner --test container_runtime --locked \
+            -- cargo nextest run -p convergence-campaign-runner --test campaign --locked \
               --run-ignored ignored-only --no-tests fail \
-              -E 'test(=real_container_nodes_survive_network_shaping_and_reach_exact_state) | test(=four_party_cross_route_recovery_containers_match_unified_route)'
+              -E 'test(=container_runtime::real_container_nodes_survive_network_shaping_and_reach_exact_state) | test(=container_runtime::four_party_cross_route_recovery_containers_match_unified_route)'
 
       - name: Run encrypted file-backed vector report
         run: |
@@ -265,14 +265,14 @@ jobs:
 
       - name: Build relay runtime tests
         timeout-minutes: 40
-        run: cargo nextest run -p marmot-app --test relay_runtime --features test-policy-overrides --locked --no-run
+        run: cargo nextest run -p marmot-app-tests --test relay_runtime --features test-policy-overrides --locked --no-run
 
       - name: Run the 1,600-message offline replay
         timeout-minutes: 15
         env:
           RUST_BACKTRACE: "1"
         run: >-
-          cargo nextest run -p marmot-app --test relay_runtime --features test-policy-overrides --locked
+          cargo nextest run -p marmot-app-tests --test relay_runtime --features test-policy-overrides --locked
           --profile ci --retries 0 --test-threads 1 --run-ignored ignored-only --no-tests fail
           -E 'test(=offline_replay::offline_replay_crosses_queue)'
 

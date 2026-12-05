@@ -43,8 +43,8 @@ impl MarmotApp {
         Directory::new(
             self.clone(),
             self.directory_config(),
-            self.relay_plane.clone(),
-            self.directory_state.clone(),
+            self.inner.relay_plane.clone(),
+            self.inner.directory_state.clone(),
         )
     }
 
@@ -53,6 +53,7 @@ impl MarmotApp {
     fn directory_config(&self) -> DirectoryConfig {
         DirectoryConfig {
             directory_relays: self
+                .inner
                 .config
                 .directory_relay_urls
                 .iter()
@@ -60,12 +61,12 @@ impl MarmotApp {
                 .map(TransportEndpoint)
                 .collect(),
             default_relays: self.relay_endpoints(),
-            max_future_skew: self.config.directory_max_future_skew,
+            max_future_skew: self.inner.config.directory_max_future_skew,
             open_ranking: self.deployment().open_ranking.clone(),
-            fallback_seeds: self.config.directory_search_fallback_seeds.clone(),
+            fallback_seeds: self.inner.config.directory_search_fallback_seeds.clone(),
             http_builder: crate::network_proxy::http_builder,
             #[cfg(test)]
-            test_clock: self.directory_test_clock.clone(),
+            test_clock: self.inner.directory_test_clock.clone(),
             #[cfg(not(test))]
             test_clock: None,
         }
@@ -114,15 +115,17 @@ impl DirectoryResources for MarmotApp {
 
     fn directory_entry_changed(&self, account_id_hex: &str) {
         let _ = self
+            .inner
             .presentation_signals
             .profile_updates
             .send(account_id_hex.to_owned());
-        self.presentation_signals.wake();
+        self.inner.presentation_signals.wake();
     }
 
     fn account_key_package_published(&self, account_id_hex: &str) {
-        self.sign_in_nudges.nudge(account_id_hex);
-        self.device_group_wakes.sign_in_nudged(account_id_hex);
+        if self.inner.sign_in_nudges.nudge(account_id_hex) {
+            self.inner.device_group_wakes.sign_in_nudged(account_id_hex);
+        }
     }
 }
 
@@ -137,7 +140,8 @@ impl DirectoryObserver for MarmotApp {
         operation: &'static str,
         unit: ObservedUnit,
     ) -> Option<DirectoryProductObservation> {
-        self.product_analytics
+        self.inner
+            .product_analytics
             .operation(product_family(family), operation, product_unit(unit))
             .map(DirectoryProductObservation)
     }
@@ -209,19 +213,22 @@ impl MarmotApp {
 
     #[cfg(test)]
     pub(crate) fn directory_cache_open_count_for_test(&self) -> usize {
-        self.directory_cache_open_count
+        self.inner
+            .directory_cache_open_count
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
     pub(crate) fn directory_handle_acquire_count_for_test(&self) -> usize {
-        self.directory_handle_acquire_count
+        self.inner
+            .directory_handle_acquire_count
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
     pub(crate) fn directory_cache_cached_for_test(&self, label: &str) -> bool {
-        self.directory_caches
+        self.inner
+            .directory_caches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(label)
@@ -263,7 +270,7 @@ impl MarmotApp {
     }
 
     fn legacy_directory_cache_path(&self) -> PathBuf {
-        self.root.join(APP_CACHE_DB_FILE)
+        self.inner.root.join(APP_CACHE_DB_FILE)
     }
 
     pub(crate) fn directory_cache_for_account(
@@ -288,6 +295,7 @@ impl MarmotApp {
         self.ensure_storage_open("directory cache")?;
         self.clean_future_dated_directory_caches_for_all_accounts_once()?;
         if let Some(cache) = self
+            .inner
             .directory_caches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -307,6 +315,7 @@ impl MarmotApp {
         let lock = crate::sqlcipher::database_open_lock(&path);
         let database = lock.lock();
         if let Some(cache) = self
+            .inner
             .directory_caches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -333,12 +342,14 @@ impl MarmotApp {
         };
         let cache = DirectoryCache::open(path, &key)?;
         #[cfg(test)]
-        self.directory_cache_open_count
+        self.inner
+            .directory_cache_open_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Registering under `lifecycle` is what keeps this cache reachable by
         // a later `close_storage`; see `MarmotApp::begin_storage_open`.
-        self.root_closers.register(&lifecycle, cache.closer());
+        self.inner.root_closers.register(&lifecycle, cache.closer());
         let mut caches = self
+            .inner
             .directory_caches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -350,7 +361,8 @@ impl MarmotApp {
 
     pub(crate) fn directory_caches(&self) -> Result<Vec<DirectoryCache>, AppError> {
         #[cfg(test)]
-        self.directory_handle_acquire_count
+        self.inner
+            .directory_handle_acquire_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let accounts = self
             .account_home()
@@ -374,6 +386,7 @@ impl MarmotApp {
         caches: &[DirectoryCache],
     ) -> Result<(), AppError> {
         let mut checked = self
+            .inner
             .legacy_directory_cache_checked
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -400,10 +413,11 @@ impl MarmotApp {
             shared_storage.put_public_directory_user(&public_directory_user_record(entry)?)?;
             // Each row commits independently; a later import error must not hide this work.
             let _ = self
+                .inner
                 .presentation_signals
                 .profile_updates
                 .send(entry.account_id_hex.clone());
-            self.presentation_signals.wake();
+            self.inner.presentation_signals.wake();
         }
         for cache in caches {
             for entry in &entries {
@@ -446,11 +460,14 @@ impl MarmotApp {
         let _cleanup = CLEANUP
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let marker_path = self.root.join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
+        let marker_path = self
+            .inner
+            .root
+            .join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
         if marker_path.exists() {
             return Ok(());
         }
-        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(&self.inner.root)?;
         remove_sqlite_file_set(&self.legacy_directory_cache_path())?;
         for account in accounts {
             remove_sqlite_file_set(&self.directory_cache_path(&account.label))?;
@@ -475,7 +492,8 @@ mod observer_tests {
     use super::*;
 
     fn summaries(app: &MarmotApp, event: &str, operation: &str) -> Vec<serde_json::Value> {
-        app.product_analytics
+        app.inner
+            .product_analytics
             .test_payloads()
             .into_iter()
             .filter(|payload| {
@@ -493,7 +511,7 @@ mod observer_tests {
     fn directory_observations_keep_their_events_and_drop_rule() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = MarmotApp::with_relays(dir.path(), vec![]);
-        app.product_analytics = marmot_observability::test_product_collector();
+        app.inner_mut().product_analytics = marmot_observability::test_product_collector();
         app.set_usage_diagnostics_consent(true).unwrap();
 
         let counts = DirectoryObserver::begin(

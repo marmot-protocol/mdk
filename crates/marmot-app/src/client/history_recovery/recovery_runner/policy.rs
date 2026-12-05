@@ -23,6 +23,47 @@ pub(crate) const RUNNER_BREAK_AFTER_NO_PROGRESS: u32 = 6;
 /// relay cooldowns.
 pub(crate) const RUNNER_PROBE_BASE_SECS: u64 = 60 * 60;
 pub(crate) const RUNNER_PROBE_CAP_SECS: u64 = 24 * 60 * 60;
+/// Maximum failed timed probes a broken unit runs before going quiescent until
+/// fresh delivery loss, explicit repair, or retention pruning overtakes it
+/// (`1h + 2h + 4h + 8h + 16h + 5 * 24h ≈ 6.3 days`).
+pub(crate) const RUNNER_MAX_BROKEN_PROBES: u32 = 10;
+/// Consecutive slow or low-yield quanta on a group route before the runner
+/// demotes that route behind healthy background groups and caps it to 1
+/// concurrent relay lane. `Inbox` is exempt.
+pub(crate) const RUNNER_SLOW_ROUTE_DEMOTE_STREAK: u32 = 2;
+/// Consecutive slow or low-yield quanta on a group route before durable
+/// exponential route-level backoff begins. `Inbox` is exempt.
+pub(crate) const RUNNER_SLOW_ROUTE_BACKOFF_STREAK: u32 = 4;
+/// Initial durable backoff delay (seconds) for a slow group route once
+/// [`RUNNER_SLOW_ROUTE_BACKOFF_STREAK`] is reached; each further slow quantum
+/// doubles the delay up to [`RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS`].
+pub(crate) const RUNNER_SLOW_ROUTE_BACKOFF_BASE_SECS: u64 = 30;
+/// Maximum durable backoff delay (seconds) for a slow group route (30 minutes).
+pub(crate) const RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS: u64 = 30 * 60;
+/// Fetched byte threshold at or above which a settled group-route quantum that
+/// covers fewer than [`RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS`] new seconds
+/// counts as slow/low-yield.
+pub(crate) const RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES: u64 = 1024 * 1024;
+/// Newly covered second threshold below which a group-route quantum that
+/// fetched at least [`RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES`] counts as slow.
+pub(crate) const RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS: u64 = 60;
+/// Quanta per rolling hour a single group route may spend before pausing only
+/// itself until its oldest minute bucket rolls off. `Inbox` is exempt.
+///
+/// Set to `600` (`1/12` of [`RUNNER_MAX_QUANTA_PER_HOUR`]) so a continuous
+/// 10-second single-lane healthy backfill (`<= 360` quanta/hour) never hits
+/// the route attempt cap while idle, whereas fast 1-second runaway loops still
+/// isolate cleanly to the offending route.
+pub(crate) const RUNNER_ROUTE_MAX_QUANTA_PER_HOUR: u64 = 600;
+/// Fetched event bytes per rolling hour a single group route may spend before
+/// pausing only itself until its oldest minute bucket rolls off. `Inbox` is
+/// exempt.
+///
+/// Set to half the account-wide `256 MiB` rolling-hour cap so no single noisy
+/// group can trip the account breaker while legitimate multi-visit non-NIP-77
+/// epoch-gap sweeps over dense held history (empirically ~39–106 MiB across
+/// 1–3 visits in `selective_history_tests`) complete without pausing an hour.
+pub(crate) const RUNNER_ROUTE_MAX_EVENT_BYTES_PER_HOUR: u64 = 128 * 1024 * 1024;
 /// How long a unit whose relay was unreachable waits before its next attempt.
 pub(crate) const RUNNER_UNREACHABLE_RETRY_SECS: u64 = 30;
 /// Unreachable results in a row before the relay cools down.
@@ -72,10 +113,14 @@ pub(crate) const RUNNER_ADMISSION_PER_TURN: usize = 16;
 pub(crate) const RUNNER_FENCES_PER_UNIT: usize = 8;
 /// A unit's next re-check pass falls due this long after its last full one
 /// (decision 5).
-pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 6 * 60 * 60;
+pub(crate) const RUNNER_RECHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// A relay cooldown that lasted longer than this makes a re-check of each of
-/// the relay's units due once the relay answers.
+/// the relay's units due once the relay answers, scoped to the outage window
+/// minus [`RUNNER_RECHECK_COOLDOWN_SKEW_SECS`].
 pub(crate) const RUNNER_RECHECK_AFTER_COOLDOWN_SECS: u64 = 60 * 60;
+/// Clock-skew margin subtracted from a long cooldown's start time when scoping
+/// post-cooldown NIP-77 re-checks to `[cooldown_since - skew, now]`.
+pub(crate) const RUNNER_RECHECK_COOLDOWN_SKEW_SECS: u64 = 15 * 60;
 /// Maximum distinct relays a background runner serves concurrently. At most
 /// one quantum is ever in flight per relay URL, and actual relay I/O still
 /// shares the process-wide `RecoveryCreditPool`.
@@ -92,6 +137,23 @@ pub(crate) struct RecoveryStagingBounds {
     pub(crate) account_bytes: u64,
 }
 
+/// Which routes the runner may fetch on its own outside explicit full-history
+/// repairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WakeScope {
+    /// Fetch all owed debt, background epoch-gap visits, and periodic re-checks
+    /// (`CursorPersistence::Advance`).
+    #[default]
+    AllDebt,
+    /// Wake-collection posture (`CursorPersistence::Frozen`, e.g. iOS NSE):
+    /// skip background epoch-gap visits and fetch only routes of groups with
+    /// buffered live frames actually held behind a fence (plus explicit caller
+    /// priority hints), never sweeping quiet groups that merely share a
+    /// batched live REQ's armed fence. Explicit full-history repairs still run
+    /// across all routes.
+    HeldFramesOnly,
+}
+
 /// Every value the runner schedules by, in one place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecoveryRunnerPolicy {
@@ -105,20 +167,17 @@ pub(crate) struct RecoveryRunnerPolicy {
     pub(crate) admission_per_turn: usize,
     pub(crate) fences_per_unit: usize,
     pub(crate) sweep: SweepPolicy,
-    pub(crate) recheck_interval_seconds: u64,
-    /// Whether every due unit fetches on its own. Off in a wake-collection
-    /// (`CursorPersistence::Frozen`) process, which fetches only for the
-    /// routes of groups whose live frames a fence holds (every route of such
-    /// a group, since they share its frontier), so the messages that woke it
-    /// can be shown, and otherwise only for an explicit full-history repair,
-    /// the one recovery that posture allows. Other debt (a loss, a
-    /// joined group's history, the standing window) waits for an Advance
-    /// process.
-    pub(crate) fetches_unasked: bool,
+    /// Which routes the runner may fetch outside explicit full-history repairs.
+    pub(crate) wake_scope: WakeScope,
     /// Bounded distinct-relay concurrency in background mode (`>= 1`).
     pub(crate) max_concurrent_relay_lanes: usize,
     /// Maximum quiet group routes per multi-`#h` batched slice REQ (`>= 1`).
     pub(crate) max_quiet_sweep_batch_routes: usize,
+    /// Minimum fetched bytes for the low-yield slow-route classification.
+    pub(crate) slow_route_low_yield_bytes: u64,
+    /// Newly covered seconds threshold below which a quantum fetching at least
+    /// `slow_route_low_yield_bytes` counts as slow/low-yield.
+    pub(crate) slow_route_low_yield_max_new_seconds: u64,
 }
 
 impl Default for RecoveryRunnerPolicy {
@@ -134,9 +193,18 @@ impl Default for RecoveryRunnerPolicy {
                 cooldown_cap_seconds: RUNNER_COOLDOWN_CAP_SECS,
                 max_attempts_per_hour: RUNNER_MAX_QUANTA_PER_HOUR,
                 max_event_bytes_per_hour: RUNNER_MAX_EVENT_BYTES_PER_HOUR,
+                recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
                 recheck_after_cooldown_seconds: RUNNER_RECHECK_AFTER_COOLDOWN_SECS,
+                recheck_cooldown_skew_seconds: RUNNER_RECHECK_COOLDOWN_SKEW_SECS,
                 probe_base_seconds: RUNNER_PROBE_BASE_SECS,
                 probe_cap_seconds: RUNNER_PROBE_CAP_SECS,
+                max_broken_probes: RUNNER_MAX_BROKEN_PROBES,
+                slow_route_demote_streak: RUNNER_SLOW_ROUTE_DEMOTE_STREAK,
+                slow_route_backoff_streak: RUNNER_SLOW_ROUTE_BACKOFF_STREAK,
+                slow_route_backoff_base_seconds: RUNNER_SLOW_ROUTE_BACKOFF_BASE_SECS,
+                slow_route_backoff_cap_seconds: RUNNER_SLOW_ROUTE_BACKOFF_CAP_SECS,
+                max_route_attempts_per_hour: RUNNER_ROUTE_MAX_QUANTA_PER_HOUR,
+                max_route_event_bytes_per_hour: RUNNER_ROUTE_MAX_EVENT_BYTES_PER_HOUR,
             },
             quantum: RUNNER_QUANTUM,
             request_timeout: RUNNER_REQUEST_TIMEOUT,
@@ -150,21 +218,25 @@ impl Default for RecoveryRunnerPolicy {
             admission_per_turn: RUNNER_ADMISSION_PER_TURN,
             fences_per_unit: RUNNER_FENCES_PER_UNIT,
             sweep: SweepPolicy::default(),
-            recheck_interval_seconds: RUNNER_RECHECK_INTERVAL_SECS,
-            fetches_unasked: true,
+            wake_scope: WakeScope::AllDebt,
             max_concurrent_relay_lanes: RUNNER_MAX_CONCURRENT_RELAY_LANES,
             max_quiet_sweep_batch_routes: RUNNER_MAX_QUIET_SWEEP_BATCH_ROUTES,
+            slow_route_low_yield_bytes: RUNNER_SLOW_ROUTE_LOW_YIELD_BYTES,
+            slow_route_low_yield_max_new_seconds: RUNNER_SLOW_ROUTE_LOW_YIELD_MAX_NEW_SECS,
         }
     }
 }
 
 impl RecoveryRunnerPolicy {
-    /// Whether this pass may fetch unasked background debt and advance
-    /// background epoch-gap visits: always true for `CursorPersistence::Advance`
-    /// (`fetches_unasked = true`), and true in `CursorPersistence::Frozen` only
-    /// during an explicit full-history repair (`repair_until.is_some()`).
-    pub(super) fn allows_unasked(&self, pass: Option<&super::PassBound>) -> bool {
-        self.fetches_unasked || pass.is_some_and(|bound| bound.repair_until.is_some())
+    /// Effective wake scope for `pass`: explicit full-history repairs
+    /// (`repair_until.is_some()`) always cover all debt; otherwise follow
+    /// [`Self::wake_scope`].
+    pub(super) fn effective_wake_scope(&self, pass: Option<&super::PassBound>) -> WakeScope {
+        if pass.is_some_and(|bound| bound.repair_until.is_some()) {
+            WakeScope::AllDebt
+        } else {
+            self.wake_scope
+        }
     }
 
     /// The in-memory hold after `failures` local failures in a row.

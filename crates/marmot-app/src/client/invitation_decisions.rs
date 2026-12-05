@@ -237,12 +237,7 @@ impl AppClient {
     /// Clear `pending_confirmation` on the in-memory row so the enclosing
     /// projection batch persists it settled.
     fn clear_pending_confirmation_in_batch(&mut self, group_id: &GroupId, chat: &str) {
-        if let Some(group) = self
-            .state
-            .groups
-            .iter_mut()
-            .find(|group| group.group_id_hex == chat)
-        {
+        if let Some(group) = self.state.groups.get_hex_mut(chat) {
             group.pending_confirmation = false;
             self.mark_group_projection_dirty(group_id);
         }
@@ -707,11 +702,7 @@ impl AppClient {
         // keeps the work owed; a duplicate/losing value never re-arms it.
         self.invitation_decision_changes_sibling_gaps(&group_id);
         if let Some(group) = &group
-            && let Some(cached) = self
-                .state
-                .groups
-                .iter_mut()
-                .find(|cached| cached.group_id_hex == decision.group_id_hex)
+            && let Some(cached) = self.state.groups.get_hex_mut(&decision.group_id_hex)
         {
             *cached = group.clone();
         }
@@ -762,11 +753,13 @@ impl AppClient {
             if native_member && !leave_requested {
                 // Foreground Leave boxes this same large operation. Keep its
                 // future out of every maintenance frame, including idle passes.
-                let result = Box::pin(self.leave_group_with_audit_context(
-                    &group_id,
-                    Default::default(),
-                    AccountLeaveReason::ReceivedDecline(decision),
-                ))
+                let result = crate::client::boxed(|| {
+                    self.leave_group_with_audit_context(
+                        &group_id,
+                        Default::default(),
+                        AccountLeaveReason::ReceivedDecline(decision),
+                    )
+                })
                 .await;
                 leave_requested = account.leave_request(&group_id)?.is_some();
                 if !leave_requested {

@@ -24,7 +24,9 @@ and control-plane security model: [`README.md`](README.md).
 - Logging stays privacy-safe: no account ids, group ids, message ids, relay URLs, pubkeys, payloads, ciphertext,
   plaintext, or key material. Use explicit `target`/`method` tracing fields.
 - Every invite policy fails closed without an authenticated welcomer. `--dev-allow-any-invites` requires
-  `--debug-controls`.
+  `--debug-controls`. Both `--dev-allow-any-invites` and `--debug-controls` fail closed unless configured and persisted
+  account relays are literal loopback (with `--allow-loopback-relays`) or offline (`--no-default-relays`), and reject
+  adding non-loopback account relays or creating groups with non-loopback relays.
 - Outbound media reads stay confined beneath `--media-allowed-root` directory handles (no symlink following); no roots
   means media sends are disabled.
 - Do not put release install commands or release URLs in `README.md`; they live in `integrations/README.md` and
@@ -109,8 +111,8 @@ several files in the same crate); methods shared across those files are `pub(cra
 - `src/tests.rs` — white-box test suite exercising the above `pub(crate)` internals.
 - `src/test_support.rs` — test-only hooks and benchmark output (the file name is load-bearing for the workspace
   direct-output audit in `crates/cgka-conformance-simulator/tests/tracing_audit.rs`).
-- `tests/identity_security.rs` — black-box `import-identity` prompt/file security tests (Unix only).
-- `tests/doctor_cli.rs` — black-box `wn-agent doctor` exit code, JSON shape and redaction tests (Unix only).
+- `tests/connector/identity_security.rs` — black-box `import-identity` prompt/file security tests (Unix only).
+- `tests/connector/doctor_cli.rs` — black-box `wn-agent doctor` exit code, JSON shape and redaction tests (Unix only).
 
 ## Verification
 

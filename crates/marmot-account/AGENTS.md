@@ -32,10 +32,14 @@ Tests: `tests/home.rs` (account home).
   the CLI and the agent connector use this crate for identity alone.
 - Keep CLI account-selection ergonomics and relay-list repair out of this crate; those belong in `wn` and `marmot-app`.
 - Replace account-home files only through the `io.rs` writers, and never change a published file in place while a reader
-  can still open it. Owner-only files that hold no key material (setup journal and context, onboarding checkpoints) use
-  `write_private_json`/`write_private_bytes`. Only `write_secret_json` zeroes the inode it replaces, so read those files
-  with `read_secret_json`, which rejects a read of an unlinked inode. Readiness polls read the setup journal while
-  background setup rewrites it.
+  can still open it. Owner-only files that hold no key material (setup journal and context, onboarding checkpoints,
+  `.pending-credential-cleanups/` wipe journals) use `write_private_json`/`write_private_bytes`. Only `write_secret_json`
+  zeroes the inode it replaces, so read those files with `read_secret_json`, which rejects a read of an unlinked inode.
+  Readiness polls read the setup journal while background setup rewrites it.
+- Pending credential cleanup journals in `.pending-credential-cleanups/` (owner-only via `write_private_json`) record
+  post-commit wipe work across restarts and are reconciled by `AccountHome::reconcile_pending_credential_cleanups` on
+  exclusive app startup and under `mutation_lock` during account mutations — never on read-only open, `account`, or
+  `accounts` / `accounts_strict`.
 - Do not log account ids, group ids, relay URLs, message ids, pubkeys, payloads, ciphertext, plaintext, or key material.
 
 ## Verification

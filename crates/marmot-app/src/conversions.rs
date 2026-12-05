@@ -54,7 +54,8 @@ pub(crate) fn account_state_from_stored(
             .groups
             .into_iter()
             .map(app_group_from_stored_group)
-            .collect::<Result<Vec<_>, _>>()?,
+            .collect::<Result<Vec<_>, _>>()?
+            .into(),
     })
 }
 

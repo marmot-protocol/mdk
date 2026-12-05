@@ -218,11 +218,14 @@ def rustc_has_target(triple: str) -> bool:
 def measure_library(workspace, env, log_dir, extra_args, name, features=None):
     command = [
         "cargo",
-        "build",
+        "rustc",
         "--locked",
         "--release",
         "-p",
         "marmot-uniffi",
+        "--lib",
+        "--crate-type",
+        "cdylib,staticlib,lib",
         *extra_args,
     ]
     selected = FEATURES if features is None else features

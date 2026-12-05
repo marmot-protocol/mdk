@@ -89,7 +89,7 @@ async fn fixture(
                 .unwrap()
         );
     }
-    let mut policy = crate::runtime::attachment_controls::default_policy(&client.app.config);
+    let mut policy = crate::runtime::attachment_controls::default_policy(&client.app.inner.config);
     policy.automatic = !explicit;
     policy.transfer_limit = transfer_limit;
     policy.disk_reserve = 0;

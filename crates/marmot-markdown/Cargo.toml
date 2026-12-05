@@ -13,6 +13,7 @@ marmot-markdown-ast = { workspace = true }
 [dev-dependencies]
 # JSON is used only by tests and measurement examples.
 serde_json = { workspace = true }
+workspace-hack.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"

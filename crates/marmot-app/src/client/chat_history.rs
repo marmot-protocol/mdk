@@ -161,12 +161,7 @@ impl AppClient {
             return Err(AppError::DeviceGroupRefused("history_of_device_group"));
         }
         let group_id_hex = hex::encode(group_id.as_slice());
-        if !self
-            .state
-            .groups
-            .iter()
-            .any(|group| group.group_id_hex == group_id_hex)
-        {
+        if self.state.groups.get_hex(&group_id_hex).is_none() {
             return Err(AppError::UnknownGroup(group_id_hex));
         }
         Ok(group_id_hex)

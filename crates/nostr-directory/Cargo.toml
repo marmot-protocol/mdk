@@ -33,6 +33,8 @@ url.workspace = true
 storage-sqlite = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+transport-nostr-adapter = { workspace = true, features = ["test-support"] }
+workspace-hack.workspace = true
 
 [features]
 # Inert test hooks for dependents' tests: the directory internals that

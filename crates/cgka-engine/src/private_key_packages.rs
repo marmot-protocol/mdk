@@ -19,7 +19,7 @@
 
 use crate::engine::Engine;
 use crate::key_package::{
-    KeyPackageMetadata, key_package_device_tag_claim, key_package_metadata, key_package_ref,
+    KeyPackageMetadata, decoded_key_package_metadata, key_package_device_tag_claim, key_package_ref,
 };
 use cgka_traits::app_components::{
     DeviceRosterV1, DeviceSlotId, DeviceTagClaim, NOSTR_ROUTING_MAX_RELAYS,
@@ -400,11 +400,11 @@ pub fn validate_received_private_key_package(
 ) -> Result<KeyPackageMetadata, EngineError> {
     let refused =
         |reason: &str| EngineError::Other(format!("private KeyPackage refused: {reason}"));
-    let metadata = key_package_metadata(key_package)?;
+    let (decoded, metadata) = decoded_key_package_metadata(key_package)?;
     if metadata.credential_identity_hex != hex::encode(account.as_slice()) {
         return Err(refused("another account"));
     }
-    if key_package_device_tag_claim(key_package, roster)? != DeviceTagClaim::Device(*from) {
+    if key_package_device_tag_claim(&decoded, roster)? != DeviceTagClaim::Device(*from) {
         return Err(refused("not tagged as the sender's"));
     }
     if metadata.last_resort {
@@ -595,6 +595,19 @@ impl<S: StorageProvider> Engine<S> {
         welcome: &SiblingWelcome,
         created_at: Option<Timestamp>,
     ) -> Result<SiblingWelcomeJoin, EngineError> {
+        self.join_sibling_welcome_with_ratchet_tree(message_id, welcome, created_at, None)
+            .await
+    }
+
+    /// Join a chat from a sibling Welcome with an optional caller-supplied
+    /// TLS ratchet tree for tree-less Welcomes (marmot-protocol/mdk#3516).
+    pub async fn join_sibling_welcome_with_ratchet_tree(
+        &mut self,
+        message_id: &MessageId,
+        welcome: &SiblingWelcome,
+        created_at: Option<Timestamp>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<SiblingWelcomeJoin, EngineError> {
         let msg = TransportMessage {
             id: sibling_welcome_id(message_id),
             payload: welcome.welcome.clone(),
@@ -628,6 +641,7 @@ impl<S: StorageProvider> Engine<S> {
                     invitation_generation: welcome.invitation_generation,
                     forwarded: welcome.forwarded.clone(),
                 },
+                ratchet_tree,
             )
             .await;
         if let Err(EngineError::SiblingWelcomeHeld { group_id }) = joined {

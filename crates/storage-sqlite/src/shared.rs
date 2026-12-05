@@ -1,3 +1,4 @@
+mod directory_search;
 mod error;
 mod migrations;
 mod presentation;
@@ -282,22 +283,10 @@ impl SqliteSharedStorage {
              PRAGMA temp_store = MEMORY;",
         )
         .storage()?;
+        crate::base::connection::configure_statement_cache(&conn, 128)?;
         migrations::run_all(&mut conn)?;
         crate::base::text_search::register_search_functions(&conn).storage()?;
-        conn.create_scalar_function(
-            "marmot_is_valid_u64",
-            1,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC
-                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
-            |ctx| match ctx.get_raw(0) {
-                rusqlite::types::ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes)
-                    .ok()
-                    .is_some_and(|s| s.parse::<u64>().is_ok())),
-                _ => Ok(false),
-            },
-        )
-        .storage()?;
+        directory_search::register(&conn).storage()?;
         Ok(Self {
             conn: Arc::new(CloseableConnection::new(conn, CLOSED_DETAIL)),
         })
@@ -307,45 +296,43 @@ impl SqliteSharedStorage {
         &self,
         record: &PublicKeyPackageReplacementRecord,
     ) -> StorageResult<()> {
+        self.put_key_package_evidence(&[(std::slice::from_ref(record), &[][..])])
+    }
+
+    /// Commit the evidence from one reply together. Each group writes its
+    /// replacements before its barriers, in the supplied group order.
+    pub fn put_key_package_evidence(
+        &self,
+        groups: &[(
+            impl AsRef<[PublicKeyPackageReplacementRecord]>,
+            impl AsRef<[PublicKeyPackageBarrierRecord]>,
+        )],
+    ) -> StorageResult<()> {
+        if groups.iter().all(|(replacements, barriers)| {
+            replacements.as_ref().is_empty() && barriers.as_ref().is_empty()
+        }) {
+            return Ok(());
+        }
         retry_on_busy(|| {
             let mut conn = self.lock()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .storage()?;
-            let changed = tx.execute_cached(
-                    "INSERT INTO directory_key_package_replacements (
-                        account_id_hex, key_package_id, event_id_hex,
-                        event_created_at, observed_at
-                     )
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT(account_id_hex, key_package_id) DO UPDATE SET
-                        event_id_hex = excluded.event_id_hex,
-                        event_created_at = excluded.event_created_at,
-                        observed_at = CASE
-                            WHEN directory_key_package_replacements.event_id_hex = excluded.event_id_hex
-                            THEN directory_key_package_replacements.observed_at
-                            ELSE excluded.observed_at
-                        END
-                     WHERE excluded.event_created_at >
-                           directory_key_package_replacements.event_created_at
-                        OR (excluded.event_created_at =
-                            directory_key_package_replacements.event_created_at
-                            AND excluded.event_id_hex <
-                                directory_key_package_replacements.event_id_hex)",
-                    params![
-                        &record.account_id_hex,
-                        &record.key_package_id,
-                        &record.event_id_hex,
-                        u64_to_i64(record.event_created_at)?,
-                        u64_to_i64(record.observed_at)?,
-                    ],
-                )
-                .storage()?;
-            if changed != 0 {
-                bump_key_package_revision(&tx, &record.account_id_hex)?;
+            // Prune after each entry: eviction can change which row the
+            // next entry conflicts with, including on an exact replay.
+            for (replacements, barriers) in groups {
+                for record in replacements.as_ref() {
+                    write_key_package_replacement(&tx, record)?;
+                    prune_key_package_replacements(&tx)?;
+                    prune_key_package_barriers(&tx, unix_now_seconds_i64())?;
+                }
+                for record in barriers.as_ref() {
+                    if write_key_package_barrier(&tx, record)? {
+                        bump_key_package_revision(&tx, &record.account_id_hex)?;
+                    }
+                    prune_key_package_barriers(&tx, unix_now_seconds_i64())?;
+                }
             }
-            prune_key_package_replacements(&tx)?;
-            prune_key_package_barriers(&tx, unix_now_seconds_i64())?;
             tx.commit().storage()
         })
     }
@@ -425,17 +412,7 @@ impl SqliteSharedStorage {
         &self,
         record: &PublicKeyPackageBarrierRecord,
     ) -> StorageResult<()> {
-        retry_on_busy(|| {
-            let mut conn = self.lock()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .storage()?;
-            if write_key_package_barrier(&tx, record)? {
-                bump_key_package_revision(&tx, &record.account_id_hex)?;
-            }
-            prune_key_package_barriers(&tx, unix_now_seconds_i64())?;
-            tx.commit().storage()
-        })
+        self.put_key_package_evidence(&[(&[][..], std::slice::from_ref(record))])
     }
 
     pub fn public_key_package_barriers(
@@ -666,118 +643,54 @@ impl SqliteSharedStorage {
         query: &str,
         account_ids: &[String],
     ) -> StorageResult<Vec<SearchProfile>> {
-        // Evaluate profile validity and effective search rank inside SQL so
-        // malformed `profile_json` rows (invalid JSON, non-object JSON, or
-        // non-u64 `created_at`) degrade to identity-only rank *before*
-        // `WHERE search_rank < 18 ... LIMIT` applies.
-        let build_query = |inner_where: &str, outer_suffix: &str| {
-            format!(
-                "SELECT account_id_hex, npub, profile_json, created_at_token,
-                        search_rank, malformed_profile
-                 FROM (
-                     SELECT account_id_hex,
-                            npub,
-                            CASE WHEN profile_valid THEN profile_json ELSE NULL END AS profile_json,
-                            CASE WHEN profile_valid THEN created_at_token ELSE NULL END AS created_at_token,
-                            CASE WHEN profile_valid
-                                 THEN min(
-                                     marmot_search_rank(json_extract(profile_json, '$.name'), ?1) * 6,
-                                     marmot_search_rank(json_extract(profile_json, '$.nip05'), ?1) * 6 + 1,
-                                     marmot_search_rank(json_extract(profile_json, '$.display_name'), ?1) * 6 + 2,
-                                     marmot_search_rank(json_extract(profile_json, '$.about'), ?1) * 6 + 3,
-                                     identity_rank
-                                 )
-                                 ELSE identity_rank
-                            END AS search_rank,
-                            (profile_json IS NOT NULL AND NOT profile_valid) AS malformed_profile
-                     FROM (
-                         SELECT account_id_hex,
-                                npub,
-                                profile_json,
-                                created_at_token,
-                                (created_at_token IS NOT NULL
-                                 AND marmot_is_valid_u64(created_at_token)) AS profile_valid,
-                                identity_rank
-                         FROM (
-                             SELECT account_id_hex,
-                                    npub,
-                                    profile_json,
-                                    CASE
-                                        WHEN profile_json IS NULL THEN NULL
-                                        WHEN NOT json_valid(profile_json) THEN 'invalid'
-                                        WHEN json_type(profile_json) != 'object' THEN 'invalid'
-                                        ELSE COALESCE(profile_json -> '$.created_at', '0')
-                                    END AS created_at_token,
-                                    min(
-                                        marmot_search_rank(npub, ?1) * 6 + 4,
-                                        marmot_search_rank(account_id_hex, ?1) * 6 + 5
-                                    ) AS identity_rank
-                             FROM directory_users
-                             {inner_where}
-                         )
-                     )
-                 )
-                 {outer_suffix}"
-            )
-        };
         let conn = self.lock()?;
         let read_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(SearchProfile, bool)> {
-            let created_at = row
-                .get::<_, Option<String>>(3)?
-                .and_then(|value| value.parse::<u64>().ok());
-            let malformed = row.get::<_, i64>(5)? != 0;
+            let mut profile = PublicDirectoryProfileRecord {
+                account_id_hex: row.get(0)?,
+                npub: row.get(1)?,
+                profile_json: directory_search::profile_text(row.get_ref(2)?).map(str::to_owned),
+            };
+            let evaluated = directory_search::evaluate(
+                profile.profile_json.as_deref(),
+                &profile.npub,
+                &profile.account_id_hex,
+                query,
+            );
+            if evaluated.malformed {
+                profile.profile_json = None;
+            }
             Ok((
-                (
-                    PublicDirectoryProfileRecord {
-                        account_id_hex: row.get(0)?,
-                        npub: row.get(1)?,
-                        profile_json: row.get(2)?,
-                    },
-                    created_at,
-                    row.get(4)?,
-                ),
-                malformed,
+                (profile, evaluated.created_at, evaluated.rank),
+                evaluated.malformed,
             ))
         };
         let mut profiles = Vec::new();
         let mut malformed_profiles = 0usize;
         if account_ids.is_empty() {
-            let sql = build_query(
-                "",
-                &format!(
-                    "WHERE search_rank < 18
-                     ORDER BY account_id_hex LIMIT {PUBLIC_DIRECTORY_USERS_MAX}"
-                ),
-            );
-            let mut statement = conn.prepare_cached(&sql).storage()?;
-            let rows = statement.query_map([query], read_row).storage()?;
-            for row in rows {
+            let mut statement = conn.prepare_cached(directory_search::SCAN_SQL).storage()?;
+            for row in statement
+                .query_map(params![query, PUBLIC_DIRECTORY_USERS_MAX as i64], read_row)
+                .storage()?
+            {
                 let (profile, malformed) = row.storage()?;
-                if malformed {
-                    malformed_profiles += 1;
-                }
+                malformed_profiles += usize::from(malformed);
                 profiles.push(profile);
             }
         } else {
-            for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK - 1) {
+            for ids in account_ids.chunks(crate::SQLITE_BIND_PARAMETER_CHUNK) {
                 let placeholders = std::iter::repeat_n("?", ids.len())
                     .collect::<Vec<_>>()
                     .join(",");
-                let sql = build_query(&format!("WHERE account_id_hex IN ({placeholders})"), "");
+                let sql = format!(
+                    "SELECT account_id_hex, npub, profile_json FROM directory_users WHERE account_id_hex IN ({placeholders})"
+                );
                 let mut statement = conn.prepare_cached(&sql).storage()?;
-                let rows = statement
-                    .query_map(
-                        params_from_iter(
-                            std::iter::once(query).chain(ids.iter().map(String::as_str)),
-                        ),
-                        read_row,
-                    )
-                    .storage()?;
-                for row in rows {
+                for row in statement
+                    .query_map(params_from_iter(ids), read_row)
+                    .storage()?
+                {
                     let (profile, malformed) = row.storage()?;
-                    if malformed {
-                        malformed_profiles += 1;
-                    }
+                    malformed_profiles += usize::from(malformed);
                     profiles.push(profile);
                 }
             }
@@ -1116,6 +1029,41 @@ fn key_package_barrier_from_row(
     })
 }
 
+fn write_key_package_replacement(
+    tx: &Transaction<'_>,
+    record: &PublicKeyPackageReplacementRecord,
+) -> StorageResult<()> {
+    let changed = tx
+        .execute_cached(
+            "INSERT INTO directory_key_package_replacements (
+            account_id_hex, key_package_id, event_id_hex, event_created_at, observed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(account_id_hex, key_package_id) DO UPDATE SET
+            event_id_hex = excluded.event_id_hex,
+            event_created_at = excluded.event_created_at,
+            observed_at = CASE
+                WHEN directory_key_package_replacements.event_id_hex = excluded.event_id_hex
+                THEN directory_key_package_replacements.observed_at
+                ELSE excluded.observed_at
+            END
+         WHERE excluded.event_created_at > directory_key_package_replacements.event_created_at
+            OR (excluded.event_created_at = directory_key_package_replacements.event_created_at
+                AND excluded.event_id_hex < directory_key_package_replacements.event_id_hex)",
+            params![
+                &record.account_id_hex,
+                &record.key_package_id,
+                &record.event_id_hex,
+                u64_to_i64(record.event_created_at)?,
+                u64_to_i64(record.observed_at)?,
+            ],
+        )
+        .storage()?;
+    if changed != 0 {
+        bump_key_package_revision(tx, &record.account_id_hex)?;
+    }
+    Ok(())
+}
+
 fn write_key_package_barrier(
     tx: &Transaction<'_>,
     record: &PublicKeyPackageBarrierRecord,
@@ -1327,6 +1275,17 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
             .storage()?;
         }
     }
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS key_package_prune_watermarks (
+            account_id_hex TEXT PRIMARY KEY
+         ) WITHOUT ROWID;
+         DELETE FROM key_package_prune_watermarks;
+         INSERT INTO key_package_prune_watermarks
+         SELECT account_id_hex FROM public_key_package_eviction_watermarks
+         ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
+         LIMIT -1 OFFSET 1000;",
+    )
+    .storage()?;
     tx.execute_cached(
         "INSERT INTO public_key_package_eviction_fallback (
             id, event_id_hex, event_created_at, evicted_at, kind
@@ -1334,9 +1293,7 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
          SELECT 1, event_id_hex, event_created_at, evicted_at, kind
          FROM public_key_package_eviction_watermarks
          WHERE account_id_hex IN (
-            SELECT account_id_hex FROM public_key_package_eviction_watermarks
-            ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-            LIMIT -1 OFFSET 1000
+            SELECT account_id_hex FROM key_package_prune_watermarks
          )
          ORDER BY
             CASE WHEN kind = 'exact_deletion' THEN 0 ELSE 1 END,
@@ -1366,16 +1323,12 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
          SET evicted_at = MAX(evicted_at, COALESCE((
             SELECT MAX(evicted_at) FROM public_key_package_eviction_watermarks
             WHERE account_id_hex IN (
-                SELECT account_id_hex FROM public_key_package_eviction_watermarks
-                ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-                LIMIT -1 OFFSET 1000
+                SELECT account_id_hex FROM key_package_prune_watermarks
             )), 0))
          WHERE id = 1 AND EXISTS (
             SELECT 1 FROM public_key_package_eviction_watermarks
             WHERE account_id_hex IN (
-                SELECT account_id_hex FROM public_key_package_eviction_watermarks
-                ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-                LIMIT -1 OFFSET 1000
+                SELECT account_id_hex FROM key_package_prune_watermarks
             ))",
         [],
     )
@@ -1383,9 +1336,7 @@ fn prune_key_package_barriers(tx: &Transaction<'_>, now: i64) -> StorageResult<(
     tx.execute_cached(
         "DELETE FROM public_key_package_eviction_watermarks
          WHERE account_id_hex IN (
-            SELECT account_id_hex FROM public_key_package_eviction_watermarks
-            ORDER BY evicted_at DESC, event_created_at DESC, event_id_hex, account_id_hex
-            LIMIT -1 OFFSET 1000
+            SELECT account_id_hex FROM key_package_prune_watermarks
          )",
         [],
     )
@@ -1434,16 +1385,20 @@ mod tests {
         let ids = (1..=1000)
             .map(|id| format!("{id:064x}"))
             .collect::<Vec<_>>();
-        storage.lock().unwrap().trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let TraceEvent::Stmt(_, sql) = event
-                    && sql.starts_with("SELECT")
-                {
-                    SELECTS.set(SELECTS.get() + 1);
-                }
-            }),
-        );
+        storage
+            .lock()
+            .unwrap()
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("SELECT")
+                    {
+                        SELECTS.set(SELECTS.get() + 1);
+                    }
+                }),
+            )
+            .unwrap();
         for id in &ids {
             assert!(storage.public_directory_user(id).unwrap().is_some());
         }
@@ -1457,7 +1412,8 @@ mod tests {
         storage
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::empty(), None);
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
         let selected = storage.directory_profiles_for_ids(&ids[10..12]).unwrap();
         assert_eq!(selected.len(), 2);
         assert!(
@@ -1562,7 +1518,8 @@ mod tests {
         storage
             .lock()
             .unwrap()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(on_statement));
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(on_statement))
+            .unwrap();
     }
 
     fn directory_user(prefix: &str, follows: &[&str]) -> PublicDirectoryUserRecord {
@@ -2066,6 +2023,90 @@ mod tests {
             observed_at: index,
             kind: PublicKeyPackageBarrierKind::Replacement,
         }
+    }
+
+    #[test]
+    fn batch_prunes_before_replay() {
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let account = "aa".repeat(32);
+        let first = PublicKeyPackageBarrierRecord {
+            kind: PublicKeyPackageBarrierKind::Deletion,
+            deleted_event_id: Some("bb".repeat(32)),
+            observed_at: fresh_timestamp(0),
+            ..key_package_barrier(&account, 0)
+        };
+        {
+            let mut conn = storage.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            write_key_package_barrier(&tx, &first).unwrap();
+            for index in 1..500 {
+                write_key_package_barrier(
+                    &tx,
+                    &PublicKeyPackageBarrierRecord {
+                        observed_at: fresh_timestamp(index),
+                        ..key_package_barrier(&account, index)
+                    },
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let batch = [
+            PublicKeyPackageBarrierRecord {
+                observed_at: fresh_timestamp(500),
+                ..key_package_barrier(&account, 500)
+            },
+            PublicKeyPackageBarrierRecord {
+                observed_at: fresh_timestamp(501),
+                ..first.clone()
+            },
+        ];
+        storage
+            .put_key_package_evidence(&[(&[][..], batch.as_slice())])
+            .unwrap();
+        let snapshot = storage.key_package_evidence_snapshot(&account).unwrap();
+        assert!(snapshot.barriers.contains(&batch[1]));
+        assert!(
+            !snapshot
+                .barriers
+                .iter()
+                .any(|row| row.event_id_hex == format!("{:064x}", 1))
+        );
+        let watermark = snapshot.watermark.unwrap();
+        assert_eq!(watermark.kind, PublicKeyPackageBarrierKind::ExactDeletion);
+        assert_eq!(watermark.event_id_hex, first.event_id_hex);
+    }
+
+    #[test]
+    fn bad_batch_rolls_back() {
+        let storage = SqliteSharedStorage::in_memory().unwrap();
+        let first = "aa".repeat(32);
+        let second = "bb".repeat(32);
+        let replacement = PublicKeyPackageReplacementRecord {
+            account_id_hex: first.clone(),
+            key_package_id: "slot".into(),
+            event_id_hex: "cc".repeat(32),
+            event_created_at: fresh_timestamp(0),
+            observed_at: fresh_timestamp(0),
+        };
+        let invalid = PublicKeyPackageBarrierRecord {
+            event_created_at: u64::MAX,
+            ..key_package_barrier(&second, 0)
+        };
+        let before = [&first, &second]
+            .map(|account| storage.key_package_evidence_snapshot(account).unwrap());
+        assert!(matches!(
+            storage.put_key_package_evidence(&[
+                (std::slice::from_ref(&replacement), &[][..]),
+                (&[][..], std::slice::from_ref(&invalid)),
+            ]),
+            Err(StorageError::Serialization(detail)) if detail.contains("value does not fit in sqlite INTEGER")
+        ));
+        assert_eq!(
+            [&first, &second]
+                .map(|account| storage.key_package_evidence_snapshot(account).unwrap()),
+            before
+        );
     }
 
     #[test]

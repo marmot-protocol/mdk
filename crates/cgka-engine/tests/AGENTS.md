@@ -21,11 +21,13 @@ To accept new snapshot shapes after a deliberate change:
 cargo insta review
 ```
 
-## Tier 2 — Engine integration tests (this directory)
+## Tier 2 — Engine integration tests (3 binaries)
+
+Consolidated into 3 integration harnesses: `engine/main.rs` (21 modules sharing `support/mod.rs`), standalone `convergence_policy_pin.rs` (non-`test-policy-overrides` pin), and standalone `crash_recovery_sqlite.rs` (`test-crash-hooks` + `debug_assertions`, `current_exe()`, `engine-recovery` nextest group).
 
 **What they prove:** real OpenMLS-backed engine behavior across one or more engine instances using a pass-through
 `MockPeeler`. Most files use in-memory `Engine<SqliteAccountStorage>` opened with `in_memory_for_test()`, which skips
-SQLCipher's per-allocation memory locking; `sqlite_storage.rs` keeps the encrypted file-backed backend on the same rail.
+SQLCipher's per-allocation memory locking; `engine/sqlite_storage.rs` keeps the encrypted file-backed backend on the same rail.
 
 Snapshot-guard source policy is defined in [`../src/snapshot_guard.rs`](../src/snapshot_guard.rs): `Drop` releases
 after a failed restore unless a committing window had rewound, which keeps the snapshot for the next open (mdk#3272), or
@@ -36,17 +38,17 @@ which keeps it the same way (mdk#3278).
 production does not have: a real transport seals a group message under the sender's current-epoch exporter secret and
 carries no epoch hint, so a device that never entered that epoch state reads opaque bytes. Tests whose subject is
 *what a device can see* must opt into `support::epoch_sealed_peeler::EpochSealedPeeler`, which models that sealing
-(`tests/epoch_sealed_transport.rs` owns the resulting behaviors). Reach for it whenever a scenario turns on branch- or
+(`tests/engine/epoch_sealed_transport.rs` owns the resulting behaviors). Reach for it whenever a scenario turns on branch- or
 epoch-scoped readability; `MockPeeler` stays right for everything else.
 
 **Account inbox.** The engine never seals or unseals Welcomes; the session does (mdk#3498). Tests stand in for it with
 `support::raw_inbox`: `seal_and_bind` a sender's `OutboundWelcome`s where a test first delivers, joins or reads the
 id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSealed` delivery with `raw_unseal`.
 
-- **File:** `scaffold.rs`
+- **File:** `engine/scaffold.rs`
   - **Owns:** `EngineBuilder` validation and empty-engine behavior
 
-- **File:** `group_creation.rs`
+- **File:** `engine/group_creation.rs`
   - **Owns:** Fresh KeyPackage, create, join welcome, confirm; cancelled founding creation
     in both profiles restores independently read encrypted MLS rows before reopen/retry; a late second Welcome-write
     failure cleans group/message/route rows in both profiles and permits same-engine retry and recipient joins; creator component admission,
@@ -57,12 +59,12 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   a real second-Welcome write fault preserves the original durable mapping and genuine peer traffic, including after
   encrypted reopen.
 
-- **File:** `ingest.rs`
+- **File:** `engine/ingest.rs`
   - **Owns:** Every `StaleReason` variant; send(AppMessage) round-trip, exact buffered-malformed retirement, and
     encrypted own-echo persistence. The pure canonical-disposition/public-outcome mapper is pinned in
     `../src/message_processor/ingest.rs::tests`
 
-- **File:** `invite_leave.rs`
+- **File:** `engine/invite_leave.rs`
   - **Owns:** Invite, MIP-03 SelfRemove auto-commit, auto-publish confirm/fail
     and preservation of the earlier peer-Leave deadline after an unrelated pending self-update fails publication.
 
@@ -73,33 +75,33 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   delivery leaves the same Welcome joinable (mdk#3514): `WelcomeSeals::unseal` surfaces the sender and time a gift
   wrap authenticates for the deliveries a test seals with `WelcomeSeals`, and nothing for any other.
 
-- **File:** `invite_leave/admin_leave.rs`
+- **File:** `engine/invite_leave/admin_leave.rs`
   - **Owns:** `StepDownAndLeave`: an admin's leave request is durable before anything is published and the re-drive
     stages its step-down, then its SelfRemove; a refused step-down is staged again; the last active admin is refused
     with nothing recorded; a member's call is a plain Leave; a pass that selects a branch blocking the leave schedules
-    its re-drive. The rest of the re-drive across branches stays in `invite_leave.rs` and marmot-app's
+    its re-drive. The rest of the re-drive across branches stays in `engine/invite_leave.rs` and marmot-app's
     `rival_branch_leave`.
 
-- **File:** `invite_leave/recovery_batch.rs`
+- **File:** `engine/invite_leave/recovery_batch.rs`
   - **Owns:** Atomic native recovery for two and 32 distinct recipients, exact artifacts and pending references
     through encrypted reopen, ACK-gated Welcome release, recipient authenticators, and malformed recovery-artifact
-    quarantine. Source/authority/refusal cases remain in `invite_leave.rs`; crash ownership remains in
+    quarantine. Source/authority/refusal cases remain in `engine/invite_leave.rs`; crash ownership remains in
     `crash_recovery_sqlite.rs`.
 
-- **File:** `capabilities.rs`
+- **File:** `engine/capabilities.rs`
   - **Owns:** `feature_status` and `upgradeable_capabilities` read from every leaf (several devices per account
     included), KeyPackage-based `constructable_capabilities`, capability matrix. Pure OpenMLS carrier codecs live in
     `../src/wire_format/tests/application_data_wire.rs`
 
-- **File:** `capabilities/leaf_advertisement.rs`
+- **File:** `engine/capabilities/leaf_advertisement.rs`
   - **Owns:** Own-leaf re-advertisement on self-update (peer acceptance), and staleness reported only while a refresh
     would change the leaf
 
-- **File:** `fork_detection.rs`
+- **File:** `engine/fork_detection.rs`
   - **Owns:** Same-epoch fork resolution through the unified distributed-convergence route (committer, observer,
     and restarted-committer shapes) plus the missing-anchor fail-closed halt
 
-- **File:** `deferred_peel_lifecycle.rs`
+- **File:** `engine/deferred_peel_lifecycle.rs` (test-policy builds only)
   - **Owns:** Durable deferred retry lifecycles, generation barriers, capacity limits, live historical-context reuse and invalidation,
     foreground budgets, and background work/time budgets with restart and eventual-completion checks. The time
     budget runs out on a manual monotonic clock that each peel moves forward (`EngineBuilder::monotonic_clock`,
@@ -118,30 +120,30 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   then apply and deliver the same input exactly once after healing. Its frozen-clock rebase changes only the
   incarnation id; moving-clock residence rebasing stays with the existing residence/restart owner.
 
-- **File:** `distributed_convergence.rs`
+- **File:** `engine/distributed_convergence.rs`
   - **Owns:** Stored-message convergence, stale classification, retained-anchor behavior, and the canonical
     application handoff after catch-up (horizon boundary, restart, bounded turns, and independent send gate).
     Also frozen admission role/source integrity through public advance, superseded own-removal recovery (remaining
     targets or already satisfied), and fresh-material reinvite recovery across real forks, paced lookup, admin grants,
     and genuine replacement-Welcome offers.
 
-- **File:** `distributed_convergence/historical_application_sender.rs`
+- **File:** `engine/distributed_convergence/historical_application_sender.rs`
   - **Owns:** Source-epoch application attribution after removal, replacement leaf reuse, and rejoin; direct
     ingestion and buffered replay after restart, duplicate suppression, and forged replacement-author rejection.
 
-- **File:** `distributed_convergence/delivered_witnesses.rs`
+- **File:** `engine/distributed_convergence/delivered_witnesses.rs`
   - **Owns:** Which delivered applications a convergence pass holds (mdk#2330): inert ones at or below the witness
     floor are left out, a lower-epoch rival admitted mid-pass takes them back, a pending application keeps its
     epoch's delivered ones for its sender's receive ratchet, and SQLite's content-filtered listing leaves out exactly
     what the engine's own projection of real messages would.
 
-- **File:** `distributed_convergence/phantom_own_commit_branch.rs`
+- **File:** `engine/distributed_convergence/phantom_own_commit_branch.rs`
   - **Owns:** An own-commit checkpoint never restores after a sibling of the parent it was built on (mdk#2657): a
     parked own commit and the canonical rival at its epoch yield one branch per tip commit, and a pass whose tie
     would pick the phantom still applies on its first attempt. Also an ignored measurement of host advances and
     wall time to the first delivered message over a widened group.
 
-- **File:** `distributed_convergence/queued_send_order.rs`
+- **File:** `engine/distributed_convergence/queued_send_order.rs`
   - **Owns:** A send made once the group settles, while sends queued during convergence still wait for the drain,
     is queued behind them, so the sender's generations follow its send order and a member reading the history in
     `created_at` order decrypts every message (mdk#2842). Each other intent kind keeps that order behind a queued
@@ -156,17 +158,17 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   `queued_send_order::a_leave_behind_a_queued_message_goes_out_after_it` also owns the Leaving gate that closes
   within one drain: the prepared App/Leave prefix returns while a later accepted app stays queued.
 
-- **File:** `distributed_convergence/refused_queued_intents.rs`
+- **File:** `engine/distributed_convergence/refused_queued_intents.rs`
   - **Owns:** A queued admin change the settled state refuses (the sender was demoted while it waited) is retired and
     announced as `GroupEvent::QueuedIntentRefused` for each admin intent kind, the work queued behind it still drains,
-    and no later drain prepares it again (mdk#2694). The storage-held counterpart lives in `record_write_atomicity.rs`.
+    and no later drain prepares it again (mdk#2694). The storage-held counterpart lives in `engine/record_write_atomicity.rs`.
     A retired kind-1200 agent stream start queued before an upgrade is retired the same way, never published.
 
-- **File:** `distributed_convergence/encrypted_media_source_secret.rs`
+- **File:** `engine/distributed_convergence/encrypted_media_source_secret.rs`
   - **Owns:** A replayed media application carries its source-epoch encrypted-media secret on `MessageReceived`
     even when the same pass advances past the anchor horizon and prunes that epoch's retained anchor.
 
-- **File:** `distributed_convergence/replay_source_epoch_retention.rs`
+- **File:** `engine/distributed_convergence/replay_source_epoch_retention.rs`
   - **Owns:** Delayed and replayed applications pin disappearing-message retention from their authenticated
     source epoch across in-pass commits, canonical applies (including `!has_new_commits`), standalone replay, and
     background application drain, and emit `retention: None` when the historical source anchor is pruned (mdk#2419).
@@ -176,25 +178,25 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     `just test-convergence-policy-pin` without `test-policy-overrides`; the broader integration
     matrix enables that feature explicitly for settlement/rewind fixtures.
 
-- **File:** `mip03_guards.rs`
+- **File:** `engine/mip03_guards.rs`
   - **Owns:** Ordinary commit/proposal admission and admin policy guards, own SelfRemove echo filtering,
     admin-not-last and admin-self-remove. Direct target-side auto-committer decision proof remains a gap.
 
-- **File:** `publish_lifecycle.rs`
+- **File:** `engine/publish_lifecycle.rs`
   - **Owns:** Explicit publish-before-apply lifecycle for local group evolution
     Its `late_descriptor` module owns failed SelfUpdate Prepared and final Disband request writes: complete sent/native/protocol rollback, encrypted reopen, and real preparation/confirmation retry (mdk#3170).
     Its `change_not_delivered` module owns which direct rollbacks are recorded (mdk#2332): a host change on a later
     pass is recorded and announced, the staging pass and an automatic commit are not, and a record outlives a later
     confirmed commit until deleted. The queued-intent record and its atomicity with the retirement belong to
-    `record_write_atomicity.rs`.
+    `engine/record_write_atomicity.rs`.
 
-- **File:** `pending_commit_recovery.rs`
+- **File:** `engine/pending_commit_recovery.rs`
   - **Owns:** Crash-during-publish recovery at session open — `hydrate_all_stored_groups` detects a surviving
     `PendingCommit`, clears it, and surfaces `GroupEvent::PendingCommitRecovered` (mdk#150). Its `recovery_mirror`
     module owns rollback and retry after the corrected mirror write fails, keeping the complete staged Welcome,
     pending MLS state and group record in one durable unit (mdk#2422).
 
-- **File:** `record_write_atomicity.rs`
+- **File:** `engine/record_write_atomicity.rs`
   - **Owns:** Group-projection atomicity under injected record write failures (mdk#333, mdk#794), one test per
     seam that projects the record. Ordinary Current-profile Invite and member removal own rollback of staged
     Commit/content-marker and applicable Welcome artifacts on a late group-projection failure, with independent
@@ -221,7 +223,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     `Retryable` write after a peeler fault retaining the row and its charged account capacity;
     `deferred_release_keeps_refusal_when_group_lookup_is_unavailable` owns an unavailable group lookup preserving
     the release refusal while freeing the row (mdk#3176, mdk#3179). Normal old-copy release stays in
-    `epoch_sealed_transport.rs`, and eventual peeler-fault recovery stays in `deferred_peel_lifecycle.rs`.
+    `engine/epoch_sealed_transport.rs`, and eventual peeler-fault recovery stays in `engine/deferred_peel_lifecycle.rs`.
     `record_write_atomicity/convergence_pass_retry.rs`: a
     frozen batch whose apply keeps failing backs off and parks after its budget, reopens on a commit or a
     current-epoch proposal it does not hold, including one a direct-path peel rewrote into an older row, but not on
@@ -247,11 +249,11 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   `deferred_account_reconstruction_retries_after_partial_scan_failure` owns a late account-usage read failure:
   a healed same-engine retry rebuilds the complete byte total and refuses overflow without changing retained rows.
 
-- **File:** `apply_history_cost.rs`
+- **File:** `engine/apply_history_cost.rs`
   - **Owns:** Ignored regression benchmark for canonical-apply cost against stored message history (mdk#2326). Run in
     release with `--ignored --nocapture`; it reports timings and never asserts a threshold
 
-- **File:** `hydration_quarantine.rs`
+- **File:** `engine/hydration_quarantine.rs`
   - **Owns:** Group hydration-quarantine path — `GroupHydrationQuarantineReason` classification on session open.
     `hydration_recovers_interrupted_candidate_branch_probe` preserves the recovery image and live work when restore is
     refused; `hydration_recovers_the_outermost_of_two_nested_interrupted_guards` refuses outer restoration when nested
@@ -273,7 +275,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   leaves the group live. The same owner coordinates a foreign writer through SQLite's busy handler, then checks
   that replacing an anchor invalidates the warmed context. Nontracking backends keep committing peels.
 
-- **File:** `two_phase_hydration.rs`
+- **File:** `engine/two_phase_hydration.rs`
   - **Owns:** mdk#1161 two-phase hydration — cheap-pass seeding vs `GroupNotHydrated` gating, `ensure_hydrated`
     promotion and quarantine parity, cheap-pass idempotency, durable transport-route seeding, the bounded ingest
     route backfill (missing and stale-stamped route sets), eager full hydration of unrecoverable groups, and
@@ -281,10 +283,27 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     owns the per-message four-group bound; `failed_route_backfill_retries_after_group_context_is_repaired` owns
     an unsuccessful native route probe remaining eligible after encrypted context repair on the same engine (mdk#3187)
 
-- **File:** `sqlite_storage.rs`
+- **File:** `engine/sqlite_storage.rs`
   - **Owns:** SQLCipher-backed `Engine<SqliteAccountStorage>` create + confirm smoke, sender-ratchet migration,
     history-key continuity, safe-export source/puncture persistence, local-forget atomicity and restart behavior, and
     a re-join offer left out on a failed MLS load, which `rejoin_offers` reports as an incomplete listing
+
+- **File:** `engine/supplied_ratchet_tree.rs`
+  - **Owns:** Supplied ratchet tree Welcome joins (marmot-protocol/mdk#3516 Rules `R1`, `R3`, `R4`): direct join,
+    unsealed ingest, and audited-context ingest with a caller-supplied TLS `RatchetTreeIn`, keeping outbound Welcomes
+    inline (`use_ratchet_tree_extension(true)`), strict single-source enforcement (refusing dual sources and neither
+    source without consuming the KeyPackage or marking `WelcomeContentId`), OpenMLS integrity verification across
+    malformed/truncated/trailing/wrong-epoch/unrelated-group/tampered trees, local-reset date and sender isolation,
+    SQLite rollback of non-last-resort private KeyPackages on sibling Welcome refusals, and tree-less rejoin consent
+    and trusted-removal retry.
+
+- **File:** `engine/pq_provider_kats.rs`
+  - **Owns:** Cross-provider PQ known-answer tests (`openmls_libcrux_crypto` vs `openmls_rust_crypto` across HPKE
+    `X-Wing`/`ML-KEM-768`/`ML-KEM-1024`, `ML-DSA-44/65/87`, and MLS Welcome/Commit/Application round-trips on
+    `0x0052`/`0x0051`/`0x0907`), the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
+    strict production `0x0001` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
+    `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds while normal production builds
+    of `cgka-engine` and `marmot-uniffi` exclude it)
 
 - **File:** `crash_recovery_sqlite.rs`
   - **Owns:** Debug-feature-gated subprocess-kill coverage at retained-anchor rewind and historical-apply transaction
@@ -302,10 +321,10 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     120 s (`MDK_CGKA_CRASH_READY_TIMEOUT_SECS` overrides). Keep child fixture peers on the migrated in-memory template
     so setup cost does not eat that bound on loaded CI runners.
 
-- **File:** `update_group_data.rs`
+- **File:** `engine/update_group_data.rs`
   - **Owns:** Group profile `AppDataUpdate` commits and convergence-side Marmot record refresh
 
-- **File:** `account_devices.rs`
+- **File:** `engine/account_devices.rs`
   - **Owns:** The `marmot.group.account-devices.v1` (0x800d) rules in groups that require it: no data, support, the
     per-account leaf limit, never un-require, and Welcome acceptance. Each rule is checked by the committer, by replay
     of a raw OpenMLS commit, at ingest for standalone proposals, and by the joiner of a raw OpenMLS Welcome, which
@@ -316,22 +335,22 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     refuses protocol ids the engine does not implement. Its `found_group(.., false, ..)` founds with a member that
     does not advertise 0x800d and then removes it, because creation requires 0x800d whenever every founder advertises
     it. The stored history-key suite refusal is also here: both public reads reject the actual mismatched stored key
-    without replacing it. Valid encrypted history-key continuity remains in `sqlite_storage.rs`.
+    without replacing it. Valid encrypted history-key continuity remains in `engine/sqlite_storage.rs`.
 
-- **File:** `account_devices/creation.rs`
+- **File:** `engine/account_devices/creation.rs`
   - **Owns:** Creating a group (mdk#2628 item 2.3): the founding state requires 0x800d exactly when the creator's leaf
     and every founding KeyPackage advertise it, without the host asking; a founding Add over the leaf limit is refused
     with no group, Welcome or event left; invitees join the requiring group, a non-admin member then adds and removes
     its own devices, and a device that does not advertise 0x800d cannot be added later, from both sides.
 
-- **File:** `account_devices/activation.rs`
+- **File:** `engine/account_devices/activation.rs`
   - **Owns:** Turning account-devices on in an existing group (mdk#2628 item 2.4), `EnableAccountDevices`: an admin's
     Commit that every member accepts; each refusal (not an admin, already required, a leaf without support or with data
     under the id, an account over the leaf limit) comes before staging with the same aggregate reason the eligibility
     read gives; a stray GroupContext entry is removed; a pending standalone Add of a device without support stays out
-    of the Commit. The legacy refusal is in `account_devices.rs`'s legacy test.
+    of the Commit. The legacy refusal is in `engine/account_devices.rs`'s legacy test.
 
-- **File:** `account_devices/device_roster.rs` (test-policy builds only)
+- **File:** `engine/account_devices/device_roster.rs`
   - **Owns:** `marmot.account.device-roster.v1` (0x800e, mdk#2628 item 3.1): a device group holds its roster from
     creation; a roster update is a diff every member applies to the parent's roster, and a committer that writes the
     update's bytes as the state is dropped; the roster's own invariants, one tag signature key per device included; every leaf is one
@@ -342,11 +361,11 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     entry is untouched (`DeviceEntryChanged`). An account entry replacement (`ReplaceAccountEntry`, 4.4a) holds to
     the same rules for the account entry (`AccountEntryChanged`), and a send of one is refused rather than queued
     while the group settles or behind a queued intent (`AccountEntryUnsettled`). The
-    `Parts::app_data_state` override in `account_devices.rs` lets a crafted Commit write resulting bytes of its own.
+    `Parts::app_data_state` override in `engine/account_devices.rs` lets a crafted Commit write resulting bytes of its own.
     Its `device_roster/replay_backend.rs` child owns apply-only departure-record backend classification, complete native/protocol
     rollback with explicit pass retry progress, and encrypted reopen with the same retained Commit (#3171).
 
-- **File:** `account_devices/link_device.rs` (test-policy builds only)
+- **File:** `engine/account_devices/link_device.rs`
   - **Owns:** The link Commit (mdk#2628 item 3.3b), `LinkDevice`: one privileged admin Commit that adds the linked
     device and sets its roster entry, accepted by every member, with the device joining through its Welcome. Each
     refusal leaves the group as it was: not a device group, another account's KeyPackage, a device already in the
@@ -365,9 +384,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   `account_devices/staging_atomicity.rs` owns late LinkDevice, AddOwnAccountDevices and UnlinkDevice projection
   faults before a pending ref is exposed: real SQLCipher faults after outbound staging, complete independent prior
   rows restored, physical failure/success reopens, same-KeyPackage retry with actual transport/sibling joins for
-  additions and an accepted removal for Unlink (mdk#3106, mdk#3127). It runs in policy-test builds.
+  additions and an accepted removal for Unlink (mdk#3106, mdk#3127).
 
-- **File:** `account_devices/device_group_welcome.rs` (test-policy builds only)
+- **File:** `engine/account_devices/device_group_welcome.rs`
   - **Owns:** Which Welcome a new device joins its device group through (mdk#2628 D28, D30): only the one a stored
     expectation names, from the existing device's leaf and before the wait ends, which the join consumes. A
     device-group Welcome no link expects, a forged one from another leaf, a chat Welcome under the reserved id, and a
@@ -376,7 +395,7 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     fact, not a protocol rule, mdk#2628 D33), which lets a first link's Confirm name the creator's key before the
     group exists.
 
-- **File:** `account_devices/device_tag.rs` (test-policy builds only)
+- **File:** `engine/account_devices/device_tag.rs`
   - **Owns:** `marmot.member.device-tag.v1` (0x800f, mdk#2628 item 3.1d) through the engine: a member leaf whose tag
     verifies under a roster device's key reads as that device, in the current tree only, or, read at an epoch, in the
     tree of that epoch (a past one from its own retained anchor, writing nothing; one with no anchor reads nothing); a
@@ -393,19 +412,19 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     current. The remembered-key query reads the actual current LeafNode, with untagged, wrong-slot and wrong-key
     controls. The tag crypto and the spec vector are unit-tested in `src/device_tag.rs`.
 
-- **File:** `account_devices/private_key_packages.rs`
+- **File:** `engine/account_devices/private_key_packages.rs`
   - **Owns:** Private KeyPackages (mdk#2628 item 3.4b) through the engine: issued ones keep their keys in the same
     transaction as their records and stay out of the KeyPackage inventory; a request stops earlier records counting
     without deleting their keys, is answered once, and past the per-sibling cap is answered with the newest ones handed over again (D42); records that no longer
     advertise this client's capabilities stop counting; an ordinary Welcome never consumes one; and a hand-off keeps
-    only KeyPackages tagged as its sender's slot (D33; the tagged case runs in test-policy builds only). A sibling
+    only KeyPackages tagged as its sender's slot (D33). A sibling
     Welcome (3.5b) consumes only the private KeyPackage it names, issued to its sender, and one back into a chat still
     held active is held, writing nothing, until that copy reads removed or unrecoverable. One carried no later than a
     local forget is refused for that carrier alone, so the same Welcome in a later carrier joins.
     Failed private issuance is checked with a real second-insertion SQLCipher fault after earlier stock and bundle
     writes, complete independent rows, two physical encrypted reopens and a healed retry. Keep those boundaries.
 
-- **File:** `account_devices/send_intents.rs`
+- **File:** `engine/account_devices/send_intents.rs`
   - **Owns:** The same-account send intents (mdk#2628 item 2.1e), `AddOwnAccountDevices` and
     `RemoveOwnAccountDevices`: the committer's Commit is classified same-account, stamped `ordinary`, carries its
     proposals by value and leaves the proposal store alone; each refusal publishes and changes nothing; every member
@@ -414,10 +433,9 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     never a self-update or a Leave, and only while the group requires 0x800d. A refused queued same-account Add is
     retired and announced exactly once without blocking the self-update behind it; this queue-progress proof does
     not pin which validation layer refused it. Same-account leaf-limit refusal with a valid tagged sender and private
-    KeyPackage is owned by `sibling_welcomes.rs`. A successful Add needs the device roster, so those tests run in
-    test-policy builds only.
+    KeyPackage is owned by `sibling_welcomes.rs`.
 
-- **File:** `account_devices/sibling_welcomes.rs` (test-policy builds only)
+- **File:** `engine/account_devices/sibling_welcomes.rs`
   - **Owns:** The sibling Welcome a same-account Add owes (mdk#2628 3.5b-2): owed only once its Commit confirms, and
     failed by a rollback or a restart before it; one carrier at a time, and only that carrier delivers or fails it; owed
     no more once its KeyPackage expires or its chat is disbanded; every refusal (a published KeyPackage, this device's
@@ -442,14 +460,14 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
   The engine cases also pin the carried list's exact row/carrier and Ready/Held/Withdrawn visibility across
   reconstruction. App effects dispatch remains in the app's held-carrier journey.
 
-- **File:** `account_devices/tagged_siblings.rs` (test-policy builds only)
+- **File:** `engine/account_devices/tagged_siblings.rs`
   - **Owns:** No tests. Its fixtures (`tagged_devices`, `tag_devices`, `found_routed_group`,
-    `found_group_routed_with`, `handed`, `assert_joins_from`) are how the gated same-account tests in
+    `found_group_routed_with`, `handed`, `assert_joins_from`) are how the same-account tests in
     `sibling_welcomes.rs`, `send_intents.rs`, `creation.rs` and `device_tag.rs` add a sibling: tagged devices, a chat
     that names relays, optionally with further leaves of an account, and a join through the sibling Welcome the Add
     owes.
 
-- **File:** `epoch_sealed_transport.rs`
+- **File:** `engine/epoch_sealed_transport.rs`
   - **Owns:** Engine behavior under production transport visibility via `support::epoch_sealed_peeler` — the sealing
     model's own semantics, the fork shapes that only appear when post-fork traffic on an unadopted branch is
     unreadable, and `Group::local_copy_welcome_created_at`: the join-time clamp, and the quiet release of a deferred
@@ -457,14 +475,14 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
     `TransportObjectResourceRefused` announcement) while unopenable traffic from an epoch ahead keeps its deferred
     retry. The predicate's own margin is a `cgka-traits` unit test
 
-- **File:** `audit_log.rs`
+- **File:** `engine/audit_log.rs`
   - **Owns:** Append-only forensic audit log wiring — recorder install, JSONL round-trip, and
     the in-flight operation context: a send or group creation dropped mid-await leaves no context for later rows.
     `ignored_replays_record_only_their_outcome` owns the inbound row set: a duplicate or own-echo replay writes only
     its `ingest_outcome`, with the delivery's transport context, while a processed message keeps
     `transport_received` → `ingest_entry` → `ingest_outcome` (mdk#3300). The app path's single row per replay is
     marmot-app's `ignored_relay_replays_add_only_their_outcome_row`.
-    Default construction with successful wrong-recipient ingest belongs in `ingest.rs`
+    Default construction with successful wrong-recipient ingest belongs in `engine/ingest.rs`
 
 `record_write_atomicity/application_receive_retry.rs` also owns committed stored-message audit evidence: real
 receive-output and second sent-row failures leave no state transition in the actual V5 log, retry/reopen retain
@@ -497,11 +515,11 @@ change claims a lifecycle speedup.
 
 **Where:** `crates/cgka-conformance-simulator/tests/`. Multi-client convergence under a deterministic in-memory bus.
 File map: [`../../cgka-conformance-simulator/tests/AGENTS.md`](../../cgka-conformance-simulator/tests/AGENTS.md).
-Core files: `canonical_scenarios.rs` (scripted + portable scenarios, `ScenarioSpec`, vector fixtures, scheduled
-faults), `proptest_invariants.rs` (property tests), `canonicalization_contract.rs`, `candidate_state_graph.rs`.
+Core files: `simulator/canonical_scenarios.rs` (scripted + portable scenarios, `ScenarioSpec`, vector fixtures, scheduled
+faults), `proptest_invariants.rs` (property tests), `simulator/canonicalization_contract.rs`, `simulator/candidate_state_graph.rs`.
 
 ```sh
-cargo test -p cgka-conformance-simulator --test <file>   # the file you changed
+cargo test -p cgka-conformance-simulator --test <harness> [<module>::]  # the harness/module you changed
 just simulator-smoke                                     # PR-lane selection
 ```
 
@@ -516,14 +534,14 @@ the dependents' tests. Run `cargo test --workspace` locally only when asked.
 
 - New `EpochState` transition → unit test in `crates/traits/src/engine_state.rs::tests` first; add an integration test
   only if the engine is involved in the transition.
-- New `StaleReason` variant → add a case to `tests/ingest.rs` and a dedicated assertion that the typed variant fires.
+- New `StaleReason` variant → add a case to `tests/engine/ingest.rs` and a dedicated assertion that the typed variant fires.
   A variant a scenario can only reach under a real transport's epoch sealing belongs in
-  `tests/epoch_sealed_transport.rs` instead, because the pass-through `MockPeeler` peels everything.
-- New capability requirement type → extend `tests/capabilities.rs` and the simulator capability property so fixed
+  `tests/engine/epoch_sealed_transport.rs` instead, because the pass-through `MockPeeler` peels everything.
+- New capability requirement type → extend `tests/engine/capabilities.rs` and the simulator capability property so fixed
   examples and generated matrices agree.
-- New MIP-03 rule → add to `tests/mip03_guards.rs`. These tests assert at the engine boundary, not via the harness.
+- New MIP-03 rule → add to `tests/engine/mip03_guards.rs`. These tests assert at the engine boundary, not via the harness.
 - Multi-client convergence question → harness scenario in
-  `crates/cgka-conformance-simulator/tests/canonical_scenarios.rs`. If it should hold for _any_ sequence of intents,
+  `crates/cgka-conformance-simulator/tests/simulator/canonical_scenarios.rs`. If it should hold for _any_ sequence of intents,
   encode as a proptest in `proptest_invariants.rs`.
 - Cross-implementation or reportable scenario → prefer `ScenarioSpec` / JSON fixtures in
   `crates/cgka-conformance-simulator/vectors/`, and use `cgka-conformance-simulator-report` for generated report
