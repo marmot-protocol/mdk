@@ -13074,12 +13074,74 @@ fn legacy_plaintext_directory_cache_keeps_file_when_migration_fails() {
     assert!(app.migrate_legacy_directory_cache_once(&[]).is_err());
     assert!(legacy_path.exists());
     assert!(
-        !*app
-            .inner
+        !app.inner
             .legacy_directory_cache_checked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .load(std::sync::atomic::Ordering::Acquire)
     );
+}
+
+#[test]
+fn future_dated_directory_cache_cleanup_latches_per_app_and_preserves_cross_app_serialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    let alice = home.create_account("alice").unwrap();
+    let bob = home.create_account("bob").unwrap();
+
+    // Seed stale pre-cleanup cache files for both accounts before opening `MarmotApp`.
+    let app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    let stale_contact = format!("{:064x}", 51);
+    for account in [&alice, &bob] {
+        let cache = DirectoryCache::open(
+            app.directory_cache_path(&account.label),
+            &storage_sqlite::SqlCipherKey::raw([0x41; 32]),
+        )
+        .unwrap();
+        cache
+            .put(&test_directory_record(&stale_contact, "Stale", 1))
+            .unwrap();
+        drop(cache);
+    }
+
+    // First `directory_caches()` cleans pre-existing caches across accounts and writes the marker.
+    let marker = dir.path().join(DIRECTORY_FUTURE_CREATED_AT_CLEANUP_MARKER);
+    let opened = app.directory_caches().unwrap();
+    assert_eq!(opened.len(), 2);
+    assert!(marker.exists());
+    for cache in &opened {
+        assert!(cache.entry(&stale_contact).unwrap().is_none());
+    }
+
+    // Seed a post-cleanup entry for `alice` and remove the marker: the latched `MarmotApp`
+    // (and its clones) must not re-run filesystem cleanup or recreate the marker on later opens.
+    let live_contact = format!("{:064x}", 52);
+    app.directory_cache_for_account(&alice)
+        .unwrap()
+        .put(&test_directory_record(&live_contact, "Live", 2))
+        .unwrap();
+    drop(opened);
+    fs::remove_file(&marker).unwrap();
+
+    assert_eq!(app.directory_caches().unwrap().len(), 2);
+    assert_eq!(app.clone().directory_caches().unwrap().len(), 2);
+    let reopened = app.directory_cache_for_account(&alice).unwrap();
+    assert_eq!(
+        reopened
+            .entry(&live_contact)
+            .unwrap()
+            .and_then(|entry| entry.profile)
+            .and_then(|profile| profile.name)
+            .as_deref(),
+        Some("Live")
+    );
+    assert!(!marker.exists());
+
+    // Close `app`'s open SQLite handles before an independent `MarmotApp` unlinks and recreates
+    // caches under the process-wide `CLEANUP` mutex (mdk#3895).
+    drop(reopened);
+    app.close_storage().unwrap();
+    let second_app = MarmotApp::with_relay(dir.path(), "wss://relay.example");
+    assert_eq!(second_app.directory_caches().unwrap().len(), 2);
+    assert!(marker.exists());
 }
 
 #[test]

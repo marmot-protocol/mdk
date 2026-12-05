@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +52,98 @@ const MAX_PENDING_CREDENTIAL_CLEANUP_BYTES: u64 = 16 * 1024;
 
 /// Disambiguates concurrent tombstone names within a single process.
 static TOMBSTONE_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Bumped whenever an `AccountHome` instance mutates `accounts/` or `account.json`
+/// so independent `AccountHome` handles in the same process never serve stale
+/// cached listings even within the same filesystem timestamp tick.
+static ACCOUNT_HOME_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, PartialEq, Eq)]
+struct FsMetadataFingerprint {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    nlink: u64,
+    #[cfg(windows)]
+    file_attributes: u32,
+    #[cfg(windows)]
+    creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+}
+
+impl FsMetadataFingerprint {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+            #[cfg(unix)]
+            nlink: meta.nlink(),
+            #[cfg(windows)]
+            file_attributes: meta.file_attributes(),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+            #[cfg(windows)]
+            last_write_time: meta.last_write_time(),
+        }
+    }
+}
+
+fn is_missing_metadata_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn path_fingerprint_matches(path: &Path, expected: &Option<FsMetadataFingerprint>) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => expected
+            .as_ref()
+            .is_some_and(|fingerprint| *fingerprint == FsMetadataFingerprint::from_metadata(&meta)),
+        Err(error) if is_missing_metadata_error(&error) => expected.is_none(),
+        Err(_) => false,
+    }
+}
+
+struct AccountsCacheEntry {
+    epoch: u64,
+    accounts_dir: Option<FsMetadataFingerprint>,
+    /// Tracks only `accounts/<entry>/account.json` (not the per-account directory)
+    /// so SQLite/WAL churn inside an account directory does not bust `accounts()`.
+    record_files: Vec<(PathBuf, Option<FsMetadataFingerprint>)>,
+    accounts: Vec<AccountSummary>,
+}
+
+impl AccountsCacheEntry {
+    fn matches_disk(&self, accounts_dir: &Path) -> bool {
+        path_fingerprint_matches(accounts_dir, &self.accounts_dir)
+            && self
+                .record_files
+                .iter()
+                .all(|(path, fingerprint)| path_fingerprint_matches(path, fingerprint))
+    }
+}
 
 /// Persistent home for local Nostr account records and their signing
 /// credentials.
@@ -69,6 +163,9 @@ pub struct AccountHome {
     /// otherwise race against concurrent callers, including session credential
     /// writes/removals and the account wipe commit point.
     mutation_lock: Arc<Mutex<()>>,
+    accounts_cache: Arc<Mutex<Option<Arc<AccountsCacheEntry>>>>,
+    #[cfg(test)]
+    accounts_disk_scans: Arc<AtomicUsize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -379,11 +476,8 @@ fn synthetic_credential(account: &AccountSummary, prefix: &str) -> AccountSummar
 impl AccountHome {
     pub fn open(root: impl AsRef<Path>) -> Self {
         let root = root.as_ref().to_path_buf();
-        Self {
-            secret_store: Arc::new(LocalFileSecretStore::new(&root)),
-            root,
-            mutation_lock: Arc::new(Mutex::new(())),
-        }
+        let secret_store = Arc::new(LocalFileSecretStore::new(&root));
+        Self::open_with_secret_store(root, secret_store)
     }
 
     pub fn open_with_keychain(
@@ -402,6 +496,9 @@ impl AccountHome {
             root: root.as_ref().to_path_buf(),
             secret_store,
             mutation_lock: Arc::new(Mutex::new(())),
+            accounts_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            accounts_disk_scans: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -469,11 +566,13 @@ impl AccountHome {
         if let Err(err) = self.secret_store.write_secret(&account, &keys) {
             let _ = self.secret_store.remove_secret(&account);
             let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.invalidate_accounts_cache();
             return Err(err);
         }
         if let Err(err) = self.write_account_record(&account) {
             let _ = self.secret_store.remove_secret(&account);
             let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.invalidate_accounts_cache();
             return Err(err);
         }
         Ok(account)
@@ -526,7 +625,9 @@ impl AccountHome {
                         .secret_store
                         .has_secret_for_account_id(&account.account_id_hex)?;
                 if !has_secret {
-                    fs::remove_dir_all(self.account_dir(&label))?;
+                    let result = fs::remove_dir_all(self.account_dir(&label));
+                    self.invalidate_accounts_cache();
+                    result?;
                     continue;
                 }
                 self.write_account_record(&account)?;
@@ -734,6 +835,7 @@ impl AccountHome {
             }
         } else if let Err(err) = self.secret_store.write_secret(&account, &keys) {
             let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.invalidate_accounts_cache();
             return Err(err);
         }
         if let Err(err) = self.write_account_record(&account) {
@@ -741,6 +843,7 @@ impl AccountHome {
                 let _ = self.secret_store.remove_secret(&account);
             }
             let _ = fs::remove_dir_all(self.account_dir(&account.label));
+            self.invalidate_accounts_cache();
             return Err(err);
         }
 
@@ -1137,7 +1240,19 @@ impl AccountHome {
     }
 
     pub fn accounts(&self) -> AccountHomeResult<Vec<AccountSummary>> {
-        self.read_accounts(false)
+        let current_epoch = ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire);
+        let cached = self
+            .accounts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(entry) = cached
+            && entry.epoch == current_epoch
+            && entry.matches_disk(&self.accounts_dir())
+        {
+            return Ok(entry.accounts.clone());
+        }
+        self.scan_and_cache_accounts()
     }
 
     /// Load device-local database key material for an external account through
@@ -1426,37 +1541,87 @@ impl AccountHome {
             .mutation_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.read_accounts(true)
+        self.read_accounts_strict()
     }
 
-    fn read_accounts(&self, strict: bool) -> AccountHomeResult<Vec<AccountSummary>> {
+    fn invalidate_accounts_cache(&self) {
+        *self
+            .accounts_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        ACCOUNT_HOME_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn cache_accounts_if_unmodified(&self, epoch_before: u64, entry: AccountsCacheEntry) {
         let dir = self.accounts_dir();
-        let exists = if strict {
-            dir.try_exists()?
-        } else {
-            dir.exists()
-        };
-        if !exists {
-            return Ok(Vec::new());
+        if ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire) == epoch_before
+            && path_fingerprint_matches(&dir, &entry.accounts_dir)
+        {
+            *self
+                .accounts_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(entry));
         }
+    }
+
+    fn scan_and_cache_accounts(&self) -> AccountHomeResult<Vec<AccountSummary>> {
+        let epoch_before = ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire);
+        #[cfg(test)]
+        self.accounts_disk_scans.fetch_add(1, Ordering::SeqCst);
+
+        let dir = self.accounts_dir();
+        let dir_fp = match fs::metadata(&dir) {
+            Ok(meta) => Some(FsMetadataFingerprint::from_metadata(&meta)),
+            Err(error) if is_missing_metadata_error(&error) => {
+                self.cache_accounts_if_unmodified(
+                    epoch_before,
+                    AccountsCacheEntry {
+                        epoch: epoch_before,
+                        accounts_dir: None,
+                        record_files: Vec::new(),
+                        accounts: Vec::new(),
+                    },
+                );
+                return Ok(Vec::new());
+            }
+            // Match `dir.exists() == false` without caching transient or permission failures.
+            Err(_) => return Ok(Vec::new()),
+        };
 
         let mut accounts = Vec::new();
+        let mut record_files = Vec::new();
         let mut skipped_unreadable_records = 0usize;
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path().join(ACCOUNT_RECORD_FILE);
-            let exists = if strict {
-                path.try_exists()?
-            } else {
-                path.exists()
-            };
-            if exists {
-                match Self::read_account_record(path) {
-                    Ok(account) => accounts.push(account),
-                    Err(error) if strict => return Err(error),
-                    Err(_) => skipped_unreadable_records += 1,
+        let mut cacheable = true;
+
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let path = entry.path().join(ACCOUNT_RECORD_FILE);
+            // Stat before reading so a concurrent external edit cannot pair
+            // pre-edit JSON bytes with a post-edit fingerprint.
+            match fs::metadata(&path) {
+                Ok(meta) => {
+                    record_files.push((
+                        path.clone(),
+                        Some(FsMetadataFingerprint::from_metadata(&meta)),
+                    ));
+                    match Self::read_account_record(&path) {
+                        Ok(account) => accounts.push(account),
+                        Err(_) => {
+                            skipped_unreadable_records += 1;
+                            cacheable = false;
+                        }
+                    }
                 }
+                Err(error) if is_missing_metadata_error(&error) => {
+                    record_files.push((path, None));
+                }
+                Err(_) => cacheable = false,
             }
         }
+
         if skipped_unreadable_records > 0 {
             tracing::warn!(
                 target: TRACE_TARGET,
@@ -1464,6 +1629,35 @@ impl AccountHome {
                 skipped_account_records = skipped_unreadable_records,
                 "skipped unreadable account records while listing accounts"
             );
+        }
+        accounts.sort_by(|a: &AccountSummary, b| a.account_id_hex.cmp(&b.account_id_hex));
+
+        if cacheable {
+            self.cache_accounts_if_unmodified(
+                epoch_before,
+                AccountsCacheEntry {
+                    epoch: epoch_before,
+                    accounts_dir: dir_fp,
+                    record_files,
+                    accounts: accounts.clone(),
+                },
+            );
+        }
+        Ok(accounts)
+    }
+
+    fn read_accounts_strict(&self) -> AccountHomeResult<Vec<AccountSummary>> {
+        let dir = self.accounts_dir();
+        if !dir.try_exists()? {
+            return Ok(Vec::new());
+        }
+
+        let mut accounts = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path().join(ACCOUNT_RECORD_FILE);
+            if path.try_exists()? {
+                accounts.push(Self::read_account_record(path)?);
+            }
         }
         accounts.sort_by(|a: &AccountSummary, b| a.account_id_hex.cmp(&b.account_id_hex));
         Ok(accounts)
@@ -2026,7 +2220,9 @@ impl AccountHome {
         let tombstone_root = self.wipe_tombstones_dir();
         let tombstone = tombstone_root.join(tombstone_name);
         match fs::rename(live_dir, &tombstone) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.invalidate_accounts_cache();
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // Only treat ENOENT as "already removed" when `live_dir` is
                 // absent; if `.wipe-tombstones` disappeared, leave live intact.
@@ -2335,6 +2531,7 @@ impl AccountHome {
         if let Err(err) = self.secret_store.write_secret(account, keys) {
             let _ = fs::remove_file(self.account_record_path(&account.label));
             let _ = fs::remove_dir(self.account_dir(&account.label));
+            self.invalidate_accounts_cache();
             return Err(err);
         }
         Ok(account.clone())
@@ -2342,7 +2539,9 @@ impl AccountHome {
 
     fn write_account_record(&self, account: &AccountSummary) -> AccountHomeResult<()> {
         validate_existing_account_label(&account.label)?;
-        write_private_json(self.account_record_path(&account.label), account)
+        let result = write_private_json(self.account_record_path(&account.label), account);
+        self.invalidate_accounts_cache();
+        result
     }
 
     fn accounts_dir(&self) -> PathBuf {
@@ -2376,5 +2575,173 @@ impl AccountHome {
 
     fn account_setup_context_path(&self, label: &str) -> PathBuf {
         self.account_dir(label).join(ACCOUNT_SETUP_CONTEXT_FILE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static ACCOUNTS_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn accounts_cache_hits_on_steady_state_and_ignores_unrelated_account_dir_files() {
+        let _guard = ACCOUNTS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let cloned = home.clone();
+
+        // Missing `accounts/` dir scans once and hits cache on repeat reads.
+        assert!(home.accounts().unwrap().is_empty());
+        let scans_after_empty = home.accounts_disk_scans.load(Ordering::SeqCst);
+        assert_eq!(scans_after_empty, 1);
+        assert!(cloned.accounts().unwrap().is_empty());
+        assert_eq!(
+            home.accounts_disk_scans.load(Ordering::SeqCst),
+            scans_after_empty
+        );
+
+        let alice = home.create_account("alice").unwrap();
+        let first = home.accounts().unwrap();
+        assert_eq!(first, vec![alice.clone()]);
+        let scans_after_create = home.accounts_disk_scans.load(Ordering::SeqCst);
+        assert_eq!(scans_after_create, 2);
+
+        // Repeated calls across clones hit the cache with zero additional scans.
+        for _ in 0..5 {
+            assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+            assert_eq!(cloned.accounts().unwrap(), vec![alice.clone()]);
+        }
+        assert_eq!(
+            home.accounts_disk_scans.load(Ordering::SeqCst),
+            scans_after_create
+        );
+
+        // SQLite WAL/SHM churn inside an account directory must not invalidate `accounts()`.
+        let wal_path = home.account_dir("alice").join("app-cache.sqlite3-wal");
+        fs::write(&wal_path, b"wal-frame-1").unwrap();
+        assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+        fs::write(&wal_path, b"wal-frame-2-longer").unwrap();
+        assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+        fs::remove_file(&wal_path).unwrap();
+        assert_eq!(home.accounts().unwrap(), vec![alice]);
+        assert_eq!(
+            home.accounts_disk_scans.load(Ordering::SeqCst),
+            scans_after_create,
+            "unrelated files in account subdirectories must not trigger accounts() rescans"
+        );
+    }
+
+    #[test]
+    fn accounts_cache_invalidates_across_handles_and_external_disk_edits() {
+        let _guard = ACCOUNTS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let other_home = AccountHome::open(dir.path());
+
+        let alice = home.create_account("alice").unwrap();
+        assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+
+        // `accounts()` must never reconcile `.pending-credential-cleanups/`.
+        let pending_dir = dir.path().join(PENDING_CREDENTIAL_CLEANUPS_DIR);
+        fs_private::create_dir_all_private(&pending_dir).unwrap();
+        let pending_journal = pending_dir.join("pending.json");
+        fs_private::write_private(&pending_journal, b"{}").unwrap();
+
+        // Separate `AccountHome` handle mutating the same root invalidates `home`'s cache.
+        let bob = other_home.create_account("bob").unwrap();
+        let mut expected = vec![alice.clone(), bob.clone()];
+        expected.sort_by(|a, b| a.account_id_hex.cmp(&b.account_id_hex));
+        assert_eq!(home.accounts().unwrap(), expected);
+
+        let alice_signed_out = other_home.set_account_signed_out("alice", true).unwrap();
+        let bob_unlinked = other_home.mark_account_unlinked("bob").unwrap();
+        expected = vec![alice_signed_out.clone(), bob_unlinked];
+        expected.sort_by(|a, b| a.account_id_hex.cmp(&b.account_id_hex));
+        assert_eq!(home.accounts().unwrap(), expected);
+
+        other_home.remove_account("bob").unwrap();
+        assert_eq!(home.accounts().unwrap(), vec![alice_signed_out.clone()]);
+
+        // Direct filesystem writes bypassing `AccountHome` invalidate via fingerprints:
+        let sorted_by_id_and_label = |mut accounts: Vec<AccountSummary>| {
+            accounts.sort_by(|a, b| {
+                a.account_id_hex
+                    .cmp(&b.account_id_hex)
+                    .then_with(|| a.label.cmp(&b.label))
+            });
+            accounts
+        };
+        // 1. Adding an alias `account.json`
+        let alias = AccountSummary {
+            label: "z-alias".to_owned(),
+            ..alice_signed_out.clone()
+        };
+        let alias_dir = home.account_dir(&alias.label);
+        fs_private::create_dir_all_private(&alias_dir).unwrap();
+        let alias_json = serde_json::to_vec(&alias).unwrap();
+        fs_private::write_private(&alias_dir.join(ACCOUNT_RECORD_FILE), &alias_json).unwrap();
+        assert_eq!(
+            sorted_by_id_and_label(home.accounts().unwrap()),
+            sorted_by_id_and_label(vec![alice_signed_out.clone(), alias.clone()])
+        );
+
+        // 2. Creating an empty subdir first, then populating `account.json` later
+        let empty_dir = home.account_dir("delayed");
+        fs_private::create_dir_all_private(&empty_dir).unwrap();
+        assert_eq!(
+            sorted_by_id_and_label(home.accounts().unwrap()),
+            sorted_by_id_and_label(vec![alice_signed_out.clone(), alias.clone()])
+        );
+        let delayed = AccountSummary {
+            label: "delayed".to_owned(),
+            account_id_hex: "ff".repeat(32),
+            local_signing: false,
+            external_signing: false,
+            signed_out: false,
+            unlinked: false,
+        };
+        fs_private::write_private(
+            &empty_dir.join(ACCOUNT_RECORD_FILE),
+            &serde_json::to_vec(&delayed).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sorted_by_id_and_label(home.accounts().unwrap()),
+            sorted_by_id_and_label(vec![
+                alice_signed_out.clone(),
+                alias.clone(),
+                delayed.clone()
+            ])
+        );
+
+        // 3. Corrupting `account.json` externally: `accounts()` skips & refuses to cache,
+        //    `accounts_strict()` returns an error, and restoring recovers the listing.
+        fs_private::write_private(&alias_dir.join(ACCOUNT_RECORD_FILE), b"broken").unwrap();
+        assert_eq!(
+            sorted_by_id_and_label(home.accounts().unwrap()),
+            sorted_by_id_and_label(vec![alice_signed_out.clone(), delayed.clone()])
+        );
+        assert!(home.accounts_strict().is_err());
+
+        fs_private::write_private(&alias_dir.join(ACCOUNT_RECORD_FILE), &alias_json).unwrap();
+        assert_eq!(
+            sorted_by_id_and_label(home.accounts().unwrap()),
+            sorted_by_id_and_label(vec![alice_signed_out.clone(), alias.clone(), delayed])
+        );
+
+        // 4. Removing `account.json` externally drops that account on next `accounts()`.
+        fs::remove_file(empty_dir.join(ACCOUNT_RECORD_FILE)).unwrap();
+        assert_eq!(
+            sorted_by_id_and_label(home.accounts().unwrap()),
+            sorted_by_id_and_label(vec![alice_signed_out, alias])
+        );
+
+        // Read-only `accounts()` left the pending cleanup journal untouched.
+        assert!(pending_journal.exists());
     }
 }

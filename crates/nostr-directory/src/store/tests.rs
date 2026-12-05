@@ -1739,6 +1739,8 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     #[derive(Clone)]
     struct CountingResources {
         inner: Resources,
+        local_accounts_calls: Arc<AtomicUsize>,
+        current_caches_calls: Arc<AtomicUsize>,
         shared_storage_calls: Arc<AtomicUsize>,
         fail_shared_storage_calls: Arc<AtomicUsize>,
         advance_clock_on_fail: Option<(Arc<AtomicU64>, u64)>,
@@ -1746,6 +1748,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
 
     impl DirectoryResources for CountingResources {
         fn local_accounts(&self) -> Result<Vec<DirectoryAccount>, DirectoryError> {
+            self.local_accounts_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.local_accounts()
         }
 
@@ -1754,6 +1757,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         }
 
         fn current_caches(&self) -> Result<Vec<DirectoryCache>, DirectoryError> {
+            self.current_caches_calls.fetch_add(1, Ordering::SeqCst);
             self.inner.current_caches()
         }
 
@@ -1881,6 +1885,8 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     let shared = SqliteSharedStorage::in_memory().unwrap();
     let now = crate::unix_now_seconds();
     let test_clock = Arc::new(AtomicU64::new(now));
+    let local_accounts_calls = Arc::new(AtomicUsize::new(0));
+    let current_caches_calls = Arc::new(AtomicUsize::new(0));
     let shared_storage_calls = Arc::new(AtomicUsize::new(0));
     let fail_shared_storage_calls = Arc::new(AtomicUsize::new(0));
     let plane = MarmotRelayPlane::full_history();
@@ -1898,6 +1904,8 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
                 changed: None,
                 opening_shared: None,
             },
+            local_accounts_calls: local_accounts_calls.clone(),
+            current_caches_calls: current_caches_calls.clone(),
             shared_storage_calls: shared_storage_calls.clone(),
             fail_shared_storage_calls: fail_shared_storage_calls.clone(),
             advance_clock_on_fail: Some((test_clock.clone(), 10)),
@@ -1991,8 +1999,26 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         kps.push((event_id, record));
     }
 
+    // Seed pre-existing relay lists for `authors[0]` to prove skipping the redundant
+    // `cached_relay_list_status` pre-read preserves cached relay lists during live KP ingest.
+    let mut seeded_relay_lists = AccountRelayListStatus::empty();
+    seeded_relay_lists.nip65.relays = vec!["wss://nip65.example".into()];
+    seeded_relay_lists.nip65.read_relays = vec!["wss://nip65-read.example".into()];
+    seeded_relay_lists.nip65.write_relays = vec!["wss://nip65-write.example".into()];
+    seeded_relay_lists.nip65.created_at = now - 200;
+    seeded_relay_lists.inbox.relays = vec!["wss://inbox.example".into()];
+    seeded_relay_lists.inbox.created_at = now - 150;
+    seeded_relay_lists.bootstrap_relays = vec!["wss://bootstrap.example".into()];
+    seeded_relay_lists.refresh();
+    directory
+        .remember_directory_relay_lists(&authors[0], &seeded_relay_lists)
+        .unwrap();
+
     // 1. Single live ingest must write replacement evidence once in one evidence transaction
-    //    (3 shared_storage calls total, not 4 from duplicate `record_selected_package`).
+    //    without an extra `cached_relay_list_status` pre-read (`2` shared_storage calls and
+    //    `1` local_accounts / current_caches call, not 3 / 2 / 2).
+    local_accounts_calls.store(0, Ordering::SeqCst);
+    current_caches_calls.store(0, Ordering::SeqCst);
     shared_storage_calls.store(0, Ordering::SeqCst);
     let (evidence_txs, replacement_inserts, barrier_inserts) =
         trace_evidence_transactions(&shared, || {
@@ -2000,25 +2026,26 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
                 .ingest_directory_relay_event(kps[0].1.clone())
                 .unwrap();
         });
+    assert_eq!(local_accounts_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(current_caches_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         shared_storage_calls.load(Ordering::SeqCst),
-        3,
-        "single ingest_directory_relay_event must write replacement evidence once"
+        2,
+        "single ingest_directory_relay_event must write replacement evidence without redundant pre-read"
     );
     assert_eq!(
         (evidence_txs, replacement_inserts, barrier_inserts),
         (1, 1, 0),
         "single ingest_directory_relay_event must write replacement evidence once in 1 transaction"
     );
+    let projected0 = cache.entry(&authors[0]).unwrap().unwrap();
     assert_eq!(
-        cache
-            .entry(&authors[0])
-            .unwrap()
-            .unwrap()
-            .key_package
-            .unwrap()
-            .key_package_event_id,
+        projected0.key_package.unwrap().key_package_event_id,
         kps[0].0
+    );
+    assert_eq!(
+        projected0.relay_lists, seeded_relay_lists,
+        "live KeyPackage ingest must preserve existing cached relay lists"
     );
     assert_eq!(
         shared
@@ -2029,15 +2056,19 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
     );
 
     // 2. Batch live ingest commits all KeyPackage replacement evidence in one transaction
-    //    (5 shared_storage calls total, 1 evidence transaction with 2 replacement writes).
+    //    (3 shared_storage calls total: 1 batch evidence + 2 per-event projections).
+    local_accounts_calls.store(0, Ordering::SeqCst);
+    current_caches_calls.store(0, Ordering::SeqCst);
     shared_storage_calls.store(0, Ordering::SeqCst);
     let (evidence_txs, replacement_inserts, barrier_inserts) =
         trace_evidence_transactions(&shared, || {
             directory.ingest_directory_relay_events(vec![kps[1].1.clone(), kps[2].1.clone()]);
         });
+    assert_eq!(local_accounts_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(current_caches_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         shared_storage_calls.load(Ordering::SeqCst),
-        5,
+        3,
         "batched ingest_directory_relay_events must batch evidence into one transaction"
     );
     assert_eq!(
@@ -2086,7 +2117,7 @@ async fn live_key_package_ingest_writes_replacement_evidence_once_and_batches_tr
         });
     assert_eq!(
         shared_storage_calls.load(Ordering::SeqCst),
-        4,
+        3,
         "batched KeyPackage + deletion ingest must share one evidence transaction"
     );
     assert_eq!(

@@ -708,7 +708,9 @@ pub(crate) struct MarmotAppInner {
     /// What the directory keeps between calls; [`MarmotApp::directory`] shares it
     /// with every service it builds.
     pub(crate) directory_state: nostr_directory::DirectoryState,
-    pub(crate) legacy_directory_cache_checked: Arc<Mutex<bool>>,
+    pub(crate) future_dated_directory_cache_cleaned: Arc<AtomicBool>,
+    pub(crate) legacy_directory_cache_checked: Arc<AtomicBool>,
+    pub(crate) legacy_directory_cache_migration_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     pub(crate) directory_test_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// Maps tokio's (pausable) clock onto Unix ms for chat-list reads, so a
@@ -2045,7 +2047,9 @@ impl MarmotApp {
                 account_session_owners: Arc::new(Mutex::new(HashSet::new())),
                 directory_caches: Arc::new(Mutex::new(HashMap::new())),
                 directory_state: nostr_directory::DirectoryState::default(),
-                legacy_directory_cache_checked: Arc::new(Mutex::new(false)),
+                future_dated_directory_cache_cleaned: Arc::new(AtomicBool::new(false)),
+                legacy_directory_cache_checked: Arc::new(AtomicBool::new(false)),
+                legacy_directory_cache_migration_lock: Arc::new(Mutex::new(())),
                 #[cfg(test)]
                 directory_test_clock: None,
                 #[cfg(test)]
@@ -2176,7 +2180,9 @@ impl MarmotApp {
                 account_session_owners: Arc::new(Mutex::new(HashSet::new())),
                 directory_caches: Arc::new(Mutex::new(HashMap::new())),
                 directory_state: nostr_directory::DirectoryState::default(),
-                legacy_directory_cache_checked: Arc::new(Mutex::new(false)),
+                future_dated_directory_cache_cleaned: Arc::new(AtomicBool::new(false)),
+                legacy_directory_cache_checked: Arc::new(AtomicBool::new(false)),
+                legacy_directory_cache_migration_lock: Arc::new(Mutex::new(())),
                 #[cfg(test)]
                 directory_test_clock: None,
                 #[cfg(test)]
