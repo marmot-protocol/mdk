@@ -483,6 +483,7 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         msg: &TransportMessage,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, PeelerError>,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<IngestOutcome, EngineError> {
         let peeled = match unsealed {
             Ok(cgka_traits::ingest::PeeledMessage {
@@ -526,6 +527,7 @@ impl<S: StorageProvider> Engine<S> {
                     msg.clone(),
                     prepared,
                     group_lifecycle::WelcomeRoute::Delivery,
+                    ratchet_tree,
                 )
                 .await
             }
@@ -3579,5 +3581,75 @@ mod tests {
                 check(&result, expected);
             }
         }
+    }
+
+    #[test]
+    fn welcome_join_outcome_preserves_unavailable_without_dedup_markers() {
+        use cgka_traits::Timestamp;
+        use cgka_traits::error::EngineError;
+        use cgka_traits::group::ProtocolProfile;
+        use cgka_traits::storage::MessageStorage as _;
+        use cgka_traits::transport::{TransportEnvelope, TransportMessage, TransportSource};
+        use cgka_traits::types::{MemberId, MessageId};
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = crate::engine::test_support::signing_key(b"unit-outcome-unavail");
+        let recipient = MemberId::new(key.verifying_key().to_bytes().to_vec());
+        let mut engine = crate::EngineBuilder::new(storage.clone())
+            .identity(recipient.as_slice().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(ProtocolProfile::Current)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        let delivery_id = MessageId::new(b"unavail-delivery-id".to_vec());
+        let content_id =
+            crate::welcome_content::WelcomeContentId::of(&cgka_traits::ingest::PeeledMessage {
+                id: delivery_id.clone(),
+                group_id: None,
+                sender: None,
+                content: cgka_traits::ingest::PeeledContent::Welcome {
+                    created_at: None,
+                    bytes: b"welcome-bytes".to_vec(),
+                    key_package_event_id: None,
+                },
+                origin: TransportMessage {
+                    id: delivery_id.clone(),
+                    payload: b"welcome-bytes".to_vec(),
+                    timestamp: Timestamp(0),
+                    causal_deps: Vec::new(),
+                    source: TransportSource("test".into()),
+                    envelope: TransportEnvelope::Welcome {
+                        recipient: recipient.clone(),
+                    },
+                },
+            })
+            .unwrap();
+        let content_marker = crate::message_processor::content_dedup_id(b"welcome-bytes");
+        let msg = TransportMessage {
+            id: delivery_id.clone(),
+            payload: b"welcome-bytes".to_vec(),
+            timestamp: Timestamp(0),
+            causal_deps: Vec::new(),
+            source: TransportSource("test".into()),
+            envelope: TransportEnvelope::Welcome { recipient },
+        };
+
+        let result = engine.welcome_join_outcome(
+            &msg,
+            Some(content_id),
+            None,
+            Err(EngineError::WelcomeRatchetTreeUnavailable),
+        );
+        assert!(matches!(
+            result,
+            Err(EngineError::WelcomeRatchetTreeUnavailable)
+        ));
+        assert!(!storage.has_ingress_dedup_marker(&delivery_id).unwrap());
+        assert!(!storage.has_ingress_dedup_marker(&content_marker).unwrap());
     }
 }

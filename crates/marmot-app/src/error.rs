@@ -1049,6 +1049,28 @@ mod tests {
     }
 
     #[test]
+    fn welcome_ratchet_tree_unavailable_preserves_kind_and_non_transient_classification() {
+        let session_wrapped = AppError::Session(marmot_session::SessionError::Engine(
+            EngineError::WelcomeRatchetTreeUnavailable,
+        ));
+        let account_wrapped = AppError::Account(AccountError::Engine(
+            EngineError::WelcomeRatchetTreeUnavailable,
+        ));
+        for error in [&session_wrapped, &account_wrapped] {
+            assert_eq!(
+                error.privacy_safe_kind(),
+                "welcome_ratchet_tree_unavailable"
+            );
+            assert_eq!(error.sync_error_class(), crate::SyncErrorClass::Unknown);
+            assert!(matches!(
+                error.as_engine_error(),
+                Some(EngineError::WelcomeRatchetTreeUnavailable)
+            ));
+        }
+        assert!(!EngineError::WelcomeRatchetTreeUnavailable.is_transient());
+    }
+
+    #[test]
     fn invalid_key_package_capabilities_preserve_member_and_protocol_classification() {
         let member = cgka_traits::MemberId::new(vec![0xBB; 32]);
         let error = AppError::Session(marmot_session::SessionError::Engine(

@@ -46,7 +46,7 @@ use openmls::group::{MlsGroup, MlsGroupCreateConfig};
 use openmls::messages::proposals::{AppDataUpdateProposal, Proposal};
 use openmls::prelude::{
     BasicCredential, CreationFromExternalError, Extension, Extensions, KeyPackageBundle,
-    MlsMessageBodyIn, MlsMessageIn, WelcomeError,
+    MlsMessageBodyIn, MlsMessageIn, RatchetTreeIn, WelcomeError,
 };
 use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::storage::StorageProvider as OpenMlsStorageProvider;
@@ -204,6 +204,12 @@ pub(crate) fn joined_welcome_names_another_key_package(
     }
 }
 
+/// Errors that permanently reject this delivery wrapper while leaving the
+/// inner Welcome content and any private KeyPackages untouched (Rule R4).
+///
+/// [`EngineError::WelcomeRatchetTreeUnavailable`] is deliberately excluded: it
+/// is non-terminal so callers preserve the delivery wrapper, the Welcome
+/// content id, and any pending rejoin offer while retrying ratchet-tree fetch.
 pub(crate) fn terminal_welcome_error(error: &EngineError) -> bool {
     matches!(
         error,
@@ -222,6 +228,21 @@ pub(crate) fn terminal_welcome_error(error: &EngineError) -> bool {
             | EngineError::WelcomeAlreadyProcessed
             | EngineError::SiblingWelcomePredatesForget
     )
+}
+
+/// Enforce a strict single tree source (Rule R1) and exact TLS decoding of a
+/// caller-supplied `RatchetTreeIn` (Rule R3).
+fn resolve_welcome_ratchet_tree(
+    has_inline_ratchet_tree: bool,
+    supplied_ratchet_tree: Option<&[u8]>,
+) -> Result<Option<RatchetTreeIn>, EngineError> {
+    match (has_inline_ratchet_tree, supplied_ratchet_tree) {
+        (true, None) => Ok(None),
+        (false, Some(bytes)) => RatchetTreeIn::tls_deserialize_exact(bytes)
+            .map(Some)
+            .map_err(|_| EngineError::InvalidWelcome),
+        (true, Some(_)) | (false, None) => Err(EngineError::InvalidWelcome),
+    }
 }
 
 fn classify_openmls_welcome_error<StorageError: std::fmt::Debug>(
@@ -1366,6 +1387,19 @@ impl<S: StorageProvider> Engine<S> {
         local_state_token: &[u8],
         unsealed: cgka_traits::ingest::PeeledMessage,
     ) -> Result<GroupId, EngineError> {
+        self.confirm_group_rejoin_with_ratchet_tree(welcome_id, local_state_token, unsealed, None)
+            .await
+    }
+
+    /// Explicit recipient consent with an optional caller-supplied TLS ratchet
+    /// tree for tree-less replacement Welcomes (marmot-protocol/mdk#3516).
+    pub async fn confirm_group_rejoin_with_ratchet_tree(
+        &mut self,
+        welcome_id: &MessageId,
+        local_state_token: &[u8],
+        unsealed: cgka_traits::ingest::PeeledMessage,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<GroupId, EngineError> {
         let candidate = self.consented_rejoin_offer(welcome_id, local_state_token)?;
         self.ensure_hydrated(&candidate.group_id)?;
         // Recheck the live token inside the replacement transaction below.
@@ -1381,6 +1415,7 @@ impl<S: StorageProvider> Engine<S> {
             content_id,
             Some((&candidate.group_id, local_state_token)),
             WelcomeRoute::Delivery,
+            ratchet_tree,
         )
         .await
     }
@@ -1451,9 +1486,10 @@ impl<S: StorageProvider> Engine<S> {
         welcome_msg: TransportMessage,
         (peeled, content_id): (cgka_traits::ingest::PeeledMessage, WelcomeContentId),
         route: WelcomeRoute,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<GroupId, EngineError> {
         self.check_welcome_delivery(&welcome_msg)?;
-        self.join_checked_welcome(welcome_msg, peeled, content_id, route)
+        self.join_checked_welcome(welcome_msg, peeled, content_id, route, ratchet_tree)
             .await
     }
 
@@ -1504,6 +1540,7 @@ impl<S: StorageProvider> Engine<S> {
         peeled: cgka_traits::ingest::PeeledMessage,
         content_id: WelcomeContentId,
         route: WelcomeRoute,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<GroupId, EngineError> {
         let welcome_id = welcome_msg.id.clone();
         if content_id.is_settled(self.storage.as_ref())? {
@@ -1512,7 +1549,7 @@ impl<S: StorageProvider> Engine<S> {
         }
 
         let result = self
-            .do_join_peeled_welcome(welcome_msg, peeled, content_id, route)
+            .do_join_peeled_welcome(welcome_msg, peeled, content_id, route, ratchet_tree)
             .await;
         if let Err(error) = &result
             && terminal_welcome_error(error)
@@ -1530,9 +1567,17 @@ impl<S: StorageProvider> Engine<S> {
         peeled: cgka_traits::ingest::PeeledMessage,
         content_id: WelcomeContentId,
         route: WelcomeRoute,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<GroupId, EngineError> {
-        self.join_peeled_welcome_with_consent(welcome_msg, peeled, content_id, None, route)
-            .await
+        self.join_peeled_welcome_with_consent(
+            welcome_msg,
+            peeled,
+            content_id,
+            None,
+            route,
+            ratchet_tree,
+        )
+        .await
     }
 
     /// The token is supplied only by the explicit recipient-confirmation API.
@@ -1543,6 +1588,7 @@ impl<S: StorageProvider> Engine<S> {
         content_id: WelcomeContentId,
         consent: Option<(&GroupId, &[u8])>,
         route: WelcomeRoute,
+        ratchet_tree: Option<&[u8]>,
     ) -> Result<GroupId, EngineError> {
         let welcome_id = welcome_msg.id.clone();
         let forwarded = match &route {
@@ -1703,6 +1749,13 @@ impl<S: StorageProvider> Engine<S> {
                 welcome,
             )
             .map_err(classify_openmls_welcome_error)?;
+            let has_inline_ratchet_tree = processed
+                .unverified_group_info()
+                .extensions()
+                .ratchet_tree()
+                .is_some();
+            let supplied_ratchet_tree =
+                resolve_welcome_ratchet_tree(has_inline_ratchet_tree, ratchet_tree)?;
             let group_id = GroupId::new(
                 processed
                     .unverified_group_info()
@@ -1865,8 +1918,12 @@ impl<S: StorageProvider> Engine<S> {
             // lifetimes here would refuse every later Welcome into the group
             // (RFC 9420 §7.3 notes this). Each was judged when its Add was
             // committed and when every member applied it.
-            let staged = openmls::group::JoinBuilder::new(&provider, processed)
-                .skip_lifetime_validation()
+            let mut join_builder =
+                openmls::group::JoinBuilder::new(&provider, processed).skip_lifetime_validation();
+            if let Some(ratchet_tree) = supplied_ratchet_tree {
+                join_builder = join_builder.with_ratchet_tree(ratchet_tree);
+            }
+            let staged = join_builder
                 .build()
                 .map_err(classify_openmls_welcome_error)?;
             let welcome_sender = staged
@@ -2858,13 +2915,30 @@ impl<S: StorageProvider> PreparedRejoin<'_, S> {
         self,
         unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
     ) -> Result<bool, EngineError> {
+        self.apply_with_ratchet_tree(unsealed, None).await
+    }
+
+    /// Apply the unseal result with an optional caller-supplied TLS ratchet
+    /// tree for tree-less Welcomes (marmot-protocol/mdk#3516). Returns true if
+    /// the offer joined.
+    pub async fn apply_with_ratchet_tree(
+        self,
+        unsealed: Result<cgka_traits::ingest::PeeledMessage, cgka_traits::error::PeelerError>,
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<bool, EngineError> {
         let outcome = match unsealed.map_err(EngineError::Peeler).and_then(|peeled| {
             let content_id = WelcomeContentId::of(&peeled)?;
             Ok((peeled, content_id))
         }) {
             Ok((peeled, content_id)) => {
                 self.engine
-                    .join_checked_welcome(self.welcome, peeled, content_id, WelcomeRoute::Delivery)
+                    .join_checked_welcome(
+                        self.welcome,
+                        peeled,
+                        content_id,
+                        WelcomeRoute::Delivery,
+                        ratchet_tree,
+                    )
                     .await
             }
             Err(error) => Err(error),
@@ -2984,5 +3058,134 @@ mod tests {
             None,
             Some(&id(2))
         ));
+    }
+
+    #[test]
+    fn welcome_ratchet_tree_unavailable_is_non_terminal() {
+        assert!(!terminal_welcome_error(
+            &EngineError::WelcomeRatchetTreeUnavailable
+        ));
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn resolve_welcome_ratchet_tree_enforces_single_source_and_exact_decoding() {
+        use cgka_traits::engine::{CgkaEngine as _, CreateGroupRequest};
+        use cgka_traits::group::ProtocolProfile;
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = crate::engine::test_support::signing_key(b"unit-resolve-tree");
+        let mut engine = crate::EngineBuilder::new(storage.clone())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(ProtocolProfile::Current)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+        let (group_id, _) = engine
+            .create_group(CreateGroupRequest {
+                name: "unit-tree".into(),
+                description: String::new(),
+                members: vec![],
+                required_features: vec![],
+                app_components: vec![],
+                initial_admins: vec![],
+            })
+            .await
+            .unwrap();
+        let mls_group = MlsGroup::load(
+            storage.mls_storage(),
+            &openmls::group::GroupId::from_slice(group_id.as_slice()),
+        )
+        .unwrap()
+        .unwrap();
+        let valid_bytes = mls_group
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .unwrap();
+
+        assert!(matches!(resolve_welcome_ratchet_tree(true, None), Ok(None)));
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(true, Some(&valid_bytes)),
+            Err(EngineError::InvalidWelcome)
+        ));
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(false, None),
+            Err(EngineError::InvalidWelcome)
+        ));
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(false, Some(&[])),
+            Err(EngineError::InvalidWelcome)
+        ));
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(false, Some(&[0x01])),
+            Err(EngineError::InvalidWelcome)
+        ));
+
+        let truncated = &valid_bytes[..valid_bytes.len() - 1];
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(false, Some(truncated)),
+            Err(EngineError::InvalidWelcome)
+        ));
+        let mut trailing = valid_bytes.clone();
+        trailing.push(0x00);
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(false, Some(&trailing)),
+            Err(EngineError::InvalidWelcome)
+        ));
+        assert!(matches!(
+            resolve_welcome_ratchet_tree(false, Some(&valid_bytes)),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn finish_failed_rejoin_keeps_pending_offer_on_unavailable_tree() {
+        use cgka_traits::storage::{MessageStorage as _, WelcomeStorage as _};
+        use cgka_traits::welcome::{PendingWelcome, RejoinWelcome};
+        use storage_sqlite::SqliteAccountStorage;
+
+        let storage = SqliteAccountStorage::in_memory_for_test().unwrap();
+        let key = crate::engine::test_support::signing_key(b"unit-rejoin-unavail");
+        let engine = crate::EngineBuilder::new(storage.clone())
+            .identity(key.verifying_key().to_bytes().to_vec())
+            .account_identity_proof_signer(std::sync::Arc::new(
+                crate::engine::test_support::SeedProofSigner(key),
+            ))
+            .protocol_profile(cgka_traits::group::ProtocolProfile::Current)
+            .peeler(Box::new(crate::engine::test_support::PassthroughPeeler))
+            .build()
+            .unwrap();
+
+        let welcome_id = MessageId::new(b"rejoin-offer-id".to_vec());
+        let content_id = MessageId::new(b"rejoin-content-id".to_vec());
+        let offer = PendingWelcome {
+            message_id: welcome_id.clone(),
+            group_id: GroupId::new(vec![0x11; 16]),
+            welcome_bytes: b"{}".to_vec(),
+            rejoin: Some(RejoinWelcome {
+                epoch: EpochId(1),
+                content_id: content_id.clone(),
+                welcomer: MemberId::new(vec![0x22; 32]),
+                local_state_token: vec![0x33; 32],
+            }),
+        };
+        storage.put_welcome(&offer).unwrap();
+
+        engine
+            .finish_failed_rejoin(&welcome_id, &EngineError::WelcomeRatchetTreeUnavailable)
+            .unwrap();
+        assert_eq!(storage.list_welcomes().unwrap(), vec![offer]);
+        assert!(!storage.has_ingress_dedup_marker(&welcome_id).unwrap());
+        assert!(!storage.has_ingress_dedup_marker(&content_id).unwrap());
+
+        engine
+            .finish_failed_rejoin(&welcome_id, &EngineError::InvalidWelcome)
+            .unwrap();
+        assert!(storage.list_welcomes().unwrap().is_empty());
+        assert!(!storage.has_ingress_dedup_marker(&content_id).unwrap());
     }
 }

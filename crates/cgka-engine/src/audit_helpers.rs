@@ -697,6 +697,7 @@ pub(crate) fn engine_error_detail(err: &EngineError) -> Option<String> {
         | EngineError::GroupRecoverySourceMismatch { .. }
         | EngineError::Serialize(_)
         | EngineError::InvalidWelcome
+        | EngineError::WelcomeRatchetTreeUnavailable
         | EngineError::MissingWelcomeKeyPackage
         | EngineError::WelcomeNotAddressedToThisDevice
         | EngineError::WelcomeAlreadyProcessed

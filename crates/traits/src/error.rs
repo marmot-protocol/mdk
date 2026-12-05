@@ -328,6 +328,17 @@ pub enum EngineError {
     #[error("invalid welcome")]
     InvalidWelcome,
 
+    /// The Welcome requires an external ratchet tree that is currently
+    /// unavailable (marmot-protocol/mdk#3516 Rule R4).
+    ///
+    /// Non-terminal: callers retain the delivery without marking either the
+    /// delivery wrapper or the Welcome content id as settled/failed and retry
+    /// fetching the ratchet tree until its deadline. Deliberately **not**
+    /// [`is_transient`](EngineError::is_transient): that predicate drives
+    /// local storage/lock retry loops rather than external tree availability.
+    #[error("welcome ratchet tree unavailable")]
+    WelcomeRatchetTreeUnavailable,
+
     /// This device has no private bundle for any KeyPackage referenced by the
     /// Welcome. Retrying the same invitation cannot recreate that material.
     #[error(
@@ -434,6 +445,7 @@ impl EngineError {
             EngineError::EventTooLarge { .. } => "event_too_large",
             EngineError::Serialize(_) => "serialize",
             EngineError::InvalidWelcome => "invalid_welcome",
+            EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
             EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
             EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
             EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",

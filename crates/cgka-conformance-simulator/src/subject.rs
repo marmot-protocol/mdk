@@ -2552,6 +2552,7 @@ pub(crate) fn classify_engine_error(error: &EngineError) -> (SubjectFailureCateg
         EngineError::Backend(_)
         | EngineError::Storage(_)
         | EngineError::QueuedOutboundAtCapacity { .. } => SubjectFailureCategory::Resource,
+        EngineError::WelcomeRatchetTreeUnavailable => SubjectFailureCategory::Environment,
         EngineError::InvalidTransition(_)
         | EngineError::Other(_)
         | EngineError::Peeler(_)
@@ -2661,6 +2662,7 @@ fn observe_engine_error(error: &EngineError) -> String {
         // verdict: `audit_helpers::engine_error_kind` names it the same way.
         EngineError::Serialize(_) => "serialize",
         EngineError::InvalidWelcome => "invalid_welcome",
+        EngineError::WelcomeRatchetTreeUnavailable => "welcome_ratchet_tree_unavailable",
         EngineError::MissingWelcomeKeyPackage => "missing_welcome_key_package",
         EngineError::WelcomeNotAddressedToThisDevice => "welcome_not_addressed_to_this_device",
         EngineError::WelcomeAlreadyProcessed => "welcome_already_processed",
