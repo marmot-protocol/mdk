@@ -10806,9 +10806,6 @@ async fn project_wake_notification_events(
         let mut resolver = notifications::NotificationResolver::default();
         let mut notifications = Vec::new();
         for event in &drain.events {
-            if wake_message_withdrawn(&app, event) {
-                continue;
-            }
             collect_notification_update_from_event(&app, &mut resolver, event, &mut notifications);
         }
         if drain.lagged {
@@ -10820,25 +10817,6 @@ async fn project_wake_notification_events(
         Ok(notifications::dedupe_notification_updates(notifications))
     })
     .await
-}
-
-/// Whether a received message was deleted or invalidated after its event
-/// was published. A wake can report an event long after its message arrived
-/// (`WakeNotificationListener`), so it checks the stored row first and never
-/// shows removed text. A storage error withholds the message too.
-fn wake_message_withdrawn(app: &MarmotApp, event: &MarmotAppEvent) -> bool {
-    let MarmotAppEvent::MessageReceived(received) = event else {
-        return false;
-    };
-    match app.reaction_target(
-        &received.account_label,
-        &hex::encode(received.message.group_id.as_slice()),
-        &received.message.message_id_hex,
-    ) {
-        Ok(Some(row)) => row.deleted || row.invalidated,
-        Ok(None) => false,
-        Err(_) => true,
-    }
 }
 
 fn collect_notification_update_from_event(
