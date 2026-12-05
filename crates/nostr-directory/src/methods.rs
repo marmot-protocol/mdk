@@ -1089,11 +1089,19 @@ impl<R: DirectoryResources + DirectoryObserver> Directory<R> {
             .filter(|account| account.active_signing)
             .map(|account| account.account_id_hex)
             .collect::<Vec<_>>();
-        let mut known_user_ids = self
-            .directory_entries()?
-            .into_iter()
-            .map(|entry| entry.account_id_hex)
-            .collect::<Vec<_>>();
+        let mut known_user_ids = Vec::new();
+        for cache in self.resources.current_caches()? {
+            for account_id in cache.known_user_ids()? {
+                known_user_ids.push(parse_account_id_hex(&account_id)?);
+            }
+        }
+        for account_id in self
+            .resources
+            .shared_storage()?
+            .public_directory_user_ids()?
+        {
+            known_user_ids.push(parse_account_id_hex(&account_id)?);
+        }
         known_user_ids.extend(local_account_ids.iter().cloned());
         Ok(plan_directory_sync(
             self.config.default_relays.clone(),
