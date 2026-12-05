@@ -132,11 +132,21 @@ def main(argv: list[str] | None = None) -> int:
     if not commands:
         print(f"dependents-nextest: no testable crate changed since {args.base}")
         return 0
+    if args.print:
+        for command in commands:
+            print("dependents-nextest: " + " ".join(command), flush=True)
+        return 0
+    # Lazy import keeps isolated check_pr_trailers tests independent of with_verify_lock.py.
+    from with_verify_lock import acquire_verify_lock, run_command
+
     failed = False
-    for command in commands:
-        print("dependents-nextest: " + " ".join(command), flush=True)
-        if not args.print:
-            failed |= subprocess.run(command, cwd=ROOT).returncode != 0
+    with acquire_verify_lock("dependents-nextest"):
+        for command in commands:
+            print("dependents-nextest: " + " ".join(command), flush=True)
+            rc, cancelled = run_command(command, cwd=ROOT)
+            if cancelled is not None:
+                return rc
+            failed |= rc != 0
     return 1 if failed else 0
 
 
