@@ -3,9 +3,9 @@
 //! Commit-producing send paths stage an OpenMLS pending commit before they
 //! cross transport wrapping and storage boundaries. Until the engine creates a
 //! `PendingStateRef`, callers have no handle they can later pass to
-//! `publish_failed`. This guard closes that orphan window: if the future is
-//! dropped or returns early after staging but before the pending lifecycle is
-//! handed off, `Drop` clears the OpenMLS pending commit best-effort.
+//! `publish_failed`. If the staging call returns early or unwinds before
+//! handing off the pending state, `Drop` attempts to clear the OpenMLS
+//! pending commit.
 
 use cgka_traits::error::EngineError;
 use cgka_traits::storage::{StorageError, StorageProvider};

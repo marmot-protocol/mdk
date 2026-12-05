@@ -737,9 +737,9 @@ impl<S: StorageProvider> EngineBuilder<S> {
     /// duration metrics. Defaults to [`SystemMonotonicClock`].
     ///
     /// Convergence scheduling stays on [`Self::convergence_clock`], and
-    /// KeyPackage lifetimes on the system clock OpenMLS reads. A foreground
-    /// deferred-peel row is still cut off by a real timer, set to what this
-    /// clock says is left of the foreground budget.
+    /// KeyPackage lifetimes on the system clock OpenMLS reads. Foreground
+    /// deferred peels check this clock's budget between rows; a row that
+    /// starts runs to completion.
     pub fn monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
         self.monotonic = clock;
         self

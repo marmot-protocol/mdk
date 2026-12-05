@@ -299,10 +299,10 @@ pub const BACKGROUND_CONVERGENCE_BUDGET_MS: u64 = 500;
 /// reset or replace the cumulative replay budget for the frozen input graph.
 pub(crate) const BACKGROUND_CONVERGENCE_REPLAY_PROBES_PER_SLICE: usize = 32;
 
-/// Maximum deferred-history work admitted to one foreground outbound
-/// preflight (mdk#1176). The time bound is cooperative for synchronous storage
-/// and MLS operations already in progress; asynchronous peel waits receive
-/// only the deadline remainder.
+/// Cooperative deadline in milliseconds for deferred-history work in one
+/// foreground outbound preflight (mdk#1176). The engine checks its monotonic
+/// clock before starting another row. An admitted row can finish after the
+/// deadline, so this is not a cap on total send latency.
 pub const FOREGROUND_DEFERRED_PEEL_BUDGET_MS: u64 = 250;
 /// Maximum deferred-row attempts admitted to one foreground outbound
 /// preflight (mdk#1176).
@@ -371,7 +371,7 @@ pub(crate) struct DeferredPeelGroupState {
     /// additionally requires the storage write generation, covering same-name
     /// anchor replacement and pruning without reading anchor blobs. Untracked
     /// storage never reuses entries. Successful temporary rewinds update only
-    /// a matching generation after restoring live state, before any await.
+    /// a matching generation after restoring live state, before peeling.
     /// Entries cannot outgrow retained anchors, and are never persisted.
     past_peel_contexts: Option<Arc<crate::message_processor::ingest::PastPeelContextCache>>,
     /// Per-row verdicts backing `stored_convergence_commit_edges`: the
