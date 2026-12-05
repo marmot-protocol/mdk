@@ -76,14 +76,30 @@ fn builder_rejects_missing_peeler() {
 
 #[test]
 fn builder_rejects_non_mandatory_ciphersuite() {
-    // spec/foundation/mls-protocol.md:11-15 — only
-    // MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 (0x0001) is permitted.
+    // Reject off-spec ciphersuites (e.g. ChaCha20Poly1305 0x0003), whether
+    // configured as the primary suite or inside `supported_ciphersuites`.
+    let non_mandatory =
+        cgka_engine::Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
     let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
         .legacy_compatibility_profile()
         .identity(valid_identity(b"self-identity"))
         .account_identity_proof_signer(proof_signer(b"self-identity"))
         .peeler(Box::new(StubPeeler))
-        .ciphersuite(cgka_engine::Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519)
+        .ciphersuite(non_mandatory)
+        .build();
+    assert!(matches!(
+        res,
+        Err(EngineError::UnsupportedCiphersuite {
+            got: 0x0003,
+            required: 0x0001,
+        })
+    ));
+
+    let res = EngineBuilder::new(SqliteAccountStorage::in_memory_for_test().unwrap())
+        .identity(valid_identity(b"self-identity"))
+        .account_identity_proof_signer(proof_signer(b"self-identity"))
+        .peeler(Box::new(StubPeeler))
+        .supported_ciphersuites([cgka_engine::DEFAULT_CIPHERSUITE, non_mandatory])
         .build();
     assert!(matches!(
         res,

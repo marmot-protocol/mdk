@@ -236,7 +236,7 @@ mod tests {
             .with_leaf_node_extensions(
                 engine
                     .identity
-                    .leaf_extensions(&engine.supported_app_components, None)
+                    .leaf_extensions_for(engine.ciphersuite, &engine.supported_app_components, None)
                     .unwrap(),
             )
             .unwrap()
@@ -252,7 +252,10 @@ mod tests {
             &provider,
             engine.identity.signer(),
             &config,
-            engine.identity.credential_with_key(),
+            engine
+                .identity
+                .credential_with_key_for_ciphersuite(engine.ciphersuite)
+                .unwrap(),
         )
         .unwrap();
         let before = GroupActivitySnapshot::capture(&group);

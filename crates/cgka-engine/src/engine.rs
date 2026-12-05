@@ -372,6 +372,7 @@ pub struct Engine<S: StorageProvider> {
     pub(crate) new_protocol_profile: ProtocolProfile,
     pub(crate) peeler: Arc<dyn TransportPeeler>,
     pub(crate) ciphersuite: Ciphersuite,
+    pub(crate) supported_ciphersuites: Vec<Ciphersuite>,
     pub(crate) max_past_epochs: usize,
     pub(crate) wall_clock: Arc<dyn WallClock>,
     /// Times every in-process budget, deadline and duration metric. Its
@@ -618,6 +619,7 @@ pub struct EngineBuilder<S: StorageProvider> {
     allow_legacy_compatibility_profile: bool,
     peeler: Option<Box<dyn TransportPeeler>>,
     ciphersuite: Ciphersuite,
+    supported_ciphersuites: Vec<Ciphersuite>,
     max_past_epochs: usize,
     wall_clock: Arc<dyn WallClock>,
     monotonic: Arc<dyn MonotonicClock>,
@@ -644,6 +646,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             allow_legacy_compatibility_profile: false,
             peeler: None,
             ciphersuite: DEFAULT_CIPHERSUITE,
+            supported_ciphersuites: Vec::new(),
             max_past_epochs: crate::wire_format::DEFAULT_MAX_PAST_EPOCHS,
             wall_clock: Arc::new(SystemWallClock),
             monotonic: Arc::new(SystemMonotonicClock::default()),
@@ -712,8 +715,28 @@ impl<S: StorageProvider> EngineBuilder<S> {
         self
     }
 
+    /// Select the primary/default ciphersuite used when callers omit an
+    /// explicit suite. Always included in [`Self::supported_ciphersuites`].
+    ///
+    /// Note: `device-roster-v1` / `device-tag-v1` device groups (`own_signature_key`)
+    /// require an Ed25519 primary suite (such as [`DEFAULT_CIPHERSUITE`]) until
+    /// `#3975` extends device tags beyond 255-byte roster keys.
     pub fn ciphersuite(mut self, cs: Ciphersuite) -> Self {
         self.ciphersuite = cs;
+        self
+    }
+
+    /// Configure the full set of MLS ciphersuites this engine accepts and can
+    /// operate (deduplicated while preserving order, and always including
+    /// [`Self::ciphersuite`]).
+    ///
+    /// Defaults to `[DEFAULT_CIPHERSUITE]` (`0x0001`). Every configured suite
+    /// must be supported by the build's [`EngineCrypto`] and Cargo features.
+    pub fn supported_ciphersuites(
+        mut self,
+        ciphersuites: impl IntoIterator<Item = Ciphersuite>,
+    ) -> Self {
+        self.supported_ciphersuites = ciphersuites.into_iter().collect();
         self
     }
 
@@ -807,14 +830,23 @@ impl<S: StorageProvider> EngineBuilder<S> {
                 "strict cutover forbids creating a legacy-profile engine".into(),
             ));
         }
-        // spec/foundation/mls-protocol.md:11-15 — Marmot has a single
-        // mandatory-to-implement ciphersuite. Reject any other ciphersuite at
-        // construction so no group can ever be created off-spec.
-        if self.ciphersuite != DEFAULT_CIPHERSUITE {
-            return Err(EngineError::UnsupportedCiphersuite {
-                got: u16::from(self.ciphersuite),
-                required: u16::from(DEFAULT_CIPHERSUITE),
-            });
+        let mut supported_ciphersuites = Vec::new();
+        for suite in self.supported_ciphersuites {
+            if !supported_ciphersuites.contains(&suite) {
+                supported_ciphersuites.push(suite);
+            }
+        }
+        if !supported_ciphersuites.contains(&self.ciphersuite) {
+            supported_ciphersuites.insert(0, self.ciphersuite);
+        }
+        let crypto = new_crypto();
+        for &suite in &supported_ciphersuites {
+            if !crate::provider::engine_supports_ciphersuite(&crypto, suite) {
+                return Err(EngineError::UnsupportedCiphersuite {
+                    got: u16::from(suite),
+                    required: u16::from(DEFAULT_CIPHERSUITE),
+                });
+            }
         }
         // Normal builds keep the MLS past-epoch window pinned to the v1
         // app-message horizon. Only explicit test harness builds may shrink it
@@ -845,9 +877,14 @@ impl<S: StorageProvider> EngineBuilder<S> {
             crate::openmls_projection::recover_interrupted_rewind_guards_at_open(&self.storage)?,
         );
 
-        let crypto = new_crypto();
-        let identity = Identity::load_or_generate(
+        let extra_ciphersuites: Vec<Ciphersuite> = supported_ciphersuites
+            .iter()
+            .copied()
+            .filter(|suite| *suite != self.ciphersuite)
+            .collect();
+        let identity = Identity::load_or_generate_for_ciphersuites(
             self.ciphersuite,
+            &extra_ciphersuites,
             identity_bytes,
             &self.storage,
             &crypto,
@@ -915,6 +952,7 @@ impl<S: StorageProvider> EngineBuilder<S> {
             new_protocol_profile: self.new_protocol_profile,
             peeler: Arc::from(peeler),
             ciphersuite: self.ciphersuite,
+            supported_ciphersuites,
             max_past_epochs: self.max_past_epochs,
             wall_clock: self.wall_clock,
             monotonic: self.monotonic,
@@ -1020,6 +1058,93 @@ impl<S: StorageProvider> Engine<S> {
             return None;
         }
         self.epoch_manager.state(group_id).cloned()
+    }
+
+    /// Primary/default MLS ciphersuite configured on this engine.
+    pub fn ciphersuite(&self) -> Ciphersuite {
+        self.ciphersuite
+    }
+
+    /// All MLS ciphersuites this engine accepts and can operate, in configured
+    /// order.
+    pub fn supported_ciphersuites(&self) -> &[Ciphersuite] {
+        &self.supported_ciphersuites
+    }
+
+    /// Live MLS ciphersuite for `group_id`.
+    pub fn group_ciphersuite(&self, group_id: &GroupId) -> Result<Ciphersuite, EngineError> {
+        self.ensure_group_live(group_id)?;
+        self.with_mls_group(group_id, |group| Ok(group.ciphersuite()))
+    }
+
+    /// Public MLS leaf signature key bytes for `ciphersuite`.
+    pub fn own_signature_key_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<Vec<u8>, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        Ok(self
+            .signer_key_pair_for_ciphersuite(ciphersuite)?
+            .to_public_vec())
+    }
+
+    pub(crate) fn is_ciphersuite_supported(&self, ciphersuite: Ciphersuite) -> bool {
+        self.supported_ciphersuites.contains(&ciphersuite)
+    }
+
+    pub(crate) fn ensure_ciphersuite_supported(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<(), EngineError> {
+        if self.is_ciphersuite_supported(ciphersuite) {
+            Ok(())
+        } else {
+            Err(EngineError::UnsupportedCiphersuite {
+                got: u16::from(ciphersuite),
+                required: u16::from(self.ciphersuite),
+            })
+        }
+    }
+
+    pub(crate) fn signer_key_pair_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<&openmls_basic_credential::SignatureKeyPair, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        self.identity
+            .signer_for_ciphersuite(ciphersuite)
+            .ok_or_else(|| {
+                EngineError::Other(format!(
+                    "missing signer for ciphersuite 0x{:04x}",
+                    u16::from(ciphersuite)
+                ))
+            })
+    }
+
+    /// Signer routed through `self.crypto` so non-Ed25519 suites such as
+    /// ML-DSA do not depend on `openmls_basic_credential`'s own PQ feature.
+    pub(crate) fn signer_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<openmls_basic_credential::ProviderSigner<'_, EngineCrypto>, EngineError> {
+        Ok(self
+            .signer_key_pair_for_ciphersuite(ciphersuite)?
+            .signer(&self.crypto))
+    }
+
+    pub(crate) fn credential_with_key_for_ciphersuite(
+        &self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<openmls::prelude::CredentialWithKey, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        self.identity
+            .credential_with_key_for_ciphersuite(ciphersuite)
+            .ok_or_else(|| {
+                EngineError::Other(format!(
+                    "missing credential for ciphersuite 0x{:04x}",
+                    u16::from(ciphersuite)
+                ))
+            })
     }
 
     /// Capture the adopted Marmot conformance projection for one live group.
@@ -1853,6 +1978,14 @@ impl<S: StorageProvider> Engine<S> {
         .map(AuditedIngest::into_outcome)
     }
 
+    /// Build + persist a fresh last-resort KeyPackage for `ciphersuite`.
+    pub async fn fresh_key_package_for_ciphersuite(
+        &mut self,
+        ciphersuite: Ciphersuite,
+    ) -> Result<KeyPackage, EngineError> {
+        self.do_fresh_key_package_for_ciphersuite(ciphersuite)
+    }
+
     /// Accept a Welcome addressed to the local identity with an optional
     /// caller-supplied TLS ratchet tree (marmot-protocol/mdk#3516).
     pub async fn join_welcome_with_ratchet_tree(
@@ -2122,6 +2255,33 @@ impl<S: StorageProvider> Engine<S> {
         result
     }
 
+    pub async fn create_group_with_ciphersuite(
+        &mut self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        self.create_group_with_ciphersuite_and_audit_context(req, ciphersuite, None)
+            .await
+    }
+
+    pub async fn create_group_with_ciphersuite_and_audit_context(
+        &mut self,
+        req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
+        context: Option<AuditEventContext>,
+    ) -> Result<(GroupId, SendResult), EngineError> {
+        self.create_group_audited(
+            req,
+            ciphersuite,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            context,
+        )
+        .await
+    }
+
     pub async fn create_group_with_audit_context(
         &mut self,
         req: CreateGroupRequest,
@@ -2146,8 +2306,10 @@ impl<S: StorageProvider> Engine<S> {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        let ciphersuite = self.ciphersuite;
         self.create_group_audited(
             req,
+            ciphersuite,
             optional_app_components,
             Vec::new(),
             None,
@@ -2173,8 +2335,10 @@ impl<S: StorageProvider> Engine<S> {
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        let ciphersuite = self.ciphersuite;
         self.create_group_audited(
             req,
+            ciphersuite,
             optional_app_components,
             siblings,
             None,
@@ -2203,18 +2367,29 @@ impl<S: StorageProvider> Engine<S> {
         welcome_deliver_until: Timestamp,
         context: Option<AuditEventContext>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        let ciphersuite = self.ciphersuite;
         let chosen = crate::group_lifecycle::ChosenGroup {
             group_id,
             roster_update,
             welcome_deliver_until,
         };
-        self.create_group_audited(req, Vec::new(), Vec::new(), Some(chosen), None, context)
-            .await
+        self.create_group_audited(
+            req,
+            ciphersuite,
+            Vec::new(),
+            Vec::new(),
+            Some(chosen),
+            None,
+            context,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_group_audited(
         &mut self,
         req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         chosen: Option<crate::group_lifecycle::ChosenGroup>,
@@ -2242,6 +2417,7 @@ impl<S: StorageProvider> Engine<S> {
         let result = engine
             .do_create_group(
                 req,
+                ciphersuite,
                 optional_app_components,
                 siblings,
                 chosen,
@@ -2906,6 +3082,7 @@ impl<S: StorageProvider> Engine<S> {
                 .ok_or(GroupHydrationQuarantineReason::OpenMlsGroupMissing)?
         };
 
+        let group_ciphersuite = mls_group.ciphersuite();
         // Record the transport routing id as soon as the MLS state loads —
         // before any validation that can quarantine the group — so inbound
         // messages for a quarantined-but-loadable group still resolve to the
@@ -2918,6 +3095,14 @@ impl<S: StorageProvider> Engine<S> {
             self.index_transport_group_route(transport_group_id, group_id, current_epoch);
         }
         self.route_backfill_pending.remove(group_id);
+        // Reopening an engine whose configured `supported_ciphersuites` omits an
+        // existing group's suite quarantines that group cleanly under
+        // `OpenMlsLoadFailed` (preserving `crates/traits` compatibility in Phase A2)
+        // after registering its transport route. Pending publications are discarded
+        // on quarantine drain; re-enabling the suite and re-hydrating recovers the group.
+        if !self.is_ciphersuite_supported(group_ciphersuite) {
+            return Err(GroupHydrationQuarantineReason::OpenMlsLoadFailed);
+        }
         let wire_protocol_profile =
             crate::account_identity_proof::protocol_profile_of_group(&mls_group)
                 .map_err(|_| GroupHydrationQuarantineReason::MemberValidationFailed)?;
@@ -2941,7 +3126,7 @@ impl<S: StorageProvider> Engine<S> {
         // correctness never depends on the marker — only performance. A marker
         // computation/IO failure simply falls back to full validation.
         let current_marker =
-            crate::group_lifecycle::compute_validated_tree_marker(&mls_group, self.ciphersuite)
+            crate::group_lifecycle::compute_validated_tree_marker(&mls_group, group_ciphersuite)
                 .ok();
         let already_validated = match (
             &current_marker,
@@ -2953,7 +3138,7 @@ impl<S: StorageProvider> Engine<S> {
         if !already_validated {
             crate::group_lifecycle::validate_member_credentials_and_account_proofs(
                 &mls_group,
-                self.ciphersuite,
+                group_ciphersuite,
             )
             .map_err(|_| GroupHydrationQuarantineReason::MemberValidationFailed)?;
             // Validation passed for this tree state; persist the marker so the
@@ -5794,7 +5979,7 @@ impl<S: StorageProvider> Engine<S> {
 
     /// Liveness-gated read-only access to the group's `MlsGroup`, served from
     /// the engine's group cache. A missing group maps to `UnknownGroup`.
-    fn with_live_mls_group<R>(
+    pub(crate) fn with_live_mls_group<R>(
         &self,
         group_id: &GroupId,
         f: impl FnOnce(&openmls::group::MlsGroup) -> Result<R, EngineError>,
@@ -6551,6 +6736,9 @@ impl<S: StorageProvider + 'static> CgkaEngine for Engine<S> {
         self.identity.self_id().clone()
     }
 
+    /// Returns the primary ciphersuite's public MLS signature key.
+    /// Device groups / `device-tag-v1` require an Ed25519 primary suite until
+    /// `#3975` removes the 255-byte `device-roster-v1` key cap.
     fn own_signature_key(&self) -> Vec<u8> {
         self.identity.signer().to_public_vec()
     }

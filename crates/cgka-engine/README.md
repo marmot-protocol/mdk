@@ -181,6 +181,7 @@ invalidated input.
 
 ```sh
 cargo test -p cgka-engine
+just test-pq-ciphersuites-experimental
 ```
 
 These tests cover the engine boundary with one or a few `Engine<SqliteAccountStorage>` instances over in-memory

@@ -15,6 +15,7 @@ mod hydration_quarantine;
 mod ingest;
 mod invite_leave;
 mod mip03_guards;
+mod multi_suite;
 mod pending_commit_recovery;
 mod pq_provider_kats;
 mod publish_lifecycle;

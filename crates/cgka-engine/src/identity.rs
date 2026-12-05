@@ -345,11 +345,6 @@ impl Identity {
             .expect("default ciphersuite signer is initialized during Identity construction")
     }
 
-    pub(crate) fn credential_with_key(&self) -> CredentialWithKey {
-        self.credential_with_key_for_ciphersuite(self.default_ciphersuite)
-            .expect("default ciphersuite credential is initialized during Identity construction")
-    }
-
     #[cfg(test)]
     pub(crate) fn account_identity_proof(
         &self,
@@ -395,20 +390,6 @@ impl Identity {
         };
         Extensions::from_vec(extensions)
             .map_err(|error| EngineError::Backend(format!("leaf extensions: {error:?}")))
-    }
-
-    /// Extensions for a new own LeafNode under `self.default_ciphersuite`,
-    /// carrying `device_tag` when this device can tag.
-    pub(crate) fn leaf_extensions(
-        &self,
-        supported_app_components: &cgka_traits::app_components::AppComponentSet,
-        device_tag: Option<Vec<u8>>,
-    ) -> Result<Extensions<LeafNode>, EngineError> {
-        self.leaf_extensions_for(
-            self.default_ciphersuite,
-            supported_app_components,
-            device_tag,
-        )
     }
 }
 

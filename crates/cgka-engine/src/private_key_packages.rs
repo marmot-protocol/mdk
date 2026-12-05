@@ -485,6 +485,24 @@ pub fn private_key_package_stock(
         .count()
 }
 
+fn issued_record_ciphersuite(
+    record: &IssuedPrivateKeyPackage,
+) -> Option<openmls_traits::types::Ciphersuite> {
+    let mut cursor = record.key_package.as_slice();
+    let msg_version = openmls::prelude::ProtocolVersion::tls_deserialize(&mut cursor).ok()?;
+    let wire_format = openmls::prelude::WireFormat::tls_deserialize(&mut cursor).ok()?;
+    if msg_version != openmls::prelude::ProtocolVersion::Mls10
+        || wire_format != openmls::prelude::WireFormat::KeyPackage
+    {
+        return None;
+    }
+    let kp_version = openmls::prelude::ProtocolVersion::tls_deserialize(&mut cursor).ok()?;
+    if kp_version != openmls::prelude::ProtocolVersion::Mls10 {
+        return None;
+    }
+    openmls_traits::types::Ciphersuite::tls_deserialize(&mut cursor).ok()
+}
+
 impl<S: StorageProvider> Engine<S> {
     /// Issue `count` private KeyPackages to the sibling in `recipient`, each
     /// recorded in the same transaction as its private bundle, its hand-off
@@ -506,10 +524,38 @@ impl<S: StorageProvider> Engine<S> {
         request: Option<&MessageId>,
         now: u64,
     ) -> Result<usize, EngineError> {
+        self.issue_private_key_packages_for_ciphersuite(
+            recipient,
+            count,
+            request,
+            now,
+            self.ciphersuite,
+        )
+    }
+
+    /// Issue single-use private KeyPackages under `ciphersuite` to `recipient`.
+    ///
+    /// Preserves the global per-recipient [`MAX_RETAINED_PRIVATE_KEY_PACKAGES`]
+    /// bound across all ciphersuites while scoping request uncounting and
+    /// at-cap retained reissuance strictly to packages matching `ciphersuite`,
+    /// returning fewer (including `0`) if fewer matching packages fit or exist.
+    pub fn issue_private_key_packages_for_ciphersuite(
+        &mut self,
+        recipient: &DeviceSlotId,
+        count: usize,
+        request: Option<&MessageId>,
+        now: u64,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<usize, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
         let count = count.min(MAX_PRIVATE_KEY_PACKAGE_WANT as usize);
         self.storage.with_transaction(|storage| {
             let private = private_storage(storage)?;
             let records = private.list_issued_private_key_packages()?;
+            let record_matches: Vec<bool> = records
+                .iter()
+                .map(|record| issued_record_ciphersuite(record) == Some(ciphersuite))
+                .collect();
             if let Some(request) = request {
                 if records
                     .iter()
@@ -517,14 +563,13 @@ impl<S: StorageProvider> Engine<S> {
                 {
                     return Ok(0);
                 }
-                for record in records
-                    .iter()
-                    .filter(|record| &record.recipient_slot == recipient && record.counted)
-                {
-                    private.put_issued_private_key_package(&IssuedPrivateKeyPackage {
-                        counted: false,
-                        ..record.clone()
-                    })?;
+                for (record, matches_suite) in records.iter().zip(&record_matches) {
+                    if *matches_suite && &record.recipient_slot == recipient && record.counted {
+                        private.put_issued_private_key_package(&IssuedPrivateKeyPackage {
+                            counted: false,
+                            ..record.clone()
+                        })?;
+                    }
                 }
             }
             let retained = records
@@ -533,7 +578,8 @@ impl<S: StorageProvider> Engine<S> {
                 .count();
             let fresh = count.min(MAX_RETAINED_PRIVATE_KEY_PACKAGES.saturating_sub(retained));
             for _ in 0..fresh {
-                let (wire, key_package) = self.build_key_package(storage, false)?;
+                let (wire, key_package) =
+                    self.build_key_package_for_ciphersuite(storage, false, ciphersuite)?;
                 private.put_issued_private_key_package(&IssuedPrivateKeyPackage {
                     key_package_ref: key_package_ref(&key_package)?.as_slice().to_vec(),
                     recipient_slot: *recipient,
@@ -551,7 +597,13 @@ impl<S: StorageProvider> Engine<S> {
             };
             let mut held: Vec<_> = records
                 .iter()
-                .filter(|record| &record.recipient_slot == recipient && now < record.not_after)
+                .zip(&record_matches)
+                .filter_map(|(record, matches_suite)| {
+                    (*matches_suite
+                        && &record.recipient_slot == recipient
+                        && now < record.not_after)
+                        .then_some(record)
+                })
                 .collect();
             held.sort_by(|a, b| {
                 (b.issued_at, b.not_after, &b.key_package_ref).cmp(&(
@@ -648,7 +700,7 @@ impl<S: StorageProvider> Engine<S> {
             return Ok(SiblingWelcomeJoin::Held { group_id });
         }
         // A private KeyPackage has no publication to name.
-        self.welcome_join_outcome(&msg, Some(content_id), None, joined)
+        self.welcome_join_outcome(&msg, Some(content_id), None, None, joined)
             .map(SiblingWelcomeJoin::Settled)
     }
 
@@ -687,14 +739,27 @@ impl<S: StorageProvider> Engine<S> {
     pub fn uncount_outdated_private_key_packages(&mut self) -> Result<usize, EngineError> {
         let mut outdated = Vec::new();
         for record in self.issued_private_key_packages()? {
+            if !record.counted {
+                continue;
+            }
             let key_package = KeyPackage::new(record.key_package.clone())
                 .with_protocol_profile(ProtocolProfile::Current);
-            // One this device cannot read is left to expire.
-            if record.counted
-                && !self
-                    .key_package_advertises_current_capabilities(&key_package)
-                    .unwrap_or(true)
-            {
+            // One this device cannot decode is left to expire; otherwise judge
+            // it against its own ciphersuite without decoding twice.
+            let is_current = match crate::key_package::decoded_key_package_metadata(&key_package) {
+                Ok((decoded, meta)) => {
+                    match openmls_traits::types::Ciphersuite::try_from(meta.ciphersuite) {
+                        Ok(suite) => self
+                            .decoded_key_package_advertises_current_capabilities(
+                                &decoded, &meta, suite,
+                            )
+                            .unwrap_or(true),
+                        Err(_) => false,
+                    }
+                }
+                Err(_) => true,
+            };
+            if !is_current {
                 outdated.push(IssuedPrivateKeyPackage {
                     counted: false,
                     ..record

@@ -392,6 +392,11 @@ pub struct KeyPackageRequirements {
 }
 
 impl KeyPackageRequirements {
+    /// Target MLS ciphersuite required of candidate KeyPackages.
+    pub fn ciphersuite(&self) -> openmls_traits::types::Ciphersuite {
+        self.ciphersuite
+    }
+
     /// Cheap, time-independent rejection using authenticated publication
     /// metadata. This is only a prefilter: it does not authenticate the
     /// supplied metadata, check lifetime or device tags, or authorize an Add.
@@ -488,11 +493,23 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    /// Admission requirements for a proposed group, before any MLS state is created.
+    /// Admission requirements for a proposed group using the engine's primary
+    /// ciphersuite, before any MLS state is created.
     pub fn create_key_package_requirements(
         &self,
         request: &cgka_traits::engine::CreateGroupRequest,
     ) -> Result<KeyPackageRequirements, EngineError> {
+        self.create_key_package_requirements_for_ciphersuite(request, self.ciphersuite)
+    }
+
+    /// Admission requirements for a proposed group using `ciphersuite`, before
+    /// any MLS state is created.
+    pub fn create_key_package_requirements_for_ciphersuite(
+        &self,
+        request: &cgka_traits::engine::CreateGroupRequest,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<KeyPackageRequirements, EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
         let CreationKeyPackageCapabilities {
             mut required,
             mandatory_components,
@@ -504,7 +521,7 @@ impl<S: StorageProvider> Engine<S> {
         crate::capability_manager::merge_capabilities(&mut required, &required_roles);
         Ok(KeyPackageRequirements {
             profile: self.new_protocol_profile,
-            ciphersuite: self.ciphersuite,
+            ciphersuite,
             required,
         })
     }
@@ -626,9 +643,19 @@ impl<S: StorageProvider> Engine<S> {
         })
     }
 
-    /// Build + persist a fresh KeyPackage, returning its wire bytes.
+    /// Build + persist a fresh KeyPackage under the engine's primary
+    /// ciphersuite, returning its wire bytes.
     pub(crate) fn do_fresh_key_package(&mut self) -> Result<KeyPackage, EngineError> {
-        self.build_fresh_key_package(&self.storage)
+        self.do_fresh_key_package_for_ciphersuite(self.ciphersuite)
+    }
+
+    /// Build + persist a fresh KeyPackage under `ciphersuite`, returning its
+    /// wire bytes.
+    pub(crate) fn do_fresh_key_package_for_ciphersuite(
+        &mut self,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<KeyPackage, EngineError> {
+        self.build_fresh_key_package_for_ciphersuite(&self.storage, ciphersuite)
     }
 
     /// Enumerate KeyPackages whose private OpenMLS bundles are durably usable
@@ -654,19 +681,46 @@ impl<S: StorageProvider> Engine<S> {
         durably_owned_key_packages_with_validity(self.storage.as_ref(), self.new_protocol_profile)
     }
 
-    /// Whether `key_package` advertises what a KeyPackage built now would:
-    /// the same profile, ciphersuite, MLS extensions and proposals, and app
-    /// components, and, once this device can tag, a device tag that reads as
-    /// its own. When the set this client supports changes, or the device
-    /// starts tagging, its published KeyPackage is due for replacement
-    /// (`foundation/key-packages.md`, "Capability advertising";
-    /// device-tag-v1.md, "Producing tags").
+    /// Whether `key_package` advertises what a KeyPackage built now under
+    /// `self.ciphersuite` would.
     pub fn key_package_advertises_current_capabilities(
         &self,
         key_package: &KeyPackage,
     ) -> Result<bool, EngineError> {
+        self.key_package_advertises_current_capabilities_for_ciphersuite(
+            key_package,
+            self.ciphersuite,
+        )
+    }
+
+    /// Whether `key_package` advertises what a KeyPackage built now under
+    /// `ciphersuite` would: the same profile, ciphersuite, MLS extensions and
+    /// proposals, and app components, and, once this device can tag, a device
+    /// tag that reads as its own. When the set this client supports changes, or
+    /// the device starts tagging, its published KeyPackage is due for
+    /// replacement (`foundation/key-packages.md`, "Capability advertising";
+    /// device-tag-v1.md, "Producing tags").
+    pub fn key_package_advertises_current_capabilities_for_ciphersuite(
+        &self,
+        key_package: &KeyPackage,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<bool, EngineError> {
         let (decoded, metadata) = decoded_key_package_metadata(key_package)?;
-        let caps = leaf_capabilities(&self.registry, self.ciphersuite, self.new_protocol_profile);
+        self.decoded_key_package_advertises_current_capabilities(&decoded, &metadata, ciphersuite)
+    }
+
+    pub(crate) fn decoded_key_package_advertises_current_capabilities(
+        &self,
+        decoded: &MlsKeyPackage,
+        metadata: &KeyPackageMetadata,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<bool, EngineError> {
+        if !self.is_ciphersuite_supported(ciphersuite)
+            || metadata.ciphersuite != u16::from(ciphersuite)
+        {
+            return Ok(false);
+        }
+        let caps = leaf_capabilities(&self.registry, ciphersuite, self.new_protocol_profile);
         let advertised = crate::capabilities::advertised_capabilities_from_caps(&caps);
         let own_tag = self.own_device_tag(&self.storage)?;
         if let Some(own_tag) = &own_tag
@@ -676,12 +730,13 @@ impl<S: StorageProvider> Engine<S> {
         }
         // An empty stand-in tag gives the list a tagged KeyPackage advertises.
         let app_components = crate::app_components::app_components_of_leaf_extensions(
-            &self
-                .identity
-                .leaf_extensions(&self.supported_app_components, own_tag.map(|_| Vec::new()))?,
+            &self.identity.leaf_extensions_for(
+                ciphersuite,
+                &self.supported_app_components,
+                own_tag.map(|_| Vec::new()),
+            )?,
         )?;
         Ok(metadata.protocol_profile == self.new_protocol_profile
-            && metadata.ciphersuite == u16::from(self.ciphersuite)
             && metadata
                 .mls_extensions
                 .iter()
@@ -699,7 +754,8 @@ impl<S: StorageProvider> Engine<S> {
                 .eq(app_components.ids))
     }
 
-    /// Build + persist a fresh KeyPackage using the supplied storage view.
+    /// Build + persist a fresh KeyPackage under `ciphersuite` using the
+    /// supplied storage view.
     ///
     /// Maintenance uses this inside `StorageProvider::with_transaction` so the
     /// OpenMLS private bundle and the lifecycle record become durable together.
@@ -707,30 +763,42 @@ impl<S: StorageProvider> Engine<S> {
     /// Once this device can tag, every KeyPackage it builds carries a fresh
     /// device tag, whether it is published or handed to a sibling
     /// (device-tag-v1.md, "Producing tags").
-    pub(crate) fn build_fresh_key_package(&self, storage: &S) -> Result<KeyPackage, EngineError> {
-        Ok(self.build_key_package(storage, true)?.0)
+    pub(crate) fn build_fresh_key_package_for_ciphersuite(
+        &self,
+        storage: &S,
+        ciphersuite: openmls_traits::types::Ciphersuite,
+    ) -> Result<KeyPackage, EngineError> {
+        Ok(self
+            .build_key_package_for_ciphersuite(storage, true, ciphersuite)?
+            .0)
     }
 
-    /// Build + persist a KeyPackage with this device's current lifetime and
-    /// capabilities, returning its wire bytes and the validated KeyPackage.
-    /// A single-use one (`last_resort` false) is deleted by OpenMLS when a
-    /// Welcome consumes it.
-    pub(crate) fn build_key_package(
+    /// Build + persist a KeyPackage under `ciphersuite` with this device's
+    /// current lifetime and capabilities, returning its wire bytes and the
+    /// validated KeyPackage. A single-use one (`last_resort` false) is deleted
+    /// by OpenMLS when a Welcome consumes it.
+    pub(crate) fn build_key_package_for_ciphersuite(
         &self,
         storage: &S,
         last_resort: bool,
+        ciphersuite: openmls_traits::types::Ciphersuite,
     ) -> Result<(KeyPackage, MlsKeyPackage), EngineError> {
-        let caps = leaf_capabilities(&self.registry, self.ciphersuite, self.new_protocol_profile);
+        self.ensure_ciphersuite_supported(ciphersuite)?;
+        let caps = leaf_capabilities(&self.registry, ciphersuite, self.new_protocol_profile);
         let device_tag = self
             .own_device_tag(storage)
             .ok()
             .flatten()
-            .map(|own| own.seal(&self.crypto, self.identity.signer()))
+            .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, ciphersuite))
             .transpose()?;
-        let leaf_extensions = self
-            .identity
-            .leaf_extensions(&self.supported_app_components, device_tag)?;
+        let leaf_extensions = self.identity.leaf_extensions_for(
+            ciphersuite,
+            &self.supported_app_components,
+            device_tag,
+        )?;
         let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+        let signer = self.signer_for_ciphersuite(ciphersuite)?;
+        let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
 
         let mut builder = MlsKeyPackage::builder()
             .key_package_lifetime(Lifetime::new(KEY_PACKAGE_LIFETIME_SECS))
@@ -740,12 +808,7 @@ impl<S: StorageProvider> Engine<S> {
             builder = builder.mark_as_last_resort();
         }
         let bundle = builder
-            .build(
-                self.ciphersuite,
-                &provider,
-                self.identity.signer(),
-                self.identity.credential_with_key(),
-            )
+            .build(ciphersuite, &provider, &signer, credential_with_key)
             .map_err(|e| EngineError::Backend(format!("key_package build: {e:?}")))?;
 
         let mls_msg: MlsMessageOut = bundle.key_package().clone().into();
@@ -991,7 +1054,9 @@ mod tests {
         let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
         let engine =
             crate::distributed_convergence::tests::test_engine_with_storage(storage.clone());
-        let generated = engine.build_fresh_key_package(&storage).unwrap();
+        let generated = engine
+            .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
         let lifetime = key_package_metadata(&generated).unwrap();
         let profile = engine.new_protocol_profile;
         let read_at = |at| owned_key_packages_judged_at(&storage, profile, at).unwrap();
@@ -1040,7 +1105,9 @@ mod tests {
         let storage = storage_sqlite::SqliteAccountStorage::in_memory_for_test().unwrap();
         let engine =
             crate::distributed_convergence::tests::test_engine_with_storage(storage.clone());
-        let generated = engine.build_fresh_key_package(&storage).unwrap();
+        let generated = engine
+            .build_fresh_key_package_for_ciphersuite(&storage, crate::DEFAULT_CIPHERSUITE)
+            .unwrap();
         let lifetime = key_package_metadata(&generated).unwrap();
         let stored = storage.stored_key_package_bundles().unwrap();
         let mut value: serde_json::Value = serde_json::from_slice(&stored[0].value).unwrap();

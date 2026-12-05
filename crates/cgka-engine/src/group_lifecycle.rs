@@ -224,6 +224,7 @@ pub(crate) fn terminal_welcome_error(error: &EngineError) -> bool {
             | EngineError::InvalidCredentialIdentity(_)
             | EngineError::InvalidAccountIdentityProof(_)
             | EngineError::MissingRequiredCapabilities { .. }
+            | EngineError::UnsupportedCiphersuite { .. }
             | EngineError::NotGroupAdmin { .. }
             | EngineError::WelcomeAlreadyProcessed
             | EngineError::SiblingWelcomePredatesForget
@@ -395,15 +396,17 @@ impl<S: StorageProvider> Engine<S> {
     }
 
     /// Implementation of `CgkaEngine::create_group`, optionally under a group
-    /// id the host chose.
+    /// id the host chose and an explicit MLS ciphersuite.
     pub(crate) async fn do_create_group(
         &mut self,
         req: CreateGroupRequest,
+        ciphersuite: Ciphersuite,
         optional_app_components: Vec<cgka_traits::app_components::AppComponentData>,
         siblings: Vec<cgka_traits::engine::SiblingKeyPackage>,
         chosen: Option<ChosenGroup>,
         welcome_check: Option<&dyn cgka_traits::WelcomeSizeCheck>,
     ) -> Result<(GroupId, SendResult), EngineError> {
+        self.ensure_ciphersuite_supported(ciphersuite)?;
         if self.new_protocol_profile == ProtocolProfile::Legacy {
             self.epoch_manager.ensure_pending_space()?;
         }
@@ -484,6 +487,12 @@ impl<S: StorageProvider> Engine<S> {
         // (mdk#746).
         for kp in &req.members {
             let parsed = self.parse_key_package(kp)?;
+            if parsed.ciphersuite() != ciphersuite {
+                return Err(EngineError::UnsupportedCiphersuite {
+                    got: u16::from(parsed.ciphersuite()),
+                    required: u16::from(ciphersuite),
+                });
+            }
             if kp.protocol_profile != self.new_protocol_profile {
                 return Err(EngineError::InvalidAccountIdentityProof(format!(
                     "cannot create a {:?} group from a {:?} KeyPackage",
@@ -584,6 +593,7 @@ impl<S: StorageProvider> Engine<S> {
                 };
                 let had = capabilities_of_key_package(&parsed);
                 if sibling.key_package.protocol_profile != self.new_protocol_profile
+                    || parsed.ciphersuite() != ciphersuite
                     || !required_caps.missing_from(&had).is_empty()
                     || !required_role_caps.missing_from(&had).is_empty()
                     || !optional_ids.missing_from(&had.app_components).is_empty()
@@ -600,8 +610,7 @@ impl<S: StorageProvider> Engine<S> {
 
         // 2. Build the group config with leaf capabilities, MLS
         //    RequiredCapabilities, and Marmot app-component state.
-        let leaf_caps =
-            leaf_capabilities(&self.registry, self.ciphersuite, self.new_protocol_profile);
+        let leaf_caps = leaf_capabilities(&self.registry, ciphersuite, self.new_protocol_profile);
         debug_assert_eq!(
             self.identity.protocol_profile(),
             self.new_protocol_profile,
@@ -614,25 +623,27 @@ impl<S: StorageProvider> Engine<S> {
             .app_components
             .contains(DEVICE_ROSTER_COMPONENT_ID)
         {
-            let own_slot = own_device_slot(self.storage.as_ref(), self.ciphersuite)
+            let own_slot = own_device_slot(self.storage.as_ref(), ciphersuite)
                 .ok()
                 .flatten();
+            let own_key = self.signer_key_pair_for_ciphersuite(ciphersuite)?.public();
             req.app_components
                 .iter()
                 .find(|component| component.component_id == DEVICE_ROSTER_COMPONENT_ID)
                 .and_then(|component| decode_device_roster_v1(&component.data).ok())
-                .and_then(|roster| {
-                    OwnDeviceTag::find(roster, own_slot, self.identity.signer().public())
-                })
+                .and_then(|roster| OwnDeviceTag::find(roster, own_slot, ciphersuite, own_key))
         } else {
             self.own_device_tag(&self.storage).ok().flatten()
         };
         let device_tag = own_tag
-            .map(|own| own.seal(&self.crypto, self.identity.signer()))
+            .as_ref()
+            .map(|own| self.seal_own_device_tag_for_ciphersuite(own, ciphersuite))
             .transpose()?;
-        let leaf_extensions = self
-            .identity
-            .leaf_extensions(&self.supported_app_components, device_tag)?;
+        let leaf_extensions = self.identity.leaf_extensions_for(
+            ciphersuite,
+            &self.supported_app_components,
+            device_tag,
+        )?;
 
         // Validate the creator (implicit admin) on the SAME x-only secp256k1
         // basis as the co-admins below (mdk#737 review), so no admin-set entry
@@ -672,7 +683,7 @@ impl<S: StorageProvider> Engine<S> {
         .map_err(|e| EngineError::Backend(format!("extensions: {e:?}")))?;
 
         let group_config = MlsGroupCreateConfig::builder()
-            .ciphersuite(self.ciphersuite)
+            .ciphersuite(ciphersuite)
             .capabilities(leaf_caps)
             .with_leaf_node_extensions(leaf_extensions)
             .map_err(|e| EngineError::Backend(format!("leaf extensions: {e:?}")))?
@@ -685,20 +696,17 @@ impl<S: StorageProvider> Engine<S> {
 
         let create_initial = |storage: &S| {
             let provider = EngineOpenMlsProvider::<S>::new(&self.crypto, storage.mls_storage());
+            let signer = self.signer_for_ciphersuite(ciphersuite)?;
+            let credential_with_key = self.credential_with_key_for_ciphersuite(ciphersuite)?;
             let mls_group = match &chosen {
                 Some(ChosenGroup { group_id, .. }) => MlsGroup::new_with_group_id(
                     &provider,
-                    self.identity.signer(),
+                    &signer,
                     &group_config,
                     openmls::group::GroupId::from_slice(group_id.as_slice()),
-                    self.identity.credential_with_key(),
+                    credential_with_key,
                 ),
-                None => MlsGroup::new(
-                    &provider,
-                    self.identity.signer(),
-                    &group_config,
-                    self.identity.credential_with_key(),
-                ),
+                None => MlsGroup::new(&provider, &signer, &group_config, credential_with_key),
             }
             .map_err(|e| EngineError::Backend(format!("group new: {e:?}")))?;
             crate::app_components::validate_current_profile_group_invariants(&mls_group)?;
@@ -791,8 +799,9 @@ impl<S: StorageProvider> Engine<S> {
                         })?
                     }
                     None => {
+                        let signer = self.signer_for_ciphersuite(ciphersuite)?;
                         let (_commit_out, welcome_out, _group_info) = mls_group
-                            .add_members(&provider, self.identity.signer(), &parsed_kps)
+                            .add_members(&provider, &signer, &parsed_kps)
                             .map_err(|e| EngineError::Backend(format!("add_members: {e:?}")))?;
                         welcome_out
                     }
@@ -810,7 +819,7 @@ impl<S: StorageProvider> Engine<S> {
                     staged,
                     &mls_group,
                     self.identity.self_id(),
-                    self.ciphersuite,
+                    mls_group.ciphersuite(),
                 )?;
                 Some(crate::welcome_split::SplitWelcome::from_mls_message(
                     &welcome_out,
@@ -1076,7 +1085,7 @@ impl<S: StorageProvider> Engine<S> {
                         crate::capability_manager::check_own_leaf(
                             &mls_group,
                             self.identity.self_id(),
-                            self.ciphersuite,
+                            mls_group.ciphersuite(),
                         )?;
                         // Retain the canonical founding epoch anchor inside the
                         // creation transaction (matching `do_join_welcome`) so a
@@ -1129,7 +1138,7 @@ impl<S: StorageProvider> Engine<S> {
         crate::capability_manager::check_own_leaf(
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         let projected_epoch = if split_welcome.is_some() {
             // Multi-member: the pending commit advances to epoch 1.
@@ -1632,6 +1641,8 @@ impl<S: StorageProvider> Engine<S> {
                 ));
             }
         };
+        let welcome_ciphersuite = welcome.ciphersuite();
+        self.ensure_ciphersuite_supported(welcome_ciphersuite)?;
 
         // 5. Stage + land.
         //
@@ -1698,7 +1709,7 @@ impl<S: StorageProvider> Engine<S> {
             // device consumes nothing and never reaches the rejoin offers.
             let lifecycle = match (&key_package_claim, storage.maintenance_storage()) {
                 (Some(_), Some(maintenance)) => {
-                    maintenance.key_package_lifecycle(u16::from(self.ciphersuite))?
+                    maintenance.key_package_lifecycle(u16::from(welcome_ciphersuite))?
                 }
                 _ => None,
             };
@@ -1954,8 +1965,10 @@ impl<S: StorageProvider> Engine<S> {
             // 5b. Reject the Welcome if any member leaf carries an invalid
             // Marmot credential identity (foundation/identity.md,
             // joining.md:65).
-            let protocol_profile =
-                validate_member_credentials_and_account_proofs(&mls_group, self.ciphersuite)?;
+            let protocol_profile = validate_member_credentials_and_account_proofs(
+                &mls_group,
+                mls_group.ciphersuite(),
+            )?;
             if self.new_protocol_profile == ProtocolProfile::Current
                 && protocol_profile != ProtocolProfile::Current
             {
@@ -1988,7 +2001,7 @@ impl<S: StorageProvider> Engine<S> {
             );
             let had = crate::capabilities::self_supported_capabilities(
                 &self.registry,
-                self.ciphersuite,
+                mls_group.ciphersuite(),
                 &self.supported_app_components,
             );
             let missing = group_required.missing_from(&had);
@@ -2049,7 +2062,7 @@ impl<S: StorageProvider> Engine<S> {
             // another slot, leaves a copy this device can never tag in, and
             // an entry with no key can never get one ("Key binding").
             if accepted_device_group.is_some() {
-                let own_slot = own_device_slot(storage, self.ciphersuite)?;
+                let own_slot = own_device_slot(storage, mls_group.ciphersuite())?;
                 let own_key = mls_group
                     .own_leaf_node()
                     .map(|leaf| leaf.signature_key().as_slice().to_vec());
@@ -2213,7 +2226,7 @@ impl<S: StorageProvider> Engine<S> {
             crate::capability_manager::check_own_leaf(
                 &mls_group,
                 self.identity.self_id(),
-                self.ciphersuite,
+                mls_group.ciphersuite(),
             )?;
             // Only a fully validated device-roster Welcome can consume its
             // exact expectation and join local move bookkeeping. Every write,
@@ -2255,11 +2268,12 @@ impl<S: StorageProvider> Engine<S> {
                 Some(own_leaf_baseline_hash),
             )?;
             if let Some(maintenance) = storage.maintenance_storage() {
+                let group_suite = u16::from(mls_group.ciphersuite());
                 let mut lifecycle = maintenance
-                    .key_package_lifecycle(u16::from(self.ciphersuite))?
+                    .key_package_lifecycle(group_suite)?
                     .unwrap_or_else(|| KeyPackageLifecycleState::slot_only(String::new()));
                 lifecycle.record_consumed_key_package(&consumed_key_package_ref, joined_at);
-                maintenance.put_key_package_lifecycle(u16::from(self.ciphersuite), &lifecycle)?;
+                maintenance.put_key_package_lifecycle(group_suite, &lifecycle)?;
             }
             // The issued record goes with the bundle the join consumed.
             if let Some(record) = &sibling_record {

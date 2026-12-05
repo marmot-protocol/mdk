@@ -441,6 +441,7 @@ impl<S: StorageProvider> Engine<S> {
     fn joined_welcome_names_another_key_package(
         &self,
         content_id: Option<&WelcomeContentId>,
+        welcome_ciphersuite: Option<openmls_traits::types::Ciphersuite>,
         claimed: Option<&MessageId>,
     ) -> Result<bool, EngineError> {
         let Some(content_id) = content_id else {
@@ -449,8 +450,9 @@ impl<S: StorageProvider> Engine<S> {
         if claimed.is_none() || !content_id.is_settled(self.storage.as_ref())? {
             return Ok(false);
         }
+        let ciphersuite = welcome_ciphersuite.unwrap_or(self.ciphersuite);
         let lifecycle = match self.storage.maintenance_storage() {
-            Some(maintenance) => maintenance.key_package_lifecycle(u16::from(self.ciphersuite))?,
+            Some(maintenance) => maintenance.key_package_lifecycle(u16::from(ciphersuite))?,
             None => None,
         };
         Ok(group_lifecycle::joined_welcome_names_another_key_package(
@@ -505,6 +507,10 @@ impl<S: StorageProvider> Engine<S> {
             .as_ref()
             .ok()
             .map(|(_, content_id)| content_id.clone());
+        let welcome_ciphersuite = prepared
+            .as_ref()
+            .ok()
+            .and_then(|(peeled, _)| welcome_ciphersuite_from_peeled(peeled));
         let key_package_claim =
             prepared
                 .as_ref()
@@ -533,7 +539,13 @@ impl<S: StorageProvider> Engine<S> {
             }
             Err(error) => Err(error),
         };
-        self.welcome_join_outcome(msg, content_id, key_package_claim, joined)
+        self.welcome_join_outcome(
+            msg,
+            content_id,
+            welcome_ciphersuite,
+            key_package_claim,
+            joined,
+        )
     }
 
     /// The ingest outcome of a Welcome join, shared by both Welcome routes.
@@ -544,6 +556,7 @@ impl<S: StorageProvider> Engine<S> {
         &mut self,
         msg: &TransportMessage,
         content_id: Option<WelcomeContentId>,
+        welcome_ciphersuite: Option<openmls_traits::types::Ciphersuite>,
         key_package_claim: Option<MessageId>,
         joined: Result<GroupId, EngineError>,
     ) -> Result<IngestOutcome, EngineError> {
@@ -559,6 +572,7 @@ impl<S: StorageProvider> Engine<S> {
                 // remembered, as for the same delivery before the join.
                 let category = if self.joined_welcome_names_another_key_package(
                     content_id.as_ref(),
+                    welcome_ciphersuite,
                     key_package_claim.as_ref(),
                 )? {
                     InputRejectionCategory::NotAddressedToThisDevice
@@ -611,7 +625,8 @@ impl<S: StorageProvider> Engine<S> {
                     | EngineError::InvalidAccountIdentityProof(_) => {
                         InputRejectionCategory::InvalidSignature
                     }
-                    EngineError::MissingRequiredCapabilities { .. } => {
+                    EngineError::MissingRequiredCapabilities { .. }
+                    | EngineError::UnsupportedCiphersuite { .. } => {
                         InputRejectionCategory::UnsupportedRequiredFeature
                     }
                     EngineError::NotGroupAdmin { .. }
@@ -2362,6 +2377,8 @@ impl<S: StorageProvider> Engine<S> {
                     .store_pending_proposal(tx_mls_storage, queued)
                     .map_err(|e| EngineError::Backend(format!("store_pending: {e:?}")))?;
             }
+            let group_ciphersuite = mls_group.ciphersuite();
+            let signer = self.signer_for_ciphersuite(group_ciphersuite)?;
             let commit = mls_group
                 .commit_builder()
                 .consume_proposal_store(true)
@@ -2375,7 +2392,7 @@ impl<S: StorageProvider> Engine<S> {
                     <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
                         &tx_provider,
                     ),
-                    self.identity.signer(),
+                    &signer,
                     |_| true,
                 )
                 .map_err(|e| EngineError::Backend(format!("auto_commit build: {e:?}")))?
@@ -2406,7 +2423,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         let commit_bytes = commit_out
             .tls_serialize_detached()
@@ -3347,6 +3364,19 @@ fn convergence_ingest_outcome(
     IngestOutcome::Buffered { group_id, epoch }
 }
 
+fn welcome_ciphersuite_from_peeled(
+    peeled: &cgka_traits::ingest::PeeledMessage,
+) -> Option<openmls_traits::types::Ciphersuite> {
+    let PeeledContent::Welcome { bytes, .. } = &peeled.content else {
+        return None;
+    };
+    let msg_in = MlsMessageIn::tls_deserialize_exact(bytes.as_slice()).ok()?;
+    match msg_in.extract() {
+        MlsMessageBodyIn::Welcome(welcome) => Some(welcome.ciphersuite()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! A sweep defers draining even when it has no candidate contexts.
@@ -3642,6 +3672,7 @@ mod tests {
         let result = engine.welcome_join_outcome(
             &msg,
             Some(content_id),
+            None,
             None,
             Err(EngineError::WelcomeRatchetTreeUnavailable),
         );

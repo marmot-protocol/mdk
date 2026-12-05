@@ -12,6 +12,9 @@ pub const MAX_GROUP_RECOVERY_BODY_BYTES: usize = 128 * 1024;
 pub const MAX_GROUP_RECOVERY_GROUP_ID_BYTES: usize = 1024;
 /// Maximum dedicated recovery KeyPackage TLS payload.
 pub const MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES: usize = 16 * 1024;
+/// Upper bound on encoded recovery device signatures across classical (64 B
+/// Ed25519) and post-quantum (up to 4,627 B ML-DSA-87) ciphersuites.
+pub const MAX_GROUP_RECOVERY_SIGNATURE_BYTES: usize = 8 * 1024;
 
 /// An exact target leaf and coordinating device on an authenticated MLS branch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +41,7 @@ pub struct GroupMemberRecovery {
     pub key_package: KeyPackage,
     pub request_id: [u8; 32],
     pub expires_at: u64,
-    /// Ed25519 proof from the target device's persisted MLS signer.
+    /// Ciphersuite signature proof from the target device's persisted MLS signer.
     pub device_signature: Vec<u8>,
 }
 
@@ -66,7 +69,7 @@ pub enum GroupRecoveryBody {
         source: GroupRecoverySource,
         #[serde(with = "strict_key_package")]
         key_package: KeyPackage,
-        /// Ed25519 signature over [`group_recovery_grant_bytes`].
+        /// Ciphersuite signature over [`group_recovery_grant_bytes`].
         device_signature: Vec<u8>,
     },
 }
@@ -117,7 +120,9 @@ impl GroupRecoveryMessage {
         } = &self.body
         {
             validate_key_package(key_package)?;
-            if device_signature.len() != 64 {
+            if device_signature.is_empty()
+                || device_signature.len() > MAX_GROUP_RECOVERY_SIGNATURE_BYTES
+            {
                 return Err(PeelerError::Malformed(
                     "invalid recovery device signature length".into(),
                 ));
@@ -348,7 +353,7 @@ mod tests {
         assert!(
             GroupRecoveryMessage::decode(&serde_json::to_vec(&missing_signature).unwrap()).is_err()
         );
-        for length in [0, 63, 65] {
+        for length in [0, MAX_GROUP_RECOVERY_SIGNATURE_BYTES + 1] {
             let mut invalid = message.clone();
             if let GroupRecoveryBody::Grant {
                 device_signature, ..
@@ -358,6 +363,17 @@ mod tests {
             }
             assert!(invalid.encode().is_err());
             assert!(GroupRecoveryMessage::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        }
+        for length in [64, 2420, 4627] {
+            let mut valid = message.clone();
+            if let GroupRecoveryBody::Grant {
+                device_signature, ..
+            } = &mut valid.body
+            {
+                *device_signature = vec![0x5a; length];
+            }
+            let encoded = valid.encode().unwrap();
+            assert_eq!(GroupRecoveryMessage::decode(&encoded).unwrap(), valid);
         }
         let mut missing_device = value.clone();
         missing_device["body"]["source"]

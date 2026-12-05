@@ -150,6 +150,7 @@ impl<S: StorageProvider> Engine<S> {
                     .build()
             })
             .unwrap_or_default();
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
         let commit_bundle = mls_group
             .commit_builder()
             .consume_proposal_store(false)
@@ -157,12 +158,7 @@ impl<S: StorageProvider> Engine<S> {
             .leaf_node_parameters(leaf_node_parameters)
             .load_psks(provider.storage())
             .map_err(|e| EngineError::Backend(format!("self_update load_psks: {e:?}")))?
-            .build(
-                provider.rand(),
-                provider.crypto(),
-                self.identity.signer(),
-                |_| true,
-            )
+            .build(provider.rand(), provider.crypto(), &signer, |_| true)
             .map_err(|e| EngineError::Backend(format!("self_update build: {e:?}")))?
             .stage_commit(&provider)
             .map_err(|e| EngineError::Backend(format!("self_update stage: {e:?}")))?;
@@ -180,7 +176,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         crate::app_components::validate_current_profile_invariants_for_staged_commit(
             &mls_group,

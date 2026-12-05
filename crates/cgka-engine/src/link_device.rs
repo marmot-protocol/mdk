@@ -136,7 +136,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         crate::app_components::validate_current_profile_invariants_for_staged_commit(
             &mls_group,
@@ -311,7 +311,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         crate::app_components::validate_current_profile_invariants_for_staged_commit(
             &mls_group,
@@ -417,6 +417,12 @@ impl<S: StorageProvider> Engine<S> {
     ) -> Result<openmls::prelude::KeyPackage, EngineError> {
         let account = crate::app_components::admin_pubkey_from_member_id(self.identity.self_id())?;
         let parsed = self.parse_key_package(key_package)?;
+        if parsed.ciphersuite() != mls_group.ciphersuite() {
+            return Err(EngineError::UnsupportedCiphersuite {
+                got: u16::from(parsed.ciphersuite()),
+                required: u16::from(mls_group.ciphersuite()),
+            });
+        }
         if key_package.protocol_profile != existing.protocol_profile {
             return Err(EngineError::InvalidAccountIdentityProof(format!(
                 "cannot link a {:?} KeyPackage into a {:?} group",

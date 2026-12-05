@@ -40,7 +40,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | --- | --- |
 | `engine.rs` | `Engine<S>`, `EngineBuilder`, `CgkaEngine` impl, `drain_events` / `drain_auto_publish` / `drain_auto_proposals` queues, and `SystemMonotonicClock`. Re-exports `SystemWallClock` and `OsEntropy` from `cgka_traits`. |
 | `identity.rs` | Local signer + credential bundle; `member_id_of_processed_message` / `member_id_of_sender` chokepoints |
-| `provider.rs` | Single internal OpenMLS crypto boundary (`EngineCrypto` = `openmls_rust_crypto::RustCrypto`, `new_crypto()`) and ad-hoc `OpenMlsProvider` adapter composed from crypto + storage. Production retains `RustCrypto` (Config A) because `openmls_libcrux_crypto` currently uses non-strict `hacl::ed25519::verify` without weak/small-order public-key or `R` checks. `openmls_libcrux_crypto` and `draft-ietf-mls-pq-ciphersuites` are enabled only in `[dev-dependencies]` for cross-provider PQ KATs; production group creation, KeyPackage publication, and `LeafNode.capabilities.ciphersuites` stay strictly on `0x0001` (`DEFAULT_CIPHERSUITE`). |
+| `provider.rs` | Single internal OpenMLS crypto boundary (`EngineCrypto` = `openmls_rust_crypto::RustCrypto`, `new_crypto()`), ad-hoc `OpenMlsProvider` adapter composed from crypto + storage, and `engine_supports_ciphersuite`. Production retains `RustCrypto` (Config A) because `openmls_libcrux_crypto` currently uses non-strict `hacl::ed25519::verify` without weak/small-order public-key or `R` checks. `openmls_libcrux_crypto` remains dev-only for cross-provider PQ KATs; experimental PQ ciphersuites are gated behind the non-default `pq-ciphersuites-experimental` feature (Option A, `#3973`), and default runtime `EngineBuilder` configuration stays on `[0x0001]` (`[DEFAULT_CIPHERSUITE]`) unless explicitly opted in via `EngineBuilder::supported_ciphersuites` (`#3974`). |
 | `feature_registry.rs` | Runtime feature → capability-requirement registry |
 | `capabilities.rs` | `cgka_traits::Capability` ↔ OpenMLS `Capabilities` translation |
 | `capability_manager.rs` | `feature_status`, `upgradeable_capabilities` (read from every current leaf), own-leaf and added-leaf profile checks |
@@ -94,9 +94,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `conformance_snapshot.rs` | Feature `test-conformance-snapshot` only: privacy-safe canonical-state and aggregate pending-work projections for the simulator. Structural progress counts completed distinct-context attempts; terminal equality excludes device-local authorship metadata. Never feeds protocol selection or production telemetry |
 | `test_crash_hooks.rs` | Feature `test-crash-hooks` only: subprocess pause points selected by `MDK_CGKA_TEST_CRASH_POINT` |
 
-Features (`Cargo.toml`): `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only;
-production/app consumers must not enable them. Device-group support has no feature: every build may advertise the
-adopted roster.
+Features (`Cargo.toml`): `pq-ciphersuites-experimental` is opt-in and non-default so production, WASM, and Android builds avoid provisional `0x0052` PQ primitives until `#3973` lands final codepoints; `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
 
 ## Design deviations
 
@@ -730,6 +728,7 @@ Deliberately deferred: **H2** (AAD-binding transport wraps to group_id + epoch) 
 cargo test -p cgka-engine
 cargo test -p cgka-engine --features test-policy-overrides   # suites that install custom policies
 just test-convergence-policy-pin                            # default-build v1 policy pin; never with overrides
+just test-pq-ciphersuites-experimental                      # opt-in PQ multi-suite engine tests (#3974)
 ```
 
 For convergence, delivery, branch-selection, group-data, or multi-client changes, also run the simulator's Canary smoke

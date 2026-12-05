@@ -361,6 +361,12 @@ impl<S: StorageProvider> Engine<S> {
         let mut parsed_kps = Vec::with_capacity(key_packages.len() + recovery_sources.len());
         for kp in key_packages {
             let parsed = self.parse_key_package(&kp)?;
+            if parsed.ciphersuite() != mls_group.ciphersuite() {
+                return Err(EngineError::UnsupportedCiphersuite {
+                    got: u16::from(parsed.ciphersuite()),
+                    required: u16::from(mls_group.ciphersuite()),
+                });
+            }
             if !signature_keys.insert(parsed.leaf_node().signature_key().as_slice().to_vec()) {
                 continue;
             }
@@ -483,6 +489,7 @@ impl<S: StorageProvider> Engine<S> {
             // OpenMLS's `add_members`, whose UpdatePath tags this device's
             // leaf when the leaf needs a tag.
             let leaf_node_parameters = self.own_commit_leaf_parameters(&mls_group, &[])?;
+            let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
             let bundle = mls_group
                 .commit_builder()
                 .propose_adds(parsed_kps.iter().cloned())
@@ -490,12 +497,7 @@ impl<S: StorageProvider> Engine<S> {
                 .leaf_node_parameters(leaf_node_parameters)
                 .load_psks(provider.storage())
                 .map_err(|e| EngineError::Backend(format!("add_members load_psks: {e:?}")))?
-                .build(
-                    provider.rand(),
-                    provider.crypto(),
-                    self.identity.signer(),
-                    |_| true,
-                )
+                .build(provider.rand(), provider.crypto(), &signer, |_| true)
                 .map_err(|e| EngineError::Backend(format!("add_members build: {e:?}")))?
                 .stage_commit(&provider)
                 .map_err(|e| EngineError::Backend(format!("add_members stage: {e:?}")))?;
@@ -542,7 +544,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         if !granted_admin_ids.is_empty() || !recovery_sources.is_empty() {
             crate::app_components::validate_admin_leaf_coupling_for_staged_commit(
@@ -927,18 +929,14 @@ impl<S: StorageProvider> Engine<S> {
             // OpenMLS's `remove_members`, whose UpdatePath tags this
             // device's leaf when the leaf needs a tag.
             let leaf_node_parameters = self.own_commit_leaf_parameters(&mls_group, &[])?;
+            let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
             mls_group
                 .commit_builder()
                 .propose_removals(leaf_indices.iter().copied())
                 .leaf_node_parameters(leaf_node_parameters)
                 .load_psks(provider.storage())
                 .map_err(|e| EngineError::Backend(format!("remove_members load_psks: {e:?}")))?
-                .build(
-                    provider.rand(),
-                    provider.crypto(),
-                    self.identity.signer(),
-                    |_| true,
-                )
+                .build(provider.rand(), provider.crypto(), &signer, |_| true)
                 .map_err(|e| EngineError::Backend(format!("remove_members build: {e:?}")))?
                 .stage_commit(&provider)
                 .map_err(|e| EngineError::Backend(format!("remove_members stage: {e:?}")))?
@@ -985,7 +983,7 @@ impl<S: StorageProvider> Engine<S> {
             staged_commit,
             &mls_group,
             self.identity.self_id(),
-            self.ciphersuite,
+            mls_group.ciphersuite(),
         )?;
         crate::app_components::validate_current_profile_invariants_for_staged_commit(
             &mls_group,
@@ -1249,8 +1247,9 @@ impl<S: StorageProvider> Engine<S> {
             });
         }
 
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
         let proposal = mls_group
-            .leave_group_via_self_remove(&provider, self.identity.signer())
+            .leave_group_via_self_remove(&provider, &signer)
             .map_err(|e| EngineError::Backend(format!("self_remove: {e:?}")))?;
 
         let bytes = proposal
@@ -1547,9 +1546,10 @@ impl<S: StorageProvider> Engine<S> {
         // `create_message` ratchets the sender secret tree and writes it back;
         // one transaction turns that write's two autocommits into one COMMIT
         // (one fsync under `synchronous = FULL`).
+        let signer = self.signer_for_ciphersuite(mls_group.ciphersuite())?;
         let out_bytes = self.storage.with_transaction(|_storage| {
             let out: MlsMessageOut = mls_group
-                .create_message(&provider, self.identity.signer(), &payload)
+                .create_message(&provider, &signer, &payload)
                 .map_err(|e| EngineError::Backend(format!("create_message: {e:?}")))?;
             out.tls_serialize_detached()
                 .map_err(|e| EngineError::Serialize(format!("{e:?}")))

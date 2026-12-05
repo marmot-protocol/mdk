@@ -328,7 +328,7 @@ impl<S: StorageProvider> Engine<S> {
                 crate::capability_manager::check_own_leaf(
                     &mls_group,
                     self.identity.self_id(),
-                    self.ciphersuite,
+                    mls_group.ciphersuite(),
                 )?;
                 if let Some(stamp) = own_commit_stamp.as_ref()
                     && let Some(checkpoint_id) = stamp.checkpoint_id.as_ref()

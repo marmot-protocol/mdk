@@ -71,6 +71,14 @@ fair-progress guarantees in `ConvergenceLifecycle.tla`, `DeviceLinking.tla`, `Ou
 belong to the `CursorPersistence::Advance` main app runtime, which still drains deferred hydration and runs full
 reconciliation, epoch-gap visits, retained-send wakes, and Welcome retries on open and reconnect.
 
+All restart-rehydration and recovery-availability claims in `ConvergenceLifecycle.tla`, `DeviceLinking.tla`,
+`OutboundFanout.tla`, and `InboundRecovery.tla` further assume that the reopened `Engine` continues to include each
+stored group's MLS ciphersuite in `supported_ciphersuites` (and retains an Ed25519 primary suite for
+`device-roster-v1` / `device-tag-v1` device groups until `#3975`). Opening storage with a group's ciphersuite
+unconfigured intentionally quarantines that group at hydration (`GroupHydrationQuarantineReason::OpenMlsLoadFailed` in
+`crates/cgka-engine/src/engine.rs::hydrate_one_stored_group`, after indexing its `transport_group_id` route per
+`mdk#364`) until reopened with that suite enabled.
+
 ## Rust mirror
 
 The Rust/Stateright mirror is

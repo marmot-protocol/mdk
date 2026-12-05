@@ -172,8 +172,9 @@ impl<S: StorageProvider> Engine<S> {
         let Some(leaf) = mls_group.own_leaf_node() else {
             return Ok(None);
         };
+        let leaf_ciphersuite = mls_group.ciphersuite();
         let device_tag = due
-            .map(|own| own.seal(&self.crypto, self.identity.signer()))
+            .map(|own| self.seal_own_device_tag_for_ciphersuite(&own, leaf_ciphersuite))
             .transpose()?;
         own_leaf_refresh_extensions(leaf, &self.supported_app_components, device_tag)
     }
@@ -243,7 +244,10 @@ mod tests {
                     DEFAULT_CIPHERSUITE,
                     &openmls_rust_crypto::OpenMlsRustCrypto::default(),
                     engine.identity.signer(),
-                    engine.identity.credential_with_key(),
+                    engine
+                        .identity
+                        .credential_with_key_for_ciphersuite(DEFAULT_CIPHERSUITE)
+                        .unwrap(),
                 )
                 .unwrap()
                 .key_package()

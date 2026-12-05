@@ -82,7 +82,8 @@ pub use group_context::{GroupContext, GroupContextSnapshot, SecretBytes};
 pub use group_recovery::{
     AuthenticatedGroupRecovery, GroupMemberRecovery, GroupRecoveryBody, GroupRecoveryMessage,
     GroupRecoverySource, MAX_GROUP_RECOVERY_BODY_BYTES, MAX_GROUP_RECOVERY_GROUP_ID_BYTES,
-    MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES, group_recovery_grant_bytes,
+    MAX_GROUP_RECOVERY_KEY_PACKAGE_BYTES, MAX_GROUP_RECOVERY_SIGNATURE_BYTES,
+    group_recovery_grant_bytes,
 };
 pub use ingest::{
     DeferredStallEvidence, DeferredStallRow, IngestOutcome, InputRejectionCategory,
