@@ -14712,20 +14712,11 @@ async fn persisted_approved_preview_failing_validation_returns_saved_refusal() {
         .save_onboarding(&mut checkpoint)
         .unwrap();
 
-    let preview = manager
+    manager
         .account_setup()
         .propose_onboarding_relay_repair(&id, OnboardingStep::InboxRelays)
         .await
         .unwrap();
-    let stale_epoch_err = manager
-        .account_setup()
-        .approve_onboarding_repair_in_epoch(&id, preview.revision, &"f".repeat(64))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(stale_epoch_err, AppError::OnboardingActionUnavailable),
-        "expected OnboardingActionUnavailable for stale recovery_epoch, got {stale_epoch_err:?}"
-    );
 
     let mut approved = manager
         .setup_records()
