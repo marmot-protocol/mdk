@@ -698,19 +698,18 @@ mod tests {
                     let sample = snapshot
                         .runtime_operations
                         .iter()
-                        .find(|s| s.operation == operation)
-                        .unwrap();
-                    let count = sample.duration_ms.sample_count();
-                    let sum = sums[operation.metric_names()[7]];
+                        .find(|s| s.operation == operation);
                     captures.push((
-                        sample.completed,
-                        sample.successes
-                            + sample.failures
-                            + sample.cancelled
-                            + sample.timeouts
-                            + sample.not_ready,
-                        count,
-                        sum,
+                        sample.map(|sample| sample.completed),
+                        sample.map(|sample| {
+                            sample.successes
+                                + sample.failures
+                                + sample.cancelled
+                                + sample.timeouts
+                                + sample.not_ready
+                        }),
+                        sample.map(|sample| sample.duration_ms.sample_count()),
+                        sums.get(operation.metric_names()[7]).copied(),
                     ));
                 }
                 boundary.wait();
@@ -719,6 +718,10 @@ mod tests {
         // Assert after joining so a regression cannot strand writers at a barrier.
         // Every capture is a possible export baseline: no partial sample may cross it.
         for (completed, outcomes, count, sum) in captures {
+            let completed = completed.expect("snapshot must include the completed operation");
+            let outcomes = outcomes.expect("snapshot must include the outcome counts");
+            let count = count.expect("snapshot must include the sample count");
+            let sum = sum.expect("snapshot must include the precise sum");
             assert_eq!(completed, count);
             assert_eq!(outcomes, count);
             assert_eq!(sum, count * 750);

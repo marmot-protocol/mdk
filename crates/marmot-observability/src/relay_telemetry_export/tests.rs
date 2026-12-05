@@ -1528,15 +1528,16 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
     // Steps 4-5 alternate to the public one-shot rounded snapshot and steps 6-7
     // return to the periodic precise snapshot. Neither switch is a reset: the
     // count stays cumulative and only the rounded exports omit the exact sum.
-    for (step, (replace, sample_us, precise, expected_count, expected_sum)) in [
-        (false, 1_500, true, 0, Some(0)),
-        (true, 1_250, true, 0, Some(0)),
-        (false, 1_000, true, 1, Some(1)),
-        (false, 1_000, true, 2, Some(2)),
+    // The final precise export keeps the fractional 3.5 ms sum on the wire.
+    for (step, (replace, sample_us, precise, expected_count, expected_sum_ms)) in [
+        (false, 1_500, true, 0, Some(0.0)),
+        (true, 1_250, true, 0, Some(0.0)),
+        (false, 1_000, true, 1, Some(1.0)),
+        (false, 1_000, true, 2, Some(2.0)),
         (false, 0, false, 2, None),
         (false, 1_000, false, 3, None),
-        (false, 0, true, 3, Some(3)),
-        (false, 500, true, 4, Some(3)),
+        (false, 0, true, 3, Some(3.0)),
+        (false, 500, true, 4, Some(3.5)),
     ]
     .into_iter()
     .enumerate()
@@ -1632,10 +1633,10 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
             started
                 .omitted_sums
                 .contains(metric_names::APP_START_DURATION),
-            expected_sum.is_none()
+            expected_sum_ms.is_none()
         );
-        if let Some(expected_ms) = expected_sum {
-            assert_eq!(hist.sum_ms, expected_ms);
+        if let Some(expected_ms) = expected_sum_ms {
+            assert_eq!(hist.sum_ms, expected_ms as u64);
         }
         #[cfg(feature = "otlp-export")]
         {
@@ -1684,10 +1685,7 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
                 epoch_ns(expected_start)
             );
             assert_eq!(app.data_points[0].count, expected_count);
-            assert_eq!(
-                app.data_points[0].sum,
-                expected_sum.map(|expected_ms| expected_ms as f64)
-            );
+            assert_eq!(app.data_points[0].sum, expected_sum_ms);
         }
         // An absent optional source must not discard its baseline.
         let mut absent = exporter.build_batch(None).await;
@@ -1696,4 +1694,90 @@ async fn precise_collection_period_handles_resets_absence_and_legacy_snapshots()
             .retain(|p| p.name != metric_names::CROSS_RELAY_SPREAD);
         exporter.since_baseline(absent, &Default::default());
     }
+}
+
+#[cfg(all(feature = "app-performance-telemetry", feature = "otlp-export"))]
+#[tokio::test]
+async fn rounded_period_baseline_omits_the_exact_sum() {
+    use crate::{AppPerformanceOperation, AppPerformanceTelemetry};
+    use std::time::Duration;
+
+    let exporter = RelayTelemetryExporter::new(
+        &MarmotRelayPlane::full_history(),
+        RelayTelemetryExportConfig::enabled("https://otlp.example/v1/metrics")
+            .with_runtime_config(runtime_config()),
+        crate::product_analytics::test_permit(),
+    )
+    .unwrap();
+    let telemetry = AppPerformanceTelemetry::default();
+    // 750 us of pre-consent work rounds to a zero baseline.
+    telemetry.record(
+        AppPerformanceOperation::AppStart,
+        Duration::from_micros(750),
+        true,
+    );
+    let snapshot = telemetry.snapshot();
+    let batch = exporter
+        .build_batch_with_app_performance(None, Some(snapshot))
+        .await;
+    let (initial, started) = exporter.since_baseline(batch, &Default::default());
+    let initial_point = initial
+        .points
+        .iter()
+        .find(|point| point.name == metric_names::APP_START_DURATION)
+        .unwrap();
+    let ExportMetricValue::Histogram(initial_hist) = &initial_point.value else {
+        panic!("expected histogram");
+    };
+    assert_eq!(initial_hist.bucket_counts.iter().sum::<u64>(), 0);
+    let baseline_start = started.default;
+
+    // One 500 us sample after consent. The rounded baseline cannot supply an
+    // exact period sum, so the precise export omits it instead of reporting 1 ms.
+    telemetry.record(
+        AppPerformanceOperation::AppStart,
+        Duration::from_micros(500),
+        true,
+    );
+    let (snapshot, sums) = telemetry.snapshot_for_export();
+    let batch = exporter
+        .build_batch_with_app_performance(None, Some(snapshot))
+        .await;
+    let (delta, started) = exporter.since_baseline(batch, &sums);
+    let point = delta
+        .points
+        .iter()
+        .find(|point| point.name == metric_names::APP_START_DURATION)
+        .unwrap();
+    let ExportMetricValue::Histogram(hist) = &point.value else {
+        panic!("expected histogram");
+    };
+    assert_eq!(hist.bucket_counts.iter().sum::<u64>(), 1);
+    assert!(
+        started
+            .omitted_sums
+            .contains(metric_names::APP_START_DURATION)
+    );
+    assert_eq!(started.default, baseline_start);
+
+    let request = super::otlp::to_request(
+        &delta,
+        &runtime_config().resource.unwrap(),
+        &started,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64,
+    );
+    let points = &request.resource_metrics[0].scope_metrics[0].metrics;
+    let app = points
+        .iter()
+        .find(|point| point.name == metric_names::APP_START_DURATION)
+        .unwrap();
+    let Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram(app)) = &app.data
+    else {
+        panic!("expected wire histogram");
+    };
+    assert_eq!(app.data_points[0].count, 1);
+    assert_eq!(app.data_points[0].sum, None);
 }

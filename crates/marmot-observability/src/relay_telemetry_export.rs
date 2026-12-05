@@ -1950,6 +1950,9 @@ struct ExportStartTimes {
     // Histograms whose exact period sum is unavailable for this export. OTLP
     // omits `sum` for these while keeping their cumulative count and start time.
     omitted_sums: std::collections::BTreeSet<&'static str>,
+    // Exact microsecond sums for this export. The OTLP encoder converts these
+    // to fractional milliseconds so a 1.5 ms sample is not reported as 1 ms.
+    precise_sums_us: std::collections::BTreeMap<&'static str, u64>,
 }
 
 #[cfg(any(test, feature = "otlp-export"))]
@@ -1959,6 +1962,7 @@ impl ExportStartTimes {
             default: started,
             histograms: Default::default(),
             omitted_sums: Default::default(),
+            precise_sums_us: Default::default(),
         }
     }
 }
@@ -2177,8 +2181,14 @@ mod otlp {
                                 start_time_unix_nano: start_ns,
                                 time_unix_nano: now_ns,
                                 count,
-                                sum: (!started.omitted_sums.contains(point.name))
-                                    .then_some(histogram.sum_ms as f64),
+                                sum: if started.omitted_sums.contains(point.name) {
+                                    None
+                                } else if let Some(sum_us) = started.precise_sums_us.get(point.name)
+                                {
+                                    Some(*sum_us as f64 / 1_000.0)
+                                } else {
+                                    Some(histogram.sum_ms as f64)
+                                },
                                 bucket_counts,
                                 explicit_bounds: histogram
                                     .bounds_ms
@@ -2681,6 +2691,70 @@ mod otlp {
             server.abort();
             let _ = server.await;
             fixture.plane.shutdown().await;
+        }
+
+        // Two public one-shot exports send only rounded snapshots, so no
+        // collection period has a precise microsecond baseline. The second
+        // app histogram must omit its sum on the wire rather than report a
+        // total influenced by work recorded before opt-in; counts, buckets
+        // and start time stay cumulative.
+        #[cfg(feature = "app-performance-telemetry")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn two_one_shot_app_exports_omit_the_sum_without_precision() {
+            let (endpoint, mut requests, server) = collector(&[200]).await;
+            let performance = crate::AppPerformanceTelemetry::default();
+            // 800 us before opt-in rounds to a zero millisecond baseline.
+            performance.record(
+                crate::AppPerformanceOperation::AppStart,
+                std::time::Duration::from_micros(800),
+                true,
+            );
+            let product = crate::ProductAnalytics::default();
+            crate::grant(&product);
+            let exporter = exporter(endpoint, product.permit().unwrap());
+            exporter
+                .export_once_with_app_performance(None, Some(performance.snapshot()))
+                .await
+                .unwrap();
+            let first = requests.try_recv().unwrap();
+            // One 300 us sample after opt-in; total 1100 us rounds to 1 ms.
+            performance.record(
+                crate::AppPerformanceOperation::AppStart,
+                std::time::Duration::from_micros(300),
+                true,
+            );
+            exporter
+                .export_once_with_app_performance(None, Some(performance.snapshot()))
+                .await
+                .unwrap();
+            let second = requests.try_recv().unwrap();
+
+            let point = |request: &ExportMetricsServiceRequest| {
+                let metric = request.resource_metrics[0].scope_metrics[0]
+                    .metrics
+                    .iter()
+                    .find(|metric| metric.name == metric_names::APP_START_DURATION)
+                    .unwrap();
+                let Some(metric::Data::Histogram(histogram)) = &metric.data else {
+                    panic!("expected app start duration histogram");
+                };
+                assert_eq!(histogram.data_points.len(), 1);
+                histogram.data_points[0].clone()
+            };
+            let first_point = point(&first);
+            let second_point = point(&second);
+            // Cumulative count advances by exactly the one new sample.
+            assert_eq!(first_point.count, 0);
+            assert_eq!(second_point.count, 1);
+            // No precise baseline exists on either side: omit the sum.
+            assert_eq!(second_point.sum, None);
+            // The period start time is not reset by the second one-shot.
+            assert_eq!(
+                second_point.start_time_unix_nano,
+                first_point.start_time_unix_nano
+            );
+            server.abort();
+            let _ = server.await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -3543,6 +3617,7 @@ impl RelayTelemetryExporter {
         }
         let mut started = period.started.clone();
         started.omitted_sums.clear();
+        started.precise_sums_us.clear();
         let baseline = &mut period.baseline;
         let mut output = current.clone();
         for point in &mut output.points {
@@ -3571,28 +3646,46 @@ impl RelayTelemetryExporter {
                     if let Some(sum) = precise {
                         match precise_baseline {
                             Some(base_sum) => {
-                                value.sum_ms = sum.saturating_sub(base_sum) / 1_000;
+                                // Keep the exact microsecond delta for the OTLP
+                                // encoder so fractional milliseconds survive.
+                                let delta_us = sum.saturating_sub(base_sum);
+                                value.sum_ms = delta_us / 1_000;
+                                started.precise_sums_us.insert(point.name, delta_us);
                             }
                             None if is_new => {
                                 // A new precise series starts at zero, so its
                                 // exact current sum becomes the baseline.
                                 value.sum_ms = 0;
                                 period.baseline_sums_us.insert(point.name, sum);
+                                started.precise_sums_us.insert(point.name, 0);
                             }
                             None => {
-                                // The period began with a rounded snapshot. The
-                                // exact baseline fraction is unknown, so use the
-                                // millisecond baseline without rebasing and anchor
-                                // later precise sums to it.
-                                let base_us = base.sum_ms.saturating_mul(1_000);
-                                value.sum_ms = sum.saturating_sub(base_us) / 1_000;
-                                period.baseline_sums_us.insert(point.name, base_us);
+                                // The period began with a rounded snapshot, so
+                                // the exact period sum is unrecoverable. Omit it
+                                // on the wire and keep the cumulative buckets,
+                                // count, and start time. Do not anchor a
+                                // reconstructed baseline: every export in this
+                                // period must keep omitting the sum.
+                                value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                                started.omitted_sums.insert(point.name);
                             }
                         }
                     } else if period.precise_histograms.contains(point.name) {
                         // A rounded snapshot cannot supply the exact period sum.
                         // Omit it on the wire rather than rebasing or inventing
                         // one; the cumulative buckets and start time still stand.
+                        value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
+                        started.omitted_sums.insert(point.name);
+                    } else if point.relay.is_none()
+                        && point.failure.is_none()
+                        && point.name.starts_with("app_")
+                    {
+                        // App-performance and runtime histograms support precise
+                        // microsecond sums, but neither this snapshot nor the
+                        // baseline carries one. A rounded total minus a rounded
+                        // baseline would still depend on work recorded before
+                        // opt-in, so omit the period sum; count, buckets and
+                        // start time stay cumulative. Relay sums are unaffected.
                         value.sum_ms = value.sum_ms.saturating_sub(base.sum_ms);
                         started.omitted_sums.insert(point.name);
                     } else {
