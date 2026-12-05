@@ -121,6 +121,12 @@ pub use app::history_deliveries::{
     HISTORY_DELIVERY_RETENTION_SECS, OwedHistoryDelivery, ParkedBundle, ParkedHistoryChat,
     ParkedHistoryDelivery,
 };
+pub use app::invite_plans::{
+    ActiveInvitePlanSchedule, StoredInvitePlan, StoredInvitePlanBatch, StoredInvitePlanHoldReason,
+    StoredInvitePlanInFlight, StoredInvitePlanInFlightState, StoredInvitePlanMember,
+    StoredInvitePlanMemberFailure, StoredInvitePlanMemberStatus, StoredInvitePlanSource,
+    StoredInvitePlanStatus, StoredInviteTreeMode,
+};
 pub use app::link_chat_progress::{LinkChatPage, LinkChatReport, ReceivedLinkChatReport};
 pub use app::message_drafts::{
     ChatListDraftVersion, MessageDraftAttachmentFileMeta, MessageDraftAttachmentRead,

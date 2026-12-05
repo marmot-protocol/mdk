@@ -12,11 +12,12 @@ use cgka_traits::GroupId;
 use crate::Marmot;
 use crate::conversions::{
     AccountDevicesReadinessFfi, AppBlobEndpointFfi, AppGroupMemberIdsFfi, AppGroupMemberRecordFfi,
-    AppGroupMlsStateFfi, AppGroupRecordFfi, AppQuarantinedGroupFfi, DetailedGroupCreationResultFfi,
-    DisbandRequestFfi, GroupAppComponentFfi, GroupCommitDeliveryFfi, GroupConversationSnapshotFfi,
-    GroupCreationResultFfi, GroupDetailsFfi, GroupInviteDeclineResultFfi, GroupInviteResultFfi,
-    GroupMaintenanceStatusFfi, GroupManagementStateFfi, GroupMemberActionStateFfi,
-    GroupMutationResultFfi, GroupRosterFfi, InviteMembersResultFfi, KeyPackageMaintenanceStatusFfi,
+    AppGroupMlsStateFfi, AppGroupRecordFfi, AppInvitePlanFfi, AppQuarantinedGroupFfi,
+    DetailedGroupCreationResultFfi, DisbandRequestFfi, GroupAppComponentFfi,
+    GroupCommitDeliveryFfi, GroupConversationSnapshotFfi, GroupCreationResultFfi, GroupDetailsFfi,
+    GroupInviteDeclineResultFfi, GroupInviteResultFfi, GroupMaintenanceStatusFfi,
+    GroupManagementStateFfi, GroupMemberActionStateFfi, GroupMutationResultFfi, GroupRosterFfi,
+    InviteMembersResultFfi, InviteMembersWithPlanResultFfi, KeyPackageMaintenanceStatusFfi,
     MaintenanceRunSummaryFfi, MemberRefFfi, PeriodicMaintenancePolicyFfi, SendSummaryFfi,
     group_conversation_snapshot_ffi, group_details_from_conversation_snapshot_ffi,
     group_id_from_hex, group_management_state_ffi, group_roster_ffi, normalize_member_ref_ffi,
@@ -873,10 +874,12 @@ impl Marmot {
             .await?)
     }
 
-    /// Invite eligible accounts from `member_refs` and report each account's
-    /// resolution outcome. A nonempty request with no eligible account creates
-    /// no operation or Commit. Empty requests and native membership-edit
-    /// refusals remain errors.
+    /// Invite eligible accounts from `member_refs` atomically in a single Commit
+    /// and report each account's resolution outcome. A nonempty request with no
+    /// eligible account creates no operation or Commit. Empty requests, oversized
+    /// or mixed-limit invites, active-plan conflicts, and native membership-edit
+    /// refusals fail atomically; use [`Self::invite_members_with_plan`] for
+    /// durable size-driven batching and per-invitee execution failures.
     pub async fn invite_members(
         &self,
         account_ref: String,
@@ -887,10 +890,10 @@ impl Marmot {
             .await
     }
 
-    /// Invite `member_refs` and grant admin to `initial_admin_refs` in the
-    /// same invite commit. Each initial admin must be requested as an invitee;
-    /// only selected accounts receive the grant. Inspect ordered member outcomes
-    /// even when the optional operation is present.
+    /// Invite `member_refs` and grant admin to `initial_admin_refs` atomically
+    /// in one invite commit. Each initial admin must be requested as an invitee;
+    /// only selected accounts receive the grant. Use [`Self::invite_members_with_plan`]
+    /// for durable size-driven batching and per-invitee execution failures.
     pub async fn invite_members_with_initial_admins(
         &self,
         account_ref: String,
@@ -914,6 +917,71 @@ impl Marmot {
             )
             .await?;
         Ok(summary.into())
+    }
+
+    /// Invite `member_refs` (and promote `initial_admin_refs`), automatically
+    /// splitting into a durable SQLite-backed multi-batch invite plan when
+    /// relay limits, mixed target limits, or an already-active plan require it.
+    ///
+    /// Small invites whose single Commit and inline Welcomes fit relay limits
+    /// execute on the fast single-Commit path with `plan = None`. Larger,
+    /// mixed-limit, or queued invites return `plan = Some(...)` carrying the
+    /// durable `plan_id`, `held_reason`, and typed per-invitee statuses; poll
+    /// [`Self::invite_plan`] or [`Self::invite_plans`] to observe background
+    /// batch completion.
+    pub async fn invite_members_with_plan(
+        &self,
+        account_ref: String,
+        group_id_hex: String,
+        member_refs: Vec<String>,
+        initial_admin_refs: Vec<String>,
+    ) -> Result<InviteMembersWithPlanResultFfi, MarmotKitError> {
+        let group_id = group_id_from_hex(&group_id_hex)?;
+        let group_id_hex = hex::encode(group_id.as_slice());
+        let state =
+            group_management_state_for(self, &account_ref, &group_id, &group_id_hex).await?;
+        ensure_group_admin(&state, &group_id_hex)?;
+        let outcome = self
+            .runtime
+            .invite_members_with_plan(
+                &account_ref,
+                &group_id,
+                &member_refs,
+                &initial_admin_refs,
+                marmot_app::MemberResolutionPolicy::Partial,
+            )
+            .await?;
+        Ok(outcome.into())
+    }
+
+    /// List durable batched invite plans for `group_id_hex`, or all active
+    /// durable invite plans for the account when `group_id_hex` is `None`.
+    pub async fn invite_plans(
+        &self,
+        account_ref: String,
+        group_id_hex: Option<String>,
+    ) -> Result<Vec<AppInvitePlanFfi>, MarmotKitError> {
+        let group_id = group_id_hex.as_deref().map(group_id_from_hex).transpose()?;
+        Ok(self
+            .runtime
+            .invite_plans(&account_ref, group_id.as_ref())
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Read one durable batched invite plan by `plan_id`.
+    pub async fn invite_plan(
+        &self,
+        account_ref: String,
+        plan_id: String,
+    ) -> Result<Option<AppInvitePlanFfi>, MarmotKitError> {
+        Ok(self
+            .runtime
+            .invite_plan(&account_ref, &plan_id)
+            .await?
+            .map(Into::into))
     }
 
     pub async fn remove_members(
@@ -2488,5 +2556,207 @@ mod tests {
                 assert!(debug.contains("attempt_count: 1"));
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invite_members_mixed_limit_atomic_legacy_and_durable_plan_through_binding() {
+        use std::collections::BTreeSet;
+
+        use crate::conversions::{
+            AppInvitePlanMemberFailureFfi, AppInvitePlanMemberStatusFfi, AppInvitePlanStatusFfi,
+        };
+        use crate::{EventSizeClassFfi, OversizedArtifactFfi};
+
+        let open_relay = MockRelay::run().await.expect("start open mock relay");
+        let tiny_relay = MockRelay::run().await.expect("start tiny mock relay");
+        let open_url = open_relay.url().await.to_string();
+        let tiny_url = tiny_relay.url().await.to_string();
+
+        // Create invitees on a peer app without the 200-byte limit so `tiny`
+        // can publish its kind-10050 inbox relay list pointing to `tiny_relay`
+        // while keeping its KeyPackage discoverable on `open_relay`.
+        let peer_root = tempfile::tempdir().expect("peer tempdir");
+        let peer_app = MarmotApp::with_relays_and_config(
+            peer_root.path(),
+            vec![open_url.clone()],
+            marmot_app::MarmotAppConfig::white_noise().with_allow_loopback_relay_endpoints(true),
+        );
+        let peer_runtime = peer_app.runtime();
+        let mut peer_ids = Vec::with_capacity(3);
+        for (name, inbox_url) in [
+            ("bob", open_url.as_str()),
+            ("tiny", tiny_url.as_str()),
+            ("carol", open_url.as_str()),
+        ] {
+            let setup = peer_runtime
+                .create_identity(AccountSetupRequest {
+                    default_relays: vec![TransportEndpoint(open_url.clone())],
+                    bootstrap_relays: vec![TransportEndpoint(open_url.clone())],
+                    inbox_relays: vec![TransportEndpoint(inbox_url.to_owned())],
+                    discovery_relays: vec![TransportEndpoint(open_url.clone())],
+                    publish_missing_relay_lists: true,
+                    publish_initial_key_package: true,
+                    ..AccountSetupRequest::default()
+                })
+                .await
+                .unwrap_or_else(|err| panic!("create {name}: {err:?}"));
+            peer_ids.push(setup.account.account_id_hex);
+        }
+        let bob_hex = peer_ids[0].clone();
+        let tiny_hex = peer_ids[1].clone();
+        let carol_hex = peer_ids[2].clone();
+
+        // Inviter runtime configures explicit deployment relay limits: `open_relay`
+        // admits normal inline Welcomes while `tiny_relay` refuses events > 200 B.
+        let alice_root = tempfile::tempdir().expect("alice tempdir");
+        let deployment = marmot_app::MarmotDeployment {
+            relay_event_limits: vec![
+                marmot_app::RelayEventLimit {
+                    relay: open_url.clone(),
+                    max_event_bytes: 65_536,
+                },
+                marmot_app::RelayEventLimit {
+                    relay: tiny_url.clone(),
+                    max_event_bytes: 200,
+                },
+            ],
+            ..marmot_app::MarmotDeployment::white_noise()
+        };
+        let alice_app = MarmotApp::with_relays_and_config(
+            alice_root.path(),
+            vec![open_url.clone()],
+            marmot_app::MarmotAppConfig::white_noise()
+                .with_deployment(deployment)
+                .with_allow_loopback_relay_endpoints(true),
+        );
+        let kit = Marmot {
+            runtime: alice_app.runtime(),
+            app: alice_app,
+        };
+        let alice_hex = kit
+            .runtime
+            .create_identity(AccountSetupRequest {
+                default_relays: vec![TransportEndpoint(open_url.clone())],
+                bootstrap_relays: vec![TransportEndpoint(open_url.clone())],
+                discovery_relays: vec![TransportEndpoint(open_url)],
+                publish_missing_relay_lists: true,
+                publish_initial_key_package: true,
+                ..AccountSetupRequest::default()
+            })
+            .await
+            .expect("create alice")
+            .account
+            .account_id_hex;
+
+        let group_id_hex = kit
+            .create_group(
+                alice_hex.clone(),
+                "mixed-limit-binding".to_owned(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("create group")
+            .group_id_hex
+            .expect("group id");
+
+        // 1. Legacy binding `invite_members` refuses atomically rather than
+        // reporting partial failures as Selected + Published.
+        let legacy_err = kit
+            .invite_members(
+                alice_hex.clone(),
+                group_id_hex.clone(),
+                vec![bob_hex.clone(), tiny_hex.clone(), carol_hex.clone()],
+            )
+            .await
+            .expect_err("legacy invite_members must refuse mixed-limit invite atomically");
+        assert!(matches!(
+            legacy_err,
+            MarmotKitError::EventTooLarge {
+                artifact: OversizedArtifactFfi::Welcome,
+                size_class: EventSizeClassFfi::Under64Kib,
+            }
+        ));
+        assert!(
+            kit.invite_plans(alice_hex.clone(), Some(group_id_hex.clone()))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let details_after_refusal = kit
+            .group_details(alice_hex.clone(), group_id_hex.clone())
+            .await
+            .unwrap();
+        assert_eq!(details_after_refusal.members.len(), 1);
+
+        // 2. Durable plan binding `invite_members_with_plan` returns the plan,
+        // adds bob and carol (with carol as admin), and records tiny's typed
+        // `EventTooLarge { Welcome, Under64Kib }` refusal.
+        let with_plan = kit
+            .invite_members_with_plan(
+                alice_hex.clone(),
+                group_id_hex.clone(),
+                vec![bob_hex.clone(), tiny_hex.clone(), carol_hex.clone()],
+                vec![carol_hex.clone()],
+            )
+            .await
+            .expect("invite_members_with_plan must complete partial mixed-limit batch");
+        let plan = with_plan
+            .plan
+            .expect("mixed-limit binding call creates durable plan");
+        assert_eq!(plan.status, AppInvitePlanStatusFfi::CompletedWithFailures);
+        assert_eq!(plan.held_reason, None);
+        assert_eq!(plan.members.len(), 3);
+        assert!(matches!(
+            plan.members[0].status,
+            AppInvitePlanMemberStatusFfi::Confirmed { .. }
+        ));
+        assert_eq!(
+            plan.members[1].status,
+            AppInvitePlanMemberStatusFfi::Failed {
+                failure: AppInvitePlanMemberFailureFfi::EventTooLarge {
+                    artifact: OversizedArtifactFfi::Welcome,
+                    size_class: EventSizeClassFfi::Under64Kib,
+                },
+            }
+        );
+        assert!(matches!(
+            plan.members[2].status,
+            AppInvitePlanMemberStatusFfi::Confirmed { .. }
+        ));
+        assert!(plan.members[2].initial_admin);
+
+        assert_eq!(
+            kit.invite_plan(alice_hex.clone(), plan.plan_id.clone())
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&plan)
+        );
+        assert_eq!(
+            kit.invite_plans(alice_hex.clone(), Some(group_id_hex.clone()))
+                .await
+                .unwrap(),
+            vec![plan]
+        );
+
+        let details = kit
+            .group_details(alice_hex.clone(), group_id_hex)
+            .await
+            .unwrap();
+        let member_ids: BTreeSet<String> = details
+            .members
+            .iter()
+            .map(|member| member.member_id_hex.clone())
+            .collect();
+        assert_eq!(
+            member_ids,
+            BTreeSet::from([alice_hex.clone(), bob_hex, carol_hex.clone()])
+        );
+        let admin_ids: BTreeSet<String> = details.group.admins.into_iter().collect();
+        assert_eq!(admin_ids, BTreeSet::from([alice_hex, carol_hex]));
+
+        kit.runtime.shutdown_and_close().await.unwrap();
+        peer_runtime.shutdown_and_close().await.unwrap();
     }
 }

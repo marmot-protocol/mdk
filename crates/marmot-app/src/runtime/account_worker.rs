@@ -554,6 +554,13 @@ pub(crate) enum AccountWorkerCommand {
         member_resolution: crate::MemberResolutionPolicy,
         respond: oneshot::Sender<Result<crate::GroupMemberResult<SendSummary>, AppError>>,
     },
+    InviteMembersWithPlan {
+        group_id: GroupId,
+        members: Vec<String>,
+        initial_admins: Vec<String>,
+        member_resolution: crate::MemberResolutionPolicy,
+        respond: oneshot::Sender<Result<crate::AppInviteMembersOutcome, AppError>>,
+    },
     RemoveMembers {
         group_id: GroupId,
         members: Vec<String>,
@@ -873,6 +880,14 @@ pub(crate) enum AccountWorkerCommand {
         group_id: Option<GroupId>,
         respond: ReadReply<Result<Vec<crate::InviteDelivery>, AppError>>,
     },
+    InvitePlans {
+        group_id: Option<GroupId>,
+        respond: ReadReply<Result<Vec<crate::AppInvitePlan>, AppError>>,
+    },
+    InvitePlan {
+        plan_id: String,
+        respond: ReadReply<Result<Option<crate::AppInvitePlan>, AppError>>,
+    },
     RedeliverWelcome {
         message_id_hex: String,
         respond: oneshot::Sender<Result<SendSummary, AppError>>,
@@ -1051,6 +1066,8 @@ impl AccountWorkerCommand {
                 | Self::GroupCommitDelivery { .. }
                 | Self::PendingWelcomeDeliveries { .. }
                 | Self::InviteDeliveries { .. }
+                | Self::InvitePlans { .. }
+                | Self::InvitePlan { .. }
                 | Self::KeyPackageMaintenanceStatus { .. }
                 | Self::DurablyOwnedKeyPackages { .. }
                 | Self::MaintenanceStatus { .. }
@@ -2324,6 +2341,9 @@ async fn run_app_runtime_account_worker(
             );
             maintenance_planned_wall = plan.planned_wall;
             schedule.reschedule(schedule::Job::SessionMaintenance, plan.at, plan.wall);
+        }
+        if client.take_invite_plan_wake_due() {
+            schedule.wake(schedule::Job::SessionMaintenance);
         }
         let now = TokioInstant::now();
         let now_wall = crate::unix_now_seconds();
@@ -7833,86 +7853,62 @@ fn account_worker_command_future<'a>(
             initial_admins,
             member_resolution,
             respond,
-        } => crate::client::boxed(move || async move {
-            let invite_unit = unit.enter(WorkerUnit::InviteOrCreate);
-            let telemetry = shared.observer.performance().clone();
-            let result = async {
-                let member_refs = members.iter().map(String::as_str).collect::<Vec<_>>();
-                let admin_refs = initial_admins
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
-                client
-                    .invite_members_with_telemetry(
-                        &group_id,
-                        &member_refs,
-                        &admin_refs,
-                        member_resolution,
-                        &telemetry,
-                    )
-                    .await
-            }
-            .await;
-            let canonical = result.as_ref().is_ok_and(|result| {
-                result.operation.as_ref().is_some_and(|summary| {
-                    summary.accept_disposition == cgka_traits::SendAcceptDisposition::Published
-                })
-            });
-            // The wave counts before the host hears of the invite, by event
-            // or reply, so a shutdown begun from either waits for it
-            // (mdk#3466 L3).
-            let wave_counted = canonical.then(|| client.count_welcome_wave());
-            if canonical {
-                publish_client_pending_projection_updates(
+        } => invite_members_worker_future(
+            client,
+            group_id,
+            members,
+            initial_admins,
+            member_resolution,
+            InviteMembersWorkerArgs {
+                unit,
+                shared,
+                events,
+                account_id_hex,
+                account_label,
+                storage_permit,
+                commands,
+                pending,
+                sign_in_held,
+                allow_durable_plan: false,
+            },
+            move |client, shared, storage_permit, outcome| {
+                let _ = respond_diagnosed(
+                    shared,
+                    storage_permit,
+                    respond,
+                    outcome.map(|o| o.result),
                     client,
-                    events,
-                    account_id_hex,
-                    account_label,
                 );
-                publish_app_runtime_group_state_updated(
-                    Emit::Quiescent(client),
-                    events,
-                    account_id_hex,
-                    account_label,
-                    &group_id,
-                );
-            }
-            let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
-            drop(invite_unit);
-            if canonical {
-                let _unit = unit.enter(WorkerUnit::WelcomeFanout);
-                // Reply first so the inviter is not blocked on Welcome publish.
-                // The publishes run beside the writer, and the worker settles
-                // them (mdk#3466). Group reads answer from A, published after
-                // the commit, while this unit owns the live client.
-                let published = publish_before_unit(client);
-                crate::client::boxed(|| {
-                    defer_commands_until(
-                        published,
-                        async {
-                            // An undelivered Welcome stays owed; the events
-                            // report it.
-                            let _ = client
-                                .start_unpublished_welcome_delivery(Some(&telemetry))
-                                .await;
-                            drop(wave_counted);
-                            publish_pending_welcome_delivery_events(
-                                events,
-                                account_id_hex,
-                                account_label,
-                                client,
-                            );
-                        },
-                        commands,
-                        pending,
-                        None,
-                        sign_in_held,
-                    )
-                })
-                .await;
-            }
-            true
-        }),
+            },
+        ),
+        AccountWorkerCommand::InviteMembersWithPlan {
+            group_id,
+            members,
+            initial_admins,
+            member_resolution,
+            respond,
+        } => invite_members_worker_future(
+            client,
+            group_id,
+            members,
+            initial_admins,
+            member_resolution,
+            InviteMembersWorkerArgs {
+                unit,
+                shared,
+                events,
+                account_id_hex,
+                account_label,
+                storage_permit,
+                commands,
+                pending,
+                sign_in_held,
+                allow_durable_plan: true,
+            },
+            move |client, shared, storage_permit, outcome| {
+                let _ = respond_diagnosed(shared, storage_permit, respond, outcome, client);
+            },
+        ),
         AccountWorkerCommand::RemoveMembers {
             group_id,
             members,
@@ -9048,6 +9044,20 @@ fn account_worker_command_future<'a>(
         AccountWorkerCommand::InviteDeliveries { group_id, respond } => {
             crate::client::boxed(move || async move {
                 let result = client.invite_deliveries(group_id.as_ref());
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::InvitePlans { group_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.invite_plans(group_id.as_ref());
+                let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
+                true
+            })
+        }
+        AccountWorkerCommand::InvitePlan { plan_id, respond } => {
+            crate::client::boxed(move || async move {
+                let result = client.invite_plan(&plan_id);
                 let _ = respond_diagnosed(shared, storage_permit.as_ref(), respond, result, client);
                 true
             })
@@ -10268,6 +10278,144 @@ struct ReceiveTailContext<'a> {
 /// the caller ends the worker. Once the account is marked unlinked, a crash
 /// from here on still leaves it signed out; a mark that failed keeps the
 /// copy, so the next start finds the removal and marks it (mdk#2628 D67).
+struct InviteMembersWorkerArgs<'a> {
+    unit: &'a WorkerUnitGauge,
+    shared: &'a RuntimeSharedServices,
+    events: &'a broadcast::Sender<MarmotAppEvent>,
+    account_id_hex: &'a str,
+    account_label: &'a str,
+    storage_permit: Option<crate::DiagnosticsPermit>,
+    commands: &'a mut WorkerInbox,
+    pending: &'a mut VecDeque<QueuedCommand>,
+    sign_in_held: bool,
+    allow_durable_plan: bool,
+}
+
+fn invite_members_worker_future<'a, F>(
+    client: &'a mut AppClient,
+    group_id: GroupId,
+    members: Vec<String>,
+    initial_admins: Vec<String>,
+    member_resolution: crate::MemberResolutionPolicy,
+    args: InviteMembersWorkerArgs<'a>,
+    send_reply: F,
+) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+where
+    F: FnOnce(
+            &mut AppClient,
+            &RuntimeSharedServices,
+            Option<&crate::DiagnosticsPermit>,
+            Result<crate::AppInviteMembersOutcome, AppError>,
+        ) + Send
+        + 'a,
+{
+    let InviteMembersWorkerArgs {
+        unit,
+        shared,
+        events,
+        account_id_hex,
+        account_label,
+        storage_permit,
+        commands,
+        pending,
+        sign_in_held,
+        allow_durable_plan,
+    } = args;
+    crate::client::boxed(move || async move {
+        let invite_unit = unit.enter(WorkerUnit::InviteOrCreate);
+        let telemetry = shared.observer.performance().clone();
+        let outcome = async {
+            let member_refs = members.iter().map(String::as_str).collect::<Vec<_>>();
+            let admin_refs = initial_admins
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            if allow_durable_plan {
+                client
+                    .invite_members_with_plan_with_telemetry(
+                        &group_id,
+                        &member_refs,
+                        &admin_refs,
+                        member_resolution,
+                        &telemetry,
+                    )
+                    .await
+            } else {
+                client
+                    .invite_members_atomic_with_telemetry(
+                        &group_id,
+                        &member_refs,
+                        &admin_refs,
+                        member_resolution,
+                        &telemetry,
+                    )
+                    .await
+            }
+        }
+        .await;
+        let canonical = outcome.as_ref().is_ok_and(|outcome| {
+            outcome.result.operation.as_ref().is_some_and(|summary| {
+                summary.accept_disposition == cgka_traits::SendAcceptDisposition::Published
+                    || summary.published > 0
+            })
+        });
+        // The wave counts before the host hears of the invite, by event
+        // or reply, so a shutdown begun from either waits for it
+        // (mdk#3466 L3).
+        let wave_counted = canonical.then(|| client.count_welcome_wave());
+        if canonical {
+            publish_client_pending_projection_updates(
+                client,
+                events,
+                account_id_hex,
+                account_label,
+            );
+            publish_app_runtime_group_state_updated(
+                Emit::Quiescent(client),
+                events,
+                account_id_hex,
+                account_label,
+                &group_id,
+            );
+        }
+        send_reply(client, shared, storage_permit.as_ref(), outcome);
+        drop(invite_unit);
+        if canonical {
+            let _unit = unit.enter(WorkerUnit::WelcomeFanout);
+            // Reply first so the inviter is not blocked on Welcome publish.
+            // The publishes run beside the writer, and the worker settles
+            // them (mdk#3466). Group reads answer from A, published after
+            // the commit, while this unit owns the live client.
+            let published = publish_before_unit(client);
+            crate::client::boxed(|| {
+                defer_commands_until(
+                    published,
+                    async {
+                        // An undelivered Welcome stays owed; the events
+                        // report it.
+                        let _ = client
+                            .start_unpublished_welcome_delivery(Some(&telemetry))
+                            .await;
+                        drop(wave_counted);
+                        publish_pending_welcome_delivery_events(
+                            events,
+                            account_id_hex,
+                            account_label,
+                            client,
+                        );
+                    },
+                    commands,
+                    pending,
+                    None,
+                    sign_in_held,
+                )
+            })
+            .await;
+        }
+        true
+    })
+}
+
 async fn stop_unlinked_worker(client: &mut AppClient, unlinked: oneshot::Sender<()>) {
     client.follow_device_group_removal().await;
     client.finish_audit_recording();

@@ -1336,6 +1336,8 @@ impl AccountManager {
         account_worker_response(response).await
     }
 
+    /// Invite eligible accounts from `members` atomically in a single `Add` Commit.
+    /// Use [`Self::invite_members_with_plan`] for durable multi-batch invites.
     pub async fn invite_members(
         &self,
         account_ref: &str,
@@ -1352,6 +1354,8 @@ impl AccountManager {
         .await
     }
 
+    /// Invite `members` and promote `initial_admins` atomically in a single `Add` Commit.
+    /// Use [`Self::invite_members_with_plan`] for durable multi-batch invites.
     pub async fn invite_members_with_initial_admins(
         &self,
         account_ref: &str,
@@ -1360,26 +1364,65 @@ impl AccountManager {
         initial_admins: &[String],
         member_resolution: crate::MemberResolutionPolicy,
     ) -> Result<crate::GroupMemberResult<SendSummary>, AppError> {
+        let (respond, response) = oneshot::channel();
+        let command_payload = AccountWorkerCommand::InviteMembers {
+            group_id: group_id.clone(),
+            members: members.to_vec(),
+            initial_admins: initial_admins.to_vec(),
+            member_resolution,
+            respond,
+        };
+        self.send_invite_members_command(account_ref, command_payload, response, |summary| {
+            summary.operation.is_some()
+        })
+        .await
+    }
+
+    pub async fn invite_members_with_plan(
+        &self,
+        account_ref: &str,
+        group_id: &GroupId,
+        members: &[String],
+        initial_admins: &[String],
+        member_resolution: crate::MemberResolutionPolicy,
+    ) -> Result<crate::AppInviteMembersOutcome, AppError> {
+        let (respond, response) = oneshot::channel();
+        let command_payload = AccountWorkerCommand::InviteMembersWithPlan {
+            group_id: group_id.clone(),
+            members: members.to_vec(),
+            initial_admins: initial_admins.to_vec(),
+            member_resolution,
+            respond,
+        };
+        self.send_invite_members_command(account_ref, command_payload, response, |outcome| {
+            outcome.result.operation.is_some()
+        })
+        .await
+    }
+
+    async fn send_invite_members_command<T, H>(
+        &self,
+        account_ref: &str,
+        command_payload: AccountWorkerCommand,
+        response: oneshot::Receiver<Result<T, AppError>>,
+        has_operation: H,
+    ) -> Result<T, AppError>
+    where
+        H: FnOnce(&T) -> bool,
+    {
         let started_at = Instant::now();
         let result = async {
             let command = self.worker_commands(account_ref).await?;
-            let (respond, response) = oneshot::channel();
             command
-                .send(AccountWorkerCommand::InviteMembers {
-                    group_id: group_id.clone(),
-                    members: members.to_vec(),
-                    initial_admins: initial_admins.to_vec(),
-                    member_resolution,
-                    respond,
-                })
+                .send(command_payload)
                 .await
                 .map_err(|_| AppError::TransportClosed)?;
-            let summary = account_worker_response(response).await?;
-            if summary.operation.is_some() {
+            let outcome = account_worker_response(response).await?;
+            if has_operation(&outcome) {
                 self.spawn_invite_catch_up(command);
                 self.schedule_audit_log_tracker_update("invite_members");
             }
-            Ok(summary)
+            Ok(outcome)
         }
         .await;
         self.shared.observer.performance().record(
@@ -3124,6 +3167,38 @@ impl AccountManager {
         command
             .send(AccountWorkerCommand::InviteDeliveries {
                 group_id: group_id.cloned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn invite_plans(
+        &self,
+        account_ref: &str,
+        group_id: Option<&GroupId>,
+    ) -> Result<Vec<crate::AppInvitePlan>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::InvitePlans {
+                group_id: group_id.cloned(),
+                respond,
+            })
+            .await
+            .map_err(|_| AppError::TransportClosed)?;
+        account_worker_response(response).await
+    }
+
+    pub async fn invite_plan(
+        &self,
+        account_ref: &str,
+        plan_id: &str,
+    ) -> Result<Option<crate::AppInvitePlan>, AppError> {
+        let (command, respond, response) = self.read_command(account_ref, ReadClass::R3).await?;
+        command
+            .send(AccountWorkerCommand::InvitePlan {
+                plan_id: plan_id.to_owned(),
                 respond,
             })
             .await

@@ -514,6 +514,282 @@ pub struct GroupInviteResultFfi {
     pub management_state: GroupManagementStateFfi,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInvitePlanSourceFfi {
+    Invite,
+}
+
+impl From<marmot_app::AppInvitePlanSource> for AppInvitePlanSourceFfi {
+    fn from(value: marmot_app::AppInvitePlanSource) -> Self {
+        match value {
+            marmot_app::AppInvitePlanSource::Invite => Self::Invite,
+            _ => Self::Invite,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInviteTreeModeFfi {
+    Inline,
+}
+
+impl From<marmot_app::AppInviteTreeMode> for AppInviteTreeModeFfi {
+    fn from(value: marmot_app::AppInviteTreeMode) -> Self {
+        match value {
+            marmot_app::AppInviteTreeMode::Inline => Self::Inline,
+            _ => Self::Inline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInvitePlanStatusFfi {
+    Active,
+    Completed,
+    CompletedWithFailures,
+    Failed,
+}
+
+impl From<marmot_app::AppInvitePlanStatus> for AppInvitePlanStatusFfi {
+    fn from(value: marmot_app::AppInvitePlanStatus) -> Self {
+        match value {
+            marmot_app::AppInvitePlanStatus::Active => Self::Active,
+            marmot_app::AppInvitePlanStatus::Completed => Self::Completed,
+            marmot_app::AppInvitePlanStatus::CompletedWithFailures => Self::CompletedWithFailures,
+            marmot_app::AppInvitePlanStatus::Failed => Self::Failed,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInvitePlanHoldReasonFfi {
+    GroupCommitUndelivered,
+    GroupCatchingUp,
+}
+
+impl From<marmot_app::AppInvitePlanHoldReason> for AppInvitePlanHoldReasonFfi {
+    fn from(value: marmot_app::AppInvitePlanHoldReason) -> Self {
+        match value {
+            marmot_app::AppInvitePlanHoldReason::GroupCommitUndelivered => {
+                Self::GroupCommitUndelivered
+            }
+            marmot_app::AppInvitePlanHoldReason::GroupCatchingUp => Self::GroupCatchingUp,
+            _ => Self::GroupCommitUndelivered,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInvitePlanInFlightStateFfi {
+    Staging,
+    Publishing,
+}
+
+impl From<marmot_app::AppInvitePlanInFlightState> for AppInvitePlanInFlightStateFfi {
+    fn from(value: marmot_app::AppInvitePlanInFlightState) -> Self {
+        match value {
+            marmot_app::AppInvitePlanInFlightState::Staging => Self::Staging,
+            marmot_app::AppInvitePlanInFlightState::Publishing => Self::Publishing,
+            _ => Self::Staging,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppInvitePlanBatchFfi {
+    pub members: Vec<String>,
+    pub tree_mode: AppInviteTreeModeFfi,
+}
+
+impl From<marmot_app::AppInvitePlanBatch> for AppInvitePlanBatchFfi {
+    fn from(value: marmot_app::AppInvitePlanBatch) -> Self {
+        Self {
+            members: value.members,
+            tree_mode: value.tree_mode.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppInvitePlanInFlightFfi {
+    pub batch_seq: u64,
+    pub state: AppInvitePlanInFlightStateFfi,
+    pub tree_mode: AppInviteTreeModeFfi,
+    pub commit_id_hex: Option<String>,
+    pub members: Vec<String>,
+    pub initial_admins: Vec<String>,
+}
+
+impl From<marmot_app::AppInvitePlanInFlight> for AppInvitePlanInFlightFfi {
+    fn from(value: marmot_app::AppInvitePlanInFlight) -> Self {
+        Self {
+            batch_seq: value.batch_seq,
+            state: value.state.into(),
+            tree_mode: value.tree_mode.into(),
+            commit_id_hex: value.commit_id_hex,
+            members: value.members,
+            initial_admins: value.initial_admins,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInvitePlanMemberFailureFfi {
+    MissingKeyPackage,
+    ObsoleteKeyPackage,
+    InvalidKeyPackage,
+    IncompatibleKeyPackage,
+    MissingInboxRoute,
+    DirectoryLookupIncomplete,
+    EventTooLarge {
+        artifact: crate::OversizedArtifactFfi,
+        size_class: crate::EventSizeClassFfi,
+    },
+    NotGroupAdmin,
+    GroupTerminal,
+    GroupUnavailable,
+    NoUsableRelay,
+    StageFailed,
+}
+
+impl From<marmot_app::AppInvitePlanMemberFailure> for AppInvitePlanMemberFailureFfi {
+    fn from(value: marmot_app::AppInvitePlanMemberFailure) -> Self {
+        use marmot_app::AppInvitePlanMemberFailure as Failure;
+        match value {
+            Failure::MissingKeyPackage => Self::MissingKeyPackage,
+            Failure::ObsoleteKeyPackage => Self::ObsoleteKeyPackage,
+            Failure::InvalidKeyPackage => Self::InvalidKeyPackage,
+            Failure::IncompatibleKeyPackage => Self::IncompatibleKeyPackage,
+            Failure::MissingInboxRoute => Self::MissingInboxRoute,
+            Failure::DirectoryLookupIncomplete => Self::DirectoryLookupIncomplete,
+            Failure::EventTooLarge {
+                artifact,
+                size_class,
+            } => Self::EventTooLarge {
+                artifact: artifact.into(),
+                size_class: size_class.into(),
+            },
+            Failure::NotGroupAdmin => Self::NotGroupAdmin,
+            Failure::GroupTerminal => Self::GroupTerminal,
+            Failure::GroupUnavailable => Self::GroupUnavailable,
+            Failure::NoUsableRelay => Self::NoUsableRelay,
+            Failure::StageFailed => Self::StageFailed,
+            _ => Self::StageFailed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppInvitePlanMemberStatusFfi {
+    Pending,
+    InFlight,
+    Confirmed {
+        commit_id_hex: String,
+    },
+    AlreadyMember,
+    Failed {
+        failure: AppInvitePlanMemberFailureFfi,
+    },
+}
+
+impl From<marmot_app::AppInvitePlanMemberStatus> for AppInvitePlanMemberStatusFfi {
+    fn from(value: marmot_app::AppInvitePlanMemberStatus) -> Self {
+        use marmot_app::AppInvitePlanMemberStatus as Status;
+        match value {
+            Status::Pending => Self::Pending,
+            Status::InFlight => Self::InFlight,
+            Status::Confirmed { commit_id_hex } => Self::Confirmed { commit_id_hex },
+            Status::AlreadyMember => Self::AlreadyMember,
+            Status::Failed(failure) => Self::Failed {
+                failure: failure.into(),
+            },
+            _ => Self::Failed {
+                failure: AppInvitePlanMemberFailureFfi::StageFailed,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppInvitePlanMemberFfi {
+    pub position: u32,
+    pub account_id_hex: String,
+    pub initial_admin: bool,
+    pub tree_mode: AppInviteTreeModeFfi,
+    pub status: AppInvitePlanMemberStatusFfi,
+    pub updated_at_ms: u64,
+}
+
+impl From<marmot_app::AppInvitePlanMember> for AppInvitePlanMemberFfi {
+    fn from(value: marmot_app::AppInvitePlanMember) -> Self {
+        Self {
+            position: value.position,
+            account_id_hex: value.account_id_hex,
+            initial_admin: value.initial_admin,
+            tree_mode: value.tree_mode.into(),
+            status: value.status.into(),
+            updated_at_ms: value.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AppInvitePlanFfi {
+    pub plan_id: String,
+    pub group_id_hex: String,
+    pub source: AppInvitePlanSourceFfi,
+    pub status: AppInvitePlanStatusFfi,
+    pub held_reason: Option<AppInvitePlanHoldReasonFfi>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub next_attempt_at_ms: u64,
+    pub retry_attempts: u32,
+    pub directory_incomplete_attempts: u32,
+    pub next_batch_seq: u64,
+    pub in_flight: Option<AppInvitePlanInFlightFfi>,
+    pub pending_batches: Vec<AppInvitePlanBatchFfi>,
+    pub terminal_failure_kind: Option<String>,
+    pub members: Vec<AppInvitePlanMemberFfi>,
+}
+
+impl From<marmot_app::AppInvitePlan> for AppInvitePlanFfi {
+    fn from(value: marmot_app::AppInvitePlan) -> Self {
+        Self {
+            plan_id: value.plan_id,
+            group_id_hex: value.group_id_hex,
+            source: value.source.into(),
+            status: value.status.into(),
+            held_reason: value.held_reason.map(Into::into),
+            created_at_ms: value.created_at_ms,
+            updated_at_ms: value.updated_at_ms,
+            next_attempt_at_ms: value.next_attempt_at_ms,
+            retry_attempts: value.retry_attempts,
+            directory_incomplete_attempts: value.directory_incomplete_attempts,
+            next_batch_seq: value.next_batch_seq,
+            in_flight: value.in_flight.map(Into::into),
+            pending_batches: value.pending_batches.into_iter().map(Into::into).collect(),
+            terminal_failure_kind: value.terminal_failure_kind,
+            members: value.members.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct InviteMembersWithPlanResultFfi {
+    pub invite: InviteMembersResultFfi,
+    pub plan: Option<AppInvitePlanFfi>,
+}
+
+impl From<marmot_app::AppInviteMembersOutcome> for InviteMembersWithPlanResultFfi {
+    fn from(value: marmot_app::AppInviteMembersOutcome) -> Self {
+        Self {
+            invite: value.result.into(),
+            plan: value.plan.map(Into::into),
+        }
+    }
+}
+
 /// Canonical create result carrying the exact durable chat-list projection.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct CreatedGroupFfi {

@@ -15,6 +15,7 @@ mod draft_files;
 mod draft_lifecycle;
 mod follow_list_edits;
 mod group_lookup;
+mod invite_plans;
 pub(crate) mod invite_recovery;
 mod key_package_client_tag;
 pub(crate) mod key_package_inventory;
@@ -709,6 +710,7 @@ pub(crate) struct ScriptedPushRelayClient {
     fail_unsubscribe_endpoint: std::sync::Mutex<Option<String>>,
     zero_ack_next_publish: std::sync::atomic::AtomicBool,
     reject_next_publish: std::sync::atomic::AtomicBool,
+    reject_nth_publish_of_kind: std::sync::Mutex<Option<(u64, usize)>>,
     fail_publish_unavailable: std::sync::atomic::AtomicBool,
     /// Fail every publish as a send that may have reached the relay, as a
     /// stale socket does once the device drops offline (mdk#2762).
@@ -1444,6 +1446,10 @@ impl ScriptedPushRelayClient {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    pub(crate) fn reject_nth_publish_of_kind(&self, kind: u64, nth: usize) {
+        *self.reject_nth_publish_of_kind.lock().unwrap() = Some((kind, nth));
+    }
+
     pub(crate) fn fail_publishes_as_unavailable(&self) {
         self.fail_publish_unavailable
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1998,9 +2004,25 @@ impl NostrRelayClient for ScriptedPushRelayClient {
             entered.notify_one();
             release.notified().await;
         }
-        if self
-            .reject_next_publish
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        let reject_nth_match = {
+            let mut slot = self.reject_nth_publish_of_kind.lock().unwrap();
+            match *slot {
+                Some((kind, remaining)) if kind == event.kind => {
+                    if remaining <= 1 {
+                        *slot = None;
+                        true
+                    } else {
+                        *slot = Some((kind, remaining - 1));
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+        if reject_nth_match
+            || self
+                .reject_next_publish
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Ok(NostrPublishOutcome {
                 failed: endpoints
