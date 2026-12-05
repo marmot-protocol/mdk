@@ -2187,8 +2187,9 @@ say how many stayed behind; the approver lists them, each with its reason, throu
 An absent entry means progress is unavailable, including before a complete report arrives, with older peers, after opt-out,
 or when the direct-add window expires. History import and chats known only to other siblings have their own lifecycles.
 
-Linking a new device of the account shows the same seven emoji on both devices, and each user confirms. Every call
-returns a `DeviceLinkSnapshotFfi`; a runtime with device groups off refuses every call with `pairing_unsupported`:
+Linking a new device of the account shows the same seven emoji on both devices, and each user confirms.
+Interactive pairing calls return a `DeviceLinkSnapshotFfi`. A runtime with device groups off refuses those calls
+with `pairing_unsupported`.
 
 - The new device calls `start_device_link(account_ref)` and shows `new_device`: `WaitingForAnswer` (ask the user to
   open the app on a device already signed in), then `Comparing` with the code. Offer "They match"
@@ -2206,10 +2207,19 @@ returns a `DeviceLinkSnapshotFfi`; a runtime with device groups off refuses ever
   whose post-quantum request is refused before any answer ends with `UpdateOtherDevice`. A device group from before
   post-quantum linking keeps linking classical-only devices, and refuses post-quantum ones until it is relinked.
 - Each emoji carries an English `description` for screen readers. Users compare the pictures, not the descriptions.
-- `device_link_snapshot(account_ref)` reads linking without changing it. Re-read on `MarmotEventFfi::DeviceLinkChanged`,
+- `device_link_snapshot(account_ref)` drives pending pairing work and returns the interactive view. Re-read on
+  `MarmotEventFfi::DeviceLinkChanged`,
   which carries no device, session or group identities. With device groups on, it also fires once each time the
   account's worker opens or reconnects. Live comparison sessions are lost then; admitted moves resume from durable progress. Inspect `moves`
   rather than assuming an interrupted comparison undid an admitted move.
+- For an incoming-link notice, use `device_link_activity(account_ref)` on initial load and after
+  `MarmotEventFfi::DeviceLinkActivityChanged`, which fires before the worker waits on an external signer to send
+  its reply. `DeviceLinkChanged` keeps its timing for the interactive snapshot. It reads the latest published activity without driving pairing or invoking an external signer.
+  A missing value means the view is unavailable, including when device groups are off. The list can be empty
+  before the worker first checks for attempts. Entries omit comparison codes and roster identities. `Linking` and `Linked`
+  come only from links this device approved; an attempt for a device another device added is omitted unless this device has
+  attempt-level evidence about it (it ended, was superseded, or was a move for a slot already listed), so a `Pending` entry
+  can disappear once another device adds the new device.
 
 ## Backup recovery and background conditions
 
