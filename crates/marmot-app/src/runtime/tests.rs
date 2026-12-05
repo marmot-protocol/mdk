@@ -4854,6 +4854,53 @@ async fn idle_ticks_run_nothing(app: MarmotApp) -> IdleTicks {
     }
 }
 
+/// Continuous wakes on a higher-priority arm of the account worker's biased
+/// `select!` (here another account's `small_state_edited` wake on the shared
+/// `device_group_wakes` channel) must not starve due scheduled jobs
+/// (`ContentBackfill`, `SessionMaintenance`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sustained_higher_priority_wakes_do_not_starve_scheduled_jobs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = relayless_app_without_device_groups(dir.path());
+    app.account_home()
+        .create_account("alice")
+        .expect("create alice");
+    let runtime = MarmotAppRuntime::new(app.clone());
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood_stop = stop.clone();
+    let flood_wakes = app.inner.device_group_wakes.clone();
+    let flood = tokio::spawn(async move {
+        while !flood_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            flood_wakes.small_state_edited("other");
+            tokio::task::yield_now().await;
+        }
+    });
+
+    runtime.accounts().reconcile().await.expect("alice starts");
+    let count = |operation| startup_stage_snapshot(&runtime, operation).completed;
+    let settled = timeout(Duration::from_secs(3), async {
+        while count(RuntimeOp::WorkerMaintenanceContentBackfill) == 0
+            || count(RuntimeOp::WorkerMaintenanceDue) == 0
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = flood.await;
+    runtime.shutdown().await;
+
+    assert!(
+        settled.is_ok(),
+        "scheduled jobs were starved by sustained higher-priority wakes \
+         (content_backfill={}, maintenance_due={})",
+        count(RuntimeOp::WorkerMaintenanceContentBackfill),
+        count(RuntimeOp::WorkerMaintenanceDue),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_non_worker_open_records_no_startup_stage_spans() {
     let dir = tempfile::tempdir().expect("tempdir");

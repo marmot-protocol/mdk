@@ -258,13 +258,17 @@ pub(crate) struct SignInNudges(std::sync::Mutex<BTreeMap<String, bool>>);
 
 impl SignInNudges {
     /// A KeyPackage `account_id_hex` published arrived live, or a Welcome
-    /// named one this device did not publish.
-    pub(crate) fn nudge(&self, account_id_hex: &str) {
+    /// named one this device did not publish. Returns `true` only when a
+    /// tracked local account transitions from unnudged to nudged, so other
+    /// accounts' KeyPackages and repeated nudges before the next check emit
+    /// no worker wake.
+    pub(crate) fn nudge(&self, account_id_hex: &str) -> bool {
         if let Ok(mut accounts) = self.0.lock()
             && let Some(nudged) = accounts.get_mut(account_id_hex)
         {
-            *nudged = true;
+            return !std::mem::replace(nudged, true);
         }
+        false
     }
 
     /// Whether a KeyPackage of `account_id_hex` arrived since the last

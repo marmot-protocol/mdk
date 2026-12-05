@@ -1975,6 +1975,7 @@ async fn run_app_runtime_account_worker(
     let mut welcome_route_lookups = welcome_route_lookups::WelcomeRouteLookups::default();
 
     let mut yield_to_convergence = false;
+    let mut scheduled_starvation_turns: usize = 0;
     let mut local_submission_service_owed = false;
     let mut replay_changes = client.adapter.replay_changes().await;
     let mut admission_retry = ReplayAdmissionRetry::default();
@@ -2324,10 +2325,21 @@ async fn run_app_runtime_account_worker(
             maintenance_planned_wall = plan.planned_wall;
             schedule.reschedule(schedule::Job::SessionMaintenance, plan.at, plan.wall);
         }
-        let mut scheduled_at = schedule.next_at(TokioInstant::now(), crate::unix_now_seconds());
+        let now = TokioInstant::now();
+        let now_wall = crate::unix_now_seconds();
+        let mut scheduled_at = schedule.next_at(now, now_wall);
         if maintenance_due_dirty && let Some(read_at) = maintenance_due_read_at {
             let reread = read_at + MAINTENANCE_DUE_READ_SPACING;
             scheduled_at = Some(scheduled_at.map_or(reread, |at| at.min(reread)));
+        }
+        let scheduled_due_now = !lifecycle.is_stopping() && schedule.has_due(now, now_wall);
+        if !scheduled_due_now {
+            scheduled_starvation_turns = 0;
+        }
+        let force_scheduled_turn =
+            scheduled_due_now && scheduled_starvation_turns >= SCHEDULED_FAIRNESS_TURN_LIMIT;
+        if scheduled_due_now && !force_scheduled_turn {
+            scheduled_starvation_turns = scheduled_starvation_turns.saturating_add(1);
         }
         #[cfg(test)]
         tests::secondary_retry_scheduler_tests::record_turn(
@@ -2336,6 +2348,7 @@ async fn run_app_runtime_account_worker(
             commands.len(),
             yield_to_convergence,
         );
+        let mut run_scheduled = false;
         tokio::select! {
             biased;
             _ = wait_for_runtime_shutdown(&mut lifecycle_shutdown) => {
@@ -2367,6 +2380,15 @@ async fn run_app_runtime_account_worker(
                 }
                 stop_recovery_runner(&mut recovery_runner, &mut client).await;
                 break 'worker;
+            }
+            // Give due scheduled jobs a fair turn after a bounded burst of
+            // higher-priority wakes, commands or deliveries so the biased
+            // `select!` cannot starve session maintenance or recovery. Must
+            // complete synchronously (not `yield_now()`) so ready arms below
+            // cannot preempt it; the scheduled block yields to the executor
+            // after running.
+            () = std::future::ready(()), if force_scheduled_turn => {
+                run_scheduled = true;
             }
             () = std::future::ready(()), if relay_config_work == RelayConfigWork::Ready => {
                 client.open_read_state_unit();
@@ -3771,209 +3793,7 @@ async fn run_app_runtime_account_worker(
                 continue 'worker;
             }
             () = sleep_until_scheduled(scheduled_at), if scheduled_at.is_some() && !lifecycle.is_stopping() => {
-                client.open_read_state_unit();
-                // These jobs ran inside the tick before, so reads queued behind
-                // them still count as waiting behind maintenance.
-                let _unit = unit.enter(WorkerUnit::Maintenance);
-                let now = TokioInstant::now();
-                let now_wall = crate::unix_now_seconds();
-                let context = EpochBackfillReportContext {
-                    events: &events,
-                    account_id_hex: &account_id_hex,
-                    account_label: &account_label,
-                    shared: &shared,
-                };
-                if schedule.due(schedule::Job::Recovery, now, now_wall) {
-                    // Recovery applies inbound state, which can change what
-                    // session maintenance owes (mdk#3265).
-                    maintenance_due_dirty = true;
-                    let owed = crate::client::boxed(|| run_scheduled_recovery(&mut client, context)).await;
-                    schedule.ran(schedule::Job::Recovery, owed, TokioInstant::now());
-                }
-                if schedule.due(schedule::Job::PostJoin, now, now_wall) {
-                    maintenance_due_dirty = true;
-                    let owed = crate::client::boxed(|| run_scheduled_post_join(&mut client, context)).await;
-                    client.post_join_advanced = false;
-                    schedule.ran(schedule::Job::PostJoin, owed, TokioInstant::now());
-                }
-                // A pass's deadline sets it due; the pass arms its next one
-                // when it runs.
-                for (job, due) in [
-                    (schedule::Job::AttachmentPass, &mut attachment_due),
-                    (schedule::Job::AvatarPass, &mut avatar_due),
-                    (schedule::Job::PresentationPass, &mut presentation_due),
-                    (schedule::Job::LocalSubmission, &mut local_submission_due),
-                ] {
-                    if schedule.due(job, now, now_wall) {
-                        schedule.arm(job, None);
-                        *due = true;
-                    }
-                }
-                // The jobs the maintenance tick used to run, in its order.
-                let telemetry = shared.observer.performance().clone();
-                let retry = || Some(TokioInstant::now() + schedule::RETRY_WHILE_OWED);
-                if schedule.due(schedule::Job::ContentBackfill, now, now_wall) {
-                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceContentBackfill);
-                    let backfill = client.backfill_content_reports();
-                    step.finish_app(&backfill);
-                    let next = if backfill.is_err() {
-                        tracing::warn!(target: "marmot_app::account_worker",
-                            method = "report_backfill", "report backfill deferred");
-                        retry()
-                    } else {
-                        // The next batch on a later turn, until done. A
-                        // deadline at now waits for a timer turn, so every
-                        // ready arm above this one, and the tick, go first.
-                        client.content_report_backfill_owed().then(TokioInstant::now)
-                    };
-                    schedule.arm(schedule::Job::ContentBackfill, next);
-                }
-                if schedule.due(schedule::Job::LegacyPromotion, now, now_wall) {
-                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceLegacyPromotion);
-                    let outcome =
-                        run_legacy_message_promotion_batch(&client, &mut legacy_message_promotion);
-                    step.finish(outcome);
-                    let next = match legacy_message_promotion.status {
-                        LegacyMessagePromotionStatus::Pending
-                            if outcome == TelemetryOutcome::Failure => retry(),
-                        // The next batch on a later turn, behind every ready
-                        // arm above this one and the tick: a deadline at now
-                        // still waits for a timer turn.
-                        LegacyMessagePromotionStatus::Pending => Some(TokioInstant::now()),
-                        LegacyMessagePromotionStatus::Complete
-                        | LegacyMessagePromotionStatus::Halted => None,
-                    };
-                    schedule.arm(schedule::Job::LegacyPromotion, next);
-                }
-                if schedule.due(schedule::Job::DevicePairing, now, now_wall) {
-                    // Pairing timers, KeyPackage retries and link settlement.
-                    // A link made here owes device-group maintenance
-                    // (mdk#3628).
-                    maintenance_due_dirty = true;
-                    crate::client::boxed(|| client.drive_device_pairing()).await;
-                    if client.device_unlinked() {
-                        // Nothing more goes out; the next turn stops the worker.
-                        continue 'worker;
-                    }
-                    schedule.arm(
-                        schedule::Job::DevicePairing,
-                        if client.device_pairing_owed() { retry() } else { None },
-                    );
-                }
-                if schedule.due(schedule::Job::Housekeeping, now, now_wall) {
-                    #[cfg(test)]
-                    record_housekeeping_run(
-                        &account_id_hex,
-                        format!(
-                            "held +{:?} real +{:?} trigger={} {}",
-                            TokioInstant::now() - started.0,
-                            started.1.elapsed(),
-                            if schedule.woken(schedule::Job::Housekeeping) {
-                                "wake"
-                            } else {
-                                "deadline"
-                            },
-                            attachments::housekeeping_reason(&client, &attachment_admission),
-                        ),
-                    );
-                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceCompaction);
-                    crate::client::boxed(|| {
-                        attachments::compact_if_due(&client, &shared, &mut attachment_admission)
-                    })
-                    .await;
-                    step.finish(TelemetryOutcome::Success);
-                    attachments::spawn_legacy_migration(&client, &shared, &mut attachment_admission);
-                    schedule.arm(
-                        schedule::Job::Housekeeping,
-                        attachments::next_housekeeping_at(&client, &attachment_admission),
-                    );
-                }
-                if schedule.due(schedule::Job::KeyPackageCatchUp, now, now_wall) {
-                    if client.key_package_maintenance_requires_catch_up() {
-                        // The catch-up syncs inbound state and can consume
-                        // or replace the KeyPackage (mdk#3265).
-                        maintenance_due_dirty = true;
-                        crate::client::boxed(|| {
-                            run_key_package_catch_up(
-                                &mut client,
-                                &shared,
-                                &mut scheduled_convergence,
-                                context,
-                            )
-                        })
-                        .await;
-                        if client.device_unlinked() {
-                            // The catch-up applied this device's removal:
-                            // nothing more goes out (D67).
-                            continue 'worker;
-                        }
-                    }
-                    if client.key_package_maintenance_requires_catch_up() {
-                        schedule.arm(schedule::Job::KeyPackageCatchUp, retry());
-                    } else {
-                        let now_wall = crate::unix_now_seconds();
-                        schedule.arm_wall(
-                            schedule::Job::KeyPackageCatchUp,
-                            client.key_package_catch_up_next_at().filter(|at| *at > now_wall),
-                            now_wall,
-                            TokioInstant::now(),
-                        );
-                    }
-                }
-                if schedule.due(schedule::Job::Push, now, now_wall) {
-                    // A join window ends once T has been counted since its
-                    // join completed, which only sampling fetch time shows.
-                    // Repair asks wait for the same clock, and replies for
-                    // their rank's slots.
-                    let step = telemetry.observe(RuntimeOp::WorkerMaintenancePush);
-                    crate::client::boxed(|| client.advance_push_join_windows()).await;
-                    if client.has_due_push_announce() || client.has_due_push_repair() {
-                        scheduled_push_retry.observe_pending(true, &command_tx);
-                    }
-                    step.finish(TelemetryOutcome::Success);
-                    schedule.arm(
-                        schedule::Job::Push,
-                        if client.push_timing_owed() { retry() } else { None },
-                    );
-                }
-                if schedule.due(schedule::Job::HistoryDispatch, now, now_wall) {
-                    let step = telemetry.observe(RuntimeOp::WorkerMaintenanceHistoryDispatch);
-                    dispatch_history_blobs(&mut client, &media_http);
-                    step.finish(TelemetryOutcome::Success);
-                    schedule.arm_wall(
-                        schedule::Job::HistoryDispatch,
-                        client.history_dispatch_next_at(),
-                        crate::unix_now_seconds(),
-                        TokioInstant::now(),
-                    );
-                }
-                if schedule.due(schedule::Job::RelayConfig, now, now_wall) {
-                    if relay_config_work == RelayConfigWork::Retry {
-                        relay_config_work = RelayConfigWork::Ready;
-                    }
-                    schedule.arm(schedule::Job::RelayConfig, None);
-                }
-                if schedule.due(schedule::Job::SessionMaintenance, now, now_wall) {
-                    maintenance_last_run = Some(MaintenanceRun {
-                        wall: crate::unix_now_seconds(),
-                        at: TokioInstant::now(),
-                    });
-                    maintenance_planned_wall = None;
-                    crate::client::boxed(|| {
-                        finish_periodic_maintenance(
-                            &mut client,
-                            &events,
-                            &account_id_hex,
-                            &account_label,
-                            &shared,
-                            &product_backlog,
-                            &mut scheduled_convergence,
-                        )
-                    })
-                    .await;
-                    schedule.arm(schedule::Job::SessionMaintenance, None);
-                    maintenance_due_dirty = true;
-                }
+                run_scheduled = true;
             }
             _ = maintenance_tick.tick() => {
                 client.open_read_state_unit();
@@ -4045,6 +3865,233 @@ async fn run_app_runtime_account_worker(
                 }
                 phase.finish(TelemetryOutcome::Success);
             }
+        }
+        if run_scheduled {
+            scheduled_starvation_turns = 0;
+            client.open_read_state_unit();
+            // These jobs ran inside the tick before, so reads queued behind
+            // them still count as waiting behind maintenance.
+            let _unit = unit.enter(WorkerUnit::Maintenance);
+            let now = TokioInstant::now();
+            let now_wall = crate::unix_now_seconds();
+            let context = EpochBackfillReportContext {
+                events: &events,
+                account_id_hex: &account_id_hex,
+                account_label: &account_label,
+                shared: &shared,
+            };
+            if schedule.due(schedule::Job::Recovery, now, now_wall) {
+                // Recovery applies inbound state, which can change what
+                // session maintenance owes (mdk#3265).
+                maintenance_due_dirty = true;
+                let owed =
+                    crate::client::boxed(|| run_scheduled_recovery(&mut client, context)).await;
+                schedule.ran(schedule::Job::Recovery, owed, TokioInstant::now());
+            }
+            if schedule.due(schedule::Job::PostJoin, now, now_wall) {
+                maintenance_due_dirty = true;
+                let owed =
+                    crate::client::boxed(|| run_scheduled_post_join(&mut client, context)).await;
+                client.post_join_advanced = false;
+                schedule.ran(schedule::Job::PostJoin, owed, TokioInstant::now());
+            }
+            // A pass's deadline sets it due; the pass arms its next one
+            // when it runs.
+            for (job, due) in [
+                (schedule::Job::AttachmentPass, &mut attachment_due),
+                (schedule::Job::AvatarPass, &mut avatar_due),
+                (schedule::Job::PresentationPass, &mut presentation_due),
+                (schedule::Job::LocalSubmission, &mut local_submission_due),
+            ] {
+                if schedule.due(job, now, now_wall) {
+                    schedule.arm(job, None);
+                    *due = true;
+                }
+            }
+            // The jobs the maintenance tick used to run, in its order.
+            let telemetry = shared.observer.performance().clone();
+            let retry = || Some(TokioInstant::now() + schedule::RETRY_WHILE_OWED);
+            if schedule.due(schedule::Job::ContentBackfill, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceContentBackfill);
+                let backfill = client.backfill_content_reports();
+                step.finish_app(&backfill);
+                let next = if backfill.is_err() {
+                    tracing::warn!(target: "marmot_app::account_worker",
+                        method = "report_backfill", "report backfill deferred");
+                    retry()
+                } else {
+                    // The next batch on a later turn, until done. A
+                    // deadline at now waits for a timer turn, so every
+                    // ready arm above this one, and the tick, go first.
+                    client
+                        .content_report_backfill_owed()
+                        .then(TokioInstant::now)
+                };
+                schedule.arm(schedule::Job::ContentBackfill, next);
+            }
+            if schedule.due(schedule::Job::LegacyPromotion, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceLegacyPromotion);
+                let outcome =
+                    run_legacy_message_promotion_batch(&client, &mut legacy_message_promotion);
+                step.finish(outcome);
+                let next = match legacy_message_promotion.status {
+                    LegacyMessagePromotionStatus::Pending
+                        if outcome == TelemetryOutcome::Failure =>
+                    {
+                        retry()
+                    }
+                    // The next batch on a later turn, behind every ready
+                    // arm above this one and the tick: a deadline at now
+                    // still waits for a timer turn.
+                    LegacyMessagePromotionStatus::Pending => Some(TokioInstant::now()),
+                    LegacyMessagePromotionStatus::Complete
+                    | LegacyMessagePromotionStatus::Halted => None,
+                };
+                schedule.arm(schedule::Job::LegacyPromotion, next);
+            }
+            if schedule.due(schedule::Job::DevicePairing, now, now_wall) {
+                // Pairing timers, KeyPackage retries and link settlement.
+                // A link made here owes device-group maintenance
+                // (mdk#3628).
+                maintenance_due_dirty = true;
+                crate::client::boxed(|| client.drive_device_pairing()).await;
+                if client.device_unlinked() {
+                    // Nothing more goes out; the next turn stops the worker.
+                    continue 'worker;
+                }
+                schedule.arm(
+                    schedule::Job::DevicePairing,
+                    if client.device_pairing_owed() {
+                        retry()
+                    } else {
+                        None
+                    },
+                );
+            }
+            if schedule.due(schedule::Job::Housekeeping, now, now_wall) {
+                #[cfg(test)]
+                record_housekeeping_run(
+                    &account_id_hex,
+                    format!(
+                        "held +{:?} real +{:?} trigger={} {}",
+                        TokioInstant::now() - started.0,
+                        started.1.elapsed(),
+                        if schedule.woken(schedule::Job::Housekeeping) {
+                            "wake"
+                        } else {
+                            "deadline"
+                        },
+                        attachments::housekeeping_reason(&client, &attachment_admission),
+                    ),
+                );
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceCompaction);
+                crate::client::boxed(|| {
+                    attachments::compact_if_due(&client, &shared, &mut attachment_admission)
+                })
+                .await;
+                step.finish(TelemetryOutcome::Success);
+                attachments::spawn_legacy_migration(&client, &shared, &mut attachment_admission);
+                schedule.arm(
+                    schedule::Job::Housekeeping,
+                    attachments::next_housekeeping_at(&client, &attachment_admission),
+                );
+            }
+            if schedule.due(schedule::Job::KeyPackageCatchUp, now, now_wall) {
+                if client.key_package_maintenance_requires_catch_up() {
+                    // The catch-up syncs inbound state and can consume
+                    // or replace the KeyPackage (mdk#3265).
+                    maintenance_due_dirty = true;
+                    crate::client::boxed(|| {
+                        run_key_package_catch_up(
+                            &mut client,
+                            &shared,
+                            &mut scheduled_convergence,
+                            context,
+                        )
+                    })
+                    .await;
+                    if client.device_unlinked() {
+                        // The catch-up applied this device's removal:
+                        // nothing more goes out (D67).
+                        continue 'worker;
+                    }
+                }
+                if client.key_package_maintenance_requires_catch_up() {
+                    schedule.arm(schedule::Job::KeyPackageCatchUp, retry());
+                } else {
+                    let now_wall = crate::unix_now_seconds();
+                    schedule.arm_wall(
+                        schedule::Job::KeyPackageCatchUp,
+                        client
+                            .key_package_catch_up_next_at()
+                            .filter(|at| *at > now_wall),
+                        now_wall,
+                        TokioInstant::now(),
+                    );
+                }
+            }
+            if schedule.due(schedule::Job::Push, now, now_wall) {
+                // A join window ends once T has been counted since its
+                // join completed, which only sampling fetch time shows.
+                // Repair asks wait for the same clock, and replies for
+                // their rank's slots.
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenancePush);
+                crate::client::boxed(|| client.advance_push_join_windows()).await;
+                if client.has_due_push_announce() || client.has_due_push_repair() {
+                    scheduled_push_retry.observe_pending(true, &command_tx);
+                }
+                step.finish(TelemetryOutcome::Success);
+                schedule.arm(
+                    schedule::Job::Push,
+                    if client.push_timing_owed() {
+                        retry()
+                    } else {
+                        None
+                    },
+                );
+            }
+            if schedule.due(schedule::Job::HistoryDispatch, now, now_wall) {
+                let step = telemetry.observe(RuntimeOp::WorkerMaintenanceHistoryDispatch);
+                dispatch_history_blobs(&mut client, &media_http);
+                step.finish(TelemetryOutcome::Success);
+                schedule.arm_wall(
+                    schedule::Job::HistoryDispatch,
+                    client.history_dispatch_next_at(),
+                    crate::unix_now_seconds(),
+                    TokioInstant::now(),
+                );
+            }
+            if schedule.due(schedule::Job::RelayConfig, now, now_wall) {
+                if relay_config_work == RelayConfigWork::Retry {
+                    relay_config_work = RelayConfigWork::Ready;
+                }
+                schedule.arm(schedule::Job::RelayConfig, None);
+            }
+            if schedule.due(schedule::Job::SessionMaintenance, now, now_wall) {
+                maintenance_last_run = Some(MaintenanceRun {
+                    wall: crate::unix_now_seconds(),
+                    at: TokioInstant::now(),
+                });
+                maintenance_planned_wall = None;
+                crate::client::boxed(|| {
+                    finish_periodic_maintenance(
+                        &mut client,
+                        &events,
+                        &account_id_hex,
+                        &account_label,
+                        &shared,
+                        &product_backlog,
+                        &mut scheduled_convergence,
+                    )
+                })
+                .await;
+                schedule.arm(schedule::Job::SessionMaintenance, None);
+                maintenance_due_dirty = true;
+            }
+            // Return control to the Tokio executor after a scheduled turn so
+            // multi-batch jobs (`ContentBackfill`, `LegacyPromotion`) and
+            // forced turns cannot monopolize a runtime thread.
+            tokio::task::yield_now().await;
         }
     }
     // No Welcome wave or secondary fanout tail outlives the worker.
@@ -4367,6 +4414,12 @@ fn job_owed_now(job: schedule::Job, client: &AppClient, flags: &WatchdogFlags<'_
 /// most. A due time cannot move before now, so a later read delays work by
 /// at most this (mdk#3265).
 const MAINTENANCE_DUE_READ_SPACING: Duration = Duration::from_secs(1);
+
+/// Maximum consecutive non-scheduled worker turns allowed while a scheduled
+/// job is already due before giving scheduled maintenance a fair turn right
+/// after shutdown. Batched jobs that re-arm immediately (`ContentBackfill`,
+/// `LegacyPromotion`) keep this bound engaged until their backlog drains.
+const SCHEDULED_FAIRNESS_TURN_LIMIT: usize = 8;
 
 /// When the last session maintenance run started: the wall second, which
 /// stored due times compare against, and the worker's clock, which spaces
