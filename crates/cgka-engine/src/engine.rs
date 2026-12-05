@@ -504,8 +504,8 @@ pub struct Engine<S: StorageProvider> {
     /// [`OperationAuditScope`] around their `do_*` call so the secondary rows
     /// those emit (e.g. `message_state_changed`, `group_context`) inherit the
     /// operation's `human_action` instead of landing context-free. `None`
-    /// outside a human-initiated operation, including after one is dropped
-    /// mid-await.
+    /// outside a human-initiated operation. The scope clears it on return
+    /// or unwind.
     pub(crate) current_audit_context: Option<AuditEventContext>,
 
     /// Stored groups that failed session-open hydration and were skipped so the
