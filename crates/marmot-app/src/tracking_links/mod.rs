@@ -281,7 +281,7 @@ struct Candidate {
     form: UrlForm,
     cleaned: CleanedUrl,
     /// Folded key spellings and whether each needs a trailing boundary.
-    needles: Vec<(String, bool)>,
+    needles: Vec<Needle>,
 }
 
 /// Distinct link targets in `document` that have tracking components to
@@ -434,9 +434,26 @@ fn retargets(old: &Inline, new: &Inline, candidate: &Candidate) -> bool {
     }
 }
 
-/// Use `&key=` for valued parameters so ordinary labels like "AT&T"
-/// do not look like they show an X share parameter.
-fn removed_needles(removed: &[String]) -> Vec<(String, bool)> {
+/// A label substring that shows a removed key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Needle {
+    text: String,
+    /// The key must not continue into a longer key (`?si` vs `?since`).
+    boundary: bool,
+    /// Only counts inside a query (a `?` with no whitespace before the
+    /// match), or in a code span.
+    in_query: bool,
+}
+
+/// A valued parameter is shown by `&key=`, or, inside a query, by a bare
+/// `&key`. Outside a query, ordinary labels like "AT&T" do not look like they
+/// show an X share parameter.
+fn removed_needles(removed: &[String]) -> Vec<Needle> {
+    let needle = |text, boundary, in_query| Needle {
+        text,
+        boundary,
+        in_query,
+    };
     let mut needles: Vec<_> = removed
         .iter()
         .flat_map(|component| {
@@ -444,10 +461,14 @@ fn removed_needles(removed: &[String]) -> Vec<(String, bool)> {
                 .split_once('=')
                 .map_or((component.as_str(), ""), |(key, _)| (key, "="));
             let key = folded(raw_key);
-            [
-                (format!("?{key}"), true),
-                (format!("&{key}{separator}"), separator.is_empty()),
-            ]
+            let mut found = vec![
+                needle(format!("?{key}"), true, false),
+                needle(format!("&{key}{separator}"), separator.is_empty(), false),
+            ];
+            if !separator.is_empty() {
+                found.push(needle(format!("&{key}"), true, true));
+            }
+            found
         })
         .collect();
     needles.sort_unstable();
@@ -465,14 +486,20 @@ fn label_shows_removed(children: &[Inline], candidate: &Candidate) -> bool {
 
     // Code has a visible boundary of its own, even in a label like
     // "URLs with `?si`s". Also check the complete rendered text.
-    std::iter::once(label.as_str())
-        .chain(code_spans)
-        .map(folded)
-        .filter(|text| text.contains(['?', '&']))
-        .any(|text| {
-            candidate.needles.iter().any(|(needle, needs_boundary)| {
-                text.match_indices(needle.as_str()).any(|(start, _)| {
-                    !needs_boundary || !continues_label_key(&text[start + needle.len()..])
+    std::iter::once((label.as_str(), false))
+        .chain(code_spans.into_iter().map(|code| (code, true)))
+        .map(|(text, is_code)| (folded(text), is_code))
+        .filter(|(text, _)| text.contains(['?', '&']))
+        .any(|(text, is_code)| {
+            candidate.needles.iter().any(|needle| {
+                text.match_indices(needle.text.as_str()).any(|(start, _)| {
+                    (!needle.in_query
+                        || is_code
+                        || text[..start]
+                            .rsplit_once('?')
+                            .is_some_and(|(_, q)| !q.contains(char::is_whitespace)))
+                        && (!needle.boundary
+                            || !continues_label_key(&text[start + needle.text.len()..]))
                 })
             })
         })
@@ -503,8 +530,14 @@ fn folded(text: &str) -> String {
                 Some((hi * 16 + lo) as u8)
             });
         match escape {
-            Some(byte) => {
+            // Whitespace and `&` stay encoded: they are query content, not
+            // a visible boundary (`?q=red%20shoes&si`).
+            Some(byte) if !byte.is_ascii_whitespace() && byte != b'&' => {
                 out.push(byte);
+                i += 3;
+            }
+            Some(_) => {
+                out.extend_from_slice(&bytes[i..i + 3]);
                 i += 3;
             }
             None => {
