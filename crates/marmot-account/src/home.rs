@@ -66,6 +66,8 @@ struct FsMetadataFingerprint {
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
     ctime: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
@@ -94,6 +96,8 @@ impl FsMetadataFingerprint {
             #[cfg(unix)]
             ino: meta.ino(),
             #[cfg(unix)]
+            mode: meta.mode(),
+            #[cfg(unix)]
             ctime: meta.ctime(),
             #[cfg(unix)]
             ctime_nsec: meta.ctime_nsec(),
@@ -116,8 +120,11 @@ fn is_missing_metadata_error(error: &std::io::Error) -> bool {
     )
 }
 
-fn path_fingerprint_matches(path: &Path, expected: &Option<FsMetadataFingerprint>) -> bool {
-    match fs::metadata(path) {
+fn fingerprint_matches(
+    metadata: std::io::Result<fs::Metadata>,
+    expected: &Option<FsMetadataFingerprint>,
+) -> bool {
+    match metadata {
         Ok(meta) => expected
             .as_ref()
             .is_some_and(|fingerprint| *fingerprint == FsMetadataFingerprint::from_metadata(&meta)),
@@ -137,11 +144,10 @@ struct AccountsCacheEntry {
 
 impl AccountsCacheEntry {
     fn matches_disk(&self, accounts_dir: &Path) -> bool {
-        path_fingerprint_matches(accounts_dir, &self.accounts_dir)
-            && self
-                .record_files
-                .iter()
-                .all(|(path, fingerprint)| path_fingerprint_matches(path, fingerprint))
+        fingerprint_matches(fs::metadata(accounts_dir), &self.accounts_dir)
+            && self.record_files.iter().all(|(path, fingerprint)| {
+                fingerprint_matches(fs::symlink_metadata(path), fingerprint)
+            })
     }
 }
 
@@ -1555,7 +1561,7 @@ impl AccountHome {
     fn cache_accounts_if_unmodified(&self, epoch_before: u64, entry: AccountsCacheEntry) {
         let dir = self.accounts_dir();
         if ACCOUNT_HOME_MUTATION_EPOCH.load(Ordering::Acquire) == epoch_before
-            && path_fingerprint_matches(&dir, &entry.accounts_dir)
+            && fingerprint_matches(fs::metadata(&dir), &entry.accounts_dir)
         {
             *self
                 .accounts_cache
@@ -1599,9 +1605,10 @@ impl AccountHome {
                 continue;
             }
             let path = entry.path().join(ACCOUNT_RECORD_FILE);
-            // Stat before reading so a concurrent external edit cannot pair
-            // pre-edit JSON bytes with a post-edit fingerprint.
-            match fs::metadata(&path) {
+            // Stat without following symlinks before reading so a concurrent
+            // external edit cannot pair pre-edit JSON bytes with a post-edit
+            // fingerprint, and symlink swaps are never masked as cache hits.
+            match fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     record_files.push((
                         path.clone(),
@@ -2743,5 +2750,84 @@ mod tests {
 
         // Read-only `accounts()` left the pending cleanup journal untouched.
         assert!(pending_journal.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accounts_cache_invalidates_on_mode_change_and_symlink_swap() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+        let _guard = ACCOUNTS_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let home = AccountHome::open(dir.path());
+        let alice = home.create_account("alice").unwrap();
+        let record_path = home.account_dir("alice").join(ACCOUNT_RECORD_FILE);
+        let tightened_mode = fs::symlink_metadata(&record_path).unwrap().mode();
+
+        assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+        let scans_after_initial = home.accounts_disk_scans.load(Ordering::SeqCst);
+        assert_eq!(scans_after_initial, 1);
+
+        // Simulate a coarse-ctime filesystem where `chmod 0o644` lands inside
+        // the same timestamp tick as the cached `0o600` entry: keep post-chmod
+        // timestamps/inode in the cached entry so ONLY `mode` differs from disk.
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut same_tick_fp =
+            FsMetadataFingerprint::from_metadata(&fs::symlink_metadata(&record_path).unwrap());
+        same_tick_fp.mode = tightened_mode;
+        {
+            let mut guard = home.accounts_cache.lock().unwrap();
+            let prev = guard.as_ref().unwrap();
+            *guard = Some(Arc::new(AccountsCacheEntry {
+                epoch: prev.epoch,
+                accounts_dir: prev.accounts_dir.clone(),
+                record_files: vec![(record_path.clone(), Some(same_tick_fp))],
+                accounts: prev.accounts.clone(),
+            }));
+        }
+
+        assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+        let scans_after_chmod = home.accounts_disk_scans.load(Ordering::SeqCst);
+        assert!(scans_after_chmod > scans_after_initial);
+        assert_eq!(
+            fs::symlink_metadata(&record_path).unwrap().mode() & 0o777,
+            0o600
+        );
+
+        // Steady-state reads once tightened settle back into cache hits.
+        assert_eq!(home.accounts().unwrap(), vec![alice.clone()]);
+        let scans_steady = home.accounts_disk_scans.load(Ordering::SeqCst);
+        assert_eq!(home.accounts().unwrap(), vec![alice]);
+        assert_eq!(
+            home.accounts_disk_scans.load(Ordering::SeqCst),
+            scans_steady
+        );
+
+        // Swap `account.json` with a symlink to its moved original file and
+        // seed the cache with the target file's `fs::metadata` fingerprint +
+        // post-rename `accounts_dir` fingerprint. Following symlinks would
+        // match `fs::metadata(&record_path)`; `symlink_metadata` must miss.
+        let moved_path = dir.path().join("moved-account.json");
+        fs::rename(&record_path, &moved_path).unwrap();
+        symlink(&moved_path, &record_path).unwrap();
+        let target_fp = FsMetadataFingerprint::from_metadata(&fs::metadata(&moved_path).unwrap());
+        let current_accounts_dir_fp =
+            FsMetadataFingerprint::from_metadata(&fs::metadata(home.accounts_dir()).unwrap());
+        {
+            let mut guard = home.accounts_cache.lock().unwrap();
+            let prev = guard.as_ref().unwrap();
+            *guard = Some(Arc::new(AccountsCacheEntry {
+                epoch: prev.epoch,
+                accounts_dir: Some(current_accounts_dir_fp),
+                record_files: vec![(record_path, Some(target_fp))],
+                accounts: prev.accounts.clone(),
+            }));
+        }
+
+        assert!(home.accounts().unwrap().is_empty());
+        assert!(home.accounts_disk_scans.load(Ordering::SeqCst) > scans_steady);
+        assert!(home.accounts_strict().is_err());
     }
 }
