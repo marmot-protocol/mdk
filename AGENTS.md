@@ -207,8 +207,9 @@ just dependents-nextest                                                        #
   with the Canary's test features, so a change to a lower crate cannot break `marmot-session` or `marmot-app` unseen.
   When `wn-cli` is affected it also runs its CLI end-to-end suite. Run it once per push, and record it in
   `Local-Checks:`: `Required CI` rejects a team PR that changes a crate without it. Both `just dependents-nextest` and
-  `just simulator-smoke` serialize automatically across worktrees on the same machine via
-  `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock` (`MDK_VERIFY_LOCK=0` disables it).
+  `just simulator-smoke` build their test binaries first, then run the tests in one of a machine-wide pool of slots
+  (one per 5 CPUs; `MDK_VERIFY_SLOTS=<n>` overrides it, `MDK_VERIFY_LOCK=0` disables it) at
+  `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock*`, so a few suites run at once across worktrees and the rest queue.
   Run every other check (`cargo check`, `cargo clippy`, `cargo fmt`, `just fast-ci`, `just wasm-check`,
   `just android-check`, `just flake-stress`, targeted nextest filters, and `review-local`) unlocked — never wrap them in
   a manual `flock` or chain extra commands under the verify lock, or concurrent sessions on shared machines will stall.

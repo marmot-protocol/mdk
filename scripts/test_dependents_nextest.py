@@ -160,7 +160,18 @@ class DependentsNextestTests(unittest.TestCase):
             self.assertEqual(events, [])
             self.assertEqual(run_mock.call_count, 1)
 
-    def test_main_acquires_verify_lock_around_nextest_runs(self):
+    def test_build_command_compiles_the_same_targets_without_running(self):
+        command = nextest_commands(["crates/cli/src/main.rs"], WORKSPACE, FEATURES)[-1]
+        build = dependents_nextest.build_command(command)
+        self.assertEqual(build[:7], ["nice", "-n", "10", "cargo", "nextest", "run", "--no-run"])
+        self.assertNotIn("-E", build)
+        self.assertNotIn("--no-fail-fast", build)
+        self.assertEqual(build[7:], [arg for arg in command[3:] if arg != "--no-fail-fast"])
+
+        filtered = nextest_command(["crates/marmot-session/src/runtime.rs"], WORKSPACE, FEATURES)
+        self.assertNotIn(TEST_FILTER, dependents_nextest.build_command(filtered))
+
+    def test_main_builds_before_taking_the_verify_lock(self):
         events: list[str] = []
 
         @contextmanager
@@ -172,7 +183,7 @@ class DependentsNextestTests(unittest.TestCase):
                 events.append(f"exit:{label}")
 
         def fake_run_command(cmd, cwd=None, **_kwargs):
-            events.append("run:" + " ".join(cmd[:4]))
+            events.append(("build:" if "--no-run" in cmd else "run:") + cmd[cmd.index("nextest") + 2])
             return 0, None
 
         with (
@@ -195,12 +206,43 @@ class DependentsNextestTests(unittest.TestCase):
         self.assertEqual(
             events,
             [
+                "build:--no-run",
+                "build:--no-run",
                 "enter:dependents-nextest",
-                "run:cargo nextest run --locked",
-                "run:cargo nextest run --locked",
+                "run:--locked",
+                "run:--locked",
                 "exit:dependents-nextest",
             ],
         )
+
+    def test_main_skips_the_run_of_a_command_whose_build_failed(self):
+        events: list[str] = []
+
+        @contextmanager
+        def fake_lock(label: str):
+            events.append("enter")
+            yield
+
+        def fake_run_command(cmd, cwd=None, **_kwargs):
+            wn_cli_only = "--test" in cmd
+            events.append(("build" if "--no-run" in cmd else "run") + (":cli" if wn_cli_only else ":suite"))
+            return (1 if "--no-run" in cmd and not wn_cli_only else 0), None
+
+        with (
+            mock.patch.dict(
+                sys.modules,
+                {"with_verify_lock": mock.Mock(acquire_verify_lock=fake_lock, run_command=fake_run_command)},
+            ),
+            mock.patch("dependents_nextest.git_changed_files", return_value=["crates/marmot-session/src/runtime.rs"]),
+            mock.patch(
+                "dependents_nextest.subprocess.run",
+                return_value=mock.Mock(stdout=json.dumps(WORKSPACE), returncode=0),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(dependents_nextest.main(["--base", "origin/master"]), 1)
+
+        self.assertEqual(events, ["build:suite", "build:cli", "enter", "run:cli"])
 
     def test_main_cancellation_stops_grandchild_and_skips_remaining_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -244,6 +286,7 @@ class DependentsNextestTests(unittest.TestCase):
                 "    mock.patch('dependents_nextest.subprocess.run', return_value=mock.Mock(stdout='{}', returncode=0)),\n"
                 "    mock.patch('dependents_nextest.git_changed_files', return_value=['crates/a/src/lib.rs']),\n"
                 "    mock.patch('dependents_nextest.nextest_commands', return_value=[cmd1, cmd2]),\n"
+                "    mock.patch('dependents_nextest.build_command', return_value=[sys.executable, '-c', '']),\n"
                 "):\n"
                 "    sys.exit(dependents_nextest.main(['--base', 'origin/master']))\n"
             )

@@ -137,10 +137,11 @@ targeted run of your own crate never sees that. A runtime-crate change almost
 always reaches `marmot-app`, about 8 minutes on a warm build: run it once, on
 the commit you push, and use targeted `cargo nextest run -p <crate> -E
 'test(<area>)'` while you iterate. Both `just dependents-nextest` and
-`just simulator-smoke` serialize automatically across worktrees on the same
-machine via `${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock`
-(`MDK_VERIFY_LOCK=0` to opt out), because concurrent full suites saturate the
-CPU and timing-sensitive tests fail. Run every other check unlocked (see the
+`just simulator-smoke` build their test binaries first and then run the tests
+in one of a machine-wide pool of slots at
+`${XDG_CACHE_HOME:-$HOME/.cache}/mdk-verify.lock*` (one per 5 CPUs;
+`MDK_VERIFY_SLOTS=<n>` overrides it, `MDK_VERIFY_LOCK=0` opts out), because too
+many concurrent full suites saturate the CPU and timing-sensitive tests fail. Run every other check unlocked (see the
 Verification section of `AGENTS.md`) — never wrap lighter checks in a manual
 `flock` or chain extra commands inside the lock. When `wn-cli` is affected
 `just dependents-nextest` then runs `wn-cli`'s CLI end-to-end suite on its own,

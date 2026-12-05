@@ -4,23 +4,29 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import os
 from pathlib import Path
+import select
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SCRIPT = str(SCRIPT_DIR / "with_verify_lock.py")
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import with_verify_lock  # noqa: E402
 
 
 def _base_env(lock_path: Path | None = None, **overrides: str | None) -> dict[str, str]:
     env = os.environ.copy()
-    for key in ("MDK_VERIFY_LOCK", "MDK_VERIFY_LOCK_PATH"):
+    for key in ("MDK_VERIFY_LOCK", "MDK_VERIFY_LOCK_PATH", "MDK_VERIFY_SLOTS"):
         env.pop(key, None)
     if lock_path is not None:
         env["MDK_VERIFY_LOCK_PATH"] = str(lock_path)
@@ -30,6 +36,14 @@ def _base_env(lock_path: Path | None = None, **overrides: str | None) -> dict[st
         else:
             env[key] = val
     return env
+
+
+def _readline(stream, timeout: float = 10.0) -> str:
+    """Read one line, or fail instead of hanging when the writer is blocked."""
+    ready, _, _ = select.select([stream], [], [], timeout)
+    if not ready:
+        raise AssertionError(f"no output within {timeout}s")
+    return stream.readline()
 
 
 def _assert_pid_gone(test: unittest.TestCase, pid: int) -> None:
@@ -47,85 +61,67 @@ def _assert_lock_free(lock_path: Path) -> None:
 
 
 class WithVerifyLockTests(unittest.TestCase):
-    def test_mutual_exclusion_across_subprocesses(self) -> None:
+    def test_pool_runs_up_to_slot_count_at_once_and_queues_the_next(self) -> None:
+        holder_code = "import sys; print('LOCKED', flush=True); sys.stdin.read()"
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            lock_path = root / "verify.lock"
-            trace_path = root / "trace.txt"
-            env = _base_env(lock_path)
+            lock_path = Path(tmp) / "verify.lock"
+            env = _base_env(lock_path, MDK_VERIFY_SLOTS="2")
+            procs: list[subprocess.Popen[str]] = []
 
-            holder_code = (
-                "import pathlib, sys; "
-                "p = pathlib.Path(sys.argv[1]); "
-                "p.write_text('A_START\\n'); "
-                "sys.stdout.write('LOCKED\\n'); sys.stdout.flush(); "
-                "sys.stdin.read(); "
-                "p.write_text(p.read_text() + 'A_END\\n')"
-            )
-            contender_code = (
-                "import pathlib, sys; "
-                "p = pathlib.Path(sys.argv[1]); "
-                "p.write_text(p.read_text() + 'B_START\\nB_END\\n')"
-            )
+            def start(label: str, code: str) -> subprocess.Popen[str]:
+                proc = subprocess.Popen(
+                    [sys.executable, SCRIPT, "--label", label, "--", sys.executable, "-c", code],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                procs.append(proc)
+                return proc
 
-            with subprocess.Popen(
-                [sys.executable, SCRIPT, "--label", "first", "--", sys.executable, "-c", holder_code, str(trace_path)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-            ) as proc_a:
-                try:
-                    assert proc_a.stdout is not None and proc_a.stdin is not None
-                    self.assertEqual(proc_a.stdout.readline().strip(), "LOCKED")
+            try:
+                first = start("first", holder_code)
+                second = start("second", holder_code)
+                # Both holders reach their command while the other still holds a slot.
+                for proc in (first, second):
+                    assert proc.stdout is not None
+                    self.assertEqual(_readline(proc.stdout).strip(), "LOCKED")
 
-                    with subprocess.Popen(
-                        [
-                            sys.executable,
-                            SCRIPT,
-                            "--label",
-                            "second",
-                            "--",
-                            sys.executable,
-                            "-c",
-                            contender_code,
-                            str(trace_path),
-                        ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        env=env,
-                    ) as proc_b:
-                        try:
-                            assert proc_b.stderr is not None
-                            wait_line = proc_b.stderr.readline()
-                            self.assertIn("verify-lock (second):", wait_line)
-                            self.assertIn("waiting for", wait_line)
+                third = start("third", "print('RAN')")
+                assert third.stderr is not None
+                wait_line = _readline(third.stderr)
+                self.assertIn("verify-lock (third):", wait_line)
+                self.assertIn("waiting", wait_line)
+                self.assertIsNone(third.poll())
 
-                            # Release holder only once contender is proven blocked on the lock.
-                            proc_a.stdin.close()
-                            proc_a.stdin = None
-                            proc_a_out, proc_a_err = proc_a.communicate(timeout=10)
-                            proc_b_out, proc_b_err = proc_b.communicate(timeout=10)
+                # Freeing one slot lets the queued run through while the other holder keeps its own.
+                first_out, first_err = first.communicate("", timeout=10)
+                self.assertEqual(first.returncode, 0, first_err)
+                third_out, third_err = third.communicate(timeout=10)
+                self.assertEqual(third.returncode, 0, third_err)
+                self.assertEqual(third_out.strip(), "RAN")
+                self.assertRegex(third_err, r"acquired slot [12]/2")
+                self.assertIsNone(second.poll())
+                second.communicate("", timeout=10)
+                self.assertEqual(second.returncode, 0)
+                self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["verify.lock", "verify.lock.1"])
+            finally:
+                for proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
 
-                            self.assertEqual(proc_a.returncode, 0, proc_a_err)
-                            self.assertEqual(proc_b.returncode, 0, proc_b_err)
-                            self.assertEqual(proc_a_out, "")
-                            self.assertEqual(proc_b_out, "")
-                            self.assertIn("acquired", proc_b_err)
-                            self.assertEqual(
-                                trace_path.read_text().splitlines(),
-                                ["A_START", "A_END", "B_START", "B_END"],
-                            )
-                        finally:
-                            if proc_b.poll() is None:
-                                proc_b.kill()
-                                proc_b.wait(timeout=5)
-                finally:
-                    if proc_a.poll() is None:
-                        proc_a.kill()
-                        proc_a.wait(timeout=5)
+    def test_slot_count_defaults_to_one_per_five_cpus(self) -> None:
+        cases = [("", 20, 4), ("", 4, 1), ("7", 20, 7), ("0", 20, 4), ("many", 20, 4)]
+        for slots, cpus, expected in cases:
+            with self.subTest(slots=slots, cpus=cpus):
+                with (
+                    mock.patch.dict(os.environ, {"MDK_VERIFY_SLOTS": slots}),
+                    mock.patch.object(with_verify_lock, "_cpu_count", return_value=cpus),
+                    mock.patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(with_verify_lock.slot_count(), expected)
 
     def test_opt_out_bypasses_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,7 +131,7 @@ class WithVerifyLockTests(unittest.TestCase):
                 fcntl.flock(holder_fd, fcntl.LOCK_EX)
                 run = subprocess.run(
                     [sys.executable, SCRIPT, "--label", "opt_out", "--", sys.executable, "-c", "print('fast')"],
-                    env=_base_env(lock_path, MDK_VERIFY_LOCK="0"),
+                    env=_base_env(lock_path, MDK_VERIFY_LOCK="0", MDK_VERIFY_SLOTS="1"),
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -143,7 +139,7 @@ class WithVerifyLockTests(unittest.TestCase):
                 )
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.stdout.strip(), "fast")
-                self.assertNotIn("waiting for", run.stderr)
+                self.assertNotIn("waiting", run.stderr)
             finally:
                 fcntl.flock(holder_fd, fcntl.LOCK_UN)
                 os.close(holder_fd)
