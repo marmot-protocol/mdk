@@ -7,6 +7,7 @@ complement the short [release notes](../release/) and the
 
 | Upgrade | Detailed guide | Release notes |
 | --- | --- | --- |
+| 0.21.0 → 0.22.0 | [0.22.0 integration](0.22.0.md) | [0.22.0 notes](../release/0.22.0.md) |
 | 0.20.0 → 0.21.0 | [0.21.0 integration](0.21.0.md) | [0.21.0 notes](../release/0.21.0.md) |
 | 0.19.0 → 0.20.0 | [0.20.0 integration](0.20.0.md) | [0.20.0 notes](../release/0.20.0.md) |
 | 0.18.0 → 0.19.0 | [0.19.0 integration](0.19.0.md) | [0.19.0 notes](../release/0.19.0.md) |

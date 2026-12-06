@@ -2,6 +2,26 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.22.0 - 2026-12-06
+
+### Added
+
+- Added the non-default `pq-ciphersuites-experimental` Cargo feature and multi-suite `EngineBuilder::supported_ciphersuites` API alongside explicit-suite group, KeyPackage, lifecycle, and history-key helpers while retaining `[DEFAULT_CIPHERSUITE]` (`[0x0001]`) by default and continuing to reject off-spec non-`0x0001` classical suites (#3974).
+- Added `Engine::join_welcome_with_ratchet_tree`, `Engine::ingest_unsealed_with_ratchet_tree`, `Engine::ingest_unsealed_with_ratchet_tree_and_audit_context`, `Engine::confirm_group_rejoin_with_ratchet_tree`, `Engine::join_sibling_welcome_with_ratchet_tree`, and `PreparedRejoin::apply_with_ratchet_tree` to join tree-less Welcomes from a caller-supplied TLS `RatchetTreeIn`, enforcing strict single tree source (`inline` xor supplied), OpenMLS GroupInfo/tree integrity checks, delivery-only refusal isolation, and non-terminal handling of `EngineError::WelcomeRatchetTreeUnavailable`.
+
+### Changed
+
+- Updated `Engine` group hydration, Welcome admission, commit staging, self-updates, recovery signing/validation (bounded up to `MAX_GROUP_RECOVERY_SIGNATURE_BYTES`), and `device-tag-v1` production to derive suites from each group's MLS ciphersuite and sign via `ProviderSigner` across schemes; reopening without a stored group's suite configured quarantines it as `OpenMlsLoadFailed` until re-enabled (#3974).
+- Refactored `Identity` to hold per-`SignatureScheme` `SignatureKeyPair` signers and per-`Ciphersuite` durable `0x8009` proofs with strict lazy generation (`load_or_generate_for_ciphersuites`, `ensure_ciphersuite`, and per-scheme/per-suite accessors) while retaining single-ciphersuite compatibility methods for `0x0001` callers, updated history-key storage lookups to be keyed per `(marmot_identity, ciphersuite)`, and added 48-byte `SHA-384` `KeyPackageRef` regression coverage (#3974).
+- Isolated `cgka-engine`'s OpenMLS crypto backend behind `provider::EngineCrypto` / `new_crypto()` (retaining `openmls_rust_crypto::RustCrypto` in production), moved `openmls_libcrux_crypto` and `draft-ietf-mls-pq-ciphersuites` strictly to `[dev-dependencies]` for cross-provider PQ KATs, and verified strict `0x0001` production gating.
+- Updated OpenMLS to `5cd48cd6de` (`openmls#2286`), which rejects `AppDataUpdateProposal::remove` when the target component is absent from `GroupContext`'s `AppDataDictionary`.
+- Split every multi-invitee MLS `Welcome` into single-recipient `MLSMessage(Welcome)` payloads keyed by `KeyPackageRef` (`welcome_split::SplitWelcome`) across founding creates, invites, member recovery, device links, and sibling Welcomes, removing per-invitee `EncryptedGroupSecrets` growth while preserving unmodified receiver compatibility.
+
+### Fixed
+
+- Foreground sends finish a deferred-message retry that has already started, even if it runs past the time budget. Later messages remain eligible for the next sweep (mdk#3500).
+- Prevent contested fork convergence from freezing and applying a rival branch (such as an un-witnessed member removal) before unattempted `PeelDeferred` messages in the current peel context are swept and admitted into the collecting convergence pass (#4049).
+
 ## 0.21.0 - 2026-12-04
 
 ### Breaking changes
