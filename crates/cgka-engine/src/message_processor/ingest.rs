@@ -441,23 +441,35 @@ impl<S: StorageProvider> Engine<S> {
     fn joined_welcome_names_another_key_package(
         &self,
         content_id: Option<&WelcomeContentId>,
-        welcome_ciphersuite: Option<openmls_traits::types::Ciphersuite>,
-        claimed: Option<&MessageId>,
+        peeled: Option<&cgka_traits::ingest::PeeledMessage>,
     ) -> Result<bool, EngineError> {
-        let Some(content_id) = content_id else {
+        let (
+            Some(content_id),
+            Some(cgka_traits::ingest::PeeledMessage {
+                content:
+                    PeeledContent::Welcome {
+                        bytes,
+                        key_package_event_id: Some(claimed),
+                        ..
+                    },
+                ..
+            }),
+        ) = (content_id, peeled)
+        else {
             return Ok(false);
         };
-        if claimed.is_none() || !content_id.is_settled(self.storage.as_ref())? {
+        if !content_id.is_settled(self.storage.as_ref())? {
             return Ok(false);
         }
-        let ciphersuite = welcome_ciphersuite.unwrap_or(self.ciphersuite);
+        let ciphersuite =
+            welcome_ciphersuite_from_bytes(bytes.as_slice()).unwrap_or(self.ciphersuite);
         let lifecycle = match self.storage.maintenance_storage() {
             Some(maintenance) => maintenance.key_package_lifecycle(u16::from(ciphersuite))?,
             None => None,
         };
         Ok(group_lifecycle::joined_welcome_names_another_key_package(
             lifecycle.as_ref(),
-            claimed,
+            Some(claimed),
         ))
     }
 
@@ -503,61 +515,31 @@ impl<S: StorageProvider> Engine<S> {
             let content_id = WelcomeContentId::of(&peeled)?;
             Ok((peeled, content_id))
         });
-        let content_id = prepared
-            .as_ref()
-            .ok()
-            .map(|(_, content_id)| content_id.clone());
-        let welcome_ciphersuite = prepared
-            .as_ref()
-            .ok()
-            .and_then(|(peeled, _)| welcome_ciphersuite_from_peeled(peeled));
-        let key_package_claim =
-            prepared
-                .as_ref()
-                .ok()
-                .and_then(|(peeled, _)| match &peeled.content {
-                    cgka_traits::ingest::PeeledContent::Welcome {
-                        key_package_event_id,
-                        ..
-                    } => key_package_event_id.clone(),
-                    _ => None,
-                });
-        // Reuse the existing join_welcome machinery. Any classifiable failure
-        // for this individual welcome is terminal input, not a failure of the
-        // transport drain: persist an account-scoped marker even when no group
-        // id could be recovered, then return a typed stale outcome. Storage and
-        // truly internal transition failures still propagate.
-        let joined = match prepared {
-            Ok(prepared) => {
-                self.do_join_welcome(
-                    msg.clone(),
-                    prepared,
-                    group_lifecycle::WelcomeRoute::Delivery,
-                    ratchet_tree,
-                )
-                .await
+        let (peeled_welcome, content_id, joined) = match prepared {
+            Ok((peeled, content_id)) => {
+                let joined = self
+                    .do_join_welcome(
+                        msg.clone(),
+                        (&peeled, content_id.clone()),
+                        group_lifecycle::WelcomeRoute::Delivery,
+                        ratchet_tree,
+                    )
+                    .await;
+                (Some(peeled), Some(content_id), joined)
             }
-            Err(error) => Err(error),
+            Err(error) => (None, None, Err(error)),
         };
-        self.welcome_join_outcome(
-            msg,
-            content_id,
-            welcome_ciphersuite,
-            key_package_claim,
-            joined,
-        )
+        self.welcome_join_outcome(msg, content_id, peeled_welcome.as_ref(), joined)
     }
 
     /// The ingest outcome of a Welcome join, shared by both Welcome routes.
-    /// `key_package_claim` is the KeyPackage publication the delivery names,
-    /// if any. Any classifiable failure is terminal input, not a failure of
-    /// the drain; storage and internal transition failures still propagate.
+    /// Any classifiable failure is terminal input, not a failure of the drain;
+    /// storage and internal transition failures still propagate.
     pub(crate) fn welcome_join_outcome(
         &mut self,
         msg: &TransportMessage,
         content_id: Option<WelcomeContentId>,
-        welcome_ciphersuite: Option<openmls_traits::types::Ciphersuite>,
-        key_package_claim: Option<MessageId>,
+        peeled_welcome: Option<&cgka_traits::ingest::PeeledMessage>,
         joined: Result<GroupId, EngineError>,
     ) -> Result<IngestOutcome, EngineError> {
         match joined {
@@ -570,11 +552,9 @@ impl<S: StorageProvider> Engine<S> {
                 // Another device's delivery of a Welcome this device already
                 // joined is not addressed to it either. Only this wrapper is
                 // remembered, as for the same delivery before the join.
-                let category = if self.joined_welcome_names_another_key_package(
-                    content_id.as_ref(),
-                    welcome_ciphersuite,
-                    key_package_claim.as_ref(),
-                )? {
+                let category = if self
+                    .joined_welcome_names_another_key_package(content_id.as_ref(), peeled_welcome)?
+                {
                     InputRejectionCategory::NotAddressedToThisDevice
                 } else {
                     InputRejectionCategory::Duplicate
@@ -3364,13 +3344,8 @@ fn convergence_ingest_outcome(
     IngestOutcome::Buffered { group_id, epoch }
 }
 
-fn welcome_ciphersuite_from_peeled(
-    peeled: &cgka_traits::ingest::PeeledMessage,
-) -> Option<openmls_traits::types::Ciphersuite> {
-    let PeeledContent::Welcome { bytes, .. } = &peeled.content else {
-        return None;
-    };
-    let msg_in = MlsMessageIn::tls_deserialize_exact(bytes.as_slice()).ok()?;
+fn welcome_ciphersuite_from_bytes(bytes: &[u8]) -> Option<openmls_traits::types::Ciphersuite> {
+    let msg_in = MlsMessageIn::tls_deserialize_exact(bytes).ok()?;
     match msg_in.extract() {
         MlsMessageBodyIn::Welcome(welcome) => Some(welcome.ciphersuite()),
         _ => None,
@@ -3672,7 +3647,6 @@ mod tests {
         let result = engine.welcome_join_outcome(
             &msg,
             Some(content_id),
-            None,
             None,
             Err(EngineError::WelcomeRatchetTreeUnavailable),
         );

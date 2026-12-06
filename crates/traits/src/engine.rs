@@ -807,6 +807,10 @@ pub enum GroupHydrationQuarantineReason {
     /// the group stays quarantined until the account is reopened. Input that
     /// arrives meanwhile is retained and replays then.
     RewindRestoreFailed,
+    /// Stored group uses an MLS ciphersuite not enabled in this engine's
+    /// `supported_ciphersuites`; reopening with that suite configured and
+    /// re-hydrating recovers the group.
+    UnsupportedCiphersuite,
 }
 
 /// Encrypted-media exporter secret carried on [`GroupEvent::MessageReceived`].

@@ -1631,6 +1631,10 @@ pub enum AppGroupHydrationQuarantineReasonFfi {
     /// re-join cannot clear it, and the next account open restores the live
     /// state.
     RewindRestoreFailed,
+    /// Stored group uses an MLS ciphersuite not enabled in this runtime's
+    /// supported ciphersuites; reopening with that suite configured and
+    /// re-hydrating recovers the group.
+    UnsupportedCiphersuite,
 }
 
 impl From<AppGroupHydrationQuarantineReason> for AppGroupHydrationQuarantineReasonFfi {
@@ -1646,6 +1650,9 @@ impl From<AppGroupHydrationQuarantineReason> for AppGroupHydrationQuarantineReas
                 Self::PendingCommitRecoveryFailed
             }
             AppGroupHydrationQuarantineReason::RewindRestoreFailed => Self::RewindRestoreFailed,
+            AppGroupHydrationQuarantineReason::UnsupportedCiphersuite => {
+                Self::UnsupportedCiphersuite
+            }
         }
     }
 }
@@ -1990,6 +1997,7 @@ mod group_state_tests {
                 Ffi::PendingCommitRecoveryFailed,
             ),
             (Native::RewindRestoreFailed, Ffi::RewindRestoreFailed),
+            (Native::UnsupportedCiphersuite, Ffi::UnsupportedCiphersuite),
         ] {
             let ffi = Ffi::from(native);
             assert_eq!(

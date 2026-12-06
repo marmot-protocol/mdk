@@ -1447,7 +1447,7 @@ async fn post_batch_one_local_error_returns_ok_pending_and_resumes_batch_two() {
         .operation
         .unwrap();
 
-    alice.test_fail_invite_plan_pre_batch_once = true;
+    alice.test_fail_invite_plan_pre_batch_at_confirmed = Some(1);
     let outcome = alice
         .invite_members_with_plan(
             &group,
@@ -1709,4 +1709,266 @@ async fn maintenance_pass_yields_after_batch_attempt_budget_on_failing_singleton
         member.status,
         AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::EventTooLarge { .. })
     )));
+}
+
+/// An unstarted caller-turn non-typed error must mark remaining pending members
+/// as `StageFailed` (never leaving them `Pending` on a `Failed` plan) and must
+/// not leave an active plan blocking subsequent invites.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unstarted_caller_turn_non_typed_error_marks_members_stage_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_with_limits(
+        &dir,
+        relay.clone(),
+        &["wss://relay.example"],
+        &[
+            ("wss://relay.example", 4_500),
+            ("wss://inbox.example", 65_536),
+        ],
+    );
+    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
+    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
+    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+    let erin = setup_account_with_kp(&home, &app, "erin", "wss://inbox.example").await;
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("unstarted-non-typed", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+
+    alice.test_fail_invite_plan_pre_batch_at_confirmed = Some(0);
+    let err = alice
+        .invite_members_with_plan(
+            &group,
+            &[
+                bob.account_id_hex.as_str(),
+                carol.account_id_hex.as_str(),
+                dave.account_id_hex.as_str(),
+                erin.account_id_hex.as_str(),
+            ],
+            &[],
+            crate::MemberResolutionPolicy::Partial,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppError::Publish(_)),
+        "expected AppError::Publish, got {err:?}"
+    );
+
+    let plans = alice.invite_plans(Some(&group)).unwrap();
+    assert_eq!(plans.len(), 1);
+    let failed = &plans[0];
+    assert_eq!(failed.status, AppInvitePlanStatus::Failed);
+    assert!(failed.pending_batches.is_empty());
+    assert_eq!(failed.terminal_failure_kind.as_deref(), Some("publish"));
+    assert!(failed.members.iter().all(|member| {
+        member.status == AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::StageFailed)
+    }));
+
+    // No orphaned Active plan blocks follow-up invites on the same group.
+    let follow_up = alice
+        .invite_members_with_plan(
+            &group,
+            &[bob.account_id_hex.as_str()],
+            &[],
+            crate::MemberResolutionPolicy::Partial,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        follow_up.result.operation.unwrap().accept_disposition,
+        cgka_traits::SendAcceptDisposition::Published
+    );
+    deliver_and_join(&app, "bob", &relay, &group).await;
+}
+
+/// On interrupted size-refusal recovery, a multi-member batch that shrank to
+/// one remaining invitee via roster reconciliation must re-queue that lone
+/// invitee as a singleton rather than failing immediately with `EventTooLarge`,
+/// while a batch that started as a singleton fails typed as `EventTooLarge`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_multi_member_size_refusal_shrunk_to_singleton_requeues_instead_of_failing() {
+    use cgka_traits::storage::{ChangeNotDelivered, ChangeOrigin, OutboundIntentStorage as _};
+    use storage_sqlite::{
+        StoredInvitePlan, StoredInvitePlanInFlight, StoredInvitePlanInFlightState,
+        StoredInvitePlanMember, StoredInvitePlanMemberStatus, StoredInvitePlanSource,
+        StoredInvitePlanStatus, StoredInviteTreeMode,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = AccountHome::open(dir.path());
+    home.create_account("alice").unwrap();
+    let relay = Arc::new(ScriptedPushRelayClient::default());
+    let app = app_with_limits(
+        &dir,
+        relay.clone(),
+        &["wss://relay.example"],
+        &[
+            ("wss://relay.example", 65_536),
+            ("wss://inbox.example", 65_536),
+        ],
+    );
+    let bob = setup_account_with_kp(&home, &app, "bob", "wss://inbox.example").await;
+    let carol = setup_account_with_kp(&home, &app, "carol", "wss://inbox.example").await;
+    let dave = setup_account_with_kp(&home, &app, "dave", "wss://inbox.example").await;
+
+    let mut alice = app.client("alice").await.unwrap();
+    let group = alice
+        .create_group("size-refusal-cardinality", &[])
+        .await
+        .unwrap()
+        .operation
+        .unwrap();
+
+    // Put `bob` on Alice's live roster while `carol` and `dave` remain outside.
+    alice
+        .invite_members(&group, &[bob.account_id_hex.as_str()])
+        .await
+        .unwrap();
+    let group_hex = hex::encode(group.as_slice());
+    let app_storage = app.account_storage("alice").unwrap().app_storage();
+
+    // Scenario A: multi-member batch `[bob, carol]` interrupted on `event_too_large`
+    // and shrunk to singleton `[carol]` during roster reconciliation must requeue
+    // and succeed for `carol`.
+    let multi_cid = MessageId::new(vec![0xA1; 32]);
+    alice
+        .engine_storage
+        .put_change_not_delivered(&ChangeNotDelivered {
+            group_id: group.clone(),
+            commit_id: multi_cid.clone(),
+            origin: ChangeOrigin::Direct,
+            intent_kind: "invite".into(),
+            reason: "event_too_large".into(),
+            at_ms: 1,
+        })
+        .unwrap();
+    let multi_plan_id = "plan-multi-shrunk".to_owned();
+    app_storage
+        .create_invite_plan(&StoredInvitePlan {
+            plan_id: multi_plan_id.clone(),
+            group_id_hex: group_hex.clone(),
+            source: StoredInvitePlanSource::Invite,
+            status: StoredInvitePlanStatus::Active,
+            held_reason: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            next_attempt_at_ms: 0,
+            retry_attempts: 0,
+            directory_incomplete_attempts: 0,
+            next_batch_seq: 2,
+            in_flight: Some(StoredInvitePlanInFlight {
+                batch_seq: 1,
+                state: StoredInvitePlanInFlightState::Publishing,
+                tree_mode: StoredInviteTreeMode::Inline,
+                commit_id_hex: Some(hex::encode(multi_cid.as_slice())),
+                members: vec![bob.account_id_hex.clone(), carol.account_id_hex.clone()],
+                initial_admins: Vec::new(),
+            }),
+            pending_batches: Vec::new(),
+            terminal_failure_kind: None,
+            members: vec![
+                StoredInvitePlanMember {
+                    position: 0,
+                    account_id_hex: bob.account_id_hex.clone(),
+                    initial_admin: false,
+                    tree_mode: StoredInviteTreeMode::Inline,
+                    status: StoredInvitePlanMemberStatus::InFlight,
+                    updated_at_ms: 1,
+                },
+                StoredInvitePlanMember {
+                    position: 1,
+                    account_id_hex: carol.account_id_hex.clone(),
+                    initial_admin: false,
+                    tree_mode: StoredInviteTreeMode::Inline,
+                    status: StoredInvitePlanMemberStatus::InFlight,
+                    updated_at_ms: 1,
+                },
+            ],
+        })
+        .unwrap();
+
+    alice.note_connectivity_restored().unwrap();
+    alice.run_due_maintenance().await.unwrap();
+
+    let plan_multi = alice.invite_plan(&multi_plan_id).unwrap().unwrap();
+    assert_eq!(plan_multi.status, AppInvitePlanStatus::Completed);
+    assert_eq!(
+        plan_multi.members[0].status,
+        AppInvitePlanMemberStatus::AlreadyMember
+    );
+    assert!(matches!(
+        plan_multi.members[1].status,
+        AppInvitePlanMemberStatus::Confirmed { .. }
+    ));
+    deliver_and_join(&app, "carol", &relay, &group).await;
+
+    // Scenario B: true singleton batch `[dave]` interrupted on `event_too_large`
+    // must still fail typed as `EventTooLarge`.
+    let single_cid = MessageId::new(vec![0xB2; 32]);
+    alice
+        .engine_storage
+        .put_change_not_delivered(&ChangeNotDelivered {
+            group_id: group.clone(),
+            commit_id: single_cid.clone(),
+            origin: ChangeOrigin::Direct,
+            intent_kind: "invite".into(),
+            reason: "event_too_large".into(),
+            at_ms: 2,
+        })
+        .unwrap();
+    let single_plan_id = "plan-true-singleton".to_owned();
+    app_storage
+        .create_invite_plan(&StoredInvitePlan {
+            plan_id: single_plan_id.clone(),
+            group_id_hex: group_hex,
+            source: StoredInvitePlanSource::Invite,
+            status: StoredInvitePlanStatus::Active,
+            held_reason: None,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+            next_attempt_at_ms: 0,
+            retry_attempts: 0,
+            directory_incomplete_attempts: 0,
+            next_batch_seq: 2,
+            in_flight: Some(StoredInvitePlanInFlight {
+                batch_seq: 1,
+                state: StoredInvitePlanInFlightState::Publishing,
+                tree_mode: StoredInviteTreeMode::Inline,
+                commit_id_hex: Some(hex::encode(single_cid.as_slice())),
+                members: vec![dave.account_id_hex.clone()],
+                initial_admins: Vec::new(),
+            }),
+            pending_batches: Vec::new(),
+            terminal_failure_kind: None,
+            members: vec![StoredInvitePlanMember {
+                position: 0,
+                account_id_hex: dave.account_id_hex.clone(),
+                initial_admin: false,
+                tree_mode: StoredInviteTreeMode::Inline,
+                status: StoredInvitePlanMemberStatus::InFlight,
+                updated_at_ms: 2,
+            }],
+        })
+        .unwrap();
+
+    alice.note_connectivity_restored().unwrap();
+    alice.run_due_maintenance().await.unwrap();
+
+    let plan_single = alice.invite_plan(&single_plan_id).unwrap().unwrap();
+    assert_eq!(plan_single.status, AppInvitePlanStatus::Failed);
+    assert!(matches!(
+        plan_single.members[0].status,
+        AppInvitePlanMemberStatus::Failed(AppInvitePlanMemberFailure::EventTooLarge {
+            artifact: OversizedArtifact::Commit,
+            ..
+        })
+    ));
 }

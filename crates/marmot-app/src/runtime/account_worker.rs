@@ -10273,11 +10273,6 @@ struct ReceiveTailContext<'a> {
     command_tx: &'a WorkerCommands,
 }
 
-/// Forget the device-group copy and ask the runtime to deactivate the
-/// account, which then tells hosts the device group unlinked this device;
-/// the caller ends the worker. Once the account is marked unlinked, a crash
-/// from here on still leaves it signed out; a mark that failed keeps the
-/// copy, so the next start finds the removal and marks it (mdk#2628 D67).
 struct InviteMembersWorkerArgs<'a> {
     unit: &'a WorkerUnitGauge,
     shared: &'a RuntimeSharedServices,
@@ -10416,6 +10411,11 @@ where
     })
 }
 
+/// Forget the device-group copy and ask the runtime to deactivate the
+/// account, which then tells hosts the device group unlinked this device;
+/// the caller ends the worker. Once the account is marked unlinked, a crash
+/// from here on still leaves it signed out; a mark that failed keeps the
+/// copy, so the next start finds the removal and marks it (mdk#2628 D67).
 async fn stop_unlinked_worker(client: &mut AppClient, unlinked: oneshot::Sender<()>) {
     client.follow_device_group_removal().await;
     client.finish_audit_recording();

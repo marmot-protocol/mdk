@@ -314,6 +314,7 @@ fn hydration_quarantine_reason_tag(reason: GroupHydrationQuarantineReason) -> &'
             "pending_commit_recovery_failed"
         }
         GroupHydrationQuarantineReason::RewindRestoreFailed => "rewind_restore_failed",
+        GroupHydrationQuarantineReason::UnsupportedCiphersuite => "unsupported_ciphersuite",
     }
 }
 
@@ -1997,7 +1998,7 @@ impl<S: StorageProvider> Engine<S> {
         let content_id = crate::welcome_content::WelcomeContentId::of(&unsealed)?;
         self.do_join_welcome(
             welcome_msg,
-            (unsealed, content_id),
+            (&unsealed, content_id),
             crate::group_lifecycle::WelcomeRoute::Delivery,
             ratchet_tree,
         )
@@ -2260,26 +2261,8 @@ impl<S: StorageProvider> Engine<S> {
         req: CreateGroupRequest,
         ciphersuite: Ciphersuite,
     ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_with_ciphersuite_and_audit_context(req, ciphersuite, None)
+        self.create_group_audited(req, ciphersuite, Vec::new(), Vec::new(), None, None, None)
             .await
-    }
-
-    pub async fn create_group_with_ciphersuite_and_audit_context(
-        &mut self,
-        req: CreateGroupRequest,
-        ciphersuite: Ciphersuite,
-        context: Option<AuditEventContext>,
-    ) -> Result<(GroupId, SendResult), EngineError> {
-        self.create_group_audited(
-            req,
-            ciphersuite,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            context,
-        )
-        .await
     }
 
     pub async fn create_group_with_audit_context(
@@ -3097,11 +3080,11 @@ impl<S: StorageProvider> Engine<S> {
         self.route_backfill_pending.remove(group_id);
         // Reopening an engine whose configured `supported_ciphersuites` omits an
         // existing group's suite quarantines that group cleanly under
-        // `OpenMlsLoadFailed` (preserving `crates/traits` compatibility in Phase A2)
-        // after registering its transport route. Pending publications are discarded
-        // on quarantine drain; re-enabling the suite and re-hydrating recovers the group.
+        // `UnsupportedCiphersuite` after registering its transport route.
+        // Pending publications are discarded on quarantine drain; re-enabling
+        // the suite and re-hydrating recovers the group.
         if !self.is_ciphersuite_supported(group_ciphersuite) {
-            return Err(GroupHydrationQuarantineReason::OpenMlsLoadFailed);
+            return Err(GroupHydrationQuarantineReason::UnsupportedCiphersuite);
         }
         let wire_protocol_profile =
             crate::account_identity_proof::protocol_profile_of_group(&mls_group)

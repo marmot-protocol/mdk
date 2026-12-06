@@ -675,6 +675,10 @@ pub enum AppGroupHydrationQuarantineReason {
     /// re-join cannot clear it, and the next account open restores the live
     /// state.
     RewindRestoreFailed,
+    /// Stored group uses an MLS ciphersuite not enabled in this runtime's
+    /// supported ciphersuites; reopening with that suite configured and
+    /// re-hydrating recovers the group.
+    UnsupportedCiphersuite,
 }
 
 impl From<GroupHydrationQuarantineReason> for AppGroupHydrationQuarantineReason {
@@ -688,6 +692,7 @@ impl From<GroupHydrationQuarantineReason> for AppGroupHydrationQuarantineReason 
                 Self::PendingCommitRecoveryFailed
             }
             GroupHydrationQuarantineReason::RewindRestoreFailed => Self::RewindRestoreFailed,
+            GroupHydrationQuarantineReason::UnsupportedCiphersuite => Self::UnsupportedCiphersuite,
         }
     }
 }
