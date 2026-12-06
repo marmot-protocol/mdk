@@ -7,6 +7,7 @@ trap 'rm -rf "$tmp_root"' EXIT
 
 mkdir -p "$tmp_root/scripts"
 cp "$repo_root/scripts/check_campaign_toolchain.sh" "$tmp_root/scripts/"
+cp "$repo_root/Cargo.toml" "$tmp_root/"
 cp "$repo_root/rust-toolchain.toml" "$tmp_root/"
 cp "$repo_root/Dockerfile.convergence-campaign" "$tmp_root/"
 
@@ -36,6 +37,7 @@ rewrite_file() {
 }
 
 cp "$tmp_root/Dockerfile.convergence-campaign" "$tmp_root/Dockerfile.convergence-campaign.clean"
+cp "$tmp_root/Cargo.toml" "$tmp_root/Cargo.toml.clean"
 rewrite_file 's/rust:1\.97\.1-bookworm/rust:1.96.0-bookworm/' \
     "$tmp_root/Dockerfile.convergence-campaign"
 expect_failure 'campaign builder uses rust:1.96.0-bookworm; expected rust:1.97.1-bookworm' \
@@ -59,6 +61,22 @@ rewrite_file '/^COPY integrations \.\/integrations$/d' \
 expect_failure 'campaign builder is missing required source coverage: COPY integrations ./integrations' \
     "$tmp_root/scripts/check_campaign_toolchain.sh"
 
+cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
+rewrite_file '/^COPY fuzz \.\/fuzz$/d' \
+    "$tmp_root/Dockerfile.convergence-campaign"
+expect_failure 'campaign builder is missing required source coverage: COPY fuzz ./fuzz' \
+    "$tmp_root/scripts/check_campaign_toolchain.sh"
+
+cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
+cp "$tmp_root/Cargo.toml.clean" "$tmp_root/Cargo.toml"
+rewrite_file '/^members = \[$/a\
+    "tools/extra",
+' \
+    "$tmp_root/Cargo.toml"
+expect_failure 'campaign builder is missing required source coverage: COPY tools ./tools' \
+    "$tmp_root/scripts/check_campaign_toolchain.sh"
+
+cp "$tmp_root/Cargo.toml.clean" "$tmp_root/Cargo.toml"
 cp "$tmp_root/Dockerfile.convergence-campaign.clean" "$tmp_root/Dockerfile.convergence-campaign"
 rewrite_file '/^COPY integrations \.\/integrations$/a\
 ENV RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-gnu
