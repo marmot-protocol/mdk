@@ -1592,6 +1592,7 @@ mod tests {
                 for _ in 0..rounds {
                     let (invite_respond, _) = oneshot::channel();
                     let mut invite = Some(AccountWorkerCommand::InviteMembers {
+                        automatic_retry: false,
                         group_id: group.clone(),
                         members: Vec::new(),
                         initial_admins: Vec::new(),
