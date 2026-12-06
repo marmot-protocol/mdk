@@ -13,9 +13,10 @@ RefMapEntry :: struct {
 
 @(private)
 RefMap :: struct {
-	count:   int,
-	entries: []RefMapEntry,
-	seed:    [2]u64,
+	count:            int,
+	entries:          []RefMapEntry,
+	seed:             [2]u64,
+	definition_count: u32,
 }
 
 @(private)

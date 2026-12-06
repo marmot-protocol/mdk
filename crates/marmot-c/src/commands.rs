@@ -84,7 +84,7 @@ use crate::types::maintenance::{
     MarmotGroupMaintenanceStatus, MarmotKeyPackageMaintenanceStatus, MarmotMaintenanceRunSummary,
     MarmotPeriodicMaintenancePolicy,
 };
-use crate::types::markdown::MarmotMarkdownDocument;
+use crate::types::markdown::{MarmotMarkdownDocument, MarmotTrackingLinkCleanup};
 use crate::types::media::{
     MarmotMediaAttachmentReference, MarmotMediaDownloadResult, MarmotMediaRecordList,
     MarmotMediaUploadRequest, MarmotMediaUploadResult,
@@ -1657,6 +1657,31 @@ pub unsafe extern "C" fn marmot_parse_markdown(
         unsafe {
             deliver(
                 Ok::<_, MarmotKitError>(client.marmot.parse_markdown(text)),
+                out,
+            )
+        }
+    })
+}
+
+/// Remove known tracking parameters from the links in a Markdown draft.
+/// Infallible apart from argument errors: text it cannot edit safely comes
+/// back unchanged with no links. Free with `marmot_tracking_link_cleanup_free`.
+///
+/// # Safety
+/// `client` must be a live handle; `text` a valid string; `out` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn marmot_clean_tracking_links(
+    client: *const MarmotClient,
+    text: *const c_char,
+    out: *mut *mut MarmotTrackingLinkCleanup,
+) -> MarmotStatus {
+    ffi_guard(|| {
+        try_arg!(unsafe { crate::preflight_out_ptr(out) });
+        let client = try_arg!(unsafe { client_ref(client) });
+        let text = try_arg!(unsafe { required_str(text) });
+        unsafe {
+            deliver(
+                Ok::<_, MarmotKitError>(client.marmot.clean_tracking_links(text)),
                 out,
             )
         }
