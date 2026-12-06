@@ -97,3 +97,18 @@ pub fn parse_with_reference_indices(input: &str) -> (Document, Vec<u32>) {
     let document = native::parse(input, Some(&mut references));
     (document, references)
 }
+
+/// Parse as in [`parse_with_reference_indices`], but return `None` if the
+/// aggregate UTF-8 byte length of rendered link and image destinations,
+/// titles and autolinks exceeds `max_link_bytes`. Shared reference data
+/// counts once per rendered occurrence. The limit is checked before the
+/// borrowed native graph is copied into the owned AST.
+pub fn parse_with_reference_indices_bounded(
+    input: &str,
+    max_link_bytes: usize,
+) -> Option<(Document, Vec<u32>)> {
+    let mut references = Vec::new();
+    let document =
+        native::parse_with_link_budget(input, Some(&mut references), Some(max_link_bytes))?;
+    Some((document, references))
+}

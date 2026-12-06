@@ -520,6 +520,19 @@ fn skips_unmarked_or_oversized_or_crowded_drafts() {
 }
 
 #[test]
+fn respects_expanded_link_budget_threshold() {
+    let input = "https://youtu.be/v?si=1 [Guide](/guide)";
+    let bytes = "https://youtu.be/v?si=1".len() + "/guide".len();
+    assert_eq!(
+        clean_with_link_budget(input, bytes).text,
+        "https://youtu.be/v [Guide](/guide)"
+    );
+    let denied = clean_with_link_budget(input, bytes - 1);
+    assert_eq!(denied.text, input);
+    assert!(denied.links.is_empty());
+}
+
+#[test]
 fn input_cap_matches_the_ffi_markdown_cap() {
     // Kept in step with `MAX_FFI_MARKDOWN_INPUT_BYTES` in marmot-uniffi, which
     // pins the same value from its side.

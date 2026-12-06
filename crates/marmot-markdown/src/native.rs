@@ -177,16 +177,88 @@ impl Drop for ParseHandle<'_> {
         unsafe { markdown_free(self.document) };
     }
 }
-pub(super) fn parse(input: &str, mut references: Option<&mut Vec<u32>>) -> Document {
+pub(super) fn parse(input: &str, references: Option<&mut Vec<u32>>) -> Document {
+    parse_with_link_budget(input, references, None).expect("unlimited link budget")
+}
+
+pub(super) fn parse_with_link_budget(
+    input: &str,
+    mut references: Option<&mut Vec<u32>>,
+    max_link_bytes: Option<usize>,
+) -> Option<Document> {
     let mut scratch = MaybeUninit::<ParseScratch>::uninit();
     let handle = ParseHandle::new(input, &mut scratch);
     // SAFETY: Odin returns the initialized document at the start of scratch.
     let native = unsafe { &*handle.document };
-    Document {
+    if let Some(mut remaining) = max_link_bytes {
+        charge_block_links(&native.blocks, &mut remaining)?;
+    }
+    Some(Document {
         blocks: blocks(&native.blocks, &mut references),
         blank_lines_before: native.blank_lines_before.get().to_vec(),
-    }
+    })
 }
+
+// Check the borrowed graph before copying it into the owned AST. Each
+// rendered destination and title counts, even when shared by references.
+fn charge_block_links(items: &NativeSlice<NativeBlock>, remaining: &mut usize) -> Option<()> {
+    for item in items.get() {
+        // SAFETY: the tag selects the active data union field, as in block().
+        unsafe {
+            match item.tag {
+                0 | 1 => charge_inline_links(&item.data.inlines, remaining)?,
+                2 | 3 | 7 => {}
+                4 => charge_block_links(&item.data.quote.blocks, remaining)?,
+                5 => {
+                    for child in item.data.list.items.get() {
+                        charge_block_links(&child.blocks, remaining)?;
+                    }
+                }
+                6 => {
+                    let table = &item.data.table;
+                    for cell in table.header.get() {
+                        charge_inline_links(&cell.inlines, remaining)?;
+                    }
+                    for row in table.rows.get() {
+                        for cell in row.get() {
+                            charge_inline_links(&cell.inlines, remaining)?;
+                        }
+                    }
+                }
+                8 => {
+                    charge_inline_links(&item.data.details.summary, remaining)?;
+                    charge_block_links(&item.data.details.body, remaining)?;
+                }
+                _ => unreachable!("invalid native block tag"),
+            }
+        }
+    }
+    Some(())
+}
+
+fn charge_inline_links(items: &NativeSlice<NativeInline>, remaining: &mut usize) -> Option<()> {
+    for item in items.get() {
+        // SAFETY: the tag selects the active data union field, as in inline().
+        unsafe {
+            match item.tag {
+                4..=6 => charge_inline_links(&item.data.children, remaining)?,
+                7 | 8 => {
+                    let link = &item.data.link;
+                    *remaining = remaining.checked_sub(link.dest.len)?;
+                    if item.aux.link_annotation & 1 != 0 {
+                        *remaining = remaining.checked_sub(link.title.len)?;
+                    }
+                    charge_inline_links(&link.children, remaining)?;
+                }
+                9 => *remaining = remaining.checked_sub(item.data.text.len)?,
+                0..=3 | 10..=13 => {}
+                _ => unreachable!("invalid native inline tag"),
+            }
+        }
+    }
+    Some(())
+}
+
 pub(super) fn classify(destination: &str) -> LinkDestinationKind {
     // SAFETY: destination is valid for the duration of the native call.
     destination_kind(unsafe { markdown_classify(destination.as_ptr(), destination.len()) })

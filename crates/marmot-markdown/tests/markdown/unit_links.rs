@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use marmot_markdown::{
     Block, Inline, classify_link_destination, parse, parse_with_reference_indices,
+    parse_with_reference_indices_bounded,
 };
 
 use crate::common;
@@ -576,4 +577,47 @@ fn image_alt_can_contain_link_text() {
             vec![t("see "), link("/u", None, vec![t("a")])]
         )]
     );
+}
+
+#[test]
+fn bounded_reference_parse_counts_rendered_link_data() {
+    let text = "[Read][r] ![Cover][r] <https://example.org>\n\n[r]: /guide \"Title\"";
+    let bytes = 2 * ("/guide".len() + "Title".len()) + "https://example.org".len();
+    let expected = parse_with_reference_indices(text);
+    assert_eq!(
+        parse_with_reference_indices_bounded(text, bytes),
+        Some(expected)
+    );
+    assert!(parse_with_reference_indices_bounded(text, bytes - 1).is_none());
+}
+
+#[test]
+fn bounded_reference_parse_visits_nested_blocks_and_labels() {
+    for (text, bytes) in [
+        ("> [a](/a)", 2),
+        ("- [a](/a)", 2),
+        ("| [a](/a) |\n| --- |", 2),
+        ("| header |\n| --- |\n| [a](/a) |", 2),
+        (
+            "<details>\n<summary>[a](/a)</summary>\n\ntext\n</details>",
+            2,
+        ),
+        (
+            "<details>\n<summary>heading</summary>\n\n[a](/a)\n</details>",
+            2,
+        ),
+        ("**[a](/a)**", 2),
+        ("![see **[a](/a)**](/b)", 4),
+    ] {
+        let expected = parse_with_reference_indices(text);
+        assert_eq!(
+            parse_with_reference_indices_bounded(text, bytes),
+            Some(expected),
+            "{text}"
+        );
+        assert!(
+            parse_with_reference_indices_bounded(text, bytes - 1).is_none(),
+            "{text}"
+        );
+    }
 }

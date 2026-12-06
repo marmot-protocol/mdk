@@ -34,6 +34,10 @@ pub const MAX_TRACKING_LINK_CLEANUP_INPUT_BYTES: usize = 65_519;
 /// occurrences, that is examined. Text with more is returned unchanged.
 const MAX_CANDIDATE_OCCURRENCES: usize = 16;
 
+/// Bound the owned AST's expanded destination and title bytes, including
+/// references and images, before copying the parser's borrowed graph.
+const MAX_EXPANDED_LINK_BYTES: usize = 256 * 1024;
+
 /// Largest number of parses spent on one call, the initial parse included.
 /// If the cleanup has not settled within it, the text is returned unchanged,
 /// so a result is never a partial cleanup that a second call would extend.
@@ -68,10 +72,15 @@ pub struct CleanedTrackingLink {
 /// else in the text, including code, images, link titles and reference
 /// definitions that render no link, stays byte-for-byte. Text over
 /// [`MAX_TRACKING_LINK_CLEANUP_INPUT_BYTES`], with more than sixteen distinct
-/// URLs to clean or more than sixteen occurrences of them, or that does not
-/// settle within the parse budget is returned unchanged. Applying the function to its own output
+/// URLs to clean or more than sixteen occurrences of them is returned unchanged.
+/// The same applies if any parse exceeds 256 KiB of expanded link and image
+/// data or cleanup does not settle within the parse budget. Applying the function to its own output
 /// changes nothing further.
 pub fn clean_tracking_links(text: &str) -> TrackingLinkCleanup {
+    clean_with_link_budget(text, MAX_EXPANDED_LINK_BYTES)
+}
+
+fn clean_with_link_budget(text: &str, max_link_bytes: usize) -> TrackingLinkCleanup {
     let unchanged = || TrackingLinkCleanup {
         text: text.to_owned(),
         links: Vec::new(),
@@ -83,7 +92,11 @@ pub fn clean_tracking_links(text: &str) -> TrackingLinkCleanup {
         return unchanged();
     }
 
-    let (document, reference_indices) = marmot_markdown::parse_with_reference_indices(text);
+    let Some((document, reference_indices)) =
+        marmot_markdown::parse_with_reference_indices_bounded(text, max_link_bytes)
+    else {
+        return unchanged();
+    };
     let Some(candidates) = candidates(&document) else {
         return unchanged();
     };
@@ -104,6 +117,7 @@ pub fn clean_tracking_links(text: &str) -> TrackingLinkCleanup {
         document,
         reference_indices,
         parses: 1,
+        max_link_bytes,
         edits: EditLog::default(),
         accepted: Vec::new(),
     };
@@ -148,6 +162,7 @@ struct Cleanup {
     document: Document,
     reference_indices: Vec<u32>,
     parses: usize,
+    max_link_bytes: usize,
     edits: EditLog,
     /// `(input offset of the first edited occurrence, candidate index)`.
     accepted: Vec<(usize, usize)>,
@@ -161,7 +176,7 @@ impl Cleanup {
     /// label is its own URL (`[url](url)`) and a label next to the definition
     /// it uses, and keeps an occurrence that renders nothing (an unused
     /// definition, say) from riding along with a real link. `None` when the
-    /// parse budget runs out.
+    /// parse budget runs out or a trial parse exceeds the expanded link budget.
     fn pass(&mut self, candidate: &Candidate) -> Option<()> {
         let original = candidate.original.as_str();
         let mut from = 0;
@@ -211,7 +226,7 @@ impl Cleanup {
 
     /// Replace `candidate.original` at each of `positions` (ascending,
     /// non-overlapping) and check the result. `None` when the parse budget is
-    /// spent.
+    /// spent or a trial parse exceeds the expanded link budget.
     fn try_edit(&mut self, positions: &[usize], candidate: &Candidate) -> Option<Outcome> {
         if self.parses >= MAX_PARSES {
             return None;
@@ -226,7 +241,8 @@ impl Cleanup {
             copied = position + original.len();
         }
         text.push_str(&self.text[copied..]);
-        let (document, reference_indices) = marmot_markdown::parse_with_reference_indices(&text);
+        let (document, reference_indices) =
+            marmot_markdown::parse_with_reference_indices_bounded(&text, self.max_link_bytes)?;
         // The display AST cannot distinguish editing a reference destination
         // from selecting another definition via its key.
         if reference_indices != self.reference_indices {
@@ -365,18 +381,18 @@ fn only_links_changed(before: &Document, after: &Document, candidate: &Candidate
         if matches!(inline, Inline::Link { .. } | Inline::Autolink { .. })
             && let Some(partner) = partners.next()
         {
-            *inline = partner;
+            *inline = partner.clone();
         }
     });
     spliced == *after
 }
 
 /// Every rendered link in `document`, in document order.
-fn links(document: &Document) -> Vec<Inline> {
+fn links(document: &Document) -> Vec<&Inline> {
     let mut links = Vec::new();
     visit_inlines(&document.blocks, &mut |inline| {
         if matches!(inline, Inline::Link { .. } | Inline::Autolink { .. }) {
-            links.push(inline.clone());
+            links.push(inline);
         }
     });
     links
