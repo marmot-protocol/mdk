@@ -300,7 +300,8 @@ id of one, and deliver with `ingest_raw` / `join_raw`, which finish an `InboxSea
 - **File:** `engine/pq_provider_kats.rs`
   - **Owns:** Cross-provider PQ known-answer tests (`openmls_libcrux_crypto` vs `openmls_rust_crypto` across HPKE
     `X-Wing`/`ML-KEM-768`/`ML-KEM-1024`, `ML-DSA-44/65/87`, and MLS Welcome/Commit/Application round-trips on
-    `0x0052`/`0x0051`/`0x0907`), the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
+    `draft-08` `0x0020`/`0x0021`/`0x0022`), explicit `draft-08` codepoint pins rejecting retired `0x0052`/`0x0051`/`0x0907`,
+    the `0x0001` non-strict Ed25519 divergence guard explaining Config A retention, and the
     strict default `[0x0001]` outbound and inbound KeyPackage, Welcome, and group-creation gate (noting
     `crates/workspace-hack` unifies `draft-ietf-mls-pq-ciphersuites` in dev/test builds while normal production builds
     of `cgka-engine` and `marmot-uniffi` exclude it)

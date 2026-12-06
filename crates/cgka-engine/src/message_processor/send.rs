@@ -497,7 +497,7 @@ impl<S: StorageProvider> Engine<S> {
                 .leaf_node_parameters(leaf_node_parameters)
                 .load_psks(provider.storage())
                 .map_err(|e| EngineError::Backend(format!("add_members load_psks: {e:?}")))?
-                .build(provider.rand(), provider.crypto(), &signer, |_| true)
+                .build(provider.crypto(), &signer, |_| true)
                 .map_err(|e| EngineError::Backend(format!("add_members build: {e:?}")))?
                 .stage_commit(&provider)
                 .map_err(|e| EngineError::Backend(format!("add_members stage: {e:?}")))?;
@@ -936,7 +936,7 @@ impl<S: StorageProvider> Engine<S> {
                 .leaf_node_parameters(leaf_node_parameters)
                 .load_psks(provider.storage())
                 .map_err(|e| EngineError::Backend(format!("remove_members load_psks: {e:?}")))?
-                .build(provider.rand(), provider.crypto(), &signer, |_| true)
+                .build(provider.crypto(), &signer, |_| true)
                 .map_err(|e| EngineError::Backend(format!("remove_members build: {e:?}")))?
                 .stage_commit(&provider)
                 .map_err(|e| EngineError::Backend(format!("remove_members stage: {e:?}")))?

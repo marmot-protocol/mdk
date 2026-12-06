@@ -61,9 +61,9 @@ mod tests {
         binding.set_signature_public_key(0x0904, vec![4; 1312]);
         binding.set_signature_public_key(0x0905, vec![5; 1952]);
         binding.set_signature_public_key(0x0906, vec![6; 2592]);
-        binding.set_account_identity_proof(0x0052, vec![52; 64]);
-        binding.set_account_identity_proof(0x0051, vec![51; 64]);
-        binding.set_account_identity_proof(0x0907, vec![97; 64]);
+        binding.set_account_identity_proof(0x0020, vec![0x20; 64]);
+        binding.set_account_identity_proof(0x0021, vec![0x21; 64]);
+        binding.set_account_identity_proof(0x0022, vec![0x22; 64]);
         store.put_account_device_signer(&binding).unwrap();
         assert_eq!(
             store.account_device_signer(&member_id(1)).unwrap(),

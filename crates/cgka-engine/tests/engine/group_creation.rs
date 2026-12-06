@@ -5548,7 +5548,7 @@ async fn join_welcome_rejects_disbanded_lifecycle_in_current_and_legacy_profiles
             ));
             builder.with_app_data_dictionary_updates(app_data.changes());
             let bundle = builder
-                .build(provider.rand(), provider.crypto(), &signer, |_| true)
+                .build(provider.crypto(), &signer, |_| true)
                 .unwrap()
                 .stage_commit(&provider)
                 .unwrap();

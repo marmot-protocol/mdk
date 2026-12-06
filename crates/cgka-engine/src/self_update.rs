@@ -158,7 +158,7 @@ impl<S: StorageProvider> Engine<S> {
             .leaf_node_parameters(leaf_node_parameters)
             .load_psks(provider.storage())
             .map_err(|e| EngineError::Backend(format!("self_update load_psks: {e:?}")))?
-            .build(provider.rand(), provider.crypto(), &signer, |_| true)
+            .build(provider.crypto(), &signer, |_| true)
             .map_err(|e| EngineError::Backend(format!("self_update build: {e:?}")))?
             .stage_commit(&provider)
             .map_err(|e| EngineError::Backend(format!("self_update stage: {e:?}")))?;

@@ -472,7 +472,7 @@ mod pq {
             .load_psks(provider.storage())
             .unwrap()
             .use_ratchet_tree_extension(false)
-            .build(provider.rand(), provider.crypto(), &signer, |_| true)
+            .build(provider.crypto(), &signer, |_| true)
             .unwrap()
             .stage_commit(&provider)
             .unwrap();

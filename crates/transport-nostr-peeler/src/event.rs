@@ -701,7 +701,7 @@ mod tests {
                 Tag::custom("mls_protocol_version", ["1.0"]),
                 Tag::custom("d", ["slot-pq"]),
                 Tag::custom("i", [sha384_ref_hex.clone()]),
-                Tag::custom("mls_ciphersuite", ["0x0052"]),
+                Tag::custom("mls_ciphersuite", ["0x0020"]),
             ])
             .finalize(&Keys::generate())
             .expect("sign kind-30443");

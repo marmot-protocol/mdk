@@ -2366,9 +2366,6 @@ impl<S: StorageProvider> Engine<S> {
                 .load_psks(tx_mls_storage)
                 .map_err(|e| EngineError::Backend(format!("auto_commit load_psks: {e:?}")))?
                 .build(
-                    <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::rand(
-                        &tx_provider,
-                    ),
                     <EngineOpenMlsProvider<'_, S> as openmls_traits::OpenMlsProvider>::crypto(
                         &tx_provider,
                     ),

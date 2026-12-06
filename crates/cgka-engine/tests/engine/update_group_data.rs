@@ -539,7 +539,7 @@ fn raw_commit(
     }
     builder.with_app_data_dictionary_updates(app_data.changes());
     let commit_bundle = builder
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .expect("build malicious app-data commit")
         .stage_commit(&provider)
         .expect("stage malicious app-data commit");

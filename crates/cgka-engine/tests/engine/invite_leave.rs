@@ -607,7 +607,7 @@ fn welcome_from_fork_with_self_promoted_admin(
     }
     builder.with_app_data_dictionary_updates(app_data.changes());
     let commit_bundle = builder
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .expect("non-admin can build Add+AppDataUpdate fork")
         .stage_commit(&provider)
         .expect("stage malicious Add+AppDataUpdate fork");

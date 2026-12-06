@@ -468,7 +468,7 @@ fn assert_openmls_rejects_remove_members_commit_dropping_app_data_dictionary(
         .expect("propose GCE without app_data_dictionary")
         .load_psks(provider.storage())
         .expect("load PSKs")
-        .build(provider.rand(), provider.crypto(), &signer, |_| true);
+        .build(provider.crypto(), &signer, |_| true);
     let error = match result {
         Ok(_) => panic!("OpenMLS accepted remove+GCE commit that drops app_data_dictionary"),
         Err(error) => error,
@@ -544,7 +544,7 @@ fn raw_remove_members_commit_with_admin_policy(
     }
     builder.with_app_data_dictionary_updates(app_data.changes());
     let commit_bundle = builder
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .expect("build raw remove+admin-policy commit")
         .stage_commit(&provider)
         .expect("stage raw remove+admin-policy commit");

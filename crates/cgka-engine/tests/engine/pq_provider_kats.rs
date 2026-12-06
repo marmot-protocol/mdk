@@ -101,6 +101,38 @@ const ML_DSA_SPECS: [MlDsaSpec; 3] = [
 ];
 
 #[test]
+fn pq_ciphersuite_codepoints_match_draft_08() {
+    let expected = [
+        (
+            0x0020_u16,
+            Ciphersuite::MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44,
+        ),
+        (
+            0x0021_u16,
+            Ciphersuite::MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65,
+        ),
+        (
+            0x0022_u16,
+            Ciphersuite::MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87,
+        ),
+    ];
+    for (codepoint, suite) in expected {
+        assert_eq!(u16::from(suite), codepoint, "{suite:?}");
+        assert_eq!(
+            Ciphersuite::try_from(codepoint),
+            Ok(suite),
+            "codepoint {codepoint:#06x} must map to {suite:?}"
+        );
+    }
+    for retired in [0x0052_u16, 0x0051_u16, 0x0907_u16] {
+        assert!(
+            Ciphersuite::try_from(retired).is_err(),
+            "retired provisional codepoint {retired:#06x} must not decode"
+        );
+    }
+}
+
+#[test]
 fn pq_hpke_kats_match_across_libcrux_and_rust_crypto() {
     let libcrux = LibcruxCrypto::new().unwrap();
     let rust_crypto = RustCrypto::default();
@@ -694,7 +726,7 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
     let cross_suite_add = pq_group.add_members(&pq_alice, &pq_alice_signer, &[kp_validated]);
     assert!(
         cross_suite_add.is_err(),
-        "0x0052 group cannot encrypt a Welcome for production engine's 0x0001 KeyPackage"
+        "0x0020 group cannot encrypt a Welcome for production engine's 0x0001 KeyPackage"
     );
     let (_commit, pq_welcome, _gi) = pq_group
         .add_members(
@@ -704,7 +736,7 @@ async fn production_engine_strictly_gates_pq_ciphersuites_to_default_0x0001() {
         )
         .unwrap();
     let pq_welcome_msg = support::raw_inbox::raw_welcome_message(
-        MessageId::new(vec![0x52; 32]),
+        MessageId::new(vec![0x20; 32]),
         pq_welcome.tls_serialize_detached().unwrap(),
         engine.self_id(),
     );

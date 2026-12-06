@@ -334,7 +334,7 @@ fn requires_admin_for_proposals(
         .add_proposals(proposals)
         .load_psks(provider.storage())
         .expect("load psks")
-        .build(provider.rand(), provider.crypto(), signer, |_| true)
+        .build(provider.crypto(), signer, |_| true)
         .expect("build commit")
         .stage_commit(&provider)
         .expect("stage commit");

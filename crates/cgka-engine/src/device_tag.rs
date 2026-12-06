@@ -38,7 +38,6 @@ use openmls::prelude::LeafNode;
 #[cfg(test)]
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::random::OpenMlsRand;
 use openmls_traits::signatures::Signer;
 use openmls_traits::types::{AeadType, Ciphersuite, SignatureScheme};
 use std::sync::LazyLock;
@@ -54,7 +53,7 @@ static VERIFY_CRYPTO: LazyLock<EngineCrypto> = LazyLock::new(new_crypto);
 /// `leaf_signature_key`: `slot` signed by `tag_signer`, the device's tag
 /// signature key, sealed under the roster's `leaf_tag_key` with a nonce drawn
 /// from `crypto`.
-pub fn seal_device_tag<C: OpenMlsCrypto + OpenMlsRand>(
+pub fn seal_device_tag<C: OpenMlsCrypto>(
     crypto: &C,
     leaf_tag_key: &[u8; 32],
     slot: &DeviceSlotId,
@@ -172,7 +171,7 @@ impl OwnDeviceTag {
 
     /// A fresh tag for a leaf carrying `leaf_signature_key`, signed by
     /// `tag_signer` from this device's device group.
-    pub(crate) fn seal_for_leaf<C: OpenMlsCrypto + OpenMlsRand>(
+    pub(crate) fn seal_for_leaf<C: OpenMlsCrypto>(
         &self,
         crypto: &C,
         tag_signer: &impl Signer,

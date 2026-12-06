@@ -295,7 +295,7 @@ fn raw_self_update_commit(
         .commit_builder()
         .load_psks(provider.storage())
         .expect("load PSKs")
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .expect("build ordinary self-update commit")
         .stage_commit(&provider)
         .expect("stage ordinary self-update commit");

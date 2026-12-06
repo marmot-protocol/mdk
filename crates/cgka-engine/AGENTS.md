@@ -94,7 +94,7 @@ Each module's top-level rustdoc is the source of truth; this is an index.
 | `conformance_snapshot.rs` | Feature `test-conformance-snapshot` only: privacy-safe canonical-state and aggregate pending-work projections for the simulator. Structural progress counts completed distinct-context attempts; terminal equality excludes device-local authorship metadata. Never feeds protocol selection or production telemetry |
 | `test_crash_hooks.rs` | Feature `test-crash-hooks` only: subprocess pause points selected by `MDK_CGKA_TEST_CRASH_POINT` |
 
-Features (`Cargo.toml`): `pq-ciphersuites-experimental` is opt-in and non-default so production, WASM, and Android builds avoid provisional `0x0052` PQ primitives until `#3973` lands final codepoints; `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
+Features (`Cargo.toml`): `pq-ciphersuites-experimental` is opt-in and non-default so production, WASM, and Android builds avoid `draft-08` `0x0020`/`0x0021`/`0x0022` PQ primitives until `#3973` lifts the production rollout gate; `test-policy-overrides`, `test-crash-hooks`, `test-conformance-snapshot` are test-only and production/app consumers must not enable them. Device-group support has no feature: every build may advertise the adopted roster.
 
 ## Design deviations
 

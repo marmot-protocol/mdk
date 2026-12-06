@@ -480,7 +480,7 @@ fn rival_commit_inner(
         .commit_builder()
         .load_psks(provider.storage())
         .expect("load PSKs")
-        .build(provider.rand(), provider.crypto(), &signer, |_| true)
+        .build(provider.crypto(), &signer, |_| true)
         .expect("build rival self-update commit")
         .stage_commit(&provider)
         .expect("stage rival self-update commit");

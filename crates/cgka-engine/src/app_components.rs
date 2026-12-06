@@ -4371,6 +4371,14 @@ mod tests {
             ) -> Result<HpkeKeyPair, CryptoError> {
                 Err(CryptoError::UnsupportedCiphersuite)
             }
+
+            fn random_array<const N: usize>(&self) -> Result<[u8; N], CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
+
+            fn random_vec(&self, _len: usize) -> Result<Vec<u8>, CryptoError> {
+                Err(CryptoError::UnsupportedCiphersuite)
+            }
         }
 
         let (_, provider, signer, cred) = raw_keypair(0x99);
@@ -4579,12 +4587,7 @@ mod tests {
         }
         builder.with_app_data_dictionary_updates(app_data.changes());
         let bundle = builder
-            .build(
-                committer.provider.rand(),
-                committer.provider.crypto(),
-                &committer.signer,
-                |_| true,
-            )
+            .build(committer.provider.crypto(), &committer.signer, |_| true)
             .unwrap()
             .stage_commit(&committer.provider)
             .unwrap();
