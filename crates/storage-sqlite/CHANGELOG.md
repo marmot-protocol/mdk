@@ -2,6 +2,27 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.22.0 - 2026-12-06
+
+### Breaking changes
+
+- Added migration `0239_multi_suite_lifecycle_and_history_keys` re-keying `cgka_key_package_lifecycle` by `ciphersuite` and `cgka_account_device_history_keys` by `(marmot_identity, ciphersuite)`, and updated `MaintenanceStorage` and `AccountDeviceHistoryKeyStorage` implementations to take `ciphersuite: u16` (#3974).
+- Shared storage schema migration `0007_key_package_evidence_indexes` advances `shared_schema_migrations` from version 6 to version 7 to add secondary indexes for key-package replacement, barrier, and eviction-watermark pruning; older readers reject upgraded `shared.sqlite3` files with `StorageError::UnsupportedSchemaVersion`.
+- Upgraded `storage-sqlite`'s public `rusqlite` dependency from `0.40` to `0.41` (`CloseableConnection::new`, `open_hardened_sqlcipher`, and `ConnectionGuard`). Downstream Rust callers must upgrade to `rusqlite 0.41` and pass `&mut rusqlite::Connection` when registering SQLite hooks or `trace_v2`.
+
+### Changed
+
+- Updated `rusqlite` to `0.41.1` (`libsqlite3-sys` `0.39.1`), adapting `rusqlite::Connection` hook and `trace_v2` call sites to the updated `&mut self` signatures, clearing registered hooks before connection close/drop, and enabling `SQLITE_DBCONFIG_ENABLE_QPSG` so cached statements keep their query plans on SQLite `3.54.1`.
+
+### Fixed
+
+- Exported `configure_statement_cache` and added `SqliteSharedStorage::public_directory_user_ids` for ID-only directory sync planning without deserializing follow edges or JSON metadata columns (#4037).
+- Add secondary and partial indexes (`v7.sql`) for key-package evidence pruning, scope per-account cap eviction to affected accounts via covering indexes, replace `key_package_prune_watermarks` temp-table sorting with an indexed read plus in-memory fallback selection, skip pruning on no-op replacement writes, and gate orphan revision cleanup on actual deletions (`#4037`).
+
+### Security
+
+- Bumped bundled `sqlcipher-src` to `420.0.0` (SQLCipher `4.20.0` on SQLite `3.54.1`), resolving `RUSTSEC-2026-0502` (SQLite CVE-2026-119375) and retiring the earlier `libsqlite3-sys` `0.38.1` git patch.
+
 ## 0.21.0 - 2026-12-04
 
 ### Breaking changes

@@ -2,6 +2,22 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.22.0 - 2026-12-06
+
+### Breaking changes
+
+- Added `ciphersuite: u16` to `MaintenanceStorage::key_package_lifecycle`, `MaintenanceStorage::put_key_package_lifecycle`, and `AccountDeviceHistoryKeyStorage::account_device_history_key` (#3974).
+- Added `EngineError::WelcomeRatchetTreeUnavailable` to non-`#[non_exhaustive]` `cgka_traits::error::EngineError` as a distinct non-terminal variant (`privacy_safe_kind() == "welcome_ratchet_tree_unavailable"`, `is_transient() == false`) for Welcomes whose external ratchet tree could not be fetched yet.
+
+### Added
+
+- Exported `MAX_GROUP_RECOVERY_SIGNATURE_BYTES` (8 KiB) for bounded non-Ed25519 group recovery grant signatures (#3974).
+
+### Changed
+
+- Relaxed `GroupRecoveryMessage::validate` to accept device signature lengths from `1` through `MAX_GROUP_RECOVERY_SIGNATURE_BYTES` bytes so post-quantum recovery grants round-trip through the codec while engines retain exact 64-byte validation for Ed25519 groups (#3974).
+- Extended `AccountDeviceSignerBinding` with `#[serde(default)]` legacy fields (`mls_signature_public_key` for `0x0807`, `account_identity_proof` for `0x0001`), additive `signature_public_keys` and `account_identity_proofs` `BTreeMap<u16, Vec<u8>>` maps, and canonical accessors (`ED25519_SIGNATURE_SCHEME_ID`, `DEFAULT_CIPHERSUITE_ID`) (#3974).
+
 ## 0.21.0 - 2026-12-04
 
 ### Breaking changes

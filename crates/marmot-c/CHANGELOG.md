@@ -7,6 +7,17 @@ Versions track the workspace version; releases are tagged `marmotc-v<version>`.
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## [0.22.0] - 2026-12-06
+
+### Breaking changes
+
+- `MarmotPublicEventPreview` gains a trailing `share_reference` field, which changes its size. Rebuild against the matching header and library.
+
+### Added
+
+- Added `marmot_invite_members_with_plan`, `marmot_invite_plans`, `marmot_invite_plan`, `marmot_invite_members_with_plan_free`, `marmot_app_invite_plan_free`, `marmot_app_invite_plan_list_free`, and `MarmotInviteMembersWithPlanResult` / `MarmotAppInvitePlan*` C ABI types for durable SQLite-backed multi-batch invitations, while keeping `marmot_invite_members*` atomically single-Commit.
+- `MarmotPublicEventPreview.share_reference` carries a shareable `nostr:` URI with public relay hints when one is known, including for NIP-53 live streams.
+
 ## [0.21.0] - 2026-12-04
 
 ### Added
@@ -1425,7 +1436,8 @@ downgrade is unsupported. See the [cohort upgrade notes](../cli/CHANGELOG.md#092
   just a local account's. Both return `MarmotAccountRelayLists`.
   ([#1605](https://github.com/marmot-protocol/mdk/pull/1605))
 
-[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.21.0...HEAD
+[Unreleased]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.22.0...HEAD
+[0.22.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.21.0...marmotc-v0.22.0
 [0.21.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.20.0...marmotc-v0.21.0
 [0.20.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.19.0...marmotc-v0.20.0
 [0.19.0]: https://github.com/marmot-protocol/mdk/compare/marmotc-v0.18.0...marmotc-v0.19.0

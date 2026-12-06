@@ -2,6 +2,15 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.22.0 - 2026-12-06
+
+### Fixed
+
+- Latched one-time future-dated directory cache cleanup and legacy directory cache migration checks per `MarmotApp` and avoided redundant cleanup checks across multi-account `directory_caches()` loops (#4037).
+- Preserve application tags in token-based media sends.
+
+- Replay an admitted token-based media send with its original upload references and acceptance without uploading again.
+
 ## 0.21.0 - 2026-12-04
 
 ### Changed
