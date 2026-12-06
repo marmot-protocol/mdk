@@ -2711,7 +2711,7 @@ async fn scenario_report_records_convergence_e2e_group_events() {
 
     assert!(report.invariant_failures.is_empty());
     assert_real_peeler_convergence_trace(report.observed_trace.as_ref().expect("trace"));
-    assert!(matches!(report.epoch_change_observations.len(), 2 | 4));
+    assert_eq!(report.epoch_change_observations.len(), 2);
     // Bob's losing branch is still adoptable, so each observer parks his payload
     // rather than retracting one it never delivered. The report must attribute
     // no withdrawal at all.
@@ -3058,34 +3058,27 @@ fn assert_real_peeler_convergence_trace(trace: &ScenarioTrace) {
         );
         assert_eq!(observation.epoch, 3, "{observation:?}");
         assert_eq!(observation.member_count, 6, "{observation:?}");
+        // Contested deferred peeling recovers Alice's epoch-2->3 commit and
+        // app witness before the pass converges, so observers jump directly to
+        // epoch 3 in one pass instead of taking a blind 1->2 hop first.
         assert_eq!(
             observation.epoch_changes,
-            vec![
-                EpochChangeObservation { from: 1, to: 2 },
-                EpochChangeObservation { from: 2, to: 3 },
-            ],
+            vec![EpochChangeObservation { from: 1, to: 3 }],
             "{observation:?}"
         );
-        // Losing-branch activity is withdrawn by its origin commit, not by
-        // inventing a removal on the selected branch. The selected commits
-        // contain only David's and Grace's invitations.
+        // No intermediate losing branch is adopted when both branches and
+        // deferred witnesses arrive together, so neither observer adds or
+        // withdraws Bob's branch members ("eve").
         assert!(observation.removed_members.is_empty(), "{observation:?}");
-        assert_eq!(
-            observation.withdrawn_added_members,
-            if observation.added_members.contains(&"eve".into()) {
-                vec!["eve".to_string()]
-            } else {
-                vec![]
-            },
+        assert!(
+            observation.withdrawn_added_members.is_empty(),
             "{observation:?}"
         );
-        let active_added: Vec<&str> = observation
-            .added_members
-            .iter()
-            .filter(|member| !observation.withdrawn_added_members.contains(member))
-            .map(String::as_str)
-            .collect();
-        assert_eq!(active_added, vec!["david", "grace"], "{observation:?}");
+        assert_eq!(
+            observation.added_members,
+            vec!["david", "grace"],
+            "{observation:?}"
+        );
         // The rival branch forks inside the rewind horizon, so it stays
         // adoptable and its payload is parked with its commits. Retracting a
         // payload this client was never shown would announce a withdrawal of
