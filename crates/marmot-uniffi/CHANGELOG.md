@@ -2,6 +2,17 @@
 
 Unreleased entries wait as fragment files in `changelog.d/` until a release folds them in here.
 
+## 0.22.0 - 2026-12-06
+
+### Breaking changes
+
+- Rust callers constructing `PublicEventPreview::Present` or `PublicEventPreviewFfi` must supply `share_reference`. Include it or use `..` in existing match patterns. Regenerate UniFFI bindings alongside the native library to pick up the updated record layout.
+
+### Added
+
+- Added `Marmot::invite_members_with_plan`, `Marmot::invite_plans`, and `Marmot::invite_plan` alongside additive `InviteMembersWithPlanResultFfi`, `AppInvitePlanFfi`, `AppInvitePlanHoldReasonFfi`, and related plan inspection types for durable SQLite-backed multi-batch invitations, while keeping `Marmot::invite_members*` atomically single-Commit (`GroupCommitPending` when a durable plan is active).
+- Cached public event previews expose a shareable Nostr URI with relay hints when available, including for NIP-53 live streams.
+
 ## 0.21.0 - 2026-12-04
 
 ### Breaking changes
