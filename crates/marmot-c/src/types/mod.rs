@@ -29,6 +29,7 @@ pub mod media;
 pub mod message;
 pub mod notification;
 pub mod push;
+pub mod reference;
 pub mod relay;
 pub mod sign_in;
 pub mod sticker;

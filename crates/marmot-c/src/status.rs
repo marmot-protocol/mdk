@@ -250,6 +250,11 @@ pub enum MarmotStatus {
     /// A relay check of the account is running; nothing more was checked.
     /// Ask again once its rows stop saying `checking`.
     RelayCheckRunning = 135,
+    /// A decoded reference is valid, but its target or one of its hints
+    /// contains a U+0000 byte, which a NUL-terminated C string cannot carry
+    /// unaltered; nothing was returned. The uniffi surface is unaffected
+    /// (mdk#2362).
+    ReferenceUnrepresentable = 136,
 }
 
 thread_local! {
