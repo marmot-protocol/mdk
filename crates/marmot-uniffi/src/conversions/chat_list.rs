@@ -1,9 +1,9 @@
 //! Chat-list avatar, row, message-preview, and subscription-update FFI conversions.
 
 use marmot_app::{
-    AppDisbandRequest, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
-    ChatListMessageDeliveryState, ChatListMessagePreview, ChatListRow, ChatNotificationSettings,
-    ChatPinState, ExistingDirectConversation, RuntimeChatListUpdate,
+    AgentSessionTitle, AppDisbandRequest, ChatConversationKind, ChatListAttachmentKind,
+    ChatListAvatar, ChatListMessageDeliveryState, ChatListMessagePreview, ChatListRow,
+    ChatNotificationSettings, ChatPinState, ExistingDirectConversation, RuntimeChatListUpdate,
 };
 
 use super::common::{SelfMembershipFfi, markdown_content_tokens};
@@ -49,6 +49,38 @@ impl From<ChatListAvatar> for ChatListAvatarFfi {
             image_nonce_hex: value.image_nonce_hex,
             image_upload_key_hex: value.image_upload_key_hex,
             media_type: value.media_type,
+        }
+    }
+}
+
+/// The title the group's latest agent session gave itself. Display-only: it
+/// never changes the chat title, group name, avatar, activity order, unread
+/// counts or the last-message preview.
+#[derive(Clone, uniffi::Record)]
+pub struct AgentSessionTitleFfi {
+    /// One trimmed line of at most 200 characters.
+    pub title: String,
+    /// When the session item was sent, in Unix seconds.
+    pub started_at: u64,
+    /// The agent that sent the session item, as lowercase hex.
+    pub agent_pubkey_hex: String,
+}
+
+/// Names no title: it is conversation content.
+impl std::fmt::Debug for AgentSessionTitleFfi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSessionTitleFfi")
+            .field("started_at", &self.started_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<AgentSessionTitle> for AgentSessionTitleFfi {
+    fn from(value: AgentSessionTitle) -> Self {
+        Self {
+            title: value.title,
+            started_at: value.started_at,
+            agent_pubkey_hex: value.agent_pubkey_hex,
         }
     }
 }
@@ -212,6 +244,10 @@ pub struct ChatListRowFfi {
     pub group_name: String,
     pub avatar_url: Option<String>,
     pub avatar: Option<ChatListAvatarFfi>,
+    /// The latest agent session's own title, when the group has one. Show it
+    /// beside or instead of `title` as the client chooses; MDK keeps `title`,
+    /// `group_name` and `avatar` as they are.
+    pub agent_session: Option<AgentSessionTitleFfi>,
     pub last_message: Option<ChatListMessagePreviewFfi>,
     pub unread_count: u64,
     pub has_unread: bool,
@@ -287,6 +323,7 @@ impl From<ChatListRow> for ChatListRowFfi {
             group_name: value.group_name,
             avatar_url: value.avatar_url,
             avatar: value.avatar.map(Into::into),
+            agent_session: value.agent_session.map(Into::into),
             last_message: value.last_message.map(Into::into),
             unread_count: value.unread_count,
             has_unread: value.has_unread,
@@ -553,8 +590,27 @@ mod tests {
         // The actual pin workflow in commands/chat_list owns nonempty Snapshot.
     }
 
+    #[test]
+    fn agent_session_title_converts_and_stays_out_of_debug() {
+        let none = ChatListRowFfi::from(sample_row());
+        assert!(none.agent_session.is_none());
+        let mut row = sample_row();
+        row.agent_session = Some(AgentSessionTitle {
+            title: "Fix login redirect".into(),
+            started_at: 42,
+            agent_pubkey_hex: "aa".repeat(32),
+        });
+        let ffi = ChatListRowFfi::from(row);
+        let session = ffi.agent_session.expect("session");
+        assert_eq!(session.title, "Fix login redirect");
+        assert_eq!(session.started_at, 42);
+        assert_eq!(session.agent_pubkey_hex, "aa".repeat(32));
+        assert!(!format!("{session:?}").contains("Fix login"));
+    }
+
     fn sample_row() -> ChatListRow {
         ChatListRow {
+            agent_session: None,
             group_id_hex: "11".to_owned(),
             pinned: false,
             pinned_position: None,

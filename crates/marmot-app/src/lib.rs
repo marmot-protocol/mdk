@@ -409,13 +409,14 @@ pub use relay_health::{
     RelayListPresence, RelayRepairAction, RelayRole, RelayWarningKind, RelayWarningSeverity,
 };
 pub use storage_sqlite::{
-    BackupHistorySource, ChatConversationKind, ChatListAttachmentKind, ChatListAvatar,
-    ChatListMessageDeliveryState, ChatListMessagePreview, ChatListQuery, ChatListRow,
-    DeletionSource, ExistingDirectConversation, HistoryImportProvenance, HistoryImportSource,
-    MAX_TIMELINE_LIMIT, SelfMembership, TimelineAttachmentType, TimelineEditHistoryPage,
-    TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery, TimelineMessageRecord,
-    TimelinePage, TimelinePagination, TimelineReactionSummary, TimelineReplyPreview,
-    TimelineThreadRef, TimelineUserReaction, select_reusable_direct_conversation,
+    AgentSessionTitle, BackupHistorySource, ChatConversationKind, ChatListAttachmentKind,
+    ChatListAvatar, ChatListMessageDeliveryState, ChatListMessagePreview, ChatListQuery,
+    ChatListRow, DeletionSource, ExistingDirectConversation, HistoryImportProvenance,
+    HistoryImportSource, MAX_TIMELINE_LIMIT, SelfMembership, TimelineAttachmentType,
+    TimelineEditHistoryPage, TimelineEditSummary, TimelineEditVersion, TimelineMessageQuery,
+    TimelineMessageRecord, TimelinePage, TimelinePagination, TimelineReactionSummary,
+    TimelineReplyPreview, TimelineThreadRef, TimelineUserReaction,
+    select_reusable_direct_conversation,
 };
 #[cfg(test)]
 use transport_nostr::DirectoryRelayEventRecord as RelayEventRecord;
@@ -2654,6 +2655,7 @@ impl MarmotApp {
             device_unlinked: false,
             cursor_audit_placements,
             pending_projection_updates: Vec::new(),
+            agent_session_row_updates: Default::default(),
             pending_applied_sync_summary: SyncSummary::default(),
             pending_applied_effects: Default::default(),
             retained_projection_failures: 0,
@@ -4411,10 +4413,10 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
         message_ids_hex: &[String],
-    ) -> Result<(Option<ChatListRow>, bool), AppError> {
+    ) -> Result<(Option<ChatListRow>, bool, bool), AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
-        let (mut row, content_changed) = self
+        let (mut row, content_changed, only_agent_session_changed) = self
             .account_storage(&account.label)?
             .app_storage()
             .refresh_chat_list_row_for_messages_with_content_change(
@@ -4424,7 +4426,7 @@ impl MarmotApp {
                 &classifier,
             )?;
         self.hydrate_chat_list_row(row.as_mut());
-        Ok((row, content_changed))
+        Ok((row, content_changed, only_agent_session_changed))
     }
 
     pub fn initialize_chat_read_state(
@@ -8400,11 +8402,12 @@ impl MarmotApp {
                 TimelineMessageChange::Remove { message_id_hex, .. } => message_id_hex.clone(),
             })
             .collect::<Vec<_>>();
-        let (chat_list_row, content_changed) = self.refresh_chat_list_row_for_messages(
-            label,
-            &storage_update.group_id_hex,
-            &changed_message_ids,
-        )?;
+        let (chat_list_row, content_changed, only_agent_session_changed) = self
+            .refresh_chat_list_row_for_messages(
+                label,
+                &storage_update.group_id_hex,
+                &changed_message_ids,
+            )?;
         let projects_group_system_activity = chat_list_row
             .as_ref()
             .is_some_and(|row| row.conversation_kind == ChatConversationKind::Group);
@@ -8415,6 +8418,10 @@ impl MarmotApp {
         let chat_list_trigger =
             if content_changed && chat_list_trigger == ChatListUpdateTrigger::SnapshotRefresh {
                 ChatListUpdateTrigger::LastMessageContentChanged
+            } else if only_agent_session_changed {
+                // A session item came, changed or went, and only the row's
+                // session title moved: no last message arrived or went.
+                ChatListUpdateTrigger::SnapshotRefresh
             } else {
                 chat_list_trigger
             };
@@ -8432,7 +8439,7 @@ impl MarmotApp {
         label: &str,
         group_id_hex: &str,
         now: u64,
-    ) -> Result<SecureDeleteExpiredResult, AppError> {
+    ) -> Result<SecurePruneAppEventsResult, AppError> {
         let account = self.account_home().account(label)?;
         let classifier = Self::chat_list_mention_classifier(&account.account_id_hex);
         Ok(self
@@ -8443,8 +8450,7 @@ impl MarmotApp {
                 now,
                 &account.account_id_hex,
                 &classifier,
-            )?
-            .into())
+            )?)
     }
 
     /// Drop one failed own send from storage; see

@@ -2,7 +2,7 @@
 
 use super::sticker::MarmotStickerRef;
 use marmot_uniffi::conversions::{
-    ChatConversationKindFfi, ChatListAttachmentKindFfi, ChatListAvatarFfi,
+    AgentSessionTitleFfi, ChatConversationKindFfi, ChatListAttachmentKindFfi, ChatListAvatarFfi,
     ChatListMessageDeliveryStateFfi, ChatListMessagePreviewFfi, ChatListRowFfi,
     ChatListSubscriptionUpdateFfi, ChatListUpdateTriggerFfi, ChatNotificationSettingsFfi,
     ChatPinStateFfi, ExistingDirectConversationFfi,
@@ -63,6 +63,17 @@ c_mirror! {
         str image_nonce_hex,
         str image_upload_key_hex,
         opt_str media_type,
+    }
+}
+
+c_mirror! {
+    /// The title the group's latest agent session gave itself. Display-only.
+    MarmotAgentSessionTitle from AgentSessionTitleFfi {
+        str title,
+        /// When the session item was sent, in Unix seconds.
+        copy started_at: u64,
+        /// The agent that sent the session item, lowercase hex.
+        str agent_pubkey_hex,
     }
 }
 
@@ -178,6 +189,9 @@ c_mirror! {
         /// admin. Offer `marmot_cancel_leave`. Only true while
         /// `leave_request_pending`.
         copy leave_blocked: bool,
+        /// The latest agent session's own title, when the group has one.
+        /// Last, so the fields before it keep their offsets.
+        opt_rec agent_session: MarmotAgentSessionTitle,
     }
 }
 
@@ -205,6 +219,7 @@ c_enum! {
 /// One raw chat-list delta: a row upsert, a row removal, or a full
 /// snapshot replacement (atomically replace all held rows).
 #[repr(C)]
+#[allow(clippy::large_enum_variant)]
 pub enum MarmotChatListSubscriptionUpdate {
     Row {
         trigger: MarmotChatListUpdateTrigger,

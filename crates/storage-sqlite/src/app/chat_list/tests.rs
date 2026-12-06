@@ -811,6 +811,7 @@ fn conversation_kind_uses_durable_current_roster_projection() {
 
 fn direct_row(group_id_hex: &str, activity_sort_at: u64) -> ChatListRow {
     ChatListRow {
+        agent_session: None,
         group_id_hex: group_id_hex.to_owned(),
         pinned: false,
         pinned_position: None,
@@ -3532,7 +3533,7 @@ fn targeted_refresh_reports_a_content_change_only_for_the_preview_body() {
     store
         .record_app_event(&edit("edit-latest", "latest", 4))
         .unwrap();
-    let (row, changed) = refresh(&["edit-latest", "latest"]);
+    let (row, changed, _) = refresh(&["edit-latest", "latest"]);
     assert!(changed, "the preview's edit");
     assert_eq!(row.unwrap().last_message.unwrap().plaintext, "edited");
     store
@@ -3553,7 +3554,7 @@ fn targeted_refresh_reports_a_content_change_only_for_the_preview_body() {
     store
         .record_app_event(&edit("edit-thread", "thread", 7))
         .unwrap();
-    let (row, changed) = refresh(&["edit-thread", "thread"]);
+    let (row, changed, _) = refresh(&["edit-thread", "thread"]);
     assert!(changed, "a thread message preview's edit");
     assert_eq!(row.unwrap().last_message.unwrap().plaintext, "edited");
 }
@@ -5768,3 +5769,5 @@ fn pruning_a_reaction_that_was_not_evidence_keeps_no_receipt() {
         );
     }
 }
+
+mod agent_session;

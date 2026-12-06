@@ -1080,6 +1080,10 @@ pub struct AppClient {
     /// path. The runtime account worker drains this after each command and
     /// broadcasts `ProjectionUpdated` so live timeline subscriptions refresh.
     pub(crate) pending_projection_updates: Vec<crate::AppProjectionUpdate>,
+    /// Chat-list updates for groups whose agent session title a retention
+    /// prune changed. A prune runs through `&self` paths, so it queues here;
+    /// [`Self::take_pending_projection_updates`] moves them into the drain.
+    pub(crate) agent_session_row_updates: std::sync::Mutex<Vec<crate::AppProjectionUpdate>>,
     /// Sync summary for group events the engine applied as a side effect of an
     /// outbound send: a send that lands while inbound convergence input is
     /// retained folds those commits before publishing, so its effects can carry
@@ -4076,6 +4080,7 @@ impl AppClient {
             .forget_recovery_status_update(group_id);
         self.announced_convergence_parks.remove(group_id);
         self.pending_convergence_park_notices.remove(group_id);
+        self.absorb_agent_session_row_updates();
         self.pending_projection_updates
             .retain(|update| update.group_id_hex != group_hex);
         self.pending_welcome_delivery_events
@@ -4199,6 +4204,7 @@ impl AppClient {
                     self.pending_group_projection_updates.remove(&group_id_hex);
                     self.pending_local_group_deletion_frontier_clears
                         .remove(&group_id_hex);
+                    self.absorb_agent_session_row_updates();
                     self.pending_projection_updates
                         .retain(|update| update.group_id_hex != group_id_hex);
                     if was_live {

@@ -273,6 +273,7 @@ pub(super) fn apply(row: &mut TimelineRow, versions: &[AcceptedEdit]) {
             .chain(placement)
             .collect();
         row.reply_to_message_id_hex = cgka_traits::agent_item_reply_target(&row.tags);
+        row.agent_version_at = Some(latest.version.edited_at);
         return;
     }
     row.edit = Some(TimelineEditSummary {

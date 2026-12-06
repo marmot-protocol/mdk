@@ -484,8 +484,10 @@ fn filtered_page_query_work_stays_bounded_with_unrelated_rows_and_history() {
                     let (result, steps) = measure(&store, || {
                         read(&app, query(view, limit, direction, cursor.clone())).unwrap()
                     });
+                    // Each row also reads the agent session title, its time
+                    // and agent, and checks that agent against blocks.
                     assert!(
-                        steps < if limit == 10 { 2200 } else { 19000 },
+                        steps < if limit == 10 { 2300 } else { 20000 },
                         "{count} pins={pin_cap} limit={limit} {view:?} {direction:?}: {steps} VM steps"
                     );
                     assert!(!result.rows.is_empty() && result.rows.len() <= limit);
@@ -862,6 +864,7 @@ fn prepare_window_fixture(store: &SqliteAppStorage, id: &str) {
             &input,
             &StoredChatPresentation {
                 presentation: ConversationPresentation {
+                    agent_session: None,
                     title: PresentationText::Literal("Fixture".into()),
                     avatar: SelectedAvatar::Placeholder {
                         stable_seed: "fixture".into(),
@@ -1205,4 +1208,37 @@ fn window_reads_reject_invalid_queries_and_missing_base_rows() {
             cgka_traits::storage::StorageError::NotFound
         ))
     ));
+}
+
+#[test]
+fn window_presentation_carries_the_rows_agent_session() {
+    let store = SqliteAccountStorage::in_memory().unwrap();
+    let app = store.app_storage();
+    seed(&store, "0000", false, "member", 0, false);
+    store
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE chat_list_rows SET agent_session_title = 'Fix login', agent_session_at = 42,
+                agent_session_agent_hex = 'aa', agent_session_message_id_hex = 'm1'
+             WHERE group_id_hex = '0000'",
+            [],
+        )
+        .unwrap();
+    prepare_window_fixture(&app, "0000");
+    let read = app.read_chat_list_window(window_query(2, &[], 0)).unwrap();
+    let session = read.page.rows[0]
+        .agent_session
+        .clone()
+        .expect("row session");
+    assert_eq!(
+        (
+            session.title.as_str(),
+            session.started_at,
+            session.agent_pubkey_hex.as_str()
+        ),
+        ("Fix login", 42, "aa")
+    );
+    let rows = read.snapshot.unwrap().rows;
+    assert_eq!(rows[0].presentation.agent_session, Some(session));
 }

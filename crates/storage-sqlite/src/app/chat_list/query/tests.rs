@@ -256,6 +256,7 @@ fn present(
             &input,
             &StoredChatPresentation {
                 presentation: ConversationPresentation {
+                    agent_session: None,
                     title: title.map_or(
                         PresentationText::UnnamedGroup { member_count: None },
                         |title| PresentationText::Literal(title.to_owned()),
